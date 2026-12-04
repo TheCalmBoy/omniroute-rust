@@ -1,0 +1,15 @@
+[Unit]
+Description=OmniRoute-Rust AI Gateway (OpenAI-compatible multi-provider router)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/omniroute serve
+Environment=OMNIROUTE_DATA_DIR=%h/.omniroute-rust
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
