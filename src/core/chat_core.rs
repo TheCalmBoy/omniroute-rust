@@ -1083,8 +1083,21 @@ fn terminal_quota_lane_verdict(provider: &str, error: &ApiError) -> bool {
     has_terminal_quota_text(&error.message) || has_terminal_quota_code(&error.code, &error.etype)
 }
 
+/// Whether an observed lane is the OpenAI insufficient-quota case itself:
+/// HTTP 429 and `ApiError.code == "insufficient_quota"`, case-insensitively.
+///
+/// Parity with `checkFallbackError` in `open-sse/services/accountFallback.ts`
+/// and its `errorConfig.ts` OpenAI rule: the verdict lives in the `code` field,
+/// never in `type`, so a lane whose `type` carries the code is the structured
+/// terminal-code slice and stays a generic `quota_exhausted`.
+fn is_openai_insufficient_quota(error: &ApiError) -> bool {
+    error.status == 429 && error.code.eq_ignore_ascii_case("insufficient_quota")
+}
+
 /// A combo-wide terminal-quota verdict keeps the selected error's status,
-/// message and type unchanged; only `code` becomes `quota_exhausted`.
+/// message and type unchanged; only `code` becomes `quota_exhausted` - except
+/// for the OpenAI insufficient-quota case, where the upstream's own
+/// `insufficient_quota` code is the actionable truth and is passed through.
 fn terminal_error_for_lanes(lanes: &[(String, ApiError)], last: Option<ApiError>) -> Option<ApiError> {
     if !lanes.is_empty()
         && lanes
@@ -1092,7 +1105,9 @@ fn terminal_error_for_lanes(lanes: &[(String, ApiError)], last: Option<ApiError>
             .all(|(provider, error)| terminal_quota_lane_verdict(provider, error))
     {
         let mut head = lanes[0].1.clone();
-        head.code = "quota_exhausted".to_string();
+        if !is_openai_insufficient_quota(&head) {
+            head.code = "quota_exhausted".to_string();
+        }
         return Some(head);
     }
     let Some((head_provider, head)) = lanes.first() else {
@@ -5073,6 +5088,124 @@ mod tests {
         ];
         let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
         assert_eq!(chosen.code, "quota_exhausted", "lanes: {chosen:?}");
+    }
+
+    #[test]
+    fn terminal_error_keeps_the_openai_insufficient_quota_code_case_insensitively() {
+        // Parity with `checkFallbackError`'s OpenAI rule: a lane whose upstream
+        // reports 429 with `code == "insufficient_quota"` (field `code`, never
+        // `etype`) is that specific case, and a combo-wide verdict on it must
+        // surface `insufficient_quota` rather than the generic
+        // `quota_exhausted`. Any upstream case spelling qualifies.
+        for code in ["insufficient_quota", "Insufficient_Quota", "INSUFFICIENT_QUOTA"] {
+            let lanes = vec![(
+                "openai-compatible-beta".to_string(),
+                ApiError {
+                    status: 429,
+                    message: "You exceeded your current quota.".to_string(),
+                    etype: "rate_limit_error".to_string(),
+                    code: code.to_string(),
+                },
+            )];
+            let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+            assert_eq!(chosen.status, 429, "{code:?}: {chosen:?}");
+            assert_eq!(chosen.code, "insufficient_quota", "{code:?}: {chosen:?}");
+            assert_eq!(chosen.etype, "rate_limit_error", "{code:?}: {chosen:?}");
+            assert_eq!(chosen.message, "You exceeded your current quota.", "{code:?}: {chosen:?}");
+        }
+        // The verdict is only for this code, not for every 429: a rate-limit
+        // code keeps the generic combo-wide label.
+        let rate_limited = vec![(
+            "openai-compatible-beta".to_string(),
+            ApiError {
+                status: 429,
+                message: "slow down".to_string(),
+                etype: "rate_limit_error".to_string(),
+                code: "rate_limit_exceeded".to_string(),
+            },
+        )];
+        let chosen = terminal_error_for_lanes(&rate_limited, None).unwrap();
+        assert_eq!(chosen.code, "quota_exhausted", "{chosen:?}");
+    }
+
+    #[test]
+    fn terminal_error_insufficient_quota_requires_the_code_field_not_the_type() {
+        // `checkFallbackError` reads `ApiError.code`; a terminal verdict in the
+        // `type` field is the structured-code slice and stays `quota_exhausted`.
+        let lanes = vec![(
+            "openai-compatible-beta".to_string(),
+            ApiError {
+                status: 429,
+                message: "upstream refused".to_string(),
+                etype: "insufficient_quota".to_string(),
+                code: "rate_limit_exceeded".to_string(),
+            },
+        )];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        assert_eq!(chosen.code, "quota_exhausted", "{chosen:?}");
+    }
+
+    #[test]
+    fn terminal_error_insufficient_quota_still_requires_every_lane_to_qualify() {
+        // The OpenAI-specific code passthrough rides the same all-observed-lanes
+        // gate: one lane carrying it plus one ordinary rate limit is not a shared
+        // verdict, so the head's own code stands.
+        let insufficient = || ApiError {
+            status: 429,
+            message: "You exceeded your current quota.".to_string(),
+            etype: "rate_limit_error".to_string(),
+            code: "INSUFFICIENT_QUOTA".to_string(),
+        };
+        let cases: Vec<Vec<(String, ApiError)>> = vec![
+            vec![
+                ("openai-compatible-beta".to_string(), insufficient()),
+                ("openai-compatible-alpha".to_string(), ApiError::new(429, "slow down")),
+            ],
+            vec![
+                ("openai-compatible-alpha".to_string(), ApiError::new(429, "slow down")),
+                ("openai-compatible-beta".to_string(), insufficient()),
+            ],
+        ];
+        for lanes in cases {
+            let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+            assert_ne!(
+                chosen.code, "insufficient_quota",
+                "a non-qualifying lane must prevent the passthrough: {chosen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_error_gemini_insufficient_quota_keeps_the_gemini_precedence() {
+        // A Gemini 429 is judged on Google's own metric first: an RPM verdict is
+        // an explicit false even when the error also carries this OpenAI code,
+        // and a daily metric is terminal with the generic combo-wide label.
+        let minute = vec![(
+            "gemini".to_string(),
+            ApiError {
+                status: 429,
+                message: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 60".to_string(),
+                etype: "rate_limit_error".to_string(),
+                code: "insufficient_quota".to_string(),
+            },
+        )];
+        let chosen = terminal_error_for_lanes(&minute, None).unwrap();
+        assert_ne!(
+            chosen.code, "insufficient_quota",
+            "an RPM verdict is not the OpenAI insufficient-quota case: {chosen:?}"
+        );
+        assert_eq!(chosen.code, "rate_limit_exceeded", "{chosen:?}");
+        let daily = vec![(
+            "gemini".to_string(),
+            ApiError {
+                status: 429,
+                message: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_per_day, limit: 10".to_string(),
+                etype: "rate_limit_error".to_string(),
+                code: "insufficient_quota".to_string(),
+            },
+        )];
+        let chosen = terminal_error_for_lanes(&daily, None).unwrap();
+        assert_eq!(chosen.code, "quota_exhausted", "the daily verdict owns the label: {chosen:?}");
     }
 
     #[test]
