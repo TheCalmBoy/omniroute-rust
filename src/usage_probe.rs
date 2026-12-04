@@ -429,7 +429,7 @@ mod tests {
                 "total_cash_balance": 0.0,
                 "total_voucher_balance": 5.0
             });
-            let usage = parse_account(&body, &url).expect("account payload");
+            let usage = StepFunProbe::parse_account(&body, &url).expect("account payload");
             assert_eq!(usage.balance, Some(5.0));
             assert_eq!(usage.currency.as_deref(), Some("USD"));
             assert!(usage.error.is_empty());
@@ -448,7 +448,7 @@ mod tests {
             serde_json::json!([]),
         ];
         for body in bodies {
-            let usage = parse_account(&body, url);
+            let usage = StepFunProbe::parse_account(&body, url);
             assert_eq!(usage, None, "body {body}");
         }
     }
