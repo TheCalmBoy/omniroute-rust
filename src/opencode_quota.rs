@@ -61,7 +61,8 @@ pub struct Usage {
     pub fetched_at_ms: u128,
     pub error: String,
     /// Prepaid balance reported by providers that work this way (OpenRouter,
-    /// DeepSeek, Moonshot, SiliconFlow). `None` for windowed subscriptions.
+    /// DeepSeek, Moonshot, SiliconFlow, StepFun). `None` for windowed
+    /// subscriptions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,7 +172,7 @@ pub(crate) fn serial_test_guard() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-fn now_ms() -> u128 {
+pub fn now_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -340,7 +341,9 @@ pub async fn fetch_probe(
             parse_usage(provider, &url, &body).ok_or_else(|| "usage payload carried no window".to_string())
         }
         crate::usage_probe::UsageShape::Balance => {
-            parse_balance(provider, &url, &body).ok_or_else(|| "payload carried no balance".to_string())
+            probe
+                .parse_balance(provider, &url, &body)
+                .ok_or_else(|| "payload carried no balance".to_string())
         }
     }
 }

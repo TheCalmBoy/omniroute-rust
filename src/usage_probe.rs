@@ -46,6 +46,27 @@ pub trait UsageProbe: Send + Sync {
 
     /// URL to GET, given the provider's resolved base URL.
     fn usage_url(&self, base: &str) -> String;
+
+    /// The currency a balance must be reported in, when the endpoint does not
+    /// say (`None` = take it from the payload).
+    ///
+    /// StepFun's accounts API returns no currency field, so the platform host
+    /// decides. Every other balance probe gets it from the payload.
+    fn balance_currency(&self, _url: &str) -> Option<String> {
+        None
+    }
+
+    /// Parse a balance payload. Probes whose endpoint needs its own parser
+    /// (StepFun's account envelope) override this; the default is the shared
+    /// multi-vendor balance parser, stamped with [`Self::balance_currency`].
+    fn parse_balance(&self, provider: &str, url: &str, body: &serde_json::Value) -> Option<crate::opencode_quota::Usage> {
+        crate::opencode_quota::parse_balance(provider, url, body).map(|mut usage| {
+            if let Some(currency) = self.balance_currency(url) {
+                usage.currency = Some(currency);
+            }
+            usage
+        })
+    }
 }
 
 /// The OpenCode subscription tiers.
@@ -166,6 +187,103 @@ impl UsageProbe for SiliconFlowProbe {
     }
 }
 
+/// StepFun: prepaid account balance.
+///
+/// `GET {base}/v1/accounts` answers
+/// `{"object":"account","type":"prepaid","balance":5.0,"total_cash_balance":0.0,
+/// "total_voucher_balance":5.0}` — no currency field, so the platform host
+/// decides: international keys (`api.stepfun.ai`) are USD, China-platform keys
+/// CNY.
+pub struct StepFunProbe;
+
+/// `USD` for the international host, `CNY` for the China platform (the
+/// accounts API itself carries no currency).
+fn infer_currency(url: &str) -> &'static str {
+    let is_international = host_of(url) == Some("api.stepfun.ai");
+    if is_international {
+        "USD"
+    } else {
+        "CNY"
+    }
+}
+
+/// Hostname of an absolute URL (everything between the scheme and the first
+/// path separator, port or `?`), without `std`'s URL crate.
+fn host_of(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let rest = rest.split_once('@').map_or(rest, |(_userinfo, host)| host);
+    let end = rest
+        .find(['/', ':', '?', '#'])
+        .unwrap_or(rest.len());
+    let host = &rest[..end];
+    (!host.is_empty()).then_some(host)
+}
+
+impl StepFunProbe {
+    /// Parse an account payload. `None` when it is not an account response
+    /// with a numeric (or numeric-string) balance — an unexpected vendor page
+    /// must surface as "not fetched" rather than a zero balance.
+    fn parse_account(body: &serde_json::Value, url: &str) -> Option<crate::opencode_quota::Usage> {
+        use serde_json::Value;
+
+        let object = body.as_object()?;
+        if object.get("object").and_then(Value::as_str) != Some("account") {
+            return None;
+        }
+        let balance = match object.get("balance")? {
+            Value::Number(number) => number.as_f64(),
+            Value::String(text) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        }?;
+        Some(crate::opencode_quota::Usage {
+            provider: "stepfun".to_string(),
+            url: url.to_string(),
+            fetched_at_ms: crate::opencode_quota::now_ms(),
+            error: String::new(),
+            balance: Some(balance),
+            currency: Some(infer_currency(url).to_string()),
+            rolling: None,
+            weekly: None,
+            monthly: None,
+        })
+    }
+}
+
+impl UsageProbe for StepFunProbe {
+    fn id(&self) -> &'static str {
+        "stepfun"
+    }
+
+    fn supports(&self, provider: &str) -> bool {
+        provider == "stepfun"
+    }
+
+    fn shape(&self) -> UsageShape {
+        UsageShape::Balance
+    }
+
+    /// The chat base may arrive as `.../v1`, `.../v1/chat/completions`, a bare
+    /// host, or with a trailing slash; all resolve to `{base}/v1/accounts`.
+    fn usage_url(&self, base: &str) -> String {
+        let base = base.trim();
+        let base = base.strip_suffix('/').unwrap_or(base);
+        let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+        if base.ends_with("/v1") {
+            format!("{base}/accounts")
+        } else {
+            format!("{base}/v1/accounts")
+        }
+    }
+
+    fn balance_currency(&self, url: &str) -> Option<String> {
+        Some(infer_currency(url).to_string())
+    }
+
+    fn parse_balance(&self, _provider: &str, url: &str, body: &serde_json::Value) -> Option<crate::opencode_quota::Usage> {
+        Self::parse_account(body, url)
+    }
+}
+
 /// Every probe the gateway knows about.
 ///
 /// Order matters only for grouping; [`probes_do_not_overlap`] keeps each
@@ -177,6 +295,7 @@ pub fn probes() -> &'static [&'static dyn UsageProbe] {
         &DeepSeekProbe,
         &MoonshotProbe,
         &SiliconFlowProbe,
+        &StepFunProbe,
     ];
     PROBES
 }
@@ -252,9 +371,99 @@ mod tests {
         for provider in [
             "opencode", "opencode-zen", "opencode-go", "openrouter", "deepseek",
             "moonshot", "moonshot-cn", "kimi", "siliconflow", "siliconflow-cn",
+            "stepfun",
         ] {
             let hits = probes().iter().filter(|p| p.supports(provider)).count();
             assert_eq!(hits, 1, "{provider} must match exactly one probe, saw {hits}");
+        }
+    }
+
+    /// StepFun reads a prepaid account balance (`GET {base}/v1/accounts`).
+    #[test]
+    fn stepfun_probe_is_a_balance_reporter() {
+        let probe = probe_for("stepfun").expect("stepfun must have a probe");
+        assert_eq!(probe.id(), "stepfun");
+        assert_eq!(probe.shape(), UsageShape::Balance);
+        // The registry stores the chat path as the base; the probe strips it.
+        assert_eq!(
+            probe.usage_url("https://api.stepfun.com/v1/chat/completions"),
+            "https://api.stepfun.com/v1/accounts"
+        );
+    }
+
+    /// The chat base (`.../v1`), the bare host, and a trailing slash all
+    /// resolve to the same accounts endpoint.
+    #[test]
+    fn stepfun_accounts_url_accepts_every_base_form() {
+        let cases = [
+            ("https://api.stepfun.com/v1/chat/completions", "https://api.stepfun.com/v1/accounts"),
+            ("https://api.stepfun.com/v1", "https://api.stepfun.com/v1/accounts"),
+            ("https://api.stepfun.com/v1/", "https://api.stepfun.com/v1/accounts"),
+            ("https://api.stepfun.ai", "https://api.stepfun.ai/v1/accounts"),
+            ("https://api.stepfun.com", "https://api.stepfun.com/v1/accounts"),
+        ];
+        for (base, expected) in cases {
+            let got = StepFunProbe.usage_url(base);
+            assert_eq!(got, expected, "base {base}");
+        }
+    }
+
+    /// The accounts API returns no currency, so it is inferred from the host:
+    /// international (`api.stepfun.ai`) keys are USD, China-platform keys CNY.
+    #[test]
+    fn stepfun_currency_follows_the_platform_host() {
+        assert_eq!(infer_currency("https://api.stepfun.ai/v1/accounts"), "USD");
+        assert_eq!(infer_currency("https://api.stepfun.com/v1/accounts"), "CNY");
+        assert_eq!(infer_currency("https://api.stepfun.com"), "CNY");
+    }
+
+    /// A numeric balance (f64 or string) is reported as money left.
+    #[test]
+    fn stepfun_account_payload_yields_a_balance() {
+        let url = "https://api.stepfun.ai/v1/accounts";
+        for balance in [serde_json::json!(5.0), serde_json::json!("5.00")] {
+            let body = serde_json::json!({
+                "object": "account",
+                "type": "prepaid",
+                "balance": balance,
+                "total_cash_balance": 0.0,
+                "total_voucher_balance": 5.0
+            });
+            let usage = parse_account(&body, &url).expect("account payload");
+            assert_eq!(usage.balance, Some(5.0));
+            assert_eq!(usage.currency.as_deref(), Some("USD"));
+            assert!(usage.error.is_empty());
+        }
+    }
+
+    /// A response that is not an account payload (HTML error, schema change,
+    /// missing balance) must surface as "not fetched", never as a zero balance.
+    #[test]
+    fn stepfun_non_account_payload_is_an_error() {
+        let url = "https://api.stepfun.com/v1/accounts";
+        let bodies = [
+            serde_json::json!({"object": "account"}),
+            serde_json::json!({"object": "account", "balance": "soon"}),
+            serde_json::json!({"balance": 5.0}),
+            serde_json::json!([]),
+        ];
+        for body in bodies {
+            let usage = parse_account(&body, url);
+            assert_eq!(usage, None, "body {body}");
+        }
+    }
+
+    /// Only StepFun infers a currency from the URL; the other balance probes
+    /// keep whatever the payload says.
+    #[test]
+    fn only_stepfun_carries_a_url_inferred_currency() {
+        for probe in probes() {
+            let inferred = probe.balance_currency("https://api.stepfun.ai/v1/accounts");
+            if probe.id() == "stepfun" {
+                assert_eq!(inferred.as_deref(), Some("USD"));
+            } else {
+                assert_eq!(inferred, None, "{} must not infer a currency", probe.id());
+            }
         }
     }
 

@@ -135,6 +135,8 @@ and `POST /v1/model-catalog/refresh` (force a refresh now).
 | 400 handling | param-validation 400 = user-fixable: return immediately, no provider penalty | ✅ same semantics |
 | Rate-limit queue | requests queue and wait up to `maxWaitMs` before the dispatch fails | ✅ same semantics (`RATE_LIMIT_MAX_WAIT_MS`) |
 | Quota preflight | per-provider quota fetchers | ❌ approximated with in-memory counters (`/v1/quotas`) |
+| Credential-scoped usage probes | `open-sse/services/usage/*`: OpenCode windows, OpenRouter credits, DeepSeek / Moonshot / SiliconFlow balances | ✅ `UsageProbe` trait (`usage_probe.rs`) — one probe per family, readings grouped per credential fingerprint; balance payloads that yield no number surface as "not fetched", never `0` |
+| StepFun account balance | `open-sse/services/usage/stepfun.ts`: `GET {base}/v1/accounts` (Bearer), prepaid/postpaid `balance`; no currency field, so `api.stepfun.ai` → USD else CNY; base accepts `.../v1`, `.../v1/chat/completions`, or a bare host | ✅ `StepFunProbe` (`usage_probe.rs`): same URL resolution, numeric/numeric-string balance parsed from the `object: "account"` envelope, regional currency from the configured connection base URL; a non-account payload (HTML error, schema change, missing/non-numeric balance) is an error, not a zero balance |
 
 ## 4. Circuit breaking / cooldowns / backoff
 
