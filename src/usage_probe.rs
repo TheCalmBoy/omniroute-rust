@@ -449,7 +449,7 @@ mod tests {
         ];
         for body in bodies {
             let usage = StepFunProbe::parse_account(&body, url);
-            assert_eq!(usage, None, "body {body}");
+            assert!(usage.is_none(), "body {body}");
         }
     }
 
