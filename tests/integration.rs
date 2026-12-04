@@ -76,6 +76,24 @@ async fn alpha_chat() -> axum::response::Response {
         .into_response()
 }
 
+/// A custom upstream's 400-shaped rate-limit response (parity with the TS gateway).
+async fn rate_limit_400_chat(
+    axum::extract::State(seen): axum::extract::State<Seen>,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::response::Response {
+    *seen.lock().unwrap() = Some(body);
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        axum::Json(json!({
+            "error": {
+                "message": "high frequency rate limit exceeded",
+                "type": "rate_limit_error"
+            }
+        })),
+    )
+        .into_response()
+}
+
 /// Gemini native mock: `{base}/models/{m}:generateContent`.
 async fn gemini_generate(
     axum::extract::Path(m): axum::extract::Path<String>,
@@ -250,6 +268,7 @@ async fn batches_get(
 fn mock_router(seen: Seen) -> Router {
     Router::new()
         .route("/alpha/v1/chat/completions", post(alpha_chat))
+        .route("/rate-limit/v1/chat/completions", post(rate_limit_400_chat))
         .route("/beta/v1/chat/completions", post(openai_chat))
         .route("/sync/v1/models", get(sync_models_list))
         .route("/bgsync/v1/models", get(bg_sync_models_list))
@@ -2803,6 +2822,56 @@ async fn failover_on_500() {
     assert!(ALPHA_HITS.load(Ordering::SeqCst) >= 1, "alpha was never hit");
     let last = seen.lock().unwrap().clone().unwrap();
     assert_eq!(last["model"], "m");
+}
+
+/// A 400 with rate-limit wording cools only the managed connection that received it.
+#[tokio::test]
+async fn nonstandard_400_rate_limit_text_cools_only_managed_connection() {
+    let (mock_base, seen) = spawn_mock().await;
+    let provider = "openai-compatible-alpha";
+    let model = "mock-model";
+    let circuit_key = format!("{provider}#conn-rate-limit-400");
+    let combo = ComboConfig {
+        name: "rate-limit-400".into(),
+        strategy: Some("priority".into()),
+        providers: vec![format!("{provider}/{model}")],
+        models: vec![],
+    };
+    let mut state = AppState::new(test_config(&mock_base, vec![combo]));
+    state.refresh_account_pool(
+        provider,
+        vec![omniroute_rust::state::AccountCredential {
+            connection_id: "conn-rate-limit-400".into(),
+            name: "rate limit test account".into(),
+            api_key: Some("k-rate-limit-test".into()),
+            base_url: Some(format!("{mock_base}/rate-limit/v1")),
+            api_type: None,
+            proxy_url: None,
+        }],
+    );
+    let state = Arc::new(state);
+    let gw = spawn_gateway(Arc::clone(&state)).await;
+
+    let response = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({"model": "rate-limit-400", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let _body = response.text().await.unwrap();
+    assert!(seen.lock().unwrap().is_some(), "the mock upstream must receive the request");
+    assert!(
+        state
+            .circuits
+            .account_model_cooldown_remaining_ms(provider, model, &circuit_key)
+            > 0,
+        "rate-limit text in a 400 must cool its managed connection"
+    );
+    assert_eq!(
+        state.circuits.cooldown_remaining_ms(provider),
+        0,
+        "a connection-level rate limit must not cool every provider account"
+    );
 }
 
 /// A single failing candidate must not permanently delete its provider from the
