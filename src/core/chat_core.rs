@@ -5,7 +5,7 @@
 //! (JSON or streaming SSE) → on failure classify + cooldown + next candidate.
 //! Bounded by MAX_GLOBAL_ATTEMPTS and COMBO_LOOP_SAFETY_TIMEOUT_MS.
 
-use crate::errors::{ApiError, FailureKind};
+use crate::errors::{has_terminal_quota_text, ApiError, FailureKind};
 use crate::format::Format;
 use crate::registry::{Format as ProvFormat, RegistryEntry};
 use crate::router::combo::{self, MAX_GLOBAL_ATTEMPTS};
@@ -1016,8 +1016,19 @@ fn error_meaning(e: &ApiError) -> u8 {
     }
 }
 
-/// Pick the terminal error for a failed combo, knowing **which lane** each
-/// failure came from.
+/// Decide whether one observed lane is a terminal quota exhaustion.
+///
+/// Parity with `isQuotaExhaustionFailure` in
+/// `open-sse/services/combo/quotaExhaustion.ts`, restricted to the parts this
+/// slice ports: the status gate and the *text* phrase fallback. The status
+/// gate admits 402, 429, and 403 only - every other status can never imply
+/// quota exhaustion.
+///
+/// Gemini's own metric is authoritative and is consulted first: a
+/// minute-scale metric (RPM/TPM) is an explicit *false* verdict, so a body
+/// that still repeats a durable phrase stays a rate limit; the daily metric
+/// (RPD) is a *true* verdict; an unrecognized metric falls through to the
+/// text check.
 ///
 /// The chain is ordered by preference, so the head lane's verdict is the
 /// representative one. A quota exhaustion reported by a *different* lane is
@@ -1028,6 +1039,7 @@ fn error_meaning(e: &ApiError) -> u8 {
 ///
 /// This keeps `terminal_error`'s same-lane ranking intact and adds the
 /// cross-lane discrimination the operator needs.
+///
 /// Gemini's 429 bodies are identical for RPD, RPM and TPM, so the metric in
 /// Google's own identifier is the only authoritative signal (parity with
 /// `classifyGeminiQuotaMetricFromText` in `geminiRateLimitTracker.ts`).
@@ -1074,6 +1086,18 @@ fn terminal_error_for_lanes(lanes: &[(String, ApiError)], last: Option<ApiError>
     let Some((head_provider, head)) = lanes.first() else {
         return last;
     };
+    // A terminal-quota TEXT verdict (parity with `hasTerminalQuotaText`)
+    // requires *every* observed lane to agree: one lane merely rate-limited
+    // while a sibling burned its account is not proof that the whole combo is
+    // out of credit, so mixed lanes keep their previous verdict.
+    if lanes
+        .iter()
+        .all(|(provider, e)| terminal_quota_lane_verdict(provider, e))
+    {
+        let mut terminal = head.clone();
+        terminal.code = "quota_exhausted".to_string();
+        return Some(terminal);
+    }
     let quota_class = |e: &ApiError| matches!(e.status, 402 | 403 | 429 | 401);
     // A head that failed with bad credentials may still yield to a sibling
     // lane reporting an exhausted account (see below), so it is handled
@@ -4654,6 +4678,149 @@ mod tests {
         let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
         assert_eq!(chosen.status, 429);
         assert!(chosen.message.contains("quota"));
+    }
+
+    #[test]
+    fn terminal_error_marks_a_terminal_quota_text_as_quota_exhausted() {
+        // Parity with `hasTerminalQuotaText`: the phrase is only labeled
+        // `quota_exhausted` when it appears in the message of every observed
+        // lane, because one lane's spent account is not a shared verdict.
+        let cases = [
+            "billing hard limit reached",
+            "credits exhausted",
+            "subscription quota exhausted",
+        ];
+        for phrase in cases {
+            let lanes = vec![(
+                "opencode-go".to_string(),
+                ApiError::new(429, format!("{phrase}. The account cannot recover today.")),
+            )];
+            let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+            assert_eq!(chosen.status, 429, "phrase: {phrase:?}");
+            assert_eq!(chosen.code, "quota_exhausted", "phrase: {phrase:?}");
+            assert!(chosen.message.contains(phrase), "phrase: {phrase:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_error_keeps_other_statuses_with_quota_text() {
+        // The phrase is gated on 402/429/403; a 401 that merely mentions the
+        // words (or a 502 relay of it) keeps its own classification.
+        for status in [401, 500, 502] {
+            let lanes = vec![("opencode-go".to_string(), ApiError::new(status, "credits exhausted"))];
+            let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+            assert_ne!(
+                chosen.code, "quota_exhausted",
+                "status {status} must keep its existing code"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_error_keeps_rate_limit_wording_unchanged() {
+        // "quota exhausted" on its own is a per-window limit, not the durable
+        // phrase list; reclassifying it would retry a transient window forever.
+        let lanes = vec![(
+            "opencode-go".to_string(),
+            ApiError::new(429, "Your token-plan 1-month quota has been exhausted."),
+        )];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        assert_eq!(chosen.status, 429);
+        assert_eq!(chosen.code, "rate_limit_exceeded");
+    }
+
+    #[test]
+    fn terminal_error_keeps_partial_terminal_quota_text() {
+        // `all()` must hold: one lane out of credit plus one lane merely
+        // rate-limited is not a combo-wide quota verdict.
+        let lanes = vec![
+            (
+                "opencode-go".to_string(),
+                ApiError::new(429, "billing hard limit reached"),
+            ),
+            ("qwen-cloud-token-plan".to_string(), ApiError::new(429, "slow down")),
+        ];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        assert_eq!(chosen.status, 429);
+        assert_eq!(
+            chosen.code, "rate_limit_exceeded",
+            "one non-quota lane must prevent the all-failures verdict: {chosen:?}"
+        );
+        assert!(!chosen.message.contains("billing hard limit"));
+    }
+
+    #[test]
+    fn terminal_error_keeps_mixed_lanes_without_terminal_text() {
+        // Same provider status but no durable phrase: the shared-lane quota
+        // rule keeps the head's rate-limit verdict. A 403 whose body merely
+        // says "quota exceeded" is not terminal wording.
+        let lanes = vec![
+            ("opencode-go".to_string(), ApiError::new(502, "boom")),
+            (
+                "opencode-go".to_string(),
+                ApiError::new(403, "quota exceeded"),
+            ),
+        ];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        assert_eq!(chosen.status, 403);
+        assert_eq!(chosen.code, "insufficient_quota");
+    }
+
+    #[test]
+    fn terminal_error_keeps_status_and_type_for_terminal_text() {
+        // Only the code changes; the upstream status, message, and error type
+        // stay exactly as rendered.
+        let lanes = vec![(
+            "opencode-go".to_string(),
+            ApiError::new(403, "Subscription quota exhausted"),
+        )];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        assert_eq!(chosen.status, 403);
+        assert_eq!(chosen.etype, "insufficient_quota");
+        assert_eq!(chosen.code, "quota_exhausted");
+        assert_eq!(chosen.message, "Subscription quota exhausted");
+    }
+
+    #[test]
+    fn terminal_error_gemini_metric_precedes_terminal_quota_text() {
+        // Gemini RPM/TPM is an explicit false verdict: a body that both names
+        // a minute-scale metric and repeats a terminal phrase stays a rate
+        // limit (parity with the `geminiQuotaVerdict` early return).
+        let lanes = vec![(
+            "gemini".to_string(),
+            ApiError::new(
+                429,
+                "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, billing hard limit reached",
+            ),
+        )];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        assert_eq!(chosen.status, 429);
+        assert_eq!(chosen.code, "rate_limit_exceeded");
+        let tpm = vec![(
+            "gemini".to_string(),
+            ApiError::new(
+                429,
+                "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, credits exhausted",
+            ),
+        )];
+        let chosen = terminal_error_for_lanes(&tpm, None).unwrap();
+        assert_eq!(chosen.code, "rate_limit_exceeded", "tpm: {chosen:?}");
+    }
+
+    #[test]
+    fn terminal_error_gemini_daily_metric_precedes_terminal_quota_text() {
+        // The daily verdict still owns the labeling when it wins; the text
+        // fallback must not downgrade the already-set `quota_exhausted` code.
+        let lanes = vec![(
+            "gemini".to_string(),
+            ApiError::new(
+                429,
+                "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_per_day, credits exhausted",
+            ),
+        )];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        assert_eq!(chosen.code, "quota_exhausted");
+        assert_eq!(chosen.status, 429);
     }
 
     #[test]

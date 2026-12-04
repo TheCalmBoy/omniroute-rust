@@ -264,6 +264,58 @@ impl FailureKind {
     }
 }
 
+/// Word-bounded phrases that mean the account's quota is *durably* spent rather
+/// than a transient per-minute window (parity with `hasTerminalQuotaText` in
+/// `open-sse/services/combo/quotaExhaustion.ts`).
+///
+/// This is a phrase list, not a keyword denylist: a value such as
+/// "quota exhausted" (as in `your token-plan quota has been exhausted`) is a
+/// rate-limit verdict, because only these three phrasings - and the case
+/// variants of them - prove the account cannot recover on the same window.
+const TERMINAL_QUOTA_PHRASES: [&str; 4] = [
+    "billing hard limit reached",
+    "credit exhausted",
+    "credits exhausted",
+    "subscription quota exhausted",
+];
+
+/// JavaScript `\b` word boundaries, which use `[A-Za-z0-9_]` and treat every
+/// non-ASCII byte as non-word. Accepting punctuation - parentheses, quotes,
+/// hyphens - as a boundary is part of that contract and intentional.
+fn is_javascript_word_byte(byte: Option<u8>) -> bool {
+    byte.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn contains_word_bounded(haystack: &str, phrase: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut search_from = 0;
+    while let Some(offset) = haystack[search_from..].find(phrase) {
+        let begin = search_from + offset;
+        let end = begin + phrase.len();
+        let preceded_by_boundary = begin == 0 || !is_javascript_word_byte(bytes[begin - 1]);
+        let followed_by_boundary =
+            end == haystack.len() || !is_javascript_word_byte(bytes.get(end).copied());
+        if preceded_by_boundary && followed_by_boundary {
+            return true;
+        }
+        // Advance one byte, not the whole phrase: the boundary check rejected
+        // only this occurrence, and a later occurrence of the same letters
+        // must still be found.
+        search_from = begin + 1;
+    }
+    false
+}
+
+/// Whether the rendered error text names a terminal, account-level quota
+/// exhaustion. Only the text form is considered; structured error codes are
+/// classified separately (and are intentionally not ported here).
+pub fn has_terminal_quota_text(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    TERMINAL_QUOTA_PHRASES
+        .iter()
+        .any(|phrase| contains_word_bounded(&lower, phrase))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +328,78 @@ mod tests {
         assert_eq!(error_type_for(403).1, "insufficient_quota");
         assert_eq!(error_type_for(503).1, "service_unavailable");
         assert_eq!(error_type_for(404).1, "model_not_found");
+    }
+
+    #[test]
+    fn terminal_quota_text_matches_every_phrase_and_case() {
+        let cases = [
+            ("billing hard limit reached", "billing hard limit reached"),
+            ("Billing Hard Limit Reached", "billing hard limit reached"),
+            ("BILLING_HARD_LIMIT_REACHED", "BILLING_HARD_LIMIT_REACHED"),
+            ("Credit exhausted", "credit exhausted"),
+            ("CREDIT EXHAUSTED", "credit exhausted"),
+            ("credits exhausted", "credits exhausted"),
+            ("CREDITS EXHAUSTED", "credits exhausted"),
+            ("subscription quota exhausted", "subscription quota exhausted"),
+            ("Subscription quota exhausted.", "subscription quota exhausted"),
+            ("upstream: credits exhausted, top up your account", "credits exhausted"),
+        ];
+        for (text, phrase) in cases {
+            assert!(
+                has_terminal_quota_text(text),
+                "expected a terminal-quota match for {phrase:?} in {text:?}"
+            );
+            assert!(
+                has_terminal_quota_text(&text.to_uppercase()),
+                "expected the uppercase spelling of {phrase:?} to match"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_quota_text_requires_word_boundaries() {
+        // Adjacent word characters form one identifier, so the inner `\b` in
+        // JavaScript's regex rejects these even though the letters line up.
+        for text in [
+            "mycredits exhausted",
+            "credits exhaustedly",
+            "subscription_quota exhausted",
+            "credit_exhausted",
+        ] {
+            assert!(
+                !has_terminal_quota_text(text),
+                "expected no match inside {text:?}"
+            );
+        }
+        // Punctuation still separates words in JavaScript regexes.
+        for text in [
+            "(credits exhausted)",
+            "\"credits exhausted\"",
+            "credit exhausted - top up",
+        ] {
+            assert!(has_terminal_quota_text(text), "expected a match in {text:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_quota_text_does_not_match_near_misses() {
+        // Ordinary per-window rate limits must keep their existing verdict;
+        // only the three durable phrasings may be re-labeled.
+        for text in [
+            "quota exhausted",
+            "Your token-plan 1-month quota has been exhausted.",
+            "Rate limit exceeded, please retry later.",
+            "429 Too Many Requests",
+            "insufficient_quota",
+            "credit limit nearly reached",
+            "subscription quota nearly exhausted",
+            "the subscription's quota is exhausted",
+        ] {
+            assert!(
+                !has_terminal_quota_text(text),
+                "expected no terminal-quota match for {text:?}"
+            );
+        }
     }
 
     #[test]
