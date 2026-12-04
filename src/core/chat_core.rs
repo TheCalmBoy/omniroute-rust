@@ -4745,7 +4745,7 @@ mod tests {
             chosen.code, "rate_limit_exceeded",
             "one non-quota lane must prevent the all-failures verdict: {chosen:?}"
         );
-        assert!(!chosen.message.contains("billing hard limit"));
+        assert_eq!(chosen.message, "billing hard limit reached");
     }
 
     #[test]
