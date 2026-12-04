@@ -301,20 +301,7 @@ fn is_nonstandard_400_rate_limit_text(message: &str) -> bool {
     let has_bad_function_name = (text.contains("function") || text.contains("tool_call"))
         && text.contains("name")
         && ["blank", "empty", "missing"].iter().any(|pattern| text.contains(pattern));
-    let has_invalid_parameter = text.contains("max_tokens")
-        && ["illegal", "must be", "range"].iter().any(|pattern| text.contains(pattern))
-        || text.contains("parameter is illegal")
-        || text.contains("is illegal") && text.contains("range")
-        || ["extra input", "additional input", "extra field", "additional field"]
-            .iter()
-            .any(|pattern| text.contains(pattern))
-            && ["not permitted", "not allowed"].iter().any(|pattern| text.contains(pattern))
-        || ["unknown", "unrecognized", "unexpected", "invalid"]
-            .iter()
-            .any(|pattern| text.contains(pattern))
-            && ["field", "property", "parameter", "input"]
-                .iter()
-                .any(|pattern| text.contains(pattern));
+    let has_invalid_parameter = has_parameter_validation_text(&text);
     let has_bad_credential = ["invalid api key", "expired api key", "authentication failed"]
         .iter()
         .any(|pattern| text.contains(pattern));
@@ -344,6 +331,79 @@ fn is_nonstandard_400_rate_limit_text(message: &str) -> bool {
         || contains_optional_separator(&text, "rate", "limit")
         || text.contains("频繁")
         || text.contains("频率")
+}
+
+/// Match the source pattern `left.*right` on one line: JavaScript's `.` does
+/// not cross a line break, so `right` must occur before the next newline.
+fn contains_ordered_on_line(text: &str, left: &str, right: &str) -> bool {
+    text.match_indices(left).any(|(index, matched)| {
+        let suffix = &text[index + matched.len()..];
+        let line_end = suffix.find(|c| c == '\n' || c == '\r').unwrap_or(suffix.len());
+        suffix[..line_end].contains(right)
+    })
+}
+
+/// Match the source pattern `\b<qualifier>\s+<noun>\b` for one qualifier.
+fn contains_qualifier_noun(text: &str, qualifier: &str, nouns: &[&str]) -> bool {
+    text.match_indices(qualifier).any(|(index, matched)| {
+        if index > 0 && is_javascript_word_byte(text.as_bytes().get(index - 1).copied()) {
+            return false;
+        }
+        let rest = &text[index + matched.len()..];
+        let trimmed = rest.trim_start_matches(char::is_whitespace);
+        if trimmed.len() == rest.len() {
+            return false;
+        }
+        nouns.iter().any(|noun| {
+            trimmed
+                .strip_prefix(noun)
+                .is_some_and(|after| !is_javascript_word_byte(after.as_bytes().first().copied()))
+        })
+    })
+}
+
+/// Match the source pattern for `extra`/`additional` inputs, properties, or
+/// fields followed by `not permitted`/`not allowed`.
+fn contains_extra_rejection(text: &str) -> bool {
+    const NOUNS: [&str; 6] = ["input", "inputs", "property", "properties", "field", "fields"];
+    ["extra", "additional"].iter().any(|qualifier| {
+        text.match_indices(qualifier).any(|(index, matched)| {
+            if index > 0 && is_javascript_word_byte(text.as_bytes().get(index - 1).copied()) {
+                return false;
+            }
+            let rest = &text[index + matched.len()..];
+            let trimmed = rest.trim_start_matches(char::is_whitespace);
+            if trimmed.len() == rest.len() {
+                return false;
+            }
+            NOUNS.iter().any(|noun| {
+                let Some(after) = trimmed.strip_prefix(noun) else { return false };
+                if is_javascript_word_byte(after.as_bytes().first().copied()) {
+                    return false;
+                }
+                let line_end = after.find(|c| c == '\n' || c == '\r').unwrap_or(after.len());
+                let tail = &after[..line_end];
+                tail.contains("not permitted") || tail.contains("not allowed")
+            })
+        })
+    })
+}
+
+/// Parameter-validation wording that must keep a 400 out of the rate-limit
+/// class (parity with `PARAM_VALIDATION_PATTERNS` in `accountFallback.ts`).
+fn has_parameter_validation_text(text: &str) -> bool {
+    const FIELD_NOUNS: [&str; 8] = [
+        "field", "fields", "property", "properties", "parameter", "parameters", "input", "inputs",
+    ];
+    contains_ordered_on_line(text, "max_tokens", "illegal")
+        || contains_ordered_on_line(text, "max_tokens", "must be")
+        || contains_ordered_on_line(text, "max_tokens", "range")
+        || text.contains("parameter is illegal")
+        || contains_ordered_on_line(text, "is illegal", "range")
+        || contains_extra_rejection(text)
+        || ["unknown", "unrecognized", "unexpected", "invalid"]
+            .iter()
+            .any(|qualifier| contains_qualifier_noun(text, qualifier, &FIELD_NOUNS))
 }
 
 /// Match the source pattern `left.?right` without bringing a regex dependency into routing.
@@ -491,6 +551,18 @@ mod tests {
         assert_eq!(
             FailureKind::from_status_and_message(503, "rate limit"),
             FailureKind::Server
+        );
+    }
+
+    #[test]
+    fn parameter_validation_exclusions_require_a_field_noun() {
+        assert_eq!(
+            FailureKind::from_status_and_message(400, "unknown rate-limit header field"),
+            FailureKind::RateLimit
+        );
+        assert_eq!(
+            FailureKind::from_status_and_message(400, "unknown field: too many requests"),
+            FailureKind::Client
         );
     }
 
