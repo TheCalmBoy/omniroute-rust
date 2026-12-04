@@ -335,7 +335,7 @@ mod tests {
         let cases = [
             ("billing hard limit reached", "billing hard limit reached"),
             ("Billing Hard Limit Reached", "billing hard limit reached"),
-            ("BILLING_HARD_LIMIT_REACHED", "BILLING_HARD_LIMIT_REACHED"),
+            ("BILLING HARD LIMIT REACHED", "billing hard limit reached"),
             ("Credit exhausted", "credit exhausted"),
             ("CREDIT EXHAUSTED", "credit exhausted"),
             ("credits exhausted", "credits exhausted"),
@@ -391,6 +391,7 @@ mod tests {
             "Rate limit exceeded, please retry later.",
             "429 Too Many Requests",
             "insufficient_quota",
+            "billing_hard_limit_reached",
             "credit limit nearly reached",
             "subscription quota nearly exhausted",
             "the subscription's quota is exhausted",
