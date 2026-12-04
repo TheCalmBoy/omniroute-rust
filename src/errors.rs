@@ -342,8 +342,8 @@ fn is_nonstandard_400_rate_limit_text(message: &str) -> bool {
         || text.contains("non-compliant")
         || text.contains("too many requests")
         || contains_optional_separator(&text, "rate", "limit")
-        || text.contains('频繁')
-        || text.contains('频率')
+        || text.contains("频繁")
+        || text.contains("频率")
 }
 
 /// Match the source pattern `left.?right` without bringing a regex dependency into routing.
