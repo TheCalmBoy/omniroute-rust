@@ -307,9 +307,40 @@ fn contains_word_bounded(haystack: &str, phrase: &str) -> bool {
     false
 }
 
+/// Structured error codes/types that prove an account's quota is *durably*
+/// spent (parity with `TERMINAL_QUOTA_CODES` in
+/// `open-sse/services/combo/quotaExhaustion.ts`).
+///
+/// Matched case-insensitively against either the upstream
+/// `structuredError.code` (our `ApiError.code`) or `structuredError.type` (our
+/// `ApiError.etype`), and only after the 402/429/403 status gate. Note that
+/// `insufficient_quota` and `quota_exhausted` are the codes a bare 403/429
+/// already carries, so an upstream that merely relays our own taxonomy is
+/// terminal too - which is the point.
+const TERMINAL_QUOTA_CODES: [&str; 5] = [
+    "billing_hard_limit_reached",
+    "credits_exhausted",
+    "insufficient_quota",
+    "quota_exhausted",
+    "authz_insufficient_balance",
+];
+
+/// Whether the structured error code or type names a terminal, account-level
+/// quota exhaustion. Case-insensitive, and either field qualifies - the
+/// upstream may put the verdict in `code` or in `type`.
+///
+/// Structured codes are classified separately from the rendered *text* (see
+/// `has_terminal_quota_text`); the combo lane verdict consults both.
+pub fn has_terminal_quota_code(code: &str, etype: &str) -> bool {
+    let (code, etype) = (code.to_lowercase(), etype.to_lowercase());
+    TERMINAL_QUOTA_CODES
+        .iter()
+        .any(|candidate| *candidate == code.as_str() || *candidate == etype.as_str())
+}
+
 /// Whether the rendered error text names a terminal, account-level quota
 /// exhaustion. Only the text form is considered; structured error codes are
-/// classified separately (and are intentionally not ported here).
+/// classified separately by `has_terminal_quota_code`.
 pub fn has_terminal_quota_text(message: &str) -> bool {
     let lower = message.to_lowercase();
     TERMINAL_QUOTA_PHRASES
@@ -400,6 +431,64 @@ mod tests {
             assert!(
                 !has_terminal_quota_text(text),
                 "expected no terminal-quota match for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_quota_code_matches_every_code_through_both_fields_and_case() {
+        let cases = [
+            "billing_hard_limit_reached",
+            "credits_exhausted",
+            "insufficient_quota",
+            "quota_exhausted",
+            "authz_insufficient_balance",
+        ];
+        for code in cases {
+            // Through `code`...
+            assert!(
+                has_terminal_quota_code(code, ""),
+                "expected {code:?} to be terminal via the code field"
+            );
+            // ...through `type`...
+            assert!(
+                has_terminal_quota_code("", code),
+                "expected {code:?} to be terminal via the type field"
+            );
+            // ...and case-insensitively either way.
+            assert!(
+                has_terminal_quota_code(&code.to_uppercase(), ""),
+                "expected the uppercase spelling of {code:?} to match"
+            );
+            assert!(
+                has_terminal_quota_code("", &code.to_uppercase()),
+                "expected the uppercase type spelling of {code:?} to match"
+            );
+            assert!(
+                has_terminal_quota_code(&code.to_ascii_uppercase(), &code.to_ascii_uppercase()),
+                "expected both fields set to {code:?} to match"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_quota_code_rejects_unstructured_and_near_miss_values() {
+        // A structured code only counts when it is exactly one of the five:
+        // a free-text body that merely *mentions* a durable phrase is the
+        // text fallback's job, not this matcher's.
+        for (code, etype) in [
+            ("", ""),
+            ("rate_limit_exceeded", "rate_limit_error"),
+            ("invalid_api_key", "authentication_error"),
+            ("model_not_allowed", "permission_error"),
+            ("free_lane_unavailable", "service_unavailable"),
+            ("insufficient_quota_exceeded", "quota_exhausted_now"),
+            ("credits_exhaustedly", "billing_hard_limit_reached_x"),
+            ("Billing Hard Limit Reached", "unknown"),
+        ] {
+            assert!(
+                !has_terminal_quota_code(code, etype),
+                "expected ({code:?}, {etype:?}) not to be a terminal quota code"
             );
         }
     }

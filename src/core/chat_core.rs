@@ -5,7 +5,7 @@
 //! (JSON or streaming SSE) → on failure classify + cooldown + next candidate.
 //! Bounded by MAX_GLOBAL_ATTEMPTS and COMBO_LOOP_SAFETY_TIMEOUT_MS.
 
-use crate::errors::{has_terminal_quota_text, ApiError, FailureKind};
+use crate::errors::{has_terminal_quota_code, has_terminal_quota_text, ApiError, FailureKind};
 use crate::format::Format;
 use crate::registry::{Format as ProvFormat, RegistryEntry};
 use crate::router::combo::{self, MAX_GLOBAL_ATTEMPTS};
@@ -1067,7 +1067,8 @@ fn gemini_quota_metric_is_daily(error: &ApiError) -> Option<bool> {
 }
 
 /// Apply the TypeScript classifier's status and Gemini-metric precedence before
-/// its terminal-quota text fallback.
+/// its terminal-quota fallbacks: the structured `code`/`type` first, the
+/// rendered *text* second.
 fn terminal_quota_lane_verdict(provider: &str, error: &ApiError) -> bool {
     if !matches!(error.status, 402 | 429 | 403) {
         return false;
@@ -1079,7 +1080,7 @@ fn terminal_quota_lane_verdict(provider: &str, error: &ApiError) -> bool {
             None => {}
         }
     }
-    has_terminal_quota_text(&error.message)
+    has_terminal_quota_text(&error.message) || has_terminal_quota_code(&error.code, &error.etype)
 }
 
 /// A combo-wide terminal-quota verdict keeps the selected error's status,
@@ -4713,6 +4714,195 @@ mod tests {
                 "status {status} must keep its existing code"
             );
         }
+    }
+
+    #[test]
+    fn terminal_error_marks_a_terminal_quota_code_as_quota_exhausted() {
+        // Parity with `TERMINAL_QUOTA_CODES`: a structured code is terminal
+        // through either field, and a combo-wide verdict keeps the selected
+        // lane's status, message, and type while only the code is relabeled.
+        let codes = [
+            "billing_hard_limit_reached",
+            "credits_exhausted",
+            "insufficient_quota",
+            "quota_exhausted",
+            "authz_insufficient_balance",
+        ];
+        for code in codes {
+            for (code_field, type_field, via) in [
+                // The verdict in the structured `code` field only.
+                (code, "rate_limit_error", "the code field"),
+                // The verdict in the structured `type` field only.
+                ("rate_limit_exceeded", code, "the type field"),
+            ] {
+                let lanes = vec![(
+                    "opencode-go".to_string(),
+                    ApiError {
+                        status: 429,
+                        message: "upstream refused".to_string(),
+                        etype: type_field.to_string(),
+                        code: code_field.to_string(),
+                    },
+                )];
+                let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+                assert_eq!(chosen.status, 429, "{code:?} via {via}");
+                assert_eq!(chosen.code, "quota_exhausted", "{code:?} via {via}");
+                // Only `code` is relabeled: the selected lane's status,
+                // message, and upstream type are untouched.
+                assert_eq!(chosen.message, "upstream refused", "{code:?} via {via}");
+                assert_eq!(chosen.etype, type_field, "{code:?} via {via}");
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_error_matches_a_terminal_code_case_insensitively() {
+        // The upstream may spell a code in any case; the comparison is
+        // case-insensitive through both the code and the type field.
+        for (code, etype) in [
+            ("CREDITS_EXHAUSTED", "rate_limit_error"),
+            ("Quota_Exhausted", "unknown"),
+            ("unknown", "AUTHZ_INSUFFICIENT_BALANCE"),
+            ("Billing_Hard_Limit_Reached", ""),
+        ] {
+            let lanes = vec![(
+                "opencode-go".to_string(),
+                ApiError {
+                    status: 403,
+                    message: "upstream refused".to_string(),
+                    etype: etype.to_string(),
+                    code: code.to_string(),
+                },
+            )];
+            let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+            assert_eq!(
+                chosen.code, "quota_exhausted",
+                "({code:?}, {etype:?}) must be terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_error_keeps_other_statuses_with_a_terminal_code() {
+        // A structured code is gated on 402/429/403, exactly like the text
+        // fallback: a 401 that reports it is a bad key, a 500 is a server
+        // error - neither is the combo's quota verdict.
+        for status in [401, 500, 502] {
+            let lanes = vec![(
+                "opencode-go".to_string(),
+                ApiError {
+                    status,
+                    message: "upstream refused".to_string(),
+                    etype: "insufficient_quota".to_string(),
+                    code: "credits_exhausted".to_string(),
+                },
+            )];
+            let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+            assert_ne!(
+                chosen.code, "quota_exhausted",
+                "status {status} must keep its existing code"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_error_requires_every_lane_to_carry_a_terminal_code() {
+        // `all()` must hold across the structured-code slice too: one lane
+        // out of quota plus one lane merely rate-limited is not a shared
+        // verdict, and the head lane's own error stays the representative one.
+        let terminal = || ApiError {
+            status: 429,
+            message: "upstream refused".to_string(),
+            etype: "insufficient_quota".to_string(),
+            code: "credits_exhausted".to_string(),
+        };
+        let cases: Vec<Vec<(String, ApiError)>> = vec![
+            vec![
+                ("opencode-go".to_string(), terminal()),
+                ("qwen-cloud-token-plan".to_string(), ApiError::new(429, "slow down")),
+            ],
+            vec![
+                ("opencode-go".to_string(), ApiError::new(429, "slow down")),
+                ("qwen-cloud-token-plan".to_string(), terminal()),
+            ],
+        ];
+        for lanes in cases {
+            let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+            assert_ne!(
+                chosen.code, "quota_exhausted",
+                "a non-terminal lane must prevent the combo-wide verdict: {chosen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_error_marks_a_gemini_code_lane_terminal_without_text() {
+        // A recognized terminal code alone is enough on a Gemini 429: no
+        // durable phrase, no Google metric. Status, message, and the upstream
+        // type stand; only the code is relabeled.
+        let neutral = vec![(
+            "gemini".to_string(),
+            ApiError {
+                status: 429,
+                message: "upstream refused the request".to_string(),
+                etype: "rate_limit_error".to_string(),
+                code: "credits_exhausted".to_string(),
+            },
+        )];
+        let chosen = terminal_error_for_lanes(&neutral, None).unwrap();
+        assert_eq!(chosen.code, "quota_exhausted", "a terminal code alone is terminal");
+        assert_eq!(chosen.status, 429);
+        assert_eq!(chosen.etype, "rate_limit_error", "the upstream type stands");
+        assert_eq!(chosen.message, "upstream refused the request");
+        let neutral_type = vec![(
+            "gemini".to_string(),
+            ApiError {
+                status: 429,
+                message: "upstream refused the request".to_string(),
+                etype: "AUTHZ_INSUFFICIENT_BALANCE".to_string(),
+                code: "rate_limit_exceeded".to_string(),
+            },
+        )];
+        let chosen = terminal_error_for_lanes(&neutral_type, None).unwrap();
+        assert_eq!(
+            chosen.code, "quota_exhausted",
+            "a terminal type alone is terminal, in any case"
+        );
+        // The existing Gemini metric precedence still decides first: a daily
+        // metric is terminal, and an RPM/TPM metric is an explicit false that
+        // keeps a non-combo verdict even when the error carries a terminal
+        // code.
+        let daily = vec![(
+            "gemini".to_string(),
+            ApiError {
+                status: 429,
+                message: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_per_day, limit: 10".to_string(),
+                etype: "rate_limit_error".to_string(),
+                code: "rate_limit_exceeded".to_string(),
+            },
+        )];
+        let chosen = terminal_error_for_lanes(&daily, None).unwrap();
+        assert_eq!(
+            chosen.code, "quota_exhausted",
+            "the daily metric verdict wins on its own"
+        );
+        assert_eq!(chosen.etype, "rate_limit_error");
+        assert_eq!(chosen.status, 429);
+        let minute = vec![(
+            "gemini".to_string(),
+            ApiError {
+                status: 429,
+                message: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 60".to_string(),
+                etype: "rate_limit_error".to_string(),
+                code: "credits_exhausted".to_string(),
+            },
+        )];
+        let chosen = terminal_error_for_lanes(&minute, None).unwrap();
+        assert_ne!(
+            chosen.code, "quota_exhausted",
+            "an RPM verdict is not the combo's quota verdict: {chosen:?}"
+        );
+        assert_eq!(chosen.code, "credits_exhausted", "the head lane's own code stands");
     }
 
     #[test]
