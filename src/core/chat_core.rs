@@ -760,7 +760,24 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         last_err = Some(err);
                         continue;
                     }
-                    let kind = FailureKind::from_status(err.status);
+                    let kind = FailureKind::from_status_and_message(err.status, &err.message);
+                    if err.status == 400 && kind == FailureKind::RateLimit {
+                        // Some providers report throttling as a 400. This verdict
+                        // belongs to the connection that received it, while a
+                        // conventional 429 below remains scoped to the model.
+                        state
+                            .circuits
+                            .record_failure(&circuit_key, kind, entry.is_local, entry.auth_type);
+                        tracing::warn!(
+                            provider = %cand.provider,
+                            account = %account_label.as_deref().unwrap_or("-"),
+                            status = err.status, msg = %err.message,
+                            "candidate returned a rate-limited 400; cooling its connection and falling back"
+                        );
+                        lanes.push((cand.provider.clone(), err.clone()));
+                        last_err = Some(err);
+                        continue;
+                    }
                     if kind == FailureKind::Client {
                         // An upstream 400 is an *upstream-side* rejection, not
                         // proof the caller's request is wrong: a free model may

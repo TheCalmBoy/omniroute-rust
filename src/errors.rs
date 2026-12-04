@@ -251,6 +251,15 @@ impl FailureKind {
         }
     }
 
+    /// Classify an upstream status using its error text for nonstandard 400 rate limits.
+    pub(crate) fn from_status_and_message(status: u16, message: &str) -> Self {
+        if status == 400 && is_nonstandard_400_rate_limit_text(message) {
+            FailureKind::RateLimit
+        } else {
+            Self::from_status(status)
+        }
+    }
+
     pub fn is_fallback_trigger(&self) -> bool {
         matches!(
             self,
@@ -262,6 +271,91 @@ impl FailureKind {
                 | FailureKind::Network
         )
     }
+}
+
+/// Recognize rate-limit wording used by providers that return HTTP 400 instead of 429.
+fn is_nonstandard_400_rate_limit_text(message: &str) -> bool {
+    let text = message.to_lowercase();
+    let malformed = [
+        "improperly formed request",
+        "messages must alternate",
+        "empty message",
+        "empty content",
+        "does not support assistant message prefill",
+        "conversation must end with a user message",
+    ];
+    let overflow = [
+        "input is too long",
+        "input too long",
+        "too many tokens",
+        "prompt is too long",
+        "context window",
+        "maximum context",
+        "context_length_exceeded",
+        "context limit",
+        "context exceeded",
+        "context overflow",
+        "token limit",
+        "request too large",
+    ];
+    let has_bad_function_name = (text.contains("function") || text.contains("tool_call"))
+        && text.contains("name")
+        && ["blank", "empty", "missing"].iter().any(|pattern| text.contains(pattern));
+    let has_invalid_parameter = text.contains("max_tokens")
+        && ["illegal", "must be", "range"].iter().any(|pattern| text.contains(pattern))
+        || text.contains("parameter is illegal")
+        || text.contains("is illegal") && text.contains("range")
+        || ["extra input", "additional input", "extra field", "additional field"]
+            .iter()
+            .any(|pattern| text.contains(pattern))
+            && ["not permitted", "not allowed"].iter().any(|pattern| text.contains(pattern))
+        || ["unknown", "unrecognized", "unexpected", "invalid"]
+            .iter()
+            .any(|pattern| text.contains(pattern))
+            && ["field", "property", "parameter", "input"]
+                .iter()
+                .any(|pattern| text.contains(pattern));
+    let has_bad_credential = ["invalid api key", "expired api key", "authentication failed"]
+        .iter()
+        .any(|pattern| text.contains(pattern));
+    let model_access = [
+        "model_not_found",
+        "model not found",
+        "model does not exist",
+        "model is not available",
+        "unsupported model",
+        "model access denied",
+        "does not have permission to access this model",
+    ];
+    if malformed.iter().any(|pattern| text.contains(pattern))
+        || has_bad_function_name
+        || overflow.iter().any(|pattern| text.contains(pattern))
+        || has_invalid_parameter
+        || !has_bad_credential && model_access.iter().any(|pattern| text.contains(pattern))
+        || text.contains("function is temporarily degraded")
+        || text.contains("function_degraded")
+    {
+        return false;
+    }
+
+    contains_optional_separator(&text, "high", "frequency")
+        || text.contains("non-compliant")
+        || text.contains("too many requests")
+        || contains_optional_separator(&text, "rate", "limit")
+        || text.contains('频繁')
+        || text.contains('频率')
+}
+
+/// Match the source pattern `left.?right` without bringing a regex dependency into routing.
+fn contains_optional_separator(text: &str, left: &str, right: &str) -> bool {
+    text.match_indices(left).any(|(index, matched)| {
+        let suffix = &text[index + matched.len()..];
+        if suffix.starts_with(right) {
+            return true;
+        }
+        let Some(separator) = suffix.chars().next() else { return false };
+        !matches!(separator, '\n' | '\r') && suffix[separator.len_utf8()..].starts_with(right)
+    })
 }
 
 /// Word-bounded phrases that mean the account's quota is *durably* spent rather
@@ -360,6 +454,44 @@ mod tests {
         assert_eq!(error_type_for(403).1, "insufficient_quota");
         assert_eq!(error_type_for(503).1, "service_unavailable");
         assert_eq!(error_type_for(404).1, "model_not_found");
+    }
+
+    #[test]
+    fn nonstandard_400_rate_limit_text_keeps_its_client_error_exclusions() {
+        for message in [
+            "Detected high-frequency requests",
+            "Detected high frequency requests",
+            "non-compliant request",
+            "too many requests",
+            "rate limit exceeded",
+            "频繁请求",
+            "请求频率过高",
+        ] {
+            assert_eq!(
+                FailureKind::from_status_and_message(400, message),
+                FailureKind::RateLimit,
+                "expected rate-limit classification for {message:?}"
+            );
+        }
+
+        for message in [
+            "improperly formed request: high frequency",
+            "maximum context length exceeded: rate limit",
+            "max_tokens range is invalid: rate limit",
+            "model not found: rate limit",
+            "ordinary bad request",
+        ] {
+            assert_eq!(
+                FailureKind::from_status_and_message(400, message),
+                FailureKind::Client,
+                "expected client classification for {message:?}"
+            );
+        }
+
+        assert_eq!(
+            FailureKind::from_status_and_message(503, "rate limit"),
+            FailureKind::Server
+        );
     }
 
     #[test]

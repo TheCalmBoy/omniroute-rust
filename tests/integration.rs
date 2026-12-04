@@ -2863,7 +2863,7 @@ async fn nonstandard_400_rate_limit_text_cools_only_managed_connection() {
     assert!(
         state
             .circuits
-            .account_model_cooldown_remaining_ms(provider, model, &circuit_key)
+            .cooldown_remaining_ms(&circuit_key)
             > 0,
         "rate-limit text in a 400 must cool its managed connection"
     );
