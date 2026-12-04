@@ -16,7 +16,7 @@
 - The README's Testing block is stale (test counts and "0 warnings"); trust actual cargo output.
 - `cargo clippy --all-targets` exits 0 but prints pre-existing warnings; `cargo clippy --all-targets -- -D warnings` fails. Do not mass-fix unrelated warnings, and do not add new ones.
 - Do NOT run `cargo fmt` / `cargo fmt --all`: the tree is not rustfmt-clean and repo-wide formatting creates a huge unrelated diff. Match surrounding style and format only touched code by hand.
-- There is no CI or pre-commit hook; local commands are the gate.
+- Git history is not a verification run: `.github/workflows/ci.yml` runs `cargo test --locked --all-features` on every push and pull request, and that workflow run on the branch is the authoritative result. There is no pre-commit hook.
 
 ## Run and configure
 

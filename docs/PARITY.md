@@ -129,6 +129,7 @@ and `POST /v1/model-catalog/refresh` (force a refresh now).
 | `MAX_FALLBACK_WAIT_MS` | 5000 | constant retained ✅ |
 | Combo loop safety timeout | 10 min | 10 min ✅ |
 | Failure classification | `checkFallbackError` / RateLimitReason | ✅ same classes (auth/payment/not_found/rate_limit/server/network/client) |
+| Gemini 429 metric classification | `classifyGeminiQuotaMetricFromText` (`_per_day`/`per day` → RPD, `input_token_count`/`token_count` → TPM, `_requests` → RPM); an unrecognized metric returns undecided, and the tracker exposes no reset instant | ✅ narrower slice in `terminal_error_for_lanes` (`chat_core.rs`): a Gemini 429 naming `generativelanguage.googleapis.com` plus a daily metric keeps status/message/type and gets `code: quota_exhausted`, but only when *every* lane qualifies; RPM/TPM/unknown metrics, other providers, and non-429 or mixed lanes keep `rate_limit_exceeded`. Structured-code/credits fallbacks of `isQuotaExhaustionFailure` are not ported |
 | 400 handling | param-validation 400 = user-fixable: return immediately, no provider penalty | ✅ same semantics |
 | Rate-limit queue | requests queue and wait up to `maxWaitMs` before the dispatch fails | ✅ same semantics (`RATE_LIMIT_MAX_WAIT_MS`) |
 | Quota preflight | per-provider quota fetchers | ❌ approximated with in-memory counters (`/v1/quotas`) |

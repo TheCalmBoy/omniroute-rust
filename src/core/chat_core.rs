@@ -1028,7 +1028,49 @@ fn error_meaning(e: &ApiError) -> u8 {
 ///
 /// This keeps `terminal_error`'s same-lane ranking intact and adds the
 /// cross-lane discrimination the operator needs.
+/// Gemini's 429 bodies are identical for RPD, RPM and TPM, so the metric in
+/// Google's own identifier is the only authoritative signal (parity with
+/// `classifyGeminiQuotaMetricFromText` in `geminiRateLimitTracker.ts`).
+///
+/// `Some(true)` = daily (`per_day`) quota; `Some(false)` = a minute-scale
+/// window (`_requests` = RPM, `*_token_count` = TPM); `None` = a Gemini 429
+/// whose metric is unrecognized, or a body that is not a Gemini quota error
+/// at all. Only the daily case is worth re-labeling `quota_exhausted`: RPM/TPM
+/// are decided but stay ordinary `rate_limit_exceeded`.
+fn gemini_quota_metric_is_daily(error: &ApiError) -> Option<bool> {
+    if error.status != 429 {
+        return None;
+    }
+    let lower = error.message.to_lowercase();
+    if !lower.contains("generativelanguage.googleapis.com") {
+        return None;
+    }
+    if lower.contains("_per_day") || lower.contains("per day") {
+        return Some(true);
+    }
+    if lower.contains("input_token_count") || lower.contains("token_count") || lower.contains("_requests") {
+        return Some(false);
+    }
+    None
+}
+
+/// A Gemini 429 that burned the daily request budget keeps its status,
+/// message and error type unchanged; only `code` becomes `quota_exhausted`, so
+/// a client does not retry into a window that is already spent.
 fn terminal_error_for_lanes(lanes: &[(String, ApiError)], last: Option<ApiError>) -> Option<ApiError> {
+    // A Gemini daily-quota verdict (parity with
+    // `classifyGeminiQuotaMetricFromText` + comboAttemptLoop's
+    // `quota_exhausted` terminal reason) applies only when *every* lane agrees.
+    // Status, message and type stay exactly as the upstream rendered them.
+    if !lanes.is_empty()
+        && lanes
+            .iter()
+            .all(|(provider, e)| provider == "gemini" && gemini_quota_metric_is_daily(e) == Some(true))
+    {
+        let mut head = lanes[0].1.clone();
+        head.code = "quota_exhausted".to_string();
+        return Some(head);
+    }
     let Some((head_provider, head)) = lanes.first() else {
         return last;
     };
@@ -4612,6 +4654,146 @@ mod tests {
         let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
         assert_eq!(chosen.status, 429);
         assert!(chosen.message.contains("quota"));
+    }
+
+    #[test]
+    fn terminal_error_marks_a_gemini_daily_quota_cut_as_quota_exhausted() {
+        // Google's own "_per_day" metric is a whole-day cap, so the combo
+        // loop must not label it a transient rate limit; parity with
+        // comboAttemptLoop's `quota_exhausted` terminal reason. The TS tracker
+        // exposes only the metric *class* (rpd/rpm/tpm), never a reset
+        // instant, so the wording here claims no clock.
+        let lanes = vec![(
+            "gemini".to_string(),
+            ApiError::new(
+                429,
+                "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_per_day, limit: 100",
+            ),
+        )];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        // Status, message, and type are untouched; only the code changes.
+        assert_eq!(chosen.status, 429, "the upstream status stands: {chosen:?}");
+        assert_eq!(chosen.etype, "rate_limit_error");
+        assert_eq!(chosen.code, "quota_exhausted");
+        assert!(chosen.message.contains("generate_content_free_tier_per_day"));
+    }
+
+    #[test]
+    fn terminal_error_keeps_gemini_per_day_verdict_across_several_lanes() {
+        // Every lane burned the same daily budget; the shared verdict is still
+        // the day-long one, not whichever lane happened to be picked.
+        let lanes = vec![
+            (
+                "gemini".to_string(),
+                ApiError::new(429, "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_per_day"),
+            ),
+            (
+                "gemini".to_string(),
+                ApiError::new(429, "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_per_day, limit: 50"),
+            ),
+        ];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        assert_eq!(chosen.code, "quota_exhausted", "lanes: {chosen:?}");
+    }
+
+    #[test]
+    fn terminal_error_requires_the_gemini_metric_namespace() {
+        // "per day" alone is not Google's signal: a body without
+        // `generativelanguage.googleapis.com` must not inherit the Gemini
+        // daily verdict.
+        let lanes = vec![(
+            "gemini".to_string(),
+            ApiError::new(429, "Quota exceeded for metric: generate_content_per day, limit: 100"),
+        )];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        assert_eq!(chosen.code, "rate_limit_exceeded", "no namespace: {chosen:?}");
+    }
+
+    #[test]
+    fn terminal_error_marks_the_spaced_daily_metric_as_quota_exhausted() {
+        // The classifier accepts both "_per_day" and the spaced "per day";
+        // the tracker lists both, so a real upstream spelling must not fall
+        // through to the plain rate-limit code.
+        let lanes = vec![(
+            "gemini".to_string(),
+            ApiError::new(
+                429,
+                "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content per day, limit: 100",
+            ),
+        )];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        assert_eq!(chosen.code, "quota_exhausted", "spaced metric: {chosen:?}");
+        assert_eq!(chosen.status, 429);
+        assert_eq!(chosen.etype, "rate_limit_error", "the upstream type stands");
+    }
+
+    #[test]
+    fn terminal_error_keeps_gemini_minute_and_token_limits_as_rate_limits() {
+        // RPM / TPM verdicts are minutes-long windows; reclassifying them as
+        // quota exhaustion would tell the client its credit is gone.
+        let cases = [
+            (
+                "Quota exceeded",
+                "for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 60",
+            ),
+            (
+                "Quota exceeded",
+                "for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, limit: 16000",
+            ),
+        ];
+        for (prefix, metric) in cases {
+            let lanes = vec![(
+                "gemini".to_string(),
+                ApiError::new(429, format!("{prefix} {metric}")),
+            )];
+            let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+            assert_eq!(chosen.code, "rate_limit_exceeded", "metric: {metric}");
+        }
+    }
+
+    #[test]
+    fn terminal_error_keeps_unknown_gemini_429s_unchanged() {
+        // A 429 naming no recognizable metric cannot be proven to be daily
+        // exhaustion, so the previous rate-limit classification wins.
+        let lanes = vec![(
+            "gemini".to_string(),
+            ApiError::new(429, "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content"),
+        )];
+        let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+        assert_eq!(chosen.code, "rate_limit_exceeded", "unproven metric: {chosen:?}");
+    }
+
+    #[test]
+    fn terminal_error_keeps_mixed_lanes_unchanged() {
+        // The rewrite only applies when *every* lane matches: another provider,
+        // a non-429, or a metric-less Gemini lane keeps the old verdict.
+        let daily = || {
+            ApiError::new(
+                429,
+                "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_per_day",
+            )
+        };
+        let cases: Vec<Vec<(String, ApiError)>> = vec![
+            vec![
+                ("gemini".to_string(), daily()),
+                ("qwen-cloud-token-plan".to_string(), ApiError::new(429, "rate limited")),
+            ],
+            vec![
+                ("gemini-vertex".to_string(), daily()),
+            ],
+            vec![
+                ("gemini".to_string(), daily()),
+                ("gemini".to_string(), ApiError::new(429, "slow down")),
+            ],
+            vec![
+                ("gemini".to_string(), daily()),
+                ("gemini".to_string(), ApiError::new(500, "boom")),
+            ],
+        ];
+        for lanes in cases {
+            let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
+            assert_eq!(chosen.code, "rate_limit_exceeded", "lanes: {lanes:?}");
+        }
     }
 
     #[test]
