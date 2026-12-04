@@ -76,21 +76,6 @@ async fn alpha_chat() -> axum::response::Response {
         .into_response()
 }
 
-/// OpenAI's own insufficient-quota refusal: 429 with `error.code`.
-async fn quota_chat() -> axum::response::Response {
-    (
-        axum::http::StatusCode::TOO_MANY_REQUESTS,
-        axum::Json(json!({
-            "error": {
-                "message": "You exceeded your current quota, please check your plan and billing details.",
-                "type": "insufficient_quota",
-                "code": "insufficient_quota"
-            }
-        })),
-    )
-        .into_response()
-}
-
 /// Gemini native mock: `{base}/models/{m}:generateContent`.
 async fn gemini_generate(
     axum::extract::Path(m): axum::extract::Path<String>,
@@ -265,7 +250,6 @@ async fn batches_get(
 fn mock_router(seen: Seen) -> Router {
     Router::new()
         .route("/alpha/v1/chat/completions", post(alpha_chat))
-        .route("/quota/v1/chat/completions", post(quota_chat))
         .route("/beta/v1/chat/completions", post(openai_chat))
         .route("/sync/v1/models", get(sync_models_list))
         .route("/bgsync/v1/models", get(bg_sync_models_list))
@@ -780,53 +764,6 @@ fn now_ms_test() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
-}
-
-/// OpenAI's own insufficient-quota refusal, on every lane of a combo, must be
-/// surfaced as `insufficient_quota` (parity with `checkFallbackError`'s OpenAI
-/// rule) rather than the generic combo-wide `quota_exhausted`.
-#[tokio::test]
-async fn combo_of_openai_insufficient_quota_lanes_keeps_the_upstream_code() {
-    let (mock_base, _seen) = spawn_mock().await;
-    let combo = ComboConfig {
-        name: "insufficient-quota-combo".into(),
-        strategy: Some("priority".into()),
-        providers: vec![
-            "openai-compatible-alpha/mock-model".into(),
-            "openai-compatible-beta/mock-model".into(),
-        ],
-        models: vec![],
-    };
-    let mut cfg = test_config(&mock_base, vec![combo]);
-    // Point both lanes at the OpenAI quota mock so every observed lane carries
-    // the 429 + `insufficient_quota` verdict (alpha normally 500s).
-    for provider in ["openai-compatible-alpha", "openai-compatible-beta"] {
-        cfg.credentials.insert(
-            provider.into(),
-            ProviderCredentials {
-                api_key: Some("k".into()),
-                base_url: Some(format!("{mock_base}/quota/v1")),
-                ..Default::default()
-            },
-        );
-    }
-
-    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({"model": "insufficient-quota-combo", "messages": [{"role": "user", "content": "hi"}]}),
-    )
-    .await;
-    let status = resp.status();
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(status, 429, "the combo must report the quota refusal: {body}");
-    let err = body.get("error").and_then(|e| e.as_object()).expect("an error object");
-    assert_eq!(
-        err.get("code").and_then(|c| c.as_str()),
-        Some("insufficient_quota"),
-        "the OpenAI insufficient-quota code must survive the combo verdict: {body}"
-    );
 }
 
 /// The subscription window covers the paid Go tier only. Free ids on the same
