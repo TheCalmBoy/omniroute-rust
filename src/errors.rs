@@ -292,7 +292,8 @@ fn contains_word_bounded(haystack: &str, phrase: &str) -> bool {
     while let Some(offset) = haystack[search_from..].find(phrase) {
         let begin = search_from + offset;
         let end = begin + phrase.len();
-        let preceded_by_boundary = begin == 0 || !is_javascript_word_byte(bytes[begin - 1]);
+        let preceded_by_boundary =
+            begin == 0 || !is_javascript_word_byte(Some(bytes[begin - 1]));
         let followed_by_boundary =
             end == haystack.len() || !is_javascript_word_byte(bytes.get(end).copied());
         if preceded_by_boundary && followed_by_boundary {
