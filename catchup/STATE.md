@@ -647,3 +647,33 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
   `git diff --check` clean. No `src/`, `Cargo.toml`, or `.github/` edit. No
   cargo, no push, no fetch. DECISION 2 (origin push) HOLD stands.
 - **Ahead count going into this tick: 49.** One doc commit added by this tick.
+
+## Tick 26 (2026-12-06 01:30 +0330) — upstream drift re-verified at current head; specs hold
+
+- **No new spec pass.** Ran the one check that can actually invalidate a spec:
+  did the pinned upstream refs drift since the last verification?
+- Upstream `release/v3.8.55` advanced again: pinned `e5853e43` →
+  **`3a3e817a`** (`+373` commits). Still no `v3.8.55`/`v3.8.56` tag.
+- **Migrations (Gap for wave-sqlite): PASS.** `001`–`020` are **byte-identical**
+  between `e5853e43` and `3a3e817a` (`git rev-parse <sha>:<file>` matched for all
+  20). Migration count `268`→`269`; the single addition is exactly the file the
+  spec already names: `20261130222148_call_logs_quota_metadata.sql` (date-named,
+  outside `001`–`020`, does not affect the port). Spec's pin note (lines 18–27)
+  is correct and needs no change.
+- **xlate refs: PASS.** Re-diffed all 12 cited upstream paths at `3a3e817a` vs
+  `e5853e43`: **11 unchanged**; only `open-sse/services/compression/strategySelector.ts`
+  moved (+19/−2, added a `projectGeminiToolOutputs` Gemini tool-output projection
+  wrapper around `applyCompression`/`applyCompressionAsync`). That wrapper is a
+  Gemini-specific shim, **not** the deferred-stage contract Gap 4 ports —
+  Gap 4's target `postTranslationCompression.ts` is byte-identical. Spec's note ²
+  (lines 83–91) already records this exact drift and the "no text changes"
+  conclusion. Confirmed accurate.
+- **Verdict:** both specs remain dispatch-ready at the newer head. No edit to
+  either TASK.md. `git diff --check` clean, tree clean (3 untracked sandbox files
+  only). No `src/`/`Cargo.toml`/`.github` edit, no cargo, no push — DECISION 2
+  HOLD stands. Ahead **50**; this tick commits one doc commit → **51**.
+- **Stop condition met:** both assigned deliverables (SQLite spike TASK.md +
+  translator gap TASK.md) are written, reviewed, and now re-validated against the
+  current upstream head. No further overnight spec work is warranted; the
+  remaining risk is in the code, and code work is user-gated (Cargo.toml
+  APPROVED-EXCEPTION review + dispatch authorization).

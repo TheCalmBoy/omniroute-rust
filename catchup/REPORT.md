@@ -435,3 +435,35 @@ owned), and the `grep -rn with_graceful_shutdown src/` verification.
 **Next action (you, <2 min):** reply **"go gap 1+2"** or **"go sqlite"**. Both waves have
 now had four independent source passes and one blocking defect each; a fifth spec pass
 is churn.
+
+---
+
+## Tick 26 — upstream drift re-verified at current head (2026-12-06 01:30 +0330)
+
+`DONE: dispatch-readiness re-confirmed against the newer upstream head; no spec change needed.`
+
+Upstream `release/v3.8.55` moved again since the specs were written: pinned
+`e5853e43` → **`3a3e817a`** (+373 commits, still no `v3.8.55`/`v3.8.56` tag). I
+re-verified the two things a drift could actually break:
+
+| Check | Result |
+|---|---|
+| Migrations `001`–`020` (wave-sqlite port source) | **byte-identical** `e5853e43` vs `3a3e817a` |
+| Migration count | 268 → 269; the one addition is exactly the file the spec names (`20261130222148_call_logs_quota_metadata.sql`, date-named, outside `001`–`020`) |
+| wave-xlate cited upstream paths (12) | **11 unchanged** |
+| The one that moved: `compression/strategySelector.ts` | +19/−2, adds a `projectGeminiToolOutputs` Gemini shim around `applyCompression`/`applyCompressionAsync` — **not** Gap 4's target (`postTranslationCompression.ts` is byte-identical) |
+
+Both specs already recorded this drift and the "no text changes" conclusion in
+their own pin notes; I confirmed it is accurate. **No TASK.md edit.** `git diff
+--check` clean, tree clean (3 untracked sandbox files only). No `src/`/`Cargo.toml`/
+`.github` edit, no cargo, no push — DECISION 2 HOLD stands. Ahead **50** → **51**
+after this doc commit.
+
+**Stop condition met.** Both deliverables are written, reviewed, and now
+re-validated at the current head. Further overnight spec work is churn; the
+remaining work is code, and code is gated on your two decisions (Cargo.toml
+APPROVED-EXCEPTION review for sqlx 0.9; dispatch authorization).
+
+**Next action (you, <2 min):** reply **"go gap 1+2"** (translator wave, no
+`Cargo.toml` touch) or **"go sqlite"** (needs your manual `Cargo.toml` +
+`Cargo.lock` review first).
