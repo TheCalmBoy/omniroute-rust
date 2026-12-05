@@ -178,3 +178,11 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - The live session's subagent self-reported cargo check/test green — NOT driver-verified (no local cargo; Actions only).
 - Live session now idle: no new commits in 20 min, no `src/` mtime in 15 min before this tick. Driver stayed off `src/`, the index, and refs this tick.
 - **Origin push still HELD** (DECISION 2). Both worker specs remain ready to dispatch; sqlite spike needs a CI run to measure its resource gate.
+
+## Tick 15 (2026-12-05 17:32 +0330) — driver idle; deliverables stable
+- HEAD `b6c4fab` (tick 14). No new commits. `git status`: only pre-existing untracked `catchup/launch-pi.sh`, `catchup/sandbox/` (never tracked, 772K, left alone).
+- Deliverables clean vs HEAD: `catchup/wave-xlate/TASK.md` (26 KB, last commit d4f9c5b), `catchup/wave-sqlite/TASK.md` (22 KB, last commit 230be7e). Cargo.toml still 0 `sqlite` refs (spike not started, correct).
+- No new `src/` or Cargo.toml changes in 24h. Fork CI: only `codex/arch-bin-package` runs (2026-12-04, all success); nothing for catchup. SQLite gate still unbaselined.
+- Live OmniRoute 20128 `/healthz` -> 200. Not touched.
+- Nothing pushed (32 ahead of stale origin/main; HOLD stands).
+- Blocker unchanged: authorize `wave-xlate` Gap 1+2 (media parts + maxTokens/schema coercion) — highest-value, no CI gate, no Cargo.toml edit.
