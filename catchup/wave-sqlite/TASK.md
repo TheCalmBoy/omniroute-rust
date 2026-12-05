@@ -239,8 +239,26 @@ sqlx::migrate!("./src/db/migrations").run(&pool).await?;
 
 ### 4.4 JSON → SQLite import
 
-The first boot after this change finds existing `$DATA_DIR/provider-connections.json`
-files (see `src/state.rs:827`, `:854`, `:947`). Import once:
+> **Citation correction (driver, tick 22).** Earlier drafts of this spec cited
+> `src/state.rs:748`, `:827`, `:854`, `:947` as the persistence sites. **Those
+> were wrong.** The compat chain rewrote `state.rs` (now 1196 lines) and every
+> `provider-connections.json` write inside it (854 / 881 / 974) sits in
+> `#[cfg(test)] mod tests` — test fixtures, not production code. `state.rs`
+> only *owns* the store: `pub provider_connections: ProviderConnectionStore`
+> at **`src/state.rs:224`**, constructed at **`:245`**. The real read/write
+> surface is **`src/server/providers_admin.rs`**:
+>
+> | Role | Location |
+> |---|---|
+> | Struct | `src/server/providers_admin.rs:63` `ProviderConnectionStore` |
+> | **Read (boot)** | `:70-80` `ProviderConnectionStore::new` → `std::fs::read_to_string(path)` |
+> | **Write** | `:82-115` `fn persist` → temp file + `rename` (atomic, mode 0600) |
+> | Mutators that call `persist` | `:142 upsert`, `:157 remove` |
+> | Secret-write helper (already exists) | `src/lib.rs:80 write_secret_file`, `src/lib.rs:60 set_file_mode_600` |
+
+The first boot after this change finds `$DATA_DIR/provider-connections.json`
+on disk (read today by `ProviderConnectionStore::new`,
+`src/server/providers_admin.rs:71`). Import once:
 
 1. On `AppState::new`, check `db_meta` for key `imported_from_json_v1`.
 2. If absent **and** the JSON file exists and is non-empty, parse it with the
@@ -265,14 +283,27 @@ queryable, but no fork route reads or writes them yet — they are staged for
 later waves. This keeps the diff reviewable and makes rollback a one-line
 revert of the pool handle.
 
-Specifically:
-- **Read path**: replace the `std::fs::read_to_string(...)` at
-  `src/state.rs:748` region with a `SELECT * FROM provider_connections` on
-  boot. Keep the JSON reader as a fallback if the DB has 0 rows and the JSON
-  file exists (Section 4.4 case 2).
-- **Write path**: replace the three `std::fs::write(...provider-connections.json...)`
-  calls (lines 827, 854, 947) with upserts. Each call site must use a single
-  transaction; do not open a fresh connection per write.
+Specifically (all paths verified against this tree at `a1ea7fc`):
+- **Read path**: replace the `std::fs::read_to_string(&path)` in
+  `ProviderConnectionStore::new` (`src/server/providers_admin.rs:71-74`) with a
+  `SELECT * FROM provider_connections` on boot. Keep the JSON reader as a
+  fallback if the DB has 0 rows and the JSON file exists (Section 4.4 case 2).
+- **Write path**: replace the body of `fn persist`
+  (`src/server/providers_admin.rs:82-115`) with upserts. **There is exactly one
+  write site, not three** — `upsert` (`:142`) and `remove` (`:157`) both funnel
+  through `persist`. Earlier drafts said "the three
+  `std::fs::write(...provider-connections.json...)` calls (lines 827, 854, 947)";
+  those three are test fixtures in `state.rs`'s `mod tests` and none of them is
+  production. Use a single transaction per `persist` call; do not open a fresh
+  connection per write.
+- **Preserve the 0600 contract.** `persist` today writes a temp file at mode
+  `0o600` and `rename`s over the target, falling back to
+  `crate::write_secret_file` (`src/lib.rs:80`). Those files hold upstream API
+  keys in plaintext. The SQLite replacement must not regress this: create
+  `omniroute.db` (and its `-wal`/`-shm` sidecars) so that the data dir does not
+  become world-readable. There is an existing regression test —
+  `src/server/providers_admin.rs:197 credentials_are_written_without_world_read`
+  — **keep it green**; it is the guard for this exact requirement.
 - **No change** to `/v1/api-keys*`, `/v1/combos*`, `/v1/quotas`, `/v1/logs`
   route handlers in this spike. Their tables exist but are not yet authoritative.
 

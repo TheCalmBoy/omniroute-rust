@@ -250,3 +250,44 @@ Gap 1+2 (61 fixtures, 5 new Rust files, no CI gate, no `Cargo.toml` edit).
 
 **Next action (you, <2 min):** reply "go gap 1+2" to dispatch the wave — 75
 fixtures across 5 new Rust files, no `Cargo.toml` edit, no CI gate.
+
+## Tick 22 (2026-12-05 21:01 +0330) — sqlite spec cited test-only code; fixed
+- **Found a real defect in `wave-sqlite` that 21 ticks of sweeps had missed.**
+  The spec told the worker to replace persistence at `src/state.rs:748`,
+  `:827`, `:854`, `:947`. Verified each line against the current tree:
+  - `748` = `.credentials_overlay` (a field read inside `base_url_for`)
+  - `827` = `tokens_saved: 0,` (an `AuditEntry` field)
+  - `854` / `947` = `#[cfg(test)] mod tests` fixtures
+  - and **every** `provider-connections.json` write in `state.rs` (854 / 881 /
+    974) is test code — `state.rs` has *no* production write path at all.
+  A worker following the spec would have "replaced" three test fixtures and
+  left production untouched while reporting the read/write path migrated.
+- **Ground truth, now inlined:** `state.rs` only owns the store —
+  `pub provider_connections: ProviderConnectionStore` at `:224`, constructed
+  at `:245`. The real surface is `src/server/providers_admin.rs`:
+  `ProviderConnectionStore` `:63`, **read** `ProviderConnectionStore::new`
+  `:70-80` (the `fs::read_to_string` is `:71`), **write** `fn persist`
+  `:82-115` (temp file + `rename`), mutators `upsert` `:142` / `remove` `:157`.
+  There is **one** write site, not three.
+- **Second defect, same section:** the 0600/atomic-rename contract was never
+  mentioned. Those files hold upstream API keys in plaintext; `persist` exists
+  in its current form specifically to keep them non-world-readable. A naive
+  SQLite swap regresses that silently. Spec now requires the contract to be
+  preserved and names the existing guard test
+  (`providers_admin.rs:197 credentials_are_written_without_world_read`) as the
+  one that must stay green.
+- **Corrected a stale count:** local `main` == `origin/main` (`a2952f0`); the
+  working branch is `catchup/main`, which is **39** ahead (tick 20 said 37).
+  Still nothing pushed; DECISION 2 HOLD stands, no fetch, no push.
+- **Verified this tick:** `Cargo.toml` still 0 sqlite refs · `src/translate/`
+  still 5 files / 3201 LOC with exactly 4 `pub mod` decls and **no**
+  `helpers` / `deepseek` / `post_tx_compression` / `audio` (all four are
+  genuinely new, as `wave-xlate` assumes) · spec sizes 27.6 KB / 29.2 KB
+  (cap 40 KB) · live 20128 `/healthz` 200 in 0.004 s, untouched · DPSK-B
+  `/v1/models` 200 in 0.46 s, so a dispatch is runnable now.
+- No `src/` edit, no `Cargo.toml` edit, no cargo, no `.github/` edit.
+- **9th tick with no `src/` change — but not a no-op:** this one removed a
+  failure mode that would have produced a green-looking, useless diff.
+
+**Next action (you, <2 min):** reply "go gap 1+2" to dispatch the translator
+wave (no `Cargo.toml` edit, no CI gate), or "go sqlite" to run the spike.

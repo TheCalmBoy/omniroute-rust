@@ -406,3 +406,41 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
   genuinely executable, which is the one thing this tick could still add. What
   remains is not derivable from the repo.
 - **Recommendation: HALT.** Next move is the user's: say "go gap 1+2".
+
+## Tick 22 (2026-12-05 21:01 +0330) — `wave-sqlite` persistence citations were test-only; fixed
+- **Real defect, not a sweep.** 21 ticks had treated the sqlite spec's line
+  anchors as verified (tick 6 checked them at 09:02, *before* the compat chain
+  rewrote `state.rs`). Re-checked all four against this tree (`state.rs` now
+  1196 lines, mtime 14:32) and none lands where the spec said:
+  - `:748` → `.credentials_overlay` (inside `base_url_for`), not a file read
+  - `:827` → `tokens_saved: 0,` (`AuditEntry` ctor), not a write
+  - `:854`, `:947` → `#[cfg(test)] mod tests` fixtures
+  - Decisive: `awk 'NR<800 && /provider-connections\.json/'` → **zero** hits.
+    Every `provider-connections.json` write in `state.rs` (854 / 881 / 974) is
+    test code. Production has **no** write path there.
+  A worker obeying the spec literally would have edited three test fixtures,
+  left production on JSON, and reported the migration done.
+- **Corrected in place** (§4.4 citation note + §4.5 read/write surface), now
+  citing verified production symbols:
+  - `src/state.rs:224` field `pub provider_connections`, `:245` constructed
+  - `src/server/providers_admin.rs:63` `ProviderConnectionStore`
+  - read: `ProviderConnectionStore::new` `:70-80` (`fs::read_to_string` at `:71`)
+  - write: `fn persist` `:82-115` (temp file 0600 + `rename`), single site
+  - mutators: `upsert` `:142`, `remove` `:157`
+- **Added a missing requirement:** the 0600/atomic-rename contract. `persist`
+  holds plaintext upstream API keys; a naive SQLite swap makes the data dir
+  world-readable. Spec now requires preserving it and names the existing guard
+  test `providers_admin.rs:197 credentials_are_written_without_world_read` as
+  must-stay-green.
+- **Corrected the ahead count:** local `main` == `origin/main` (`a2952f0`) —
+  the working branch is `catchup/main`, **39** ahead of it (tick 20's "37" was
+  off by the two state commits since). Nothing pushed; DECISION 2 HOLD.
+- **Also verified:** `Cargo.toml` 0 sqlite refs · `src/translate/` 5 files /
+  3201 LOC, 4 `pub mod` decls, none of `helpers|deepseek|post_tx_compression|
+  audio` present (all four genuinely new per `wave-xlate`) · spec sizes 27.6 KB
+  / 29.2 KB (cap 40 KB) · live 20128 `/healthz` 200 in 0.004 s · DPSK-B
+  `/v1/models` 200 in 0.46 s (dispatch is runnable when authorized).
+- No `src/`, `Cargo.toml`, or `.github/` edit. No cargo. No push, no fetch.
+- **Status:** deliverables written + reviewed + now citation-verified against
+  the post-compat tree. Blocker unchanged and is the user's: authorize
+  `wave-xlate` Gap 1+2, or `wave-sqlite`.
