@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last updated: 2026-12-05 10:35 +0330 (tick 8, cron). Started 03:12 +0330.
+Last updated: 2026-12-05 11:00 +0330 (tick 9, cron). Started 03:12 +0330.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
@@ -121,3 +121,11 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Phase-4 SQLite spine spec written to `catchup/spine/TASK.md`: sqlx=0.8 dependency addition flagged for manual approval, first 20 migrations mapped (8 in-scope, 12 N/A), resource gate pinned to ≤150 MB idle RSS / ≤+5 MB binary / <500 ms cold-start.
 - Identity: TheCalmBoy (correct). `git diff --check` clean.
 - **Next tick: Phase 3** — HOTSPOTS.md static review of upstream (grep/read only, no cargo).
+
+## Tick 9 (2026-12-05 11:00 +0330) — deliverables verified done; fixed stranded commit branch
+- **No re-do of deliverables**: `catchup/wave-sqlite/TASK.md` (sqlx+SQLite spike, APPROVED-EXCEPTION on Cargo.toml) and `catchup/wave-xlate/TASK.md` (5 translator gaps, 75 fixtures) both present, both written+reviewed in ticks 5-6, SQLite resource gate patched in tick 8. Stop condition remains satisfied.
+- **Fixed a stranded commit.** Tick-8's `230be7e` (SQLite loaded-RSS/p99/5-run gate) had landed on the live session's checked-out branch `catchup/compat-api-type` instead of `catchup/main` (live session was mid-worktree at that branch). The commit only touches `catchup/` and its parent is exactly `catchup/main`'s old HEAD `1c9abaa`, so it was a clean fast-forward. Moved the ref with `git update-ref` (plumbing, zero working-tree writes) — the live session's in-flight uncommitted `src/core/chat_core.rs` + `src/registry.rs` edits were NOT touched. `catchup/main` now = `230be7e`.
+- `catchup/main` is **21 commits ahead** of fork `main`, nothing pushed. **Origin push still HELD** per user decision.
+- Live session confirmed still active at 10:53-10:54 (`src/` mtimes <6 min before this tick). It remains on `catchup/compat-api-type`. Tick-7 orphan quarantine (`catchup/orphan/openrouter-precision-routing.patch`) preserved.
+- Residual risk stands: two writers (driver + live session) on one worktree. Recommend pausing one.
+- **Driver DONE** — both assigned deliverables written and reviewed. Halting.
