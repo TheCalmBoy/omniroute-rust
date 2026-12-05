@@ -186,3 +186,34 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Live OmniRoute 20128 `/healthz` -> 200. Not touched.
 - Nothing pushed (32 ahead of stale origin/main; HOLD stands).
 - Blocker unchanged: authorize `wave-xlate` Gap 1+2 (media parts + maxTokens/schema coercion) — highest-value, no CI gate, no Cargo.toml edit.
+
+## Tick 16 (2026-12-05 18:03 +0330) — driver idle; upstream moved (pin stays frozen)
+- HEAD `03e993b` (tick 15). No new commits; `git status`: only pre-existing untracked
+  `catchup/launch-pi.sh` + `catchup/sandbox/` (never tracked, left alone).
+- **UPSTREAM_MOVED (informational, no action):** a network `git fetch --dry-run` on the
+  upstream clone showed new upstream branch chatter — new branches `chore/20858-vitest-ci-workers-nudge-move`,
+  `chore/derived-rc-v3855-rehearsal`, `chore/i18n-kea-9362-de`, plus `origin/chore/derived-refresh`
+  advanced `49a9c10744..f7bcec2368`. These are side branches; the frozen pin targets are
+  BASELINE `v3.8.50`, STABLE `v3.8.54-hotfix.1`, EDGE `release/v3.8.55` — the EDGE ref is a
+  branch that can advance, so **re-pin decision needed** before any EDGE-anchored citation is
+  treated as current. This was a `--dry-run` only: nothing fetched, nothing merged, pin JSON
+  unchanged (`UPSTREAM_PIN.json` still frozen:true, fetched_at 2026-12-05T03:12).
+- Local tag check on the upstream clone: newest real tag is still `v3.8.54-hotfix.1`; **no
+  `v3.8.55` tag exists** — confirms the pin note.
+- Deliverables clean vs HEAD: `catchup/wave-xlate/TASK.md` (26 KB, d4f9c5b),
+  `catchup/wave-sqlite/TASK.md` (22 KB, 230be7e). Cargo.toml still 0 `sqlite` refs.
+- **SQLite spike status:** per the tick-5 delegate decision this is a gated SPIKE — write the
+  spec only, do NOT implement, Cargo.toml is FLAGGED APPROVED-EXCEPTION pending manual
+  crates.io review. `wave-sqlite/TASK.md` already satisfies this (spec-only, exception flagged,
+  gate = 5 interleaved runs / idle ≤150 MB / loaded ≤150 MB sustained / p99 no >10% regression
+  vs JSON baseline, lines 264-300). Driver did NOT touch Cargo.toml. Correct end state.
+- **`wave-xlate` dispatch:** NOT dispatched — dispatching a build/test wave needs a CI-backed
+  runner (Actions only, no local cargo) and an explicit go, and the runner would hold no git
+  creds / never push (catchup constraints). Stays blocked on the same authorize decision.
+- Fork CI: unchanged — only 2026-12-04 runs (`codex/arch-bin-package`, `codex/nonstandard-400-rate-limit`,
+  the latter 5/6 green). Nothing for catchup; SQLite gate still has no baseline.
+- Live OmniRoute 20128 `/healthz` → 200 (0.003s). Not touched. Live session idle, no writers.
+- Nothing pushed. `origin/main` still stale (last fetched 2026-12-01); the "33 ahead" is vs
+  that stale ref and can't be refreshed without lifting the DECISION 2 HOLD.
+- No substantive change this tick; 4th consecutive no-op. Single unblocking step unchanged:
+  authorize `wave-xlate` Gap 1+2 (media parts + maxTokens/schema coercion).

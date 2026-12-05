@@ -152,3 +152,12 @@ gated on a CI baseline run.
 
 ## 13. Tick 15 (17:32 +0330) — no change
 Third consecutive no-op driver tick. Both assigned specs remain committed and clean; no code, no CI, no uncommitted catchup edits, live service healthy. Dispatch decision still pending on `wave-xlate` Gap 1+2.
+
+## 14. Tick 16 (18:03 +0330) — no change; upstream side-branch movement noted
+Fourth consecutive no-op. HEAD still `03e993b`; both specs clean (xlate 26 KB @ d4f9c5b, sqlite 22 KB @ 230be7e); Cargo.toml 0 sqlite refs.
+
+One new fact, informational only: a `--dry-run` on the upstream clone shows new upstream **side branches** (`chore/20858-vitest-ci-workers-nudge-move`, `chore/derived-rc-v3855-rehearsal`, `chore/i18n-kea-9362-de`) and `chore/derived-refresh` advancing. The pinned EDGE ref (`release/v3.8.55`) is a branch, not a tag, so it can drift — a re-pin check is the only follow-up worth doing, and only if EDGE-anchored citations start to look stale. Nothing fetched or merged; `UPSTREAM_PIN.json` untouched. Still no `v3.8.55` tag.
+
+SQLite spike stays spec-only by design (Cargo.toml APPROVED-EXCEPTION flagged, not applied). Live service `/healthz` 200. Nothing pushed.
+
+**Next action (user, <2 min):** authorize `wave-xlate` Gap 1+2 (media parts + maxTokens/schema coercion).
