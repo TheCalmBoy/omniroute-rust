@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last updated: 2026-12-05 11:00 +0330 (tick 9, cron). Started 03:12 +0330.
+Last updated: 2026-12-05 14:40 +0330 (tick 11, cron). Started 03:12 +0330.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
@@ -129,3 +129,29 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Live session confirmed still active at 10:53-10:54 (`src/` mtimes <6 min before this tick). It remains on `catchup/compat-api-type`. Tick-7 orphan quarantine (`catchup/orphan/openrouter-precision-routing.patch`) preserved.
 - Residual risk stands: two writers (driver + live session) on one worktree. Recommend pausing one.
 - **Driver DONE** — both assigned deliverables written and reviewed. Halting.
+
+## Tick 11 (2026-12-05 14:40 +0330) — driver fast-forwarded main onto landed compat work
+- **Live session idle 60+ min** (no new commits; newest `src/` mtime 13:35). Its
+  compat chain is finished, committed, and the working tree is clean — safe window
+  for the driver to act on refs without racing a writer.
+- **`catchup/main` fast-forwarded** `491a36d` → `122501d` (8 commits, `--ff-only`,
+  no merge commit). main had been stranded at tick-9's state while the live session
+  landed the whole compat-integration stack on its own branch. main now carries all
+  5 compat features + tests (`tests/compat_api_type.rs` new; 16 files, +1774/−36).
+- `catchup/main` is now **30 commits ahead** of fork `origin/main`; still **not
+  pushed** (DECISION 2 HOLD). `git rev-list --count origin/main..main` = 30.
+- Both deliverables untouched: `wave-sqlite/TASK.md` (22 KB) + `wave-xlate/TASK.md`
+  (26 KB). Stop condition (written + reviewed) still holds. Driver added no `src/`.
+- Driver did not touch the index beyond the FF (STATE.md edit is the only dirty
+  file, plus pre-existing untracked `catchup/launch-pi.sh` + `catchup/sandbox/`).
+- **Next action:** dispatch `wave-xlate` Gap 1+2 (media parts + maxTokens/schema
+  coercion) — highest-value, no CI gate, no Cargo.toml edit. SQLite spike still
+  needs a CI run to baseline its resource gate before its Cargo.toml edit merges.
+
+## Tick 10 (2026-12-05 14:16 +0330) — live session landed compat-integration; driver idle
+- Deliverables still intact and unmodified since ticks 5-6/8: `catchup/wave-sqlite/TASK.md` (22 KB, mtime 10:38) + `catchup/wave-xlate/TASK.md` (26 KB, mtime 08:48). Stop condition (written + reviewed) holds. Driver added no code.
+- **Live session finished the compat-integration cherry-pick chain.** Branch `catchup/compat-integration`, HEAD `122501d`, working tree clean (only pre-existing untracked `catchup/launch-pi.sh` + `catchup/sandbox/`), no `CHERRY_PICK_HEAD`/`MERGE_MSG` in flight. All 5 compat features landed (api-type matrix, URL path matrix + sanitized chatPath, baseUrl guard, media url-matrix test, sanitized custom chat path) + tests.
+- `catchup/compat-integration` is **30 commits ahead** of fork `origin/main`. The earlier "21 ahead" (tick 9) and "5 ahead" (13:20) counts were measured mid-chain / on the incomplete branch and are superseded by this 30.
+- The live session's subagent self-reported cargo check/test green — NOT driver-verified (no local cargo; Actions only).
+- Live session now idle: no new commits in 20 min, no `src/` mtime in 15 min before this tick. Driver stayed off `src/`, the index, and refs this tick.
+- **Origin push still HELD** (DECISION 2). Both worker specs remain ready to dispatch; sqlite spike needs a CI run to measure its resource gate.

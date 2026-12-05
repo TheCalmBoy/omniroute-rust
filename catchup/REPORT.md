@@ -113,10 +113,24 @@ corrected. They are ready for Hermes to dispatch as worker runs.
 `e5853e43`. One spec defect fixed (`N/A (4)` → `(6)` in wave-sqlite). Detailed
 verification table lives in `catchup/STATE.md` Tick 6.
 
-**Origin push: HELD** (user decision). `catchup/main` HEAD is now 5 commits
-ahead of the fork's `main`; nothing pushed, nothing merged.
+**Origin push: HELD** (user decision). Pushed count is tracked in STATE.md
+Tick 11; the "5 commits ahead" figure here is stale (measured 09:02).
 
 **Next action (user, <2 min):** dispatch wave-xlate Gap 1+2 first (media parts
 + maxTokens/schema — highest-value, no CI gate, no Cargo.toml edit). SQLite
 needs a CI run to measure the resource-gate baseline before its Cargo.toml edit
 can merge.
+
+## 9. ADDENDUM (driver tick 11, 14:40) — current state
+- **`catchup/main` fast-forwarded** `491a36d` → `122501d`: the driver picked up
+  the live session's finished compat-integration chain (8 commits) with
+  `--ff-only`. main now carries the 5 compat features + tests; `Cargo.toml`
+  still has **no** sqlite dependency (that's the gated spike, not yet merged).
+- **Push status: still HELD.** `catchup/main` is 30 commits ahead of fork
+  `origin/main`, nothing pushed.
+- **Both deliverables intact and dispatched-ready:** `catchup/wave-xlate/TASK.md`
+  (26 KB, 5 gaps / 75 fixtures) + `catchup/wave-sqlite/TASK.md` (22 KB, gated
+  spike). Stop condition (written + reviewed, ticks 5-6) holds.
+- **Live session idle 60+ min** (newest `src/` mtime 13:35) — no race window
+  this tick. Driver made no `src/` edits.
+- Full per-tick detail: `catchup/STATE.md` (ticks 5-11).
