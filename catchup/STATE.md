@@ -681,3 +681,9 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 ## Overnight tick 2026-12-06 01:55 — no change
 - Nothing to do. Both deliverables (`wave-sqlite/TASK.md`, `wave-xlate/TASK.md`) remain written and were re-validated against upstream `release/v3.8.55` head `3a3e817a` last tick (migrations 001–020 byte-identical; wave-xlate targets unchanged). No TASK.md edit, no src/ edit, no cargo, no push. DECISION 2 HOLD stands.
 - HEAD `b7d8b02`, ahead 51 vs `origin/main` `a2952f0`, tree clean (3 untracked sandbox files only).
+
+## Overnight tick 2026-12-06 02:08 — live-tip revalidation (no drift)
+- Re-verified both deliverables against the **live** `origin/release/v3.8.55` tip `3a3e817a` (fetched via `ls-remote`; local clone HEAD `e5853e43` is a stale checkout point, 373 commits behind, touches none of the cited paths).
+- **SQLite spec:** migrations `001`–`020` byte-identical between `e5853e43` and tip `3a3e817a` (`git diff --stat` → empty). Inventory + sqlx 0.9 pin note unchanged.
+- **Xlate spec:** all 7 cited upstream target files (`mediaContentParts`, `maxTokensHelper`, `schemaCoercion`, `deepseekWebTools`, `deepseekWebToolBinding`, `postTranslationCompression`, `audioTranslation`) `SAME` at tip. The 10 changed translator files between pin and tip are all *out of scope*.
+- No TASK.md edit, no src/ edit, no cargo, no push. DECISION 2 HOLD stands. Stop condition remains met — next step is user-gated code work.
