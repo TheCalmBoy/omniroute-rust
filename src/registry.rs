@@ -6,6 +6,121 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// `openai-compatible-` family prefix (upstream `services/provider.ts`).
+pub const OPENAI_COMPATIBLE_PREFIX: &str = "openai-compatible-";
+
+/// The full `apiType` matrix a compatible connection can speak, plus `None`
+/// meaning "nothing stored" (parity `getOpenAICompatibleType`, upstream
+/// `open-sse/services/provider.ts:52-82`).
+///
+/// Only `Responses` maps onto a distinct wire `Format`
+/// (`Format::OpenAIResponses`); everything else stays on `Format::OpenAI` for
+/// now, but the resolved value is kept on `RegistryEntry` so the URL builder
+/// can key off the embeddings / audio / images / custom-json endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StoredCompatApiType {
+    /// Nothing stored / unparseable: resolve via the legacy id segment.
+    #[default]
+    None,
+    /// `openai-responses` | `responses`
+    Responses,
+    /// `chat` | `openai`
+    Chat,
+    Embeddings,
+    AudioTranscriptions,
+    AudioSpeech,
+    ImagesGenerations,
+    CustomJson,
+}
+
+impl StoredCompatApiType {
+    /// Parse the raw stored string. Anything outside the fixed matrix returns
+    /// `None` (not `Chat`), so callers can distinguish "operator asked for a
+    /// type we do not know" from "operator asked for chat".
+    pub fn from_raw(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai-responses" | "responses" => Self::Responses,
+            "chat" | "openai" => Self::Chat,
+            "embeddings" => Self::Embeddings,
+            "audio-transcriptions" => Self::AudioTranscriptions,
+            "audio-speech" => Self::AudioSpeech,
+            "images-generations" => Self::ImagesGenerations,
+            "custom-json" => Self::CustomJson,
+            _ => Self::None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Responses => "responses",
+            Self::Chat => "chat",
+            Self::Embeddings => "embeddings",
+            Self::AudioTranscriptions => "audio-transcriptions",
+            Self::AudioSpeech => "audio-speech",
+            Self::ImagesGenerations => "images-generations",
+            Self::CustomJson => "custom-json",
+        }
+    }
+
+    /// Whether this type is one of the fixed segments recognized in a legacy
+    /// `openai-compatible-<type>-<suffix>` id (parity
+    /// `OPENAI_COMPATIBLE_ID_TYPES`, upstream `services/provider.ts:17-24`).
+    /// `chat` is deliberately absent: it is only reachable as a configured
+    /// apiType or as the fallback, never as a legacy id segment.
+    fn legacy_id_segment(self) -> Option<&'static str> {
+        match self {
+            Self::Responses
+            | Self::CustomJson
+            | Self::Embeddings
+            | Self::AudioTranscriptions
+            | Self::AudioSpeech
+            | Self::ImagesGenerations => Some(self.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Every fixed legacy id segment, in upstream's precedence order.
+    const LEGACY_ID_TYPES: &'static [Self] = &[
+        Self::Responses,
+        Self::CustomJson,
+        Self::Embeddings,
+        Self::AudioTranscriptions,
+        Self::AudioSpeech,
+        Self::ImagesGenerations,
+    ];
+}
+
+/// Resolve the effective apiType for a compatible provider (parity
+/// `getOpenAICompatibleType`, upstream `services/provider.ts:52-82`).
+///
+/// 1. A non-OpenAI-compatible id never uses this matrix: it is plain chat.
+/// 2. A configured apiType from the fixed matrix wins verbatim.
+/// 3. Otherwise, anchor a legacy parse of the segment right after the
+///    `openai-compatible-` prefix against the same fixed type list, matching
+///    the bare type or the type followed by `-`, so an operator suffix like
+///    `-chat-my-responses` never flips the resolved type.
+pub fn get_openai_compatible_type(
+    provider: &str,
+    stored: StoredCompatApiType,
+) -> StoredCompatApiType {
+    if !provider.starts_with(OPENAI_COMPATIBLE_PREFIX) {
+        return StoredCompatApiType::Chat;
+    }
+    if stored != StoredCompatApiType::None {
+        return stored;
+    }
+    let marker = &provider[OPENAI_COMPATIBLE_PREFIX.len()..];
+    for candidate in StoredCompatApiType::LEGACY_ID_TYPES {
+        if let Some(segment) = candidate.legacy_id_segment() {
+            if marker == segment || marker.starts_with(&format!("{segment}-")) {
+                return *candidate;
+            }
+        }
+    }
+    StoredCompatApiType::Chat
+}
+
 /// Wire format spoken by the provider upstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -75,6 +190,17 @@ pub struct RegistryEntry {
     pub chat_path: Option<String>,
     /// Strip the anthropic-compatible path quirk (cc- family).
     pub is_cc: bool,
+    /// `passthroughModels` parity: the provider multiplexes hundreds of
+    /// independent upstream models behind one connection/API key, so a
+    /// per-model failure (e.g. a 404 "No endpoints found" for one dead or
+    /// renamed id) must never cool the whole provider and poison every OTHER
+    /// model on the same key (#19686).
+    pub passthrough_models: bool,
+    /// Resolved `apiType` for `openai-compatible-*` entries (embeddings /
+    /// audio / images / custom-json endpoint selection). `None` for every
+    /// static provider and for anthropic-compatible families, which keep the
+    /// single `/messages` path.
+    pub compatible_api_type: StoredCompatApiType,
 }
 
 fn entry(id: &str, format: Format, base_url: &str, auth_header: AuthHeader, models: &[&str]) -> RegistryEntry {
@@ -92,6 +218,8 @@ fn entry(id: &str, format: Format, base_url: &str, auth_header: AuthHeader, mode
         default_models: models.iter().map(|s| s.to_string()).collect(),
         chat_path: None,
         is_cc: false,
+        passthrough_models: false,
+        compatible_api_type: StoredCompatApiType::None,
     }
 }
 
@@ -458,6 +586,12 @@ pub fn static_registry() -> Vec<RegistryEntry> {
     let mut e = entry("openrouter", Format::OpenAI, "https://openrouter.ai/api/v1", AuthHeader::Bearer, &["auto"]);
     e.extra_headers.push(("HTTP-Referer".into(), "https://github.com/diegosouzapw/OmniRoute".into()));
     e.extra_headers.push(("X-Title".into(), "OmniRoute".into()));
+    // OpenRouter multiplexes hundreds of independent upstream models behind one
+    // connection/API key. Without `passthroughModels`, a per-model failure (a
+    // 404 "No endpoints found" for one dead or renamed id, or one model's
+    // request-capability refusal) cools the whole provider and poisons every
+    // OTHER OpenRouter model on the same key for the cooldown window (#19686).
+    e.passthrough_models = true;
     v.push(e);
 
     // OpenCode tiers (parity: open-sse/config/providers/registry/opencode/*):
@@ -935,12 +1069,21 @@ impl Registry {
         } else {
             return;
         };
-        let api_type = api_type.unwrap_or_default();
-        let format = if format == Format::OpenAI {
-            match api_type.as_str() {
-                "openai-responses" => Format::OpenAIResponses,
-                _ => Format::OpenAI,
-            }
+        let stored_api_type = api_type
+            .as_deref()
+            .map(StoredCompatApiType::from_raw)
+            .unwrap_or(StoredCompatApiType::None);
+        // Only the OpenAI-compatible family speaks the apiType matrix;
+        // anthropic-compatible ids always stay on the single /messages path.
+        let resolved_api_type = if format == Format::OpenAI {
+            get_openai_compatible_type(id, stored_api_type)
+        } else {
+            StoredCompatApiType::None
+        };
+        let format = if format == Format::OpenAI
+            && resolved_api_type == StoredCompatApiType::Responses
+        {
+            Format::OpenAIResponses
         } else {
             format
         };
@@ -959,6 +1102,8 @@ impl Registry {
             default_models: models,
             chat_path: None,
             is_cc,
+            passthrough_models: false,
+            compatible_api_type: resolved_api_type,
         };
         if is_cc {
             e.chat_path = Some("/chat_completion".to_string());
@@ -1021,6 +1166,15 @@ impl Registry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(id)
+    }
+
+    /// `passthroughModels` parity: a provider that multiplexes many independent
+    /// upstream models behind one connection, so its failures are judged per
+    /// model instead of cooling the whole provider (#19686). Dynamic
+    /// `openai-compatible-*` families are not passthrough: one id on a
+    /// self-hosted server is a statement about that server.
+    pub fn is_passthrough_models(&self, provider: &str) -> bool {
+        self.get(provider).is_some_and(|entry| entry.passthrough_models)
     }
 
     pub fn ids(&self) -> Vec<String> {
@@ -1141,6 +1295,29 @@ mod tests {
         assert!(cc.is_cc);
         assert_eq!(cc.chat_path.as_deref(), Some("/chat_completion"));
         assert_eq!(cc.url_suffix, "?beta=true");
+    }
+
+    /// `passthroughModels` (#19686): OpenRouter multiplexes hundreds of
+    /// independent upstream models behind one connection/key, so its per-model
+    /// failures are judged per model and never cool the whole provider. A
+    /// self-hosted dynamic family is the opposite: one id there *is* a
+    /// statement about that server.
+    #[test]
+    fn openrouter_is_a_passthrough_models_provider() {
+        let reg = Registry::new(static_registry());
+        assert!(reg.is_passthrough_models("openrouter"));
+        let entry = reg.get("openrouter").unwrap();
+        assert!(entry.passthrough_models);
+
+        reg.register_dynamic(
+            "openai-compatible-deepinfra",
+            Some("https://api.deepinfra.com/v1/openai".into()),
+            None,
+            vec!["meta-llama/Meta-Llama-3.1-70B".into()],
+        );
+        assert!(!reg.is_passthrough_models("openai-compatible-deepinfra"));
+        assert!(!reg.is_passthrough_models("openai"));
+        assert!(!reg.is_passthrough_models("no-such-provider"));
     }
 
     #[test]
