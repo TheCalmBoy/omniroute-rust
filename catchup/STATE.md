@@ -505,3 +505,37 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
   (0600 + atomic rename), single construction site `state.rs:245`.
 - No `src/`, `Cargo.toml`, or `.github/` edit. No cargo, no push, no fetch.
 - **Ahead count: 40** vs `origin/main` (unchanged; this commit makes 41).
+
+## Tick 23 (2026-12-05 23:38 +0330) — wave-sqlite audited against migration source; 4 defects fixed
+- **First line-by-line audit of `wave-sqlite/TASK.md` against `migrationRunner.ts`
+  and the migration files themselves** (the xlate spec got this at tick 22; sqlite
+  had only been symbol-checked on the fork side). Defect 1 was dispatch-fatal.
+  1. **`sqlx::migrate!` cannot boot this set as written.** 001 already declares the
+     columns that 007/009/018 `ADD COLUMN` (`request_type` `001:131`,
+     `requested_model` `001:120`, `tokens_cache_read/_creation/_reasoning`
+     `001:97-99,127-129`) → fresh DB aborts `duplicate column name`, runner halts.
+     Upstream survives by pre-checking: `migrationRunner.ts:1300` →
+     `isSchemaAlreadyApplied` (`:506`, cases exactly 003/007/009/018/020, verified)
+     + `applyMigrationSkippingExistingColumns` (`:1335`). Added §3.3: preferred
+     fix = pre-flight `PRAGMA table_info(call_logs)` + ledger stamp (do **not**
+     edit upstream SQL); acceptable = comment-only stubs; **hard stop-condition:
+     never edit the `.sql` to make the gate green.**
+  2. **012 double-counts cache tokens** if the §4.4 JSON→SQLite import runs before
+     the ledger is stamped. Upstream guards it (`case "012"`,
+     `migrationRunner.ts:526-535`: skip when any version > 12 is recorded).
+  3. **Table names mis-attributed** for 003 (`provider_nodes`, not
+     `provider_connections`), 006 (`request_detail_logs`, not `request_logs`),
+     008 (`registered_keys` + 2 limit tables, not `api_keys` + "3 quota tables").
+  4. **Write-site contradiction**: §1/§2/§7/§9 still said `state.rs:827/854/947`
+     while §4.5 correctly says one site, `providers_admin.rs:82`. The state.rs
+     lines are `mod tests` fixtures (`:854/:881/:974`). All 4 sites corrected.
+- **Also fixed:** "16 in-scope" → **14** in three more places (§7 step 9, the
+  stop-condition bullet, §9 checkbox) that tick 22's count pass missed.
+- **Verified this tick, not assumed:** read `001/007/009/018` directly — 007/009/
+  018 are pure `ALTER TABLE call_logs ADD COLUMN` on columns 001 already has; and
+  read `isSchemaAlreadyApplied` at `:506` — its `switch` carries exactly the
+  claimed 003/007/009/018/020 cases plus `case "012"`'s ledger guard.
+- Spec now **32,503 bytes** (cap 40 KB), `git diff --check` clean.
+- Committed as `3f4e3c4`. `wave-xlate/TASK.md` untouched this tick (clean).
+- No `src/`, `Cargo.toml`, or `.github/` edit. No cargo, no push, no fetch.
+- **Ahead count: 41** vs `origin/main`. DECISION 2 (origin push) HOLD stands.

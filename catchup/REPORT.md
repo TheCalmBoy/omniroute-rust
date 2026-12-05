@@ -324,3 +324,28 @@ exist yet; `git diff --check` clean.
 **Next action (you, <2 min):** reply **"go gap 1+2"** to dispatch the translator
 wave (no `Cargo.toml` edit, no CI gate) or **"go sqlite"**. Nothing else is
 blocking — both specs are now source-verified and dispatchable.
+
+## Tick 23 — 2026-12-05 23:38 +0330
+
+**Headline: the sqlite spec's central acceptance claim was false.** "All 14
+in-scope migrations run cleanly via `sqlx::migrate!`" cannot hold — three of them
+re-add columns 001 already declares.
+
+| # | Defect | Severity | Evidence |
+|---|--------|----------|----------|
+| 1 | 007/009/018 `ADD COLUMN` columns already in 001 → fresh DB aborts | **dispatch-fatal** | `001:120-131` vs the three files; upstream skips via `isSchemaAlreadyApplied` `migrationRunner.ts:506`, called `:1300` |
+| 2 | 012 double-counts cache tokens if import precedes ledger stamp | data-corruption | `case "012"` `migrationRunner.ts:526-535` |
+| 3 | Table names wrong for 003/006/008 | spec rot | read from the files |
+| 4 | §1/§2/§7/§9 cited `state.rs:827/854/947` write sites (test fixtures) | spec rot | grep; real site = `providers_admin.rs:82` |
+
+Added §3.3 with the preferred resolution (pre-flight `PRAGMA table_info` +
+ledger stamp, mirroring upstream) and a hard stop: **do not edit the SQL files
+to make the gate green** — that silently forks the migration history.
+
+Independently re-read the upstream source this tick (not carried from prior
+notes): 001/007/009/018 and the `isSchemaAlreadyApplied` switch. All four
+defects stand as reported.
+
+**Next action (you, <2 min):** both specs are source-verified and dispatchable.
+Reply **"go gap 1+2"** (translator wave, no `Cargo.toml` edit) or **"go sqlite"**
+(needs the APPROVED-EXCEPTION Cargo.toml review first).
