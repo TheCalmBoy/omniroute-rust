@@ -73,3 +73,50 @@ origin; nothing merged to main.
   are consistent and left untouched.
 - Phase status: **Phase 0 done · Phase 1 done · Phase 2 (ledger) next.**
 - Still not pushed to origin; no CI run yet (Actions is the authoritative gate).
+
+## 11. Tick 6 (09:02 +0330) — worker specs reviewed + dispatch-ready
+
+Both Phase-4 specs are written, reviewed against the pinned upstream clone, and
+corrected. They are ready for Hermes to dispatch as worker runs.
+
+- **`catchup/wave-sqlite/TASK.md`** (392 lines) — SQLite persistence spike.
+  sqlx 0.8 (`default-features=false`, features `runtime-tokio, tls-rustls,
+  sqlite, migrate, macros`) is flagged as an APPROVED-EXCEPTION: the *worker*
+  makes the Cargo.toml edit, not the spec tick. First 20 upstream migrations
+  mapped: **16 in-scope** (001, 003–010, 012–014, 018, 020), **6 N/A**
+  (002, 011, 015, 016, 017, 019 — routes missing in the fork, sequence numbers
+  reserved). The upstream dialect is already SQLite (better-sqlite3) and the
+  only PG markers in 268 migrations are in 056/078, both out of scope — so the
+  port is "into sqlx+bundled libsqlite3", not "rewrite SQL". Resource gate
+  (AGENTS.md budget): ≤150 MB idle RSS (160 = rollback), ≤+5 MB binary,
+  <500 ms cold-start / ≤baseline+200 ms, 5 interleaved runs vs a JSON baseline
+  measured *before* the sqlx addition. Wired end-to-end: `provider_connections`
+  only; the other in-scope tables are staged. Fallback contract: a failed or
+  corrupted import must never block boot — fall back to JSON, log via
+  `tracing::error!`. WAL sidecars (`-wal`/`-shm`) are part of the backup story;
+  `pool.close().await` belongs in the graceful-shutdown hook.
+- **`catchup/wave-xlate/TASK.md`** (446 lines) — 5 MISSING translator gaps,
+  highest-value first, each fixtures-first / implementation-second, no new
+  crates / no unsafe / no build.rs / no `.github` edits:
+  1. media parts (image/video/audio/pdf, 17 fixtures, `src/translate/helpers.rs`)
+  2. maxTokens + schema coercion (20 fixtures; `adjust_max_tokens` +
+     18-export schema surface; `DEFAULT_MAX_TOKENS=64000` / `DEFAULT_MIN_TOKENS=32000`)
+  3. deepseek web tool binding (22 fixtures, `src/translate/deepseek.rs`; the
+     web-session *transport* is missing so wire-in is out of scope — pure fns only)
+  4. post-translation compression (8 fixtures, default-OFF config flag,
+     fail-open, reuses the existing pre-dispatch compression service)
+  5. audio translation (8 fixtures; `/v1/audio/translations` already exists in
+     `src/server/mod.rs:59` as a passthrough — swap in the multipart parser)
+  Total 75 fixtures = the DoD line.
+
+**Review result:** all upstream paths + fork line refs resolve at EDGE
+`e5853e43`. One spec defect fixed (`N/A (4)` → `(6)` in wave-sqlite). Detailed
+verification table lives in `catchup/STATE.md` Tick 6.
+
+**Origin push: HELD** (user decision). `catchup/main` HEAD is now 5 commits
+ahead of the fork's `main`; nothing pushed, nothing merged.
+
+**Next action (user, <2 min):** dispatch wave-xlate Gap 1+2 first (media parts
++ maxTokens/schema — highest-value, no CI gate, no Cargo.toml edit). SQLite
+needs a CI run to measure the resource-gate baseline before its Cargo.toml edit
+can merge.

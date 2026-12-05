@@ -85,7 +85,7 @@ fork-specific deviation is needed.
 | 020 | `020_combo_sort_order.sql`                |   16 |  369 |   2 | `combos.sort_order` column | **yes** |
 
 **In-scope (16):** 001, 003–010, 012–014, 018, 020.
-**N/A this spike (4):** 002, 011, 015, 016, 017, 019 — record them in the mapping
+**N/A this spike (6):** 002, 011, 015, 016, 017, 019 — record them in the mapping
 table as "skipped: route missing", but do **not** run their SQL. The migration
 runner must still reserve their sequence numbers so a later wave can slot them in.
 

@@ -53,6 +53,25 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Next tick: dispatch one of the two waves (media parts + maxTokens/schema are
   the highest-value xlate gaps; SQLite needs a CI run to measure the gate).
 
+## Tick 6 (2026-12-05 09:02 +0330) — wave specs REVIEWED + verified
+- Reviewed both worker specs against the pinned upstream clone + fork tree. All
+  refs resolve at EDGE `e5853e43`; no fabricated paths.
+  - wave-sqlite: 20 migration filenames confirmed under `~/work/upstream/src/lib/db/
+    migrations/` (268 total). `src/state.rs` flush sites re-grepped: lines
+    765/827/854/947 still hold (file is 1169 lines). `src/db/` does not exist yet.
+    No `libsqlite3-dev` step in ci.yml → bundled-sqlite feature is the right call.
+  - wave-xlate: all 8 upstream paths exist (`translator/helpers/mediaContentParts.ts`,
+    `maxTokensHelper.ts`, `schemaCoercion.ts`, `translator/{deepseekWebTools,
+    deepseekWebToolBinding,webTools}.ts`, `handlers/chatCore/postTranslationCompression.ts`,
+    `handlers/audioTranslation.ts`, `services/compression/{types,strategySelector}.ts`).
+    `constants.ts:188/191` = 64000/32000 confirmed. Fork inline test counts
+    (openai_claude 15, gemini 14, responses 17, stream 5) match the spec. Audio
+    route already exists: `src/server/mod.rs:59` → `chat::passthrough_audio_translations`
+    (Gap 5 wire-in target confirmed). Fixture arithmetic: 17+20+22+8+8 = 75 = DoD.
+- Fixed 1 spec defect: `wave-sqlite/TASK.md` N/A migration count said "(4)" but
+  listed 6 items → now "(6)".
+- Both specs are READY TO DISPATCH. Origin push still HELD per user decision.
+
 ## Files
 - Plan: /home/pedi/.hermes/composer-pastes/pasted_content_2026-12-04_23-15-46-720_0d293f.txt
 - Pin: catchup/UPSTREAM_PIN.json
