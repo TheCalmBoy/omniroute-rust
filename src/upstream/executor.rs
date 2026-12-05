@@ -605,10 +605,19 @@ mod tests {
     fn claude_code_compatible_default_path_still_wins_when_no_chat_path() {
         let c = cfg();
         let reg = Registry::new(static_registry());
-        reg.register_dynamic("anthropic-compatible-cc-no-path", None, None, None, vec![]);
+        // A real base is required (`requireCompatibleBaseUrl`, #13452); the
+        // point of this test is the cc-family default /chat_completion path,
+        // which must survive when the connection stores no custom chatPath.
+        reg.register_dynamic(
+            "anthropic-compatible-cc-no-path",
+            Some("https://cc-relay.example".into()),
+            None,
+            None,
+            vec![],
+        );
         let e = reg.get("anthropic-compatible-cc-no-path").unwrap();
         let (url, _) = build_upstream_request(&c, &reg, &e, "anthropic-compatible-cc-no-path", "m", false, None, None).unwrap();
-        assert!(url.starts_with("https://api.anthropic.com/v1/chat_completion"));
+        assert!(url.starts_with("https://cc-relay.example/chat_completion"));
         assert!(url.contains("beta=true"));
     }
 
