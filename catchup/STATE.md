@@ -130,6 +130,29 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Residual risk stands: two writers (driver + live session) on one worktree. Recommend pausing one.
 - **Driver DONE** — both assigned deliverables written and reviewed. Halting.
 
+## Tick 14 (2026-12-05 16:21 +0330) — no code; corrected stale ahead-count
+- **HEAD unchanged at `200cc4b`** (newest commit still 14:35). No `src/` changes:
+  newest `src/translate/*.rs` mtime is 2026-12-04 03:08. Tree clean except
+  pre-existing untracked `catchup/launch-pi.sh` + `catchup/sandbox/`.
+- Both deliverables still tracked and intact: `git ls-files` lists
+  `catchup/wave-sqlite/TASK.md` (22 KB) + `catchup/wave-xlate/TASK.md` (26 KB).
+  `Cargo.toml` has **0** sqlite/sqlx refs — spike still gated. Stop condition
+  (written + reviewed) holds; driver added no code.
+- **CORRECTION to the "30 commits ahead" figure** (ticks 10/11/13): measured now,
+  `git rev-list --left-right --count origin/main...main` = **0 / 0** and
+  `origin/main` == `a2952f0`. The 30-ahead count was real when measured but rests
+  on a **stale remote-tracking ref** — `origin` was last fetched 2026-12-01 16:18,
+  before the compat chain landed. Re-measuring it accurately needs a network fetch
+  (`git fetch origin`), which is **banned under DECISION 2 (push/fetch HOLD)**.
+  So the honest statement is: main is an unknown-but-nonzero number of commits
+  ahead of the *live* `origin/main`; nothing is pushed; the count cannot be
+  refreshed without lifting the HOLD.
+- Holds respected: no push, no fetch, no force-push, no network, no local cargo,
+  no Actions run, no identity change, no `src/` or index edits beyond this note.
+- **Still the one open decision (user):** authorize dispatch of `wave-xlate`
+  Gap 1+2 (media parts + maxTokens/schema coercion). SQLite spike stays blocked on
+  a CI run to baseline its ≤150MB resource gate before its Cargo.toml exception.
+
 ## Tick 11 (2026-12-05 14:40 +0330) — driver fast-forwarded main onto landed compat work
 - **Live session idle 60+ min** (no new commits; newest `src/` mtime 13:35). Its
   compat chain is finished, committed, and the working tree is clean — safe window

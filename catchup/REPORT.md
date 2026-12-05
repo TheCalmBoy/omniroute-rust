@@ -134,3 +134,18 @@ can merge.
 - **Live session idle 60+ min** (newest `src/` mtime 13:35) — no race window
   this tick. Driver made no `src/` edits.
 - Full per-tick detail: `catchup/STATE.md` (ticks 5-11).
+
+## 12. Tick 14 (16:21 +0330) — status unchanged; ahead-count corrected
+- **No code, no commits this tick.** HEAD still `200cc4b`; newest `src/` mtime
+  2026-12-04 03:08. Both TASK.md deliverables tracked and intact (22 KB + 26 KB);
+  `Cargo.toml` still has 0 sqlite refs. Stop condition holds.
+- **Correction:** the "30 commits ahead of origin/main" figure (from ticks
+  10/11/13) rests on a stale remote-tracking ref — `origin` was last fetched
+  2026-12-01 16:18, before the compat stack. Re-measured now it reads 0/0 against
+  that stale ref. A real count needs `git fetch origin`, which is banned under the
+  DECISION-2 HOLD. Bottom line: main is ahead of the *live* origin/main by some
+  nonzero unknown amount; nothing is pushed; unverifiable until the HOLD lifts.
+
+**Next action (user, <2 min):** authorize dispatch of `wave-xlate` Gap 1+2
+(media parts + maxTokens/schema coercion). That unblocks the tap; SQLite stays
+gated on a CI baseline run.
