@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::errors::ApiError;
-use crate::registry::{AuthHeader, Format, Registry, RegistryEntry};
+use crate::registry::{AuthHeader, Format, Registry, RegistryEntry, StoredCompatApiType};
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
@@ -300,6 +300,28 @@ pub fn build_upstream_request(
                 headers.push((k.clone(), v.clone()));
             }
             add_opencode_headers(provider, &mut headers);
+            // The `openai-compatible-*` family carries a resolved apiType that
+            // selects the full media/custom-json URL matrix. Static OpenAI
+            // providers carry `StoredCompatApiType::None` (nothing stored), so
+            // their existing normalization (…/v1 -> /chat/completions,
+            // …/responses -> /responses) is preserved.
+            if matches!(
+                entry.compatible_api_type,
+                StoredCompatApiType::Embeddings
+                    | StoredCompatApiType::AudioTranscriptions
+                    | StoredCompatApiType::AudioSpeech
+                    | StoredCompatApiType::ImagesGenerations
+                    | StoredCompatApiType::CustomJson
+            ) {
+                return Ok((
+                    crate::registry::build_openai_compatible_url(
+                        base,
+                        entry.compatible_api_type,
+                        entry.chat_path.as_deref(),
+                    ),
+                    headers,
+                ));
+            }
             if entry.format == Format::OpenAIResponses {
                 match entry.chat_path.clone() {
                     Some(p) => Ok((format!("{base}{p}"), headers)),
@@ -495,5 +517,62 @@ mod tests {
         }
         assert_eq!(header("x-opencode-project"), Some("global"));
         assert_eq!(header("x-opencode-request"), None);
+    }
+
+    #[test]
+    fn compatible_media_and_custom_json_api_types_reach_their_paths() {
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        let e = reg.get("openai").unwrap();
+        let build = |api_type: CompatApiType, chat_path: Option<&str>, base_override: Option<&str>| {
+            let mut entry = (*e).clone();
+            entry.compat_api_type = api_type;
+            entry.chat_path = chat_path.map(str::to_string);
+            let base = base_override.map(str::to_string);
+            build_upstream_request(&c, &reg, &entry, "openai", "m", false, None, base)
+                .unwrap()
+                .0
+        };
+        assert_eq!(
+            build(CompatApiType::Embeddings, None, Some("https://relay.example/v1")),
+            "https://relay.example/v1/embeddings"
+        );
+        assert_eq!(
+            build(CompatApiType::AudioTranscriptions, None, Some("https://relay.example/v1")),
+            "https://relay.example/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            build(CompatApiType::AudioSpeech, None, Some("https://relay.example/v1")),
+            "https://relay.example/v1/audio/speech"
+        );
+        assert_eq!(
+            build(CompatApiType::ImagesGenerations, None, Some("https://relay.example/v1")),
+            "https://relay.example/v1/images/generations"
+        );
+        // custom-json keeps the operator's own path and query
+        assert_eq!(
+            build(
+                CompatApiType::CustomJson,
+                None,
+                Some("https://relay.example/gateway/complete?version=2"),
+            ),
+            "https://relay.example/gateway/complete?version=2"
+        );
+        // a sanitized custom chat path wins over the derived default
+        assert_eq!(
+            build(CompatApiType::Embeddings, Some("/my/embed"), Some("https://relay.example/v1")),
+            "https://relay.example/v1/my/embed"
+        );
+        // an invalid custom chat path falls back to the derived default
+        assert_eq!(
+            build(CompatApiType::Embeddings, Some("../etc/passwd"), Some("https://relay.example/v1")),
+            "https://relay.example/v1/embeddings"
+        );
+        // static OpenAI providers (Chat) still get the normalizer, not the
+        // media matrix
+        assert_eq!(
+            build(CompatApiType::Chat, None, Some("https://api.dify.ai")),
+            "https://api.dify.ai/v1/chat/completions"
+        );
     }
 }

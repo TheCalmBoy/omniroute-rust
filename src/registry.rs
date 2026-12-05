@@ -130,6 +130,60 @@ pub enum Format {
     Gemini,
 }
 
+/// Sanitize an operator-supplied custom chat path (parity:
+/// `sanitizePath` in `open-sse/executors/base.ts:191-204`). Returns `None`
+/// unless the path starts with `/`, carries no `..` traversal segment, no
+/// NUL byte, and fits within the 512-byte sanity limit.
+pub fn sanitize_path(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') {
+        return None;
+    }
+    if raw.contains('\0') {
+        return None;
+    }
+    if raw.contains("..") {
+        return None;
+    }
+    if raw.len() > 512 {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// Build the full URL for an `openai-compatible-*` connection (parity:
+/// `buildOpenAICompatibleUrl` in `open-sse/services/provider.ts:84-101`).
+///
+/// `custom-json` keeps the base URL verbatim (its own path and query are the
+/// business endpoint). Every other type strips one trailing slash and appends
+/// the apiType-specific path. A sanitized `custom_path` wins over the derived
+/// default; an invalid one falls through to the default rather than erroring.
+/// `StoredCompatApiType::None` (nothing stored / unparseable) resolves as
+/// plain chat (`/chat/completions`).
+pub fn build_openai_compatible_url(
+    base_url: &str,
+    api_type: StoredCompatApiType,
+    custom_path: Option<&str>,
+) -> String {
+    if api_type == StoredCompatApiType::CustomJson {
+        return base_url.to_string();
+    }
+    let normalized = base_url.strip_suffix('/').unwrap_or(base_url);
+    if let Some(path) = custom_path.and_then(sanitize_path) {
+        return format!("{normalized}{path}");
+    }
+    let path = match api_type {
+        StoredCompatApiType::Responses => "/responses",
+        StoredCompatApiType::Embeddings => "/embeddings",
+        StoredCompatApiType::AudioTranscriptions => "/audio/transcriptions",
+        StoredCompatApiType::AudioSpeech => "/audio/speech",
+        StoredCompatApiType::ImagesGenerations => "/images/generations",
+        StoredCompatApiType::Chat | StoredCompatApiType::None | StoredCompatApiType::CustomJson => {
+            "/chat/completions"
+        }
+    };
+    format!("{normalized}{path}")
+}
+
 impl Format {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -190,11 +244,6 @@ pub struct RegistryEntry {
     pub chat_path: Option<String>,
     /// Strip the anthropic-compatible path quirk (cc- family).
     pub is_cc: bool,
-    /// `passthroughModels` parity: the provider multiplexes hundreds of
-    /// independent upstream models behind one connection/API key, so a
-    /// per-model failure (e.g. a 404 "No endpoints found" for one dead or
-    /// renamed id) must never cool the whole provider and poison every OTHER
-    /// model on the same key (#19686).
     pub passthrough_models: bool,
     /// Resolved `apiType` for `openai-compatible-*` entries (embeddings /
     /// audio / images / custom-json endpoint selection). `None` for every
@@ -1343,5 +1392,89 @@ mod tests {
         // aliases resolve alongside ids
         assert_eq!(crate::registry::resolve_provider_alias("aiml"), Some("aimlapi"));
         assert_eq!(crate::registry::resolve_provider_alias("hf"), Some("huggingface"));
+    }
+
+    #[test]
+    fn openai_compatible_url_path_matrix() {
+        let base = "https://relay.example/v1";
+        assert_eq!(
+            build_openai_compatible_url(base, StoredCompatApiType::Chat, None),
+            "https://relay.example/v1/chat/completions"
+        );
+        assert_eq!(
+            build_openai_compatible_url(base, StoredCompatApiType::Responses, None),
+            "https://relay.example/v1/responses"
+        );
+        assert_eq!(
+            build_openai_compatible_url(base, StoredCompatApiType::Embeddings, None),
+            "https://relay.example/v1/embeddings"
+        );
+        assert_eq!(
+            build_openai_compatible_url(base, StoredCompatApiType::AudioTranscriptions, None),
+            "https://relay.example/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            build_openai_compatible_url(base, StoredCompatApiType::AudioSpeech, None),
+            "https://relay.example/v1/audio/speech"
+        );
+        assert_eq!(
+            build_openai_compatible_url(base, StoredCompatApiType::ImagesGenerations, None),
+            "https://relay.example/v1/images/generations"
+        );
+        // trailing slash normalized for every derived path
+        assert_eq!(
+            build_openai_compatible_url("https://relay.example/v1/", StoredCompatApiType::Embeddings, None),
+            "https://relay.example/v1/embeddings"
+        );
+        // custom-json keeps the operator's full endpoint URL verbatim,
+        // including an existing path and query
+        assert_eq!(
+            build_openai_compatible_url(
+                "https://relay.example/gateway/complete?version=2",
+                StoredCompatApiType::CustomJson,
+                None,
+            ),
+            "https://relay.example/gateway/complete?version=2"
+        );
+        // nothing stored resolves as plain chat
+        assert_eq!(
+            build_openai_compatible_url(base, StoredCompatApiType::None, None),
+            "https://relay.example/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn sanitize_path_rules_match_upstream() {
+        assert_eq!(sanitize_path("/custom/endpoint"), Some("/custom/endpoint".into()));
+        assert_eq!(sanitize_path("custom/endpoint"), None);
+        assert_eq!(sanitize_path("/../etc/passwd"), None);
+        assert_eq!(sanitize_path("/a/../b"), None);
+        assert_eq!(sanitize_path("/a\0b"), None);
+        assert_eq!(sanitize_path(""), None);
+    }
+
+    #[test]
+    fn dynamic_registration_resolves_compat_api_type() {
+        let reg = Registry::new(static_registry());
+        reg.register_dynamic(
+            "openai-compatible-audio-relay",
+            Some("https://relay.example/v1".into()),
+            Some("audio-speech".into()),
+            vec![],
+        );
+        let a = reg.get("openai-compatible-audio-relay").unwrap();
+        assert_eq!(a.compatible_api_type, StoredCompatApiType::AudioSpeech);
+        // unknown apiType falls back to chat
+        reg.register_dynamic(
+            "openai-compatible-odd",
+            Some("https://relay.example/v1".into()),
+            Some("something-else".into()),
+            vec![],
+        );
+        assert_eq!(reg.get("openai-compatible-odd").unwrap().compatible_api_type, StoredCompatApiType::Chat);
+        // anthropic-compatible never enters the OpenAI media matrix
+        reg.register_dynamic("anthropic-compatible-proxy", None, Some("embeddings".into()), vec![]);
+        let a = reg.get("anthropic-compatible-proxy").unwrap();
+        assert_eq!(a.compatible_api_type, StoredCompatApiType::None);
     }
 }

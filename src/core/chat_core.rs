@@ -23,12 +23,20 @@ use crate::upstream::executor::build_upstream_request;
 use axum::body::Body;
 use axum::http::HeaderMap;
 use bytes::Bytes;
+use fancy_regex::Regex;
 use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Upper bound on a `pattern` we are willing to compile just to validate it.
+/// The value comes from the client's tool schema; only the syntax is checked
+/// (the compiled regex is never run against any input), and an oversized value
+/// is left untouched rather than judged. Parity:
+/// `open-sse/translator/helpers/schemaCoercion.ts::MAX_VALIDATED_PATTERN_LENGTH`.
+const MAX_VALIDATED_PATTERN_LENGTH: usize = 4096;
 
 /// Incoming request context after endpoint parsing.
 #[derive(Debug, Clone)]
@@ -245,6 +253,175 @@ fn normalize_openai_tools(body: &mut Value) {
         wrapped.insert("function".into(), Value::Object(function));
         *tool = Value::Object(wrapped);
     }
+}
+
+// ---------------------------------------------------------------------------
+// OpenRouter tool-schema cleanup (parity:
+// `open-sse/handlers/chatCore/openrouterToolSchemas.ts` +
+// `open-sse/translator/helpers/schemaCoercion.ts::stripInvalidRegexPatterns`)
+// ---------------------------------------------------------------------------
+
+/// Whether a `pattern` value is a string whose regex cannot be compiled.
+///
+/// This is a *syntax* check only: the compiled regex is discarded and never
+/// run against any input. Oversized values are left untouched rather than
+/// judged, mirroring the upstream helper's length cap.
+fn is_malformed_regex(pattern: &Value) -> bool {
+    let Some(pattern) = pattern.as_str() else {
+        return false;
+    };
+    if pattern.len() > MAX_VALIDATED_PATTERN_LENGTH {
+        return false;
+    }
+    Regex::new(pattern).is_err()
+}
+
+/// Strip malformed `pattern` constraints from one JSON Schema node, recursing
+/// through the same applicator shape the upstream helper walks: arrays, and
+/// the `properties` / `patternProperties` / `definitions` / `$defs` object maps,
+/// the `prefixItems` / `anyOf` / `oneOf` / `allOf` schema lists, plus `items`,
+/// object `additionalProperties`, and `not`.
+///
+/// Returns `None` when nothing changed (so callers can avoid a needless copy);
+/// every removal increments `removed`.
+fn strip_invalid_regex_patterns(schema: &Value, removed: &mut usize) -> Option<Value> {
+    if let Some(entries) = schema.as_array() {
+        let mut changed = false;
+        let mut next = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match strip_invalid_regex_patterns(entry, removed) {
+                Some(stripped) => {
+                    changed = true;
+                    next.push(stripped);
+                }
+                None => next.push(entry.clone()),
+            }
+        }
+        return changed.then_some(Value::Array(next));
+    }
+    let Some(map) = schema.as_object() else {
+        return None;
+    };
+
+    let mut changed = false;
+    let mut result = serde_json::Map::new();
+    for (key, value) in map {
+        if key == "pattern" && is_malformed_regex(value) {
+            // Drop the constraint entirely: the upstream rejects the whole
+            // request when it cannot compile, so forwarding it as-is is never
+            // an option. Removing the key is what the upstream helper does.
+            *removed += 1;
+            changed = true;
+            continue;
+        }
+        match value {
+            Value::Object(_) | Value::Array(_) => {
+                if let Some(stripped) = strip_invalid_regex_patterns(value, removed) {
+                    result.insert(key.clone(), stripped);
+                    changed = true;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        result.insert(key.clone(), value.clone());
+    }
+    changed.then_some(Value::Object(result))
+}
+
+/// Remove malformed `pattern` constraints from a single tool's parameter
+/// schema, for both OpenRouter tool shapes:
+///
+/// * Chat Completions: `{ "type": "function", "function": { "parameters": … } }`
+/// * flat Responses:   `{ "type": "function", "name": …, "parameters": … }`
+///
+/// Anything else — non-function tools, tools without parameters, custom tools —
+/// is returned untouched.
+fn normalize_openrouter_tool_schema(tool: &Value, removed: &mut usize) -> Option<Value> {
+    let Some(map) = tool.as_object() else {
+        return None;
+    };
+
+    // Chat Completions shape.
+    if let Some(function) = map.get("function").and_then(Value::as_object) {
+        if let Some(parameters) = function.get("parameters") {
+            if let Some(stripped) = strip_invalid_regex_patterns(parameters, removed) {
+                let mut next_function = function.clone();
+                next_function.insert("parameters".into(), stripped);
+                let mut next_tool = map.clone();
+                next_tool.insert("function".into(), Value::Object(next_function));
+                return Some(Value::Object(next_tool));
+            }
+        }
+        return None;
+    }
+
+    // Flat Responses shape.
+    if map.get("type").and_then(Value::as_str) == Some("function") {
+        if let Some(parameters) = map.get("parameters") {
+            if let Some(stripped) = strip_invalid_regex_patterns(parameters, removed) {
+                let mut next_tool = map.clone();
+                next_tool.insert("parameters".into(), stripped);
+                return Some(Value::Object(next_tool));
+            }
+        }
+    }
+    None
+}
+
+/// Remove malformed JSON Schema `pattern` constraints from OpenRouter tool
+/// definitions, returning the body with only those constraints dropped.
+///
+/// OpenRouter-routed upstreams (observed: Cohere) reject the *whole* request
+/// with `invalid 'parameters' provided: pattern must be a valid regex` when any
+/// function tool carries a pattern that cannot be compiled (e.g. `"["`). The
+/// constraint is dropped entirely; valid patterns, every other schema keyword,
+/// and non-function tool entries pass through unchanged.
+///
+/// Scope is exact: the original body is returned untouched when the provider is
+/// not `openrouter`, when `tools` is not an array, or when no invalid pattern
+/// was found — including a clone-free return, so non-OpenRouter bodies stay
+/// byte-for-byte identical at the JSON-value level. The count of removed
+/// constraints is the only thing logged; never schema content, regex text, or
+/// tool names.
+///
+/// Call this after endpoint/provider resolution but before request
+/// serialization, so routed upstreams always receive valid JSON Schema.
+pub fn normalize_openrouter_tool_schemas(provider: &str, body: &Value) -> Value {
+    if provider != "openrouter" {
+        return body.clone();
+    }
+    let Some(tools) = body.get("tools").and_then(Value::as_array) else {
+        return body.clone();
+    };
+
+    let mut removed = 0usize;
+    let mut normalized_tools: Vec<Value> = Vec::with_capacity(tools.len());
+    let mut changed = false;
+    for tool in tools {
+        match normalize_openrouter_tool_schema(tool, &mut removed) {
+            Some(stripped) => {
+                normalized_tools.push(stripped);
+                changed = true;
+            }
+            None => normalized_tools.push(tool.clone()),
+        }
+    }
+    if !changed {
+        return body.clone();
+    }
+
+    tracing::debug!(
+        removed,
+        "openrouter: stripped invalid pattern constraint{} from tool schemas",
+        if removed == 1 { "" } else { "s" }
+    );
+
+    let mut result = body.clone();
+    if let Some(target) = result.get_mut("tools") {
+        *target = Value::Array(normalized_tools);
+    }
+    result
 }
 
 /// Translate an upstream JSON response back into the inbound format.
@@ -1005,6 +1182,71 @@ fn terminal_error(errors: &[ApiError], last: Option<ApiError>) -> Option<ApiErro
 /// smallest number would prefer 401 (bad credentials) over 402/403 (out of
 /// credit), and a 401 in the body makes clients render "invalid API key" —
 /// the wrong diagnosis for an exhausted account.
+/// Bounded (ReDoS-safe) OpenRouter request-capability 404 patterns (#19686).
+///
+/// These bodies describe what the *request* asks the upstream to route to — an
+/// input modality, a tool capability, a provider preference or the account's
+/// own data policy — not the health of a model or of the provider. The data
+/// policy form belongs to the account, so another account of the same provider
+/// may still serve the request; the capability/preference forms stay
+/// request-scoped.
+const OPENROUTER_CAPABILITY_404_PATTERNS: [&str; 3] = [
+    "no endpoints found that support",
+    "no allowed providers",
+    "no endpoints found matching your data policy",
+];
+
+/// Word-bounded phrase that identifies a *genuine* missing-model 404: OpenRouter
+/// answers a dead/renamed id with "No endpoints found for <slug>". A capability
+/// refusal ("No endpoints found that support image input") must not match this.
+/// Kept as the explicit positive counterpart to the capability patterns so the
+/// "still missing" test reads the same contract the upstream documents.
+fn openrouter_body_is_missing_model(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    if OPENROUTER_CAPABILITY_404_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+    lower.contains("no endpoints found for")
+        || lower.contains("model not found")
+        || lower.contains("not a valid model id")
+}
+
+/// Is this upstream body an OpenRouter *request-capability* 404 (parity:
+/// `isRequestCapabilityNotFoundResponse` in `errorClassifier.ts`)?
+///
+/// A 404 here is the upstream saying "no route in my catalog can satisfy what
+/// this request asks for" — an image-input cap, a tool capability, an allowed
+/// provider preference, or the account's data policy. None of those is a
+/// verdict about the model's health or the connection's health, so it must not
+/// be classified `MODEL_NOT_FOUND` (which would cool the model for 120s and
+/// lock out every caller whose request has the same cap).
+pub fn is_openrouter_capability_404(status: u16, body: &str) -> bool {
+    if status != 404 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    OPENROUTER_CAPABILITY_404_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Should this upstream failure be treated as *request-scoped* for a provider
+/// that multiplexes many models behind one connection?
+///
+/// A capability 404 from such a provider (OpenRouter) says nothing about the
+/// model or the key: no cooldown and no model-wide ban may follow it, and
+/// unrelated models on the same key must stay routable. A genuine missing-model
+/// 404 keeps its normal `model_not_found` classification.
+pub fn is_model_scoped_failure_bypass(
+    provider: &str,
+    entry: &RegistryEntry,
+    err: &ApiError,
+) -> bool {
+    if !entry.passthrough_models {
+        return false;
+    }
+    let _ = provider;
+    is_openrouter_capability_404(err.status, &err.message)
+}
+
 fn error_meaning(e: &ApiError) -> u8 {
     match e.status {
         402 | 403 => 0,         // out of quota / payment required: operator action
@@ -1094,6 +1336,22 @@ fn terminal_error_for_lanes(lanes: &[(String, ApiError)], last: Option<ApiError>
         let mut head = lanes[0].1.clone();
         head.code = "quota_exhausted".to_string();
         return Some(head);
+    }
+    // A provider that multiplexes many independent upstream models behind one
+    // connection (OpenRouter) can 404 on the *request* — a capability the model
+    // lacks, a provider preference nothing serves, or the account's data policy
+    // — without the model or the key being unhealthy. Reporting that as a
+    // 404 `model_not_found` makes agent clients treat a fixable input (drop the
+    // image, widen the provider allow list) as a missing model, so keep the
+    // upstream status/body and a request-level error shape.
+    let head = lanes.first().map(|(_, e)| e).or(last.as_ref());
+    if let Some(error) = head {
+        if is_openrouter_capability_404(error.status, &error.message) {
+            let mut e = error.clone();
+            e.etype = "invalid_request_error".into();
+            e.code = "request_capability_not_found".into();
+            return Some(e);
+        }
     }
     let Some((head_provider, head)) = lanes.first() else {
         return last;
@@ -2737,6 +2995,11 @@ async fn try_candidate(
     sanitize_opencode_go_request(&mut upstream_body, &cand.provider, wire_format);
     sanitize_non_stream_options(&mut upstream_body, wire_format);
     sanitize_developer_role(&mut upstream_body, &cand.provider, wire_format);
+    // OpenRouter-routed upstreams reject the whole request when any function
+    // tool carries a `pattern` that cannot be compiled (observed: Cohere). Drop
+    // only those constraints, only here after endpoint/provider resolution and
+    // before serialization, so other providers' bodies stay untouched.
+    upstream_body = normalize_openrouter_tool_schemas(&cand.provider, &upstream_body);
     // The anonymous lane only answers a streaming, agent-shaped body: the
     // official CLI system prompt, the official `read` tool and one canonical
     // `ses_` session. See `crate::opencode_free::apply_agent_shape`.
@@ -6044,3 +6307,4 @@ mod strip_stateful_history_tests {
         assert_eq!(body, original);
     }
 }
+
