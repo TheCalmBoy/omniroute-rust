@@ -250,6 +250,18 @@ pub struct RegistryEntry {
     /// static provider and for anthropic-compatible families, which keep the
     /// single `/messages` path.
     pub compatible_api_type: StoredCompatApiType,
+    /// Dynamically registered `openai-compatible-*` /
+    /// `anthropic-compatible-*` connection (`isOpenAICompatible` /
+    /// `isAnthropicCompatible` parity). Only these may never fall back to the
+    /// public OpenAI/Anthropic API when the operator stored no `baseUrl`
+    /// (`requireCompatibleBaseUrl`, #13452).
+    pub is_compatible: bool,
+}
+
+/// `isOpenAICompatible` / `isAnthropicCompatible` parity: a dynamically
+/// registered connection id (never a static registry id).
+pub fn is_compatible_id(id: &str) -> bool {
+    id.starts_with("openai-compatible-") || id.starts_with("anthropic-compatible-")
 }
 
 fn entry(id: &str, format: Format, base_url: &str, auth_header: AuthHeader, models: &[&str]) -> RegistryEntry {
@@ -269,6 +281,7 @@ fn entry(id: &str, format: Format, base_url: &str, auth_header: AuthHeader, mode
         is_cc: false,
         passthrough_models: false,
         compatible_api_type: StoredCompatApiType::None,
+        is_compatible: false,
     }
 }
 
@@ -1107,8 +1120,7 @@ impl Registry {
             return;
         }
 
-        let (format, default_base, is_cc) = if let Some(rest) = id.strip_prefix("anthropic-compatible-cc-") {
-            let _ = rest;
+        let (format, _default_base, is_cc) = if id.starts_with("anthropic-compatible-cc-") {
             (Format::Claude, "https://api.anthropic.com/v1", true)
         } else if id.starts_with("anthropic-compatible-") {
             (Format::Claude, "https://api.anthropic.com/v1", false)
@@ -1136,7 +1148,16 @@ impl Registry {
         } else {
             format
         };
-        let base = base_url.clone().unwrap_or_else(|| default_base.to_string());
+        // `requireCompatibleBaseUrl` parity (#13452): a compatible connection
+        // with no `baseUrl` must not inherit the public OpenAI/Anthropic
+        // default (that would ship its stored key to a third party). Register
+        // it with an empty base; the executor guard turns such requests into
+        // an operator-facing error instead of a key leak. Statically
+        // registered non-compatible providers keep their public default.
+        let base = match base_url.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+            Some(b) => b.to_string(),
+            None => String::new(),
+        };
         let mut e = RegistryEntry {
             id: id.to_string(),
             aliases: vec![],
@@ -1144,7 +1165,7 @@ impl Registry {
             base_url: base.clone(),
             auth_header: if format == Format::Claude { AuthHeader::XApiKey } else { AuthHeader::Bearer },
             auth_type: AuthType::ApiKey,
-            is_local: is_local_hostname(&base),
+            is_local: !base.is_empty() && is_local_hostname(&base),
             force_stream: false,
             url_suffix: "",
             extra_headers: Vec::new(),
@@ -1153,6 +1174,7 @@ impl Registry {
             is_cc,
             passthrough_models: false,
             compatible_api_type: resolved_api_type,
+            is_compatible: is_compatible_id(id),
         };
         if is_cc {
             e.chat_path = Some("/chat_completion".to_string());

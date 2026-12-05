@@ -220,6 +220,24 @@ fn normalize_openai_chat_url(base: &str) -> String {
     }
 }
 
+/// `requireCompatibleBaseUrl` parity (#13452): a `*-compatible-*` connection
+/// with no `baseUrl` used to be sent to the real OpenAI/Anthropic API,
+/// silently shipping the connection's own stored API key as a
+/// Bearer/x-api-key token to a public third party instead of the operator's
+/// intended local/self-hosted endpoint. Refuse instead. `provider` is embedded
+/// in the error for operator debuggability only — it is never sent upstream.
+pub fn require_compatible_base_url(provider: &str, base: Option<&str>) -> Result<(), ApiError> {
+    if base.map(str::trim).unwrap_or_default().is_empty() {
+        return Err(ApiError::new(
+            500,
+            format!(
+                "provider node \"{provider}\" has no baseUrl — node missing or connection not hydrated"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve the upstream URL + auth headers for (provider, model, stream).
 #[allow(clippy::too_many_arguments)]
 pub fn build_upstream_request(
@@ -234,12 +252,25 @@ pub fn build_upstream_request(
 ) -> Result<(String, Vec<(String, String)>), ApiError> {
     // Managed dashboard connections (key/base stored per provider) win over
     // static config; blanks never shadow the registry defaults.
-    let base = base_override
+    let resolved_base = base_override
         .filter(|b| !b.trim().is_empty())
-        .or_else(|| cfg.base_url_for(reg, provider))
-        .ok_or_else(|| {
-            ApiError::new(500, format!("no upstream configured for provider '{provider}'"))
-        })?;
+        .or_else(|| cfg.base_url_for(reg, provider));
+    // `requireCompatibleBaseUrl` parity (#13452): a `*-compatible-*` connection
+    // with no `baseUrl` fails here rather than reach the public OpenAI/Anthropic
+    // API carrying its own stored key. Statically registered non-compatible
+    // providers keep their public default and get the generic error instead.
+    let base = match resolved_base.as_deref().filter(|b| !b.trim().is_empty()) {
+        Some(b) => b,
+        None if entry.is_compatible => {
+            return Err(require_compatible_base_url(provider, None).unwrap_err());
+        }
+        None => {
+            return Err(ApiError::new(
+                500,
+                format!("no upstream configured for provider '{provider}'"),
+            ))
+        }
+    };
     let base = base.trim_end_matches('/');
 
     let key = key_override
@@ -331,7 +362,7 @@ pub fn build_upstream_request(
             } else {
                 match entry.chat_path.clone() {
                     Some(p) => Ok((format!("{base}{p}"), headers)),
-                    None => Ok((normalize_openai_chat_url(base), headers)),
+                    None => Ok((normalize_openai_chat_url(&base), headers)),
                 }
             }
         }
@@ -379,6 +410,61 @@ mod tests {
         c.credentials.insert("openai".into(), crate::config::ProviderCredentials { api_key: Some("sk-oai".into()), ..Default::default() });
         c.credentials.insert("gemini".into(), crate::config::ProviderCredentials { api_key: Some("g-key".into()), ..Default::default() });
         c
+    }
+
+    #[test]
+    fn compatible_providers_require_a_base_url() {
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        // A compatible connection with no stored baseUrl never reaches the
+        // public OpenAI/Anthropic API: registration keeps no base and the
+        // executor refuses the request instead of shipping the stored key
+        // upstream (#13452).
+        reg.register_dynamic("openai-compatible-missing", None, None, vec!["m".into()]);
+        let missing = reg.get("openai-compatible-missing").unwrap();
+        assert!(missing.is_compatible);
+        assert!(missing.base_url.is_empty());
+        let err = build_upstream_request(
+            &c, &reg, &missing, "openai-compatible-missing", "m", false, Some("sk-leak".into()), None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 500);
+        assert_eq!(
+            err.message,
+            "provider node \"openai-compatible-missing\" has no baseUrl — node missing or connection not hydrated"
+        );
+
+        reg.register_dynamic("anthropic-compatible-blank", Some("   ".into()), None, vec![]);
+        let blank = reg.get("anthropic-compatible-blank").unwrap();
+        let err = build_upstream_request(
+            &c, &reg, &blank, "anthropic-compatible-blank", "m", false, Some("sk-leak".into()), None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 500);
+        assert!(!err.message.contains("sk-leak"));
+        assert!(require_compatible_base_url("p", None).is_err());
+        assert!(require_compatible_base_url("p", Some("   ")).is_err());
+        assert!(require_compatible_base_url("p", Some("http://localhost:8080/v1")).is_ok());
+
+        // A compatible connection with a real baseUrl keeps using it.
+        reg.register_dynamic(
+            "openai-compatible-local",
+            Some("http://127.0.0.1:9999/v1".into()),
+            None,
+            vec!["m".into()],
+        );
+        let local = reg.get("openai-compatible-local").unwrap();
+        let (url, _) = build_upstream_request(
+            &c, &reg, &local, "openai-compatible-local", "m", false, Some("sk-x".into()), None,
+        )
+        .unwrap();
+        assert_eq!(url, "http://127.0.0.1:9999/v1/chat/completions");
+
+        // Static providers are untouched: they keep the public-API default.
+        let openai = reg.get("openai").unwrap();
+        assert!(!openai.is_compatible);
+        let (url, _) = build_upstream_request(&c, &reg, &openai, "openai", "gpt-4o", false, None, None).unwrap();
+        assert_eq!(url, "https://api.openai.com/v1/chat/completions");
     }
 
     #[test]
