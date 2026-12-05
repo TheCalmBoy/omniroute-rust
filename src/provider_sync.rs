@@ -150,7 +150,8 @@ async fn sync_one(
     // Refresh the live registry/credential overlay too, so a dynamic
     // `*-compatible-*` connection routes the newly discovered ids without
     // waiting for a restart or an unrelated dashboard edit.
-    crate::server::admin::apply_connection(state, &mut updated_conn);
+    crate::server::admin::apply_connection(state, &mut updated_conn)
+        .map_err(|e| format!("connection rejected: {e}"))?;
     state.provider_connections.upsert(updated_conn);
 
     Ok(models.len())

@@ -1104,7 +1104,10 @@ pub async fn provider_connections_import(
                 if conn.name.is_empty() {
                     conn.name = conn.provider.clone();
                 }
-                crate::server::admin::apply_connection(&state, &mut conn);
+                if let Err(e) = crate::server::admin::apply_connection(&state, &mut conn) {
+                    errors.push(serde_json::json!({ "index": i, "error": e }));
+                    continue;
+                }
                 state.provider_connections.upsert(conn);
                 imported += 1;
             }

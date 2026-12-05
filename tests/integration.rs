@@ -4327,7 +4327,8 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
         enabled: true,
         created_at_ms: 0,
     };
-    omniroute_rust::server::admin::apply_connection(&state, &mut conn);
+    omniroute_rust::server::admin::apply_connection(&state, &mut conn)
+        .expect("a mock local base is a usable baseUrl");
     state.provider_connections.upsert(conn);
 
     omniroute_rust::provider_sync::spawn_background(state.clone(), ttl_seconds);

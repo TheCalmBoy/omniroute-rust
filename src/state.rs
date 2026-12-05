@@ -250,6 +250,21 @@ impl AppState {
             if c.provider.starts_with("openai-compatible")
                 || c.provider.starts_with("anthropic-compatible")
             {
+                // A connection saved with a placeholder base is refused at
+                // save time; if one slipped through (e.g. hand-edited store),
+                // still do not register it so it can never serve the public
+                // default for the family.
+                if let Some(base) = c.base_url.as_deref() {
+                    if !crate::config::is_usable_base_url(base) {
+                        tracing::warn!(
+                            provider = %c.provider,
+                            id = %c.id,
+                            base_url = %base,
+                            "skipping managed connection: placeholder baseUrl"
+                        );
+                        continue;
+                    }
+                }
                 let mut models = c.model_list.clone();
                 models.extend(c.synced_models.clone());
                 let base = c
@@ -831,7 +846,7 @@ mod tests {
                 "provider": "openai-compatible-kaopu",
                 "name": "考谱AI",
                 "api_key": "k",
-                "baseUrl": "https://example.test/v1",
+                "baseUrl": "https://api.kaopu.test/v1",
                 "models": ["kaopu-model"],
                 "synced_models": ["kaopu-synced"],
                 "enabled": true
@@ -929,7 +944,7 @@ mod tests {
             "provider": "openai-compatible-kaopu",
             "name": "考谱AI",
             "api_key": "k",
-            "baseUrl": "https://example.test/v1",
+            "baseUrl": "https://api.kaopu.test/v1",
             "models": ["hand-added"],
             "synced_models": ["upstream-a"],
             "synced_at_ms": 0,

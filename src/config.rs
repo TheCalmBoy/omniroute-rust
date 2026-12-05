@@ -32,6 +32,8 @@ pub fn is_usable_base_url(value: &str) -> bool {
         && !value.contains("example.")
         && !value.contains("your-")
         && !value.contains("placeholder")
+        && !value.contains("change-me")
+        && !value.contains("changeme")
 }
 
 // Rate limit defaults (parity: DEFAULT_API_LIMITS in `open-sse/config/constants.ts`
@@ -766,6 +768,17 @@ impl Config {
                 if c.enabled == Some(false) {
                     continue;
                 }
+                // A configured-but-placeholder base must not silently become
+                // the family's public API default (`requireCompatibleBaseUrl`
+                // parity): skip the family entirely and let the request-time
+                // guard surface the configuration error. A missing base is
+                // still allowed — the guard reports it at request time.
+                if let Some(base) = c.base_url.as_deref() {
+                    if !is_usable_base_url(base) {
+                        tracing::warn!(provider = %id, base_url = %base, "skipping compatible credential: placeholder baseUrl");
+                        continue;
+                    }
+                }
                 reg.register_dynamic(&id, c.base_url.clone(), c.api_type.clone(), c.model_list.clone());
             }
         }
@@ -777,6 +790,12 @@ impl Config {
                 let t = self.tuning.get(&id).cloned().unwrap_or_default();
                 if t.enabled == Some(false) {
                     continue;
+                }
+                if let Some(base) = t.base_url.as_deref() {
+                    if !is_usable_base_url(base) {
+                        tracing::warn!(provider = %id, base_url = %base, "skipping compatible tuning: placeholder baseUrl");
+                        continue;
+                    }
                 }
                 reg.register_dynamic(&id, t.base_url.clone(), t.api_type.clone(), t.models.clone());
             }
@@ -1149,3 +1168,4 @@ mod tests {
         assert_eq!(parsed.opencode_free.proxy_cooldown_secs, Some(45));
     }
 }
+

@@ -9,6 +9,16 @@ use std::sync::Arc;
 /// `openai-compatible-` family prefix (upstream `services/provider.ts`).
 pub const OPENAI_COMPATIBLE_PREFIX: &str = "openai-compatible-";
 
+/// Whether an id belongs to a compatible (bring-your-own-endpoint) family:
+/// `openai-compatible-*` or `anthropic-compatible-*` (`services/provider.ts`).
+///
+/// Used by [`Registry::register_dynamic_compatible`] to refuse registering a
+/// non-compatible provider through the guarded entry point, and by the
+/// executor's `requireCompatibleBaseUrl` guard (#13452).
+pub fn is_compatible_id(id: &str) -> bool {
+    id.starts_with(OPENAI_COMPATIBLE_PREFIX) || id.starts_with("anthropic-compatible-")
+}
+
 /// The full `apiType` matrix a compatible connection can speak, plus `None`
 /// meaning "nothing stored" (parity `getOpenAICompatibleType`, upstream
 /// `open-sse/services/provider.ts:52-82`).
@@ -256,12 +266,6 @@ pub struct RegistryEntry {
     /// public OpenAI/Anthropic API when the operator stored no `baseUrl`
     /// (`requireCompatibleBaseUrl`, #13452).
     pub is_compatible: bool,
-}
-
-/// `isOpenAICompatible` / `isAnthropicCompatible` parity: a dynamically
-/// registered connection id (never a static registry id).
-pub fn is_compatible_id(id: &str) -> bool {
-    id.starts_with("openai-compatible-") || id.starts_with("anthropic-compatible-")
 }
 
 fn entry(id: &str, format: Format, base_url: &str, auth_header: AuthHeader, models: &[&str]) -> RegistryEntry {
@@ -1184,6 +1188,44 @@ impl Registry {
         self.entries.write().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), Arc::new(e));
     }
 
+    /// `requireCompatibleBaseUrl` parity (open-sse/config/providerRegistry.ts:
+    /// 341-350): refuse to register a compatible provider whose only configured
+    /// base URL is a placeholder / template value ("https://your-provider.example",
+    /// "https://api.placeholder.example/v1", "change-me.example", or blank after
+    /// trimming) *or* whose id does not belong to a compatible family at all.
+    ///
+    /// Registering such an entry would hand the family's public-API default
+    /// (api.openai.com / api.anthropic.com) to a connection that was never
+    /// pointed at it — the operator's stored key would be sent to a real third
+    /// party instead of failing loudly at the configuration step. Genuinely
+    /// local bases (localhost / 127.0.0.1 / private nets) stay usable so
+    /// `is_local` detection is preserved; a non-placeholder public base is
+    /// unaffected.
+    pub fn register_dynamic_compatible(
+        &self,
+        id: &str,
+        base_url: Option<&str>,
+        api_type: Option<&str>,
+        models: Vec<String>,
+    ) -> Result<(), String> {
+        if !is_compatible_id(id) {
+            return Err(format!("provider '{id}' is not a compatible endpoint"));
+        }
+        let usable = base_url
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .filter(|base| crate::config::is_usable_base_url(base));
+        match usable {
+            Some(base) => {
+                self.register_dynamic(id, Some(base.to_string()), api_type.map(str::to_string), models);
+                Ok(())
+            }
+            None => Err(format!(
+                "provider '{id}' has no usable baseUrl — placeholder, blank or missing (open-sse/config/providerRegistry.ts requireCompatibleBaseUrl)"
+            )),
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<Arc<RegistryEntry>> {
         self.entries
             .read()
@@ -1276,6 +1318,70 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// compat-placeholder-base-url-rejection: an example./your-/placeholder
+    /// base must never reach the live registry, a valid local base still
+    /// registers as `is_local`, and a valid public base is unaffected.
+    #[test]
+    fn placeholder_base_urls_are_rejected_at_registration() {
+        let reg = Registry::new(static_registry());
+        for bad in [
+            "https://your-provider.example/v1",
+            "https://your-key.example/",
+            "https://api.placeholder/v1",
+            "https://change-me.example/v1",
+            "https://changeme.example/v1",
+            // An `example.` host (the classic RFC-2606 template base).
+            "https://example.com/v1",
+            "   ",
+        ] {
+            let err = reg
+                .register_dynamic_compatible(
+                    "openai-compatible-broken",
+                    Some(bad),
+                    None,
+                    vec!["m1".into()],
+                )
+                .unwrap_err();
+            assert!(
+                err.contains("no usable baseUrl"),
+                "placeholder base '{bad}' must be refused, got: {err}"
+            );
+            assert!(
+                reg.get("openai-compatible-broken").is_none(),
+                "placeholder base '{bad}' must not insert a registry entry"
+            );
+        }
+
+        let local = "http://127.0.0.1:8080/v1";
+        reg.register_dynamic_compatible(
+            "openai-compatible-local",
+            Some(local),
+            None,
+            vec!["m1".into()],
+        )
+        .expect("a local base is usable");
+        let entry = reg.get("openai-compatible-local").expect("local entry registered");
+        assert_eq!(entry.base_url, local);
+        assert!(entry.is_local, "a valid local base must register as is_local");
+
+        let public = "https://api.deepseek.com/v1";
+        reg.register_dynamic_compatible(
+            "openai-compatible-public",
+            Some(public),
+            None,
+            vec!["m1".into()],
+        )
+        .expect("a valid public base is usable");
+        let entry = reg.get("openai-compatible-public").expect("public entry registered");
+        assert_eq!(entry.base_url, public);
+        assert!(!entry.is_local, "a public base must not be flagged local");
+
+        // A compatible id is required; anything else is refused outright.
+        assert!(reg
+            .register_dynamic_compatible("openai", Some("https://api.openai.com/v1"), None, vec![])
+            .is_err());
+    }
 
     #[test]
     fn vision_capability_is_available_to_combo_catalogs() {

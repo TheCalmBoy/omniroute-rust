@@ -537,7 +537,14 @@ pub async fn provider_connections_create(
     } else if let Some(explicit) = requested_hidden {
         conn.hidden_models = explicit;
     }
-    apply_connection(&state, &mut conn);
+    if let Err(e) = apply_connection(&state, &mut conn) {
+        state.audit(
+            "provider_connection.upsert",
+            format!("provider={} id={} rejected: {e}", conn.provider, conn.id),
+            false,
+        );
+        return crate::errors::ApiError::new(400, e).into();
+    }
     state.audit(
         "provider_connection.upsert",
         format!("provider={} id={}", conn.provider, conn.id),
@@ -620,7 +627,14 @@ pub async fn provider_connections_update(
         || before.api_type != conn.api_type
         || before.model_list != conn.model_list
         || before.enabled != conn.enabled;
-    apply_connection(&state, &mut conn);
+    if let Err(e) = apply_connection(&state, &mut conn) {
+        state.audit(
+            "provider_connection.update",
+            format!("id={} rejected: {e}", conn.id),
+            false,
+        );
+        return crate::errors::ApiError::new(400, e).into();
+    }
     state.provider_connections.upsert(conn.clone());
     refresh_account_pool(&state, &conn.provider);
     if sync_relevant_change {
@@ -681,10 +695,37 @@ fn inherit_hidden_models(
 /// Register/refresh a connection in the live registry + credential overlay.
 /// Blank key/base URLs are normalized to `None` so an empty form field can
 /// never shadow the registry defaults (e.g. openrouter without a base URL).
-pub fn apply_connection(state: &Arc<AppState>, conn: &mut ProviderConnection) {
+///
+/// For a compatible (`*-compatible-*`) connection the stored `baseUrl` IS the
+/// endpoint, so a placeholder / template value (`your-`, `example.`, or
+/// `placeholder` host — `config::is_usable_base_url`) is refused here with a
+/// configuration error instead of registering the public API default
+/// (`requireCompatibleBaseUrl` parity). A blank base stays allowed: it means
+/// "inherit the registry default", which the request-time guard then refuses
+/// for compatible ids (see compat-base-url-required-guard).
+pub fn apply_connection(state: &Arc<AppState>, conn: &mut ProviderConnection) -> Result<(), String> {
     for field in [&mut conn.api_key, &mut conn.base_url] {
         if field.as_deref().map(str::trim).unwrap_or_default().is_empty() {
             *field = None;
+        }
+    }
+    // compat-placeholder-base-url-rejection (`requireCompatibleBaseUrl` parity,
+    // open-sse/config/providerRegistry.ts:341-350): a compatible endpoint is
+    // defined entirely by its `baseUrl`. A placeholder left in the form
+    // ("https://your-provider.example/v1", "…/placeholder…", "…example…") must
+    // not reach the live registry, where `register_dynamic` would otherwise
+    // serve the family's *public* API default and ship the operator's stored
+    // key to a third party they never configured. Blank still means "inherit
+    // the registry default", which the request-time guard refuses for
+    // compatible ids (see compat-base-url-required-guard).
+    if crate::registry::is_compatible_id(&conn.provider) {
+        if let Some(base) = conn.base_url.as_deref() {
+            if !crate::config::is_usable_base_url(base) {
+                return Err(format!(
+                    "connection '{}' has an unusable baseUrl '{base}': placeholder or example hosts are rejected for {} endpoints",
+                    conn.id, conn.provider
+                ));
+            }
         }
     }
     if conn.provider.starts_with("openai-compatible")
@@ -713,6 +754,7 @@ pub fn apply_connection(state: &Arc<AppState>, conn: &mut ProviderConnection) {
             .unwrap_or_else(|e| e.into_inner())
             .insert(conn.provider.clone(), cred);
     }
+    Ok(())
 }
 
 /// Rebuild one provider's account pool from the connection store.
@@ -1718,7 +1760,7 @@ mod tests {
             enabled: true,
             created_at_ms: 0,
         };
-        apply_connection(&state, &mut conn);
+        apply_connection(&state, &mut conn).expect("openrouter falls back to its default base");
         assert!(conn.base_url.is_none(), "blank base URL normalized");
         assert_eq!(
             state.base_url_for(&state.registry, "openrouter").as_deref(),
@@ -2185,4 +2227,106 @@ mod tests {
         );
         assert_eq!(egress.as_str(), "http_connect");
     }
+    /// compat-placeholder-base-url-rejection (`requireCompatibleBaseUrl` parity):
+    /// a compatible endpoint is defined entirely by its `baseUrl`. Saving one with
+    /// a placeholder / template base (`your-`, `example.`, `placeholder`) must be
+    /// refused with a configuration error instead of registering the family's
+    /// public API default, which would ship the operator's stored key to a third
+    /// party they never configured. A blank base stays allowed (it means "inherit
+    /// the registry default", which the request-time guard then refuses), and a
+    /// legitimate local or public base is unaffected.
+    #[test]
+    fn a_placeholder_base_url_is_rejected_at_connection_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+
+        for bad in [
+            "https://your-provider.example/v1",
+            "https://your-key.example/",
+            "https://api.placeholder/v1",
+            "https://change-me.example/v1",
+            "https://changeme.example/v1",
+            "https://example.com/v1",
+        ] {
+            let mut conn = ProviderConnection {
+                id: "c-placeholder".into(),
+                provider: "openai-compatible-broken".into(),
+                name: "broken".into(),
+                api_key: Some("sk-live".into()),
+                base_url: Some(bad.into()),
+                api_type: None,
+                proxy_url: None,
+                model_list: vec!["m1".into()],
+                synced_models: Vec::new(),
+                model_metadata: std::collections::HashMap::new(),
+                synced_at_ms: 0,
+                hidden_models: Vec::new(),
+                enabled: true,
+                created_at_ms: 0,
+            };
+            let err = apply_connection(&state, &mut conn)
+                .expect_err("a placeholder base must be refused at save time");
+            assert!(
+                err.contains("unusable baseUrl"),
+                "expected a configuration error for {bad}, got: {err}"
+            );
+            // The provider must NOT appear in the live registry with the public
+            // OpenAI default.
+            assert!(
+                state.registry.get("openai-compatible-broken").is_none(),
+                "a placeholder base must not register the family default for {bad}"
+            );
+        }
+
+        // A blank base still normalizes to "inherit the default" (no rejection).
+        let mut blank = ProviderConnection {
+            id: "c-blank".into(),
+            provider: "openai-compatible-blank".into(),
+            name: "blank".into(),
+            api_key: Some("sk-live".into()),
+            base_url: Some("   ".into()),
+            api_type: None,
+            proxy_url: None,
+            model_list: Vec::new(),
+            synced_models: Vec::new(),
+            model_metadata: std::collections::HashMap::new(),
+            synced_at_ms: 0,
+            hidden_models: Vec::new(),
+            enabled: true,
+            created_at_ms: 0,
+        };
+        apply_connection(&state, &mut blank).expect("blank base is normalized, not rejected");
+        assert!(blank.base_url.is_none());
+
+        // A legitimate local base still registers with is_local = true.
+        let local = "http://127.0.0.1:19201/v1";
+        let mut good_local = blank.clone();
+        good_local.id = "c-local".into();
+        good_local.provider = "openai-compatible-local".into();
+        good_local.base_url = Some(local.into());
+        apply_connection(&state, &mut good_local)
+            .expect("a valid local base is accepted");
+        let entry = state
+            .registry
+            .get("openai-compatible-local")
+            .expect("local connection registered");
+        assert_eq!(entry.base_url, local);
+        assert!(entry.is_local, "a valid local base must register as is_local");
+
+        // A legitimate public base is unaffected.
+        let public = "https://api.deepseek.com/v1";
+        let mut good_public = blank.clone();
+        good_public.id = "c-public".into();
+        good_public.provider = "openai-compatible-public".into();
+        good_public.base_url = Some(public.into());
+        apply_connection(&state, &mut good_public)
+            .expect("a valid public base is accepted");
+        let entry = state
+            .registry
+            .get("openai-compatible-public")
+            .expect("public connection registered");
+        assert_eq!(entry.base_url, public);
+        assert!(!entry.is_local, "a public base must not be flagged local");
+    }
+
 }
