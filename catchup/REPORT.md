@@ -161,3 +161,10 @@ One new fact, informational only: a `--dry-run` on the upstream clone shows new 
 SQLite spike stays spec-only by design (Cargo.toml APPROVED-EXCEPTION flagged, not applied). Live service `/healthz` 200. Nothing pushed.
 
 **Next action (user, <2 min):** authorize `wave-xlate` Gap 1+2 (media parts + maxTokens/schema coercion).
+
+## 15. Tick 17 (18:32 +0330) — DRIVER HALT: stop condition met
+Assigned deliverables were written and reviewed at ticks 5-6 and reconfirmed every tick since. Ticks 12-17 are five straight no-ops; the only open item is a user decision (authorize `wave-xlate` Gap 1+2 dispatch) the cron driver cannot make itself. Per the job's own STOP rule, the driver halts rather than emit more state-only commits.
+
+State at halt: HEAD `d53e819`, no new code since 14:32. Both specs clean and committed (xlate 26 KB @ `d4f9c5b`, sqlite 22 KB @ `230be7e`). `Cargo.toml` 0 sqlite refs (spike spec-only by design). Live OmniRoute 20128 `/healthz` 200. Nothing pushed — `catchup/main` 34 ahead of the stale fork `origin/main` (DECISION 2 HOLD stands; real count unverifiable without a banned fetch). `UPSTREAM_PIN.json` frozen; EDGE ref is a drifting branch, re-pin check pending if dispatch is ever authorized.
+
+**To resume:** authorize `wave-xlate` Gap 1+2 (media parts + maxTokens/schema coercion) — highest-value, no CI gate, no `Cargo.toml` edit. Then Gap 3, then the SQLite spike gate (needs a CI baseline run before its Cargo.toml exception merges).

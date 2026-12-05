@@ -217,3 +217,35 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
   that stale ref and can't be refreshed without lifting the DECISION 2 HOLD.
 - No substantive change this tick; 4th consecutive no-op. Single unblocking step unchanged:
   authorize `wave-xlate` Gap 1+2 (media parts + maxTokens/schema coercion).
+
+## Tick 17 (2026-12-05 18:32 +0330) — driver HALT; stop condition met
+- HEAD `d53e819` (tick 16). No new code commits since 14:32. `git status`: only
+  pre-existing untracked `catchup/launch-pi.sh` + `catchup/sandbox/` (never tracked,
+  772K, left alone).
+- Deliverables clean vs HEAD: `catchup/wave-xlate/TASK.md` 26 KB (last code commit
+  `d4f9c5b`), `catchup/wave-sqlite/TASK.md` 22 KB (`230be7e`). Cargo.toml still 0
+  `sqlite` refs (spike spec-only by design, correct).
+- **STOP CONDITION MET -> driver halting.** The job's stop condition is "the
+  assigned deliverables (SQLite spike TASK.md + translator gap TASK.md) are
+  written and reviewed." Both written (ticks 5-6) and reviewed (ticks 5-6,
+  reconfirmed 11-16). Ticks 12-17 are five consecutive no-ops; no assigned work
+  remains the driver can legally execute. The only open item is a user decision
+  (authorize `wave-xlate` Gap 1+2 dispatch), which the cron driver cannot make —
+  dispatching a build/test wave needs a CI-backed runner (Actions only, no local
+  cargo) plus an explicit go, and the runner holds no git creds / never pushes.
+- **Live OmniRoute 20128:** `/healthz` -> 200 (0.005s). One transient 5s timeout on
+  the first probe recovered on retry; listener present (`omniroute (v16...)` pid
+  902059 on `0.0.0.0:20128`). Read-only HTTP only — never touched.
+- **Nothing pushed.** `catchup/main` is 34 commits ahead of the stale fork
+  `origin/main` (last fetched 2026-12-01, pre-compat; real count unverifiable
+  without a fetch, which DECISION 2 HOLD bans). HOLD stands.
+- **Upstream pin (unchanged from tick 16):** `UPSTREAM_PIN.json` frozen
+  (fetched_at 2026-12-05T03:12). EDGE ref `release/v3.8.55` is a drifting branch;
+  a re-pin check is warranted before any EDGE-anchored `wave-xlate` citation is
+  treated as current — but only if dispatch is actually authorized. No `v3.8.55`
+  tag exists (newest real tag `v3.8.54-hotfix.1`).
+- **Fork CI:** unchanged — only 2026-12-04 runs. Nothing for catchup; SQLite gate
+  still has no CI baseline to compare against.
+- **Halt rationale:** more state-only commits add no value while the single blocker
+  is a human decision. Resume from `wave-xlate/TASK.md` Gap 1+2 -> Gap 3 -> SQLite
+  spike gate (needs a CI baseline run first) once authorized.
