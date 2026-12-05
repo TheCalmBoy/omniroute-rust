@@ -1,0 +1,33 @@
+[dispatch 04:01:05] queue: 4 task(s); image=localhost/pi-sandbox:1 snapshot=edge
+[dispatch 04:01:05] memory gate: 5604MB free, peak 512MB/agent -> safe=6 (>= requested 4)
+[dispatch 04:01:05] concurrency: OR_AGENTS=4 -> launching N=4
+xargs: warning: options --max-args and --replace/-I/-i are mutually exclusive, ignoring previous --max-args value
+[dispatch 04:01:06] launch task=cm-executors-001 attempt=1 container=pi-cm-executors-001-a1-100067
+[dispatch 04:01:06] launch task=cm-handlers-001 attempt=1 container=pi-cm-handlers-001-a1-100068
+[dispatch 04:01:06] launch task=cm-mcp-server-001 attempt=1 container=pi-cm-mcp-server-001-a1-100069
+[dispatch 04:01:06] launch task=cm-translator-001 attempt=1 container=pi-cm-translator-001-a1-100070
+[dispatch 04:01:11] task=cm-executors-001 attempt=1 -> failed (rc=1)
+[dispatch 04:01:11] task=cm-mcp-server-001 attempt=1 -> failed (rc=1)
+[dispatch 04:01:11] task=cm-handlers-001 attempt=1 -> failed (rc=1)
+[dispatch 04:01:11] task=cm-translator-001 attempt=1 -> failed (rc=1)
+[dispatch 04:01:11] launch task=cm-translator-001 attempt=2 container=pi-cm-translator-001-a2-100070
+[dispatch 04:01:11] launch task=cm-mcp-server-001 attempt=2 container=pi-cm-mcp-server-001-a2-100069
+[dispatch 04:01:11] launch task=cm-executors-001 attempt=2 container=pi-cm-executors-001-a2-100067
+[dispatch 04:01:11] launch task=cm-handlers-001 attempt=2 container=pi-cm-handlers-001-a2-100068
+[dispatch 04:01:16] task=cm-mcp-server-001 attempt=2 -> failed (rc=1)
+[dispatch 04:01:16] task=cm-translator-001 attempt=2 -> failed (rc=1)
+[dispatch 04:01:16] launch task=cm-translator-001 attempt=3 container=pi-cm-translator-001-a3-100070
+[dispatch 04:01:16] launch task=cm-mcp-server-001 attempt=3 container=pi-cm-mcp-server-001-a3-100069
+[dispatch 04:01:16] task=cm-handlers-001 attempt=2 -> failed (rc=1)
+[dispatch 04:01:16] task=cm-executors-001 attempt=2 -> failed (rc=1)
+[dispatch 04:01:16] launch task=cm-handlers-001 attempt=3 container=pi-cm-handlers-001-a3-100068
+[dispatch 04:01:16] launch task=cm-executors-001 attempt=3 container=pi-cm-executors-001-a3-100067
+[dispatch 04:01:21] task=cm-translator-001 attempt=3 -> failed (rc=1)
+[dispatch 04:01:21] task=cm-mcp-server-001 attempt=3 -> failed (rc=1)
+[dispatch 04:01:21] task=cm-translator-001 marked BLOCKED after 2 retries
+[dispatch 04:01:21] task=cm-mcp-server-001 marked BLOCKED after 2 retries
+[dispatch 04:01:21] task=cm-handlers-001 attempt=3 -> failed (rc=1)
+[dispatch 04:01:21] task=cm-handlers-001 marked BLOCKED after 2 retries
+[dispatch 04:01:21] task=cm-executors-001 attempt=3 -> failed (rc=1)
+[dispatch 04:01:21] task=cm-executors-001 marked BLOCKED after 2 retries
+[dispatch 04:01:21] all tasks processed

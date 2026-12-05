@@ -1,0 +1,3 @@
+Warning: Invalid settings file /home/node/.pi/agent/settings.json: EROFS: read-only file system, mkdir '/home/node/.pi/agent/settings.json.lock'
+Warning: models.json error: Availability refresh: EROFS: read-only file system, open '/home/node/.pi/agent/auth.json'
+Credential store read failed for omniroute: EROFS: read-only file system, open '/home/node/.pi/agent/auth.json'
