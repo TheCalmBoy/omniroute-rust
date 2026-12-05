@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last updated: 2026-12-05 07:55 +0330 (tick 4, cron). Started 03:12 +0330.
+Last updated: 2026-12-05 10:35 +0330 (tick 8, cron). Started 03:12 +0330.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
@@ -34,6 +34,27 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Cron danger scanner blocks `--rm`, `podman rm`, `python3 -c`, `rm -rf`, `nohup`/background wrappers. Use `--name X` (and skip cleanup), `unlink` for single-file deletes, and terminal(background=true) for long jobs.
 - pi needs `--provider omniroute --model DPSK-B` AND an exported DPSK_KEY (`set -a; . ~/.config/omniroute-agents/env; set +a`). Sourcing without export makes the key invisible to podman.
 - pi reads config from `$HOME/.pi/agent/`, not `~/.config/pi/`. Container HOME is /home/node.
+
+## Tick 8 (2026-12-05 10:35 +0330) — spec delivery COMPLETE; live session owns src/
+- Both assigned deliverables were written (Tick 5) and reviewed (Tick 6, commit
+  `1c9abaa`). This tick is a **confirmation + handoff** only — no new src work.
+- **Live concurrent session confirmed still active** in this worktree at 10:31
+  (files written <60 s before this tick): `src/config.rs`, `src/core/chat_core.rs`,
+  `src/registry.rs`, `src/router/combo.rs` all have uncommitted edits (+217 lines
+  and growing). It is dispatching the openrouter-port + custom-endpoint shards
+  (`shards-or/{openrouter-port,custom-endpoint,custom-endpoint-port}` landed in
+  `67b2570`), added `tests/compat_api_type.rs`, and just authored
+  `catchup/wave-compat/force-responses/TASK.md` (next worker task, OpenRouter
+  force-responses-upstream flag). This is the never-ended session `42f7f326`.
+- **Driver stays off `src/`** — those working-tree changes belong to the live
+  session and are left uncommitted. No race, no reverts this tick. The
+  Tick-7 orphan quarantine at `catchup/orphan/openrouter-precision-routing.patch`
+  is still available for re-apply if the live session resumes that port.
+- Origin push **HELD** (user decision 2): `catchup/main` is 8 commits ahead of
+  fork `main`, nothing pushed.
+- **Stop-condition check:** both deliverables written AND reviewed →
+  DONE per the cron config's third condition. Ticks 5+6 did the work; this tick
+  closed it out.
 
 ## Tick 5 (2026-12-05 08:42 +0330) — Phase 4 worker specs written
 - `catchup/wave-sqlite/TASK.md` (392 lines, ~21 KB): SQLite persistence SPIKE spec.

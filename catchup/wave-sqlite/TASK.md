@@ -280,14 +280,24 @@ target/release/omniroute`), and cold-start latency (time to first `/healthz`
 | Metric                    | Baseline | Post-sqlx limit         |
 |---------------------------|----------|-------------------------|
 | Idle RSS                  | measured | ≤ 150 MB (hard) / ≤ 160 MB (rollback trigger) |
+| Loaded RSS (5 interleaved mixed read/write request runs, pool warm) | measured | ≤ 150 MB sustained |
 | Release binary size delta | 0        | ≤ +5 MB                 |
 | Cold-start to `/healthz`  | measured | ≤ baseline + 200 ms, absolute < 500 ms |
+| p99 request latency (5 interleaved runs) | measured | no >10% regression vs the JSON baseline |
 | Idle CPU                  | ~0 %     | no measurable increase  |
 
+All three runs of the gate (baseline, loaded, post-sqlx) use the **same**
+`tools/resource-gate.sh` script (new file, see Section 7) so numbers are
+comparable. The "5 interleaved runs" gate is the hard one: 5 back-to-back
+mixed read/write request runs against a warm pool, p99 measured per run, and
+the *worst* run must still satisfy the ≤10% regression bar before sqlx can
+merge.
+
 Rollback triggers (any one is enough):
-- Idle RSS > 160 MB.
+- Idle RSS > 160 MB, or loaded RSS > 150 MB sustained across all 5 runs.
 - Binary grows more than +5 MB.
 - Cold-start exceeds 500 ms.
+- p99 latency regresses >10% vs the pre-sqlx JSON baseline on any of the 5 runs.
 - Any existing test in `cargo test --locked --all-features` regresses.
 
 If rolled back: revert the `Cargo.toml` change first, then the new `src/db/`
