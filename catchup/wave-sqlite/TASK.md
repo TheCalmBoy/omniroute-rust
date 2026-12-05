@@ -1,0 +1,392 @@
+# TASK: SQLite persistence spike (catchup/wave-sqlite) — SPEC ONLY
+
+Status: **spec**. Do not implement in the tick that writes this file. Implementation is
+a separate worker run (Pi on DPSK-B, or Codex) gated by Section 6.
+
+Target branch: `catchup/main` on `omniroute-rust`. Upstream reference: full clone at
+`~/work/upstream` (EDGE commit `e5853e43`).
+
+---
+
+## 1. Why this task exists
+
+The Rust fork has **no SQL persistence**. Durable state lives in JSON files flushed
+with `std::fs::write` (`src/state.rs` lines 765, 827, 854, 947), and aggregate state
+lives in-memory on `AppState`. Upstream (TypeScript, `better-sqlite3`) has **268 SQL
+migrations** under `~/work/upstream/src/lib/db/migrations/`. `catchup/DELTA.md:18`
+records this as *structural divergence — needs user decision*. `catchup/REPORT.md:53`
+records the chosen direction: **port via sqlx + SQLite**, not a JSON re-map.
+
+This task is the first spike of that port. Scope: **first 20 upstream migrations
+(`001`–`020`)**, mapped to fork ownership, and a thin sqlx spine to run them.
+
+Out of scope for this spike (do not touch):
+- Migrations `021`–`268`.
+- The dashboard (`src/server/dashboard_assets/` is embedded; no UI work here).
+- The OpenCode Zen free lane (`src/opencode_free.rs`) — fingerprint-sensitive; see
+  `AGENTS.md` and the test
+  `tests/integration.rs::opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials`
+  before any change. This spike must not change that lane at all.
+- Config layering (`src/config.rs` + `catchup/ledger/config-db.seed.md`).
+- Cargo version bump, tags, release notes.
+
+## 2. Fork-side touch points (verified)
+
+- `Cargo.toml` — the only place a new dependency is added. `[dependencies]` block is
+  at the top of the file; `[profile.release]` uses `opt-level=2`, `lto=false`,
+  `strip=true`.
+- `src/state.rs` (1169 lines) — `AppState` holds `provider_connections` at line ~220
+  and flushes JSON at lines 765, 827, 854, 947. This is the module that gains a
+  `SqlitePool` handle.
+- `src/config.rs` (1151 lines) — `Config` loading; NOT modified. SQLite owns durable
+  *state*, TOML/JSON still own *configuration*. First-wins layering unchanged.
+- `src/router/{circuit.rs,combo.rs,rate.rs}` — in-memory circuit/combo/rate state;
+  read-only for this spike. Migration `020` (combo sort order) lands as a column
+  but is not yet wired into `combo.rs`.
+- `.github/workflows/ci.yml` — runs `cargo test --locked --all-features`. No
+  `apt-get install libsqlite3-dev` step today; sqlx's bundled `sqlite` feature must
+  build without a system libsqlite3.
+- `AGENTS.md` — build/verify/resource-gate rules. Do not run `cargo fmt --all`.
+  Conventional Commits, English, imperative. Never commit `$DATA_DIR` contents.
+
+## 3. Upstream migrations 001–020 (verified inventory)
+
+Files live at `~/work/upstream/src/lib/db/migrations/`. Sizes and statement counts
+below were measured from the EDGE clone. All 20 are already **SQLite dialect** — the
+upstream header of `001` reads *"Initial schema for OmniRoute SQLite database"*, and
+upstream runs them through `better-sqlite3` (`src/lib/db/better-sqlite3.stub.js`). The
+only PostgreSQL markers in the whole 268-file set (`RETURNING`, `ON CONFLICT`, `::text`,
+`JSONB`) live in migrations **056** and **078**, which are out of scope. So "port to
+SQLite dialect" here means *port into sqlx + bundled libsqlite3*, not *rewrite SQL*:
+the worker copies the files verbatim and only adds `# fork-note:` comments where a
+fork-specific deviation is needed.
+
+| #  | File                                        | Lines | Bytes | SQL stmts | Fork owner | In spike? |
+|----|---------------------------------------------|------:|------:|----------:|------------|-----------|
+| 001 | `001_initial_schema.sql`                  |  226 | 6420 | ~35 | `src/state.rs` (`AppState`) — new core tables | **yes** |
+| 002 | `002_mcp_a2a_tables.sql`                  |   95 | 3553 | ~18 | MCP/A2A routes missing in fork | no (N/A) |
+| 003 | `003_provider_node_custom_paths.sql`      |    5 |  282 |   2 | `provider_connections.custom_paths` | **yes** |
+| 004 | `004_proxy_registry.sql`                  |   31 | 1080 |   6 | new `proxy_registry` (fork has none) | **yes** |
+| 005 | `005_combo_agent_fields.sql`              |   19 | 1125 |   4 | `combos` (fork `/v1/combos*`, `src/router/combo.rs`) | **yes** |
+| 006 | `006_detailed_request_logs.sql`           |   42 | 1780 |   6 | new `request_logs` (fork has no durable log) | **yes** |
+| 007 | `007_search_request_type.sql`             |    4 |  315 |   2 | `request_logs.request_type` enum | **yes** |
+| 008 | `008_registered_keys.sql`                 |   65 | 3433 |   7 | `api_keys` + 3 quota tables (fork `/v1/api-keys*`) | **yes** |
+| 009 | `009_requested_model.sql`                 |    9 |  532 |   2 | `request_logs.requested_model` column | **yes** |
+| 010 | `010_model_combo_mappings.sql`            |   19 |  929 |   3 | new `model_combo_mappings` (route missing) | **yes** |
+| 011 | `011_webhooks.sql`                        |   15 |  422 |   1 | webhooks route missing | no (N/A) |
+| 012 | `012_fix_token_input_cache_tokens.sql`    |   14 |  670 |   1 | amends `request_logs.token_*` | **yes** |
+| 013 | `013_quota_snapshots.sql`                 |   19 |  840 |   4 | new `quota_snapshots` (fork `/v1/quotas` in-memory) | **yes** |
+| 014 | `014_unified_log_artifacts.sql`           |   15 |  478 |   2 | new `log_artifacts` | **yes** |
+| 015 | `015_create_memories.sql`                 |   22 |  864 |   5 | memories route missing | no (N/A) |
+| 016 | `016_create_skills.sql`                   |   36 | 1433 |   8 | skills route missing | no (N/A) |
+| 017 | `017_version_manager_upstream_proxy.sql`  |   56 | 3780 |   6 | version-manager route missing | no (N/A) |
+| 018 | `018_call_logs_detailed_tokens.sql`       |    6 |  417 |   3 | `call_logs` (fork `/v1/logs`) | **yes** |
+| 019 | `019_context_handoffs.sql`                |   28 | 1215 |   4 | context-handoff route missing | no (N/A) |
+| 020 | `020_combo_sort_order.sql`                |   16 |  369 |   2 | `combos.sort_order` column | **yes** |
+
+**In-scope (16):** 001, 003–010, 012–014, 018, 020.
+**N/A this spike (4):** 002, 011, 015, 016, 017, 019 — record them in the mapping
+table as "skipped: route missing", but do **not** run their SQL. The migration
+runner must still reserve their sequence numbers so a later wave can slot them in.
+
+### 3.1 What 001 actually creates (schema spine)
+
+From the EDGE clone, `001_initial_schema.sql` declares these tables (all
+`CREATE TABLE IF NOT EXISTS`, all timestamps `TEXT`, all booleans `INTEGER DEFAULT`):
+
+- `provider_connections` — the big one. TEXT PK, `provider`, `auth_type`, OAuth
+  token columns (`access_token`, `refresh_token`, `expires_at`,
+  `token_expires_at`, `scope`, `project_id`), health/backoff columns
+  (`test_status`, `error_code`, `last_error*`, `backoff_level`,
+  `rate_limited_until`, `health_check_interval`, `last_health_check_at`,
+  `last_tested`), and `consecutive_use_count` / `rate_limit_protection`.
+  Indexes: `idx_pc_provider`, `idx_pc_active`, `idx_pc_provider_priority`.
+- `provider_nodes` — TEXT PK, `type`, `name`, `prefix`, `api_type`, `base_url`.
+- `key_value` — `(namespace, key)` composite PK, `value TEXT`. Generic KV.
+- `combos` — TEXT PK, `name UNIQUE`, `data TEXT` (JSON blob), timestamps.
+- `api_keys` — TEXT PK, `name`, `key UNIQUE` (sha256), `machine_id`.
+- `db_meta` — `key TEXT PK`, `value TEXT`. Migration bookkeeping.
+- `usage_history` — `INTEGER PK AUTOINCREMENT`, provider/model/tokens/latency.
+- `call_logs` — TEXT PK, method/path/status/model/provider/account/tokens +
+  combo fields + artifact fields + `has_*_body` flags.
+- `proxy_logs` — TEXT PK, proxy host/port/type, latency, `tls_fingerprint`.
+- `domain_fallback_chains`, `domain_budgets`, `domain_cost_history`,
+  `domain_lockout_state`, `domain_circuit_breakers` — domain-routing state.
+- `semantic_cache` — TEXT PK, `signature UNIQUE`, prompt-hash → response.
+
+### 3.2 What 008 adds
+
+Three tables: `registered_keys` (auto-provisioned API keys with quota metadata;
+`key` column stores the **sha256 of the key material**, `key_prefix` is the
+first 8 chars for display), `provider_key_limits`, `account_key_limits`.
+All TEXT PK / TEXT ISO timestamps / `INTEGER NOT NULL DEFAULT` booleans.
+
+### 3.3 FTS5 note (informational only)
+
+Upstream `022_add_memory_fts5.sql` and `023_fix_memory_fts_uuid.sql` (out of
+scope) use **SQLite FTS5 virtual tables**. Not relevant to 001–020, but it
+confirms the upstream dialect is SQLite-native. If a later wave ports FTS5, the
+sqlx bundled-sqlite build must be compiled with the `sqlite` feature flag that
+enables FTS5 (`libsqlite3-sys` bundles it by default with FTS5 on; verify with
+`SELECT sqlite_compileoption_used('ENABLE_FTS5');` at that time, not now).
+
+## 4. Spine design (when approved)
+
+### 4.1 Dependency addition — **NEEDS MANUAL APPROVAL**
+
+Append to `[dependencies]` in `Cargo.toml`:
+
+```toml
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio", "tls-rustls", "sqlite", "migrate", "macros",
+] }
+```
+
+Rationale:
+- `default-features=false` avoids pulling `native-tls`; the fork already pins
+  `reqwest` to `rustls-tls`. Keep the stack on one TLS impl.
+- The `sqlite` feature pulls `libsqlite3-sys`, which bundles and builds
+  libsqlite3 from source (C build step). CI has **no** `libsqlite3-dev`
+  install step today; bundled is the right call so no `ci.yml` change is
+  needed. Verify by running `cargo build --locked --all-features` locally
+  before pushing.
+- The `chrono` feature is **omitted** on purpose: upstream timestamps are
+  ISO-8601 `TEXT` and the fork already formats them as `String` via
+  `serde_json`. Adding chrono here would pull an extra crate for no gain.
+  If the worker later finds it needs real timestamp parsing, request it as a
+  separate approval.
+
+Alternative considered and **rejected for this spike**: `rusqlite` +
+hand-written migrations. Reason: sqlx's compile-time query checking and the
+`migrate!` macro give us the runner for free, and the ~2–4 MB binary cost is
+within the resource gate. Revisit only if Section 6 measurements fail.
+
+### 4.2 Module layout (proposed)
+
+```
+src/db/
+  mod.rs          // pub use pool::Db; re-export Migrator
+  pool.rs         // SqlitePool bootstrap + WAL pragmas
+  migrations/     // 001..020, fork-renamed, embedded via include_str!
+  import.rs       // one-shot JSON → SQLite import on first boot
+  tests.rs        // #[cfg(test)] round-trip helpers
+```
+
+Naming: keep upstream numeric prefixes (`001_...sql` … `020_...sql`) so the
+`_sqlx_migrations` table stays aligned with upstream's `db_meta` bookkeeping.
+**Do not** rename migration files; only the internal `-- Migration NNN: ...`
+header comment may gain a `# fork-note:` line explaining any deviation.
+
+### 4.3 Pool bootstrap
+
+```rust
+// src/db/pool.rs (sketch — do not commit until Section 6 gate passes)
+let opts = SqliteConnectOptions::new()
+    .filename(data_dir.join("omniroute.db"))
+    .journal_mode(SqliteJournalMode::Wal)
+    .synchronous(SqliteSynchronous::Normal)
+    .busy_timeout(Duration::from_secs(5))
+    .foreign_keys(true)
+    .create_if_missing(true);
+let pool = SqlitePoolOptions::new()
+    .max_connections(4)           // 1 writer + 3 readers; WAL allows concurrent reads
+    .acquire_timeout(Duration::from_secs(5))
+    .connect_with(opts).await?;
+sqlx::migrate!("./src/db/migrations").run(&pool).await?;
+```
+
+- WAL mode produces `-wal` and `-shm` sidecar files next to `omniroute.db`.
+  The `$DATA_DIR` backup story must include those sidecars; see Section 5.
+- `synchronous=NORMAL` is the standard WAL trade-off: fsync on checkpoint,
+  not on every commit. Upstream uses the default; if the worker cannot verify
+  upstream's `PRAGMA synchronous` setting, default to `NORMAL` and note the
+  choice in the PR body.
+- Do not enable `PRAGMA foreign_keys=ON` per-connection via raw SQL — set it
+  on `SqliteConnectOptions` so every pooled connection inherits it.
+
+### 4.4 JSON → SQLite import
+
+The first boot after this change finds existing `$DATA_DIR/provider-connections.json`
+files (see `src/state.rs:827`, `:854`, `:947`). Import once:
+
+1. On `AppState::new`, check `db_meta` for key `imported_from_json_v1`.
+2. If absent **and** the JSON file exists and is non-empty, parse it with the
+   existing `serde_json` structs and `INSERT ... ON CONFLICT(id) DO UPDATE`
+   each row into `provider_connections` (and any other table that has a JSON
+   predecessor).
+3. Set `db_meta.imported_from_json_v1 = timestamp` in the **same** sqlx
+   transaction as the inserts.
+4. Do **not** delete the JSON file. Keep it as a fallback read-only for one
+   release cycle. A later wave removes the reader.
+
+If the import fails (malformed JSON, disk full, locked DB), log the error via
+`tracing::error!` and **fall back to the JSON path**. Do not panic, do not
+refuse to start. The fork must remain bootable with a corrupted DB.
+
+### 4.5 Read/write surface
+
+In this spike, only **`provider_connections`** is wired end-to-end (read on
+`AppState::new`, write on the dashboard CRUD that currently calls
+`std::fs::write`). The other in-scope tables exist in the schema and are
+queryable, but no fork route reads or writes them yet — they are staged for
+later waves. This keeps the diff reviewable and makes rollback a one-line
+revert of the pool handle.
+
+Specifically:
+- **Read path**: replace the `std::fs::read_to_string(...)` at
+  `src/state.rs:748` region with a `SELECT * FROM provider_connections` on
+  boot. Keep the JSON reader as a fallback if the DB has 0 rows and the JSON
+  file exists (Section 4.4 case 2).
+- **Write path**: replace the three `std::fs::write(...provider-connections.json...)`
+  calls (lines 827, 854, 947) with upserts. Each call site must use a single
+  transaction; do not open a fresh connection per write.
+- **No change** to `/v1/api-keys*`, `/v1/combos*`, `/v1/quotas`, `/v1/logs`
+  route handlers in this spike. Their tables exist but are not yet authoritative.
+
+## 5. Backup and data-dir contract
+
+- `$DATA_DIR/omniroute.db` (+ `-wal`, `-shm`) is the new durable state.
+- `omniroute.toml`, `provider-credentials.json`, `dashboard-auth.json`,
+  `omniroute.pid` are **unchanged** in location and format.
+- WAL sidecars are part of the database. Any backup script that copies only
+  `omniroute.db` will lose uncommitted transactions. Either (a) run
+  `PRAGMA wal_checkpoint(TRUNCATE)` before backup, or (b) use the
+  `sqlite3_backup_*` API. The fork does not ship a backup script; if one
+  appears in `deploy/`, update it in the same PR.
+- `omniroute stop` reads `$DATA_DIR/omniroute.pid`. On shutdown, run
+  `pool.close().await` so WAL checkpoints cleanly. Add this to the existing
+  shutdown path in `src/server/mod.rs` or `src/main.rs` — wherever the axum
+  graceful-shutdown hook lives. Do not `std::process::exit` without closing
+  the pool; it leaves the `-wal` file in a state that requires recovery.
+
+## 6. Resource gate (from `AGENTS.md` + `catchup/RESOURCES.md`)
+
+Target: idle RSS ≤ **150 MB** (process-tree `VmRSS` sum), low idle CPU.
+
+Baseline to beat (measure **before** adding sqlx):
+
+```bash
+OMNIROUTE_DATA_DIR=$(mktemp -d) ./target/release/omniroute serve --port 20129 &
+PID=$!
+sleep 10
+grep VmRSS /proc/$PID/status
+kill $PID
+```
+
+Record the baseline `VmRSS` (idle), release-binary size (`stat -c%s
+target/release/omniroute`), and cold-start latency (time to first `/healthz`
+200). Then add sqlx and re-measure. **All three must hold:**
+
+| Metric                    | Baseline | Post-sqlx limit         |
+|---------------------------|----------|-------------------------|
+| Idle RSS                  | measured | ≤ 150 MB (hard) / ≤ 160 MB (rollback trigger) |
+| Release binary size delta | 0        | ≤ +5 MB                 |
+| Cold-start to `/healthz`  | measured | ≤ baseline + 200 ms, absolute < 500 ms |
+| Idle CPU                  | ~0 %     | no measurable increase  |
+
+Rollback triggers (any one is enough):
+- Idle RSS > 160 MB.
+- Binary grows more than +5 MB.
+- Cold-start exceeds 500 ms.
+- Any existing test in `cargo test --locked --all-features` regresses.
+
+If rolled back: revert the `Cargo.toml` change first, then the new `src/db/`
+module. Keep the measurement script (`tools/resource-gate.sh`, new file, see
+Section 7) — it is useful even after a rollback.
+
+## 7. Worker runbook (when this task is dispatched)
+
+A dispatched worker (Pi on DPSK-B, or Codex) does these steps in order. Do
+not skip the gate check at step 0.
+
+0. **Pre-flight**: confirm `git status` is clean on `catchup/main`. Confirm
+   the baseline measurements from Section 6 are recorded in this file's
+   Section 8 (fill them in now if not). If they are missing, **stop and
+   measure them first** — the whole gate depends on a baseline.
+1. **Branch**: `git checkout -b catchup/wave-sqlite` from `catchup/main`.
+2. **Read before writing**: read all 20 upstream files listed in Section 3
+   from `~/work/upstream/src/lib/db/migrations/`. Do not guess at column
+   names. Copy them verbatim into `src/db/migrations/` and only add a
+   `# fork-note:` comment if you deviate.
+3. **Cargo.toml**: add the sqlx block from Section 4.1. Run
+   `cargo build --locked --all-features` — this compiles libsqlite3 from
+   source; expect 2–5 minutes on the first build.
+4. **`src/db/` module**: `mod.rs`, `pool.rs`, `import.rs`, `tests.rs` per
+   Section 4.2–4.5. Wire the pool into `AppState`.
+5. **Swap the write sites**: lines 827, 854, 947 of `src/state.rs` (and any
+   others added since this spec was written — re-grep `provider-connections.json`).
+6. **Tests**:
+   - New: `tests/sqlite_persistence.rs` with `tempfile::TempDir` as
+     `$DATA_DIR`. Cover: (a) empty DB boots and migrates, (b) JSON import
+     path, (c) round-trip a provider connection, (d) corrupted-JSON fallback
+     still boots, (e) migration idempotence (run `migrate!` twice).
+   - Existing: `cargo test --locked --all-features` must stay green. Pay
+     special attention to `tests/integration.rs::opencode_free_lane_...`
+     (Section 1: this spike must not touch that lane).
+7. **Resource gate**: run the Section 6 measurements. Fill in Section 8.
+8. **Commit**: Conventional Commits, English, imperative. Suggested split:
+   - `feat(db): add sqlx sqlite spine and migrations 001-020`
+   - `feat(state): persist provider connections to sqlite`
+   - `test(db): add sqlite persistence round-trip and fallback tests`
+   - `docs(catchup): record wave-sqlite resource gate results`
+   Run `cargo test` before each commit. Do not run `cargo fmt --all`.
+9. **PR body**: link this file, paste the Section 8 gate table, and list
+   which of the 16 in-scope migrations are wired vs staged-only.
+
+Stop and ask the user (do not guess) if:
+- Any of the 16 in-scope migrations fails to parse with sqlx (sqlx's parser
+  is stricter than `better-sqlite3` on some SQLite syntax).
+- The bundled libsqlite3 fails to build on CI.
+- Existing integration tests deadlock on the shared `$DATA_DIR`.
+- The resource gate trips any rollback trigger.
+
+## 8. Resource-gate results (fill in during the worker run)
+
+| Metric                     | Baseline (pre-sqlx) | Post-sqlx | Verdict |
+|----------------------------|--------------------:|----------:|---------|
+| Idle `VmRSS` (MB)          | _not measured_      | _pending_ | pending |
+| Release binary size (MB)   | _not measured_      | _pending_ | pending |
+| Cold-start to `/healthz` (ms) | _not measured_   | _pending_ | pending |
+| Idle CPU                   | _not measured_      | _pending_ | pending |
+| `cargo test --locked --all-features` | green     | _pending_ | pending |
+
+The baseline row is **required before implementation starts** (Section 7
+step 0). If it is still "not measured" when this file is dispatched, the
+worker's first action is to measure it.
+
+## 9. Acceptance criteria
+
+This spike is done when **all** of the following are true:
+
+- [ ] `src/db/` module exists with the layout from Section 4.2.
+- [ ] `Cargo.toml` has the sqlx block from Section 4.1 and **no other**
+      dependency changes; version is **not** bumped.
+- [ ] All 16 in-scope migrations from Section 3 run cleanly via
+      `sqlx::migrate!` against a fresh `TempDir`.
+- [ ] The 6 N/A migrations (002, 011, 015, 016, 017, 019 — see the Section 3
+      table) are documented as skipped in a `fork-note` or a `SKIPPED.md`
+      under `src/db/migrations/`.
+- [ ] `provider_connections` round-trips through SQLite; the JSON writer at
+      `src/state.rs` lines 827 / 854 / 947 is replaced (or those lines have
+      moved — re-grep).
+- [ ] New tests in `tests/sqlite_persistence.rs` pass.
+- [ ] `cargo test --locked --all-features` is green.
+- [ ] `cargo clippy --all-targets -- -D warnings` adds **no new** warnings
+      (pre-existing ones are fine — see `AGENTS.md`).
+- [ ] Section 8 gate table is filled in and all four metrics are within
+      limits.
+- [ ] No `.env`, no `$DATA_DIR` contents, no credentials in the diff. Run
+      `git diff --cached` before every `git commit`.
+
+## 10. Non-goals (explicit)
+
+- Not porting migrations 021–268.
+- Not wiring `call_logs`, `usage_history`, `quota_snapshots`,
+  `registered_keys`, `model_combo_mappings`, `proxy_registry`,
+  `log_artifacts`, or `semantic_cache` to any fork route in this spike.
+- Not replacing `src/config.rs` TOML loading.
+- Not touching the OpenCode Zen free lane.
+- Not changing the dashboard.
+- Not introducing `chrono`, `time`, or any other date/time crate.
+- Not adding a migration-runner CLI subcommand. `sqlx::migrate!` at boot is
+  sufficient; a manual `omniroute db migrate` command is a later decision.

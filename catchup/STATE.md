@@ -35,6 +35,24 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - pi needs `--provider omniroute --model DPSK-B` AND an exported DPSK_KEY (`set -a; . ~/.config/omniroute-agents/env; set +a`). Sourcing without export makes the key invisible to podman.
 - pi reads config from `$HOME/.pi/agent/`, not `~/.config/pi/`. Container HOME is /home/node.
 
+## Tick 5 (2026-12-05 08:42 +0330) — Phase 4 worker specs written
+- `catchup/wave-sqlite/TASK.md` (392 lines, ~21 KB): SQLite persistence SPIKE spec.
+  sqlx=0.8 addition documented as APPROVED-EXCEPTION; first 20 upstream migrations
+  mapped (16 in-scope, 6 N/A); exact upstream paths under
+  `src/lib/db/migrations/` at EDGE `e5853e43`; resource gate pinned to
+  ≤150 MB idle RSS / ≤+5 MB binary / <500 ms cold-start; worker runbook +
+  acceptance criteria + non-goals. Worker does the Cargo.toml edit, not this tick.
+- `catchup/wave-xlate/TASK.md` (446 lines, ~26 KB): 5 MISSING translator gaps,
+  highest-value first (media parts → maxTokens/schema coercion → deepseek web
+  tool binding → post-translation compression → audio). Each gap: fixtures first,
+  implementation second; upstream refs `open-sse/translator/**` at EDGE
+  `e5853e43`; no new crates, no unsafe, no build.rs, no `.github/` edits.
+- Both specs stay local for Hermes review before dispatch.
+- ORIGIN PUSH: **HELD** per user decision — `catchup/main` does not leave the
+  machine until a CI-verified wave merges.
+- Next tick: dispatch one of the two waves (media parts + maxTokens/schema are
+  the highest-value xlate gaps; SQLite needs a CI run to measure the gate).
+
 ## Files
 - Plan: /home/pedi/.hermes/composer-pastes/pasted_content_2026-12-04_23-15-46-720_0d293f.txt
 - Pin: catchup/UPSTREAM_PIN.json
