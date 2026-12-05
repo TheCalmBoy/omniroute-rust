@@ -538,7 +538,7 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Spec now **32,503 bytes** (cap 40 KB), `git diff --check` clean.
 - Committed as `3f4e3c4`. `wave-xlate/TASK.md` untouched this tick (clean).
 - No `src/`, `Cargo.toml`, or `.github/` edit. No cargo, no push, no fetch.
-- **Ahead count: 41** vs `origin/main`. DECISION 2 (origin push) HOLD stands.
+- **Ahead count: 42** vs `origin/main` at this commit. DECISION 2 (origin push) HOLD stands.
 
 ## Tick 23 addendum (2026-12-05 23:55 +0330) — corrected my own §3.3 recipe
 - Re-read sqlx-core 0.9.0 (local registry) against the §3.3 option-1 recipe I had just
@@ -562,4 +562,4 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Committed as `fc99866`. This class of error (a plausible fix that would have failed the
   gate) is exactly why the specs were audited against source this wave.
 - No `src/`, `Cargo.toml`, or `.github/` edit. No cargo, no push, no fetch.
-- **Ahead count: 41** vs `origin/main`. DECISION 2 HOLD stands.
+- **Ahead count: 45** vs `origin/main` (41 at `23f9f51`, +4 this tick). DECISION 2 HOLD stands.
