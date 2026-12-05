@@ -35,3 +35,24 @@ Load 3.8/8, 5.4 GB available, 19 GB disk free. 4 concurrent pi containers well u
 - When green: merge all shards → `catchup/codemap/modules.json` + `CODEMAP.md` (script needed).
 - If any family stalls >2× TASK_TIMEOUT: split into smaller shards and re-dispatch.
 - Then Phase 2: reconcile ledger seeds with the fresh code map.
+
+## 8. ADDENDUM (Hermes, 05:25) — read before redoing work
+The 242 file-level detail entries in `catchup/codemap/SHARDS-MERGED.md` were
+produced by **Codex failover** (not this wave) while DPSK-B was saturated, and
+are already validated. They cover the same families as this 80-shard wave
+(executors 194, services 45, translators 3). Don't treat them as missing.
+
+Provider state this window: DPSK-B free route was **degraded 04:29–05:20**
+(20–40s per 1-token request at ZERO load, provider-side not box-side). It began
+recovering (~23s) at 05:20. The real concurrency cap is ~3–4, so guard on
+provider latency, not CPU/RAM. The 12-container orchestrator that OOM'd/failed
+across the board (rc=137/1) was hitting this — dispatch.sh's 4-concurrency cap
+is the correct design and the right fix.
+
+Decisions queued for the user (report them, don't guess): (a) persistence —
+port the 268 SQL migrations via sqlx+SQLite vs map onto JSON+TOML (rec: sqlx,
+resource-gated); (b) whether to push catchup/main to origin (rec: hold until a
+CI-verified wave merges).
+
+Everything on `catchup/main` is committed (HEAD 5a0875b); nothing pushed to
+origin; nothing merged to main.
