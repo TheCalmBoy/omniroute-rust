@@ -201,3 +201,32 @@ Tick 17 halted on "deliverables written and reviewed". That missed one thing the
 **Recommendation:** stop scheduling ticks until the user authorizes `wave-xlate` Gap 1+2 dispatch (no CI gate, no Cargo.toml edit — ~30–60 min of worker time). Then Gap 3, then the SQLite gate (needs a CI baseline first).
 
 **Next action (you, <2 min):** reply "go gap 1+2" to unblock the only thing left.
+
+## Tick 20 (2026-12-05 20:00 +0330) — specs now dispatch-ready at symbol level
+
+**No code, no spec edits, nothing pushed. Two new verification passes; one real
+upstream change absorbed.**
+
+- **Upstream EDGE moved:** `e5853e43…` → `2d2ca257f9044b407f9c29e63023498a7dfae50a`.
+  Re-checked the whole spec surface under the drift — all 7 `wave-xlate` source
+  paths are byte-identical at both SHAs, so the frozen `e5853e43…` port target
+  stays exact. The only translator-adjacent diff in the range is a test snapshot
+  (`tests/snapshots/provider/translate-path.json`, +26/−3), not source.
+- **SQLite scope confirmed real:** `src/lib/db/migrations/` contains 268 `.sql`
+  files upstream; `001`–`020` exist, so the spike's "first ~20" is accurate.
+- **Symbol audit (new, and the useful part):** every upstream export the xlate
+  spec tells a worker to port was confirmed present under that exact name —
+  `geminiMediaToOpenAI`, `videoPartToGemini`, `adjustMaxTokens`,
+  `DEFAULT_MAX_TOKENS = 64000`, `DEFAULT_MIN_TOKENS = 32000`, all 18
+  `schemaCoercion.ts` exports, `serializeDeepSeekToolPrompt`,
+  `buildToolConversationPrompt`, `parseDeepSeekToolCalls`,
+  `applyPostTranslationCompression`, `handleAudioTranslation`. Every `pub fn` in
+  the spec's implementation blocks has a 1:1 counterpart — no invented APIs.
+- **Readiness:** `localhost/pi-sandbox:6` present; DPSK-B `/v1/models` → 200 in
+  4.9 s; live 20128 `/healthz` → 200 (0.005 s). A dispatch runs the moment it is
+  authorized.
+- **Ahead of `origin/main`: 37** (DECISION 2 HOLD, no push).
+- **7th consecutive no-code tick.** Blocker is unchanged and belongs to the user.
+
+**Next action (you, <2 min):** reply "go gap 1+2" — then the driver dispatches
+Gap 1+2 (61 fixtures, 5 new Rust files, no CI gate, no `Cargo.toml` edit).

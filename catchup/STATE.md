@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last updated: 2026-12-05 14:40 +0330 (tick 11, cron). Started 03:12 +0330.
+Last updated: 2026-12-05 20:00 +0330 (tick 20, cron). Started 03:12 +0330.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
@@ -313,3 +313,46 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
   ahead-of-origin count with state commits.
 - **Resume order once authorized:** Gap 1+2 → Gap 3 → SQLite gate (needs a CI
   baseline run first). See tick 18 for the verified upstream pin context.
+
+## Tick 20 (2026-12-05 20:00 +0330) — specs promoted from "written" to "dispatch-ready, symbol-verified"
+- **No code, no spec edits, nothing pushed.** One genuinely new fact found and
+  two verification passes that earlier ticks had not done.
+- **New: upstream EDGE head moved** `e5853e43…` → `2d2ca257f9044b407f9c29e63023498a7dfae50a`
+  (release/v3.8.55, 2026-12-05). Re-verified under the drift:
+  - All 7 `wave-xlate` upstream paths are **byte-identical** at both SHAs
+    (`git rev-parse <sha>:<path>` compared pairwise → all OK), so the spec's
+    `e5853e43…` port target is still exact. Spec footnote already says this;
+    now independently confirmed.
+  - Only translator-adjacent change in the range is
+    `tests/snapshots/provider/translate-path.json` (+26/−3) — a test snapshot,
+    not a source surface. No spec impact.
+  - `wave-sqlite` migration path confirmed: `src/lib/db/migrations/` holds **268**
+    `.sql` files at `2d2ca25`; files `001`–`020` present on disk, so the
+    "first ~20" scope is real and correctly cited.
+- **New: symbol-level audit of the xlate spec.** Every upstream export the spec
+  tells a worker to port was confirmed to exist under that exact name at
+  `2d2ca25`:
+  - Gap 1: `geminiMediaToOpenAI`, `videoPartToGemini`.
+  - Gap 2: `adjustMaxTokens` + `DEFAULT_MAX_TOKENS = 64000`,
+    `DEFAULT_MIN_TOKENS = 32000` (spec cites `constants.ts:188/:191` — exact),
+    and all 18 `schemaCoercion.ts` exports the spec's Rust API mirrors
+    (`coerceSchemaNumericFields`, `stripInvalidRegexPatterns`,
+    `sanitizeToolId`, `hasRootLevelSchemaUnion`,
+    `normalizeClaudeToolInputSchema`, …).
+  - Gap 3: `serializeDeepSeekToolPrompt`, `buildToolConversationPrompt`,
+    `parseDeepSeekToolCalls`.
+  - Gap 4: `applyPostTranslationCompression`. Gap 5: `handleAudioTranslation`.
+  - Every `pub fn` in the spec's "Implementation" blocks has a 1:1 upstream
+    counterpart — no invented API names.
+- **Infra readiness probe (read-only):** `localhost/pi-sandbox:6` (and `:5`)
+  present in podman; DPSK-B `GET /v1/models` → 200 in 4.9 s. Live 20128
+  `/healthz` → 200, 0.0046 s. So a dispatch is runnable the moment it is
+  authorized.
+- **Ahead of `origin/main`: 37.** DECISION 2 HOLD stands — no fetch, no push.
+- **Status:** both deliverables now verified at three levels (structure → pin →
+  symbol) and are dispatch-ready. Tick 20 is the 7th consecutive tick with no
+  code change; the blocker is unchanged and is the user's, not the driver's:
+  authorize `wave-xlate` Gap 1+2 dispatch.
+- **Recommendation: HALT after this tick.** Further ticks can only re-derive the
+  above. Resume on (a) explicit Gap 1+2 dispatch authorization, or (b) a widened
+  mandate.
