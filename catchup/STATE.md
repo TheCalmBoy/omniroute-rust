@@ -677,3 +677,7 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
   current upstream head. No further overnight spec work is warranted; the
   remaining risk is in the code, and code work is user-gated (Cargo.toml
   APPROVED-EXCEPTION review + dispatch authorization).
+
+## Overnight tick 2026-12-06 01:55 — no change
+- Nothing to do. Both deliverables (`wave-sqlite/TASK.md`, `wave-xlate/TASK.md`) remain written and were re-validated against upstream `release/v3.8.55` head `3a3e817a` last tick (migrations 001–020 byte-identical; wave-xlate targets unchanged). No TASK.md edit, no src/ edit, no cargo, no push. DECISION 2 HOLD stands.
+- HEAD `b7d8b02`, ahead 51 vs `origin/main` `a2952f0`, tree clean (3 untracked sandbox files only).
