@@ -249,3 +249,41 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - **Halt rationale:** more state-only commits add no value while the single blocker
   is a human decision. Resume from `wave-xlate/TASK.md` Gap 1+2 -> Gap 3 -> SQLite
   spike gate (needs a CI baseline run first) once authorized.
+
+## Tick 18 (2026-12-05 19:25 +0330) — UNHALTED: pin re-verified, both specs hardened
+- The tick-17 halt assumed no work remained that the driver could legally do. That
+  was too strong: the halt flag itself said a **re-pin check is warranted** before
+  any EDGE-anchored citation is treated as current. Nobody had run it. Ran it now.
+- **Upstream pin check (read-only, `~/work/upstream`, no fork mutation):**
+  - `release/v3.8.55` head moved: `e5853e43…` → `2d2ca257f9044b407f9c29e63023498a7dfae50a`
+    (+202 commits, 734 files, +15072/−2211).
+  - New branch `release/v3.8.56` appeared — **same commit** as the new 55 head.
+    Still **no `v3.8.55` or `v3.8.56` tag**; newest real tag remains
+    `v3.8.54-hotfix.1` (`68013fa7`). Pin note stands.
+  - **All 7 `wave-xlate` cited paths are byte-identical** at `e5853e43` and
+    `2d2ca257` (`git diff --stat` → 0 files). Gap table needs no re-derivation.
+  - **Migrations `001`–`020` are byte-identical** too. One migration was added at
+    head: `20261130222148_call_logs_quota_metadata.sql` (date-named, outside the
+    spike's `001`–`020` scope). Head migration count 269, not 268.
+  - Conclusion: **`UPSTREAM_PIN.json` stays frozen and correct.** No re-pin, no
+    fork edit needed. Both specs remain actionable verbatim.
+- **Spec hardening (2 files, doc-only, no `src/`, no `Cargo.toml`):**
+  - `catchup/wave-xlate/TASK.md` §"Upstream refs": added footnote ¹ recording the
+    re-pin verification and the explicit "do not re-pin" instruction, with the
+    byte-identical evidence and the new head SHA.
+  - `catchup/wave-sqlite/TASK.md` §header: same verification note, plus the new
+    migration filename/count correction and the timestamp-order caveat for any
+    future scope expansion.
+  - Effect: a worker picking up either spec can no longer be confused by a
+    drifted EDGE branch, and cannot accidentally "refresh" citations to a head
+    that no longer matches the frozen pin's intent.
+- **Live OmniRoute 20128:** `/healthz` → 200 (0.005s). Read-only, untouched.
+- **Fork CI:** no new runs; nothing for catchup. SQLite gate still lacks a CI
+  baseline.
+- **Nothing pushed.** `catchup/main` now 35 ahead of the stale `origin/main`
+  (last fetched 2026-12-01). DECISION 2 HOLD stands — no fetch, no push.
+- **Untracked leftovers untouched:** `catchup/launch-pi.sh`,
+  `catchup/sandbox/skills-manifest.txt`, `catchup/sandbox/skills/`.
+- **Status:** both deliverables stay written + reviewed, now additionally
+  pin-verified. Open item is unchanged and still the user's: authorize
+  `wave-xlate` Gap 1+2 dispatch.

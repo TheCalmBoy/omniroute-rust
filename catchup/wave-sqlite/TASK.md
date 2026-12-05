@@ -6,6 +6,17 @@ a separate worker run (Pi on DPSK-B, or Codex) gated by Section 6.
 Target branch: `catchup/main` on `omniroute-rust`. Upstream reference: full clone at
 `~/work/upstream` (EDGE commit `e5853e43`).
 
+**Pin re-verified 2026-12-05T19:25+03:30.** Upstream default branch moved on
+(`release/v3.8.55` → `2d2ca257f9044b407f9c29e63023498a7dfae50a`, +202 commits /
++734 files); `release/v3.8.56` is the same commit, still no tag. **Migrations
+`001`–`020` are byte-identical** between `e5853e43` and `2d2ca25`, so the Section 3
+inventory below is unchanged — port from `e5853e43` verbatim, do not re-pin
+(`catchup/UPSTREAM_PIN.json` is `"frozen": true`). The single migration added at
+head is `20261130222148_call_logs_quota_metadata.sql` — date-named, outside
+`001`–`020`; head now has 269 migration files, not 268. Note for any future scope
+expansion: upstream applies files in timestamp order, so `001`–`241` run first,
+then date-named ones like this.
+
 ---
 
 ## 1. Why this task exists

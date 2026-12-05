@@ -34,13 +34,20 @@ Each gap ships **fixtures first, implementation second** (Phase-4 format).
 
 | # | Gap | Upstream path | Upstream sha | Shard entry |
 |---|---|---|---|---|
-| 1 | media parts | `open-sse/translator/helpers/mediaContentParts.ts` | `e5853e43…` | `helpers/mediaContentParts.ts` |
-| 2 | maxTokens / schema | `open-sse/translator/helpers/maxTokensHelper.ts`, `helpers/schemaCoercion.ts` | `e5853e43…` | same two paths |
-| 3 | deepseek web tools | `open-sse/translator/deepseekWebTools.ts`, `deepseekWebToolBinding.ts` | `e5853e43…` | both paths |
-| 4 | post-translation compression | `open-sse/handlers/chatCore/postTranslationCompression.ts` | `e5853e43…` | (chatCore row in `translators.seed.md`) |
-| 5 | audio translation | `open-sse/handlers/audioTranslation.ts` | `e5853e43…` | (audio row in `translators.seed.md`) |
+| 1 | media parts | `open-sse/translator/helpers/mediaContentParts.ts` | `e5853e43…`¹ | `helpers/mediaContentParts.ts` |
+| 2 | maxTokens / schema | `open-sse/translator/helpers/maxTokensHelper.ts`, `helpers/schemaCoercion.ts` | `e5853e43…`¹ | same two paths |
+| 3 | deepseek web tools | `open-sse/translator/deepseekWebTools.ts`, `deepseekWebToolBinding.ts` | `e5853e43…`¹ | both paths |
+| 4 | post-translation compression | `open-sse/handlers/chatCore/postTranslationCompression.ts` | `e5853e43…`¹ | (chatCore row in `translators.seed.md`) |
+| 5 | audio translation | `open-sse/handlers/audioTranslation.ts` | `e5853e43…`¹ | (audio row in `translators.seed.md`) |
 
 All upstream shas = `e5853e435d2c3f613ef20f7d983e14bf0c318ac8`.
+
+¹ **Pin re-verified 2026-12-05T19:25+03:30.** All seven paths above are
+**byte-identical** between `e5853e43` and the new default-branch head
+`2d2ca257f9044b407f9c29e63023498a7dfae50a` (`git diff --stat e5853e43 2d2ca25 --
+<those 7 paths>` → 0 files changed). Port from `e5853e43` and the result is still
+current. Do **not** re-pin; the SHA is fixed on purpose via
+`catchup/UPSTREAM_PIN.json` (`"frozen": true`).
 
 ## Constants to reuse (do NOT re-derive)
 

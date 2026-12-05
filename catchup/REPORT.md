@@ -168,3 +168,21 @@ Assigned deliverables were written and reviewed at ticks 5-6 and reconfirmed eve
 State at halt: HEAD `d53e819`, no new code since 14:32. Both specs clean and committed (xlate 26 KB @ `d4f9c5b`, sqlite 22 KB @ `230be7e`). `Cargo.toml` 0 sqlite refs (spike spec-only by design). Live OmniRoute 20128 `/healthz` 200. Nothing pushed — `catchup/main` 34 ahead of the stale fork `origin/main` (DECISION 2 HOLD stands; real count unverifiable without a banned fetch). `UPSTREAM_PIN.json` frozen; EDGE ref is a drifting branch, re-pin check pending if dispatch is ever authorized.
 
 **To resume:** authorize `wave-xlate` Gap 1+2 (media parts + maxTokens/schema coercion) — highest-value, no CI gate, no `Cargo.toml` edit. Then Gap 3, then the SQLite spike gate (needs a CI baseline run before its Cargo.toml exception merges).
+
+## 16. Tick 18 (19:25 +0330) — UNHALT: upstream pin re-verified, 2 spec footnotes added
+Tick 17 halted on "deliverables written and reviewed". That missed one thing the halt note itself flagged: the pinned EDGE ref is a *branch*, so a re-pin check was still outstanding. Ran it.
+
+**Pin check result (read-only, `~/work/upstream`):**
+- `release/v3.8.55` head drifted: `e5853e43` → `2d2ca257` (+202 commits, 734 files).
+- New branch `release/v3.8.56` = the same commit. Still **no v3.8.55/v3.8.56 tag**; newest tag still `v3.8.54-hotfix.1`.
+- All **7** `wave-xlate` cited paths are byte-identical across the drift (0 files changed).
+- Migrations **001–020 byte-identical**; one date-named migration added at head (`20261130222148_call_logs_quota_metadata.sql`, outside spike scope). Head = 269 migration files.
+- Verdict: `UPSTREAM_PIN.json` stays frozen and correct. **No re-pin needed**, both specs valid verbatim.
+
+**Edits (doc-only, 2 files, no `src/`, no `Cargo.toml`):**
+- `catchup/wave-xlate/TASK.md`: footnote ¹ under the path@SHA table with the verification evidence + explicit "do not re-pin".
+- `catchup/wave-sqlite/TASK.md`: pin-verification note in the header + migration count/filename correction + timestamp-order caveat.
+
+**State:** live 20128 `/healthz` 200 (0.005s), untouched. Nothing pushed (`catchup/main` 35 ahead of stale `origin/main`; DECISION 2 HOLD). No fork CI runs; SQLite gate still has no baseline. Untracked `launch-pi.sh` + `sandbox/` left alone.
+
+**Still the user's call:** authorize `wave-xlate` Gap 1+2 (media parts + maxTokens/schema coercion) — no CI gate, no `Cargo.toml` edit. Then Gap 3, then the SQLite gate.
