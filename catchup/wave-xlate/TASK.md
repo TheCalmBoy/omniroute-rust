@@ -80,6 +80,16 @@ All upstream shas = `e5853e435d2c3f613ef20f7d983e14bf0c318ac8`.
 current. Do **not** re-pin; the SHA is fixed on purpose via
 `catchup/UPSTREAM_PIN.json` (`"frozen": true`).
 
+² **Re-checked 2026-12-06T00:2x+03:30 against a newer head**, `3a3e817aa971ae1cd31da1bd128c82badec5d1c9`
+(`release/v3.8.55` advanced again, +? commits). Of the 12 paths this task cites,
+**11 are unchanged**; the only one that moved is
+`open-sse/services/compression/strategySelector.ts` (Gap 4), which gained a
+`projectGeminiToolOutputs` projection wrapper around `applyCompression` /
+`applyCompressionAsync` (+19/−2). That wrapper is a Gemini-specific
+tool-output shim, **not** part of the deferred-stage contract Gap 4 ports — Gap 4's
+target is `postTranslationCompression.ts`, which is unchanged. Conclusion: no text
+in this task changes. Do not re-pin.
+
 ## Constants to reuse (do NOT re-derive)
 
 From upstream `open-sse/config/constants.ts:188` and `:191`:

@@ -6,10 +6,19 @@ a separate worker run (Pi on DPSK-B, or Codex) gated by Section 6.
 Target branch: `catchup/main` on `omniroute-rust`. Upstream reference: full clone at
 `~/work/upstream` (EDGE commit `e5853e43`).
 
-**Pin re-verified 2026-12-05T19:25+03:30.** Upstream default branch moved on
-(`release/v3.8.55` → `2d2ca257f9044b407f9c29e63023498a7dfae50a`, +202 commits /
-+734 files); `release/v3.8.56` is the same commit, still no tag. **Migrations
-`001`–`020` are byte-identical** between `e5853e43` and `2d2ca25`, so the Section 3
+² **Re-checked 2026-12-06 00:35 +0330 against a newer head**,
+`3a3e817aa971ae1cd31da1bd128c82badec5d1c9` (`release/v3.8.55` advanced again).
+Migrations `001`–`020` are still byte-identical, and
+`migrationRunner.ts` gained only +8 lines: a new `case "20261130222148"` guard for
+the *date-named* call-log-quota-metadata migration noted in the pin block above —
+i.e. a migration outside `001`–`020`. The `003`/`005`/`007`/`009`/`012`/`018`/`020`
+cases this task relies on are unchanged, and `isSchemaAlreadyApplied` is still at
+`:506` (call site moved `:1300`→`:1308`). No text below changes. Do not re-pin.
+
+The prior pin check: **re-verified 2026-12-05T19:25+03:30** — upstream default branch
+had moved (`release/v3.8.55` → `2d2ca257f9044b407f9c29e63023498a7dfae50a`, +202
+commits / +734 files); `release/v3.8.56` was the same commit, still no tag.
+**Migrations `001`–`020` are byte-identical** between `e5853e43` and `2d2ca25`, so the Section 3
 inventory below is unchanged — port from `e5853e43` verbatim, do not re-pin
 (`catchup/UPSTREAM_PIN.json` is `"frozen": true`). The single migration added at
 head is `20261130222148_call_logs_quota_metadata.sql` — date-named, outside
@@ -244,10 +253,19 @@ enables FTS5 (`libsqlite3-sys` bundles it by default with FTS5 on; verify with
 Append to `[dependencies]` in `Cargo.toml`:
 
 ```toml
-sqlx = { version = "0.8", default-features = false, features = [
+sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio", "tls-rustls", "sqlite", "migrate", "macros",
 ] }
 ```
+
+**Pin must be `0.9`, not `0.8`.** `with_migrations` does not exist in 0.8: the 0.8
+`Migrator` is constructible only via `Migrator::new` (file source) or `migrate!()`
+(all `pub fns`: `new`/`set_ignore_missing`/`set_locking`/`iter`/`version_exists`/
+`run`/`run_direct`/`undo` — `sqlx-core-0.8.0/src/migrate/migrator.rs:74-211`), so the
+§3.3 filtered-vec recipe would not compile. Both 0.8.0 and 0.9.0 crates are in the
+local registry cache and vendored src; verified by unpacking both. 0.9.0 declares
+`rust-version = "1.94.0"`; repo CI pins `toolchain: stable` (1.100.1 locally), so
+the MSRV is satisfied.
 
 Rationale:
 - `default-features=false` avoids pulling `native-tls`; the fork already pins

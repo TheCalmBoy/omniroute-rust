@@ -574,3 +574,33 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - **Next tick should NOT audit these specs again.** Two independent source passes have run on
   each; a third is churn. The only open item is the user's dispatch authorization.
 - **Ahead: 46.** DECISION 2 (origin push) HOLD stands.
+
+## Tick 24 (2026-12-06 00:27 +0330) — 3rd-pass dispatch-readiness check: 1 defect fixed
+- **No re-audit.** Ran the cheap structural check the previous tick skipped: every
+  upstream path both specs cite must exist at the pinned EDGE `e5853e43`, and
+  migrations `001`–`020` must be byte-identical to the current upstream head.
+- **Dispatch-readiness: PASS.**
+  - wave-xlate cites 12 upstream paths; **all 12 exist** at `e5853e43`.
+  - wave-sqlite cites migrations `001`–`020`; **all 20 exist** at `e5853e43`, and
+    `001`/`020` are byte-identical to head (`git rev-parse` object-hash compare).
+- **Upstream drift check** against newer head `3a3e817aa9` (`release/v3.8.55`):
+  11 of the 12 translator paths unchanged; only
+  `open-sse/services/compression/strategySelector.ts` moved (+19/−2, a Gemini
+  tool-output projection wrapper), and that path is *not* Gap 4's target
+  (`postTranslationCompression.ts`, unchanged). Migrations `001`–`020` unchanged;
+  `migrationRunner.ts` +8 lines (a new `20261130222148` guard, outside `001`–`020`);
+  `isSchemaAlreadyApplied` still `:506`, call site `:1300`→`:1308`.
+  **No spec text changes from drift.** Footnotes ² added to both specs.
+- **Found and fixed a real defect** that the tick-23 audit missed:
+  wave-sqlite §4.1 pinned `sqlx = "0.8"` while its corrected §3.3 recipe uses
+  `Migrator::with_migrations(...)` — **that fn does not exist in 0.8**. Unpacked
+  `sqlx-core-0.8.0.crate` from the registry cache: 0.8 `Migrator` is constructible
+  only via `Migrator::new` (file source) / `migrate!()` (`pub fns` at
+  `migrator.rs:74-211`, no `with_migrations`), so the recipe would not compile.
+  Fixed pin to `0.9`; noted 0.9 declares `rust-version = "1.94.0"` and repo CI pins
+  `toolchain: stable` (1.100.1 locally), so MSRV is satisfied.
+- **Corrected the ahead-count** (my tick-23 close said 46; actual 47 — `5bcd9db`
+  was already committed when I wrote it). This tick commits one doc commit → 48.
+- Specs now **35,524 B** (sqlite) + **37,395 B** (xlate), both < 40 KB cap.
+- No `src/`, `Cargo.toml`, or `.github/` edit. No cargo, no push, no fetch.
+  DECISION 2 (origin push) HOLD stands. Dispatch authorization still pending.

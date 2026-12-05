@@ -372,3 +372,33 @@ docs or memory.
 **Next action (you, <2 min):** reply **"go gap 1+2"** (translator wave, no `Cargo.toml`
 edit) or **"go sqlite"** (needs the APPROVED-EXCEPTION Cargo.toml review first). Both specs
 are source-verified and dispatchable.
+
+---
+
+## Tick 24 (2026-12-06 00:27 +0330) — dispatch-readiness verified, 1 blocking defect fixed
+
+**Both specs are dispatchable.** This tick did not re-audit them; it ran the structural
+check that was skipped: does every upstream reference the specs cite actually resolve?
+
+| Check | Result |
+|---|---|
+| 12 translator paths cited by `wave-xlate` exist at EDGE `e5853e43` | **12/12 OK** |
+| 20 migrations cited by `wave-sqlite` exist at EDGE `e5853e43` | **20/20 OK** |
+| `001`/`020` byte-identical to head (`2d2ca25`, `3a3e817a`) | **identical** |
+| Drift at newer head `3a3e817a`: 12 translator paths | 11 unchanged, 1 moved (not Gap 4's target) |
+| Drift: migrations `001`–`020` | unchanged |
+| Drift: `migrationRunner.ts` | +8 lines, a `20261130222148` guard outside scope |
+
+**Fixed: `sqlx` version contradiction.** `wave-sqlite` §4.1 pinned `sqlx = "0.8"` but §3.3's
+corrected recipe calls `Migrator::with_migrations(...)`. That function does not exist in
+0.8 — unpacked `sqlx-core-0.8.0.crate` and listed its API: construction is only
+`Migrator::new` (file source) or `migrate!()`. The recipe would not have compiled, and the
+failure would have surfaced at the CI gate as a confusing "no function" error. Pin corrected
+to `0.9`; MSRV `1.94.0` is inside CI's `stable` (1.100.1).
+
+**Specs:** 35,524 B + 37,395 B (cap 40 KB). `git diff --check` clean. Ahead 48 vs
+`origin/main` `a2952f0`. No `src/`, `Cargo.toml`, `.github/` edit; no cargo; no push.
+
+**Next action (you, <2 min):** reply **"go gap 1+2"** (translator wave, no `Cargo.toml`
+edit) or **"go sqlite"** (needs the manual `Cargo.toml`+`Cargo.lock` review first — now
+pinned to 0.9). Nothing else is blocking.
