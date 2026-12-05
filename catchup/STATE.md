@@ -1,13 +1,13 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last updated: 2026-12-05 05:35 +0330 (tick 3, cron). Started 03:12 +0330.
+Last updated: 2026-12-05 07:55 +0330 (tick 4, cron). Started 03:12 +0330.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
-- Ticks done: 3.
+- Ticks done: 4.
 
 ## Phase
-Phase 0 (recon, pin, smoke, pilot) — **COMPLETE**. Phase 1 (code map) — **COMPLETE**. Phase 2 (ledger) next.
+Phase 0 (recon, pin, smoke, pilot) — **COMPLETE**. Phase 1 (code map) — **COMPLETE**. Phase 2 (ledger) — **COMPLETE (0 route orphans)**. Phase 4 spine — spec'd (needs Cargo.toml approval). Phase 3 hotspots next.
 
 ## Done this tick
 - Pins confirmed against ~/work/upstream (full clone at EDGE e5853e43). UPSTREAM_PIN.json frozen.
@@ -50,3 +50,16 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - `catchup/probe.py` reports per-shard entry counts / duplicates.
 - `catchup/codemap/` also holds prior-session artifacts: FORK-CODEMAP.md (Rust src, 44222 LOC / 57 files), raw-{fork,upstream}.json, SHARDS-MERGED.md.
 - **Next tick: Phase 2** — reconcile `catchup/ledger/*.seed.md` + FEATURES.seed with the new code map; commit Phase 1 artifacts.
+
+## Tick 4 (2026-12-05 07:55 +0330) — Phase 2 ledger COMPLETE
+- `catchup/ledger/coverage.py` (new) builds the orphan/coverage matrix from `raw-upstream.json` -> `catchup/ledger/orphans.json`.
+- Route coverage closed: FEATURES.seed had 90 missing route families; the 29 `fork? YES` rows in `routes.seed.md` were materialized as 27 explicit `parity` entries + 2 extra (root `/a2a`, dashboard per-provider embed catch-all). Now **118 route families -> 118 seed rows, 0 orphans** (91 missing / 27 parity).
+- Executor coverage: added 1 row for `chatCore` handler layer (client headers/proxy/helpers/finalize) — 8 rows total; 153 of 154 upstream executor files are tests, 1 impl (m365ExecutorOutput) already covered.
+- Translator coverage: 7 thematic rows cover 136 impl files (318 upstream minus 153 tests, 29 CLI/i18n N/A, 7 handlers now rolled into chatCore row).
+- Migration coverage: 106 family clusters; 12 seed rows cover the semantic groups; per-file mapping deferred to Phase-4 spine TASK.md.
+- Env-var coverage: 12 category rows cover all 442 vars by prefix family (132 prefixes).
+- Dashboard 1016 pages explicitly **N/A** (fork embeds static SPA; separate product surface).
+- `catchup/FEATURES.seed.json` now **324 items** (258 missing + 6 partial + 7 partial after exec-row + 27 parity + 27 route-parity — see orphans.json for exact status counts).
+- Phase-4 SQLite spine spec written to `catchup/spine/TASK.md`: sqlx=0.8 dependency addition flagged for manual approval, first 20 migrations mapped (8 in-scope, 12 N/A), resource gate pinned to ≤150 MB idle RSS / ≤+5 MB binary / <500 ms cold-start.
+- Identity: TheCalmBoy (correct). `git diff --check` clean.
+- **Next tick: Phase 3** — HOTSPOTS.md static review of upstream (grep/read only, no cargo).

@@ -2358,5 +2358,237 @@
     "fork_status": "missing",
     "notes": "fork has 6 in-process background loops (model_catalog, opencode_free, budget, quota, provider_sync, chat pump) but no cron/job-registry",
     "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/v1",
+    "upstream_evidence": "upstream src/app/api/v1/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/*` chat + models surface (chat_core, models.rs)",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/settings",
+    "upstream_evidence": "upstream src/app/api/settings/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/settings`, `/v1/settings/custom-system-prompt` (partial)",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/services",
+    "upstream_evidence": "upstream src/app/api/services/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/embedded-services` (partial)",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/providers",
+    "upstream_evidence": "upstream src/app/api/providers/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/providers`, `/v1/provider-connections*`, `/v1/provider-catalog`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/usage",
+    "upstream_evidence": "upstream src/app/api/usage/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/usage/analytics`, `/v1/opencode-usage`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/auth",
+    "upstream_evidence": "upstream src/app/api/auth/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/auth/{login,logout,me,change-password}` (partial: no mfa/passkey/oidc)",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/keys",
+    "upstream_evidence": "upstream src/app/api/keys/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/api-keys*` (CRUD + rotate/reveal)",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/combos",
+    "upstream_evidence": "upstream src/app/api/combos/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/combos*`, `/v1/combo-{health,presets,studio}`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/quota",
+    "upstream_evidence": "upstream src/app/api/quota/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/quotas`, `/v1/provider-quotas*`, `/v1/account-quotas`, `/v1/quota-share`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/models",
+    "upstream_evidence": "upstream src/app/api/models/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/models`, `/v1/model-catalog*`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/compression",
+    "upstream_evidence": "upstream src/app/api/compression/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/compression`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/sync",
+    "upstream_evidence": "upstream src/app/api/sync/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/provider-connections/{id}/sync-models`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/cache",
+    "upstream_evidence": "upstream src/app/api/cache/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/cache/health`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/logs",
+    "upstream_evidence": "upstream src/app/api/logs/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/logs`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/analytics",
+    "upstream_evidence": "upstream src/app/api/analytics/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/usage/analytics`, `/v1/stats/providers` (partial)",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/health",
+    "upstream_evidence": "upstream src/app/api/health/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/api/health`, `/api/health/ping`, `/healthz`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/system",
+    "upstream_evidence": "upstream src/app/api/system/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/admin/service/{restart,stop}`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/admin",
+    "upstream_evidence": "upstream src/app/api/admin/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/admin/service/*`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/batches",
+    "upstream_evidence": "upstream src/app/api/batches/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/batches*`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/files",
+    "upstream_evidence": "upstream src/app/api/files/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/files`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/free-tier",
+    "upstream_evidence": "upstream src/app/api/free-tier/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/free-tiers`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/restart",
+    "upstream_evidence": "upstream src/app/api/restart/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/admin/service/restart`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/routing",
+    "upstream_evidence": "upstream src/app/api/routing/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/routing/trace`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "embed",
+    "upstream_evidence": "upstream src/app/embed/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/v1/embeddings`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "healthz",
+    "upstream_evidence": "upstream src/app/healthz/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/healthz`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "livez",
+    "upstream_evidence": "upstream src/app/livez/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/livez`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "readyz",
+    "upstream_evidence": "upstream src/app/readyz/ (route.ts files; edge e5853e4)",
+    "fork_status": "parity",
+    "notes": "Fork-equivalent present: fork `/readyz`",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "(dashboard)/dashboard/providers/services/[name]/embed",
+    "upstream_evidence": "upstream src/app/(dashboard)/dashboard/providers/services/[name]/embed/[[...path]]/route.ts",
+    "fork_status": "missing",
+    "notes": "Per-provider service embed catch-all inside the dashboard SPA. Fork embeds a static SPA without this proxy route.",
+    "priority": "low"
+  },
+  {
+    "area": "executors",
+    "item": "chatCore executor handlers (client headers, proxy, helpers, finalize)",
+    "upstream_evidence": "upstream open-sse/handlers/chatCore/{executorClientHeaders,executorHelpers,executorProxy,translatedRequestFinalize}.ts + open-sse/handlers/responseTranslator.ts",
+    "fork_status": "partial",
+    "notes": "Fork src/upstream/executor.rs synthesizes URL+headers per provider; no generic chatCore executor-handler layer. Proxy-injection and retry-after handling live in src/router/ and src/upstream/executor.rs.",
+    "priority": "med"
   }
 ]

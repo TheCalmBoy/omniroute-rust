@@ -1,0 +1,355 @@
+{
+  "generated_by": "catchup/ledger/coverage.py",
+  "note": "Every upstream artifact class maps to a seed row or an explicit not-applicable. Tests excluded from impl coverage.",
+  "routes": {
+    "upstream_families": 117,
+    "seed_entries": 118,
+    "status_counts": {
+      "missing": 91,
+      "parity": 27
+    },
+    "orphan_families": [],
+    "orphan_note": "0 orphans: all 117 families have a seed row (missing OR parity)."
+  },
+  "executors": {
+    "upstream_files_total": 154,
+    "impl_files": 9,
+    "test_files_na": 145,
+    "seed_entries": 8,
+    "seed_row_themes": [
+      "base-executor guards (SSRF/WAF-retry/cycle)",
+      "chatgpt-web executor adapter",
+      "session-pool web executor wrapper",
+      "chaos executor",
+      "skills executor",
+      "m365 executor output",
+      "compression eval model client",
+      "chatCore executor handlers (client headers, proxy, helpers, finalize)"
+    ],
+    "impl_files_for_review": [
+      "open-sse/executors/m365ExecutorOutput.ts",
+      "open-sse/handlers/chatCore/executorClientHeaders.ts",
+      "open-sse/handlers/chatCore/executorHelpers.ts",
+      "open-sse/handlers/chatCore/executorProxy.ts",
+      "open-sse/services/compression/eval/executorModelClient.ts",
+      "open-sse/services/sessionPool/webExecutorWrapper.ts",
+      "open-sse/utils/chatgptWebExecutorAdapter.ts",
+      "src/lib/chaos/chaosExecutor.ts",
+      "src/lib/skills/executor.ts"
+    ]
+  },
+  "translators": {
+    "upstream_total": 318,
+    "impl_files": 136,
+    "tests_na": 173,
+    "cli_i18n_na": 9,
+    "seed_entries": 7,
+    "seed_row_themes": [
+      "openai<->claude helpers (deferred tools, web-search, output formats)",
+      "openai<->gemini helpers (fn-param coercion, tool-id, sanitizer)",
+      "post-translation compression",
+      "deepseek web tool binding",
+      "maxTokens / schema coercion helpers",
+      "image/video part translation",
+      "audio translation"
+    ],
+    "impl_files_for_review": [
+      "open-sse/handlers/audioTranslation.ts",
+      "open-sse/handlers/chatCore/nonStreamingClientTranslate.ts",
+      "open-sse/handlers/chatCore/postTranslationCompression.ts",
+      "open-sse/handlers/chatCore/requestTranslationError.ts",
+      "open-sse/handlers/chatCore/translatedRequestFinalize.ts",
+      "open-sse/handlers/chatCore/translationFailure.ts",
+      "open-sse/handlers/responseTranslator.ts",
+      "open-sse/translator/bootstrap.ts",
+      "open-sse/translator/deepseekWebToolBinding.ts",
+      "open-sse/translator/deepseekWebTools.ts",
+      "open-sse/translator/formats.ts",
+      "open-sse/translator/helpers/callerMessages.ts",
+      "open-sse/translator/helpers/claudeDeferredTools.ts",
+      "open-sse/translator/helpers/claudeHelper.ts",
+      "open-sse/translator/helpers/claudeOutputFormat.ts",
+      "open-sse/translator/helpers/claudeServerWebSearch.ts",
+      "open-sse/translator/helpers/claudeToolResultText.ts",
+      "open-sse/translator/helpers/geminiFunctionParameters.ts",
+      "open-sse/translator/helpers/geminiHelper.ts",
+      "open-sse/translator/helpers/geminiPlaceholderArgs.ts",
+      "open-sse/translator/helpers/geminiToolCallIds.ts",
+      "open-sse/translator/helpers/geminiToolsSanitizer.ts",
+      "open-sse/translator/helpers/geminiTrailingModelTurn.ts",
+      "open-sse/translator/helpers/jsonUtil.ts",
+      "open-sse/translator/helpers/markdownBoundary.ts",
+      "open-sse/translator/helpers/maxTokensHelper.ts",
+      "open-sse/translator/helpers/mediaContentParts.ts",
+      "open-sse/translator/helpers/mediaIntegrity.ts",
+      "open-sse/translator/helpers/openaiHelper.ts",
+      "open-sse/translator/helpers/poeImageOnlyUserTurn.ts",
+      "open-sse/translator/helpers/responsesApiHelper.ts",
+      "open-sse/translator/helpers/responsesTerminalStatus.ts",
+      "open-sse/translator/helpers/responsesToolHistory.ts",
+      "open-sse/translator/helpers/responsesToolNameRestore.ts",
+      "open-sse/translator/helpers/schemaBudget.ts",
+      "open-sse/translator/helpers/schemaCoercion.ts",
+      "open-sse/translator/helpers/schemaLiteralUnions.ts",
+      "open-sse/translator/helpers/schemaValueShapes.ts",
+      "open-sse/translator/helpers/strictSystemHoist.ts",
+      "open-sse/translator/helpers/thinkingReplayMode.ts",
+      "open-sse/translator/helpers/toolArguments.ts",
+      "open-sse/translator/helpers/toolCallHelper.ts",
+      "open-sse/translator/helpers/toolCallShim.ts",
+      "open-sse/translator/helpers/toolStrict.ts",
+      "open-sse/translator/helpers/xmlToolCalls.ts",
+      "open-sse/translator/image/sizeMapper.ts",
+      "open-sse/translator/index.ts",
+      "open-sse/translator/paramSupport.ts",
+      "open-sse/translator/registry.ts",
+      "open-sse/translator/request/antigravity-to-openai.ts",
+      "open-sse/translator/request/claude-to-gemini.ts",
+      "open-sse/translator/request/claude-to-openai.ts",
+      "open-sse/translator/request/gemini-to-openai.ts",
+      "open-sse/translator/request/openai-responses.ts",
+      "open-sse/translator/request/openai-responses/additionalTools.ts",
+      "open-sse/translator/request/openai-responses/helpers.ts",
+      "open-sse/translator/request/openai-responses/historyToolIdentity.ts",
+      "open-sse/translator/request/openai-responses/namespaceFlatten.ts",
+      "open-sse/translator/request/openai-responses/toResponses.ts",
+      "open-sse/translator/request/openai-to-claude.ts",
+      "open-sse/translator/request/openai-to-claude/imageBlocks.ts",
+      "open-sse/translator/request/openai-to-claude/sanitizeToolResultId.ts",
+      "open-sse/translator/request/openai-to-claude/thinkingBudget.ts",
+      "open-sse/translator/request/openai-to-claude/thinkingConfig.ts",
+      "open-sse/translator/request/openai-to-claude/toolResultAdjacency.ts",
+      "open-sse/translator/request/openai-to-claude/unwrapToolDefinition.ts",
+      "open-sse/translator/request/openai-to-clova.ts",
+      "open-sse/translator/request/openai-to-cursor.ts",
+      "open-sse/translator/request/openai-to-gemini.ts",
+      "open-sse/translator/request/openai-to-gemini/helpers.ts",
+      "open-sse/translator/request/openai-to-gemini/toolCallIds.ts",
+      "open-sse/translator/request/openai-to-kiro.ts",
+      "open-sse/translator/request/openai-to-kiro/adaptiveThinking.ts",
+      "open-sse/translator/request/openai-to-kiro/messageHelpers.ts",
+      "open-sse/translator/response/claude-to-openai.ts",
+      "open-sse/translator/response/clova-to-openai.ts",
+      "open-sse/translator/response/cursor-to-openai.ts",
+      "open-sse/translator/response/gemini-to-claude.ts",
+      "open-sse/translator/response/gemini-to-openai.ts",
+      "open-sse/translator/response/geminiUsageMetadata.ts",
+      "open-sse/translator/response/kiro-to-openai.ts",
+      "open-sse/translator/response/openai-responses.ts",
+      "open-sse/translator/response/openai-responses/collaborationPlaintextMarker.ts",
+      "open-sse/translator/response/openai-responses/declaredToolName.ts",
+      "open-sse/translator/response/openai-responses/eventEmitter.ts",
+      "open-sse/translator/response/openai-responses/functionCallIdentity.ts",
+      "open-sse/translator/response/openai-responses/pureHelpers.ts",
+      "open-sse/translator/response/openai-responses/requestToolIdentity.ts",
+      "open-sse/translator/response/openai-responses/synthesizeCompletedToolCalls.ts",
+      "open-sse/translator/response/openai-responses/synthesizeTextSnapshots.ts",
+      "open-sse/translator/response/openai-responses/toolCallLifecycle.ts",
+      "open-sse/translator/response/openai-responses/toolCallLocalIndex.ts",
+      "open-sse/translator/response/openai-responses/toolSchemas.ts",
+      "open-sse/translator/response/openai-to-antigravity.ts",
+      "open-sse/translator/response/openai-to-claude.ts",
+      "open-sse/translator/response/openai-to-gemini-sse.ts",
+      "open-sse/translator/response/openai-to-gemini.ts",
+      "open-sse/translator/response/responsesToolItem.ts",
+      "open-sse/translator/webTools.ts",
+      "open-sse/utils/streamTranslateState.ts",
+      "open-sse/utils/translateFlushTail.ts",
+      "src/app/(dashboard)/dashboard/translator/TranslatorPageClient.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/MonitorTab.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/ResultNarrated.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/SimpleControls.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/TranslateFlowDiagram.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/TranslateTab.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/TranslatorConceptCard.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/advanced/AdvancedSection.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/advanced/CompressionPreviewAccordion.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/advanced/PipelineView.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/advanced/RawJsonPanel.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/advanced/StreamTransformerAccordion.tsx",
+      "src/app/(dashboard)/dashboard/translator/components/advanced/TestBenchAccordion.tsx",
+      "src/app/(dashboard)/dashboard/translator/exampleTemplates.tsx",
+      "src/app/(dashboard)/dashboard/translator/hooks/useAvailableModels.tsx",
+      "src/app/(dashboard)/dashboard/translator/hooks/useProviderOptions.tsx",
+      "src/app/(dashboard)/dashboard/translator/hooks/useTranslateDeepLink.tsx",
+      "src/app/(dashboard)/dashboard/translator/hooks/useTranslateSession.tsx",
+      "src/app/(dashboard)/dashboard/translator/layout.tsx",
+      "src/app/(dashboard)/dashboard/translator/page.tsx",
+      "src/app/(dashboard)/dashboard/translator/types.ts",
+      "src/app/api/translator/detect/route.ts",
+      "src/app/api/translator/history/route.ts",
+      "src/app/api/translator/send/route.ts",
+      "src/app/api/translator/transform-stream/route.ts",
+      "src/app/api/translator/translate/route.ts",
+      "src/app/api/v1/audio/translations/route.ts",
+      "src/i18n/routeHandlerTranslations.ts",
+      "src/lib/providers/xai/translators/claude.ts",
+      "src/lib/providers/xai/translators/gemini.ts",
+      "src/lib/providers/xai/translators/openai-chat.ts",
+      "src/lib/providers/xai/translators/openai-responses.ts",
+      "src/lib/translator/streamTransform.ts",
+      "src/lib/translatorEvents.ts",
+      "src/shared/validation/schemas/translator.ts"
+    ]
+  },
+  "db_migrations": {
+    "upstream_files": 268,
+    "family_clusters": 106,
+    "largest_clusters": [
+      [
+        "call",
+        24
+      ],
+      [
+        "proxy",
+        22
+      ],
+      [
+        "api",
+        17
+      ],
+      [
+        "provider",
+        14
+      ],
+      [
+        "quota",
+        14
+      ],
+      [
+        "compression",
+        11
+      ],
+      [
+        "usage",
+        10
+      ],
+      [
+        "radar",
+        9
+      ],
+      [
+        "model",
+        8
+      ],
+      [
+        "memory",
+        6
+      ],
+      [
+        "remove",
+        6
+      ],
+      [
+        "retire",
+        5
+      ]
+    ],
+    "seed_entries": 12,
+    "seed_row_themes": [
+      "initial relational core",
+      "request/usage durable logging",
+      "api-keys persistence",
+      "provider nodes/catalog in DB",
+      "semantic/response cache",
+      "model combo mappings",
+      "quota snapshots/history",
+      "mcp/a2a tables",
+      "memories",
+      "webhooks",
+      "proxy registry",
+      "teams/orgs"
+    ],
+    "note": "12 seed rows cover the 12 semantic clusters; per-file mapping deferred to Phase-4 SQLite spine TASK.md."
+  },
+  "config_env_vars": {
+    "upstream_vars": 442,
+    "prefix_count": 132,
+    "top_prefixes": [
+      [
+        "OMNIROUTE",
+        117
+      ],
+      [
+        "NEXT",
+        17
+      ],
+      [
+        "FREE",
+        15
+      ],
+      [
+        "PROXY",
+        15
+      ],
+      [
+        "CLI",
+        9
+      ],
+      [
+        "APP",
+        8
+      ],
+      [
+        "STREAM",
+        8
+      ],
+      [
+        "TELEGRAM",
+        8
+      ],
+      [
+        "QDRANT",
+        7
+      ],
+      [
+        "SKILLS",
+        7
+      ],
+      [
+        "BIFROST",
+        6
+      ],
+      [
+        "CALL",
+        6
+      ],
+      [
+        "CHAT",
+        6
+      ],
+      [
+        "GITLAB",
+        6
+      ],
+      [
+        "MEMORY",
+        6
+      ]
+    ],
+    "seed_entries": 12,
+    "seed_row_themes": [
+      "env category: proxy/egress (40 upstream vars)",
+      "env category: auth/credentials (52 upstream vars)",
+      "env category: network/host (52 upstream vars)",
+      "env category: other/config (169 upstream vars)",
+      "env category: observability (32 upstream vars)",
+      "env category: feature-flags (30 upstream vars)",
+      "env category: background-jobs (12 upstream vars)",
+      "env category: session/web-auth (4 upstream vars)",
+      "env category: provider-specific (4 upstream vars)",
+      "env category: rate-limit/quota (14 upstream vars)",
+      "env category: database (13 upstream vars)",
+      "env category: agentic/mcp (13 upstream vars)"
+    ],
+    "note": "12 category rows cover all 442 vars by prefix family."
+  },
+  "not_applicable": {
+    "dashboard_pages": 1016,
+    "reason": "Fork embeds dashboard as a static SPA (src/server/dashboard_assets). Upstream 1016-page Next.js dashboard is a separate product surface, out of chat-gateway catch-up scope. Explicit N/A per catch-up plan."
+  },
+  "cli_flags": {
+    "upstream": 77,
+    "note": "Fork has clap CLI; parity tracked in FORK-CODEMAP.md \u00a7CLI, no separate seed area."
+  }
+}
