@@ -1,6 +1,21 @@
 import json, glob, os
 
-all_shards = sorted(glob.glob("catchup/queue/*/out/shard.json")) + sorted(glob.glob("catchup/shards2/*/out/shard.json"))
+# flat-array shards carry paths relative to their area root; map shard name -> area
+SHARD_AREA = {
+    "executors-codex": "open-sse/executors",
+    "handlers-codex": "open-sse/handlers",
+    "utils-codex": "open-sse/utils",
+    "services-codex": "open-sse/services",
+    "xlate-codex": "open-sse/translator",
+    "config-codex": "open-sse/config",
+    "mcp-codex": "open-sse/mcp-server",
+}
+
+# Exclude stale Pi-produced shards: they probed wrong paths and mapped translator
+# files under lib/mcp/utils/handlers/config areas. Only Codex shards + the validated
+# cm-translator-001 smoke are merged.
+all_shards = sorted(glob.glob("catchup/queue/*/out/shard.json")) + sorted(
+    glob.glob("catchup/shards2/*-codex/out/shard.json"))
 merged_files = {}
 merged_areas = []
 
@@ -16,12 +31,13 @@ for p in all_shards:
         prefix = d.get("area", "")
     else:
         entries = d
-        prefix = ""
+        prefix = SHARD_AREA.get(shard_name, "")
     n = 0
     for f in entries:
         if not isinstance(f, dict): continue
         fp = f.get("path") or f.get("file") or ""
         if not fp: continue
+        # flat-array shards carry area-relative paths; always prefix with the area
         if prefix and not fp.startswith("open-sse/"):
             fp = prefix.rstrip("/") + "/" + fp
         merged_files[fp] = {
