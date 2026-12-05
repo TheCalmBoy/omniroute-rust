@@ -179,16 +179,45 @@ so they diverge from upstream.
 
 **Required resolution (pick one, record the choice in the PR body):**
 
-1. **Preferred — pre-flight filter, mirroring upstream.** Before `sqlx::migrate!`, open one
-   connection and read `PRAGMA table_info(call_logs)`. If the three column groups above are
-   present, mark those three versions as already applied by inserting into sqlx's
-   `_sqlx_migrations` table (or start the runner at a version/set that omits them). Do **not**
-   edit the `.sql` files. Behaviour matches upstream exactly: the columns exist, no error,
-   ledger records the version.
-2. Acceptable — copy the 14 files verbatim into `src/db/migrations/` but ship 007/009/018
-   as `-- fork-note: superseded by 001; columns already present at 001:120-131` comment-only
+1. **Preferred — filter the migrator in code, mirroring upstream.** sqlx exposes a public
+   constructor for exactly this: `Migrator::with_migrations(vec![...])`. Build the source
+   once, drop the three colliding versions, run the rest:
+
+   ```rust
+   let full = sqlx::migrate::Migrator::new(std::path::Path::new("src/db/migrations")).await?;
+   let kept: Vec<sqlx::migrate::Migration> = full
+       .iter()
+       .filter(|m| ![7_i64, 9, 18].contains(&m.version))
+       .cloned()
+       .collect();
+   sqlx::migrate::Migrator::with_migrations(kept).run(&pool).await?;
+   ```
+
+   `iter()` and `with_migrations` are both `pub` (`sqlx-core/src/migrate/migrator.rs:89,149`),
+   and `Migration: Clone`. The `.sql` files stay **verbatim** on disk, filenames and sequence
+   numbers preserved, so a later wave can still diff them against upstream. Behaviour matches
+   upstream on a fresh DB: upstream also skips 007/009/018 there, because 001 has already
+   created the columns by the time the runner reaches them. **API verified against
+   sqlx-core 0.9.0** (the version in the local registry); if Cargo.toml pins a different
+   major, re-read `migrator.rs` before relying on it.
+
+   **Do not hand-`INSERT` into `_sqlx_migrations`.** The runner compares the stored
+   `checksum` blob against SHA-384 of the file text and returns
+   `MigrateError::VersionMismatch` on any difference (`migrator.rs:274`, checksum at
+   `migration.rs:86` = `Sha384::digest(sql)`). The correct blob is not exposed as a public
+   helper, so a hand-written row is a boot-time time bomb. `Migrator::skip` is not an
+   alternative either — it stamps *every* pending version up to `target` (`migrator.rs:216`),
+   so it cannot express "skip exactly 7, 9 and 18".
+   **Scope guard:** upstream's `isSchemaAlreadyApplied` switch also lists 003, 005 and 020.
+   Those do **not** collide on a fresh DB — verified by reading 001: `provider_nodes`
+   (`001:48-57`) has no `chat_path`/`models_path`, and `combos` (`001:66-72`) has neither
+   the agent fields nor `sort_order`. Filter **only** 7, 9, 18. Removing 5 or 20 would
+   silently drop real DDL.
+2. Fallback — if the filter above does not work on the pinned sqlx version, copy the 14 files
+   verbatim into `src/db/migrations/` but ship 007/009/018 as
+   `-- fork-note: superseded by 001; columns already present at 001:120-131` comment-only
    stubs, preserving the filename and sequence number. Diverges from upstream file content,
-   so it must be called out explicitly.
+   so it must be called out explicitly in the PR body.
 3. Not acceptable — deleting 007/009/018 from the set. Sequence numbers must stay reserved
    (see §3 note below) so a later wave can diff cleanly against upstream.
 
@@ -520,9 +549,10 @@ This spike is done when **all** of the following are true:
 - [ ] All 14 in-scope migrations from Section 3 are represented in
       `src/db/migrations/` verbatim (content, filename, sequence number).
 - [ ] The 007/009/018 duplicate-column problem is handled per §3.3 (option 1 or
-      2). `sqlx::migrate!` against a fresh `TempDir` must boot to completion with
-      all 14 in-scope migrations either applied or ledger-stamped as pre-present.
-      Include the ledger dump (`SELECT version FROM _sqlx_migrations`) in the PR.
+      2). Against a fresh `TempDir`, the migrator must boot to completion with
+      every in-scope migration except 7/9/18 applied, and no `VersionMismatch`
+      or `duplicate column name` error. Include the ledger dump
+      (`SELECT version, success FROM _sqlx_migrations ORDER BY version`) in the PR.
 - [ ] The 6 N/A migrations (002, 011, 015, 016, 017, 019 — see the Section 3
       table) are documented as skipped in a `fork-note` or a `SKIPPED.md`
       under `src/db/migrations/`.
