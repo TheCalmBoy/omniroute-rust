@@ -1,0 +1,227 @@
+# Catch-up code map (upstream EDGE e5853e43)
+
+Shards merged: 8 · files mapped: 212
+
+## cm-translator-001 (6 files)
+- `open-sse/translator/deepseekWebToolBinding.ts` — Nonce binding, Ajv schema validation and malformed-envelope detection for DeepSeek Web tool calls (split from deepseekWebTools.ts, #15448). · exports: OpenAIToolDef, asRecord, validateToolArguments, finalizeBoundCalls, finalizeParsedToolCalls
+- `open-sse/translator/deepseekWebTools.ts` — DeepSeek-web-specific tool-call translation: serializes OpenAI tools into a nonce-bound prompt contract, builds agentic conversation prompts, and parses DeepSeek's many ad-hoc tool-call dialects back into OpenAI tool_calls. · exports: serializeDeepSeekToolPrompt, buildToolConversationPrompt, parseDeepSeekToolCalls, hasMalformedDeepSeekToolIntent, hasMalformedDeepSeekToolMarkup
+- `open-sse/translator/helpers/callerMessages.ts` — Copy-on-write isolation of a request body's messages/tool_calls so a translator target's in-place edits never leak to the caller or sibling combo targets. · exports: ownMessages
+- `open-sse/translator/helpers/claudeDeferredTools.ts` — Handles Claude Code inline-tools beta tool_addition blocks: keeps them for Anthropic-native targets, hoists deferred tool definitions into tools[] for everyone else. · exports: acceptsInlineToolAdditions, hoistToolAdditions, hoistDeferredToolsForTarget
+- `open-sse/translator/helpers/claudeHelper.ts` — Central normalization for Claude-format request bodies: cache_control policy/limits, empty-message filtering, tool_use/tool_result ordering and id sanitization, thinking-block replay/redaction per provider, and provider-specific quirks (MiniMax output_config, Kimi thinking effort). · exports: NON_ANTHROPIC_THINKING_PLACEHOLDER, ClaudeRequestBody, disableManualThinkingWithoutFinalBlock, dropIncompatibleClaudeThinking, applyKimiCodingThinking
+- `open-sse/translator/helpers/claudeOutputFormat.ts` — Reads Claude's structured-output schema (output_config.format / output_format) and checks whether that JSON schema survives OpenAI strict structured outputs. · exports: readClaudeOutputSchema, isOpenAIStrictCompatibleSchema
+
+## executors-codex (194 files)
+- `adapta-web.ts` — adapta web: provider executor that adapts gateway requests to the adapta web API or web client. · exports: AdaptaWebExecutor
+- `adobe-firefly.ts` — adobe firefly: provider executor that adapts gateway requests to the adobe firefly API or web client. · exports: default, AdobeFireflyExecutor
+- `aimlapi-fetch.ts` — aimlapi fetch: web/search fetch tool that dispatches a bounded request and normalizes the result. · exports: aimlapiFetch
+- `antigravity.ts` — antigravity: provider executor that adapts gateway requests to the antigravity API or web client. · exports: default, resolveAntigravityBodyRetryHint, AntigravityCredentials, getAntigravityRemainingCredits, updateAntigravityRemainingCredits
+- `antigravity/executeAttempt.ts` — antigravity: provider request attempt orchestration. · exports: OnAntigravityCreditsUpdate, isCreditsExhausted, markCreditsExhausted, AntigravityPreResponseTimeoutError, AntigravityFirstEventTimeoutError
+- `antigravity/modelResolution.ts` — antigravity: provider model selection. · exports: cleanModelName
+- `anysearch-fetch.ts` — anysearch fetch: web/search fetch tool that dispatches a bounded request and normalizes the result. · exports: anysearchFetch
+- `auggie.ts` — auggie: provider executor that adapts gateway requests to the auggie API or web client. · exports: initAuggieModels, resolveAuggieModel, buildAuggieArgs, buildAuggieSpawnOptions, resolveAuggieBin
+- `awsPollyTts.ts` — awsPollyTts: speech or audio provider request handling. · exports: handleAwsPollySpeech
+- `azure-ai.ts` — azure ai: provider executor that adapts gateway requests to the azure ai API or web client. · exports: AzureAiExecutor
+- `azure-openai.ts` — azure openai: provider executor that adapts gateway requests to the azure openai API or web client. · exports: AzureOpenAIExecutor
+- `base.ts` — Shared BaseExecutor contract and OpenAI-compatible request/response dispatch, retry, and normalization pipeline. · exports: default, ProviderConfig, ExecutorLog, ExecuteInput, CountTokensInput
+- `base/gzipRequestBody.ts` — base: compressed provider request dispatch. · exports: GZIP_REQUEST_BODY_MIN_CHARS, resetGzipLatchForTest, dispatchWithGzipBody
+- `base/headers.ts` — base: shared provider header construction. · exports: mergeUpstreamExtraHeaders, getCustomUserAgent, setUserAgentHeader, applyConfiguredUserAgent, applyHuggingFaceBillToHeader
+- `base/reasoningEffort.ts` — base: provider reasoning-effort normalization. · exports: MISTRAL_NO_REASONING_EFFORT_PATTERN, GITHUB_REASONING_EFFORT_OPT_IN_PATTERN, GITHUB_NO_REASONING_EFFORT_PATTERN, MAX_TIER_REASONING_MODEL_PATTERN, O1_O3_REASONING_MODELS_PATTERN
+- `base/reasoningEffortRecovery.ts` — base: retry recovery for reasoning parameter rejections. · exports: ReasoningEffortRecoveryParams, ReasoningEffortRecoveryResult, applyReasoningEffortRecovery
+- `bedrock.ts` — bedrock: provider executor that adapts gateway requests to the bedrock API or web client. · exports: default, openAIToBedrockConverse, BedrockExecutor
+- `blackbox-web.ts` — blackbox web: provider executor that adapts gateway requests to the blackbox web API or web client. · exports: resolveBlackboxValidatedToken, normalizeBlackboxCookieHeader, BlackboxWebExecutor
+- `cerebrium.ts` — cerebrium: provider executor that adapts gateway requests to the cerebrium API or web client. · exports: default, CerebriumExecutor
+- `chatgpt-web-codex.ts` — chatgpt web codex: provider executor that adapts gateway requests to the chatgpt web codex API or web client. · exports: detectChromeExecutable, inputHasSelfContainedCodexContinuation, resolveChatGptWebCodexPreviousResponse, ChatGptWebCodexExecutor
+- `chatgpt-web-codex/runtime.ts` — chatgpt-web-codex: runtime helper. · exports: trackChatGptWebCodexRuntime, getChatGptWebCodexRuntimeCounts, stopChatGptWebCodexRuntime, brokerSocketPathForConnection
+- `chatgpt-web.ts` — chatgpt web: provider executor that adapts gateway requests to the chatgpt web API or web client. · exports: default, ChatGptWebExecutor
+- `chatgpt.ts` — chatgpt: provider executor that adapts gateway requests to the chatgpt API or web client. · exports: prepareChatGptRequest, ChatGptExecutor
+- `chatplayground.ts` — chatplayground: provider executor that adapts gateway requests to the chatplayground API or web client. · exports: CHATPLAYGROUND_MAX_MESSAGE_CHARS, stripChatId, enqueueSseCompletion, resolveChatPlaygroundUpstreamModel, buildChatPlaygroundPayload
+- `cheaperinference.ts` — cheaperinference: provider executor that adapts gateway requests to the cheaperinference API or web client. · exports: default, CheaperInferenceExecutor
+- `claude-web.ts` — claude web: provider executor that adapts gateway requests to the claude web API or web client. · exports: ClaudeWebExecutorDeps, ClaudeWebExecutor
+- `claude-web/payload.ts` — claude-web: provider request payload construction. · exports: DEFAULT_CLAUDE_MODEL, ClaudeWebOperation, ClaudeWebTurnFields, ClaudeWebRequestPayload, ClaudeWebStreamChunk
+- `claude-web/stream.ts` — claude-web: provider stream parsing or forwarding. · exports: ClaudeWebStreamOptions, DEFAULT_TOOL_USE_IDLE_FINISH_MS, createClaudeWebResponse
+- `claude-web/transport.ts` — claude-web: provider transport selection and dispatch. · exports: ClaudeWebDirectDeps, isClaudeWebChallenge, sendClaudeWebDirect
+- `cliproxyapi.ts` — cliproxyapi: provider executor that adapts gateway requests to the cliproxyapi API or web client. · exports: default, clearCliproxyapiUrlCache, isCliproxyapiDeepModeEnabled, CliproxyapiExecutor, resolveCliproxyapiBaseUrl
+- `cloudflare-ai.ts` — cloudflare ai: provider executor that adapts gateway requests to the cloudflare ai API or web client. · exports: default, CloudflareProviderSpecificData, CloudflareCredentials, CLOUDFLARE_ACCOUNT_ID_REQUIRED, resolveCloudflareAccountBase
+- `cloudflare-playground.ts` — cloudflare playground: provider executor that adapts gateway requests to the cloudflare playground API or web client. · exports: PLAYGROUND_URL, CfChatFrame, parseCfFrame, CfStreamEvent, CfStreamParser
+- `clova-studio.ts` — clova studio: provider executor that adapts gateway requests to the clova studio API or web client. · exports: ClovaStudioExecutor
+- `codebuddy-cn.ts` — codebuddy cn: provider executor that adapts gateway requests to the codebuddy cn API or web client. · exports: CODEBUDDY_CN_INLINE_REASONING_FLAG, CodeBuddyCnExecutor
+- `codebuddy-intl.ts` — codebuddy intl: provider executor that adapts gateway requests to the codebuddy intl API or web client. · exports: stableUuidFrom, withConversationHeaders, resolveCorrelationContext, applyCliProfile, CodeBuddyIntlExecutor
+- `codebuddy-intl/body.ts` — codebuddy-intl: provider request-body normalization. · exports: HARNESS_METADATA_KEY, HarnessMetadata, ApplyCliBodyOptions, buildHarnessMetadata, applyCliBody
+- `codebuddy-intl/catalog.ts` — codebuddy-intl: provider model/catalog retrieval. · exports: CodeBuddyCatalogModel, MergeResult, parseCodeBuddyConfig, mergeCatalogWithCurated
+- `codebuddy-intl/context.ts` — codebuddy-intl: provider turn context propagation. · exports: AgentType, AgentPurpose, PurposePolicy, PURPOSE_POLICY, CodeBuddyRootContext
+- `codebuddy-intl/telemetry.ts` — codebuddy-intl: provider telemetry collection. · exports: REPORT_EVENT_SEQUENCE, ReportEventName, NormalizedUsage, ReportEvent, ReportBatch
+- `codebuddy/shared.ts` — codebuddy: shared helper. · exports: SENSITIVE_CONTENT_REJECTION, LARGE_TOOL_METADATA_BYTES, NEUTRAL_PROMPT, AGENT_PATTERN, SYSTEM_PROMPT_MAX_LEN_ENV
+- `codebuddy/sseNormalize.ts` — codebuddy: sseNormalize helper. · exports: normalizeChatChunk, createSseNormalizeTransform, normalizeCodeBuddyResult
+- `codex-app-server.ts` — codex app server: provider executor that adapts gateway requests to the codex app server API or web client. · exports: extractPromptText, CodexAppServerExecutor
+- `codex.ts` — codex: provider executor that adapts gateway requests to the codex API or web client. · exports: __setCodexWebSocketTransportForTesting, getCodexAppServerWebsocketTransport, getCodexUpstreamModel, isCompactResponsesEndpoint, isCodexAppServerRequired
+- `codex/appServerClient.ts` — codex: provider app-server client transport. · exports: CodexWreqWebSocket, CodexAppServerWebsocketFn, CodexAppServerClientOptions, CodexAppServerToolCallHandler, CodexAppServerClient
+- `codex/appServerEvents.ts` — codex: provider app-server event handling. · exports: CODEX_APPSERVER_METHODS, CODEX_APPSERVER_TOOL_CALL_METHOD, DynamicToolCallLike, dynamicToolWireName, translateToolCall
+- `codex/quota.ts` — codex: provider quota parsing and policy. · exports: CodexQuotaSnapshot, parseCodexQuotaHeaders, getCodexResetTime, getCodexDualWindowCooldownMs
+- `codex/requestCopy.ts` — codex: safe provider request cloning. · exports: copyCodexRequestForMutation
+- `codex/toolCallRepair.ts` — codex: provider tool-call stream repair. · exports: repairMissingCodexToolCallOutputs
+- `codex/tools.ts` — codex: tools helper. · exports: CODEX_HOSTED_TOOL_TYPES, isCodexFreePlan, stripRedundantOneOfConstEnum, normalizeCodexTools
+- `commandCode.ts` — commandCode: provider executor that adapts gateway requests to the commandCode API or web client. · exports: COMMAND_CODE_VERSION, buildCommandCodeCliHeaders, CommandCodeExecutor
+- `commandCode/responsesProjection.ts` — commandCode: Responses-to-Chat request projection. · exports: isResponsesShapedBody, projectResponsesForCli
+- `commandCode/sessionId.ts` — commandCode: sessionId helper. · exports: CommandCodeSessionInput, isCommandCodeThreadId, commandCodeSessionId
+- `conol-web.ts` — conol web: provider executor that adapts gateway requests to the conol web API or web client. · exports: ParsedConolStream, buildConolUserTurn, buildConolPromptText, resolveConolClientSessionKey, clearConolSessionBindingsForTests
+- `context7-fetch.ts` — context7 fetch: web/search fetch tool that dispatches a bounded request and normalizes the result. · exports: isValidContext7LibraryId, parseContext7LibraryUrl, context7Fetch
+- `copilot-m365-web.ts` — copilot m365 web: provider executor that adapts gateway requests to the copilot m365 web API or web client. · exports: m365WebSocketCtor, __setCopilotM365WebSocketForTesting, prepareM365Credentials, CopilotM365WebExecutor
+- `copilot-web.ts` — copilot web: provider executor that adapts gateway requests to the copilot web API or web client. · exports: getCopilotMode, solveHashcash, extractAccessToken, buildCopilotWebSocketUrl, sessionPoolKey
+- `cursor.ts` — cursor: provider executor that adapts gateway requests to the cursor API or web client. · exports: default, isCursorEmptyTurn, StreamCtx, newStreamCtx, ctxProducedSignal
+- `cursor/agentEndpoint.ts` — cursor: provider agent endpoint resolution. · exports: CursorServerConfigError, resolveCursorAgentUrl
+- `cursor/composer.ts` — cursor: provider conversation and tool payload composition. · exports: isComposerModel, visibleComposerContentFromThinking, composerReasoningRemainder
+- `cursor/streamDriver.ts` — cursor: provider stream lifecycle driver. · exports: connectEndStreamError, driveCursorH2
+- `customJson.ts` — customJson: provider integration helper. · exports: executeCustomJson
+- `dario.ts` — dario: provider executor that adapts gateway requests to the dario API or web client. · exports: default, clearDarioUrlCache, isDarioDeepModeEnabled, DarioExecutor, resolveDarioBaseUrl
+- `dashscopeTts.ts` — dashscopeTts: speech or audio provider request handling. · exports: DASHSCOPE_TTS_DEFAULT_VOICE, handleDashscopeTtsSpeech
+- `deepseek-web-with-auto-refresh.ts` — deepseek web with auto refresh: provider executor that adapts gateway requests to the deepseek web with auto refresh API or web client. · exports: DeepSeekWebWithAutoRefreshExecutor, deepseekWebWithAutoRefreshExecutor
+- `deepseek-web.ts` — deepseek web: provider executor that adapts gateway requests to the deepseek web API or web client. · exports: DEEPSEEK_WEB_BASE, extractUserToken, messagesToPrompt, DeepSeekWebExecutor, deepseekWebExecutor
+- `deepseek-web/image-upload.ts` — deepseek-web: provider image upload handling. · exports: DeepSeekImageError, ImageUploadOptions, resolveDeepSeekImages, uploadDeepSeekImages
+- `deepseek-web/pow.ts` — deepseek-web: proof-of-work request challenge handling. · exports: PowChallenge, requestDeepSeekPowChallenge
+- `deepseek-web/stream-format.ts` — deepseek-web: provider stream-format conversion. · exports: isThinkingModel, isSearchModel, cleanDeepSeekToken, formatStreamContent, DeepSeekSearchResult
+- `default.ts` — default: provider executor that adapts gateway requests to the default API or web client. · exports: default, DefaultExecutor
+- `default/customHeaders.ts` — default: provider custom header policy. · exports: applyCustomHeaders, isForbiddenUpstreamHeaderName
+- `default/urlNormalizers.ts` — default: provider endpoint URL normalization. · exports: normalizeBailianMessagesUrl, normalizeDataRobotChatUrl, normalizeAzureAiChatUrl, normalizeWatsonxChatUrl, normalizeOciChatUrl
+- `devin-agentic/serializer.ts` — devin-agentic: agentic protocol serialization. · exports: MAX_TOOL_RESULT_CHARS, serializeAnthropicForDevin
+- `devin-cli-agentic.ts` — devin cli agentic: provider executor that adapts gateway requests to the devin cli agentic API or web client. · exports: assertLocalAcpUrl, isIsolatedDevinHome, buildDevinChildEnv, runAcpTurn, DevinCliAgenticExecutor
+- `devin-cli.ts` — devin cli: provider executor that adapts gateway requests to the devin cli API or web client. · exports: DevinCliExecutor
+- `devin-desktop.ts` — devin desktop: provider executor that adapts gateway requests to the devin desktop API or web client. · exports: DEVIN_DESKTOP_BASE_URL, resolveDevinDesktopVersion, resolveDevinDesktopExtensionVersion, DevinDesktopToolCallInput, DevinDesktopPromptInput
+- `doubao-web.ts` — doubao web: provider executor that adapts gateway requests to the doubao web API or web client. · exports: DolaTextExtractionState, foldMessages, extractCookieValue, resolveDolaFingerprint, buildDolaCookieHeader
+- `duckduckgo-web.ts` — duckduckgo web: provider executor that adapts gateway requests to the duckduckgo web API or web client. · exports: CB_THRESHOLD, CB_COOLDOWN_MS, cbIsOpen, cbRecordFailure, cbRecordSuccess
+- `duckduckgo-web/challenge.ts` — duckduckgo-web: web provider anti-bot challenge handling. · exports: CHALLENGE_STUBS, countHtmlElements, buildHtmlLookup, sha256Base64, DUCKDUCKGO_CHALLENGE_ORIGIN
+- `firecrawl-fetch.ts` — firecrawl fetch: web/search fetch tool that dispatches a bounded request and normalizes the result. · exports: firecrawlFetch
+- `firecrawl-map.ts` — firecrawl map: provider integration helper. · exports: FirecrawlMapCredentials, FirecrawlMapInput, firecrawlMap
+- `fishAudioTts.ts` — fishAudioTts: speech or audio provider request handling. · exports: buildFishAudioSpeechPayload, handleFishAudioSpeech
+- `freebuff.ts` — freebuff: provider executor that adapts gateway requests to the freebuff API or web client. · exports: FreebuffExecutor
+- `gemini-web.ts` — gemini web: provider executor that adapts gateway requests to the gemini web API or web client. · exports: buildGeminiPrompt, buildGeminiToolPrompt, buildGeminiToolResponse, parseStreamResponse, mergeRotatedGeminiCookies
+- `gemini-web/capabilities.ts` — gemini-web: provider capability detection. · exports: GEMINI_WEB_UNSUPPORTED_CONTROL_CODE, GeminiWebCapabilityViolation, isForcingToolChoice, requestsThinkingBudget, checkGeminiWebUnsupportedControls
+- `geminiLiveTranscribe.ts` — geminiLiveTranscribe: speech or audio provider request handling. · exports: GeminiLiveCredentials, GeminiLiveTranscribeOptions, GeminiLiveError, extractPcmFrom16kWav, GEMINI_LIVE_MAX_INPUT_BYTES
+- `geminiTts.ts` — geminiTts: speech or audio provider request handling. · exports: GeminiTtsUpstreamError, geminiGenerateSpeech, handleGeminiTtsSpeech
+- `ghe-copilot.ts` — ghe copilot: provider executor that adapts gateway requests to the ghe copilot API or web client. · exports: default, GheCopilotExecutor
+- `github.ts` — github: provider executor that adapts gateway requests to the github API or web client. · exports: default, RefreshedCopilotCredentials, CopilotAutoResolution, GithubExecutor
+- `github/autoModel.ts` — github: provider automatic model selection. · exports: COPILOT_AUTO_MODEL_ID, COPILOT_AUTO_API_VERSION, COPILOT_AUTO_TIMEOUT_MS, COPILOT_AUTO_REFRESH_WINDOW_MS, CopilotAutoDecision
+- `gitlab.ts` — gitlab: provider executor that adapts gateway requests to the gitlab API or web client. · exports: default, buildPrompt, GitlabExecutor
+- `gitlabResponses.ts` — gitlabResponses: provider request/response compatibility helper. · exports: buildJsonCompletion, buildToolJsonCompletion, buildToolStreamingResponse, buildStreamingResponse
+- `glm.ts` — glm: provider executor that adapts gateway requests to the glm API or web client. · exports: default, GlmEffortLevel, translateSseResponse, GlmExecutor
+- `grok-cli.ts` — grok cli: provider executor that adapts gateway requests to the grok cli API or web client. · exports: GrokCliExecutor
+- `grok-web.ts` — grok web: provider executor that adapts gateway requests to the grok web API or web client. · exports: GrokNullBodyError, classifyGrokNullBodyError, resolveGrokNullBodyTlsResult, GrokWebExecutor
+- `grok-web/tool-bridge.ts` — grok-web: native tool-call bridging. · exports: OpenAIToolCall, GrokToolRegistry, GrokFunctionToolSummary, NativeToolIntent, ToolBridgeContext
+- `gtts.ts` — gtts: speech or audio provider request handling. · exports: GOOGLE_TTS_MAX_CHARS, GttsUpstreamError, GttsSynthInput, normalizeGttsLang, chunkGttsText
+- `huggingchat.ts` — huggingchat: provider executor that adapts gateway requests to the huggingchat API or web client. · exports: HuggingChatExecutor
+- `hyperagent.ts` — hyperagent: provider executor that adapts gateway requests to the hyperagent API or web client. · exports: normalizeHyperAgentCookie, resolveHyperAgentCredentials, extractMessageText, clearHyperAgentThreadBindingsForTests, normalizeForFingerprint
+- `index.ts` — Built-in executor alias table; registers lazy imports and resolves executor instances. · exports: getExecutor, hasSpecializedExecutor, registerExecutor, registerLazyExecutor, listExecutorAliases
+- `inner-ai.ts` — inner ai: provider executor that adapts gateway requests to the inner ai API or web client. · exports: findModel, InnerAiExecutor
+- `jina-reader-fetch.ts` — jina reader fetch: web/search fetch tool that dispatches a bounded request and normalizes the result. · exports: jinaReaderFetch
+- `keenable-fetch.ts` — keenable fetch: web/search fetch tool that dispatches a bounded request and normalizes the result. · exports: KEENABLE_FETCH_MAX_CHARACTERS, keenableFetch
+- `kie.ts` — kie: provider executor that adapts gateway requests to the kie API or web client. · exports: KieTaskRecord, KieExecutor, kieExecutor
+- `kimi-web.ts` — kimi web: provider executor that adapts gateway requests to the kimi web API or web client. · exports: getKimiWebBaseUrl, getKimiWebChatUrl, resolveModelConfig, frameConnectMessage, ConnectFrame
+- `kimi.ts` — kimi: provider executor that adapts gateway requests to the kimi API or web client. · exports: default, KimiExecutor
+- `kiro.ts` — kiro: provider executor that adapts gateway requests to the kiro API or web client. · exports: default, flushBufferedToolArgs, flushEmptyToolCallArgs, resolveKiroRegion, KiroExecutor
+- `kiro/eventstream.ts` — kiro: provider event-stream decoding. · exports: EventFrame, ByteQueue, CRC32_TABLE, TEXT_ENCODER, TEXT_DECODER
+- `lmarena.ts` — lmarena: provider executor that adapts gateway requests to the lmarena API or web client. · exports: LMArenaExecutor, reconstructLMArenaCookie, normalizeLMArenaModelsForCatalog, parseLMArenaInitialModels, pickLMArenaModelId
+- `lmarena/stream.ts` — lmarena: provider stream parsing or forwarding. · exports: ArenaSSEEvent, parseArenaSSE, formatArenaPrompt
+- `m365Protocol/composer.ts` — m365Protocol: provider conversation and tool payload composition. · exports: M365_MAX_TEXT_LENGTH, M365_MAX_MESSAGES, M365ComposerOptions, M365ComposedUpdate, M365TurnComposer
+- `maxai.ts` — maxai: provider executor that adapts gateway requests to the maxai API or web client. · exports: MaxAiExecutor
+- `maxai/protocol.ts` — maxai: provider wire-protocol mapping. · exports: MAXAI_BASE_URL, MAXAI_CHAT_PATH, MAXAI_MODELS_CONFIG_PATH, maxaiStaticHeaders, newConversationId
+- `minimax-code.ts` — minimax code: provider executor that adapts gateway requests to the minimax code API or web client. · exports: MinimaxCodeExecutorOptions, resolveMinimaxCodeModel, MinimaxCodeExecutor
+- `minimaxCodeGateway.ts` — minimaxCodeGateway: provider integration helper. · exports: MAX_CONTEXT_WINDOW, CATALOG_DEFAULT_CONTEXT_WINDOW, MinimaxAuthProfile, GatewayToolCall, GatewayResult
+- `moonshot.ts` — moonshot: provider executor that adapts gateway requests to the moonshot API or web client. · exports: default, normalizeMoonshotRequest, MoonshotExecutor
+- `muse-code.ts` — muse code: provider executor that adapts gateway requests to the muse code API or web client. · exports: default, MuseCodeExecutor
+- `muse-spark-web.ts` — muse spark web: provider executor that adapts gateway requests to the muse spark web API or web client. · exports: __resetMuseSparkConversationCacheForTesting, normalizeMetaAiCookieHeader, __setMuseSparkWebSocketForTesting, MuseSparkWebExecutor, __fetchFreshAccessTokenForTesting
+- `muse-spark-web/response-parser.ts` — muse-spark-web: provider response decoding. · exports: MetaSseFrame, ParsedMetaAiResponse, isRecord, parseMetaSseFrames, readMetaJsonPayloads
+- `nimble-fetch.ts` — nimble fetch: web/search fetch tool that dispatches a bounded request and normalizes the result. · exports: nimbleFetch
+- `ninerouter.ts` — ninerouter: provider executor that adapts gateway requests to the ninerouter API or web client. · exports: default, NINEROUTER_FALLBACK_HINT, NINEROUTER_FALLBACK_HINT_HEADER, resolveNineRouterBaseUrl, NineRouterExecutor
+- `nlpcloud.ts` — nlpcloud: provider executor that adapts gateway requests to the nlpcloud API or web client. · exports: default, NlpCloudExecutor
+- `notion-web.ts` — notion web: provider executor that adapts gateway requests to the notion web API or web client. · exports: normalizeNotionCookieInput, resolveNotionWebCookie, extractSpaceIdFromCookie, estimateNotionUsage, normalizeNotionWorkflowId
+- `notrack-web.ts` — notrack web: provider executor that adapts gateway requests to the notrack web API or web client. · exports: NotrackWebExecutor
+- `notrack-web/messages.ts` — notrack-web: provider message serialization. · exports: renderMessageLine, messagesToInputWithTools, messagesToInput
+- `ollama-cloud.ts` — ollama cloud: provider executor that adapts gateway requests to the ollama cloud API or web client. · exports: OllamaCloudExecutor
+- `oneminai.ts` — oneminai: provider executor that adapts gateway requests to the oneminai API or web client. · exports: default, buildPrompt, OneMinAiExecutor
+- `opencode.ts` — opencode: provider executor that adapts gateway requests to the opencode API or web client. · exports: OpencodeAccountProxyConfig, sanitizeResponsesBody, parseEffortLevel, resolveOpencodeTargetFormat, OpencodeExecutor
+- `opencodeAccountHealth.ts` — opencodeAccountHealth: OpenCode account, transport, retry, or protocol support. · exports: markCooldown, noteResponseServed, markSuccess, markOutcome
+- `opencodeAccountScope.ts` — opencodeAccountScope: OpenCode account, transport, retry, or protocol support. · exports: ScopedAccountHealth, ScopedAccount, requiredProxyUnavailableFingerprints, syncFromHealth, writeBackHealth
+- `opencodeClaudeBeta.ts` — opencodeClaudeBeta: OpenCode account, transport, retry, or protocol support. · exports: CONTEXT_MANAGEMENT_BETA, applyOpencodeClaudeBeta
+- `opencodeCliPrompt.ts` — opencodeCliPrompt: OpenCode account, transport, retry, or protocol support. · exports: OPENCODE_CLI_PROMPT_TEMPLATE, OPENCODE_CLI_TOOLS
+- `opencodeEgressThrottle.ts` — opencodeEgressThrottle: OpenCode account, transport, retry, or protocol support. · exports: DIRECT_EGRESS_SENTINEL, MAX_EGRESS_KEYS, EgressThrottleConfig, EGRESS_THROTTLE_DEFAULTS, resolveEgressThrottleConfig
+- `opencodeEnumTrim.ts` — opencodeEnumTrim: OpenCode account, transport, retry, or protocol support. · exports: OPENCODE_ENUM_TRIGGER_VALUES, OPENCODE_ENUM_TRIGGER_CHARS, OPENCODE_ENUM_MAX_VALUES, OPENCODE_ENUM_MAX_CHARS, trimOversizedToolEnums
+- `opencodeFreeTierContract.ts` — opencodeFreeTierContract: OpenCode account, transport, retry, or protocol support. · exports: ToolSchemaScope, FreeTierContractAttempt, _setOpencodeFreeModelsForTests, isPremiumOpencodeModel, OpencodeSurface
+- `opencodeFreeTierEgressProbe.ts` — opencodeFreeTierEgressProbe: OpenCode account, transport, retry, or protocol support. · exports: probeFreeTierRefusalEgress
+- `opencodeFreeTierRetry.ts` — opencodeFreeTierRetry: OpenCode account, transport, retry, or protocol support. · exports: isOwnToolsRetryableRefusal, retryFreeTierRefusalWithObservedTools, handleLoopFreeTierRefusal
+- `opencodeGeoBlock.ts` — opencodeGeoBlock: OpenCode account, transport, retry, or protocol support. · exports: isOpencodeGeoBlocked, isOpencodeUserBlocked, isOpencodeFreeTierRefusal, isOpencodeQuotaShapeRefusal, proxyKeyOf
+- `opencodeHeadersWait.ts` — opencodeHeadersWait: OpenCode account, transport, retry, or protocol support. · exports: HEADERS_WAIT_TIMEOUT_NAME, HEADERS_WAIT_TIMEOUT_CODE, HeadersWaitPolicy, ScopedAccountLike, DispatchResult
+- `opencodeInjectedToolFilter.ts` — opencodeInjectedToolFilter: OpenCode account, transport, retry, or protocol support. · exports: filterInjectedToolCalls, dropInjectedToolCalls
+- `opencodeMuseSpark.ts` — opencodeMuseSpark: OpenCode account, transport, retry, or protocol support. · exports: MUSE_SPARK_MIN_OUTPUT_TOKENS, applyMuseSparkMinOutputTokens, MUSE_SPARK_RESPONSES_MIN_OUTPUT_TOKENS, MUSE_SPARK_MAX_OUTPUT_TOKENS, OPENCODE_MIN_OUTPUT_TOKENS
+- `opencodeMuseSparkEffort.ts` — opencodeMuseSparkEffort: OpenCode account, transport, retry, or protocol support. · exports: HttpExecuteResult, isUnsupportedReasoningEffortRejection, dispatchWithMuseSparkMaxFallback, parseDynamicMuseSparkEffort, applyMuseSparkResponsesEffort
+- `opencodeParkResume.ts` — opencodeParkResume: OpenCode account, transport, retry, or protocol support. · exports: BURST_PARK_THRESHOLD, PARK_WAIT_MS, PARK_PING_MS, PARK_PROBE_MAX, STRAIN_MARKER_TTL_MS
+- `opencodeRateLimited.ts` — opencodeRateLimited: OpenCode account, transport, retry, or protocol support. · exports: RATE_LIMIT_BODY_SNIFF_BYTES, parseRetryAfterSeconds, RateLimit429Verdict, classify429, readBodyPrefix
+- `opencodeRelay.ts` — opencodeRelay: OpenCode account, transport, retry, or protocol support. · exports: freeTierDispatchBase, relayEgressUrl, applyRelayHeaders
+- `opencodeRequestContext.ts` — opencodeRequestContext: OpenCode account, transport, retry, or protocol support. · exports: RequestContext, runInRequestContext, currentRequestContext
+- `opencodeRequestShape.ts` — opencodeRequestShape: OpenCode account, transport, retry, or protocol support. · exports: RequestShape, InjectionContext, shapeKeyOf, planShape, rememberAttempt
+- `opencodeRequiredProxy.ts` — opencodeRequiredProxy: OpenCode account, transport, retry, or protocol support. · exports: guardRequiredAccountProxies
+- `opencodeResilienceNotes.ts` — opencodeResilienceNotes: OpenCode account, transport, retry, or protocol support. · exports: createServedAccountTracker, noteParkWait, noteReplayed, noteStoredFallback
+- `opencodeResponseBody.ts` — opencodeResponseBody: OpenCode account, transport, retry, or protocol support. · exports: discardResponseBody
+- `opencodeResponsesFields.ts` — opencodeResponsesFields: OpenCode account, transport, retry, or protocol support. · exports: MAX_TOOL_NAME_LEN, normalizeResponsesTools, clampResponsesCallId, coerceResponsesArguments, coerceResponsesOutput
+- `opencodeResponsesStall.ts` — opencodeResponsesStall: OpenCode account, transport, retry, or protocol support. · exports: StallGuardSetup, setupStallGuard, resolveResponsesStallWindowMs, StallShadowOptions, noteStallShadow
+- `opencodeServer.ts` — opencodeServer: provider executor that adapts gateway requests to the opencodeServer API or web client. · exports: OpencodeServerUnavailableError, OpencodeServerUnsupportedVersionError, requireOpencodeServer, closeOpencodeServerEventBus, OpencodeServerExecutor
+- `opencodeToolObservation.ts` — opencodeToolObservation: OpenCode account, transport, retry, or protocol support. · exports: setToolSchemaMemoryGate, recordAcceptedToolNames, noteRefusedBorrowedToolNames, confirmBorrowedToolNames, getObservedToolNames
+- `opencodeTransientFailure.ts` — opencodeTransientFailure: OpenCode account, transport, retry, or protocol support. · exports: isRetriableUpstreamFailure, TRANSIENT_PAUSE_STREAK, TRANSIENT_RETRY_BASE_DELAY_MS, TRANSIENT_RETRY_MAX_DELAY_MS, TRANSIENT_RETRY_TOTAL_BUDGET_MS
+- `parallel-fetch.ts` — parallel fetch: web/search fetch tool that dispatches a bounded request and normalizes the result. · exports: PARALLEL_FETCH_MAX_CHARACTERS, parallelFetch
+- `perplexity-web.ts` — perplexity web: provider executor that adapts gateway requests to the perplexity web API or web client. · exports: toPublicPerplexityErrorCode, PerplexityWebExecutor
+- `perplexity-web/protocol.ts` — perplexity-web: provider wire-protocol mapping. · exports: PPLX_SSE_ENDPOINT, PPLX_API_VERSION, PPLX_SUPPORTED_BLOCK_USE_CASES, PPLX_STREAM_EOF_SYMBOL, pplxUserAgent
+- `poe-web.ts` — poe web: provider executor that adapts gateway requests to the poe web API or web client. · exports: PoeWebExecutor
+- `pollinations.ts` — pollinations: provider executor that adapts gateway requests to the pollinations API or web client. · exports: default, PollinationsExecutor
+- `promptql.ts` — promptql: provider executor that adapts gateway requests to the promptql API or web client. · exports: tryRefreshPromptQlToken, pollAssistantText, PromptQlExecutor, decodeJwtPayload, looksLikeUuid
+- `promptql/eventTree.ts` — promptql: provider event-tree traversal. · exports: walkStrings, extractFinalResponseMessage, isFinalAgentEvent, eventKind
+- `qoder.ts` — qoder: provider executor that adapts gateway requests to the qoder API or web client. · exports: default, QoderExecutor, __test__
+- `registry.ts` — Runtime executor alias registry with eager aliases and cached lazy executor loading. · exports: registerExecutor, getRegisteredExecutor, registerLazyExecutor, loadRegisteredExecutor, hasRegisteredExecutor
+- `replicate.ts` — replicate: provider executor that adapts gateway requests to the replicate API or web client. · exports: default, ReplicateExecutor
+- `syntx.ts` — syntx: provider executor that adapts gateway requests to the syntx API or web client. · exports: SyntxExecutor, mapSyntxModel, stripSyntxModelPrefix, SYNTX_DEFAULT_MODEL, looksLikeJwt
+- `syntxChat.ts` — syntxChat: web/search fetch tool that dispatches a bounded request and normalizes the result. · exports: JsonRecord, SYNTX_NATIVE_TOOLS, SYNTX_REQUEST_TIMEOUT_MS, syntxFetchSignal, SYNTX_CHATS_URL
+- `syntxExecute.ts` — syntxExecute: provider integration helper. · exports: readSyntxSse, runSyntxExecute, SYNTX_REQUEST_TIMEOUT_MS
+- `t3-chat-web.ts` — t3 chat web: provider executor that adapts gateway requests to the t3 chat web API or web client. · exports: T3_CHAT_BASE, T3ChatCredentials, parseT3Credentials, validateT3Credentials, T3ChatWebExecutor
+- `tavily-fetch.ts` — tavily fetch: web/search fetch tool that dispatches a bounded request and normalizes the result. · exports: tavilyFetch
+- `tencent-aistudio-web.ts` — tencent aistudio web: provider executor that adapts gateway requests to the tencent aistudio web API or web client. · exports: default, TencentAIStudioWebExecutor
+- `tinycms.ts` — tinycms: provider executor that adapts gateway requests to the tinycms API or web client. · exports: TinyCmsExecutor
+- `tinycmsDomMocks.ts` — tinycmsDomMocks: provider integration helper. · exports: DomMockRestore, SafeLocation, setupDomMocks, withTinyCmsDomMocks, withTinyCmsDomMocksAsync
+- `tinycmsSigner.ts` — tinycmsSigner: provider integration helper. · exports: initTinyCmsWasm, PowPayload, SecurePayload, generateSecurePayload, setupDomMocks
+- `tinyfish-fetch.ts` — tinyfish fetch: web/search fetch tool that dispatches a bounded request and normalizes the result. · exports: tinyfishFetch
+- `trae.ts` — trae: provider executor that adapts gateway requests to the trae API or web client. · exports: default, TraeExecutor
+- `twinmind.ts` — twinmind: provider executor that adapts gateway requests to the twinmind API or web client. · exports: TWINMIND_DEFAULT_MODEL, TWINMIND_TOOL_CONTINUE, TWINMIND_TOOL_OVERRIDE, listTwinmindToolNames, buildTwinmindToolRetryNudge
+- `uc.ts` — uc: provider executor that adapts gateway requests to the uc API or web client. · exports: UcExecutor
+- `uc/protocol.ts` — uc: provider wire-protocol mapping. · exports: UC_IDENTITY_STEER, UcHistoryEntry, ucContentToText, assembleUcTurn, buildPersonaFrame
+- `v0-vercel-web.ts` — v0 vercel web: provider executor that adapts gateway requests to the v0 vercel web API or web client. · exports: V0VercelWebExecutor
+- `venice-web-auth.ts` — venice web auth: provider authentication, credentials, or identity handling. · exports: VENICE_APP_URL, VENICE_CLERK_URL, VeniceAuthError, extractClientJwt, decodeJwtPayload
+- `venice-web.ts` — venice web: provider executor that adapts gateway requests to the venice web API or web client. · exports: buildVeniceBody, parseVeniceLine, collectContent, VeniceWebExecutor
+- `veoaifree-web.ts` — veoaifree web: provider executor that adapts gateway requests to the veoaifree web API or web client. · exports: detectIntent, VeoAIFreeWebExecutor
+- `vertex.ts` — vertex: provider executor that adapts gateway requests to the vertex API or web client. · exports: VertexExecutor, parseSAFromApiKey, getAccessToken, looksLikeServiceAccountJson, isExpressApiKey
+- `vertexAuth.ts` — vertexAuth: provider authentication, credentials, or identity handling. · exports: VERTEX_OAUTH_SCOPES, parseSAFromApiKey, looksLikeServiceAccountJson, isExpressApiKey, getAccessToken
+- `vertexMedia.ts` — vertexMedia: provider integration helper. · exports: VertexMediaCredentials, pcmToWav, parsePcmSampleRate, extractInlineAudio, extractSpeechInstruction
+- `xai.ts` — xai: provider executor that adapts gateway requests to the xai API or web client. · exports: default, normalizeXaiResponsesTools, normalizeXaiResponsesInput, XaiExecutor
+- `yuanbao-web.ts` — yuanbao web: provider executor that adapts gateway requests to the yuanbao web API or web client. · exports: YuanbaoWebExecutor
+- `zai-web.ts` — zai web: provider executor that adapts gateway requests to the zai web API or web client. · exports: ZaiWebExecutor, buildZaiSignature, describeZaiBrowserFailure, extractZaiCaptchaVerifyParam, extractZaiToken
+- `zai-web/stream.ts` — zai-web: provider stream parsing or forwarding. · exports: ZaiDelta, ZaiChunkEmitter, parseZaiFrame, buildZaiStreamingBody, collectZaiNonStreaming
+- `zcode.ts` — zcode: provider executor that adapts gateway requests to the zcode API or web client. · exports: ZcodeExecutorOptions, ZcodeTurnSelection, resolveZcodeSelection, resolveZcodeMaxTokens, buildZcodeModelRequest
+- `zcode/nativeProtocol.ts` — zcode: provider native protocol client. · exports: zcodeSourceHeaders, nativeProof, fetchNativeZcode
+- `zcodeProtocol.ts` — zcodeProtocol: provider integration helper. · exports: ZcodeAppServerClientOptions, ZcodeClientLike, encodeZcodeValue, decodeZcodeValue, encodeZcodeRpcCall
+- `zed-hosted.ts` — zed hosted: provider executor that adapts gateway requests to the zed hosted API or web client. · exports: default, ZedHostedExecutor, __test__
+- `zenmux-free.ts` — zenmux free: provider executor that adapts gateway requests to the zenmux free API or web client. · exports: ZenmuxFreeExecutor
+
+## open-sse/lib (3 files)
+- `open-sse/lib//upstream/open-sse/translator/bootstrap.ts` — Explicit bootstrap module that initializes the translator registry by importing all request/response adapter modules for their registration side effects. · exports: bootstrapTranslatorRegistry(): void
+- `open-sse/lib//upstream/open-sse/translator/formats.ts` — Canonical format identifier constants used across translator adapters (OpenAI, Responses, Claude, Gemini, CLOVA, Codex, Antigravity, Kiro, Cursor). · exports: FORMATS: { OPENAI, OPENAI_RESPONSES, OPENAI_RESPONSE, CLAUDE, GEMINI, CLOVA, CODEX, ANTIGRAVITY, KIRO, CURSOR }
+- `open-sse/lib//upstream/open-sse/translator/helpers/geminiHelper.ts` — Gemini/Antigravity translation helpers: OpenAI content-to-Gemini parts conversion, thinkingConfig/safety defaults, and a multi-phase JSON Schema sanitizer that adapts OpenAI/Claude/MCP tool schemas to Gemini's protobuf Schema subset. · exports: GEMINI_UNSUPPORTED_SCHEMA_KEYS: Set<string>, UNSUPPORTED_SCHEMA_CONSTRAINTS: string[], DEFAULT_SAFETY_SETTINGS: {category, threshold}[], isGeminiFlashLiteModel(model: unknown): boolean, buildGeminiThinkingConfig(model, thinkingBudget, includeThoughts)
+
+## open-sse/mcp-server (3 files)
+- `open-sse/mcp-server//upstream/open-sse/translator/bootstrap.ts` — Side-effect-only bootstrap module that imports all translator adapters (10 request + 10 response modules) so each self-registers, plus one no-op exported entry point. · exports: bootstrapTranslatorRegistry
+- `open-sse/mcp-server//upstream/open-sse/translator/formats.ts` — Single source of truth for translator format identifier string constants. · exports: FORMATS
+- `open-sse/mcp-server//upstream/open-sse/translator/helpers/geminiHelper.ts` — Gemini helper layer: OpenAI->Gemini content-part conversion, ID generation, thinking/safety config builders, and the multi-phase JSON Schema cleaner that rewrites arbitrary/MCP tool and response schemas into the Gemini/Antigravity proto subset. · exports: GEMINI_UNSUPPORTED_SCHEMA_KEYS, UNSUPPORTED_SCHEMA_CONSTRAINTS, DEFAULT_SAFETY_SETTINGS, isGeminiFlashLiteModel, buildGeminiThinkingConfig
+
+## open-sse/translator (3 files)
+- `open-sse/translator/bootstrap.ts` — Loads request and response translator adapters so they self-register on import. · exports: bootstrapTranslatorRegistry
+- `open-sse/translator/formats.ts` — Defines string identifiers for supported request and response formats. · exports: FORMATS
+- `open-sse/translator/helpers/geminiHelper.ts` — Converts OpenAI-style content to Gemini parts and sanitizes JSON Schemas for Gemini and Antigravity. · exports: GEMINI_UNSUPPORTED_SCHEMA_KEYS, UNSUPPORTED_SCHEMA_CONSTRAINTS, DEFAULT_SAFETY_SETTINGS, isGeminiFlashLiteModel, buildGeminiThinkingConfig
+
+## open-sse/utils (3 files)
+- `open-sse/utils//upstream/open-sse/translator/bootstrap.ts` — Explicit bootstrap module that initializes the translator registry by importing every request/ and response/ adapter module for their side-effect self-registration. · exports: bootstrapTranslatorRegistry
+- `open-sse/utils//upstream/open-sse/translator/formats.ts` — Central registry of protocol/format identifier constants used to key translator adapters and route requests between wire formats. · exports: FORMATS
+- `open-sse/utils//upstream/open-sse/translator/helpers/geminiHelper.ts` — Gemini/Antigravity translation helper: converts OpenAI content blocks into Gemini parts, builds Gemini thinking/safety configs, and normalizes arbitrary JSON Schema into the Gemini Schema-proto subset (the core 'clean schema' pipeline). · exports: GEMINI_UNSUPPORTED_SCHEMA_KEYS, UNSUPPORTED_SCHEMA_CONSTRAINTS, DEFAULT_SAFETY_SETTINGS, isGeminiFlashLiteModel, buildGeminiThinkingConfig

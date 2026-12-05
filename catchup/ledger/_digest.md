@@ -1,0 +1,828 @@
+# UPSTREAM DIGEST (auto-extracted from catchup/codemap/raw-upstream.json)
+
+upstream: cheaper-inference/omniroute, edge sha e5853e4 (release/v3.8.55)
+
+total route.ts files: 850; unique top groups: 117
+
+## Upstream route groups (api/<area> -> count)
+
+- api/v1: 124
+- api/settings: 94
+- api/services: 77
+- api/providers: 62
+- api/tools: 35
+- api/cli-tools: 33
+- api/usage: 33
+- api/oauth: 19
+- api/auth: 18
+- api/radar: 18
+- api/context: 14
+- api/gamification: 14
+- api/keys: 14
+- api/combos: 12
+- api/quota: 11
+- api/skills: 11
+- api/memory: 9
+- api/models: 9
+- api/tunnels: 9
+- api/plugins: 8
+- api/compression: 7
+- api/mcp: 7
+- api/log-export: 6
+- api/version-manager: 6
+- api/a2a: 5
+- api/agent-skills: 5
+- api/conductor: 5
+- api/jobs: 5
+- api/launch: 5
+- api/pricing: 5
+- api/resilience: 5
+- api/sync: 5
+- api/translator: 5
+- api/webhooks: 5
+- api/cache: 4
+- api/cli: 4
+- api/cloud: 4
+- api/db-backups: 4
+- api/discovery: 4
+- api/evals: 4
+- api/logs: 4
+- api/modality-bridge: 4
+- api/playground: 4
+- api/teams: 4
+- api/analytics: 3
+- api/conversations: 3
+- api/headroom: 3
+- api/health: 3
+- api/local: 3
+- api/monitoring: 3
+- api/provider-nodes: 3
+- api/system: 3
+- api/v0: 3
+- .well-known: 2
+- api/admin: 2
+- api/batches: 2
+- api/chaos: 2
+- api/docs: 2
+- api/files: 2
+- api/guardrails: 2
+- api/intelligence: 2
+- api/key-templates: 2
+- api/middleware: 2
+- api/model-combo-mappings: 2
+- api/omniroute: 2
+- api/openapi: 2
+- api/provider-models: 2
+- api/relay: 2
+- api/search: 2
+- api/session-pools: 2
+- api/v1beta: 2
+- api/vnc-session: 2
+- (dashboard): 1
+- a2a: 1
+- api/[...omnirouteApiCatchAll]: 1
+- api/acp: 1
+- api/assess: 1
+- api/codex: 1
+- api/compliance: 1
+- api/copilot: 1
+- api/cursor-cli: 1
+- api/dahl: 1
+- api/db: 1
+- api/fallback: 1
+- api/free-models: 1
+- api/free-provider-rankings: 1
+- api/free-tier: 1
+- api/github-skills: 1
+- api/init: 1
+- api/internal: 1
+- api/issue-agent: 1
+- api/model-capability-overrides: 1
+- api/network: 1
+- api/policies: 1
+- api/provider-metrics: 1
+- api/provider-stats: 1
+- api/proxy-fallback: 1
+- api/rate-limit: 1
+- api/rate-limits: 1
+- api/restart: 1
+- api/routing: 1
+- api/sessions: 1
+- api/shutdown: 1
+- api/storage: 1
+- api/synced-available-models: 1
+- api/tags: 1
+- api/telegram: 1
+- api/telemetry: 1
+- api/token-health: 1
+- api/upstream-proxy: 1
+- authorize: 1
+- docs: 1
+- embed: 1
+- healthz: 1
+- livez: 1
+- metrics: 1
+- readyz: 1
+
+## Fork registered routes (src/server/mod.rs, count=93)
+
+- /healthz
+- /readyz
+- /livez
+- /api/health
+- /api/health/ping
+- /v1
+- /v1/chat/completions
+- /v1/completions
+- /v1/messages
+- /v1/messages/count_tokens
+- /v1/responses
+- /v1/models
+- /v1/model-catalog/choices
+- /v1/embeddings
+- /v1/rerank
+- /v1/moderations
+- /v1/images/generations
+- /v1/images/edits
+- /v1/images/upscale
+- /v1/videos
+- /v1/audio/transcriptions
+- /v1/audio/translations
+- /v1/audio/speech
+- /v1/speech-to-text
+- /v1/text-to-speech
+- /v1/ocr
+- /v1/files
+- /v1/batches
+- /v1/batches
+- /v1/batches/{id}
+- /v1/providers
+- /v1/quotas
+- /v1/combos
+- /v1/auth/login
+- /v1/auth/logout
+- /v1/auth/change-password
+- /v1/auth/me
+- /v1/api-keys
+- /v1/api-keys
+- /v1/api-keys/{id}
+- /v1/api-keys/{id}
+- /v1/api-keys/{id}/rotate
+- /v1/api-keys/{id}/reveal
+- /v1/provider-connections
+- /v1/provider-connections
+- /v1/provider-connections/{id}
+- /v1/provider-connections/{id}
+- /v1/provider-connections/{id}/test
+- /v1/provider-connections/{id}/sync-models
+- /v1/provider-connections/{id}/models
+- /v1/provider-connections/{id}/models/{*model}
+- /v1/provider-catalog
+- /v1/providers/test-batch
+- /v1/free-tiers
+- /v1/provider-connections/test-all
+- /v1/provider-connections/import
+- /v1/compression
+- /v1/compression
+- /v1/model-catalog
+- /v1/model-catalog/refresh
+- /v1/opencode-free
+- /v1/opencode-free/refresh
+- /v1/opencode-usage
+- /v1/opencode-usage/refresh
+- /v1/account-quotas
+- /v1/stats
+- /v1/logs
+- /v1/settings
+- /v1/stats/providers
+- /v1/usage/analytics
+- /v1/combo-health
+- /v1/combos/managed
+- /v1/combos/managed
+- /v1/combos/managed/{id}
+- /v1/combos/managed/{id}
+- /v1/combo-presets
+- /v1/combo-studio
+- /v1/routing/trace
+- /v1/embedded-services
+- /v1/quota-share
+- /v1/cache/health
+- /v1/endpoints
+- /v1/settings/custom-system-prompt
+- /v1/provider-quotas
+- /v1/provider-quotas/{provider}
+- /v1/audit
+- /v1/logs/export
+- /v1/admin/service/restart
+- /v1/admin/service/stop
+- /dashboard
+- /dashboard/{*path}
+- /
+- /v1/combos/test
+
+## Upstream executor-related files (non-test, count=9)
+
+- open-sse/executors/m365ExecutorOutput.ts
+- open-sse/handlers/chatCore/executorClientHeaders.ts
+- open-sse/handlers/chatCore/executorHelpers.ts
+- open-sse/handlers/chatCore/executorProxy.ts
+- open-sse/services/compression/eval/executorModelClient.ts
+- open-sse/services/sessionPool/webExecutorWrapper.ts
+- open-sse/utils/chatgptWebExecutorAdapter.ts
+- src/lib/chaos/chaosExecutor.ts
+- src/lib/skills/executor.ts
+
+## Upstream translator-related files (non-cli, count=316)
+
+- open-sse/handlers/audioTranslation.ts
+- open-sse/handlers/chatCore/nonStreamingClientTranslate.ts
+- open-sse/handlers/chatCore/postTranslationCompression.ts
+- open-sse/handlers/chatCore/requestTranslationError.ts
+- open-sse/handlers/chatCore/translatedRequestFinalize.ts
+- open-sse/handlers/chatCore/translationFailure.ts
+- open-sse/handlers/responseTranslator.ts
+- open-sse/translator/bootstrap.ts
+- open-sse/translator/deepseekWebToolBinding.ts
+- open-sse/translator/deepseekWebTools.ts
+- open-sse/translator/formats.ts
+- open-sse/translator/helpers/__tests__/maxTokensHelper.test.ts
+- open-sse/translator/helpers/__tests__/schemaCoercion.test.ts
+- open-sse/translator/helpers/callerMessages.ts
+- open-sse/translator/helpers/claudeDeferredTools.ts
+- open-sse/translator/helpers/claudeHelper.ts
+- open-sse/translator/helpers/claudeOutputFormat.ts
+- open-sse/translator/helpers/claudeServerWebSearch.ts
+- open-sse/translator/helpers/claudeToolResultText.ts
+- open-sse/translator/helpers/geminiFunctionParameters.ts
+- open-sse/translator/helpers/geminiHelper.ts
+- open-sse/translator/helpers/geminiPlaceholderArgs.ts
+- open-sse/translator/helpers/geminiToolCallIds.ts
+- open-sse/translator/helpers/geminiToolsSanitizer.ts
+- open-sse/translator/helpers/geminiTrailingModelTurn.ts
+- open-sse/translator/helpers/jsonUtil.ts
+- open-sse/translator/helpers/markdownBoundary.ts
+- open-sse/translator/helpers/maxTokensHelper.ts
+- open-sse/translator/helpers/mediaContentParts.ts
+- open-sse/translator/helpers/mediaIntegrity.ts
+- open-sse/translator/helpers/openaiHelper.ts
+- open-sse/translator/helpers/poeImageOnlyUserTurn.ts
+- open-sse/translator/helpers/responsesApiHelper.ts
+- open-sse/translator/helpers/responsesTerminalStatus.ts
+- open-sse/translator/helpers/responsesToolHistory.ts
+- open-sse/translator/helpers/responsesToolNameRestore.ts
+- open-sse/translator/helpers/schemaBudget.ts
+- open-sse/translator/helpers/schemaCoercion.ts
+- open-sse/translator/helpers/schemaLiteralUnions.ts
+- open-sse/translator/helpers/schemaValueShapes.ts
+- open-sse/translator/helpers/strictSystemHoist.ts
+- open-sse/translator/helpers/thinkingReplayMode.ts
+- open-sse/translator/helpers/toolArguments.ts
+- open-sse/translator/helpers/toolCallHelper.ts
+- open-sse/translator/helpers/toolCallShim.ts
+- open-sse/translator/helpers/toolStrict.ts
+- open-sse/translator/helpers/xmlToolCalls.ts
+- open-sse/translator/image/sizeMapper.ts
+- open-sse/translator/index.ts
+- open-sse/translator/paramSupport.ts
+- open-sse/translator/registry.ts
+- open-sse/translator/request/antigravity-to-openai.ts
+- open-sse/translator/request/claude-to-gemini.ts
+- open-sse/translator/request/claude-to-openai.ts
+- open-sse/translator/request/gemini-to-openai.ts
+- open-sse/translator/request/openai-responses.ts
+- open-sse/translator/request/openai-responses/additionalTools.ts
+- open-sse/translator/request/openai-responses/helpers.ts
+- open-sse/translator/request/openai-responses/historyToolIdentity.ts
+- open-sse/translator/request/openai-responses/namespaceFlatten.ts
+- open-sse/translator/request/openai-responses/toResponses.ts
+- open-sse/translator/request/openai-to-claude.ts
+- open-sse/translator/request/openai-to-claude/imageBlocks.ts
+- open-sse/translator/request/openai-to-claude/sanitizeToolResultId.ts
+- open-sse/translator/request/openai-to-claude/thinkingBudget.ts
+- open-sse/translator/request/openai-to-claude/thinkingConfig.ts
+- open-sse/translator/request/openai-to-claude/toolResultAdjacency.ts
+- open-sse/translator/request/openai-to-claude/unwrapToolDefinition.ts
+- open-sse/translator/request/openai-to-clova.ts
+- open-sse/translator/request/openai-to-cursor.ts
+- open-sse/translator/request/openai-to-gemini.ts
+- open-sse/translator/request/openai-to-gemini/helpers.ts
+- open-sse/translator/request/openai-to-gemini/toolCallIds.ts
+- open-sse/translator/request/openai-to-kiro.ts
+- open-sse/translator/request/openai-to-kiro/adaptiveThinking.ts
+- open-sse/translator/request/openai-to-kiro/messageHelpers.ts
+- open-sse/translator/response/claude-to-openai.ts
+- open-sse/translator/response/clova-to-openai.ts
+- open-sse/translator/response/cursor-to-openai.ts
+- open-sse/translator/response/gemini-to-claude.ts
+- open-sse/translator/response/gemini-to-openai.ts
+- open-sse/translator/response/geminiUsageMetadata.ts
+- open-sse/translator/response/kiro-to-openai.ts
+- open-sse/translator/response/openai-responses.ts
+- open-sse/translator/response/openai-responses/collaborationPlaintextMarker.ts
+- open-sse/translator/response/openai-responses/declaredToolName.ts
+- open-sse/translator/response/openai-responses/eventEmitter.ts
+- open-sse/translator/response/openai-responses/functionCallIdentity.ts
+- open-sse/translator/response/openai-responses/pureHelpers.ts
+- open-sse/translator/response/openai-responses/requestToolIdentity.ts
+- open-sse/translator/response/openai-responses/synthesizeCompletedToolCalls.ts
+- open-sse/translator/response/openai-responses/synthesizeTextSnapshots.ts
+- open-sse/translator/response/openai-responses/toolCallLifecycle.ts
+- open-sse/translator/response/openai-responses/toolCallLocalIndex.ts
+- open-sse/translator/response/openai-responses/toolSchemas.ts
+- open-sse/translator/response/openai-to-antigravity.ts
+- open-sse/translator/response/openai-to-claude.ts
+- open-sse/translator/response/openai-to-gemini-sse.ts
+- open-sse/translator/response/openai-to-gemini.ts
+- open-sse/translator/response/responsesToolItem.ts
+- open-sse/translator/webTools.ts
+- open-sse/utils/streamTranslateState.ts
+- open-sse/utils/translateFlushTail.ts
+- scripts/i18n/check-translation-drift.mjs
+- scripts/i18n/check-translation-ratio.mjs
+- scripts/i18n/lib/google-translate.mjs
+- scripts/i18n/lib/translate-backend.mjs
+- scripts/i18n/lib/translation-state.mjs
+- scripts/i18n/retranslate-site.mjs
+- scripts/i18n/run-translation.mjs
+- src/app/(dashboard)/dashboard/translator/TranslatorPageClient.tsx
+- src/app/(dashboard)/dashboard/translator/components/MonitorTab.tsx
+- src/app/(dashboard)/dashboard/translator/components/ResultNarrated.tsx
+- src/app/(dashboard)/dashboard/translator/components/SimpleControls.tsx
+- src/app/(dashboard)/dashboard/translator/components/TranslateFlowDiagram.tsx
+- src/app/(dashboard)/dashboard/translator/components/TranslateTab.tsx
+- src/app/(dashboard)/dashboard/translator/components/TranslatorConceptCard.tsx
+- src/app/(dashboard)/dashboard/translator/components/advanced/AdvancedSection.tsx
+- src/app/(dashboard)/dashboard/translator/components/advanced/CompressionPreviewAccordion.tsx
+- src/app/(dashboard)/dashboard/translator/components/advanced/PipelineView.tsx
+- src/app/(dashboard)/dashboard/translator/components/advanced/RawJsonPanel.tsx
+- src/app/(dashboard)/dashboard/translator/components/advanced/StreamTransformerAccordion.tsx
+- src/app/(dashboard)/dashboard/translator/components/advanced/TestBenchAccordion.tsx
+- src/app/(dashboard)/dashboard/translator/exampleTemplates.tsx
+- src/app/(dashboard)/dashboard/translator/hooks/useAvailableModels.tsx
+- src/app/(dashboard)/dashboard/translator/hooks/useProviderOptions.tsx
+- src/app/(dashboard)/dashboard/translator/hooks/useTranslateDeepLink.tsx
+- src/app/(dashboard)/dashboard/translator/hooks/useTranslateSession.tsx
+- src/app/(dashboard)/dashboard/translator/layout.tsx
+- src/app/(dashboard)/dashboard/translator/page.tsx
+- src/app/(dashboard)/dashboard/translator/types.ts
+- src/app/api/translator/detect/route.ts
+- src/app/api/translator/history/route.ts
+- src/app/api/translator/send/route.ts
+- src/app/api/translator/transform-stream/route.ts
+- src/app/api/translator/translate/route.ts
+- src/app/api/v1/audio/translations/route.ts
+- src/i18n/routeHandlerTranslations.ts
+- src/lib/providers/xai/translators/claude.ts
+- src/lib/providers/xai/translators/gemini.ts
+- src/lib/providers/xai/translators/openai-chat.ts
+- src/lib/providers/xai/translators/openai-responses.ts
+- src/lib/translator/streamTransform.ts
+- src/lib/translatorEvents.ts
+- src/shared/validation/schemas/translator.ts
+- tests/e2e/translator-friendly.spec.ts
+- tests/helpers/translationFixtures.ts
+- tests/translator/testFromFile.ts
+- tests/unit/agent-session-messages-translated-streams.test.ts
+- tests/unit/audio-translations-combo-resolution.test.ts
+- tests/unit/audio-translations-route.test.ts
+- tests/unit/audio-translations-upstream-error-sanitization.test.ts
+- tests/unit/chatcore-translation-paths.test.ts
+- tests/unit/check-translation-drift-base-report.test.ts
+- tests/unit/claude-thread-translated-route.test.ts
+- tests/unit/cli-translator-commands.test.ts
+- tests/unit/correctness/translation.golden.test.ts
+- tests/unit/correctness/translators.property.test.ts
+- tests/unit/derived-paths-translation-family.test.ts
+- tests/unit/docs-translated-page-18699.test.tsx
+- tests/unit/executor-codex-responses-lite-translated-path.test.ts
+- tests/unit/gemini-nonstreaming-client-translate-signature-17912.test.ts
+- tests/unit/i18n-google-translate.test.ts
+- tests/unit/i18n-retranslate-site.test.ts
+- tests/unit/i18n-run-translation-chunk-fallback.test.ts
+- tests/unit/i18n-run-translation-chunking.test.ts
+- tests/unit/i18n-run-translation-edited-mirror.test.ts
+- tests/unit/i18n-run-translation-format.test.ts
+- tests/unit/i18n-run-translation-heal-source-hash.test.ts
+- tests/unit/i18n-run-translation-partial-18538.test.ts
+- tests/unit/i18n-run-translation-sections.test.ts
+- tests/unit/i18n-sync-ui-keys-retranslate.test.ts
+- tests/unit/i18n-translate-backend-fallback.test.ts
+- tests/unit/i18n-translate-backend-icu-quotes.test.ts
+- tests/unit/i18n-translate-backend.test.ts
+- tests/unit/i18n-translation-drift-stale-targets.test.ts
+- tests/unit/i18n-translation-output-guard.test.ts
+- tests/unit/i18n-translation-ratio-gate.test.ts
+- tests/unit/i18n-translation-retry.test.ts
+- tests/unit/i18n-translation-state-adopt.test.ts
+- tests/unit/i18n-translation-state-atomic.test.ts
+- tests/unit/kimi-coding-translator.test.ts
+- tests/unit/malformed-translated-no-same-account-retry.test.ts
+- tests/unit/multimodal-ci-translation.test.ts
+- tests/unit/non-streaming-client-translate.test.ts
+- tests/unit/opencode-session-before-translation.test.ts
+- tests/unit/provider-translate-path-golden.test.ts
+- tests/unit/responses-chat-translation-gaps.test.ts
+- tests/unit/responses-compaction-chat-translation-19730.test.ts
+- tests/unit/responses-continuation-translate-client-payload.test.ts
+- tests/unit/responses-translation-fixes.test.ts
+- tests/unit/stream-translate-flush-pending-final.test.ts
+- tests/unit/stream-translate-usage-trailing.test.ts
+- tests/unit/translate-request-keeps-caller-messages.test.ts
+- tests/unit/translation-failure-skips-account-cooldown-14815.test.ts
+- tests/unit/translator-ai-sdk-image-parts.test.ts
+- tests/unit/translator-antigravity-claude-result-order.test.ts
+- tests/unit/translator-antigravity-signature-bypass.test.ts
+- tests/unit/translator-antigravity-to-openai.test.ts
+- tests/unit/translator-chat-to-responses-tool-default-parameters.test.ts
+- tests/unit/translator-claude-helper-thinking.test.ts
+- tests/unit/translator-claude-to-gemini.test.ts
+- tests/unit/translator-claude-to-openai-orphan-tool-4385.test.ts
+- tests/unit/translator-claude-to-openai-strip-billing-header.test.ts
+- tests/unit/translator-claude-to-openai.test.ts
+- tests/unit/translator-clova-v3.test.ts
+- tests/unit/translator-content-part-field-allowlist-16384.test.ts
+- tests/unit/translator-displaced-tool-results.test.ts
+- tests/unit/translator-events-order.test.ts
+- tests/unit/translator-explicit-max-tokens-cap-5180.test.ts
+- tests/unit/translator-format-detection-2949.test.ts
+- tests/unit/translator-friendly-advanced-section.test.tsx
+- tests/unit/translator-friendly-compression.test.tsx
+- tests/unit/translator-friendly-concept-card.test.tsx
+- tests/unit/translator-friendly-deeplink.test.ts
+- tests/unit/translator-friendly-i18n-keys.test.ts
+- tests/unit/translator-friendly-integration.test.tsx
+- tests/unit/translator-friendly-monitor-tab.test.tsx
+- tests/unit/translator-friendly-page-client.test.tsx
+- tests/unit/translator-friendly-pipeline-view.test.tsx
+- tests/unit/translator-friendly-raw-json-panel.test.tsx
+- tests/unit/translator-friendly-result-narrated.test.tsx
+- tests/unit/translator-friendly-session-hook.test.tsx
+- tests/unit/translator-friendly-session.test.ts
+- tests/unit/translator-friendly-simple-controls.test.tsx
+- tests/unit/translator-friendly-stream-transformer.test.tsx
+- tests/unit/translator-friendly-test-bench.test.tsx
+- tests/unit/translator-friendly-translate-tab.test.tsx
+- tests/unit/translator-gemini-audio-input.test.ts
+- tests/unit/translator-gemini-consecutive-role-2191.test.ts
+- tests/unit/translator-gemini-schema-pattern-property.test.ts
+- tests/unit/translator-gemini-thinking-budget-6943.test.ts
+- tests/unit/translator-gemini-to-openai.test.ts
+- tests/unit/translator-helper-branches.test.ts
+- tests/unit/translator-helper-tool-description-coercion.test.ts
+- tests/unit/translator-json-util.test.ts
+- tests/unit/translator-mistral-strip-echo-fields.test.ts
+- tests/unit/translator-mobile-layout.test.tsx
+- tests/unit/translator-nonstream-reasoning-leak-502.test.ts
+- tests/unit/translator-openai-prompt-cache-breakpoint-18254.test.ts
+- tests/unit/translator-openai-responses-custom-tool-1007.test.ts
+- tests/unit/translator-openai-responses-empty-input-419.test.ts
+- tests/unit/translator-openai-responses-empty-input-github-400.test.ts
+- tests/unit/translator-openai-responses-empty-tool-calls.test.ts
+- tests/unit/translator-openai-responses-escaped-tab-scope.test.ts
+- tests/unit/translator-openai-responses-image-output-8459.test.ts
+- tests/unit/translator-openai-responses-output-index-stability.test.ts
+- tests/unit/translator-openai-responses-post-toolcall-content.test.ts
+- tests/unit/translator-openai-responses-req.test.ts
+- tests/unit/translator-openai-responses-system-content-parts.test.ts
+- tests/unit/translator-openai-responses-tool-calls.test.ts
+- tests/unit/translator-openai-responses-usage-state.test.ts
+- tests/unit/translator-openai-to-claude-empty-reasoning.test.ts
+- tests/unit/translator-openai-to-claude-tool-input-14798.test.ts
+- tests/unit/translator-openai-to-claude.test.ts
+- tests/unit/translator-openai-to-cursor.test.ts
+- tests/unit/translator-openai-to-gemini-defaults.test.ts
+- tests/unit/translator-openai-to-gemini-mixed-tool-result-turn.test.ts
+- tests/unit/translator-openai-to-gemini-nonstream-usage.test.ts
+- tests/unit/translator-openai-to-gemini-sse.test.ts
+- tests/unit/translator-openai-to-gemini-turn-pairing-13848.test.ts
+- tests/unit/translator-openai-to-gemini.test.ts
+- tests/unit/translator-openai-to-kiro.test.ts
+- tests/unit/translator-poe-image-only-user-turn.test.ts
+- tests/unit/translator-reasoning-alias-collision-4841.test.ts
+- tests/unit/translator-reasoning-gate-502-repro.test.ts
+- tests/unit/translator-reasoning-gate-restore-7acddd91a.test.ts
+- tests/unit/translator-redacted-thinking-model-aware-4479.test.ts
+- tests/unit/translator-request-openai-responses.test.ts
+- tests/unit/translator-resp-antigravity-thinking-boundary.test.ts
+- tests/unit/translator-resp-claude-to-openai.test.ts
+- tests/unit/translator-resp-cursor-to-openai.test.ts
+- tests/unit/translator-resp-dsml-integration.test.ts
+- tests/unit/translator-resp-empty-string-tool-arg.test.ts
+- tests/unit/translator-resp-gemini-to-claude.test.ts
+- tests/unit/translator-resp-gemini-to-openai.test.ts
+- tests/unit/translator-resp-kiro-to-openai.test.ts
+- tests/unit/translator-resp-openai-responses-completed-synthesis.test.ts
+- tests/unit/translator-resp-openai-responses-namespace-identity.test.ts
+- tests/unit/translator-resp-openai-responses-roundtrip.test.ts
+- tests/unit/translator-resp-openai-responses.test.ts
+- tests/unit/translator-resp-openai-to-antigravity.test.ts
+- tests/unit/translator-resp-openai-to-claude.test.ts
+- tests/unit/translator-resp-openai-to-gemini.test.ts
+- tests/unit/translator-responses-cache-usage.test.ts
+- tests/unit/translator-responses-json-object-hint.test.ts
+- tests/unit/translator-responses-target-effort.test.ts
+- tests/unit/translator-responses-to-chat-done-only-tool-call.test.ts
+- tests/unit/translator-same-format-null-flush.test.ts
+- tests/unit/translator-send-source-format.test.ts
+- tests/unit/translator-stop-null.test.ts
+- tests/unit/translator-stream-transform.test.ts
+- tests/unit/translator-strip-client-metadata-1157.test.ts
+- tests/unit/translator-thinking-provider-compat-2043.test.ts
+- tests/unit/translator-tool-arguments-and-stream-error.test.ts
+- tests/unit/translator-tool-call-shim.test.ts
+- tests/unit/translator-tool-output-image-cap-18684.test.ts
+- tests/unit/translator-tool-output-images-14111.test.ts
+- tests/unit/translator-tool-result-json-passthrough.test.ts
+- tests/unit/translator-tool-result-missing-id.test.ts
+- tests/unit/translator-toolcall-helper.test.ts
+- tests/unit/translator-tools-anthropic-shape.test.ts
+- tests/unit/translator-xiaomi-mimo-reasoning-replay-1321.test.ts
+- tests/unit/translator/claude-web-search-blocks.test.ts
+- tests/unit/translator/claude-web-search-codex-responses.test.ts
+- tests/unit/translator/claude-web-search-to-gemini-grounding.test.ts
+- tests/unit/translator/deepseekWebTools.dsml.test.ts
+- tests/unit/translator/gemini-grounding-to-claude-web-search.test.ts
+- tests/unit/translator/openai-canonical-effort-strip-18912.test.ts
+- tests/unit/translator/schema-slot-keys-drift.test.ts
+- tests/unit/ui/kit-default-text-translated.test.tsx
+- tests/unit/ui/translator-select-accessible-names.test.tsx
+- tests/unit/web-tools-translation-2820.test.ts
+- tests/unit/web-tools-translation-3260.test.ts
+- tests/unit/web-tools-translation.test.ts
+- tests/unit/xai-translators.test.ts
+
+## Upstream env vars (count=442)
+
+AGENTBRIDGE_UPSTREAM_CA_CERT, AGY_TOKEN_FILE, ALLOW_API_KEY_REVEAL, ANTHROPIC_API_URL, API_HOST, API_KEY, API_KEY_SECRET, API_PORT, APPDATA, APP_LOG_FILE_PATH, APP_LOG_FORMAT, APP_LOG_LEVEL, APP_LOG_MAX_FILES, APP_LOG_MAX_FILE_SIZE, APP_LOG_RETENTION_DAYS, APP_LOG_ROTATION_CHECK_INTERVAL_MS, APP_LOG_TO_FILE, ARENA_ELO_SYNC_ENABLED, ARENA_ELO_SYNC_INTERVAL, AUTH_COOKIE_SECURE, AWS_DEFAULT_REGION, AWS_REGION, BASE_URL, BG_REFRESH_GOOGLE_DELAY_MS, BIFROST_API_KEY, BIFROST_BASE_URL, BIFROST_ENABLED, BIFROST_PORT, BIFROST_STREAMING_ENABLED, BIFROST_TIMEOUT_MS, CALL_LOGS_TABLE_MAX_ROWS, CALL_LOG_MAX_ENTRIES, CALL_LOG_MIN_FREE_DISK_MB, CALL_LOG_PIPELINE_CAPTURE_STREAM_CHUNKS, CALL_LOG_PIPELINE_MAX_SIZE_KB, CALL_LOG_RETENTION_DAYS, CATALOG_BUILD_TIMEOUT_MS, CHATGPT_WEB_CODEX_CDP_URL, CHATGPT_WEB_CODEX_CONNECTOR_NAME, CHATGPT_WEB_CODEX_RUNTIME_KEY, CHATGPT_WEB_CODEX_TUNNEL_ID, CHAT_DEBUG_FILE, CHAT_LOG_ARRAY_TAIL_ITEMS, CHAT_LOG_MAX_BODY_KB, CHAT_LOG_MAX_DEPTH, CHAT_LOG_MAX_OBJECT_KEYS, CHAT_LOG_TEXT_LIMIT, CLAUDE_CODE_REDIRECT_URI, CLIENT_RETRY_AFTER_MAX_SECONDS, CLIPROXYAPI_CONFIG_DIR, CLIPROXYAPI_HOST, CLIPROXYAPI_MANAGEMENT_KEY, CLIPROXYAPI_PORT, CLI_5DIVE_STATE_DIR, CLI_ALLOW_CONFIG_WRITES, CLI_CODEX_BIN, CLI_CONFIG_HOME, CLI_DEVIN_BIN, CLI_EXTRA_PATHS, CLI_MODE, CLI_TOKEN, CLI_USER_ID, CLOUDFLARED_BIN, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_BASE, CLOUD_SYNC_TIMEOUT_MS, CLOUD_URL, COMMAND_CODE_CALLBACK_PORT, CONDUCTOR_HUB_TOKEN, CONDUCTOR_HUB_URL, CONDUCTOR_ORCHESTRATOR_TOKEN, CONDUCTOR_SPOKESPERSON_URL, CONTEXT_WINDOW_RECONCILE_INTERVAL, CREDENTIAL_HEALTH_CHECK_INTERVAL, CREDENTIAL_REDACTION_ENABLED, ComSpec, DARIO_HOST, DARIO_PORT, DASHBOARD_PORT, DATA_DIR, DEEP_HEALTH_CHECK_ENABLED, DEFAULT_RATE_LIMIT_PER_DAY, DENO_DEPLOY_API_BASE, DISABLE_IOREG_STRATEGY, DISABLE_SQLITE_AUTO_BACKUP, ELECTRON_RUN_AS_NODE, EMBED_WS_PROXY_HOST, EMBED_WS_PROXY_PORT, ENABLE_REQUEST_LOGS, FIRECRAWL_BASE_URL, FREE_PROXY_1PROXY_API_URL, FREE_PROXY_1PROXY_ENABLED, FREE_PROXY_1PROXY_MAX, FREE_PROXY_1PROXY_MIN_QUALITY, FREE_PROXY_AUTO_SYNC_ENABLED, FREE_PROXY_AUTO_SYNC_INTERVAL_MS, FREE_PROXY_IPLOCATE_BASE_URL, FREE_PROXY_IPLOCATE_ENABLED, FREE_PROXY_PROXIFLY_ANONYMITY, FREE_PROXY_PROXIFLY_ENABLED, FREE_PROXY_PROXIFLY_QUANTITY, FREE_PROXY_WEBSHARE_API_KEY, FREE_PROXY_WEBSHARE_API_URL, FREE_PROXY_WEBSHARE_ENABLED, FREE_PROXY_WEBSHARE_MAX, GHE_COPILOT_OAUTH_CLIENT_ID, GITHUB_ISSUES_REPO, GITHUB_ISSUES_TOKEN, GITHUB_TOKEN, GITLAB_BASE_URL, GITLAB_DUO_BASE_URL, GITLAB_DUO_OAUTH_CLIENT_ID, GITLAB_DUO_OAUTH_CLIENT_SECRET, GITLAB_OAUTH_CLIENT_ID, GITLAB_OAUTH_CLIENT_SECRET, HEADROOM_URL, HEALTHCHECK_BATCH_SIZE, HEALTHCHECK_JITTER_MAX_MS, HEALTHCHECK_JITTER_MIN_MS, HEALTHCHECK_PER_PROVIDER_CONCURRENCY, HEALTHCHECK_STAGGER_MS, HERMES_HOME, HF_HUB_ENDPOINT, HOME, HOST, HOSTNAME, HTTPS_PROXY, HTTP_PROXY, INITIAL_PASSWORD, INJECTION_GUARD_BLOCK_THRESHOLD, INJECTION_GUARD_MODE, INPUT_SANITIZER_BLOCK_THRESHOLD, INPUT_SANITIZER_ENABLED, INPUT_SANITIZER_MODE, INSPECTOR_BUFFER_SIZE, INSPECTOR_HTTP_PROXY_PORT, INSPECTOR_INTERNAL_INGEST_TOKEN, INSPECTOR_MAX_BODY_KB, INSPECTOR_SYSTEM_PROXY_GUARD_MINUTES, JWT_SECRET, KIMI_CODING_DEVICE_ID, KIRO_OAUTH_CLIENT_ID, LIVE_WS_HOST, LIVE_WS_PORT, LLMLINGUA_MODEL, LLMLINGUA_PORT, LOCALAPPDATA, MACHINE_ID_SALT, MAX_BODY_SIZE_BYTES, MAX_PENDING_DETAILS, MAX_PENDING_REQUEST_AGE_MS, MEDIA_STORE_MAX_MB, MEMORY_RRF_K, MEMORY_STATIC_CACHE_DIR, MEMORY_STATIC_MODEL, MEMORY_TRANSFORMERS_MODEL, MEMORY_VEC_QUANTIZATION, MEMORY_VEC_TOP_K, MINIMAX_CODE_REGION, MITM_CERT_MODE, MITM_DISABLE_TLS_VERIFY, MITM_IDLE_TIMEOUT_MS, MITM_LOCAL_PORT, MITM_ROOT_CA_ENABLED, MITM_VERBOSE, MODELS_DEV_SYNC_ENABLED, MODELS_DEV_SYNC_INTERVAL, MODEL_SYNC_INTERVAL_HOURS, MUX_SERVICE_PORT, NEXT_PHASE, NEXT_PUBLIC_APP_URL, NEXT_PUBLIC_BASE_URL, NEXT_PUBLIC_CLOUDFLARE_RELAY_DEFAULT_PROJECT, NEXT_PUBLIC_CLOUDFLARE_RELAY_ENABLED, NEXT_PUBLIC_CLOUD_URL, NEXT_PUBLIC_DENO_RELAY_DEFAULT_PROJECT, NEXT_PUBLIC_DENO_RELAY_ENABLED, NEXT_PUBLIC_ENABLE_SOCKS5_PROXY, NEXT_PUBLIC_LIVE_WS_PUBLIC_URL, NEXT_PUBLIC_OMNIROUTE_BASE_PATH, NEXT_PUBLIC_OMNIROUTE_E2E_MODE, NEXT_PUBLIC_PORT, NEXT_PUBLIC_SW_BUILD_ID, NEXT_PUBLIC_VERCEL_RELAY_DEFAULT_PROJECT, NEXT_PUBLIC_VERCEL_RELAY_ENABLED, NEXT_RUNTIME, NGROK_AUTHTOKEN, NINEROUTER_PORT, NODE_ENV, NODE_PATH, NODE_TEST_CONTEXT, NONE_HONORED_CACHE_TTL_MS, NONE_HONORED_MIN_SAMPLE, NONE_HONORED_WINDOW_HOURS, NOTION_API_KEY, NOTION_API_URL, NO_LOG_API_KEY_IDS, OBSERVABILITY_METRICS_ENDPOINT_PASSWORD, OBSIDIAN_API_KEY, OBSIDIAN_API_URL, OIDC_DISABLE_PASSWORD_LOGIN, OMNIROUTE_A2A_HISTORY_RETENTION_DAYS, OMNIROUTE_A2A_MEMORY_HITS, OMNIROUTE_ALLOW_CONTAINER_CONFIG_WRITE, OMNIROUTE_ALLOW_DEFAULT_DATA_DIR, OMNIROUTE_ANALYTICS_CACHE_MIN_COMPUTE_MS, OMNIROUTE_ANALYTICS_CACHE_TTL_MS, OMNIROUTE_ANTIGRAVITY_TIMING_TELEMETRY, OMNIROUTE_API_KEY, OMNIROUTE_BACKUP_SCHEDULE_JOB_INTERVAL_MS, OMNIROUTE_BASE_PATH, OMNIROUTE_BASE_URL, OMNIROUTE_BATCH_RETENTION_DAYS, OMNIROUTE_BIFROST_KEY, OMNIROUTE_BOOTSTRAPPED, OMNIROUTE_BOUND_HOST, OMNIROUTE_BUDGET_RESET_JOB_INTERVAL_MS, OMNIROUTE_BUILDING, OMNIROUTE_BUILD_SHA, OMNIROUTE_CACHE_METRICS_MIN_COMPUTE_MS, OMNIROUTE_CHAT_ADMISSION_HEALTHY_HEADROOM, OMNIROUTE_CHAT_ADMISSION_HEAP_SHED_RATIO, OMNIROUTE_CHAT_ADMISSION_MAX_QUEUED_BYTES, OMNIROUTE_CHAT_ADMISSION_QUEUE_MS, OMNIROUTE_CHAT_HARD_MAX_BODY_BYTES, OMNIROUTE_CHAT_HARD_MAX_MESSAGES, OMNIROUTE_CHAT_HEAVY_ESTIMATED_TOKENS, OMNIROUTE_CHAT_HEAVY_MESSAGE_COUNT, OMNIROUTE_CHAT_HEAVY_TOOL_COUNT, OMNIROUTE_CHAT_LARGE_BODY_BYTES, OMNIROUTE_CHAT_MAX_HEAVY_IN_FLIGHT, OMNIROUTE_CHAT_MAX_INFLIGHT_BYTES, OMNIROUTE_CLI_SALT, OMNIROUTE_CLOUD_SYNC_ENFORCE_SIGNATURE, OMNIROUTE_CLOUD_SYNC_SECRET, OMNIROUTE_CLOUD_SYNC_SECRETS, OMNIROUTE_CODEX_PLAN_RESPONSE_HEADER, OMNIROUTE_CONFIG_HOT_RELOAD_MS, OMNIROUTE_CONNECTION_RECOVERY_INTERVAL_MS, OMNIROUTE_CORPUS_CACHE_SIZE, OMNIROUTE_DB_HEALTHCHECK_INTERVAL_MS, OMNIROUTE_DISABLE_BACKGROUND_SERVICES, OMNIROUTE_DISABLE_CLI_TOKEN, OMNIROUTE_DISABLE_CREDENTIAL_HEALTH_CHECK, OMNIROUTE_DISABLE_MFA, OMNIROUTE_DISABLE_REDIS_AUTH_CACHE, OMNIROUTE_DOCKER_BIN, OMNIROUTE_ENABLE_LIVE_WS, OMNIROUTE_ENABLE_RUNTIME_BACKGROUND_TASKS, OMNIROUTE_EVENT_LOOP_STALL_THRESHOLD_MS, OMNIROUTE_FORCE_DB_HEALTHCHECK, OMNIROUTE_HEALTHCHECK_SKIP_PROVIDERS, OMNIROUTE_HEAP_DIAGNOSTICS_ENABLED, OMNIROUTE_HEAP_DIAGNOSTICS_THRESHOLD_MB, OMNIROUTE_INTERNAL_SCHEME, OMNIROUTE_INTERNAL_SERVICE_TOKEN, OMNIROUTE_INTERNAL_SERVICE_TOKEN_FILE, OMNIROUTE_ISSUE_AGENT_ENABLED, OMNIROUTE_ISSUE_AGENT_TIMEOUT_MS, OMNIROUTE_LOCAL_ENDPOINTS_ENABLED, OMNIROUTE_LOCAL_ENDPOINTS_TOKEN, OMNIROUTE_LOG_EXPORT_CHILD_MAX_OLD_SPACE_MB, OMNIROUTE_LOG_EXPORT_CRON, OMNIROUTE_LOG_EXPORT_RUN_TIMEOUT_MS, OMNIROUTE_LOG_REQUEST_SHAPE, OMNIROUTE_MAX_PENDING_MIGRATIONS, OMNIROUTE_MCP_ENFORCE_SCOPES, OMNIROUTE_MIGRATIONS_DIR, OMNIROUTE_MODEL_SYNC_TIMINGS, OMNIROUTE_NO_SUDO, OMNIROUTE_OIDC_DISABLE_PASSWORD_LOGIN, OMNIROUTE_PEER_STAMP_TOKEN, OMNIROUTE_PLUGINS_DIR, OMNIROUTE_PORT, OMNIROUTE_PREFERRED_ACCOUNT_FAILOVER_ENABLED, OMNIROUTE_PREFER_CLAUDE_CODE_FOR_UNPREFIXED_CLAUDE_MODELS, OMNIROUTE_PROVIDER_PROBE_TIMEOUT_MS, OMNIROUTE_PROXY_CORE_RELOAD_COMMAND, OMNIROUTE_PUBLIC_API_BASE_URL, OMNIROUTE_PUBLIC_BASE_URL, OMNIROUTE_QUOTA_RECOVERY_MAX_PER_KEY, OMNIROUTE_REDIS_BIND_HOST, OMNIROUTE_REDIS_CONTAINER_NAME, OMNIROUTE_REDIS_HOST_PORT, OMNIROUTE_REDIS_IMAGE, OMNIROUTE_RUNNOW_TIMEOUT_MS, OMNIROUTE_SERVER, OMNIROUTE_SESSION_AFFINITY_STORE, OMNIROUTE_SKIP_DB_HEALTHCHECK, OMNIROUTE_SKIP_DNS_WRITE, OMNIROUTE_SKIP_SYSTEM_TRUST, OMNIROUTE_SPEND_FLUSH_INTERVAL_MS, OMNIROUTE_SPEND_MAX_BUFFER_SIZE, OMNIROUTE_SQLITE_SLOW_MS, OMNIROUTE_SQLJS_WASM_PATH, OMNIROUTE_SYNCED_CATALOG_STALE_AFTER_MS, OMNIROUTE_TOKEN, OMNIROUTE_USER_ID, OMNIROUTE_VISION_BRIDGE_NEGATIVE_CACHE_MS, OMNIROUTE_VNC_CHROMIUM_ARGS, OMNIROUTE_VNC_CONTAINER_CDP_PORT, OMNIROUTE_VNC_CONTAINER_PROFILE_DIR, OMNIROUTE_VNC_CONTAINER_VNC_PORT, OMNIROUTE_VNC_HARVEST_MS, OMNIROUTE_VNC_IDLE_MS, OMNIROUTE_VNC_IMAGE, OMNIROUTE_VNC_MAX_MS, OMNIROUTE_VNC_MAX_SESSIONS, OMNIROUTE_VNC_NETWORK, OMNIROUTE_VNC_PROFILE_DIR, OMNIROUTE_VNC_READY_MS, OMNIROUTE_VSCODE_SANITIZE_CONTEXT, OMNIROUTE_WARMUP_CONCURRENCY, OMNIROUTE_WARMUP_CRON, OMNIROUTE_WARMUP_ENABLED, OMNIROUTE_WARMUP_MODEL, OMNIROUTE_WS_BRIDGE_SECRET, OMNIROUTE_ZED_IMPORT_LEGACY_ONE_STEP, OMNIROUTe_API_KEY, OMNIROUTe_BASE_URL, OMNI_MAX_CONCURRENT_CONNECTIONS, OPENAI_API_URL, OPENCODE_FREE_RELAY_BUN, OPENCODE_FREE_RELAY_SCRIPT, OPENROUTER_CATALOG_TTL_MS, OPENROUTER_PROVIDER_STATS_ENABLED, OPENROUTER_PROVIDER_STATS_TTL_MS, OPENWA_SERVICE_PORT, PASSKEY_MODE_OVERRIDE, PATH, PII_REDACTION_ENABLED, PII_TEST_BYPASS_MIN_WINDOW, PII_WINDOW_SIZE, PORT, PRICING_SYNC_ENABLED, PRICING_SYNC_INTERVAL, PRICING_SYNC_SOURCES, PROMPTQL_GRAPHQL_ENDPOINT, PROMPT_CACHE_MAX_BYTES, PROMPT_CACHE_MAX_SIZE, PROMPT_CACHE_TTL_MS, PROVIDER_COOLDOWN_ENABLED, PROVIDER_COOLDOWN_MAX_MS, PROVIDER_COOLDOWN_MIN_MS, PROVIDER_LIMITS_POST_USAGE_REFRESH_DELAY_MS, PROVIDER_LIMITS_SYNC_INTERVAL_MINUTES, PROVIDER_LIMITS_SYNC_SPACING_MS, PROXY_AUTO_DISABLE, PROXY_AUTO_REMOVE, PROXY_AUTO_REMOVE_AFTER, PROXY_FAIL_OPEN, PROXY_FAST_FAIL_TIMEOUT_MS, PROXY_HEALTH_CACHE_TTL_MS, PROXY_HEALTH_ENABLED, PROXY_HEALTH_INTERVAL_MS, PROXY_HEALTH_RECOVERY_INTERVAL_MS, PROXY_HEALTH_UNHEALTHY_CACHE_TTL_MS, PROXY_LATENCY_WINDOW_HOURS, PROXY_LOGS_TABLE_MAX_ROWS, PROXY_LOG_INCLUDE_IPS, PROXY_OPERATOR_EGRESS_WINDOW_HOURS, PROXY_WEBHOOK_REBOUND_MS, ProgramFiles, QDRANT_API_KEY, QDRANT_COLLECTION, QDRANT_EMBEDDING_MODEL, QDRANT_HNSW_EF_CONSTRUCT, QDRANT_HOST, QDRANT_PORT, QDRANT_VECTOR_SIZE, QODER_OAUTH_AUTHORIZE_URL, QODER_OAUTH_CLIENT_ID, QODER_OAUTH_CLIENT_SECRET, QODER_OAUTH_TOKEN_URL, QODER_OAUTH_USERINFO_URL, QUOTA_PERCENT_MIN_TOKENS_PER_POINT, QUOTA_PREFLIGHT_CUTOFF_ENABLED, QUOTA_SATURATION_THRESHOLD, QUOTA_STORE_DRIVER, QUOTA_STORE_REDIS_URL, RADAR_ADMIN_URL, RADAR_FEED_PUBKEY, RADAR_FEED_URL, RATE_LIMIT_EXECUTION_MAX_WAIT_MS, RATE_LIMIT_MAX_QUEUE_DEPTH, RATE_LIMIT_MAX_WAIT_MS, REDIS_KEY_PREFIX, REDIS_URL, RELAY_IP_PER_MINUTE, REQUIRE_API_KEY, ROUTER_API_KEY, SEMANTIC_CACHE_MAX_BYTES, SEMANTIC_CACHE_MAX_ENTRY_BYTES, SEMANTIC_CACHE_MAX_SIZE, SEMANTIC_CACHE_TTL_MS, SERVER_URL, SHELL, SHUTDOWN_TIMEOUT_MS, SINGBOX_PORT, SKILLS_ALLOWED_SANDBOX_IMAGES, SKILLS_MAX_FILE_BYTES, SKILLS_MAX_HTTP_RESPONSE_BYTES, SKILLS_MAX_SANDBOX_OUTPUT_CHARS, SKILLS_SANDBOX_NETWORK_ENABLED, SKILLS_SANDBOX_RUNTIME, SKILLS_SANDBOX_TIMEOUT_MS, SKIP_ANTIGRAVITY_DNS, STORAGE_ENCRYPTION_KEY, STREAM_HISTORY_MAX, STREAM_RECOVERY_ENABLED, STREAM_RECOVERY_MIDSTREAM_ENABLED, STREAM_THROUGHPUT_WATCHDOG_ENABLED, STREAM_THROUGHPUT_WATCHDOG_MIN_BYTES_PER_SECOND, STREAM_THROUGHPUT_WATCHDOG_MIN_USEFUL_BYTES, STREAM_THROUGHPUT_WATCHDOG_WARMUP_MS, STREAM_THROUGHPUT_WATCHDOG_WINDOW_MS, SystemRoot, TAILSCALED_BIN, TAILSCALE_AUTHKEY, TAILSCALE_BIN, TELEGRAM_ALLOWED_USER_IDS, TELEGRAM_BOT_API_BASE, TELEGRAM_BOT_TOKEN, TELEGRAM_DEFAULT_MODEL, TELEGRAM_INITDATA_ANTI_REPLAY, TELEGRAM_USER_ALLOWLIST_ENABLED, TELEGRAM_WEBHOOK_SECRET, TELEGRAM_WEBHOOK_TIMEOUT_MS, TOOL_POLICY_MODE, TZ, USERPROFILE, VECTOR_STORE_DISABLE_VEC, VERCEL_API_BASE, VISION_BRIDGE_API_KEY, VISION_BRIDGE_BASE_URL, VITEST, XDG_CONFIG_HOME, npm_config_prefix, npm_lifecycle_event, npm_package_version, pm_exec_path, windir
+
+
+## Upstream db migrations (count=268)
+
+- 001_initial_schema.sql
+- 002_mcp_a2a_tables.sql
+- 003_provider_node_custom_paths.sql
+- 004_proxy_registry.sql
+- 005_combo_agent_fields.sql
+- 006_detailed_request_logs.sql
+- 007_search_request_type.sql
+- 008_registered_keys.sql
+- 009_requested_model.sql
+- 010_model_combo_mappings.sql
+- 011_webhooks.sql
+- 012_fix_token_input_cache_tokens.sql
+- 013_quota_snapshots.sql
+- 014_unified_log_artifacts.sql
+- 015_create_memories.sql
+- 016_create_skills.sql
+- 017_version_manager_upstream_proxy.sql
+- 018_call_logs_detailed_tokens.sql
+- 019_context_handoffs.sql
+- 020_combo_sort_order.sql
+- 021_combo_call_log_targets.sql
+- 022_add_memory_fts5.sql
+- 023_fix_memory_fts_uuid.sql
+- 024_create_sync_tokens.sql
+- 025_call_logs_summary_storage.sql
+- 027_skill_mode_and_metadata.sql
+- 028_create_files_and_batches.sql
+- 029_provider_connection_max_concurrent.sql
+- 030_create_eval_runs.sql
+- 031_create_eval_suites.sql
+- 032_apikey_lifecycle.sql
+- 033_create_reasoning_cache.sql
+- 034_compression_settings.sql
+- 035_standard_compression_config.sql
+- 036_aggressive_compression.sql
+- 037_ultra_compression.sql
+- 038_compression_analytics.sql
+- 039_compression_cache_stats.sql
+- 040_oneproxy_proxy_fields.sql
+- 041_compression_receipts.sql
+- 042_compression_combos.sql
+- 043_default_compression_combo_pipeline.sql
+- 044_usage_history_api_key_backfill.sql
+- 045_compression_tokens.sql
+- 046_database_settings.sql
+- 047_aggregation_tables.sql
+- 048_summary_indexes.sql
+- 049_compression_analytics_indexes.sql
+- 050_session_account_affinity.sql
+- 051_hot_path_db_indexes.sql
+- 052_api_key_combo_throttle.sql
+- 053_remove_status_from_files.sql
+- 054_usage_history_service_tier.sql
+- 056_mcp_accessibility_compression.sql
+- 057_provider_connection_quota_window_thresholds.sql
+- 058_command_code_auth_sessions.sql
+- 059_manifest_routing.sql
+- 060_create_gamification.sql
+- 061_cloud_agent_credentials.sql
+- 062_usage_history_combo_strategy.sql
+- 063_add_last_model_to_handoffs.sql
+- 064_create_session_model_history.sql
+- 065_middleware_hooks.sql
+- 066_api_key_groups.sql
+- 067_relay_proxies.sql
+- 068_free_proxies.sql
+- 069_webhook_deliveries.sql
+- 070_webhooks_kind_metadata.sql
+- 071_services.sql
+- 072_free_proxies_fk.sql
+- 073_per_model_token_limits.sql
+- 074_discovery_results.sql
+- 075_api_key_self_service_usage_scopes.sql
+- 076_create_plugins.sql
+- 077_api_key_stream_default_mode.sql
+- 078_quota_consumption.sql
+- 079_provider_plans.sql
+- 080_agent_bridge.sql
+- 081_inspector_custom_hosts.sql
+- 082_inspector_sessions.sql
+- 083_memory_vec.sql
+- 084_playground_presets.sql
+- 085_quota_pools.sql
+- 086_api_key_allowed_quotas.sql
+- 087_quota_pool_connections.sql
+- 088_quota_groups.sql
+- 089_add_disable_non_public_to_api_keys.sql
+- 090_plugin_metrics.sql
+- 091_plugin_analytics.sql
+- 092_api_key_context_sources.sql
+- 093_proxy_enable_toggles.sql
+- 094_per_key_proxy_toggles.sql
+- 095_provider_node_custom_headers.sql
+- 096_sync_context_cache_protection.sql
+- 097_model_intelligence.sql
+- 098_clear_semantic_cache_for_key_isolation.sql
+- 099_proxy_family.sql
+- 100_cli_access_tokens.sql
+- 101_api_key_usage_limits.sql
+- 102_compression_engines_map.sql
+- 103_strip_legacy_combo_config_keys.sql
+- 104_normalize_database_cache_size.sql
+- 105_usage_history_endpoint.sql
+- 106_quota_allocation_model_caps.sql
+- 107_quota_combos_quota_share_strategy.sql
+- 108_provider_quota_reset_events.sql
+- 109_call_logs_correlation_id.sql
+- 110_model_context_overrides.sql
+- 111_memory_typed_decay.sql
+- 112_batch_item_checkpoints.sql
+- 113_provider_node_icon_url.sql
+- 114_mux_service_seed.sql
+- 115_bifrost_service.sql
+- 116_call_logs_reasoning_source.sql
+- 117_proxy_pool_rotation.sql
+- 118_provider_param_filters.sql
+- 119_model_capability_overrides.sql
+- 120_interception_rules.sql
+- 122_free_proxy_sync_errors.sql
+- 123_quota_auto_ping.sql
+- 124_generic_session_affinity_ttl.sql
+- 125_provider_connection_quota_visibility.sql
+- 126_reasoning_routing_rules.sql
+- 127_usage_history_account_identity.sql
+- 128_auto_candidate_overrides.sql
+- 129_usage_history_codex_strong_identity.sql
+- 130_remove_unregistered_qwen_data.sql
+- 131_proxy_subscriptions.sql
+- 132_proxy_subscriptions_meta.sql
+- 133_call_logs_session_tag.sql
+- 134_proxy_logs_egress_ip.sql
+- 135_migrate_model_capability_max_token.sql
+- 136_radar_cache_settings.sql
+- 137_auto_restart_adopted.sql
+- 138_dario_fallback_backend.sql
+- 139_ccr_blocks.sql
+- 140_connection_runtime_state.sql
+- 141_modality_bridge_settings.sql
+- 142_radar_referrals_cache.sql
+- 143_api_key_cache_default_mode.sql
+- 144_radar_offers_cache.sql
+- 145_radar_intel_cache.sql
+- 146_job_registry.sql
+- 147_api_keys_model_access_mode.sql
+- 148_provider_quota_state.sql
+- 149_api_key_combo_access.sql
+- 150_api_key_compression_enabled.sql
+- 151_windsurf_to_devin_desktop.sql
+- 152_remove_puter_provider.sql
+- 153_radar_local_model_state.sql
+- 154_call_logs_response_id.sql
+- 155_agentic_conversations.sql
+- 156_conversation_turn_nodes.sql
+- 157_exclusive_connection_leases.sql
+- 158_call_logs_error_type.sql
+- 159_remove_mimocode_provider.sql
+- 160_rename_freepik_to_magnific.sql
+- 161_config_audit_log.sql
+- 162_remove_hackclub_provider.sql
+- 163_radar_feed_cache_generated_at.sql
+- 164_retire_microsoft_designer_web.sql
+- 165_retire_felo_web.sql
+- 166_retire_gpl_derived_providers.sql
+- 167_retire_qwen_web.sql
+- 168_retire_chatgpt_web.sql
+- 169_model_capabilities.sql
+- 170_log_export_destinations.sql
+- 171_restore_chatgpt_web_cleanroom.sql
+- 172_provider_node_daily_quota_reset.sql
+- 173_call_logs_video_content_removed.sql
+- 174_server_tool_executions.sql
+- 175_call_logs_provider_stats_indexes.sql
+- 176_xp_action_counts.sql
+- 177_provider_connection_synced_models_at.sql
+- 178_memory_fts_au_conditional.sql
+- 179_proxy_logs_upstream_status.sql
+- 180_openwa_service_seed.sql
+- 181_proxy_logs_proxy_name.sql
+- 182_request_cost_ledger_and_key_quota.sql
+- 183_proxy_logs_rotation_account.sql
+- 184_proxy_logs_correlation_id.sql
+- 185_usage_history_cpa_auth_index.sql
+- 186_conversation_turn_nodes_last_seen_index.sql
+- 187_proxy_logs_attempts.sql
+- 188_call_logs_reasoning_encrypted.sql
+- 189_quota_schedules.sql
+- 190_call_logs_content_provenance.sql
+- 191_call_logs_resilience_actions.sql
+- 192_call_logs_added_wait.sql
+- 193_proxy_subscription_selector_control.sql
+- 194_proxy_logs_attempt_timing.sql
+- 195_call_logs_ttft_ms.sql
+- 196_token_limits_unique_per_window.sql
+- 197_proxy_subscription_core_config.sql
+- 198_proxy_subscription_core_binary.sql
+- 199_proxy_operator_egress.sql
+- 200_provider_health_matrix_covering_index.sql
+- 201_drop_unused_turn_node_indexes.sql
+- 20261115112344_truthful_usage_evidence.sql
+- 20261115112345_daily_usage_evidence.sql
+- 20261115151606_call_logs_artifact_overflow_order_index.sql
+- 20261115153452_xp_audit_log_created_at_index.sql
+- 20261115153725_skills_unique_owner_name_version.sql
+- 20261115231913_agent_session_messages.sql
+- 20261116102450_launch_sessions.sql
+- 20261118120853_compression_run_telemetry.sql
+- 20261118212845_cloud_agent_tasks.sql
+- 20261118212858_compression_engine_breakdown.sql
+- 20261119144750_cache_metrics.sql
+- 20261120092003_quota_percent_ledger.sql
+- 20261121004221_quota_consent_lending.sql
+- 20261121024244_quota_member_breakdown.sql
+- 20261123194156_prompt_templates.sql
+- 20261123220943_call_logs_buyer_cost_micro.sql
+- 20261123224456_proxy_registry_rotating_egress.sql
+- 20261126132654_model_availability_evidence.sql
+- 20261126161248_semantic_cache_original_cost_usd.sql
+- 20261129025252_call_logs_stream_output_timing.sql
+- 20261129125404_add_daily_credit_check_ins.sql
+- 20261129125700_api_key_compression_engines.sql
+- 20261129143055_webhook_delivery_queue.sql
+- 20261129143352_add_model_capability_probes.sql
+- 20261129160131_api_key_token_limit_metrics.sql
+- 20261130005449_call_log_context_token_counts.sql
+- 20261130091000_passkeys.sql
+- 20261202094203_radar_promotions_cache.sql
+- 20261202212114_radar_star_pass.sql
+- 20261204030451_radar_voter_id.sql
+- 202_model_capabilities_reasoning_efforts.sql
+- 203_memory_fts_content_rowid.sql
+- 204_llmlingua_service.sql
+- 205_api_key_codex_service_mode.sql
+- 206_codex_wakeup_tasks.sql
+- 207_remove_opencode_free_provider.sql
+- 208_proxy_subscription_selector_last_switch_by_selector.sql
+- 209_call_logs_artifact_relpath_index.sql
+- 210_call_logs_detail_pending.sql
+- 211_recreate_turn_nodes_content_hash_index.sql
+- 212_usage_history_provider_reported_cost.sql
+- 213_api_key_preferred_connections.sql
+- 214_call_logs_client_session_id.sql
+- 215_team_cost_centers.sql
+- 216_team_cost_shapes.sql
+- 217_quota_recovery_tickets.sql
+- 218_proxy_subscription_mirror_urls.sql
+- 219_semantic_cache_expires_at_index.sql
+- 220_compression_combos_output_styles.sql
+- 221_singbox_service_seed.sql
+- 222_entra_sso_identities.sql
+- 223_call_logs_queue_wait_ms.sql
+- 224_proxy_logs_egress_ip_families.sql
+- 225_token_ledger_balance_indexes.sql
+- 226_request_cost_ledger_read_indexes.sql
+- 227_quota_recovery_due_cover.sql
+- 228_purge_orphaned_provider_catalogs.sql
+- 229_api_key_five_hour_limit.sql
+- 230_call_logs_cache_write_tiers.sql
+- 231_daily_cached_input.sql
+- 232_proxy_payload_traffic.sql
+- 233_api_key_self_service_settings.sql
+- 234_agent_sessions.sql
+- 235_usage_history_agent_session_id.sql
+- 236_key_templates.sql
+- 237_usage_history_calculated_cost.sql
+- 238_codex_connection_fences.sql
+- 239_call_logs_pending_detail_index.sql
+- 240_provider_node_custom_json_config.sql
+- 241_seen_models.sql

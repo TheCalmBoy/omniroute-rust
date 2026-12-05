@@ -1,0 +1,1985 @@
+{
+ "generated_for": "fork work/omniroute-rust branch catchup/main",
+ "method": "deterministic grep/wc -l/read_file; cargo NOT run",
+ "source_root": "src (Rust only; dashboard_assets locales excluded from LOC)",
+ "rust_src_loc": 44222,
+ "rust_src_file_count": 57,
+ "file_tree": [
+  {
+   "path": "src/bin/lrc_diag.rs",
+   "loc": 130
+  },
+  {
+   "path": "src/cli.rs",
+   "loc": 405
+  },
+  {
+   "path": "src/compression/aggressive.rs",
+   "loc": 557
+  },
+  {
+   "path": "src/compression/caveman.rs",
+   "loc": 748
+  },
+  {
+   "path": "src/compression/estimate.rs",
+   "loc": 46
+  },
+  {
+   "path": "src/compression/lite.rs",
+   "loc": 447
+  },
+  {
+   "path": "src/compression/lrc/filter.rs",
+   "loc": 1271
+  },
+  {
+   "path": "src/compression/lrc/gates.rs",
+   "loc": 605
+  },
+  {
+   "path": "src/compression/lrc/mod.rs",
+   "loc": 837
+  },
+  {
+   "path": "src/compression/lrc/schema.rs",
+   "loc": 336
+  },
+  {
+   "path": "src/compression/mod.rs",
+   "loc": 724
+  },
+  {
+   "path": "src/compression/preserve.rs",
+   "loc": 149
+  },
+  {
+   "path": "src/compression/rtk.rs",
+   "loc": 262
+  },
+  {
+   "path": "src/compression/ultra.rs",
+   "loc": 418
+  },
+  {
+   "path": "src/config.rs",
+   "loc": 1151
+  },
+  {
+   "path": "src/core/chat_core.rs",
+   "loc": 6046
+  },
+  {
+   "path": "src/core/mod.rs",
+   "loc": 3
+  },
+  {
+   "path": "src/errors.rs",
+   "loc": 544
+  },
+  {
+   "path": "src/format.rs",
+   "loc": 89
+  },
+  {
+   "path": "src/lib.rs",
+   "loc": 122
+  },
+  {
+   "path": "src/main.rs",
+   "loc": 125
+  },
+  {
+   "path": "src/model.rs",
+   "loc": 204
+  },
+  {
+   "path": "src/model_catalog.rs",
+   "loc": 790
+  },
+  {
+   "path": "src/opencode_free.rs",
+   "loc": 3407
+  },
+  {
+   "path": "src/opencode_free_budget.rs",
+   "loc": 3093
+  },
+  {
+   "path": "src/opencode_free_egress.rs",
+   "loc": 334
+  },
+  {
+   "path": "src/opencode_quota.rs",
+   "loc": 1092
+  },
+  {
+   "path": "src/provider_sync.rs",
+   "loc": 162
+  },
+  {
+   "path": "src/registry.rs",
+   "loc": 1170
+  },
+  {
+   "path": "src/router/circuit.rs",
+   "loc": 769
+  },
+  {
+   "path": "src/router/combo.rs",
+   "loc": 1688
+  },
+  {
+   "path": "src/router/mod.rs",
+   "loc": 5
+  },
+  {
+   "path": "src/router/rate.rs",
+   "loc": 147
+  },
+  {
+   "path": "src/server/admin.rs",
+   "loc": 2188
+  },
+  {
+   "path": "src/server/auth.rs",
+   "loc": 155
+  },
+  {
+   "path": "src/server/body.rs",
+   "loc": 64
+  },
+  {
+   "path": "src/server/chat.rs",
+   "loc": 483
+  },
+  {
+   "path": "src/server/combos_admin.rs",
+   "loc": 206
+  },
+  {
+   "path": "src/server/dashboard.rs",
+   "loc": 2249
+  },
+  {
+   "path": "src/server/health.rs",
+   "loc": 42
+  },
+  {
+   "path": "src/server/messages.rs",
+   "loc": 88
+  },
+  {
+   "path": "src/server/misc.rs",
+   "loc": 103
+  },
+  {
+   "path": "src/server/mod.rs",
+   "loc": 138
+  },
+  {
+   "path": "src/server/models.rs",
+   "loc": 1403
+  },
+  {
+   "path": "src/server/providers_admin.rs",
+   "loc": 292
+  },
+  {
+   "path": "src/server/security.rs",
+   "loc": 799
+  },
+  {
+   "path": "src/sse.rs",
+   "loc": 212
+  },
+  {
+   "path": "src/state.rs",
+   "loc": 1169
+  },
+  {
+   "path": "src/translate/gemini.rs",
+   "loc": 613
+  },
+  {
+   "path": "src/translate/mod.rs",
+   "loc": 10
+  },
+  {
+   "path": "src/translate/openai_claude.rs",
+   "loc": 879
+  },
+  {
+   "path": "src/translate/responses.rs",
+   "loc": 1160
+  },
+  {
+   "path": "src/translate/stream.rs",
+   "loc": 539
+  },
+  {
+   "path": "src/upstream/bun.rs",
+   "loc": 2569
+  },
+  {
+   "path": "src/upstream/executor.rs",
+   "loc": 499
+  },
+  {
+   "path": "src/upstream/mod.rs",
+   "loc": 5
+  },
+  {
+   "path": "src/usage_probe.rs",
+   "loc": 481
+  }
+ ],
+ "tests": [
+  {
+   "path": "tests/inflight_leak_probe.rs",
+   "loc": 74
+  },
+  {
+   "path": "tests/integration.rs",
+   "loc": 5034
+  },
+  {
+   "path": "tests/lrc_pairing_probe.rs",
+   "loc": 131
+  },
+  {
+   "path": "tests/lrc_review_probe.rs",
+   "loc": 90
+  },
+  {
+   "path": "tests/opencode_free_egress_probe.rs",
+   "loc": 939
+  },
+  {
+   "path": "tests/router_algo_probe.rs",
+   "loc": 141
+  },
+  {
+   "path": "tests/router_dispatch_probe.rs",
+   "loc": 96
+  }
+ ],
+ "examples": [
+  {
+   "path": "examples/loadgen.rs",
+   "loc": 142
+  },
+  {
+   "path": "examples/mock_upstream.rs",
+   "loc": 65
+  }
+ ],
+ "cargo": {
+  "package": "omniroute-rust 1.2.0 edition2021 MIT bin=omniroute",
+  "dependency_count": 31,
+  "dependencies": [
+   {
+    "name": "axum",
+    "version": "0.8",
+    "features": [
+     "macros"
+    ]
+   },
+   {
+    "name": "tokio",
+    "version": "1",
+    "features": [
+     "full"
+    ]
+   },
+   {
+    "name": "tokio-stream",
+    "version": "0.1",
+    "features": []
+   },
+   {
+    "name": "hyper",
+    "version": "1",
+    "features": [
+     "full"
+    ]
+   },
+   {
+    "name": "hyper-util",
+    "version": "0.1",
+    "features": [
+     "client-legacy",
+     "http1",
+     "tokio"
+    ]
+   },
+   {
+    "name": "http-body-util",
+    "version": "0.1",
+    "features": []
+   },
+   {
+    "name": "tower",
+    "version": "0.5",
+    "features": []
+   },
+   {
+    "name": "tower-http",
+    "version": "0.6",
+    "features": [
+     "cors",
+     "trace"
+    ]
+   },
+   {
+    "name": "reqwest",
+    "version": "0.12",
+    "features": [
+     "json",
+     "stream",
+     "rustls-tls",
+     "gzip",
+     "brotli"
+    ]
+   },
+   {
+    "name": "serde",
+    "version": "1",
+    "features": [
+     "derive"
+    ]
+   },
+   {
+    "name": "serde_json",
+    "version": "1",
+    "features": [
+     "preserve_order",
+     "raw_value"
+    ]
+   },
+   {
+    "name": "sha2",
+    "version": "0.10",
+    "features": []
+   },
+   {
+    "name": "toml",
+    "version": "0.9",
+    "features": []
+   },
+   {
+    "name": "clap",
+    "version": "4",
+    "features": [
+     "derive",
+     "env"
+    ]
+   },
+   {
+    "name": "dashmap",
+    "version": "6",
+    "features": []
+   },
+   {
+    "name": "rand",
+    "version": "0.9",
+    "features": []
+   },
+   {
+    "name": "uuid",
+    "version": "1",
+    "features": [
+     "v4"
+    ]
+   },
+   {
+    "name": "tracing",
+    "version": "0.1",
+    "features": []
+   },
+   {
+    "name": "tracing-subscriber",
+    "version": "0.3",
+    "features": [
+     "env-filter"
+    ]
+   },
+   {
+    "name": "thiserror",
+    "version": "2",
+    "features": []
+   },
+   {
+    "name": "anyhow",
+    "version": "1",
+    "features": []
+   },
+   {
+    "name": "async-trait",
+    "version": "0.1",
+    "features": []
+   },
+   {
+    "name": "futures",
+    "version": "0.3",
+    "features": []
+   },
+   {
+    "name": "bytes",
+    "version": "1",
+    "features": []
+   },
+   {
+    "name": "base64",
+    "version": "0.22",
+    "features": []
+   },
+   {
+    "name": "once_cell",
+    "version": "1",
+    "features": []
+   },
+   {
+    "name": "fancy-regex",
+    "version": "0.15",
+    "features": []
+   },
+   {
+    "name": "boring",
+    "version": "5.3",
+    "features": []
+   },
+   {
+    "name": "flate2",
+    "version": "1",
+    "features": []
+   },
+   {
+    "name": "brotli",
+    "version": "9.1.1",
+    "features": []
+   },
+   {
+    "name": "ruzstd",
+    "version": "0.9.1",
+    "features": []
+   }
+  ],
+  "dev_dependency_count": 1,
+  "dev_dependencies": [
+   {
+    "name": "tempfile",
+    "version": "3",
+    "features": []
+   }
+  ]
+ },
+ "routes": {
+  "router_file": "src/server/mod.rs (build_router, Router::new line 34)",
+  "route_registration_count": 93,
+  "unique_path_count": 85,
+  "unique_paths": [
+   "/",
+   "/api/health",
+   "/api/health/ping",
+   "/dashboard",
+   "/dashboard/{*path}",
+   "/healthz",
+   "/livez",
+   "/readyz",
+   "/v1",
+   "/v1/account-quotas",
+   "/v1/admin/service/restart",
+   "/v1/admin/service/stop",
+   "/v1/api-keys",
+   "/v1/api-keys/{id}",
+   "/v1/api-keys/{id}/reveal",
+   "/v1/api-keys/{id}/rotate",
+   "/v1/audio/speech",
+   "/v1/audio/transcriptions",
+   "/v1/audio/translations",
+   "/v1/audit",
+   "/v1/auth/change-password",
+   "/v1/auth/login",
+   "/v1/auth/logout",
+   "/v1/auth/me",
+   "/v1/batches",
+   "/v1/batches/{id}",
+   "/v1/cache/health",
+   "/v1/chat/completions",
+   "/v1/combo-health",
+   "/v1/combo-presets",
+   "/v1/combo-studio",
+   "/v1/combos",
+   "/v1/combos/managed",
+   "/v1/combos/managed/{id}",
+   "/v1/combos/test",
+   "/v1/completions",
+   "/v1/compression",
+   "/v1/embedded-services",
+   "/v1/embeddings",
+   "/v1/endpoints",
+   "/v1/files",
+   "/v1/free-tiers",
+   "/v1/images/edits",
+   "/v1/images/generations",
+   "/v1/images/upscale",
+   "/v1/logs",
+   "/v1/logs/export",
+   "/v1/messages",
+   "/v1/messages/count_tokens",
+   "/v1/model-catalog",
+   "/v1/model-catalog/choices",
+   "/v1/model-catalog/refresh",
+   "/v1/models",
+   "/v1/moderations",
+   "/v1/ocr",
+   "/v1/opencode-free",
+   "/v1/opencode-free/refresh",
+   "/v1/opencode-usage",
+   "/v1/opencode-usage/refresh",
+   "/v1/provider-catalog",
+   "/v1/provider-connections",
+   "/v1/provider-connections/import",
+   "/v1/provider-connections/test-all",
+   "/v1/provider-connections/{id}",
+   "/v1/provider-connections/{id}/models",
+   "/v1/provider-connections/{id}/models/{*model}",
+   "/v1/provider-connections/{id}/sync-models",
+   "/v1/provider-connections/{id}/test",
+   "/v1/provider-quotas",
+   "/v1/provider-quotas/{provider}",
+   "/v1/providers",
+   "/v1/providers/test-batch",
+   "/v1/quota-share",
+   "/v1/quotas",
+   "/v1/rerank",
+   "/v1/responses",
+   "/v1/routing/trace",
+   "/v1/settings",
+   "/v1/settings/custom-system-prompt",
+   "/v1/speech-to-text",
+   "/v1/stats",
+   "/v1/stats/providers",
+   "/v1/text-to-speech",
+   "/v1/usage/analytics",
+   "/v1/videos"
+  ],
+  "registrations": [
+   {
+    "line": 36,
+    "path": "/healthz",
+    "methods": [
+     "get",
+     "head"
+    ],
+    "handlers": [
+     "health::healthz",
+     "health::healthz_head"
+    ]
+   },
+   {
+    "line": 37,
+    "path": "/readyz",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "health::healthz"
+    ]
+   },
+   {
+    "line": 38,
+    "path": "/livez",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "health::livez"
+    ]
+   },
+   {
+    "line": 39,
+    "path": "/api/health",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "health::api_health"
+    ]
+   },
+   {
+    "line": 40,
+    "path": "/api/health/ping",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "health::api_health_ping"
+    ]
+   },
+   {
+    "line": 42,
+    "path": "/v1",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::list"
+    ]
+   },
+   {
+    "line": 43,
+    "path": "/v1/chat/completions",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::chat_completions"
+    ]
+   },
+   {
+    "line": 44,
+    "path": "/v1/completions",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::completions"
+    ]
+   },
+   {
+    "line": 45,
+    "path": "/v1/messages",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "messages::messages"
+    ]
+   },
+   {
+    "line": 46,
+    "path": "/v1/messages/count_tokens",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "messages::count_tokens"
+    ]
+   },
+   {
+    "line": 47,
+    "path": "/v1/responses",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::responses"
+    ]
+   },
+   {
+    "line": 48,
+    "path": "/v1/models",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::list"
+    ]
+   },
+   {
+    "line": 49,
+    "path": "/v1/model-catalog/choices",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::catalog_choices"
+    ]
+   },
+   {
+    "line": 50,
+    "path": "/v1/embeddings",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_embeddings"
+    ]
+   },
+   {
+    "line": 51,
+    "path": "/v1/rerank",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_rerank"
+    ]
+   },
+   {
+    "line": 52,
+    "path": "/v1/moderations",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_moderations"
+    ]
+   },
+   {
+    "line": 54,
+    "path": "/v1/images/generations",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_images_generations"
+    ]
+   },
+   {
+    "line": 55,
+    "path": "/v1/images/edits",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_images_edits"
+    ]
+   },
+   {
+    "line": 56,
+    "path": "/v1/images/upscale",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_images_upscale"
+    ]
+   },
+   {
+    "line": 57,
+    "path": "/v1/videos",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_videos"
+    ]
+   },
+   {
+    "line": 58,
+    "path": "/v1/audio/transcriptions",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_audio_transcriptions"
+    ]
+   },
+   {
+    "line": 59,
+    "path": "/v1/audio/translations",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_audio_translations"
+    ]
+   },
+   {
+    "line": 60,
+    "path": "/v1/audio/speech",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_audio_speech"
+    ]
+   },
+   {
+    "line": 61,
+    "path": "/v1/speech-to-text",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_speech_to_text"
+    ]
+   },
+   {
+    "line": 62,
+    "path": "/v1/text-to-speech",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_text_to_speech"
+    ]
+   },
+   {
+    "line": 63,
+    "path": "/v1/ocr",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_ocr"
+    ]
+   },
+   {
+    "line": 64,
+    "path": "/v1/files",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_files"
+    ]
+   },
+   {
+    "line": 65,
+    "path": "/v1/batches",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "chat::passthrough_batches"
+    ]
+   },
+   {
+    "line": 66,
+    "path": "/v1/batches",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "chat::passthrough_batches_list"
+    ]
+   },
+   {
+    "line": 67,
+    "path": "/v1/batches/{id}",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "chat::passthrough_batches_get"
+    ]
+   },
+   {
+    "line": 69,
+    "path": "/v1/providers",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::providers"
+    ]
+   },
+   {
+    "line": 70,
+    "path": "/v1/quotas",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::quotas"
+    ]
+   },
+   {
+    "line": 71,
+    "path": "/v1/combos",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::combos"
+    ]
+   },
+   {
+    "line": 72,
+    "path": "/v1/auth/login",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "admin::login"
+    ]
+   },
+   {
+    "line": 73,
+    "path": "/v1/auth/logout",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "admin::logout"
+    ]
+   },
+   {
+    "line": 74,
+    "path": "/v1/auth/change-password",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "admin::change_password"
+    ]
+   },
+   {
+    "line": 75,
+    "path": "/v1/auth/me",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "admin::me"
+    ]
+   },
+   {
+    "line": 76,
+    "path": "/v1/api-keys",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "admin::api_keys_list"
+    ]
+   },
+   {
+    "line": 77,
+    "path": "/v1/api-keys",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "admin::api_keys_create"
+    ]
+   },
+   {
+    "line": 78,
+    "path": "/v1/api-keys/{id}",
+    "methods": [
+     "patch"
+    ],
+    "handlers": [
+     "admin::api_keys_update"
+    ]
+   },
+   {
+    "line": 79,
+    "path": "/v1/api-keys/{id}",
+    "methods": [
+     "delete"
+    ],
+    "handlers": [
+     "admin::api_keys_revoke"
+    ]
+   },
+   {
+    "line": 80,
+    "path": "/v1/api-keys/{id}/rotate",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "admin::api_keys_rotate"
+    ]
+   },
+   {
+    "line": 81,
+    "path": "/v1/api-keys/{id}/reveal",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "admin::api_keys_reveal"
+    ]
+   },
+   {
+    "line": 82,
+    "path": "/v1/provider-connections",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "admin::provider_connections_list"
+    ]
+   },
+   {
+    "line": 83,
+    "path": "/v1/provider-connections",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "admin::provider_connections_create"
+    ]
+   },
+   {
+    "line": 84,
+    "path": "/v1/provider-connections/{id}",
+    "methods": [
+     "patch"
+    ],
+    "handlers": [
+     "admin::provider_connections_update"
+    ]
+   },
+   {
+    "line": 85,
+    "path": "/v1/provider-connections/{id}",
+    "methods": [
+     "delete"
+    ],
+    "handlers": [
+     "admin::provider_connections_delete"
+    ]
+   },
+   {
+    "line": 86,
+    "path": "/v1/provider-connections/{id}/test",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "admin::provider_connections_test"
+    ]
+   },
+   {
+    "line": 87,
+    "path": "/v1/provider-connections/{id}/sync-models",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "admin::provider_connections_sync_models"
+    ]
+   },
+   {
+    "line": 88,
+    "path": "/v1/provider-connections/{id}/models",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "admin::provider_connections_models"
+    ]
+   },
+   {
+    "line": 89,
+    "path": "/v1/provider-connections/{id}/models/{*model}",
+    "methods": [
+     "delete"
+    ],
+    "handlers": [
+     "admin::provider_connection_model_delete"
+    ]
+   },
+   {
+    "line": 90,
+    "path": "/v1/provider-catalog",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::provider_catalog"
+    ]
+   },
+   {
+    "line": 91,
+    "path": "/v1/providers/test-batch",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "dashboard::providers_test_batch"
+    ]
+   },
+   {
+    "line": 92,
+    "path": "/v1/free-tiers",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::free_tiers"
+    ]
+   },
+   {
+    "line": 93,
+    "path": "/v1/provider-connections/test-all",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "dashboard::provider_connections_test_all"
+    ]
+   },
+   {
+    "line": 94,
+    "path": "/v1/provider-connections/import",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "dashboard::provider_connections_import"
+    ]
+   },
+   {
+    "line": 95,
+    "path": "/v1/compression",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::compression_config"
+    ]
+   },
+   {
+    "line": 96,
+    "path": "/v1/compression",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "models::compression_config_update"
+    ]
+   },
+   {
+    "line": 97,
+    "path": "/v1/model-catalog",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::model_catalog"
+    ]
+   },
+   {
+    "line": 98,
+    "path": "/v1/model-catalog/refresh",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "models::model_catalog_refresh"
+    ]
+   },
+   {
+    "line": 99,
+    "path": "/v1/opencode-free",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::opencode_free_status"
+    ]
+   },
+   {
+    "line": 100,
+    "path": "/v1/opencode-free/refresh",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "models::opencode_free_refresh"
+    ]
+   },
+   {
+    "line": 101,
+    "path": "/v1/opencode-usage",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::opencode_usage"
+    ]
+   },
+   {
+    "line": 102,
+    "path": "/v1/opencode-usage/refresh",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "models::opencode_usage_refresh"
+    ]
+   },
+   {
+    "line": 103,
+    "path": "/v1/account-quotas",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::account_quotas"
+    ]
+   },
+   {
+    "line": 104,
+    "path": "/v1/stats",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::stats"
+    ]
+   },
+   {
+    "line": 105,
+    "path": "/v1/logs",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::logs"
+    ]
+   },
+   {
+    "line": 106,
+    "path": "/v1/settings",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "models::settings"
+    ]
+   },
+   {
+    "line": 107,
+    "path": "/v1/stats/providers",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::stats_providers"
+    ]
+   },
+   {
+    "line": 108,
+    "path": "/v1/usage/analytics",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::usage_analytics"
+    ]
+   },
+   {
+    "line": 109,
+    "path": "/v1/combo-health",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::combo_health"
+    ]
+   },
+   {
+    "line": 110,
+    "path": "/v1/combos/managed",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::combos_managed"
+    ]
+   },
+   {
+    "line": 111,
+    "path": "/v1/combos/managed",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "dashboard::combos_upsert"
+    ]
+   },
+   {
+    "line": 112,
+    "path": "/v1/combos/managed/{id}",
+    "methods": [
+     "patch"
+    ],
+    "handlers": [
+     "dashboard::combos_patch"
+    ]
+   },
+   {
+    "line": 113,
+    "path": "/v1/combos/managed/{id}",
+    "methods": [
+     "delete"
+    ],
+    "handlers": [
+     "dashboard::combos_delete"
+    ]
+   },
+   {
+    "line": 114,
+    "path": "/v1/combo-presets",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::combo_presets"
+    ]
+   },
+   {
+    "line": 115,
+    "path": "/v1/combo-studio",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::combo_studio"
+    ]
+   },
+   {
+    "line": 116,
+    "path": "/v1/routing/trace",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::routing_trace"
+    ]
+   },
+   {
+    "line": 117,
+    "path": "/v1/embedded-services",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::embedded_services"
+    ]
+   },
+   {
+    "line": 118,
+    "path": "/v1/quota-share",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::quota_share"
+    ]
+   },
+   {
+    "line": 119,
+    "path": "/v1/cache/health",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::cache_health"
+    ]
+   },
+   {
+    "line": 120,
+    "path": "/v1/endpoints",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::endpoints_overview"
+    ]
+   },
+   {
+    "line": 121,
+    "path": "/v1/settings/custom-system-prompt",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "dashboard::custom_system_prompt_set"
+    ]
+   },
+   {
+    "line": 122,
+    "path": "/v1/provider-quotas",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::provider_quotas"
+    ]
+   },
+   {
+    "line": 123,
+    "path": "/v1/provider-quotas/{provider}",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "dashboard::provider_quotas_upsert"
+    ]
+   },
+   {
+    "line": 124,
+    "path": "/v1/audit",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::audit"
+    ]
+   },
+   {
+    "line": 125,
+    "path": "/v1/logs/export",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::logs_export"
+    ]
+   },
+   {
+    "line": 126,
+    "path": "/v1/admin/service/restart",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "admin::service_restart"
+    ]
+   },
+   {
+    "line": 127,
+    "path": "/v1/admin/service/stop",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "admin::service_stop"
+    ]
+   },
+   {
+    "line": 129,
+    "path": "/dashboard",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::index"
+    ]
+   },
+   {
+    "line": 130,
+    "path": "/dashboard/{*path}",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::asset"
+    ]
+   },
+   {
+    "line": 131,
+    "path": "/",
+    "methods": [
+     "get"
+    ],
+    "handlers": [
+     "dashboard::root_redirect"
+    ]
+   },
+   {
+    "line": 132,
+    "path": "/v1/combos/test",
+    "methods": [
+     "post"
+    ],
+    "handlers": [
+     "misc::combos_test"
+    ]
+   }
+  ],
+  "fallback": "misc::not_found"
+ },
+ "executors": {
+  "note": "No `trait Executor` / `trait Provider` abstraction exists. Dispatch is a concrete UpstreamClient plus a Format-driven match; providers are data (RegistryEntry), not types. The only trait is usage_probe::UsageProbe.",
+  "trait_executor_found": false,
+  "modules": [
+   {
+    "file": "src/upstream/executor.rs",
+    "loc": 499,
+    "symbols": [
+     "UpstreamClient",
+     "UpstreamResponse",
+     "UpstreamError",
+     "build_upstream_request",
+     "upstream_error",
+     "upstream_error_with_text"
+    ],
+    "role": "the executor: execute() (reqwest/rustls) and execute_free_lane() (Bun transport); builds url+headers from RegistryEntry + credentials"
+   },
+   {
+    "file": "src/upstream/bun.rs",
+    "loc": 2569,
+    "symbols": [
+     "RawResponse",
+     "Egress",
+     "mask_proxy_url",
+     "mask_egress_label",
+     "validate_proxy_url",
+     "is_egress_failure",
+     "EGRESS_ERROR_CODE"
+    ],
+    "role": "BoringSSL/Bun-fingerprint HTTP transport for the OpenCode free lane; proxy egress pool; blocking worker at line 485"
+   },
+   {
+    "file": "src/registry.rs",
+    "loc": 1170,
+    "symbols": [
+     "Registry",
+     "RegistryEntry",
+     "Format",
+     "AuthType",
+     "AuthHeader",
+     "ModelMetadata",
+     "ModelCapabilities",
+     "static_registry",
+     "register_dynamic",
+     "provider_aliases",
+     "resolve_provider_alias"
+    ],
+    "role": "provider catalog: built-in provider/model table + dynamic openai-compatible-*/anthropic-compatible-* registration; capability lookups"
+   },
+   {
+    "file": "src/config.rs",
+    "loc": 1151,
+    "symbols": [
+     "ProviderTuning",
+     "ProviderCredentials",
+     "Config::effective_registry",
+     "providers_with_keys",
+     "api_key_for"
+    ],
+    "role": "credential + per-provider tuning source feeding the registry/executor"
+   },
+   {
+    "file": "src/server/providers_admin.rs",
+    "loc": 292,
+    "symbols": [
+     "ProviderConnection",
+     "ProviderConnectionStore",
+     "mask_key"
+    ],
+    "role": "dashboard-managed connection store (provider-connections.json) -> credentials_overlay + account_pools"
+   },
+   {
+    "file": "src/state.rs",
+    "loc": 1169,
+    "symbols": [
+     "ProviderRuntime",
+     "AccountCredential",
+     "AppState::api_key_for",
+     "base_url_for",
+     "capabilities_for_model"
+    ],
+    "role": "runtime provider view + account round-robin + capability accessors used per candidate"
+   },
+   {
+    "file": "src/usage_probe.rs",
+    "loc": 481,
+    "symbols": [
+     "UsageProbe"
+    ],
+    "role": "per-provider quota/usage probe abstraction (the only trait in the provider path)"
+   }
+  ]
+ },
+ "translators": [
+  {
+   "file": "src/translate/openai_claude.rs",
+   "loc": 879,
+   "request_fns": [
+    "openai_request_to_claude"
+   ],
+   "response_fns": [
+    "claude_response_to_openai",
+    "openai_response_to_claude"
+   ],
+   "stream_types": [],
+   "role": "openai<->claude request/response. also openai_image_to_claude_block, flatten_content, finish_reason_to_claude_stop, claude_stop_to_finish_reason, reasoning_budget_for_effort"
+  },
+  {
+   "file": "src/translate/gemini.rs",
+   "loc": 613,
+   "request_fns": [
+    "openai_request_to_gemini"
+   ],
+   "response_fns": [
+    "gemini_response_to_openai"
+   ],
+   "stream_types": [
+    "GeminiStreamState"
+   ],
+   "role": "openai<->gemini. also openai_image_to_gemini_part, openai_file_to_gemini_part, map_gemini_finish, openai_chunk; stream fn gemini_stream_to_openai_chunks"
+  },
+  {
+   "file": "src/translate/responses.rs",
+   "loc": 1160,
+   "request_fns": [
+    "responses_request_to_chat",
+    "chat_request_to_responses"
+   ],
+   "response_fns": [
+    "responses_response_to_chat",
+    "chat_response_to_responses"
+   ],
+   "stream_types": [
+    "ResponsesStreamState",
+    "ResponsesToOpenaiStream"
+   ],
+   "role": "openai-responses API spoke. response_skeleton helper; chunk/translate entry points"
+  },
+  {
+   "file": "src/translate/stream.rs",
+   "loc": 539,
+   "request_fns": [],
+   "response_fns": [],
+   "stream_types": [
+    "ClaudeToOpenaiStream",
+    "OpenaiToClaudeStream"
+   ],
+   "role": "SSE-only spoke (stateful, per-chunk translate). UpstreamSource/InboundSink in chat_core.rs are the other two hubs"
+  },
+  {
+   "file": "src/translate/mod.rs",
+   "loc": 10,
+   "request_fns": [],
+   "response_fns": [],
+   "stream_types": [],
+   "role": "module list only (gemini, openai_claude, responses, stream). Hub-and-spoke: openai is the hub, claude/gemini/responses are spokes"
+  }
+ ],
+ "env_vars": [
+  {
+   "var": "CARGO_PKG_VERSION",
+   "files": [
+    "src/lib.rs:36"
+   ]
+  },
+  {
+   "var": "DATA_DIR",
+   "files": [
+    "src/config.rs:473"
+   ]
+  },
+  {
+   "var": "HOME",
+   "files": [
+    "src/config.rs:476",
+    "src/config.rs:559"
+   ]
+  },
+  {
+   "var": "OMNIROUTE_ADMIN_PASSWORD",
+   "files": [
+    "src/state.rs:299"
+   ]
+  },
+  {
+   "var": "OMNIROUTE_API_KEY",
+   "files": [
+    "src/cli.rs:217",
+    "src/cli.rs:249"
+   ]
+  },
+  {
+   "var": "OMNIROUTE_DATA_DIR",
+   "files": [
+    "src/config.rs:470"
+   ]
+  },
+  {
+   "var": "OPENCODE_GO_API_KEY",
+   "files": [
+    "src/opencode_quota.rs:564"
+   ]
+  }
+ ],
+ "env_var_count_exact": 7,
+ "config_files": [
+  {
+   "file": "api-keys.json",
+   "referenced_in": [
+    "src/server/security.rs"
+   ]
+  },
+  {
+   "file": "combos.json",
+   "referenced_in": [
+    "src/server/combos_admin.rs"
+   ]
+  },
+  {
+   "file": "dashboard-auth.json",
+   "referenced_in": [
+    "src/cli.rs",
+    "src/server/security.rs"
+   ]
+  },
+  {
+   "file": "flat.json",
+   "referenced_in": [
+    "src/config.rs"
+   ]
+  },
+  {
+   "file": "languages.json",
+   "referenced_in": [
+    "src/server/dashboard.rs"
+   ]
+  },
+  {
+   "file": "model-catalog.json",
+   "referenced_in": [
+    "src/model_catalog.rs"
+   ]
+  },
+  {
+   "file": "omniroute.pid",
+   "referenced_in": [
+    "src/cli.rs"
+   ]
+  },
+  {
+   "file": "omniroute.toml",
+   "referenced_in": [
+    "src/config.rs",
+    "src/server/models.rs"
+   ]
+  },
+  {
+   "file": "opencode-free-budget.json",
+   "referenced_in": [
+    "src/opencode_free_budget.rs"
+   ]
+  },
+  {
+   "file": "opencode-free-sessions.json",
+   "referenced_in": [
+    "src/opencode_free.rs"
+   ]
+  },
+  {
+   "file": "opencode-free.json",
+   "referenced_in": [
+    "src/opencode_free.rs"
+   ]
+  },
+  {
+   "file": "provider-connections.json",
+   "referenced_in": [
+    "src/server/providers_admin.rs",
+    "src/state.rs"
+   ]
+  },
+  {
+   "file": "provider-credentials.json",
+   "referenced_in": [
+    "src/cli.rs",
+    "src/config.rs"
+   ]
+  },
+  {
+   "file": "providers.json",
+   "referenced_in": [
+    "src/server/dashboard.rs"
+   ]
+  },
+  {
+   "file": "quotas.json",
+   "referenced_in": [
+    "src/server/combos_admin.rs"
+   ]
+  },
+  {
+   "file": "sess-env.json",
+   "referenced_in": [
+    "src/config.rs"
+   ]
+  },
+  {
+   "file": "sessions-test.json",
+   "referenced_in": [
+    "src/config.rs"
+   ]
+  },
+  {
+   "file": "warm.json",
+   "referenced_in": [
+    "src/config.rs"
+   ]
+  }
+ ],
+ "config_reads": {
+  "data_dir_precedence": [
+   "$OMNIROUTE_DATA_DIR",
+   "$DATA_DIR",
+   "$HOME/.omniroute-rust",
+   "./.omniroute-rust",
+   "."
+  ],
+  "env_layers": [
+   "$DATA_DIR/.env",
+   "~/.omniroute-rust/.env",
+   "cwd/.env",
+   "process env"
+  ],
+  "toml": "$DATA_DIR/omniroute.toml (serde: ProviderTuning, ComboConfig, ServerTuning, ThinkingTuning, OpenCodeFreeTuning, OpenCodeFreeSettings)",
+  "credentials": "$DATA_DIR/provider-credentials.json + <PROVIDER>_API_KEY env"
+ },
+ "db_storage": {
+  "database": "none (no sqlite/sled/redb/rusqlite/CREATE TABLE/migrations dir)",
+  "json_stores": [
+   "provider-connections.json",
+   "provider-credentials.json",
+   "api-keys.json",
+   "dashboard-auth.json",
+   "combos.json",
+   "quotas.json",
+   "model-catalog.json",
+   "opencode-free.json",
+   "opencode-free-sessions.json",
+   "opencode-free-budget.json"
+  ],
+  "toml_stores": [
+   "omniroute.toml"
+  ]
+ },
+ "background_jobs": [
+  {
+   "file": "src/core/chat_core.rs",
+   "line": 3584,
+   "call": "tokio::spawn(async move {"
+  },
+  {
+   "file": "src/model_catalog.rs",
+   "line": 533,
+   "call": "tokio::spawn(async move {"
+  },
+  {
+   "file": "src/opencode_free.rs",
+   "line": 1011,
+   "call": "tokio::spawn(async move {"
+  },
+  {
+   "file": "src/opencode_free.rs",
+   "line": 2234,
+   "call": "tokio::spawn(async move {"
+  },
+  {
+   "file": "src/opencode_free_budget.rs",
+   "line": 1970,
+   "call": "tokio::spawn(async move {"
+  },
+  {
+   "file": "src/opencode_quota.rs",
+   "line": 472,
+   "call": "tokio::spawn(async move {"
+  },
+  {
+   "file": "src/provider_sync.rs",
+   "line": 13,
+   "call": "tokio::spawn(async move {"
+  },
+  {
+   "file": "src/server/admin.rs",
+   "line": 486,
+   "call": "tokio::spawn(async move {"
+  },
+  {
+   "file": "src/server/admin.rs",
+   "line": 1577,
+   "call": "tokio::spawn(async {"
+  },
+  {
+   "file": "src/server/admin.rs",
+   "line": 1601,
+   "call": "tokio::spawn(async {"
+  },
+  {
+   "file": "src/upstream/bun.rs",
+   "line": 30,
+   "call": "//! happen on a blocking worker ([`tokio::task::spawn_blocking`]) and are handed"
+  },
+  {
+   "file": "src/upstream/bun.rs",
+   "line": 485,
+   "call": "let worker = tokio::task::spawn_blocking(move || {"
+  }
+ ],
+ "state": {
+  "struct": "src/state.rs:197 AppState",
+  "memory_only": [
+   "request_log (Mutex VecDeque)",
+   "audit_log (cap 500)",
+   "model_aggregates",
+   "request_log_total/failures atomics",
+   "system_prompt RwLock",
+   "account_cursor AtomicU64",
+   "circuits CircuitStore",
+   "rate RateLimiter",
+   "compression_config RwLock"
+  ],
+  "hydrated_from_disk": [
+   "provider_connections (provider-connections.json)",
+   "api_keys (api-keys.json)",
+   "auth (dashboard-auth.json)",
+   "combos (combos.json)",
+   "quota_overrides (quotas.json)",
+   "registry (static + provider-connections.json dynamic)"
+  ],
+  "background_refresh": [
+   "model-catalog.json",
+   "opencode-free.json",
+   "opencode-free-sessions.json",
+   "opencode-free-budget.json",
+   "provider /models sync"
+  ]
+ },
+ "chat_request_data_flow": [
+  "POST /v1/chat/completions|/v1/completions|/v1/responses -> src/server/mod.rs:43-47 -> src/server/chat.rs:37/47/57",
+  "chat.rs::run (line 66): auth::require -> parse_body -> extract_model -> stream_flag -> build ChatRequest",
+  "handle_chat (src/core/chat_core.rs:338): per-key model scoping via api_keys.by_key+admits_model",
+  "apply_thinking_policy + optional strip_historical_reasoning (chat_core.rs:372-375)",
+  "compression::apply(body, runtime compression_config, x-omniroute-compression) -> compressed body + tokens_saved (381-401)",
+  "combo::resolve_candidates_with(state, model_str, RequestFit) -> ordered candidate chain (410, src/router/combo.rs:825)",
+  "candidate filters: vision/PDF capability retain, per-candidate context-window fit (412-459)",
+  "'passes loop 0..2 (normal + half-open probe), MAX_GLOBAL_ATTEMPTS + COMBO_LOOP_SAFETY_TIMEOUT_MS (518-537)",
+  "per candidate: registry.get(provider) -> Format/AuthType; circuit+rate gates; account_cursor round-robin from account_pools (2764-2790)",
+  "translate inbound body to provider wire format: openai_request_to_claude / openai_request_to_gemini / responses_request_to_chat / openai passthrough (121-123)",
+  "build_upstream_request (src/upstream/executor.rs:225) -> url+headers; free lane re-homed to /inference/v1 + lane headers + ses_ session (2792-2848)",
+  "dispatch: state.upstream.execute(...) or state.upstream.execute_free_lane(...) via Bun/BoringSSL + proxy Egress (2867-2883)",
+  "non-2xx: record_verdict, Retry-After, classify free-quota 429 / lane gate / context-length / generic 400-size -> TryResult::Next (fallback)",
+  "2xx JSON: serde parse -> translate_json_response(wire_format, inbound) -> axum JSON (3084-3100)",
+  "2xx SSE + stream: stream_response_pump (3555) spawns task, mpsc ch(32), SseParser -> UpstreamSource(wire->openai) -> InboundSink(openai->inbound), heartbeat 15s / idle 600s / readiness 80s",
+  "2xx SSE but stream=false: accumulate_stream_json folds SSE into one JSON then translate_json_response (3053-3081)",
+  "usage via state::usage_from_value; empty-output 2xx is failed over; request_log + model_aggregates updated"
+ ],
+ "traits_declared": [
+  [
+   "UsageProbe",
+   "src/usage_probe.rs"
+  ],
+  [
+   "object",
+   "src/opencode_quota.rs"
+  ]
+ ],
+ "translator_count": 4,
+ "translator_hubs": {
+  "UpstreamSource": "src/core/chat_core.rs:3469 (wire format -> openai chunks)",
+  "InboundSink": "src/core/chat_core.rs:3501/3508 (openai chunks -> inbound format, incl Completions DONE)",
+  "translate_json_response": "src/core/chat_core.rs:251 (non-streaming whole-body translate)",
+  "ProvFormat dispatch": "src/core/chat_core.rs:~121 (openai passthrough / claude / gemini / responses)"
+ }
+}

@@ -1,0 +1,8 @@
+FROM docker.io/library/node:22-slim
+RUN apt-get update && apt-get install -y --no-install-recommends socat git ripgrep jq curl && rm -rf /var/lib/apt/lists/*
+COPY entry.sh /entry.sh
+COPY models.json /opt/pi_seed/models.json
+COPY settings.json /opt/pi_seed/settings.json
+RUN chmod +x /entry.sh && useradd -m agent && mkdir -p /home/agent && chmod 1777 /home/agent
+USER agent
+ENTRYPOINT ["/entry.sh"]

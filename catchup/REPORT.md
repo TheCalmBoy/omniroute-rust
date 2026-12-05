@@ -1,0 +1,37 @@
+# Overnight catch-up REPORT
+
+Run started: 2026-12-05 03:12 +0330. Wall budget 8h.
+Last refreshed: 2026-12-05 04:57 +0330 (tick 2, cron)
+
+## 1. Summary
+Tick 2 root-caused and fixed 3 stacked bugs in `tools/dispatch.sh`, validated the pipeline end-to-end with a real 20 KB `shard.json`, and launched the full 80-shard code-map wave at concurrency 4 (running now).
+
+## 2. Progress
+- **Phase 1 wave running**: 80 shards (`cm-{translator×12, executors×18, handlers×40, mcp-server×8, transformer×1, shared×1}`), 1 already done (smoke-validated `cm-translator-001`), 79 in progress via `QUEUE_DIR=catchup/queue OR_AGENTS=4 bash tools/dispatch.sh` (bg session `proc_7f483e890b59`).
+- 4 containers confirmed `Up 32s+` at relaunch, not insta-failing → absolute-path fix works.
+- **Phase 2 ledger seeded** (from prior subagent): `catchup/FEATURES.seed.{md,json}` + `catchup/ledger/{providers,translators,executors,routes,config-db}.seed.md`.
+
+## 3. Bugs found + fixed this tick (tools/dispatch.sh)
+1. **Prompt never reached pi**: `sh -c "$inner" sh "$prompt"` makes `$prompt` become `$0`, so `"$@"` inside `inner` was empty → `/entry.sh` ran `pi ... ""` → rc=1 in 5 s. Fixed: `exec /entry.sh "$1"` with `bash -c <script> <name> <arg1>`.
+2. **Wrong image**: default was `pi-sandbox:1` (no models.json seeding); the working entry.sh lives in `:4`. Fixed default to `localhost/pi-sandbox:4`.
+3. **Missing pi bundle mount**: `/entry.sh` writes a `pi` launcher from `/opt/pi_modules/.../cli.js`, but dispatch didn't mount host node_modules → `pi: not found` (rc=127). Added `-v "$HOME/.local/lib/node_modules":/opt/pi_modules:ro`.
+4. **Named-volume bind bug**: `QUEUE_DIR=catchup/queue` (relative) made `-v catchup/queue/X:/work` parse as a named volume → `rc=125` "invalid argument". Now both `QUEUE_DIR` and `SNAPSHOT_DIR` are canonicalized with `cd ... && pwd`.
+5. **Stall watchdog killed healthy runs**: `pi --print` buffers stdout until it finishes, so the log never grows. Bumped `STALL_SECONDS` 300 → 1700 to sit under `TASK_TIMEOUT=1200`.
+
+## 4. Smoke validation (cm-translator-001)
+- attempt-1: rc=127 (pi not found) → after mount fix, attempt-1 produced `shard.json` **20,525 B, 244 lines, valid JSON**, correct `upstream_sha=e5853e43...`, real file purposes and `depends_on` lists.
+- The smoke's kill at 300 s was the only reason it needed 2 attempts; the fixed stall value prevents that in the running wave.
+- Completed shard copied to `catchup/queue/cm-translator-001/out/shard.json` and marked `"state":"done"` so the wave skips it.
+
+## 5. Blocked or failed
+- 28 shard dirs have `"state":"blocked"` status.json from the rc=125 volume-bug wave. `dispatch.sh` only skips `"done"`, so these retry automatically in the current run — no manual reset needed.
+- Orchestrator from the prior session (proc 120131, 12 container-family shards) exited rc=137 across the board — that design used one container per directory family and got OOM-killed under 10 concurrent agents. dispatch.sh's smaller per-file shards + lower concurrency are the replacement.
+
+## 6. Resources
+Load 3.8/8, 5.4 GB available, 19 GB disk free. 4 concurrent pi containers well under budget. No Actions run yet.
+
+## 7. Next tick
+- Poll `catchup/queue/wave-full2.log` + count `catchup/queue/*/out/shard.json`.
+- When green: merge all shards → `catchup/codemap/modules.json` + `CODEMAP.md` (script needed).
+- If any family stalls >2× TASK_TIMEOUT: split into smaller shards and re-dispatch.
+- Then Phase 2: reconcile ledger seeds with the fresh code map.

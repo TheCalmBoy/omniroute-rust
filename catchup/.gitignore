@@ -1,0 +1,5 @@
+snapshots/
+shards/
+shards2/
+queue/
+*.tar.gz

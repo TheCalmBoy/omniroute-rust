@@ -1,0 +1,3195 @@
+{
+ "shards": [
+  {
+   "shard": "cm-translator-001",
+   "n_files": 8,
+   "src": "catchup/queue/cm-translator-001/out/shard.json"
+  },
+  {
+   "shard": "config",
+   "n_files": 0,
+   "src": "catchup/shards2/config/out/shard.json"
+  },
+  {
+   "shard": "executors-codex",
+   "n_files": 194,
+   "src": "catchup/shards2/executors-codex/out/shard.json"
+  },
+  {
+   "shard": "handlers",
+   "n_files": 3,
+   "src": "catchup/shards2/handlers/out/shard.json"
+  },
+  {
+   "shard": "lib",
+   "n_files": 3,
+   "src": "catchup/shards2/lib/out/shard.json"
+  },
+  {
+   "shard": "mcp",
+   "n_files": 3,
+   "src": "catchup/shards2/mcp/out/shard.json"
+  },
+  {
+   "shard": "utils",
+   "n_files": 3,
+   "src": "catchup/shards2/utils/out/shard.json"
+  },
+  {
+   "shard": "xlate-codex",
+   "n_files": 3,
+   "src": "catchup/shards2/xlate-codex/out/shard.json"
+  }
+ ],
+ "files": {
+  "open-sse/translator/bootstrap.ts": {
+   "area": "open-sse/translator",
+   "shard": "xlate-codex",
+   "purpose": "Loads request and response translator adapters so they self-register on import.",
+   "public_exports": [
+    "bootstrapTranslatorRegistry"
+   ],
+   "statefulness": "module-level"
+  },
+  "open-sse/translator/deepseekWebToolBinding.ts": {
+   "area": "cm-translator-001",
+   "shard": "cm-translator-001",
+   "purpose": "Nonce binding, Ajv schema validation and malformed-envelope detection for DeepSeek Web tool calls (split from deepseekWebTools.ts, #15448).",
+   "public_exports": [
+    "OpenAIToolDef",
+    "asRecord",
+    "validateToolArguments",
+    "finalizeBoundCalls",
+    "finalizeParsedToolCalls",
+    "hasMalformedDeepSeekToolMarkup",
+    "hasMalformedDeepSeekToolIntent"
+   ],
+   "statefulness": "module-state"
+  },
+  "open-sse/translator/deepseekWebTools.ts": {
+   "area": "cm-translator-001",
+   "shard": "cm-translator-001",
+   "purpose": "DeepSeek-web-specific tool-call translation: serializes OpenAI tools into a nonce-bound prompt contract, builds agentic conversation prompts, and parses DeepSeek's many ad-hoc tool-call dialects back into OpenAI tool_calls.",
+   "public_exports": [
+    "serializeDeepSeekToolPrompt",
+    "buildToolConversationPrompt",
+    "parseDeepSeekToolCalls",
+    "hasMalformedDeepSeekToolIntent",
+    "hasMalformedDeepSeekToolMarkup"
+   ],
+   "statefulness": "stateless"
+  },
+  "open-sse/translator/formats.ts": {
+   "area": "open-sse/translator",
+   "shard": "xlate-codex",
+   "purpose": "Defines string identifiers for supported request and response formats.",
+   "public_exports": [
+    "FORMATS"
+   ],
+   "statefulness": "module-level"
+  },
+  "open-sse/translator/helpers/callerMessages.ts": {
+   "area": "cm-translator-001",
+   "shard": "cm-translator-001",
+   "purpose": "Copy-on-write isolation of a request body's messages/tool_calls so a translator target's in-place edits never leak to the caller or sibling combo targets.",
+   "public_exports": [
+    "ownMessages"
+   ],
+   "statefulness": "stateless"
+  },
+  "open-sse/translator/helpers/claudeDeferredTools.ts": {
+   "area": "cm-translator-001",
+   "shard": "cm-translator-001",
+   "purpose": "Handles Claude Code inline-tools beta tool_addition blocks: keeps them for Anthropic-native targets, hoists deferred tool definitions into tools[] for everyone else.",
+   "public_exports": [
+    "acceptsInlineToolAdditions",
+    "hoistToolAdditions",
+    "hoistDeferredToolsForTarget"
+   ],
+   "statefulness": "stateless"
+  },
+  "open-sse/translator/helpers/claudeHelper.ts": {
+   "area": "cm-translator-001",
+   "shard": "cm-translator-001",
+   "purpose": "Central normalization for Claude-format request bodies: cache_control policy/limits, empty-message filtering, tool_use/tool_result ordering and id sanitization, thinking-block replay/redaction per provider, and provider-specific quirks (MiniMax output_config, Kimi thinking effort).",
+   "public_exports": [
+    "NON_ANTHROPIC_THINKING_PLACEHOLDER",
+    "ClaudeRequestBody",
+    "disableManualThinkingWithoutFinalBlock",
+    "dropIncompatibleClaudeThinking",
+    "applyKimiCodingThinking",
+    "hasValidContent",
+    "splitMisplacedToolResults",
+    "fixToolUseOrdering",
+    "hoistToolResultCacheControl",
+    "enforceCacheControlBlockLimit",
+    "createDefaultClaudeCacheControl",
+    "CLAUDE_CACHE_TAIL_TTL_1H_FLAG",
+    "createClaudeTailCacheControl",
+    "ensurePassthroughCacheBreakpoints",
+    "prepareClaudeRequest"
+   ],
+   "statefulness": "stateless"
+  },
+  "open-sse/translator/helpers/claudeOutputFormat.ts": {
+   "area": "cm-translator-001",
+   "shard": "cm-translator-001",
+   "purpose": "Reads Claude's structured-output schema (output_config.format / output_format) and checks whether that JSON schema survives OpenAI strict structured outputs.",
+   "public_exports": [
+    "readClaudeOutputSchema",
+    "isOpenAIStrictCompatibleSchema"
+   ],
+   "statefulness": "stateless"
+  },
+  "adapta-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "adapta web: provider executor that adapts gateway requests to the adapta web API or web client.",
+   "public_exports": [
+    "AdaptaWebExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "adobe-firefly.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "adobe firefly: provider executor that adapts gateway requests to the adobe firefly API or web client.",
+   "public_exports": [
+    "default",
+    "AdobeFireflyExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "aimlapi-fetch.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "aimlapi fetch: web/search fetch tool that dispatches a bounded request and normalizes the result.",
+   "public_exports": [
+    "aimlapiFetch"
+   ],
+   "statefulness": "stateless"
+  },
+  "antigravity.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "antigravity: provider executor that adapts gateway requests to the antigravity API or web client.",
+   "public_exports": [
+    "default",
+    "resolveAntigravityBodyRetryHint",
+    "AntigravityCredentials",
+    "getAntigravityRemainingCredits",
+    "updateAntigravityRemainingCredits",
+    "createCreditsExtractionTransform",
+    "markConnectionQuotaExhausted",
+    "__test_applyAntigravityGenerationDefaults",
+    "normalizeAntigravitySystemInstruction",
+    "stripCompetitiveAgentPrompts",
+    "normalizeAntigravityClaudeContents",
+    "__test_stripTrailingAntigravityAssistantTurn",
+    "AntigravityExecuteInput",
+    "AntigravityExecutor",
+    "cleanModelName",
+    "MAX_ANTIGRAVITY_OUTPUT_TOKENS",
+    "processAntigravitySSEPayload"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "anysearch-fetch.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "anysearch fetch: web/search fetch tool that dispatches a bounded request and normalizes the result.",
+   "public_exports": [
+    "anysearchFetch"
+   ],
+   "statefulness": "stateless"
+  },
+  "auggie.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "auggie: provider executor that adapts gateway requests to the auggie API or web client.",
+   "public_exports": [
+    "initAuggieModels",
+    "resolveAuggieModel",
+    "buildAuggieArgs",
+    "buildAuggieSpawnOptions",
+    "resolveAuggieBin",
+    "buildAuggiePrompt",
+    "isAuggieQuotaExhaustedText",
+    "AuggieCliVersionCheck",
+    "checkAuggieCliVersion",
+    "AuggieExecutor",
+    "__resetAuggieModels"
+   ],
+   "statefulness": "stateless"
+  },
+  "awsPollyTts.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "awsPollyTts: speech or audio provider request handling.",
+   "public_exports": [
+    "handleAwsPollySpeech"
+   ],
+   "statefulness": "stateless"
+  },
+  "azure-ai.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "azure ai: provider executor that adapts gateway requests to the azure ai API or web client.",
+   "public_exports": [
+    "AzureAiExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "azure-openai.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "azure openai: provider executor that adapts gateway requests to the azure openai API or web client.",
+   "public_exports": [
+    "AzureOpenAIExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "base.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "Shared BaseExecutor contract and OpenAI-compatible request/response dispatch, retry, and normalization pipeline.",
+   "public_exports": [
+    "default",
+    "ProviderConfig",
+    "ExecutorLog",
+    "ExecuteInput",
+    "CountTokensInput",
+    "stripVersionedToolModelPrefix",
+    "ExecutorExecuteResult",
+    "BaseExecutor",
+    "mergeUpstreamExtraHeaders",
+    "getCustomUserAgent",
+    "setUserAgentHeader",
+    "applyConfiguredUserAgent",
+    "applyHuggingFaceBillToHeader",
+    "isOpenAICompatibleEndpoint",
+    "stripStainlessHeadersForOpenAICompat",
+    "sanitizeReasoningEffortForProvider",
+    "mergeAbortSignals"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "bedrock.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "bedrock: provider executor that adapts gateway requests to the bedrock API or web client.",
+   "public_exports": [
+    "default",
+    "openAIToBedrockConverse",
+    "BedrockExecutor"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "blackbox-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "blackbox web: provider executor that adapts gateway requests to the blackbox web API or web client.",
+   "public_exports": [
+    "resolveBlackboxValidatedToken",
+    "normalizeBlackboxCookieHeader",
+    "BlackboxWebExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "cerebrium.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "cerebrium: provider executor that adapts gateway requests to the cerebrium API or web client.",
+   "public_exports": [
+    "default",
+    "CerebriumExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "chatgpt-web-codex.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "chatgpt web codex: provider executor that adapts gateway requests to the chatgpt web codex API or web client.",
+   "public_exports": [
+    "detectChromeExecutable",
+    "inputHasSelfContainedCodexContinuation",
+    "resolveChatGptWebCodexPreviousResponse",
+    "ChatGptWebCodexExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "chatgpt-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "chatgpt web: provider executor that adapts gateway requests to the chatgpt web API or web client.",
+   "public_exports": [
+    "default",
+    "ChatGptWebExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "chatgpt.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "chatgpt: provider executor that adapts gateway requests to the chatgpt API or web client.",
+   "public_exports": [
+    "prepareChatGptRequest",
+    "ChatGptExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "chatplayground.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "chatplayground: provider executor that adapts gateway requests to the chatplayground API or web client.",
+   "public_exports": [
+    "CHATPLAYGROUND_MAX_MESSAGE_CHARS",
+    "stripChatId",
+    "enqueueSseCompletion",
+    "resolveChatPlaygroundUpstreamModel",
+    "buildChatPlaygroundPayload",
+    "toOpenAiCompletionEnvelope",
+    "stripCitationsLine",
+    "countChatPlaygroundMessageChars",
+    "findOversizedChatPlaygroundMessage",
+    "splitChatPlaygroundStreamBuffer",
+    "createPerplexityOpenAiResponse",
+    "createChatPlaygroundSseStream",
+    "ChatPlaygroundExecutor",
+    "chatplaygroundExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "cheaperinference.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "cheaperinference: provider executor that adapts gateway requests to the cheaperinference API or web client.",
+   "public_exports": [
+    "default",
+    "CheaperInferenceExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "claude-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "claude web: provider executor that adapts gateway requests to the claude web API or web client.",
+   "public_exports": [
+    "ClaudeWebExecutorDeps",
+    "ClaudeWebExecutor"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "cliproxyapi.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "cliproxyapi: provider executor that adapts gateway requests to the cliproxyapi API or web client.",
+   "public_exports": [
+    "default",
+    "clearCliproxyapiUrlCache",
+    "isCliproxyapiDeepModeEnabled",
+    "CliproxyapiExecutor",
+    "resolveCliproxyapiBaseUrl"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "cloudflare-ai.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "cloudflare ai: provider executor that adapts gateway requests to the cloudflare ai API or web client.",
+   "public_exports": [
+    "default",
+    "CloudflareProviderSpecificData",
+    "CloudflareCredentials",
+    "CLOUDFLARE_ACCOUNT_ID_REQUIRED",
+    "resolveCloudflareAccountBase",
+    "buildCloudflareAuthHeaders",
+    "promoteReasoningOnlyAnswer",
+    "CloudflareAIExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "cloudflare-playground.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "cloudflare playground: provider executor that adapts gateway requests to the cloudflare playground API or web client.",
+   "public_exports": [
+    "PLAYGROUND_URL",
+    "CfChatFrame",
+    "parseCfFrame",
+    "CfStreamEvent",
+    "CfStreamParser",
+    "CfChatMessage",
+    "toCfMessages",
+    "hasUnsupportedCfImageParts",
+    "classifyCfBrowserStartFailure",
+    "CfTransportConfig",
+    "CfTransportStartResult",
+    "CfTransport",
+    "PlaywrightCfTransport",
+    "CloudflarePlaygroundExecutor"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "clova-studio.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "clova studio: provider executor that adapts gateway requests to the clova studio API or web client.",
+   "public_exports": [
+    "ClovaStudioExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "codebuddy-cn.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codebuddy cn: provider executor that adapts gateway requests to the codebuddy cn API or web client.",
+   "public_exports": [
+    "CODEBUDDY_CN_INLINE_REASONING_FLAG",
+    "CodeBuddyCnExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "codebuddy-intl.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codebuddy intl: provider executor that adapts gateway requests to the codebuddy intl API or web client.",
+   "public_exports": [
+    "stableUuidFrom",
+    "withConversationHeaders",
+    "resolveCorrelationContext",
+    "applyCliProfile",
+    "CodeBuddyIntlExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "codex-app-server.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codex app server: provider executor that adapts gateway requests to the codex app server API or web client.",
+   "public_exports": [
+    "extractPromptText",
+    "CodexAppServerExecutor"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "codex.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codex: provider executor that adapts gateway requests to the codex API or web client.",
+   "public_exports": [
+    "__setCodexWebSocketTransportForTesting",
+    "getCodexAppServerWebsocketTransport",
+    "getCodexUpstreamModel",
+    "isCompactResponsesEndpoint",
+    "isCodexAppServerRequired",
+    "isCodexResponsesWebSocketRequired",
+    "codexDropNonstandardEvents",
+    "filterNonstandardCodexSse",
+    "terminateCodexHttpStreamOnTerminal",
+    "peekCodexSseTransientError",
+    "encodeResponseSseEvent",
+    "CodexExecutor",
+    "CodexQuotaSnapshot",
+    "parseCodexQuotaHeaders",
+    "getCodexResetTime",
+    "getCodexDualWindowCooldownMs",
+    "isCodexFreePlan",
+    "normalizeCodexTools",
+    "getCodexModelScope",
+    "getCodexRateLimitKey",
+    "CodexQuotaScope"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "commandCode.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "commandCode: provider executor that adapts gateway requests to the commandCode API or web client.",
+   "public_exports": [
+    "COMMAND_CODE_VERSION",
+    "buildCommandCodeCliHeaders",
+    "CommandCodeExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "conol-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "conol web: provider executor that adapts gateway requests to the conol web API or web client.",
+   "public_exports": [
+    "ParsedConolStream",
+    "buildConolUserTurn",
+    "buildConolPromptText",
+    "resolveConolClientSessionKey",
+    "clearConolSessionBindingsForTests",
+    "collectConolMessageStream",
+    "parseConolMessageStream",
+    "ConolWebExecutor",
+    "normalizeConolCookie",
+    "resolveConolCredentials"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "context7-fetch.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "context7 fetch: web/search fetch tool that dispatches a bounded request and normalizes the result.",
+   "public_exports": [
+    "isValidContext7LibraryId",
+    "parseContext7LibraryUrl",
+    "context7Fetch"
+   ],
+   "statefulness": "stateless"
+  },
+  "copilot-m365-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "copilot m365 web: provider executor that adapts gateway requests to the copilot m365 web API or web client.",
+   "public_exports": [
+    "m365WebSocketCtor",
+    "__setCopilotM365WebSocketForTesting",
+    "prepareM365Credentials",
+    "CopilotM365WebExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "copilot-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "copilot web: provider executor that adapts gateway requests to the copilot web API or web client.",
+   "public_exports": [
+    "getCopilotMode",
+    "solveHashcash",
+    "extractAccessToken",
+    "buildCopilotWebSocketUrl",
+    "sessionPoolKey",
+    "CopilotWebExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "cursor.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "cursor: provider executor that adapts gateway requests to the cursor API or web client.",
+   "public_exports": [
+    "default",
+    "isCursorEmptyTurn",
+    "StreamCtx",
+    "newStreamCtx",
+    "ctxProducedSignal",
+    "emitCursorSseError",
+    "buildCursorUsage",
+    "formatCursorTurnMetrics",
+    "inferCursorClientPlatform",
+    "processFrame",
+    "loadCursorWireModelIds",
+    "CursorExecutor",
+    "isComposerModel",
+    "visibleComposerContentFromThinking",
+    "composerReasoningRemainder"
+   ],
+   "statefulness": "stateless"
+  },
+  "customJson.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "customJson: provider integration helper.",
+   "public_exports": [
+    "executeCustomJson"
+   ],
+   "statefulness": "stateless"
+  },
+  "dario.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "dario: provider executor that adapts gateway requests to the dario API or web client.",
+   "public_exports": [
+    "default",
+    "clearDarioUrlCache",
+    "isDarioDeepModeEnabled",
+    "DarioExecutor",
+    "resolveDarioBaseUrl"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "dashscopeTts.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "dashscopeTts: speech or audio provider request handling.",
+   "public_exports": [
+    "DASHSCOPE_TTS_DEFAULT_VOICE",
+    "handleDashscopeTtsSpeech"
+   ],
+   "statefulness": "stateless"
+  },
+  "deepseek-web-with-auto-refresh.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "deepseek web with auto refresh: provider executor that adapts gateway requests to the deepseek web with auto refresh API or web client.",
+   "public_exports": [
+    "DeepSeekWebWithAutoRefreshExecutor",
+    "deepseekWebWithAutoRefreshExecutor"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "deepseek-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "deepseek web: provider executor that adapts gateway requests to the deepseek web API or web client.",
+   "public_exports": [
+    "DEEPSEEK_WEB_BASE",
+    "extractUserToken",
+    "messagesToPrompt",
+    "DeepSeekWebExecutor",
+    "deepseekWebExecutor",
+    "acquireAccessToken",
+    "tokenCache",
+    "sessionCache"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "default.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "default: provider executor that adapts gateway requests to the default API or web client.",
+   "public_exports": [
+    "default",
+    "DefaultExecutor"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "devin-cli-agentic.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "devin cli agentic: provider executor that adapts gateway requests to the devin cli agentic API or web client.",
+   "public_exports": [
+    "assertLocalAcpUrl",
+    "isIsolatedDevinHome",
+    "buildDevinChildEnv",
+    "runAcpTurn",
+    "DevinCliAgenticExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "devin-cli.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "devin cli: provider executor that adapts gateway requests to the devin cli API or web client.",
+   "public_exports": [
+    "DevinCliExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "devin-desktop.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "devin desktop: provider executor that adapts gateway requests to the devin desktop API or web client.",
+   "public_exports": [
+    "DEVIN_DESKTOP_BASE_URL",
+    "resolveDevinDesktopVersion",
+    "resolveDevinDesktopExtensionVersion",
+    "DevinDesktopToolCallInput",
+    "DevinDesktopPromptInput",
+    "DevinDesktopToolInput",
+    "DevinDesktopToolChoice",
+    "DevinDesktopMetadataInput",
+    "DevinDesktopRequestInput",
+    "encodeDevinDesktopAuthRequest",
+    "encodeDevinDesktopRequest",
+    "encodeDevinConnectEnvelope",
+    "DevinDesktopExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "doubao-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "doubao web: provider executor that adapts gateway requests to the doubao web API or web client.",
+   "public_exports": [
+    "DolaTextExtractionState",
+    "foldMessages",
+    "extractCookieValue",
+    "resolveDolaFingerprint",
+    "buildDolaCookieHeader",
+    "buildDolaQueryParams",
+    "resolveDolaDeepThinkValue",
+    "buildDolaPayload",
+    "extractDolaTextDeltas",
+    "isDolaBusyMessage",
+    "DoubaoWebExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "duckduckgo-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "duckduckgo web: provider executor that adapts gateway requests to the duckduckgo web API or web client.",
+   "public_exports": [
+    "CB_THRESHOLD",
+    "CB_COOLDOWN_MS",
+    "cbIsOpen",
+    "cbRecordFailure",
+    "cbRecordSuccess",
+    "__setDdgCircuitBreakerStateForTests",
+    "__getDdgCircuitBreakerStateForTests",
+    "DUCKDUCKGO_BASE",
+    "STATUS_URL",
+    "CHAT_URL",
+    "MODELS_URL",
+    "FAKE_HEADERS",
+    "normalizeDuckDuckGoMessages",
+    "DuckDuckGoWebExecutor",
+    "duckduckgoWebExecutor",
+    "FE_VERSION_PATTERN",
+    "DUCKDUCKGO_DEFAULT_MODEL",
+    "DUCKDUCKGO_MODEL_ALIASES",
+    "extractFreeDuckDuckGoModelIds",
+    "normalizeDuckDuckGoModel"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "firecrawl-fetch.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "firecrawl fetch: web/search fetch tool that dispatches a bounded request and normalizes the result.",
+   "public_exports": [
+    "firecrawlFetch"
+   ],
+   "statefulness": "stateless"
+  },
+  "firecrawl-map.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "firecrawl map: provider integration helper.",
+   "public_exports": [
+    "FirecrawlMapCredentials",
+    "FirecrawlMapInput",
+    "firecrawlMap"
+   ],
+   "statefulness": "stateless"
+  },
+  "fishAudioTts.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "fishAudioTts: speech or audio provider request handling.",
+   "public_exports": [
+    "buildFishAudioSpeechPayload",
+    "handleFishAudioSpeech"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "freebuff.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "freebuff: provider executor that adapts gateway requests to the freebuff API or web client.",
+   "public_exports": [
+    "FreebuffExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "gemini-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "gemini web: provider executor that adapts gateway requests to the gemini web API or web client.",
+   "public_exports": [
+    "buildGeminiPrompt",
+    "buildGeminiToolPrompt",
+    "buildGeminiToolResponse",
+    "parseStreamResponse",
+    "mergeRotatedGeminiCookies",
+    "GeminiWebExecutor",
+    "isMissingBrowserExecutable"
+   ],
+   "statefulness": "stateless"
+  },
+  "geminiLiveTranscribe.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "geminiLiveTranscribe: speech or audio provider request handling.",
+   "public_exports": [
+    "GeminiLiveCredentials",
+    "GeminiLiveTranscribeOptions",
+    "GeminiLiveError",
+    "extractPcmFrom16kWav",
+    "GEMINI_LIVE_MAX_INPUT_BYTES",
+    "GEMINI_LIVE_MAX_AUDIO_SECONDS",
+    "GEMINI_LIVE_MAX_PCM_BYTES",
+    "GEMINI_LIVE_FFMPEG_TIMEOUT_MS",
+    "ConvertToPcm16kOptions",
+    "FfmpegNotFoundError",
+    "convertToPcm16k",
+    "resolveLiveWsUrlAndHeaders",
+    "geminiLiveTranscribe"
+   ],
+   "statefulness": "stateless"
+  },
+  "geminiTts.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "geminiTts: speech or audio provider request handling.",
+   "public_exports": [
+    "GeminiTtsUpstreamError",
+    "geminiGenerateSpeech",
+    "handleGeminiTtsSpeech"
+   ],
+   "statefulness": "stateless"
+  },
+  "ghe-copilot.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "ghe copilot: provider executor that adapts gateway requests to the ghe copilot API or web client.",
+   "public_exports": [
+    "default",
+    "GheCopilotExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "github.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "github: provider executor that adapts gateway requests to the github API or web client.",
+   "public_exports": [
+    "default",
+    "RefreshedCopilotCredentials",
+    "CopilotAutoResolution",
+    "GithubExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "gitlab.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "gitlab: provider executor that adapts gateway requests to the gitlab API or web client.",
+   "public_exports": [
+    "default",
+    "buildPrompt",
+    "GitlabExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "gitlabResponses.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "gitlabResponses: provider request/response compatibility helper.",
+   "public_exports": [
+    "buildJsonCompletion",
+    "buildToolJsonCompletion",
+    "buildToolStreamingResponse",
+    "buildStreamingResponse"
+   ],
+   "statefulness": "stateless"
+  },
+  "glm.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "glm: provider executor that adapts gateway requests to the glm API or web client.",
+   "public_exports": [
+    "default",
+    "GlmEffortLevel",
+    "translateSseResponse",
+    "GlmExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "grok-cli.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "grok cli: provider executor that adapts gateway requests to the grok cli API or web client.",
+   "public_exports": [
+    "GrokCliExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "grok-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "grok web: provider executor that adapts gateway requests to the grok web API or web client.",
+   "public_exports": [
+    "GrokNullBodyError",
+    "classifyGrokNullBodyError",
+    "resolveGrokNullBodyTlsResult",
+    "GrokWebExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "gtts.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "gtts: speech or audio provider request handling.",
+   "public_exports": [
+    "GOOGLE_TTS_MAX_CHARS",
+    "GttsUpstreamError",
+    "GttsSynthInput",
+    "normalizeGttsLang",
+    "chunkGttsText",
+    "buildGttsRpcBody",
+    "parseBatchExecuteResponse",
+    "synthesizeGtts"
+   ],
+   "statefulness": "stateless"
+  },
+  "huggingchat.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "huggingchat: provider executor that adapts gateway requests to the huggingchat API or web client.",
+   "public_exports": [
+    "HuggingChatExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "hyperagent.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "hyperagent: provider executor that adapts gateway requests to the hyperagent API or web client.",
+   "public_exports": [
+    "normalizeHyperAgentCookie",
+    "resolveHyperAgentCredentials",
+    "extractMessageText",
+    "clearHyperAgentThreadBindingsForTests",
+    "normalizeForFingerprint",
+    "rootUserFingerprint",
+    "conversationFingerprint",
+    "historyPrefixBeforeLastUser",
+    "hasAssistantMessage",
+    "lastAssistantFingerprint",
+    "cookieFingerprint",
+    "readClientThreadIds",
+    "HyperAgentThreadResolve",
+    "resolveHyperAgentThreadBinding",
+    "storeHyperAgentThreadAfterTurn",
+    "createHyperAgentThread",
+    "configureHyperAgentThread",
+    "extractThreadIdFromUrl",
+    "buildHyperAgentChatBody",
+    "parseHyperAgentSseStream",
+    "HyperAgentExecutor",
+    "HYPERAGENT_FALLBACK_MODELS",
+    "HYPERAGENT_ORIGIN"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "index.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "Built-in executor alias table; registers lazy imports and resolves executor instances.",
+   "public_exports": [
+    "getExecutor",
+    "hasSpecializedExecutor",
+    "registerExecutor",
+    "registerLazyExecutor",
+    "listExecutorAliases",
+    "BaseExecutor",
+    "DefaultExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "inner-ai.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "inner ai: provider executor that adapts gateway requests to the inner ai API or web client.",
+   "public_exports": [
+    "findModel",
+    "InnerAiExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "jina-reader-fetch.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "jina reader fetch: web/search fetch tool that dispatches a bounded request and normalizes the result.",
+   "public_exports": [
+    "jinaReaderFetch"
+   ],
+   "statefulness": "stateless"
+  },
+  "keenable-fetch.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "keenable fetch: web/search fetch tool that dispatches a bounded request and normalizes the result.",
+   "public_exports": [
+    "KEENABLE_FETCH_MAX_CHARACTERS",
+    "keenableFetch"
+   ],
+   "statefulness": "stateless"
+  },
+  "kie.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "kie: provider executor that adapts gateway requests to the kie API or web client.",
+   "public_exports": [
+    "KieTaskRecord",
+    "KieExecutor",
+    "kieExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "kimi-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "kimi web: provider executor that adapts gateway requests to the kimi web API or web client.",
+   "public_exports": [
+    "getKimiWebBaseUrl",
+    "getKimiWebChatUrl",
+    "resolveModelConfig",
+    "frameConnectMessage",
+    "ConnectFrame",
+    "decodeConnectFrame",
+    "getConnectEndStreamError",
+    "extractDelta",
+    "FoldedKimiWebMessages",
+    "foldMessages",
+    "KimiWebExecutor",
+    "extractKimiAccessToken"
+   ],
+   "statefulness": "stateless"
+  },
+  "kimi.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "kimi: provider executor that adapts gateway requests to the kimi API or web client.",
+   "public_exports": [
+    "default",
+    "KimiExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "kiro.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "kiro: provider executor that adapts gateway requests to the kiro API or web client.",
+   "public_exports": [
+    "default",
+    "flushBufferedToolArgs",
+    "flushEmptyToolCallArgs",
+    "resolveKiroRegion",
+    "KiroExecutor",
+    "validateKiroToolUse",
+    "kiroRuntimeHost"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "lmarena.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "lmarena: provider executor that adapts gateway requests to the lmarena API or web client.",
+   "public_exports": [
+    "LMArenaExecutor",
+    "reconstructLMArenaCookie",
+    "normalizeLMArenaModelsForCatalog",
+    "parseLMArenaInitialModels",
+    "pickLMArenaModelId",
+    "parseArenaSSE",
+    "markLMArenaCatalogModelDead",
+    "lmarenaUserAgent",
+    "clearLMArenaDeadCatalogModels"
+   ],
+   "statefulness": "stateless"
+  },
+  "maxai.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "maxai: provider executor that adapts gateway requests to the maxai API or web client.",
+   "public_exports": [
+    "MaxAiExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "minimax-code.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "minimax code: provider executor that adapts gateway requests to the minimax code API or web client.",
+   "public_exports": [
+    "MinimaxCodeExecutorOptions",
+    "resolveMinimaxCodeModel",
+    "MinimaxCodeExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "minimaxCodeGateway.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "minimaxCodeGateway: provider integration helper.",
+   "public_exports": [
+    "MAX_CONTEXT_WINDOW",
+    "CATALOG_DEFAULT_CONTEXT_WINDOW",
+    "MinimaxAuthProfile",
+    "GatewayToolCall",
+    "GatewayResult",
+    "contentToText",
+    "buildGatewayPayload",
+    "parseGatewayResult",
+    "gatewayErrorInBody",
+    "isContextWindowFailure",
+    "gatewayErrorStatus",
+    "gatewayResultToCompletion",
+    "resolveAuthFile",
+    "resolveGatewayUrl",
+    "readAuthProfiles",
+    "readAuthProfile",
+    "readStateGeneration",
+    "PersistCredentialOptions",
+    "persistProfileCredential",
+    "EnsureTokenOptions",
+    "ensureAccessToken",
+    "refreshAuthProfile",
+    "GatewayCallOptions",
+    "GatewayAuthError",
+    "GatewayStatusError",
+    "callGateway",
+    "GatewayStreamState",
+    "applyGatewayEvent",
+    "parseGatewaySse",
+    "estimateGatewayInputTokens",
+    "resolveContextWindow",
+    "resolveGatewayInputLimit",
+    "isGatewayPayloadOversized"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "moonshot.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "moonshot: provider executor that adapts gateway requests to the moonshot API or web client.",
+   "public_exports": [
+    "default",
+    "normalizeMoonshotRequest",
+    "MoonshotExecutor"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "muse-code.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "muse code: provider executor that adapts gateway requests to the muse code API or web client.",
+   "public_exports": [
+    "default",
+    "MuseCodeExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "muse-spark-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "muse spark web: provider executor that adapts gateway requests to the muse spark web API or web client.",
+   "public_exports": [
+    "__resetMuseSparkConversationCacheForTesting",
+    "normalizeMetaAiCookieHeader",
+    "__setMuseSparkWebSocketForTesting",
+    "MuseSparkWebExecutor",
+    "__fetchFreshAccessTokenForTesting",
+    "__resetMuseSparkTokenCacheForTesting",
+    "__setMuseSparkBrowserPoolForTesting",
+    "__setMuseSparkFreshTokenFetcherForTesting",
+    "META_WS_CHAT_TEMPLATE_B64",
+    "META_WS_HOME_TEMPLATE_B64",
+    "buildWsPromptFrame",
+    "parseProtoFields"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "nimble-fetch.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "nimble fetch: web/search fetch tool that dispatches a bounded request and normalizes the result.",
+   "public_exports": [
+    "nimbleFetch"
+   ],
+   "statefulness": "stateless"
+  },
+  "ninerouter.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "ninerouter: provider executor that adapts gateway requests to the ninerouter API or web client.",
+   "public_exports": [
+    "default",
+    "NINEROUTER_FALLBACK_HINT",
+    "NINEROUTER_FALLBACK_HINT_HEADER",
+    "resolveNineRouterBaseUrl",
+    "NineRouterExecutor"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "nlpcloud.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "nlpcloud: provider executor that adapts gateway requests to the nlpcloud API or web client.",
+   "public_exports": [
+    "default",
+    "NlpCloudExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "notion-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "notion web: provider executor that adapts gateway requests to the notion web API or web client.",
+   "public_exports": [
+    "normalizeNotionCookieInput",
+    "resolveNotionWebCookie",
+    "extractSpaceIdFromCookie",
+    "estimateNotionUsage",
+    "normalizeNotionWorkflowId",
+    "resolveNotionAgentOptions",
+    "NotionWebExecutor",
+    "__resetNotionThreadSessionsForTests",
+    "buildNotionTranscript",
+    "conversationPrefixBeforeLastUser",
+    "extractNotionUpstreamError",
+    "hashNotionConversation",
+    "notionThreadSessionLookup",
+    "notionThreadSessionStore",
+    "parseNotionInferenceStream",
+    "resolveNotionThreadBinding",
+    "notionThreadMarkCreateAttempted",
+    "notionThreadMarkConfirmed",
+    "sanitizeNotionAssistantText"
+   ],
+   "statefulness": "stateless"
+  },
+  "notrack-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "notrack web: provider executor that adapts gateway requests to the notrack web API or web client.",
+   "public_exports": [
+    "NotrackWebExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "ollama-cloud.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "ollama cloud: provider executor that adapts gateway requests to the ollama cloud API or web client.",
+   "public_exports": [
+    "OllamaCloudExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "oneminai.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "oneminai: provider executor that adapts gateway requests to the oneminai API or web client.",
+   "public_exports": [
+    "default",
+    "buildPrompt",
+    "OneMinAiExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencode.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencode: provider executor that adapts gateway requests to the opencode API or web client.",
+   "public_exports": [
+    "OpencodeAccountProxyConfig",
+    "sanitizeResponsesBody",
+    "parseEffortLevel",
+    "resolveOpencodeTargetFormat",
+    "OpencodeExecutor",
+    "isUnsupportedReasoningEffortRejection",
+    "isPremiumOpencodeModel",
+    "MUSE_SPARK_MIN_OUTPUT_TOKENS",
+    "applyMuseSparkMinOutputTokens",
+    "createMuseSparkStreamFinishNormalizer",
+    "normalizeMuseSparkFinishReason"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "opencodeAccountHealth.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeAccountHealth: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "markCooldown",
+    "noteResponseServed",
+    "markSuccess",
+    "markOutcome"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeAccountScope.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeAccountScope: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "ScopedAccountHealth",
+    "ScopedAccount",
+    "requiredProxyUnavailableFingerprints",
+    "syncFromHealth",
+    "writeBackHealth",
+    "listForRequest",
+    "releaseRequestList"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "opencodeClaudeBeta.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeClaudeBeta: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "CONTEXT_MANAGEMENT_BETA",
+    "applyOpencodeClaudeBeta"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeCliPrompt.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeCliPrompt: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "OPENCODE_CLI_PROMPT_TEMPLATE",
+    "OPENCODE_CLI_TOOLS"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeEgressThrottle.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeEgressThrottle: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "DIRECT_EGRESS_SENTINEL",
+    "MAX_EGRESS_KEYS",
+    "EgressThrottleConfig",
+    "EGRESS_THROTTLE_DEFAULTS",
+    "resolveEgressThrottleConfig",
+    "egressKeyOf",
+    "egressLabel",
+    "AppliedEgressAccount",
+    "AppliedEgressReader",
+    "resolveAppliedEgressKey",
+    "AppliedProxyResolver",
+    "AppliedEgressTracker",
+    "createAppliedEgressTracker",
+    "AcquireEgressSlotOptions",
+    "acquireEgressSlot",
+    "noteEgress429",
+    "configureFleetFromConfig",
+    "noteEgressSuccess",
+    "isFleetSuspect",
+    "EgressPacing",
+    "initEgressPacingForRequest",
+    "acquirePacingSlot",
+    "startPacedDispatch",
+    "noteRefusedMember",
+    "noteSlowOverrun",
+    "resolveBurstVerdict",
+    "observeBurst429",
+    "observePacingSuccess",
+    "releasePacingSlot",
+    "logRefusedOutcome",
+    "log429Outcome",
+    "settle429Arm",
+    "throwPacedError",
+    "StallLoopWiring",
+    "settleStalledDispatch",
+    "_clearEgressThrottleForTest",
+    "_egressThrottleSizeForTest",
+    "_touchEgressKeyForTest",
+    "_setSuspectRandForTest",
+    "lastResort429",
+    "lastResort429ForModel"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "opencodeEnumTrim.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeEnumTrim: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "OPENCODE_ENUM_TRIGGER_VALUES",
+    "OPENCODE_ENUM_TRIGGER_CHARS",
+    "OPENCODE_ENUM_MAX_VALUES",
+    "OPENCODE_ENUM_MAX_CHARS",
+    "trimOversizedToolEnums"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeFreeTierContract.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeFreeTierContract: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "ToolSchemaScope",
+    "FreeTierContractAttempt",
+    "_setOpencodeFreeModelsForTests",
+    "isPremiumOpencodeModel",
+    "OpencodeSurface",
+    "FREE_TIER_INFERENCE_BASE_URL",
+    "isGoGeminiWire",
+    "opencodeEndpointUrl",
+    "FREE_TIER_PUBLIC_CREDENTIAL",
+    "FreeTierCredential",
+    "resolveFreeTierCredential",
+    "resolveGatedCredential",
+    "applyZenResponsesAuth",
+    "freeTierRelayUrl",
+    "surfaceFromBaseUrl",
+    "credentialBaseUrlOverride",
+    "surfaceForBaseUrls",
+    "isGatedFreeTierRequest",
+    "requiresFreeTierRequestContract",
+    "DEFAULT_PLACEHOLDER_TOOL_NAME",
+    "configuredPlaceholderToolNames",
+    "placeholderToolParameters",
+    "placeholderToolDescription",
+    "applyFreeTierRequestContract",
+    "mergeClientToolsWithObserved",
+    "attemptFor",
+    "canonicalOpencodeSystemPrompt",
+    "prepareFreeTierRequest",
+    "FreeTierOutcome",
+    "noteFreeTierOutcome",
+    "rebuildJsonFromForcedStream"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "opencodeFreeTierEgressProbe.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeFreeTierEgressProbe: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "probeFreeTierRefusalEgress"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeFreeTierRetry.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeFreeTierRetry: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "isOwnToolsRetryableRefusal",
+    "retryFreeTierRefusalWithObservedTools",
+    "handleLoopFreeTierRefusal"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeGeoBlock.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeGeoBlock: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "isOpencodeGeoBlocked",
+    "isOpencodeUserBlocked",
+    "isOpencodeFreeTierRefusal",
+    "isOpencodeQuotaShapeRefusal",
+    "proxyKeyOf",
+    "poolReselectKeyOf",
+    "isOpencodeFreeTierRefusalForProvider"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeHeadersWait.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeHeadersWait: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "HEADERS_WAIT_TIMEOUT_NAME",
+    "HEADERS_WAIT_TIMEOUT_CODE",
+    "HeadersWaitPolicy",
+    "ScopedAccountLike",
+    "DispatchResult",
+    "HeadersWaitWindowInput",
+    "resolveHeadersWaitWindowMs",
+    "headersWaitState",
+    "HeadersWaitRequestState",
+    "headersWaitWaitMs",
+    "headersWaitDispatch",
+    "HeadersWaitOutcome",
+    "raceDispatchWithHeadersWait",
+    "headersWaitExpiryError"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeInjectedToolFilter.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeInjectedToolFilter: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "filterInjectedToolCalls",
+    "dropInjectedToolCalls"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeMuseSpark.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeMuseSpark: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "MUSE_SPARK_MIN_OUTPUT_TOKENS",
+    "applyMuseSparkMinOutputTokens",
+    "MUSE_SPARK_RESPONSES_MIN_OUTPUT_TOKENS",
+    "MUSE_SPARK_MAX_OUTPUT_TOKENS",
+    "OPENCODE_MIN_OUTPUT_TOKENS",
+    "applyOpencodeOutputBudgetFloors",
+    "normalizeMuseSparkFinishReason",
+    "createMuseSparkStreamFinishNormalizer",
+    "RESPONSES_TERMINAL_EVENT_TYPES",
+    "isResponsesTerminalLine"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeMuseSparkEffort.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeMuseSparkEffort: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "HttpExecuteResult",
+    "isUnsupportedReasoningEffortRejection",
+    "dispatchWithMuseSparkMaxFallback",
+    "parseDynamicMuseSparkEffort",
+    "applyMuseSparkResponsesEffort"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeParkResume.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeParkResume: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "BURST_PARK_THRESHOLD",
+    "PARK_WAIT_MS",
+    "PARK_PING_MS",
+    "PARK_PROBE_MAX",
+    "STRAIN_MARKER_TTL_MS",
+    "STRAIN_MARKER_MAX_BYTES",
+    "PoolStrainMarker",
+    "DEFAULT_POOL_STRAIN_MARKER_PATH",
+    "poolStrainMarkerPath",
+    "readPoolStrainMarker",
+    "parkWaitMs",
+    "setAsideParkWaitMs",
+    "isReplayServeSetAsideEnabled",
+    "replayCandidates",
+    "PARK_PING_FRAME",
+    "ParkDriver",
+    "runParkAndReplay",
+    "replayOneLeg",
+    "parkWithHeartbeat"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeRateLimited.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeRateLimited: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "RATE_LIMIT_BODY_SNIFF_BYTES",
+    "parseRetryAfterSeconds",
+    "RateLimit429Verdict",
+    "classify429",
+    "readBodyPrefix",
+    "classifyUpstream429"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeRelay.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeRelay: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "freeTierDispatchBase",
+    "relayEgressUrl",
+    "applyRelayHeaders"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeRequestContext.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeRequestContext: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "RequestContext",
+    "runInRequestContext",
+    "currentRequestContext"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeRequestShape.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeRequestShape: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "RequestShape",
+    "InjectionContext",
+    "shapeKeyOf",
+    "planShape",
+    "rememberAttempt",
+    "recallAttempt",
+    "forgetAttempt",
+    "recordInjection",
+    "withRequestShapeRetry",
+    "_resetShapeMemoForTests",
+    "_setShapeClockForTests"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "opencodeRequiredProxy.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeRequiredProxy: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "guardRequiredAccountProxies"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeResilienceNotes.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeResilienceNotes: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "createServedAccountTracker",
+    "noteParkWait",
+    "noteReplayed",
+    "noteStoredFallback"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeResponseBody.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeResponseBody: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "discardResponseBody"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeResponsesFields.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeResponsesFields: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "MAX_TOOL_NAME_LEN",
+    "normalizeResponsesTools",
+    "clampResponsesCallId",
+    "coerceResponsesArguments",
+    "coerceResponsesOutput",
+    "normalizeResponsesTokenFields",
+    "normalizeResponsesReasoningField"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeResponsesStall.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeResponsesStall: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "StallGuardSetup",
+    "setupStallGuard",
+    "resolveResponsesStallWindowMs",
+    "StallShadowOptions",
+    "noteStallShadow",
+    "makeStallGuardedCall",
+    "guardResponsesStall",
+    "isResponsesFirstByteTimeout"
+   ],
+   "statefulness": "stateless"
+  },
+  "opencodeServer.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeServer: provider executor that adapts gateway requests to the opencodeServer API or web client.",
+   "public_exports": [
+    "OpencodeServerUnavailableError",
+    "OpencodeServerUnsupportedVersionError",
+    "requireOpencodeServer",
+    "closeOpencodeServerEventBus",
+    "OpencodeServerExecutor",
+    "clearOpencodeServerSettingsCache"
+   ],
+   "statefulness": "instance-stateful"
+  },
+  "opencodeToolObservation.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeToolObservation: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "setToolSchemaMemoryGate",
+    "recordAcceptedToolNames",
+    "noteRefusedBorrowedToolNames",
+    "confirmBorrowedToolNames",
+    "getObservedToolNames",
+    "recordedToolParameters",
+    "resolvePlaceholderNames",
+    "_resetToolObservationForTests"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "opencodeTransientFailure.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "opencodeTransientFailure: OpenCode account, transport, retry, or protocol support.",
+   "public_exports": [
+    "isRetriableUpstreamFailure",
+    "TRANSIENT_PAUSE_STREAK",
+    "TRANSIENT_RETRY_BASE_DELAY_MS",
+    "TRANSIENT_RETRY_MAX_DELAY_MS",
+    "TRANSIENT_RETRY_TOTAL_BUDGET_MS",
+    "transientRetryDelayMs",
+    "sleepAbortable",
+    "releaseResponseBody"
+   ],
+   "statefulness": "stateless"
+  },
+  "parallel-fetch.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "parallel fetch: web/search fetch tool that dispatches a bounded request and normalizes the result.",
+   "public_exports": [
+    "PARALLEL_FETCH_MAX_CHARACTERS",
+    "parallelFetch"
+   ],
+   "statefulness": "stateless"
+  },
+  "perplexity-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "perplexity web: provider executor that adapts gateway requests to the perplexity web API or web client.",
+   "public_exports": [
+    "toPublicPerplexityErrorCode",
+    "PerplexityWebExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "poe-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "poe web: provider executor that adapts gateway requests to the poe web API or web client.",
+   "public_exports": [
+    "PoeWebExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "pollinations.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "pollinations: provider executor that adapts gateway requests to the pollinations API or web client.",
+   "public_exports": [
+    "default",
+    "PollinationsExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "promptql.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "promptql: provider executor that adapts gateway requests to the promptql API or web client.",
+   "public_exports": [
+    "tryRefreshPromptQlToken",
+    "pollAssistantText",
+    "PromptQlExecutor",
+    "decodeJwtPayload",
+    "looksLikeUuid",
+    "normalizePromptQlToken",
+    "extractProjectIdFromToken",
+    "isPlaygroundPromptQlToken",
+    "isDdnProjectPromptQlToken",
+    "isJwtExpired",
+    "resolvePromptQlCredentials",
+    "extractMessageText",
+    "extractMessageTextFromMessage",
+    "extractToolCallsText",
+    "isUserLikeRole",
+    "ChatMessage",
+    "walkStrings",
+    "extractFinalResponseMessage",
+    "isFinalAgentEvent",
+    "eventKind",
+    "normalizeForFingerprint",
+    "extractToolNameSignature",
+    "conversationFingerprint",
+    "lastAssistantStickyKeys",
+    "lastAssistantFingerprint",
+    "historyPrefixBeforeLastUser",
+    "hasAssistantMessage",
+    "clearPromptQlThreadBindingsForTests",
+    "readClientThreadId",
+    "resolvePromptQlThreadBinding",
+    "storePromptQlThreadAfterTurn",
+    "PromptQlThreadResolve",
+    "PromptQlRequestBody",
+    "PROMPTQL_FALLBACK_MODELS",
+    "PLAYGROUND_GQL",
+    "CREDITS_GQL",
+    "TOKEN_REFRESH_URL"
+   ],
+   "statefulness": "stateless"
+  },
+  "qoder.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "qoder: provider executor that adapts gateway requests to the qoder API or web client.",
+   "public_exports": [
+    "default",
+    "QoderExecutor",
+    "__test__"
+   ],
+   "statefulness": "stateless"
+  },
+  "registry.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "Runtime executor alias registry with eager aliases and cached lazy executor loading.",
+   "public_exports": [
+    "registerExecutor",
+    "getRegisteredExecutor",
+    "registerLazyExecutor",
+    "loadRegisteredExecutor",
+    "hasRegisteredExecutor",
+    "listExecutorAliases"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "replicate.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "replicate: provider executor that adapts gateway requests to the replicate API or web client.",
+   "public_exports": [
+    "default",
+    "ReplicateExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "syntx.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "syntx: provider executor that adapts gateway requests to the syntx API or web client.",
+   "public_exports": [
+    "SyntxExecutor",
+    "mapSyntxModel",
+    "stripSyntxModelPrefix",
+    "SYNTX_DEFAULT_MODEL",
+    "looksLikeJwt",
+    "resolveSyntxToken",
+    "SYNTX_ACCOUNT_SYSTEM_PROMPT_MAX_CHARS",
+    "SYNTX_CHATS_URL",
+    "SYNTX_FILE_COMPACT_PROMPT",
+    "SYNTX_GENERATE_PATH",
+    "SYNTX_MAX_GENERATE_CHARS",
+    "SYNTX_NATIVE_TOOLS",
+    "SYNTX_REQUEST_TIMEOUT_MS",
+    "SYNTX_ROLLOVER_LAST_USER_CHARS",
+    "SYNTX_ROLLOVER_TOOL_CHARS",
+    "SYNTX_ROLLOVER_TRANSCRIPT_CHARS",
+    "SYNTX_SETTINGS_URL",
+    "SYNTX_UPLOAD_URL",
+    "buildSyntxFollowUpDelta",
+    "buildSyntxGenerateBody",
+    "buildSyntxGenerateText",
+    "buildSyntxThreadRolloverText",
+    "capSyntxGenerateText",
+    "chatTitleFromText",
+    "collectSyntxImageSources",
+    "collectSyntxTopLevelSystem",
+    "encodeSyntxUploadMultipart",
+    "extractSyntxSseEvent",
+    "flattenSyntxMessages",
+    "flattenSyntxMessagesForRollover",
+    "formatSyntxToolDefs",
+    "isSyntxStreamUrl",
+    "lastUserText",
+    "listSyntxToolNames",
+    "looksLikeSyntxRefusal",
+    "messagesHaveSyntxToolTraffic",
+    "normalizeSyntxRequestMessages",
+    "parseSyntxToolCalls",
+    "syntxToolCatalogFingerprint",
+    "trailingSyntxToolResults",
+    "wantSyntxThinking",
+    "SyntxGenerateText",
+    "SyntxImageSource",
+    "SyntxSseUsage",
+    "SyntxToolCall"
+   ],
+   "statefulness": "stateless"
+  },
+  "syntxChat.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "syntxChat: web/search fetch tool that dispatches a bounded request and normalizes the result.",
+   "public_exports": [
+    "JsonRecord",
+    "SYNTX_NATIVE_TOOLS",
+    "SYNTX_REQUEST_TIMEOUT_MS",
+    "syntxFetchSignal",
+    "SYNTX_CHATS_URL",
+    "SYNTX_UPLOAD_URL",
+    "SYNTX_SETTINGS_URL",
+    "SYNTX_GENERATE_PATH",
+    "SYNTX_ACCOUNT_SYSTEM_PROMPT_MAX_CHARS",
+    "SYNTX_FILE_COMPACT_PROMPT",
+    "asRecord",
+    "toStringOrEmpty",
+    "listSyntxToolNames",
+    "formatSyntxToolDefs",
+    "collectSyntxTopLevelSystem",
+    "normalizeSyntxRequestMessages",
+    "flattenSyntxMessages",
+    "lastUserText",
+    "messagesHaveSyntxToolTraffic",
+    "syntxToolCatalogFingerprint",
+    "trailingSyntxToolResults",
+    "buildSyntxFollowUpDelta",
+    "SyntxGenerateText",
+    "buildSyntxGenerateText",
+    "SYNTX_MAX_GENERATE_CHARS",
+    "SYNTX_ROLLOVER_TRANSCRIPT_CHARS",
+    "SYNTX_ROLLOVER_TOOL_CHARS",
+    "SYNTX_ROLLOVER_LAST_USER_CHARS",
+    "flattenSyntxMessagesForRollover",
+    "buildSyntxThreadRolloverText",
+    "capSyntxGenerateText",
+    "wantSyntxThinking",
+    "SyntxToolCall",
+    "parseSyntxToolCalls",
+    "looksLikeSyntxRefusal",
+    "SyntxSseUsage",
+    "extractSyntxSseEvent",
+    "isSyntxStreamUrl",
+    "encodeSyntxUploadMultipart",
+    "chatTitleFromText",
+    "buildSyntxGenerateBody",
+    "SyntxImageSource",
+    "collectSyntxImageSources",
+    "decodeDataUrl",
+    "openAiChunk",
+    "openAiCompletion"
+   ],
+   "statefulness": "stateless"
+  },
+  "syntxExecute.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "syntxExecute: provider integration helper.",
+   "public_exports": [
+    "readSyntxSse",
+    "runSyntxExecute",
+    "SYNTX_REQUEST_TIMEOUT_MS"
+   ],
+   "statefulness": "stateless"
+  },
+  "t3-chat-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "t3 chat web: provider executor that adapts gateway requests to the t3 chat web API or web client.",
+   "public_exports": [
+    "T3_CHAT_BASE",
+    "T3ChatCredentials",
+    "parseT3Credentials",
+    "validateT3Credentials",
+    "T3ChatWebExecutor",
+    "t3ChatWebExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "tavily-fetch.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "tavily fetch: web/search fetch tool that dispatches a bounded request and normalizes the result.",
+   "public_exports": [
+    "tavilyFetch"
+   ],
+   "statefulness": "stateless"
+  },
+  "tencent-aistudio-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "tencent aistudio web: provider executor that adapts gateway requests to the tencent aistudio web API or web client.",
+   "public_exports": [
+    "default",
+    "TencentAIStudioWebExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "tinycms.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "tinycms: provider executor that adapts gateway requests to the tinycms API or web client.",
+   "public_exports": [
+    "TinyCmsExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "tinycmsDomMocks.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "tinycmsDomMocks: provider integration helper.",
+   "public_exports": [
+    "DomMockRestore",
+    "SafeLocation",
+    "setupDomMocks",
+    "withTinyCmsDomMocks",
+    "withTinyCmsDomMocksAsync"
+   ],
+   "statefulness": "stateless"
+  },
+  "tinycmsSigner.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "tinycmsSigner: provider integration helper.",
+   "public_exports": [
+    "initTinyCmsWasm",
+    "PowPayload",
+    "SecurePayload",
+    "generateSecurePayload",
+    "setupDomMocks",
+    "DomMockRestore"
+   ],
+   "statefulness": "stateless"
+  },
+  "tinyfish-fetch.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "tinyfish fetch: web/search fetch tool that dispatches a bounded request and normalizes the result.",
+   "public_exports": [
+    "tinyfishFetch"
+   ],
+   "statefulness": "stateless"
+  },
+  "trae.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "trae: provider executor that adapts gateway requests to the trae API or web client.",
+   "public_exports": [
+    "default",
+    "TraeExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "twinmind.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "twinmind: provider executor that adapts gateway requests to the twinmind API or web client.",
+   "public_exports": [
+    "TWINMIND_DEFAULT_MODEL",
+    "TWINMIND_TOOL_CONTINUE",
+    "TWINMIND_TOOL_OVERRIDE",
+    "listTwinmindToolNames",
+    "buildTwinmindToolRetryNudge",
+    "TWINMIND_TOOL_RETRY_NUDGE",
+    "TWINMIND_TOOL_TAIL",
+    "buildTwinmindToolTail",
+    "stripTwinmindModelPrefix",
+    "mapTwinmindModel",
+    "looksLikeTwinmindRefusal",
+    "makeTwinmindToolAwareStreamer",
+    "extractMessageText",
+    "neutralizeTwinmindWorkspaceIdentity",
+    "flattenTwinmindMessages",
+    "lastUserText",
+    "twinmindUserWantsLocalTools",
+    "systemPrefix",
+    "formatTwinmindToolDefs",
+    "messagesHaveTwinmindToolTraffic",
+    "buildTwinmindQuery",
+    "TwinmindToolCall",
+    "indexOfTwinmindToolMarkup",
+    "parseTwinmindToolCalls",
+    "clientTimezone",
+    "buildTwinmindChatBody",
+    "extractTwinmindSseDeltas",
+    "TwinmindExecutor",
+    "decodeJwtExpMs",
+    "ensureTwinmindAccessToken",
+    "isTwinmindAccessTokenFresh",
+    "looksLikeJwt",
+    "refreshTwinmindIdToken",
+    "resolveTwinmindAccessToken",
+    "resolveTwinmindFirebaseApiKey",
+    "resolveTwinmindRefreshToken",
+    "stripBearerPrefix",
+    "TWINMIND_CHAT_URL",
+    "TWINMIND_FALLBACK_MODELS",
+    "TWINMIND_MODELS_URLS",
+    "flattenTwinmindModelsCatalog"
+   ],
+   "statefulness": "stateless"
+  },
+  "uc.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "uc: provider executor that adapts gateway requests to the uc API or web client.",
+   "public_exports": [
+    "UcExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "v0-vercel-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "v0 vercel web: provider executor that adapts gateway requests to the v0 vercel web API or web client.",
+   "public_exports": [
+    "V0VercelWebExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "venice-web-auth.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "venice web auth: provider authentication, credentials, or identity handling.",
+   "public_exports": [
+    "VENICE_APP_URL",
+    "VENICE_CLERK_URL",
+    "VeniceAuthError",
+    "extractClientJwt",
+    "decodeJwtPayload",
+    "getSessionJwt",
+    "evictSessionJwt"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "venice-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "venice web: provider executor that adapts gateway requests to the venice web API or web client.",
+   "public_exports": [
+    "buildVeniceBody",
+    "parseVeniceLine",
+    "collectContent",
+    "VeniceWebExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "veoaifree-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "veoaifree web: provider executor that adapts gateway requests to the veoaifree web API or web client.",
+   "public_exports": [
+    "detectIntent",
+    "VeoAIFreeWebExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "vertex.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "vertex: provider executor that adapts gateway requests to the vertex API or web client.",
+   "public_exports": [
+    "VertexExecutor",
+    "parseSAFromApiKey",
+    "getAccessToken",
+    "looksLikeServiceAccountJson",
+    "isExpressApiKey",
+    "VERTEX_OAUTH_SCOPES"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "vertexAuth.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "vertexAuth: provider authentication, credentials, or identity handling.",
+   "public_exports": [
+    "VERTEX_OAUTH_SCOPES",
+    "parseSAFromApiKey",
+    "looksLikeServiceAccountJson",
+    "isExpressApiKey",
+    "getAccessToken",
+    "vertexAdcAllowedProjects",
+    "VertexAdcError",
+    "isVertexAdcEnabled",
+    "resolveVertexAdcCredentials"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "vertexMedia.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "vertexMedia: provider integration helper.",
+   "public_exports": [
+    "VertexMediaCredentials",
+    "pcmToWav",
+    "parsePcmSampleRate",
+    "extractInlineAudio",
+    "extractSpeechInstruction",
+    "buildGeminiSpeechStyle",
+    "stripC2paMetadata",
+    "normalizeAudioOutput",
+    "vertexGenerateSpeech",
+    "vertexTranscribe",
+    "vertexGenerateMusic",
+    "vertexGenerateVideo"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "xai.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "xai: provider executor that adapts gateway requests to the xai API or web client.",
+   "public_exports": [
+    "default",
+    "normalizeXaiResponsesTools",
+    "normalizeXaiResponsesInput",
+    "XaiExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "yuanbao-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "yuanbao web: provider executor that adapts gateway requests to the yuanbao web API or web client.",
+   "public_exports": [
+    "YuanbaoWebExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "zai-web.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "zai web: provider executor that adapts gateway requests to the zai web API or web client.",
+   "public_exports": [
+    "ZaiWebExecutor",
+    "buildZaiSignature",
+    "describeZaiBrowserFailure",
+    "extractZaiCaptchaVerifyParam",
+    "extractZaiToken",
+    "extractZaiUserId",
+    "foldMessages",
+    "getZaiModelCapabilities",
+    "parseZaiFrontendVersion",
+    "resolveZaiThinkingConfig",
+    "resolveZaiVlmConfig",
+    "zaiUpstreamModelId",
+    "parseZaiFrame"
+   ],
+   "statefulness": "stateless"
+  },
+  "zcode.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "zcode: provider executor that adapts gateway requests to the zcode API or web client.",
+   "public_exports": [
+    "ZcodeExecutorOptions",
+    "ZcodeTurnSelection",
+    "resolveZcodeSelection",
+    "resolveZcodeMaxTokens",
+    "buildZcodeModelRequest",
+    "resolveZcodeModel",
+    "ZcodeExecutor"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "zcodeProtocol.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "zcodeProtocol: provider integration helper.",
+   "public_exports": [
+    "ZcodeAppServerClientOptions",
+    "ZcodeClientLike",
+    "encodeZcodeValue",
+    "decodeZcodeValue",
+    "encodeZcodeRpcCall",
+    "shouldUseShellForZcodeCommand",
+    "ZcodeAppServerClient"
+   ],
+   "statefulness": "stateless"
+  },
+  "zed-hosted.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "zed hosted: provider executor that adapts gateway requests to the zed hosted API or web client.",
+   "public_exports": [
+    "default",
+    "ZedHostedExecutor",
+    "__test__"
+   ],
+   "statefulness": "stateless"
+  },
+  "zenmux-free.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "zenmux free: provider executor that adapts gateway requests to the zenmux free API or web client.",
+   "public_exports": [
+    "ZenmuxFreeExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "antigravity/executeAttempt.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "antigravity: provider request attempt orchestration.",
+   "public_exports": [
+    "OnAntigravityCreditsUpdate",
+    "isCreditsExhausted",
+    "markCreditsExhausted",
+    "AntigravityPreResponseTimeoutError",
+    "AntigravityFirstEventTimeoutError",
+    "isAntigravityHeaderDeadlineTimeout",
+    "isAbortError",
+    "fetchAntigravityWithReadinessTimeout",
+    "SafeAntigravityLog",
+    "toSafeAntigravityLog",
+    "buildAntigravity429ErrorMessage",
+    "finalizeAntigravityRequestBody",
+    "sendAntigravityRequest",
+    "tryCreditsRetry",
+    "tryEmbedLongRetryAfter",
+    "peekFirstAntigravitySseEvent",
+    "buildFinalAntigravityResult"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "antigravity/modelResolution.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "antigravity: provider model selection.",
+   "public_exports": [
+    "cleanModelName"
+   ],
+   "statefulness": "stateless"
+  },
+  "base/headers.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "base: shared provider header construction.",
+   "public_exports": [
+    "mergeUpstreamExtraHeaders",
+    "getCustomUserAgent",
+    "setUserAgentHeader",
+    "applyConfiguredUserAgent",
+    "applyHuggingFaceBillToHeader",
+    "isOpenAICompatibleEndpoint",
+    "stripStainlessHeadersForOpenAICompat"
+   ],
+   "statefulness": "stateless"
+  },
+  "base/reasoningEffort.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "base: provider reasoning-effort normalization.",
+   "public_exports": [
+    "MISTRAL_NO_REASONING_EFFORT_PATTERN",
+    "GITHUB_REASONING_EFFORT_OPT_IN_PATTERN",
+    "GITHUB_NO_REASONING_EFFORT_PATTERN",
+    "MAX_TIER_REASONING_MODEL_PATTERN",
+    "O1_O3_REASONING_MODELS_PATTERN",
+    "O1_PREVIEW_PATTERN",
+    "MUSE_SPARK_PATTERN",
+    "MUSE_SPARK_12_PATTERN",
+    "MINIMAX_REASONING_PATTERN",
+    "MINIMAX_M31_PATTERN",
+    "GROK_45_PATTERN",
+    "GROK_46_PATTERN",
+    "GLM_53_FAMILY_PATTERN",
+    "GLM_52_FAMILY_PATTERN",
+    "MIMO_V25_V26_PATTERN",
+    "isCommandCodeProvider",
+    "isOllamaCloudProvider",
+    "isOpencodeGoProvider",
+    "isSenseNovaDeepSeekV4Flash",
+    "mapNvidiaGlm52ReasoningParams",
+    "supportsMaxEffortForProvider",
+    "readBodyReasoningEffort",
+    "writeBodyReasoningEffort",
+    "isHetznerQwen38Model",
+    "CLOUDFLARE_NONE_REJECTING_MODEL_PATTERN",
+    "sanitizeReasoningEffortForProvider"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "base/reasoningEffortRecovery.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "base: retry recovery for reasoning parameter rejections.",
+   "public_exports": [
+    "ReasoningEffortRecoveryParams",
+    "ReasoningEffortRecoveryResult",
+    "applyReasoningEffortRecovery"
+   ],
+   "statefulness": "stateless"
+  },
+  "base/gzipRequestBody.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "base: compressed provider request dispatch.",
+   "public_exports": [
+    "GZIP_REQUEST_BODY_MIN_CHARS",
+    "resetGzipLatchForTest",
+    "dispatchWithGzipBody"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "chatgpt-web-codex/runtime.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "chatgpt-web-codex: runtime helper.",
+   "public_exports": [
+    "trackChatGptWebCodexRuntime",
+    "getChatGptWebCodexRuntimeCounts",
+    "stopChatGptWebCodexRuntime",
+    "brokerSocketPathForConnection"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "claude-web/stream.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "claude-web: provider stream parsing or forwarding.",
+   "public_exports": [
+    "ClaudeWebStreamOptions",
+    "DEFAULT_TOOL_USE_IDLE_FINISH_MS",
+    "createClaudeWebResponse"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "claude-web/payload.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "claude-web: provider request payload construction.",
+   "public_exports": [
+    "DEFAULT_CLAUDE_MODEL",
+    "ClaudeWebOperation",
+    "ClaudeWebTurnFields",
+    "ClaudeWebRequestPayload",
+    "ClaudeWebStreamChunk",
+    "generateMessageUUIDs",
+    "transformOpenAiTools",
+    "getDefaultPersonalizedStyle",
+    "wantsExtendedThinking",
+    "resolveClaudeWebReasoningEffort",
+    "transformToClaude",
+    "transformFromClaude"
+   ],
+   "statefulness": "stateless"
+  },
+  "claude-web/transport.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "claude-web: provider transport selection and dispatch.",
+   "public_exports": [
+    "ClaudeWebDirectDeps",
+    "isClaudeWebChallenge",
+    "sendClaudeWebDirect"
+   ],
+   "statefulness": "stateless"
+  },
+  "codebuddy/shared.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codebuddy: shared helper.",
+   "public_exports": [
+    "SENSITIVE_CONTENT_REJECTION",
+    "LARGE_TOOL_METADATA_BYTES",
+    "NEUTRAL_PROMPT",
+    "AGENT_PATTERN",
+    "SYSTEM_PROMPT_MAX_LEN_ENV",
+    "SystemPromptRule",
+    "resolveSystemPromptMaxLen",
+    "classifySystemPrompt",
+    "neutralizeKeptSystemPrompts",
+    "responseFromResult",
+    "credentialsFromResult",
+    "compactToolDescriptions",
+    "isSensitiveContentRejection",
+    "flattenContent",
+    "CodeBuddyBaseExecutor"
+   ],
+   "statefulness": "stateless"
+  },
+  "codebuddy/sseNormalize.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codebuddy: sseNormalize helper.",
+   "public_exports": [
+    "normalizeChatChunk",
+    "createSseNormalizeTransform",
+    "normalizeCodeBuddyResult"
+   ],
+   "statefulness": "stateless"
+  },
+  "codebuddy-intl/body.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codebuddy-intl: provider request-body normalization.",
+   "public_exports": [
+    "HARNESS_METADATA_KEY",
+    "HarnessMetadata",
+    "ApplyCliBodyOptions",
+    "buildHarnessMetadata",
+    "applyCliBody",
+    "readHarnessMetadata"
+   ],
+   "statefulness": "stateless"
+  },
+  "codebuddy-intl/catalog.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codebuddy-intl: provider model/catalog retrieval.",
+   "public_exports": [
+    "CodeBuddyCatalogModel",
+    "MergeResult",
+    "parseCodeBuddyConfig",
+    "mergeCatalogWithCurated"
+   ],
+   "statefulness": "stateless"
+  },
+  "codebuddy-intl/context.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codebuddy-intl: provider turn context propagation.",
+   "public_exports": [
+    "AgentType",
+    "AgentPurpose",
+    "PurposePolicy",
+    "PURPOSE_POLICY",
+    "CodeBuddyRootContext",
+    "CodeBuddyOperationContext",
+    "createUuidv7",
+    "hexId",
+    "createRootContext",
+    "OperationOptions",
+    "createOperationContext",
+    "deriveRetryContext",
+    "buildCorrelationHeaders",
+    "buildBaggage",
+    "buildTraceparent",
+    "buildB3"
+   ],
+   "statefulness": "stateless"
+  },
+  "codebuddy-intl/telemetry.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codebuddy-intl: provider telemetry collection.",
+   "public_exports": [
+    "REPORT_EVENT_SEQUENCE",
+    "ReportEventName",
+    "NormalizedUsage",
+    "ReportEvent",
+    "ReportBatch",
+    "ReportCacheMetrics",
+    "mapReportCacheMetrics",
+    "TelemetrySessionOptions",
+    "CodeBuddyTelemetrySession"
+   ],
+   "statefulness": "stateless"
+  },
+  "codex/appServerClient.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codex: provider app-server client transport.",
+   "public_exports": [
+    "CodexWreqWebSocket",
+    "CodexAppServerWebsocketFn",
+    "CodexAppServerClientOptions",
+    "CodexAppServerToolCallHandler",
+    "CodexAppServerClient"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "codex/appServerEvents.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codex: provider app-server event handling.",
+   "public_exports": [
+    "CODEX_APPSERVER_METHODS",
+    "CODEX_APPSERVER_TOOL_CALL_METHOD",
+    "DynamicToolCallLike",
+    "dynamicToolWireName",
+    "translateToolCall",
+    "mapUsage",
+    "translateNotification"
+   ],
+   "statefulness": "stateless"
+  },
+  "codex/quota.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codex: provider quota parsing and policy.",
+   "public_exports": [
+    "CodexQuotaSnapshot",
+    "parseCodexQuotaHeaders",
+    "getCodexResetTime",
+    "getCodexDualWindowCooldownMs"
+   ],
+   "statefulness": "stateless"
+  },
+  "codex/requestCopy.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codex: safe provider request cloning.",
+   "public_exports": [
+    "copyCodexRequestForMutation"
+   ],
+   "statefulness": "stateless"
+  },
+  "codex/tools.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codex: tools helper.",
+   "public_exports": [
+    "CODEX_HOSTED_TOOL_TYPES",
+    "isCodexFreePlan",
+    "stripRedundantOneOfConstEnum",
+    "normalizeCodexTools"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "codex/toolCallRepair.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "codex: provider tool-call stream repair.",
+   "public_exports": [
+    "repairMissingCodexToolCallOutputs"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "commandCode/responsesProjection.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "commandCode: Responses-to-Chat request projection.",
+   "public_exports": [
+    "isResponsesShapedBody",
+    "projectResponsesForCli"
+   ],
+   "statefulness": "stateless"
+  },
+  "commandCode/sessionId.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "commandCode: sessionId helper.",
+   "public_exports": [
+    "CommandCodeSessionInput",
+    "isCommandCodeThreadId",
+    "commandCodeSessionId"
+   ],
+   "statefulness": "stateless"
+  },
+  "cursor/composer.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "cursor: provider conversation and tool payload composition.",
+   "public_exports": [
+    "isComposerModel",
+    "visibleComposerContentFromThinking",
+    "composerReasoningRemainder"
+   ],
+   "statefulness": "stateless"
+  },
+  "cursor/streamDriver.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "cursor: provider stream lifecycle driver.",
+   "public_exports": [
+    "connectEndStreamError",
+    "driveCursorH2"
+   ],
+   "statefulness": "stateless"
+  },
+  "cursor/agentEndpoint.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "cursor: provider agent endpoint resolution.",
+   "public_exports": [
+    "CursorServerConfigError",
+    "resolveCursorAgentUrl"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "deepseek-web/image-upload.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "deepseek-web: provider image upload handling.",
+   "public_exports": [
+    "DeepSeekImageError",
+    "ImageUploadOptions",
+    "resolveDeepSeekImages",
+    "uploadDeepSeekImages"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "deepseek-web/pow.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "deepseek-web: proof-of-work request challenge handling.",
+   "public_exports": [
+    "PowChallenge",
+    "requestDeepSeekPowChallenge"
+   ],
+   "statefulness": "stateless"
+  },
+  "deepseek-web/stream-format.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "deepseek-web: provider stream-format conversion.",
+   "public_exports": [
+    "isThinkingModel",
+    "isSearchModel",
+    "cleanDeepSeekToken",
+    "formatStreamContent",
+    "DeepSeekSearchResult",
+    "appendSearchCitations"
+   ],
+   "statefulness": "stateless"
+  },
+  "default/customHeaders.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "default: provider custom header policy.",
+   "public_exports": [
+    "applyCustomHeaders",
+    "isForbiddenUpstreamHeaderName"
+   ],
+   "statefulness": "stateless"
+  },
+  "default/urlNormalizers.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "default: provider endpoint URL normalization.",
+   "public_exports": [
+    "normalizeBailianMessagesUrl",
+    "normalizeDataRobotChatUrl",
+    "normalizeAzureAiChatUrl",
+    "normalizeWatsonxChatUrl",
+    "normalizeOciChatUrl",
+    "normalizeSapChatUrl",
+    "normalizeXiaomiMimoChatUrl",
+    "normalizeOpenAIChatUrl",
+    "getOpenRouterConnectionPreset"
+   ],
+   "statefulness": "stateless"
+  },
+  "devin-agentic/serializer.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "devin-agentic: agentic protocol serialization.",
+   "public_exports": [
+    "MAX_TOOL_RESULT_CHARS",
+    "serializeAnthropicForDevin"
+   ],
+   "statefulness": "stateless"
+  },
+  "duckduckgo-web/challenge.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "duckduckgo-web: web provider anti-bot challenge handling.",
+   "public_exports": [
+    "CHALLENGE_STUBS",
+    "countHtmlElements",
+    "buildHtmlLookup",
+    "sha256Base64",
+    "DUCKDUCKGO_CHALLENGE_ORIGIN",
+    "solveDuckDuckGoChallenge",
+    "makeDuckDuckGoFeSignals"
+   ],
+   "statefulness": "stateless"
+  },
+  "gemini-web/capabilities.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "gemini-web: provider capability detection.",
+   "public_exports": [
+    "GEMINI_WEB_UNSUPPORTED_CONTROL_CODE",
+    "GeminiWebCapabilityViolation",
+    "isForcingToolChoice",
+    "requestsThinkingBudget",
+    "checkGeminiWebUnsupportedControls"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "github/autoModel.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "github: provider automatic model selection.",
+   "public_exports": [
+    "COPILOT_AUTO_MODEL_ID",
+    "COPILOT_AUTO_API_VERSION",
+    "COPILOT_AUTO_TIMEOUT_MS",
+    "COPILOT_AUTO_REFRESH_WINDOW_MS",
+    "CopilotAutoDecision",
+    "isCopilotAutoModel",
+    "extractAutoPrompt",
+    "hasAutoImageInput",
+    "parseAutoDecision",
+    "buildAutoSessionKey",
+    "CopilotAutoSessionCache",
+    "copilotAutoSessions"
+   ],
+   "statefulness": "stateless"
+  },
+  "grok-web/tool-bridge.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "grok-web: native tool-call bridging.",
+   "public_exports": [
+    "OpenAIToolCall",
+    "GrokToolRegistry",
+    "GrokFunctionToolSummary",
+    "NativeToolIntent",
+    "ToolBridgeContext",
+    "stripInjectedRuntimeReminders",
+    "extractTextContent",
+    "getLastUserText",
+    "normalizeToolArgumentObject",
+    "stableJson",
+    "toolCallKey",
+    "normalizeShellCommand",
+    "normalizePathValue",
+    "normalizeQueryValue",
+    "semanticToolKey",
+    "summarizeCompletedToolCall",
+    "getExecutedToolState",
+    "extractFirstUrl",
+    "wantsUrlFetch",
+    "forcedToolChoiceName",
+    "parseOpenAIMessages",
+    "buildGrokToolRegistry",
+    "getSchemaProperties",
+    "getSchemaRequired",
+    "formatToolArgsSummary",
+    "toolText",
+    "hasAnyProperty",
+    "isTerminalTool",
+    "isFileReadTool",
+    "isUrlFetchTool",
+    "isWebSearchTool",
+    "isContextMemoryTool",
+    "isMetaOrInfrastructureTool",
+    "baseToolOrderScore",
+    "latestUserIntentScore",
+    "orderedToolsForManifest",
+    "formatToolManifestEntry",
+    "buildClientToolManifest",
+    "buildGrokMessage",
+    "propertyType",
+    "hasValue",
+    "firstString",
+    "defaultRequiredValue",
+    "extractNumericUserParam",
+    "adaptArgumentsToDeclaredTool",
+    "normalizeArbitraryToolArguments",
+    "parseClientToolCallMarkup",
+    "hasOpenToolCallMarkup"
+   ],
+   "statefulness": "stateless"
+  },
+  "kiro/eventstream.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "kiro: provider event-stream decoding.",
+   "public_exports": [
+    "EventFrame",
+    "ByteQueue",
+    "CRC32_TABLE",
+    "TEXT_ENCODER",
+    "TEXT_DECODER",
+    "KIRO_VERIFY_FULL_CRC",
+    "crc32",
+    "parseEventFrame"
+   ],
+   "statefulness": "stateless"
+  },
+  "lmarena/stream.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "lmarena: provider stream parsing or forwarding.",
+   "public_exports": [
+    "ArenaSSEEvent",
+    "parseArenaSSE",
+    "formatArenaPrompt"
+   ],
+   "statefulness": "stateless"
+  },
+  "m365Protocol/composer.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "m365Protocol: provider conversation and tool payload composition.",
+   "public_exports": [
+    "M365_MAX_TEXT_LENGTH",
+    "M365_MAX_MESSAGES",
+    "M365ComposerOptions",
+    "M365ComposedUpdate",
+    "M365TurnComposer"
+   ],
+   "statefulness": "stateless"
+  },
+  "maxai/protocol.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "maxai: provider wire-protocol mapping.",
+   "public_exports": [
+    "MAXAI_BASE_URL",
+    "MAXAI_CHAT_PATH",
+    "MAXAI_MODELS_CONFIG_PATH",
+    "maxaiStaticHeaders",
+    "newConversationId",
+    "buildMaxaiChatBody",
+    "contentToText",
+    "extractCurrentTurnImages",
+    "assembleMaxaiContext"
+   ],
+   "statefulness": "stateless"
+  },
+  "muse-spark-web/response-parser.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "muse-spark-web: provider response decoding.",
+   "public_exports": [
+    "MetaSseFrame",
+    "ParsedMetaAiResponse",
+    "isRecord",
+    "parseMetaSseFrames",
+    "readMetaJsonPayloads",
+    "META_AI_REASONING_KEYS",
+    "META_AI_NESTED_RENDERER_KEYS",
+    "collectRendererTexts",
+    "collectReasoningTexts",
+    "extractAssistantContent",
+    "extractAssistantReasoning",
+    "extractAssistantError",
+    "classifyMetaAiError",
+    "parseMetaAiResponseText"
+   ],
+   "statefulness": "stateless"
+  },
+  "notrack-web/messages.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "notrack-web: provider message serialization.",
+   "public_exports": [
+    "renderMessageLine",
+    "messagesToInputWithTools",
+    "messagesToInput"
+   ],
+   "statefulness": "stateless"
+  },
+  "perplexity-web/protocol.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "perplexity-web: provider wire-protocol mapping.",
+   "public_exports": [
+    "PPLX_SSE_ENDPOINT",
+    "PPLX_API_VERSION",
+    "PPLX_SUPPORTED_BLOCK_USE_CASES",
+    "PPLX_STREAM_EOF_SYMBOL",
+    "pplxUserAgent",
+    "buildPplxHeaders",
+    "MODEL_MAP",
+    "THINKING_MAP",
+    "CITATION_RE",
+    "GROK_TAG_RE",
+    "GROK_SELF_RE",
+    "XML_DECL_RE",
+    "RESPONSE_TAG_RE",
+    "MULTI_NL",
+    "CODE_SPAN_RE",
+    "stripCitations",
+    "cleanResponse",
+    "PplxDiffPatch",
+    "PplxBlock",
+    "PplxWorkflowTextPayload",
+    "PplxWorkflowItem",
+    "PplxWorkflowStep",
+    "PplxWorkflowBlock",
+    "PplxUpsellInformation",
+    "PplxStreamEvent",
+    "ParsedMessages",
+    "parseOpenAIMessages",
+    "buildPplxRequestBody",
+    "buildQuery",
+    "ContentChunk",
+    "PPLX_ADVANCED_QUOTA_DEFAULT_RESET_SECONDS",
+    "isAnswerTextUsage",
+    "MarkdownAccumulator",
+    "applyMarkdownDiff",
+    "applyWorkflowDiff",
+    "applyWorkflowBlock",
+    "extractAnswerFromFinalText",
+    "longestMarkdownAnswer",
+    "PplxQuotaError",
+    "sseChunk"
+   ],
+   "statefulness": "stateless"
+  },
+  "promptql/eventTree.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "promptql: provider event-tree traversal.",
+   "public_exports": [
+    "walkStrings",
+    "extractFinalResponseMessage",
+    "isFinalAgentEvent",
+    "eventKind"
+   ],
+   "statefulness": "stateless"
+  },
+  "uc/protocol.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "uc: provider wire-protocol mapping.",
+   "public_exports": [
+    "UC_IDENTITY_STEER",
+    "UcHistoryEntry",
+    "ucContentToText",
+    "assembleUcTurn",
+    "buildPersonaFrame"
+   ],
+   "statefulness": "stateless"
+  },
+  "zai-web/stream.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "zai-web: provider stream parsing or forwarding.",
+   "public_exports": [
+    "ZaiDelta",
+    "ZaiChunkEmitter",
+    "parseZaiFrame",
+    "buildZaiStreamingBody",
+    "collectZaiNonStreaming",
+    "makeZaiChunkEmitter"
+   ],
+   "statefulness": "stateless"
+  },
+  "zcode/nativeProtocol.ts": {
+   "area": "executors-codex",
+   "shard": "executors-codex",
+   "purpose": "zcode: provider native protocol client.",
+   "public_exports": [
+    "zcodeSourceHeaders",
+    "nativeProof",
+    "fetchNativeZcode"
+   ],
+   "statefulness": "module-level-cache"
+  },
+  "open-sse/translator/helpers/geminiHelper.ts": {
+   "area": "open-sse/translator",
+   "shard": "xlate-codex",
+   "purpose": "Converts OpenAI-style content to Gemini parts and sanitizes JSON Schemas for Gemini and Antigravity.",
+   "public_exports": [
+    "GEMINI_UNSUPPORTED_SCHEMA_KEYS",
+    "UNSUPPORTED_SCHEMA_CONSTRAINTS",
+    "DEFAULT_SAFETY_SETTINGS",
+    "isGeminiFlashLiteModel",
+    "buildGeminiThinkingConfig",
+    "geminiModelRejectsThinkingConfig",
+    "convertOpenAIContentToParts",
+    "extractTextContent",
+    "tryParseJSON",
+    "generateRequestId",
+    "generateSessionId",
+    "GEMINI_PLACEHOLDER_KEY",
+    "GEMINI_PLACEHOLDER_SCHEMA",
+    "cleanJSONSchemaForAntigravity"
+   ],
+   "statefulness": "module-level"
+  },
+  "open-sse/lib//upstream/open-sse/translator/bootstrap.ts": {
+   "area": "open-sse/lib",
+   "shard": "lib",
+   "purpose": "Explicit bootstrap module that initializes the translator registry by importing all request/response adapter modules for their registration side effects.",
+   "public_exports": [
+    "bootstrapTranslatorRegistry(): void"
+   ],
+   "statefulness": "Stateless itself; mutates/initializes global translator registry state on import."
+  },
+  "open-sse/lib//upstream/open-sse/translator/formats.ts": {
+   "area": "open-sse/lib",
+   "shard": "lib",
+   "purpose": "Canonical format identifier constants used across translator adapters (OpenAI, Responses, Claude, Gemini, CLOVA, Codex, Antigravity, Kiro, Cursor).",
+   "public_exports": [
+    "FORMATS: { OPENAI, OPENAI_RESPONSES, OPENAI_RESPONSE, CLAUDE, GEMINI, CLOVA, CODEX, ANTIGRAVITY, KIRO, CURSOR }"
+   ],
+   "statefulness": "Fully stateless, immutable constant map (not frozen)."
+  },
+  "open-sse/lib//upstream/open-sse/translator/helpers/geminiHelper.ts": {
+   "area": "open-sse/lib",
+   "shard": "lib",
+   "purpose": "Gemini/Antigravity translation helpers: OpenAI content-to-Gemini parts conversion, thinkingConfig/safety defaults, and a multi-phase JSON Schema sanitizer that adapts OpenAI/Claude/MCP tool schemas to Gemini's protobuf Schema subset.",
+   "public_exports": [
+    "GEMINI_UNSUPPORTED_SCHEMA_KEYS: Set<string>",
+    "UNSUPPORTED_SCHEMA_CONSTRAINTS: string[]",
+    "DEFAULT_SAFETY_SETTINGS: {category, threshold}[]",
+    "isGeminiFlashLiteModel(model: unknown): boolean",
+    "buildGeminiThinkingConfig(model, thinkingBudget, includeThoughts)",
+    "geminiModelRejectsThinkingConfig(model: unknown): boolean",
+    "convertOpenAIContentToParts(content: unknown): JsonRecord[]",
+    "extractTextContent(content: unknown): string",
+    "tryParseJSON(str: unknown): unknown",
+    "generateRequestId(): string",
+    "generateSessionId(): string",
+    "GEMINI_PLACEHOLDER_KEY: \"reason\"",
+    "GEMINI_PLACEHOLDER_SCHEMA: Readonly<{type,description}>",
+    "cleanJSONSchemaForAntigravity(schema, options?): unknown"
+   ],
+   "statefulness": "Stateless/pure transformation functions; no mutable module globals. All schema work happens on cloned inputs (cloneSchemaValue); shared budget state is passed in by callers via SchemaBudget."
+  },
+  "open-sse/mcp-server//upstream/open-sse/translator/bootstrap.ts": {
+   "area": "open-sse/mcp-server",
+   "shard": "mcp",
+   "purpose": "Side-effect-only bootstrap module that imports all translator adapters (10 request + 10 response modules) so each self-registers, plus one no-op exported entry point.",
+   "public_exports": [
+    "bootstrapTranslatorRegistry"
+   ],
+   "statefulness": "Stateless module; mutation happens indirectly via imported modules' self-registration"
+  },
+  "open-sse/mcp-server//upstream/open-sse/translator/formats.ts": {
+   "area": "open-sse/mcp-server",
+   "shard": "mcp",
+   "purpose": "Single source of truth for translator format identifier string constants.",
+   "public_exports": [
+    "FORMATS"
+   ],
+   "statefulness": "Stateless; frozen-in-practice constant object (not Object.freeze'd)"
+  },
+  "open-sse/mcp-server//upstream/open-sse/translator/helpers/geminiHelper.ts": {
+   "area": "open-sse/mcp-server",
+   "shard": "mcp",
+   "purpose": "Gemini helper layer: OpenAI->Gemini content-part conversion, ID generation, thinking/safety config builders, and the multi-phase JSON Schema cleaner that rewrites arbitrary/MCP tool and response schemas into the Gemini/Antigravity proto subset.",
+   "public_exports": [
+    "GEMINI_UNSUPPORTED_SCHEMA_KEYS",
+    "UNSUPPORTED_SCHEMA_CONSTRAINTS",
+    "DEFAULT_SAFETY_SETTINGS",
+    "isGeminiFlashLiteModel",
+    "buildGeminiThinkingConfig",
+    "geminiModelRejectsThinkingConfig",
+    "convertOpenAIContentToParts",
+    "extractTextContent",
+    "tryParseJSON",
+    "generateRequestId",
+    "generateSessionId",
+    "GEMINI_PLACEHOLDER_KEY",
+    "GEMINI_PLACEHOLDER_SCHEMA",
+    "cleanJSONSchemaForAntigravity"
+   ],
+   "statefulness": "Stateless; all behavior is pure functions over module-level constant sets/tables (no caches or mutable module state)"
+  },
+  "open-sse/utils//upstream/open-sse/translator/formats.ts": {
+   "area": "open-sse/utils",
+   "shard": "utils",
+   "purpose": "Central registry of protocol/format identifier constants used to key translator adapters and route requests between wire formats.",
+   "public_exports": [
+    "FORMATS"
+   ],
+   "statefulness": "stateless; immutable-ish constant object (not frozen)"
+  },
+  "open-sse/utils//upstream/open-sse/translator/bootstrap.ts": {
+   "area": "open-sse/utils",
+   "shard": "utils",
+   "purpose": "Explicit bootstrap module that initializes the translator registry by importing every request/ and response/ adapter module for their side-effect self-registration.",
+   "public_exports": [
+    "bootstrapTranslatorRegistry"
+   ],
+   "statefulness": "stateful indirectly; module import mutates a shared registry (idempotent single registration)"
+  },
+  "open-sse/utils//upstream/open-sse/translator/helpers/geminiHelper.ts": {
+   "area": "open-sse/utils",
+   "shard": "utils",
+   "purpose": "Gemini/Antigravity translation helper: converts OpenAI content blocks into Gemini parts, builds Gemini thinking/safety configs, and normalizes arbitrary JSON Schema into the Gemini Schema-proto subset (the core 'clean schema' pipeline).",
+   "public_exports": [
+    "GEMINI_UNSUPPORTED_SCHEMA_KEYS",
+    "UNSUPPORTED_SCHEMA_CONSTRAINTS",
+    "DEFAULT_SAFETY_SETTINGS",
+    "isGeminiFlashLiteModel",
+    "buildGeminiThinkingConfig",
+    "geminiModelRejectsThinkingConfig",
+    "convertOpenAIContentToParts",
+    "extractTextContent",
+    "tryParseJSON",
+    "generateRequestId",
+    "generateSessionId",
+    "GEMINI_PLACEHOLDER_KEY",
+    "GEMINI_PLACEHOLDER_SCHEMA",
+    "cleanJSONSchemaForAntigravity"
+   ],
+   "statefulness": "stateless per call; deterministic except the two ID generators. Module-level constants (sets, patterns, defaults) are shared read-only."
+  }
+ }
+}

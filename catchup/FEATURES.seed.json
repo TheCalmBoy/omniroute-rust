@@ -1,0 +1,2362 @@
+[
+  {
+    "area": "providers",
+    "item": "aihorde",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=no-auth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the anonymous endpoint/transport and provider-specific probe. [auth mode: no-auth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "blackbox-web",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=web-cookie, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing web-session credential handling, cookie transport, and provider-specific probe. [auth mode: web-cookie]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "chatgpt-web",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=web-cookie, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing web-session credential handling, cookie transport, and provider-specific probe. [auth mode: web-cookie]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "cline",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "clinepass",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "codebuddy-cn",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "codebuddy-intl",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "copilot-m365-web",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=web-cookie, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing web-session credential handling, cookie transport, and provider-specific probe. [auth mode: web-cookie]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "copilot-web",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=web-cookie, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing web-session credential handling, cookie transport, and provider-specific probe. [auth mode: web-cookie]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "cursor",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "deepseek-web",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=web-cookie, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing web-session credential handling, cookie transport, and provider-specific probe. [auth mode: web-cookie]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "freebuff",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "grok-web",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=web-cookie, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing web-session credential handling, cookie transport, and provider-specific probe. [auth mode: web-cookie]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "huggingchat",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=web-cookie, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing web-session credential handling, cookie transport, and provider-specific probe. [auth mode: web-cookie]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "inner-ai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=web-cookie, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing web-session credential handling, cookie transport, and provider-specific probe. [auth mode: web-cookie]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "kilocode",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "kimi-coding",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "megabrain",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "muse-code",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "muse-spark-web",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=web-cookie, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing web-session credential handling, cookie transport, and provider-specific probe. [auth mode: web-cookie]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "perplexity-web",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=web-cookie, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing web-session credential handling, cookie transport, and provider-specific probe. [auth mode: web-cookie]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "qoder",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "renderhour",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "trae",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "veoaifree-web",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=no-auth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the anonymous endpoint/transport and provider-specific probe. [auth mode: no-auth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "xai-oauth",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "xao",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "zed",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=oauth, category=Cloud agent / web-session providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider OAuth sign-in/token flow and its provider-specific execution/probe behavior. [auth mode: oauth]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "anyapi",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "atlascloud",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "auriko",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "beatapi",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "chat-oripe",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "chatanywhere",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "cherryin",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "cloudcode-one",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "demonroute",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "dxnt",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "electronhub",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "empower",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "eurouter",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "fastrouter",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "fenayai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "freeinference",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "getgoapi",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "gizmo",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "helixmind",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "helyxai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "jembatanai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "kiosapi",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "laozhang",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "literouter",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "llm-kiwi",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "llmgateway",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "logfare",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "lucidity",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "lyceum",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "meldport",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "mixlayer",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "mnn-ai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "naga-ai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "neosantara",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "onomeo",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "opper",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "piapi",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "plugsky",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "poe",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "poixe-ai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "septor",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "shengsuanyun",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "speka",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "thebai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "tokenharbor",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "tokenmarket",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "tokenreply",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "unifically",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "xkiro",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "y-api",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "zerolimitai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "zylo-api",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Aggregator / hosted API-key providers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "auggie",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "docker-model-runner",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "lemonade",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "llama-cpp",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "llamafile",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "lm-studio",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "mlx-gemma",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "mlx-qwen",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "ollama-local",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "oobabooga",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "opencode-server",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "triton",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "vllm",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "xinference",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "zcode",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=local, category=Local runtimes)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the local runtime or CLI endpoint/transport integration. [auth mode: local]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "azure-ai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Cloud hyperscalers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "azure-openai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Cloud hyperscalers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "bedrock",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Cloud hyperscalers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "clarifai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Cloud hyperscalers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "datarobot",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Cloud hyperscalers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "oci",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Cloud hyperscalers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "sap",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Cloud hyperscalers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "vertex",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Cloud hyperscalers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "vertex-partner",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Cloud hyperscalers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "watsonx",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Cloud hyperscalers)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "med"
+  },
+  {
+    "area": "providers",
+    "item": "azure",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "black-forest-labs",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "deapi",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "deepai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "fal-ai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "firecrawl",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "freepik",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "google-pse-search",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "haiper",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "jina-ai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "kimi-coding-apikey",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "magnific",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "nanobanana",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "pollinations",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "recraft",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "replicate",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "runwayml",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "searxng-search",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "segmind",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "stability-ai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "topaz",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "voyage-ai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "missing",
+    "notes": "No fork ID/alias; missing the provider endpoint, auth/header mapping, model metadata, and validation probe. [auth mode: apikey]",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "xai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Other API-key providers with gaps)",
+    "fork_status": "partial",
+    "notes": "Fork has only the API-key xai entry; upstream also exposes a distinct OAuth account/refresh flow. Evidence: src/registry.rs (fork); upstream src/shared/constants/providers/oauth.ts and src/shared/constants/providers/apikey/frontier-labs.ts. [auth mode: apikey]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "agentrouter",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "agnes",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "aimlapi",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "alibaba-cn",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "anthropic-compatible-",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "anthropic-compatible-cc-",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "chutes",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "command-code",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "dahl",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "partial",
+    "notes": "Fork exposes only its required Bearer-key endpoint; upstream also supports a free generated-token tier without signup. Evidence: src/registry.rs (fork); upstream src/shared/constants/providers.ts (FREE_APIKEY_PROVIDER_IDS) and src/shared/constants/providers/apikey/gateways.ts. [auth mode: apikey]",
+    "priority": "high"
+  },
+  {
+    "area": "providers",
+    "item": "databricks",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "freetheai",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "g4f-gemini",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "g4f-groq",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "g4f-nvidia",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "g4f-ollama",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "g4f-pollinations",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "gitlawb",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "gitlawb-gmi",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "heroku",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "kilo-gateway",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "leonardo",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "minimax",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "modal",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "naga-ac",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "novita",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "openai-compatible-",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "openrouter",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "snowflake",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "synthetic",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "tabitoken",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "together",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "providers",
+    "item": "vercel-ai-gateway",
+    "upstream_evidence": "upstream src/shared/constants/providers.ts (auth=apikey, category=Providers at parity)",
+    "fork_status": "parity",
+    "notes": "\u2014",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/tools",
+    "upstream_evidence": "upstream src/app/api/tools/**/route.ts (35 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 35 route file(s); no fork equivalent path",
+    "priority": "high"
+  },
+  {
+    "area": "routes",
+    "item": "api/cli-tools",
+    "upstream_evidence": "upstream src/app/api/cli-tools/**/route.ts (33 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 33 route file(s); no fork equivalent path",
+    "priority": "high"
+  },
+  {
+    "area": "routes",
+    "item": "api/oauth",
+    "upstream_evidence": "upstream src/app/api/oauth/**/route.ts (19 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 19 route file(s); no fork equivalent path",
+    "priority": "high"
+  },
+  {
+    "area": "routes",
+    "item": "api/radar",
+    "upstream_evidence": "upstream src/app/api/radar/**/route.ts (18 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 18 route file(s); no fork equivalent path",
+    "priority": "high"
+  },
+  {
+    "area": "routes",
+    "item": "api/context",
+    "upstream_evidence": "upstream src/app/api/context/**/route.ts (14 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 14 route file(s); no fork equivalent path",
+    "priority": "high"
+  },
+  {
+    "area": "routes",
+    "item": "api/gamification",
+    "upstream_evidence": "upstream src/app/api/gamification/**/route.ts (14 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 14 route file(s); no fork equivalent path",
+    "priority": "high"
+  },
+  {
+    "area": "routes",
+    "item": "api/skills",
+    "upstream_evidence": "upstream src/app/api/skills/**/route.ts (11 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 11 route file(s); no fork equivalent path",
+    "priority": "high"
+  },
+  {
+    "area": "routes",
+    "item": "api/memory",
+    "upstream_evidence": "upstream src/app/api/memory/**/route.ts (9 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 9 route file(s); no fork equivalent path",
+    "priority": "high"
+  },
+  {
+    "area": "routes",
+    "item": "api/tunnels",
+    "upstream_evidence": "upstream src/app/api/tunnels/**/route.ts (9 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 9 route file(s); no fork equivalent path",
+    "priority": "high"
+  },
+  {
+    "area": "routes",
+    "item": "api/plugins",
+    "upstream_evidence": "upstream src/app/api/plugins/**/route.ts (8 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 8 route file(s); no fork equivalent path",
+    "priority": "high"
+  },
+  {
+    "area": "routes",
+    "item": "api/mcp",
+    "upstream_evidence": "upstream src/app/api/mcp/**/route.ts (7 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 7 route file(s); no fork equivalent path",
+    "priority": "high"
+  },
+  {
+    "area": "routes",
+    "item": "api/log-export",
+    "upstream_evidence": "upstream src/app/api/log-export/**/route.ts (6 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 6 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/version-manager",
+    "upstream_evidence": "upstream src/app/api/version-manager/**/route.ts (6 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 6 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/a2a",
+    "upstream_evidence": "upstream src/app/api/a2a/**/route.ts (5 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 5 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/agent-skills",
+    "upstream_evidence": "upstream src/app/api/agent-skills/**/route.ts (5 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 5 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/conductor",
+    "upstream_evidence": "upstream src/app/api/conductor/**/route.ts (5 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 5 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/jobs",
+    "upstream_evidence": "upstream src/app/api/jobs/**/route.ts (5 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 5 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/launch",
+    "upstream_evidence": "upstream src/app/api/launch/**/route.ts (5 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 5 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/pricing",
+    "upstream_evidence": "upstream src/app/api/pricing/**/route.ts (5 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 5 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/resilience",
+    "upstream_evidence": "upstream src/app/api/resilience/**/route.ts (5 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 5 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/translator",
+    "upstream_evidence": "upstream src/app/api/translator/**/route.ts (5 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 5 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/webhooks",
+    "upstream_evidence": "upstream src/app/api/webhooks/**/route.ts (5 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 5 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/cli",
+    "upstream_evidence": "upstream src/app/api/cli/**/route.ts (4 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 4 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/cloud",
+    "upstream_evidence": "upstream src/app/api/cloud/**/route.ts (4 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 4 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/db-backups",
+    "upstream_evidence": "upstream src/app/api/db-backups/**/route.ts (4 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 4 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/discovery",
+    "upstream_evidence": "upstream src/app/api/discovery/**/route.ts (4 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 4 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/evals",
+    "upstream_evidence": "upstream src/app/api/evals/**/route.ts (4 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 4 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/modality-bridge",
+    "upstream_evidence": "upstream src/app/api/modality-bridge/**/route.ts (4 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 4 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/playground",
+    "upstream_evidence": "upstream src/app/api/playground/**/route.ts (4 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 4 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/teams",
+    "upstream_evidence": "upstream src/app/api/teams/**/route.ts (4 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 4 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/conversations",
+    "upstream_evidence": "upstream src/app/api/conversations/**/route.ts (3 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 3 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/headroom",
+    "upstream_evidence": "upstream src/app/api/headroom/**/route.ts (3 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 3 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/local",
+    "upstream_evidence": "upstream src/app/api/local/**/route.ts (3 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 3 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/monitoring",
+    "upstream_evidence": "upstream src/app/api/monitoring/**/route.ts (3 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 3 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/provider-nodes",
+    "upstream_evidence": "upstream src/app/api/provider-nodes/**/route.ts (3 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 3 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": "api/v0",
+    "upstream_evidence": "upstream src/app/api/v0/**/route.ts (3 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 3 route file(s); no fork equivalent path",
+    "priority": "med"
+  },
+  {
+    "area": "routes",
+    "item": ".well-known",
+    "upstream_evidence": "upstream src/app/.well-known/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/chaos",
+    "upstream_evidence": "upstream src/app/api/chaos/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/docs",
+    "upstream_evidence": "upstream src/app/api/docs/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/guardrails",
+    "upstream_evidence": "upstream src/app/api/guardrails/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/intelligence",
+    "upstream_evidence": "upstream src/app/api/intelligence/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/key-templates",
+    "upstream_evidence": "upstream src/app/api/key-templates/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/middleware",
+    "upstream_evidence": "upstream src/app/api/middleware/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/model-combo-mappings",
+    "upstream_evidence": "upstream src/app/api/model-combo-mappings/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/omniroute",
+    "upstream_evidence": "upstream src/app/api/omniroute/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/openapi",
+    "upstream_evidence": "upstream src/app/api/openapi/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/provider-models",
+    "upstream_evidence": "upstream src/app/api/provider-models/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/relay",
+    "upstream_evidence": "upstream src/app/api/relay/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/search",
+    "upstream_evidence": "upstream src/app/api/search/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/session-pools",
+    "upstream_evidence": "upstream src/app/api/session-pools/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/v1beta",
+    "upstream_evidence": "upstream src/app/api/v1beta/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/vnc-session",
+    "upstream_evidence": "upstream src/app/api/vnc-session/**/route.ts (2 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 2 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "(dashboard)",
+    "upstream_evidence": "upstream src/app/(dashboard)/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "a2a",
+    "upstream_evidence": "upstream src/app/a2a/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/[...omnirouteApiCatchAll]",
+    "upstream_evidence": "upstream src/app/api/[...omnirouteApiCatchAll]/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/acp",
+    "upstream_evidence": "upstream src/app/api/acp/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/assess",
+    "upstream_evidence": "upstream src/app/api/assess/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/codex",
+    "upstream_evidence": "upstream src/app/api/codex/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/compliance",
+    "upstream_evidence": "upstream src/app/api/compliance/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/copilot",
+    "upstream_evidence": "upstream src/app/api/copilot/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/cursor-cli",
+    "upstream_evidence": "upstream src/app/api/cursor-cli/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/dahl",
+    "upstream_evidence": "upstream src/app/api/dahl/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/db",
+    "upstream_evidence": "upstream src/app/api/db/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/fallback",
+    "upstream_evidence": "upstream src/app/api/fallback/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/free-models",
+    "upstream_evidence": "upstream src/app/api/free-models/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/free-provider-rankings",
+    "upstream_evidence": "upstream src/app/api/free-provider-rankings/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/github-skills",
+    "upstream_evidence": "upstream src/app/api/github-skills/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/init",
+    "upstream_evidence": "upstream src/app/api/init/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/internal",
+    "upstream_evidence": "upstream src/app/api/internal/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/issue-agent",
+    "upstream_evidence": "upstream src/app/api/issue-agent/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/model-capability-overrides",
+    "upstream_evidence": "upstream src/app/api/model-capability-overrides/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/network",
+    "upstream_evidence": "upstream src/app/api/network/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/policies",
+    "upstream_evidence": "upstream src/app/api/policies/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/provider-metrics",
+    "upstream_evidence": "upstream src/app/api/provider-metrics/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/provider-stats",
+    "upstream_evidence": "upstream src/app/api/provider-stats/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/proxy-fallback",
+    "upstream_evidence": "upstream src/app/api/proxy-fallback/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/rate-limit",
+    "upstream_evidence": "upstream src/app/api/rate-limit/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/rate-limits",
+    "upstream_evidence": "upstream src/app/api/rate-limits/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/sessions",
+    "upstream_evidence": "upstream src/app/api/sessions/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/shutdown",
+    "upstream_evidence": "upstream src/app/api/shutdown/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/storage",
+    "upstream_evidence": "upstream src/app/api/storage/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/synced-available-models",
+    "upstream_evidence": "upstream src/app/api/synced-available-models/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/tags",
+    "upstream_evidence": "upstream src/app/api/tags/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/telegram",
+    "upstream_evidence": "upstream src/app/api/telegram/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/telemetry",
+    "upstream_evidence": "upstream src/app/api/telemetry/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/token-health",
+    "upstream_evidence": "upstream src/app/api/token-health/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "api/upstream-proxy",
+    "upstream_evidence": "upstream src/app/api/upstream-proxy/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "authorize",
+    "upstream_evidence": "upstream src/app/authorize/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "docs",
+    "upstream_evidence": "upstream src/app/docs/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "routes",
+    "item": "metrics",
+    "upstream_evidence": "upstream src/app/metrics/**/route.ts (1 route file(s)); fork src/server/mod.rs has no matching route",
+    "fork_status": "missing",
+    "notes": "upstream family with 1 route file(s); no fork equivalent path",
+    "priority": "low"
+  },
+  {
+    "area": "executors",
+    "item": "base-executor guards (SSRF/WAF-retry/cycle)",
+    "upstream_evidence": "open-sse/handlers/chatCore/executorHelpers.ts, executorClientHeaders.ts, executorProxy.ts",
+    "fork_status": "partial",
+    "notes": "fork build_upstream_request covers url+headers+retry; lacks SSRF/WAF-retry guards",
+    "priority": "high"
+  },
+  {
+    "area": "executors",
+    "item": "chatgpt-web executor adapter",
+    "upstream_evidence": "open-sse/utils/chatgptWebExecutorAdapter.ts",
+    "fork_status": "missing",
+    "notes": "web-session transport adapter",
+    "priority": "med"
+  },
+  {
+    "area": "executors",
+    "item": "session-pool web executor wrapper",
+    "upstream_evidence": "open-sse/services/sessionPool/webExecutorWrapper.ts",
+    "fork_status": "missing",
+    "notes": "fork has account round-robin, no web-session pool",
+    "priority": "med"
+  },
+  {
+    "area": "executors",
+    "item": "chaos executor",
+    "upstream_evidence": "src/lib/chaos/chaosExecutor.ts",
+    "fork_status": "missing",
+    "notes": "fault-injection testing surface",
+    "priority": "med"
+  },
+  {
+    "area": "executors",
+    "item": "skills executor",
+    "upstream_evidence": "src/lib/skills/executor.ts",
+    "fork_status": "missing",
+    "notes": "no skills subsystem",
+    "priority": "med"
+  },
+  {
+    "area": "executors",
+    "item": "m365 executor output",
+    "upstream_evidence": "open-sse/executors/m365ExecutorOutput.ts",
+    "fork_status": "missing",
+    "notes": "copilot-m365 web transport",
+    "priority": "med"
+  },
+  {
+    "area": "executors",
+    "item": "compression eval model client",
+    "upstream_evidence": "open-sse/services/compression/eval/executorModelClient.ts",
+    "fork_status": "missing",
+    "notes": "fork compresses but has no eval-client",
+    "priority": "med"
+  },
+  {
+    "area": "translators",
+    "item": "openai<->claude helpers (deferred tools, web-search, output formats)",
+    "upstream_evidence": "open-sse/translator/helpers/claude*.ts (35 files)",
+    "fork_status": "partial",
+    "notes": "fork openai_claude.rs covers core; lacks deferred tools, server web-search, output-format variants",
+    "priority": "high"
+  },
+  {
+    "area": "translators",
+    "item": "openai<->gemini helpers (fn-param coercion, tool-id, sanitizer)",
+    "upstream_evidence": "open-sse/translator/helpers/gemini*.ts (29 files)",
+    "fork_status": "partial",
+    "notes": "fork gemini.rs covers core; lacks coercion/sanitizer/trailing-model-turn",
+    "priority": "high"
+  },
+  {
+    "area": "translators",
+    "item": "post-translation compression",
+    "upstream_evidence": "open-sse/handlers/chatCore/postTranslationCompression.ts",
+    "fork_status": "missing",
+    "notes": "fork compresses inbound pre-dispatch only",
+    "priority": "med"
+  },
+  {
+    "area": "translators",
+    "item": "deepseek web tool binding",
+    "upstream_evidence": "open-sse/translator/deepseekWebTools.ts, deepseekWebToolBinding.ts",
+    "fork_status": "missing",
+    "notes": "fork has deepseek provider, no web tool-binding translator",
+    "priority": "med"
+  },
+  {
+    "area": "translators",
+    "item": "maxTokens / schema coercion helpers",
+    "upstream_evidence": "open-sse/translator/helpers/maxTokensHelper.ts, schemaCoercion",
+    "fork_status": "missing",
+    "notes": "no reusable helper layer; inlined in chat_core.rs",
+    "priority": "med"
+  },
+  {
+    "area": "translators",
+    "item": "image/video part translation",
+    "upstream_evidence": "tests translator-ai-sdk-image-parts, translator-poe-image-only-user-turn",
+    "fork_status": "missing",
+    "notes": "fork passes image/video through",
+    "priority": "med"
+  },
+  {
+    "area": "translators",
+    "item": "audio translation",
+    "upstream_evidence": "open-sse/handlers/audioTranslation.ts",
+    "fork_status": "partial",
+    "notes": "fork /v1/audio/translations is passthrough",
+    "priority": "high"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: proxy/egress (40 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. AGENTBRIDGE_UPSTREAM_CA_CERT, CLIPROXYAPI_CONFIG_DIR, CLIPROXYAPI_HOST, CLIPROXYAPI_MANAGEMENT_KEY, CLIPROXYAPI_PORT, EMBED_WS_PROXY_HOST",
+    "fork_status": "missing",
+    "notes": "40 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "med"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: auth/credentials (52 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. AGY_TOKEN_FILE, ALLOW_API_KEY_REVEAL, API_KEY_SECRET, BIFROST_API_KEY, CLI_TOKEN, CONDUCTOR_HUB_TOKEN",
+    "fork_status": "missing",
+    "notes": "52 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "high"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: network/host (52 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. ANTHROPIC_API_URL, API_HOST, API_PORT, BASE_URL, BIFROST_BASE_URL, BIFROST_PORT",
+    "fork_status": "missing",
+    "notes": "52 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "low"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: other/config (169 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. APPDATA, BIFROST_TIMEOUT_MS, CHATGPT_WEB_CODEX_CONNECTOR_NAME, CHATGPT_WEB_CODEX_RUNTIME_KEY, CHATGPT_WEB_CODEX_TUNNEL_ID, CLAUDE_CODE_REDIRECT_URI",
+    "fork_status": "missing",
+    "notes": "169 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "low"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: observability (32 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. APP_LOG_FILE_PATH, APP_LOG_FORMAT, APP_LOG_LEVEL, APP_LOG_MAX_FILES, APP_LOG_MAX_FILE_SIZE, APP_LOG_RETENTION_DAYS",
+    "fork_status": "missing",
+    "notes": "32 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "med"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: feature-flags (30 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. ARENA_ELO_SYNC_ENABLED, BIFROST_ENABLED, BIFROST_STREAMING_ENABLED, DEEP_HEALTH_CHECK_ENABLED, INPUT_SANITIZER_ENABLED, MITM_DISABLE_TLS_VERIFY",
+    "fork_status": "missing",
+    "notes": "30 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "med"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: background-jobs (12 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. ARENA_ELO_SYNC_INTERVAL, CONTEXT_WINDOW_RECONCILE_INTERVAL, MODELS_DEV_SYNC_INTERVAL, MODEL_SYNC_INTERVAL_HOURS, OMNIROUTE_BACKUP_SCHEDULE_JOB_INTERVAL_MS, OMNIROUTE_BUDGET_RESET_JOB_INTERVAL_MS",
+    "fork_status": "missing",
+    "notes": "12 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "med"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: session/web-auth (4 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. AUTH_COOKIE_SECURE, OMNIROUTE_SESSION_AFFINITY_STORE, OMNIROUTE_VNC_MAX_SESSIONS, PASSKEY_MODE_OVERRIDE",
+    "fork_status": "missing",
+    "notes": "4 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "high"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: provider-specific (4 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. AWS_DEFAULT_REGION, AWS_REGION, BG_REFRESH_GOOGLE_DELAY_MS, OPENROUTER_PROVIDER_STATS_TTL_MS",
+    "fork_status": "missing",
+    "notes": "4 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "low"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: rate-limit/quota (14 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. DEFAULT_RATE_LIMIT_PER_DAY, DISABLE_IOREG_STRATEGY, HEALTHCHECK_PER_PROVIDER_CONCURRENCY, OMNIROUTE_QUOTA_RECOVERY_MAX_PER_KEY, OMNIROUTE_WARMUP_CONCURRENCY, OMNI_MAX_CONCURRENT_CONNECTIONS",
+    "fork_status": "missing",
+    "notes": "14 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "med"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: database (13 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. DISABLE_SQLITE_AUTO_BACKUP, OMNIROUTE_DB_HEALTHCHECK_INTERVAL_MS, OMNIROUTE_DISABLE_REDIS_AUTH_CACHE, OMNIROUTE_FORCE_DB_HEALTHCHECK, OMNIROUTE_REDIS_BIND_HOST, OMNIROUTE_REDIS_CONTAINER_NAME",
+    "fork_status": "missing",
+    "notes": "13 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "high"
+  },
+  {
+    "area": "config-env-vars",
+    "item": "env category: agentic/mcp (13 upstream vars)",
+    "upstream_evidence": "upstream src/lib + src/shared env usage; e.g. OMNIROUTE_A2A_HISTORY_RETENTION_DAYS, OMNIROUTE_A2A_MEMORY_HITS, OMNIROUTE_CHAT_HEAVY_TOOL_COUNT, OMNIROUTE_ISSUE_AGENT_TIMEOUT_MS, OMNIROUTE_MCP_ENFORCE_SCOPES, OMNIROUTE_PLUGINS_DIR",
+    "fork_status": "missing",
+    "notes": "13 upstream env vars in this category not present in fork (fork has 44 env vars total)",
+    "priority": "med"
+  },
+  {
+    "area": "db-migrations",
+    "item": "initial relational core",
+    "upstream_evidence": "upstream src/lib/db/migrations/001_initial_schema.sql",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "med"
+  },
+  {
+    "area": "db-migrations",
+    "item": "request/usage durable logging",
+    "upstream_evidence": "upstream src/lib/db/migrations/006_detailed_request_logs.sql, 014_unified_log_artifacts.sql (+36 log migrations)",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "high"
+  },
+  {
+    "area": "db-migrations",
+    "item": "api-keys persistence",
+    "upstream_evidence": "upstream src/lib/db/migrations/008_registered_keys.sql (+24 key/auth migrations)",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "high"
+  },
+  {
+    "area": "db-migrations",
+    "item": "provider nodes/catalog in DB",
+    "upstream_evidence": "upstream src/lib/db/migrations/003_provider_node_custom_paths.sql (+22 provider migrations)",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "high"
+  },
+  {
+    "area": "db-migrations",
+    "item": "semantic/response cache",
+    "upstream_evidence": "upstream src/lib/db/migrations/(15 cache migrations)",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "high"
+  },
+  {
+    "area": "db-migrations",
+    "item": "model combo mappings",
+    "upstream_evidence": "upstream src/lib/db/migrations/010_model_combo_mappings.sql (+12 combo migrations)",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "high"
+  },
+  {
+    "area": "db-migrations",
+    "item": "quota snapshots/history",
+    "upstream_evidence": "upstream src/lib/db/migrations/013_quota_snapshots.sql (+13 quota migrations)",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "high"
+  },
+  {
+    "area": "db-migrations",
+    "item": "mcp/a2a tables",
+    "upstream_evidence": "upstream src/lib/db/migrations/002_mcp_a2a_tables.sql",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "med"
+  },
+  {
+    "area": "db-migrations",
+    "item": "memories",
+    "upstream_evidence": "upstream src/lib/db/migrations/015_create_memories.sql (+6 memory migrations)",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "med"
+  },
+  {
+    "area": "db-migrations",
+    "item": "webhooks",
+    "upstream_evidence": "upstream src/lib/db/migrations/011_webhooks.sql",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "med"
+  },
+  {
+    "area": "db-migrations",
+    "item": "proxy registry",
+    "upstream_evidence": "upstream src/lib/db/migrations/004_proxy_registry.sql",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "med"
+  },
+  {
+    "area": "db-migrations",
+    "item": "teams/orgs",
+    "upstream_evidence": "upstream src/lib/db/migrations/(2 team migrations)",
+    "fork_status": "missing",
+    "notes": "fork is JSON-only (no rusqlite/sqlx/sled); lacks entire relational schema (~268 migrations)",
+    "priority": "med"
+  },
+  {
+    "area": "background-jobs",
+    "item": "backup schedule job",
+    "upstream_evidence": "src/lib/jobs/backupScheduleJob.ts",
+    "fork_status": "missing",
+    "notes": "fork has 6 in-process background loops (model_catalog, opencode_free, budget, quota, provider_sync, chat pump) but no cron/job-registry",
+    "priority": "med"
+  },
+  {
+    "area": "background-jobs",
+    "item": "budget reset job",
+    "upstream_evidence": "src/lib/jobs/budgetResetJob.ts",
+    "fork_status": "missing",
+    "notes": "fork has 6 in-process background loops (model_catalog, opencode_free, budget, quota, provider_sync, chat pump) but no cron/job-registry",
+    "priority": "med"
+  },
+  {
+    "area": "background-jobs",
+    "item": "log export job",
+    "upstream_evidence": "src/lib/jobs/logExportJob.ts",
+    "fork_status": "missing",
+    "notes": "fork has 6 in-process background loops (model_catalog, opencode_free, budget, quota, provider_sync, chat pump) but no cron/job-registry",
+    "priority": "med"
+  },
+  {
+    "area": "background-jobs",
+    "item": "semantic cache prune",
+    "upstream_evidence": "src/lib/jobs/semanticCachePruneConfig.ts",
+    "fork_status": "missing",
+    "notes": "fork has 6 in-process background loops (model_catalog, opencode_free, budget, quota, provider_sync, chat pump) but no cron/job-registry",
+    "priority": "med"
+  },
+  {
+    "area": "background-jobs",
+    "item": "credential health scheduler",
+    "upstream_evidence": "src/lib/credentialHealth/scheduler.ts",
+    "fork_status": "missing",
+    "notes": "fork has 6 in-process background loops (model_catalog, opencode_free, budget, quota, provider_sync, chat pump) but no cron/job-registry",
+    "priority": "med"
+  },
+  {
+    "area": "background-jobs",
+    "item": "free-proxy-provider scheduler",
+    "upstream_evidence": "src/lib/freeProxyProviders/scheduler.ts",
+    "fork_status": "missing",
+    "notes": "fork has 6 in-process background loops (model_catalog, opencode_free, budget, quota, provider_sync, chat pump) but no cron/job-registry",
+    "priority": "med"
+  },
+  {
+    "area": "background-jobs",
+    "item": "arena-ELO sync",
+    "upstream_evidence": "ARENA_ELO_SYNC_INTERVAL env",
+    "fork_status": "missing",
+    "notes": "fork has 6 in-process background loops (model_catalog, opencode_free, budget, quota, provider_sync, chat pump) but no cron/job-registry",
+    "priority": "med"
+  }
+]

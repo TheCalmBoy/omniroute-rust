@@ -1,0 +1,26 @@
+{
+  "upstream_url": "https://github.com/cheaper-inference/omniroute",
+  "fetched_at": "2026-12-05T03:12:00+03:30",
+  "frozen": true,
+  "BASELINE": {
+    "ref": "v3.8.50",
+    "sha": "5458026c216f77a3da68ea49152dc33470cfe2cb",
+    "note": "fork tracks npm v3.8.50 (README:19); benchmark doc compares v3.8.50"
+  },
+  "STABLE": {
+    "ref": "v3.8.54-hotfix.1",
+    "sha": "68013fa76eb4cc610b635fbc5cbc8d13b4c50b4a",
+    "note": "latest real tag; NO v3.8.55 tag exists"
+  },
+  "EDGE": {
+    "ref": "release/v3.8.55",
+    "sha": "e5853e435d2c3f613ef20f7d983e14bf0c318ac8",
+    "note": "head of default branch, merged-not-tagged"
+  },
+  "EDGE_PLUS": {
+    "status": "filled",
+    "count": 0,
+    "prs": [],
+    "note": "gh pr list --search \"review:approved status:success\" --state open; empty set (0 open PRs are both review-approved AND all-checks-green)"
+  }
+}
