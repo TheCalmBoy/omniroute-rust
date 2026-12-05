@@ -402,3 +402,36 @@ to `0.9`; MSRV `1.94.0` is inside CI's `stable` (1.100.1).
 **Next action (you, <2 min):** reply **"go gap 1+2"** (translator wave, no `Cargo.toml`
 edit) or **"go sqlite"** (needs the manual `Cargo.toml`+`Cargo.lock` review first — now
 pinned to 0.9). Nothing else is blocking.
+
+---
+
+## Tick 25 (2026-12-06 01:00 +0330) — 4th-pass dispatch-readiness, 1 blocking defect fixed
+
+**Both specs are still dispatchable.** This tick ran the structural check the previous
+pass skipped: do all `src/` paths each spec cites exist, or are they the spec's own
+proposed new files?
+
+| Check | Result |
+|---|---|
+| `src/` paths cited by `wave-xlate` | 4 exist, 7 are the spec's proposed new files |
+| `src/` paths cited by `wave-sqlite` | 7 exist, 3 are the proposed spike surface (`src/db/*` + one sqlx-internal citation) |
+| Cross-spec file collision | **None** — the only shared path is `src/server/mod.rs`, which neither spec edits |
+| `fancy-regex` (xlate's one non-built-in dep) | confirmed in `Cargo.toml` (0.15) |
+| `forward_single_provider`, `request_output_tokens`, `clamp_output_tokens` | all resolve at the sites the spec names |
+
+**Fixed: wrong shutdown-hook file in `wave-sqlite` §5.** The spec told the worker to
+patch the graceful-shutdown hook "in `src/server/mod.rs` or `src/main.rs`". Neither file
+references `with_graceful_shutdown`; the hook lives in **`src/cli.rs`** (the await is at
+`:104-108`, `shutdown_signal()` is at `:118`). A worker following the old text would
+either edit the wrong file or add a duplicate shutdown hook, and the WAL checkpoint on
+clean shutdown would never run. §5 now names `src/cli.rs`, the exact insertion point
+(after `.await?`, before the `opencode_free_budget` flush, where the `AppState` is still
+owned), and the `grep -rn with_graceful_shutdown src/` verification.
+
+**Specs:** 36,012 B + 37,395 B (cap 40 KB each). `git diff --check` clean. Ahead 49 vs
+`origin/main` at start of tick (one doc commit added). No `src/`, `Cargo.toml`,
+`.github/` edit; no cargo; no push. DECISION 2 HOLD stands.
+
+**Next action (you, <2 min):** reply **"go gap 1+2"** or **"go sqlite"**. Both waves have
+now had four independent source passes and one blocking defect each; a fifth spec pass
+is churn.

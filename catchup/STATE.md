@@ -604,3 +604,46 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Specs now **35,524 B** (sqlite) + **37,395 B** (xlate), both < 40 KB cap.
 - No `src/`, `Cargo.toml`, or `.github/` edit. No cargo, no push, no fetch.
   DECISION 2 (origin push) HOLD stands. Dispatch authorization still pending.
+
+## Tick 25 (2026-12-06 01:00 +0330) — 4th-pass dispatch-readiness: shutdown-path defect fixed
+
+- **No re-audit.** Ran the next cheapest structural check: does every `src/` path
+  both specs cite either exist, or is it explicitly a *proposed* new file?
+- **Dispatch-readiness: PASS (one defect fixed).**
+  - wave-xlate cites 11 `src/` paths: 4 exist (`core/chat_core.rs`,
+    `server/chat.rs`, `server/mod.rs`, `translate/mod.rs`); the other 7
+    (`translate/helpers.rs`, `helpers_tests.rs`, `deepseek.rs`,
+    `deepseek_tests.rs`, `audio.rs`, `audio_tests.rs`,
+    `post_tx_compression.rs`) are the spec's proposed new files — consistent
+    with "fixtures/tests first" and `mod.rs` registration steps already
+    spelled out in the spec.
+  - wave-sqlite cites 10 `src/` paths: 7 exist; `src/db/pool.rs`,
+    `src/migrate/migrator.rs` (sqlx-internal citation, not a fork file), and
+    `src/db/*` layout are the proposed spike surface — also consistent.
+  - `fancy-regex = "0.15"` confirmed present in `Cargo.toml` (the only
+    dependency wave-xlate relies on beyond existing crates).
+  - `forward_single_provider` exists at `src/server/chat.rs:181`; the audio-gap
+    wire-in note at spec line 549 names it correctly.
+  - `request_output_tokens` / `clamp_output_tokens` exist at
+    `src/core/chat_core.rs:1559/:1572`; the maxTokens wire-in note names the
+    right replacement target.
+- **Found and fixed a real defect** the prior three passes missed:
+  wave-sqlite §5 told the worker to patch the graceful-shutdown hook "in
+  `src/server/mod.rs` or `src/main.rs`". Neither file references
+  `with_graceful_shutdown`; `grep -rn with_graceful_shutdown src/` returns
+  exactly one hit — **`src/cli.rs:105`**, inside `cli::serve`, with
+  `shutdown_signal()` right below it (`src/cli.rs:118`). A worker following
+  the old text would either edit the wrong file or add a duplicate shutdown
+  hook. §5 corrected to name `src/cli.rs`, the exact await-site (`:104-108`),
+  the insertion point (after `.await?`, before the `opencode_free_budget`
+  flush, where the `AppState` is still owned), and the verification grep.
+- **Cross-spec collision check:** the only `src/` path both specs touch is
+  `src/server/mod.rs`. sqlite touches it only via the (now-corrected) shutdown
+  note — still no edit after this fix, since the hook is in `cli.rs`. xlate
+  touches it only to confirm the `/v1/audio/translations` route stays a
+  `raw_passthrough_handler!` invocation. **No overlap in the files each wave
+  edits**, so the two waves remain independently dispatchable.
+- Spec sizes: **wave-sqlite 36,012 B**, **wave-xlate 37,395 B** (cap 40 KB each).
+  `git diff --check` clean. No `src/`, `Cargo.toml`, or `.github/` edit. No
+  cargo, no push, no fetch. DECISION 2 (origin push) HOLD stands.
+- **Ahead count going into this tick: 49.** One doc commit added by this tick.

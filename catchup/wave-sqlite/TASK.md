@@ -429,10 +429,16 @@ Specifically (all paths verified against this tree at `a1ea7fc`):
   `sqlite3_backup_*` API. The fork does not ship a backup script; if one
   appears in `deploy/`, update it in the same PR.
 - `omniroute stop` reads `$DATA_DIR/omniroute.pid`. On shutdown, run
-  `pool.close().await` so WAL checkpoints cleanly. Add this to the existing
-  shutdown path in `src/server/mod.rs` or `src/main.rs` — wherever the axum
-  graceful-shutdown hook lives. Do not `std::process::exit` without closing
-  the pool; it leaves the `-wal` file in a state that requires recovery.
+  `pool.close().await` so WAL checkpoints cleanly. The axum graceful-shutdown
+  hook lives in **`src/cli.rs`**, not in `src/server/mod.rs` or `src/main.rs`:
+  `cli::serve` awaits `axum::serve(...).with_graceful_shutdown(shutdown_signal())`
+  (`src/cli.rs:104-108`) and `shutdown_signal()` sits right below it
+  (`src/cli.rs:118`). Patch the `cli::serve` body *after* `.await?` returns and
+  before the `opencode_free_budget::save_disk` flush — the state it needs is the
+  same `AppState` that function already owns. Do not `std::process::exit` without
+  closing the pool; it leaves the `-wal` file in a state that requires recovery.
+  (Verified this tick: `grep -rn with_graceful_shutdown src/` returns only
+  `src/cli.rs:105`; neither `src/server/mod.rs` nor `src/main.rs` references it.)
 
 ## 6. Resource gate (from `AGENTS.md` + `catchup/RESOURCES.md`)
 
