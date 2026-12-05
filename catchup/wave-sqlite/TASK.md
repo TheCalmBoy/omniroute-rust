@@ -10,7 +10,7 @@ Target branch: `catchup/main` on `omniroute-rust`. Upstream reference: full clon
 `3a3e817aa971ae1cd31da1bd128c82badec5d1c9` (`release/v3.8.55` advanced again).
 Migrations `001`–`020` are still byte-identical, and
 `migrationRunner.ts` gained only +8 lines: a new `case "20261130222148"` guard for
-the *date-named* call-log-quota-metadata migration noted in the pin block above —
+the *date-named* call-log-quota-metadata migration noted in the pin note below —
 i.e. a migration outside `001`–`020`. The `003`/`005`/`007`/`009`/`012`/`018`/`020`
 cases this task relies on are unchanged, and `isSchemaAlreadyApplied` is still at
 `:506` (call site moved `:1300`→`:1308`). No text below changes. Do not re-pin.
