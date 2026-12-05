@@ -539,3 +539,27 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Committed as `3f4e3c4`. `wave-xlate/TASK.md` untouched this tick (clean).
 - No `src/`, `Cargo.toml`, or `.github/` edit. No cargo, no push, no fetch.
 - **Ahead count: 41** vs `origin/main`. DECISION 2 (origin push) HOLD stands.
+
+## Tick 23 addendum (2026-12-05 23:55 +0330) — corrected my own §3.3 recipe
+- Re-read sqlx-core 0.9.0 (local registry) against the §3.3 option-1 recipe I had just
+  written and found it was **wrong**. Hand-inserting rows into `_sqlx_migrations` fails at
+  boot: `run_direct` compares each stored `checksum` blob against SHA-384 of the file text
+  and returns `MigrateError::VersionMismatch` (`migrator.rs:274`, checksum fn at
+  `migration.rs:86`), and the correct blob has no public helper. `Migrator::skip` is not
+  viable either — it stamps *every* pending version up to a target (`migrator.rs:216`), so
+  it cannot express "skip exactly 7, 9, 18".
+- **Replaced option 1** with `Migrator::with_migrations(vec![...])` over a filtered `vec`
+  (`iter()`/`with_migrations` both `pub` at `migrator.rs:89/149`, `Migration: Clone`). The
+  `.sql` files stay verbatim on disk, filenames and sequence numbers preserved.
+- **Added a scope guard:** upstream's `isSchemaAlreadyApplied` also lists 003/005/020.
+  Verified those do *not* collide on a fresh DB (`001:48-57` `provider_nodes` has no
+  `chat_path`/`models_path`; `001:66-72` `combos` has neither agent fields nor `sort_order`)
+  — so a worker must filter **only** 7/9/18, or it drops real DDL.
+- **Acceptance restated** (§Definition-of-done): boot must complete with no
+  `VersionMismatch` and no `duplicate column name`, with 7/9/18 *absent* from the ledger
+  rather than stamped. Removed the now-invalid "ledger-stamped as pre-present" wording.
+- Spec now **34,279 bytes** (cap 40 KB), `git diff --check` clean.
+- Committed as `fc99866`. This class of error (a plausible fix that would have failed the
+  gate) is exactly why the specs were audited against source this wave.
+- No `src/`, `Cargo.toml`, or `.github/` edit. No cargo, no push, no fetch.
+- **Ahead count: 41** vs `origin/main`. DECISION 2 HOLD stands.

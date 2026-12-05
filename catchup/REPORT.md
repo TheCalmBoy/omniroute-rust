@@ -349,3 +349,26 @@ defects stand as reported.
 **Next action (you, <2 min):** both specs are source-verified and dispatchable.
 Reply **"go gap 1+2"** (translator wave, no `Cargo.toml` edit) or **"go sqlite"**
 (needs the APPROVED-EXCEPTION Cargo.toml review first).
+
+## Tick 23 addendum — 2026-12-05 23:55 +0330
+
+**Self-caught defect.** The fix I recommended in the tick-23 commit for the
+007/009/018 duplicate-column problem would itself have failed the gate.
+
+| Was | Why it fails | Is |
+|-----|--------------|----|
+| hand-`INSERT` 3 rows into `_sqlx_migrations` | runner SHA-384-checks stored blobs (`migrator.rs:274`); wrong blob → `VersionMismatch`; correct blob not public | `Migrator::with_migrations` over a filtered vec — files stay verbatim |
+| "skip" via `Migrator::skip` | stamps every pending version ≤ target (`:216`), not 3 | n/a |
+| filter the whole `isSchemaAlreadyApplied` set (5 versions) | 003/005/020 do not collide on fresh DB — filtering them drops real DDL | filter **only** 7/9/18 |
+
+Every sqlx symbol/line in the new recipe was read from sqlx-core **0.9.0** in the local
+registry this tick. Acceptance now reads: boot completes, no `VersionMismatch`, no
+`duplicate column name`, 7/9/18 absent from the ledger.
+
+**Verified, not assumed:** the recipe's public-API surface (`iter`, `with_migrations`,
+`Migration: Clone`) and the checksum comparison are read from the actual crate source, not
+docs or memory.
+
+**Next action (you, <2 min):** reply **"go gap 1+2"** (translator wave, no `Cargo.toml`
+edit) or **"go sqlite"** (needs the APPROVED-EXCEPTION Cargo.toml review first). Both specs
+are source-verified and dispatchable.
