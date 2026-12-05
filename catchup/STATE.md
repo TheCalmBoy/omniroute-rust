@@ -563,3 +563,14 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
   gate) is exactly why the specs were audited against source this wave.
 - No `src/`, `Cargo.toml`, or `.github/` edit. No cargo, no push, no fetch.
 - **Ahead count: 45** vs `origin/main` (41 at `23f9f51`, +4 this tick). DECISION 2 HOLD stands.
+
+## Tick 23 close — STOP CONDITION MET: `DONE: both deliverables written + source-reviewed`
+- **wave-sqlite/TASK.md** 34,279 B — audited against `migrationRunner.ts` and the 14
+  migration files. 4 defects fixed, then the fix itself corrected against sqlx-core 0.9.0.
+- **wave-xlate/TASK.md** 36,732 B — audited against the 7 upstream translator paths at EDGE
+  `e5853e43` (tick 22, 8 defects fixed). Untouched this tick.
+- Both are under the 40 KB cap, `git diff --check` clean, and every load-bearing claim has
+  been read out of upstream source rather than inferred.
+- **Next tick should NOT audit these specs again.** Two independent source passes have run on
+  each; a third is churn. The only open item is the user's dispatch authorization.
+- **Ahead: 46.** DECISION 2 (origin push) HOLD stands.
