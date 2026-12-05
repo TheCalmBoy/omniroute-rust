@@ -1,13 +1,13 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last updated: 2026-12-05 04:40 +0330 (tick 2, cron). Started 03:12 +0330.
+Last updated: 2026-12-05 05:35 +0330 (tick 3, cron). Started 03:12 +0330.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
-- Ticks done: 2.
+- Ticks done: 3.
 
 ## Phase
-Phase 0 (recon, pin, smoke, pilot) — **COMPLETE**. Phase 1 (code map) ready to start next tick.
+Phase 0 (recon, pin, smoke, pilot) — **COMPLETE**. Phase 1 (code map) — **COMPLETE**. Phase 2 (ledger) next.
 
 ## Done this tick
 - Pins confirmed against ~/work/upstream (full clone at EDGE e5853e43). UPSTREAM_PIN.json frozen.
@@ -42,3 +42,11 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Pilot task: /home/pedi/.hermes/cache/scratch/pilot-task/{TASK.md,out/shard.json}
 - EDGE snapshot (translator sample): /home/pedi/.hermes/cache/scratch/snapshots/edge/
 - Delta lists (volatile /tmp): /tmp/delta_base_stable.txt, /tmp/files_base_stable.txt, /tmp/src_changes.txt
+
+## Tick 3 (2026-12-05 05:35 +0330) — Phase 1 code map COMPLETE
+- DPSK-B free route saturated (1-token ping 38 s at zero fanout load) — Pi fanout unusable this window. All remaining Phase-1 shards produced by **Codex** instead.
+- services-codex shard landed: **824 entries** (open-sse/services). Combined with cm-translator-001 (8), executors-codex (194), handlers/lib/mcp/utils (3 each), xlate-codex (3) = 1041 raw -> **1036 unique files** (5 dup translator files across 3 shards, deduped).
+- `catchup/merge.py` rewritten to handle both shard formats -> `catchup/codemap/modules.json` (480 KB) + `catchup/codemap/CODEMAP.md` (225 KB, grouped by area with purposes + top exports).
+- `catchup/probe.py` reports per-shard entry counts / duplicates.
+- `catchup/codemap/` also holds prior-session artifacts: FORK-CODEMAP.md (Rust src, 44222 LOC / 57 files), raw-{fork,upstream}.json, SHARDS-MERGED.md.
+- **Next tick: Phase 2** — reconcile `catchup/ledger/*.seed.md` + FEATURES.seed with the new code map; commit Phase 1 artifacts.

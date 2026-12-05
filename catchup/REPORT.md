@@ -1,7 +1,7 @@
 # Overnight catch-up REPORT
 
 Run started: 2026-12-05 03:12 +0330. Wall budget 8h.
-Last refreshed: 2026-12-05 04:57 +0330 (tick 2, cron)
+Last refreshed: 2026-12-05 05:35 +0330 (tick 3, cron)
 
 ## 1. Summary
 Tick 2 root-caused and fixed 3 stacked bugs in `tools/dispatch.sh`, validated the pipeline end-to-end with a real 20 KB `shard.json`, and launched the full 80-shard code-map wave at concurrency 4 (running now).
@@ -56,3 +56,20 @@ CI-verified wave merges).
 
 Everything on `catchup/main` is committed (HEAD 5a0875b); nothing pushed to
 origin; nothing merged to main.
+
+## 10. Tick 3 (05:35 +0330) — Phase 1 code map complete
+- DPSK-B free route saturated at tick start (38 s per 1-token ping at ZERO load) —
+  the Pi wave never ran this window. All remaining Phase-1 shards came from
+  **Codex** workers instead (xlate-codex, executors-codex, then services-codex).
+- **services-codex delivered 824 file entries** for open-sse/services (the largest
+  hot dir), produced as 4 alphabetical Codex batches.
+- Full merge across 9 shards: **1036 unique upstream files** (1041 raw − 5 dup
+  translator paths covered by 3 overlapping shards, deduped by `merge.py`).
+- New artifacts: `catchup/merge.py` (deterministic merge, handles both shard
+  shapes), `catchup/probe.py` (per-shard counts / dup report),
+  `catchup/codemap/modules.json` (480 KB), `catchup/codemap/CODEMAP.md` (225 KB).
+- Pre-existing `catchup/codemap/` artifacts from the earlier session
+  (FORK-CODEMAP.md Rust-side map, raw-{fork,upstream}.json, SHARDS-MERGED.md)
+  are consistent and left untouched.
+- Phase status: **Phase 0 done · Phase 1 done · Phase 2 (ledger) next.**
+- Still not pushed to origin; no CI run yet (Actions is the authoritative gate).
