@@ -22,9 +22,16 @@ type Seen = Arc<std::sync::Mutex<Option<Value>>>;
 
 async fn openai_chat(
     axum::extract::State(seen): axum::extract::State<Seen>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     axum::Json(body): axum::Json<Value>,
 ) -> axum::response::Response {
-    *seen.lock().unwrap() = Some(body.clone());
+    let mut record = body.clone();
+    if let Some(obj) = record.as_object_mut() {
+        // Which mock path served the request: the custom-chat-path test needs
+        // it to tell a custom chatPath apart from the derived default.
+        obj.insert("__mock_path".into(), json!(uri.path()));
+    }
+    *seen.lock().unwrap() = Some(record);
     let stream = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("?").to_string();
     if stream {
@@ -264,6 +271,9 @@ fn mock_router(seen: Seen) -> Router {
         .route("/beta/v1/batches/{id}", get(batches_get))
         .route("/gemini/models/{m}", post(gemini_generate))
         .route("/claude/v1/messages", post(claude_messages))
+        // A compatible connection can point `chatPath` anywhere under its base;
+        // the custom-path test asserts the gateway honours it.
+        .route("/custom-chat-path/v1/endpoint", post(openai_chat))
         // the mock must accept the multi-MiB bodies the gateway forwards
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(seen)
@@ -491,6 +501,7 @@ fn free_lane_pool_state(
             api_key: Some((*key).to_string()),
             base_url: Some(format!("{mock_base}/zen-accounts/v1")),
             api_type: None,
+            chat_path: None,
             proxy_url: None,
         })
         .collect();
@@ -1037,6 +1048,7 @@ fn free_lane_candidates_fall_back_in_the_documented_order() {
             api_key: Some("sk-test-account".into()),
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: None,
         }],
     );
@@ -1979,6 +1991,107 @@ async fn opencode_free_probe_falls_back_to_a_warm_session() {
     let status_body = free_lane_status(&gw, &token).await;
     assert_eq!(status_body["sessionAdmissionBlocked"], true, "{status_body}");
     assert_eq!(status_body["newSessionRefusals"], 1);
+}
+
+/// `psd.chatPath` parity end to end: a compatible connection whose stored
+/// custom chat path is honoured by the built URL, and one whose invalid path
+/// falls back to the apiType-derived default instead of erroring.
+#[tokio::test]
+async fn compatible_custom_chat_path_override() {
+    let (mock_base, seen) = spawn_mock().await;
+    let mut cfg = test_config(&mock_base, vec![]);
+    cfg.thinking_mode = "passthrough".into();
+    cfg.strip_historical_reasoning = true;
+    let state = Arc::new(AppState::new(cfg));
+    let gw = spawn_gateway(state).await;
+    let token = management_token(&gw).await;
+    let client = reqwest::Client::new();
+
+    // A valid custom chat path is used verbatim.
+    let r = client
+        .post(format!("{gw}/v1/provider-connections"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "id": "custom-path",
+            "provider": "openai-compatible-custompath",
+            "name": "custom path",
+            "api_key": "k",
+            "base_url": format!("{mock_base}/custom-chat-path/v1"),
+            "chat_path": "/endpoint",
+            "models": ["m"],
+            "enabled": true
+        }))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let created: Value = r.json().await.unwrap();
+    assert_eq!(created["connection"]["chatPath"], "/endpoint");
+
+    seen.lock().unwrap().take();
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .header("authorization", "Bearer test-key")
+        .json(&json!({"model": "openai-compatible-custompath/m",
+                      "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200, "valid custom chat path routes to the mock");
+    // The custom path carried the request; a derived /chat/completions would
+    // have hit nothing (the mock has no such route on this base).
+    assert_eq!(
+        last_mock_path(&seen),
+        "/custom-chat-path/v1/endpoint",
+        "the custom chat path reached the endpoint"
+    );
+
+    // An invalid (relative) chat path falls back to the derived default path.
+    let r = client
+        .post(format!("{gw}/v1/provider-connections"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "id": "bad-path",
+            "provider": "openai-compatible-badpath",
+            "name": "bad path",
+            "api_key": "k",
+            "base_url": format!("{mock_base}/beta/v1"),
+            "chat_path": "endpoint",
+            "models": ["m"],
+            "enabled": true
+        }))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .header("authorization", "Bearer test-key")
+        .json(&json!({"model": "openai-compatible-badpath/m",
+                      "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200, "invalid chat path still routes: {r:?}");
+    assert_eq!(
+        last_mock_path(&seen),
+        "/beta/v1/chat/completions",
+        "invalid chat path fell back to the derived path"
+    );
+
+    // PATCH can clear a chat path; `null` returns the connection to the default.
+    let r = client
+        .patch(format!("{gw}/v1/provider-connections/custom-path"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"chat_path": null}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let cleared: Value = r.json().await.unwrap();
+    assert_eq!(cleared["connection"]["chatPath"], Value::Null);
+    unsafe { std::env::remove_var("OMNIROUTE_DATA_DIR"); }
+}
+
+/// The mock path of the last body `openai_chat` recorded (the custom
+/// chat-path test uses it to tell a custom chatPath apart from the derived
+/// default, both of which the gateway routes to this same handler).
+fn last_mock_path(seen: &Seen) -> String {
+    seen.lock().unwrap().clone().and_then(|v| {
+        v.get("__mock_path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }).expect("the mock never saw the request")
 }
 
 async fn spawn_mock() -> (String, Seen) {
@@ -4318,6 +4431,7 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
         api_key: Some("k-bg".into()),
         base_url: Some(format!("{mock_base}/bgsync/v1")),
         api_type: None,
+        chat_path: None,
         proxy_url: None,
         model_list: Vec::new(),
         synced_models: Vec::new(),

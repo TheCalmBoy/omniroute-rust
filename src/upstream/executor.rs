@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::errors::ApiError;
-use crate::registry::{AuthHeader, Format, Registry, RegistryEntry, StoredCompatApiType};
+use crate::registry::{sanitize_path, AuthHeader, Format, Registry, RegistryEntry, StoredCompatApiType};
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
@@ -292,7 +292,17 @@ pub fn build_upstream_request(
             for (k, v) in &entry.extra_headers {
                 headers.push((k.clone(), v.clone()));
             }
-            let path = entry.chat_path.clone().unwrap_or_else(|| "/messages".to_string());
+            // A sanitized custom chat path wins over the derived default.
+            // `None` and the empty path are different cases: `None` keeps the
+            // Claude-format `/messages` default, while an explicitly empty
+            // path (the `custom-json` family) keeps the base URL verbatim. A
+            // value that fails `sanitize_path` falls back to `/messages`
+            // rather than erroring.
+            let path = match entry.chat_path.as_deref() {
+                None => "/messages".to_string(),
+                Some("") => String::new(),
+                Some(raw) => sanitize_path(raw).unwrap_or_else(|| "/messages".to_string()),
+            };
             let mut url = format!("{base}{path}");
             if entry.url_suffix.is_empty() {
                 // ensure trailing beta for anthropic-style providers handled by suffix
@@ -420,7 +430,7 @@ mod tests {
         // public OpenAI/Anthropic API: registration keeps no base and the
         // executor refuses the request instead of shipping the stored key
         // upstream (#13452).
-        reg.register_dynamic("openai-compatible-missing", None, None, vec!["m".into()]);
+        reg.register_dynamic("openai-compatible-missing", None, None, None, vec!["m".into()]);
         let missing = reg.get("openai-compatible-missing").unwrap();
         assert!(missing.is_compatible);
         assert!(missing.base_url.is_empty());
@@ -434,7 +444,7 @@ mod tests {
             "provider node \"openai-compatible-missing\" has no baseUrl — node missing or connection not hydrated"
         );
 
-        reg.register_dynamic("anthropic-compatible-blank", Some("   ".into()), None, vec![]);
+        reg.register_dynamic("anthropic-compatible-blank", Some("   ".into()), None, None, vec![]);
         let blank = reg.get("anthropic-compatible-blank").unwrap();
         let err = build_upstream_request(
             &c, &reg, &blank, "anthropic-compatible-blank", "m", false, Some("sk-leak".into()), None,
@@ -450,6 +460,7 @@ mod tests {
         reg.register_dynamic(
             "openai-compatible-local",
             Some("http://127.0.0.1:9999/v1".into()),
+            None,
             None,
             vec!["m".into()],
         );
@@ -511,6 +522,94 @@ mod tests {
 
         let (url, _) = build_upstream_request(&c, &reg, &e, "gemini", "gemini-2.5-flash", false, None, None).unwrap();
         assert!(url.ends_with(":generateContent"));
+    }
+
+    #[test]
+    fn compatible_custom_chat_path_wins_over_the_derived_default() {
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        reg.register_dynamic(
+            "openai-compatible-deepinfra",
+            Some("https://api.deepinfra.com/v1/openai".into()),
+            None,
+            Some("/v4/chat/completions".into()),
+            vec![],
+        );
+        let e = reg.get("openai-compatible-deepinfra").unwrap();
+        let (url, _) = build_upstream_request(&c, &reg, &e, "openai-compatible-deepinfra", "m", false, None, None).unwrap();
+        assert_eq!(url, "https://api.deepinfra.com/v1/openai/v4/chat/completions");
+    }
+
+    #[test]
+    fn compatible_invalid_custom_chat_path_falls_back_to_the_derived_default() {
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        // A relative path (missing the leading `/`) is rejected by
+        // sanitize_path, so the entry carries no chat path and the request
+        // falls back to the apiType-derived `/chat/completions`.
+        reg.register_dynamic(
+            "openai-compatible-no-slash",
+            Some("https://gateway.example/api/v1".into()),
+            None,
+            Some("chat/completions".into()),
+            vec![],
+        );
+        let e = reg.get("openai-compatible-no-slash").unwrap();
+        assert_eq!(e.chat_path, None);
+        let (url, _) = build_upstream_request(&c, &reg, &e, "openai-compatible-no-slash", "m", false, None, None).unwrap();
+        assert_eq!(url, "https://gateway.example/api/v1/chat/completions");
+
+        // `..` traversal is refused the same way.
+        reg.register_dynamic(
+            "openai-compatible-traversal",
+            Some("https://gateway.example/api/v1".into()),
+            None,
+            Some("/../admin".into()),
+            vec![],
+        );
+        let e = reg.get("openai-compatible-traversal").unwrap();
+        assert_eq!(e.chat_path, None);
+        let (url, _) = build_upstream_request(&c, &reg, &e, "openai-compatible-traversal", "m", false, None, None).unwrap();
+        assert_eq!(url, "https://gateway.example/api/v1/chat/completions");
+
+        // An empty stored chatPath rejects too (only a real path overrides).
+        reg.register_dynamic(
+            "openai-compatible-empty-path",
+            Some("https://gateway.example/api/v1".into()),
+            None,
+            Some(String::new()),
+            vec![],
+        );
+        let e = reg.get("openai-compatible-empty-path").unwrap();
+        let (url, _) = build_upstream_request(&c, &reg, &e, "openai-compatible-empty-path", "m", false, None, None).unwrap();
+        assert_eq!(url, "https://gateway.example/api/v1/chat/completions");
+    }
+
+    #[test]
+    fn anthropic_compatible_custom_chat_path_replaces_messages() {
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        reg.register_dynamic(
+            "anthropic-compatible-proxy",
+            Some("https://proxy.example".into()),
+            None,
+            Some("/v1/messages".into()),
+            vec![],
+        );
+        let e = reg.get("anthropic-compatible-proxy").unwrap();
+        let (url, _) = build_upstream_request(&c, &reg, &e, "anthropic-compatible-proxy", "m", false, None, None).unwrap();
+        assert_eq!(url, "https://proxy.example/v1/messages");
+    }
+
+    #[test]
+    fn claude_code_compatible_default_path_still_wins_when_no_chat_path() {
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        reg.register_dynamic("anthropic-compatible-cc-no-path", None, None, None, vec![]);
+        let e = reg.get("anthropic-compatible-cc-no-path").unwrap();
+        let (url, _) = build_upstream_request(&c, &reg, &e, "anthropic-compatible-cc-no-path", "m", false, None, None).unwrap();
+        assert!(url.starts_with("https://api.anthropic.com/v1/chat_completion"));
+        assert!(url.contains("beta=true"));
     }
 
     #[test]

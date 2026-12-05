@@ -438,6 +438,11 @@ fn conn_json(c: &ProviderConnection) -> Value {
             None => Value::Null,
         },
         "baseUrl": c.base_url, "apiType": c.api_type,
+        // Optional custom chat path (`psd.chatPath` parity). Echoed as
+        // configured; sanitization (leading `/`, no traversal/NUL) happens
+        // when the compatible-family entry registers, so an invalid value
+        // simply falls back to the derived default path.
+        "chatPath": c.chat_path,
         // Optional per-connection egress; hand-edited in the store file. The
         // URL may carry user:pass, so the view is masked exactly like an api
         // key: mode + masked host:port, never the credentials. The store keeps
@@ -593,6 +598,16 @@ pub async fn provider_connections_update(
     if let Some(a) = body.get("api_type").and_then(|x| x.as_str()) {
         conn.api_type = Some(a.to_string());
     }
+    // `null` (or an empty string) clears a custom chat path and returns the
+    // provider to its apiType-derived default; a valid path sets it.
+    if let Some(path) = body.get("chat_path").or_else(|| body.get("chatPath")) {
+        if path.is_null() {
+            conn.chat_path = None;
+        } else if let Some(p) = path.as_str() {
+            let p = p.trim();
+            conn.chat_path = (!p.is_empty()).then(|| p.to_string());
+        }
+    }
     // `null` clears the per-connection egress override; a string sets it. The
     // dashboard has no field for it yet, so this only ever appears in
     // hand-run calls.
@@ -625,6 +640,7 @@ pub async fn provider_connections_update(
     let sync_relevant_change = before.api_key != conn.api_key
         || before.base_url != conn.base_url
         || before.api_type != conn.api_type
+        || before.chat_path != conn.chat_path
         || before.model_list != conn.model_list
         || before.enabled != conn.enabled;
     if let Err(e) = apply_connection(&state, &mut conn) {
@@ -737,6 +753,7 @@ pub fn apply_connection(state: &Arc<AppState>, conn: &mut ProviderConnection) ->
             &conn.provider,
             conn.base_url.clone(),
             conn.api_type.clone(),
+            conn.chat_path.clone(),
             models,
         );
     }
@@ -745,6 +762,7 @@ pub fn apply_connection(state: &Arc<AppState>, conn: &mut ProviderConnection) ->
             api_key: conn.api_key.clone(),
             base_url: conn.base_url.clone(),
             api_type: conn.api_type.clone(),
+            chat_path: conn.chat_path.clone(),
             model_list: [conn.model_list.clone(), conn.synced_models.clone()].concat(),
             enabled: Some(conn.enabled),
         };
@@ -774,6 +792,7 @@ pub fn refresh_account_pool(state: &Arc<AppState>, provider: &str) {
             api_key: c.api_key,
             base_url: c.base_url,
             api_type: c.api_type,
+            chat_path: c.chat_path.clone(),
             proxy_url: c.proxy_url,
         })
         .collect();
@@ -1720,6 +1739,7 @@ mod tests {
             api_key: Some("sk-live-secret".into()),
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: Some("http://alice:top-secret@proxy.example:3128".into()),
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -1751,6 +1771,7 @@ mod tests {
             api_key: Some("sk-or-live".into()),
             base_url: Some("".into()),
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -1848,6 +1869,7 @@ mod tests {
             api_key: None,
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: vec!["auto".into(), "manual-only".into()],
             synced_models: vec!["auto".into(), "synced-only".into()],
@@ -1882,6 +1904,7 @@ mod tests {
             api_key: None,
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -1909,6 +1932,7 @@ mod tests {
             "openai-compatible-omniroute-server",
             Some("http://10.0.0.1:20128/v1".into()),
             None,
+            None,
             Vec::new(),
         );
         let entry = state.registry.get("openai-compatible-omniroute-server").unwrap();
@@ -1919,6 +1943,7 @@ mod tests {
             api_key: Some("k".into()),
             base_url: Some("http://10.0.0.1:20128/v1".into()),
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: vec!["oversea-free".into(), "coding-free".into()],
@@ -1949,6 +1974,7 @@ mod tests {
             api_key: Some("k1".into()),
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -1968,6 +1994,7 @@ mod tests {
             api_key: Some("k2".into()),
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -1994,6 +2021,7 @@ mod tests {
             api_key: Some("k1".into()),
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2010,6 +2038,7 @@ mod tests {
             api_key: Some("k2".into()),
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2046,6 +2075,7 @@ mod tests {
                 api_key: Some(format!("K{n}")),
                 base_url: Some(format!("http://127.0.0.1:{}0{n}/v1", 19200 + n)),
                 api_type: None,
+                chat_path: None,
                 proxy_url: None,
                 model_list: vec!["m1".into()],
                 synced_models: Vec::new(),
@@ -2091,6 +2121,7 @@ mod tests {
             api_key: Some("k1".into()),
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2107,6 +2138,7 @@ mod tests {
             api_key: Some("k2".into()),
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2158,6 +2190,7 @@ mod tests {
             api_key: Some("sk-test".into()),
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: proxy_url.map(str::to_string),
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2255,6 +2288,7 @@ mod tests {
                 api_key: Some("sk-live".into()),
                 base_url: Some(bad.into()),
                 api_type: None,
+                chat_path: None,
                 proxy_url: None,
                 model_list: vec!["m1".into()],
                 synced_models: Vec::new(),
@@ -2286,6 +2320,7 @@ mod tests {
             api_key: Some("sk-live".into()),
             base_url: Some("   ".into()),
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),

@@ -20,6 +20,13 @@ pub struct ProviderConnection {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "apiType")]
     pub api_type: Option<String>,
+    /// Optional custom chat path (`providerSpecificData.chatPath` parity).
+    /// Sanitized on registration (`crate::registry::sanitize_path`): an
+    /// invalid value falls back to the apiType-derived default path instead of
+    /// erroring, and the `custom-json` family stores `""` to keep the base
+    /// URL verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "chatPath")]
+    pub chat_path: Option<String>,
     /// Optional outbound proxy for this connection's free-lane traffic
     /// (`http://`, `socks5://` or `socks5h://`; see
     /// `crate::upstream::bun::Egress`). The egress applies only to requests
@@ -202,6 +209,7 @@ mod secret_file_permission_tests {
             api_key: Some("sk-secret".into()),
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -238,6 +246,7 @@ mod connection_serialization_tests {
             api_key: Some("sk-secret".into()),
             base_url: None,
             api_type: None,
+            chat_path: None,
             proxy_url,
             model_list: Vec::new(),
             synced_models: Vec::new(),

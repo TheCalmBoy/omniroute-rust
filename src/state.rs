@@ -24,6 +24,9 @@ pub struct AccountCredential {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub api_type: Option<String>,
+    /// Optional sanitized custom chat path (`psd.chatPath` parity) for
+    /// compatible-family accounts. Applied by `build_upstream_request`.
+    pub chat_path: Option<String>,
     /// Optional proxy egress for this account (`http://`, `socks5://` or
     /// `socks5h://`; see `crate::upstream::bun::Egress`). The free lane tunnels
     /// this account's traffic through it, which moves the account onto that
@@ -271,7 +274,13 @@ impl AppState {
                     .base_url
                     .clone()
                     .filter(|b| !b.trim().is_empty());
-                registry.register_dynamic(&c.provider, base, c.api_type.clone(), models);
+                registry.register_dynamic(
+                    &c.provider,
+                    base,
+                    c.api_type.clone(),
+                    c.chat_path.clone(),
+                    models,
+                );
             }
         }
 
@@ -294,12 +303,14 @@ impl AppState {
                     api_key: c.api_key.clone(),
                     base_url: c.base_url.clone(),
                     api_type: c.api_type.clone(),
+                    chat_path: c.chat_path.clone(),
                     proxy_url: c.proxy_url.clone(),
                 });
             let cred = crate::config::ProviderCredentials {
                 api_key: c.api_key.clone(),
                 base_url: c.base_url.clone(),
                 api_type: c.api_type.clone(),
+                chat_path: c.chat_path.clone(),
                 model_list,
                 enabled: Some(true),
             };
@@ -1174,6 +1185,7 @@ mod tests {
                 api_key: Some("key-a".into()),
                 base_url: None,
                 api_type: None,
+                chat_path: None,
                 proxy_url: None,
             }],
         );

@@ -140,26 +140,6 @@ pub enum Format {
     Gemini,
 }
 
-/// Sanitize an operator-supplied custom chat path (parity:
-/// `sanitizePath` in `open-sse/executors/base.ts:191-204`). Returns `None`
-/// unless the path starts with `/`, carries no `..` traversal segment, no
-/// NUL byte, and fits within the 512-byte sanity limit.
-pub fn sanitize_path(raw: &str) -> Option<String> {
-    if !raw.starts_with('/') {
-        return None;
-    }
-    if raw.contains('\0') {
-        return None;
-    }
-    if raw.contains("..") {
-        return None;
-    }
-    if raw.len() > 512 {
-        return None;
-    }
-    Some(raw.to_string())
-}
-
 /// Build the full URL for an `openai-compatible-*` connection (parity:
 /// `buildOpenAICompatibleUrl` in `open-sse/services/provider.ts:84-101`).
 ///
@@ -287,6 +267,26 @@ fn entry(id: &str, format: Format, base_url: &str, auth_header: AuthHeader, mode
         compatible_api_type: StoredCompatApiType::None,
         is_compatible: false,
     }
+}
+
+/// Parity: `sanitizePath` (`open-sse/executors/base.ts:191-204`).
+///
+/// A custom `chatPath` from a connection's `providerSpecificData` is appended
+/// to the configured base URL, so it must not be able to escape that host's
+/// path. Valid paths start with `/`, carry no `..` traversal segment, no NUL
+/// byte, and stay within a sane length. Anything else returns `None` and the
+/// caller falls back to the apiType-derived default instead of erroring.
+pub fn sanitize_path(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') {
+        return None;
+    }
+    if raw.contains('\0') || raw.contains("..") {
+        return None;
+    }
+    if raw.len() > 512 {
+        return None;
+    }
+    Some(raw.to_string())
 }
 
 /// `isLocalProvider()` parity: localhost / 127.x / private nets / docker host.
@@ -1110,6 +1110,7 @@ impl Registry {
         id: &str,
         base_url: Option<String>,
         api_type: Option<String>,
+        chat_path: Option<String>,
         models: Vec<String>,
     ) {
         // The circuit store namespaces per-model bans and cooldowns as
@@ -1174,16 +1175,27 @@ impl Registry {
             url_suffix: "",
             extra_headers: Vec::new(),
             default_models: models,
-            chat_path: None,
+            chat_path: sanitize_path(chat_path.as_deref().unwrap_or("")),
             is_cc,
             passthrough_models: false,
             compatible_api_type: resolved_api_type,
             is_compatible: is_compatible_id(id),
         };
         if is_cc {
-            e.chat_path = Some("/chat_completion".to_string());
+            // The Claude-Code-compatible family keeps its own default path and
+            // beta suffix; a stored custom chatPath still wins when present.
+            if e.chat_path.is_none() {
+                e.chat_path = Some("/chat_completion".to_string());
+            }
             e.url_suffix = "?beta=true";
             e.extra_headers.push(("anthropic-beta".into(), "claude-code-20250219".into()));
+        } else if resolved_api_type == StoredCompatApiType::CustomJson {
+            // A custom-json base already carries its full endpoint: the empty
+            // chat path makes `build_upstream_request` return the base URL
+            // verbatim, mirroring upstream `customPath ?? null` handling.
+            if e.chat_path.is_none() {
+                e.chat_path = Some(String::new());
+            }
         }
         self.entries.write().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), Arc::new(e));
     }
@@ -1217,7 +1229,13 @@ impl Registry {
             .filter(|base| crate::config::is_usable_base_url(base));
         match usable {
             Some(base) => {
-                self.register_dynamic(id, Some(base.to_string()), api_type.map(str::to_string), models);
+                self.register_dynamic(
+                    id,
+                    Some(base.to_string()),
+                    api_type.map(str::to_string),
+                    None,
+                    models,
+                );
                 Ok(())
             }
             None => Err(format!(
@@ -1458,10 +1476,11 @@ mod tests {
             "openai-compatible-deepinfra",
             Some("https://api.deepinfra.com/v1/openai".into()),
             None,
+            None,
             vec!["meta-llama/Meta-Llama-3.1-70B".into()],
         );
-        reg.register_dynamic("anthropic-compatible-proxy", None, None, vec![]);
-        reg.register_dynamic("anthropic-compatible-cc-mycc", None, None, vec![]);
+        reg.register_dynamic("anthropic-compatible-proxy", None, None, None, vec![]);
+        reg.register_dynamic("anthropic-compatible-cc-mycc", None, None, None, vec![]);
         let d = reg.get("openai-compatible-deepinfra").unwrap();
         assert_eq!(d.format, Format::OpenAI);
         assert_eq!(d.base_url, "https://api.deepinfra.com/v1/openai");
@@ -1472,6 +1491,88 @@ mod tests {
         assert!(cc.is_cc);
         assert_eq!(cc.chat_path.as_deref(), Some("/chat_completion"));
         assert_eq!(cc.url_suffix, "?beta=true");
+
+        // A stored custom chatPath wins over the cc-family default path.
+        reg.register_dynamic(
+            "anthropic-compatible-cc-override",
+            None,
+            None,
+            Some("/claude-code/messages".into()),
+            vec![],
+        );
+        let cc_override = reg.get("anthropic-compatible-cc-override").unwrap();
+        assert_eq!(
+            cc_override.chat_path.as_deref(),
+            Some("/claude-code/messages")
+        );
+        // The beta suffix is independent of the chat path.
+        assert_eq!(cc_override.url_suffix, "?beta=true");
+
+        // A valid psd.chatPath hydrates; an invalid one falls back to the
+        // apiType-derived default (None) instead of erroring.
+        reg.register_dynamic(
+            "openai-compatible-custom-path",
+            Some("https://gateway.example/api".into()),
+            None,
+            Some("/v4/chat/completions".into()),
+            vec![],
+        );
+        let custom = reg.get("openai-compatible-custom-path").unwrap();
+        assert_eq!(custom.chat_path.as_deref(), Some("/v4/chat/completions"));
+
+        reg.register_dynamic(
+            "openai-compatible-bad-path",
+            Some("https://gateway.example/api".into()),
+            None,
+            Some("../etc/passwd".into()),
+            vec![],
+        );
+        let bad = reg.get("openai-compatible-bad-path").unwrap();
+        assert_eq!(bad.chat_path, None);
+
+        reg.register_dynamic(
+            "openai-compatible-empty-path",
+            Some("https://gateway.example/api".into()),
+            None,
+            Some(String::new()),
+            vec![],
+        );
+        let empty = reg.get("openai-compatible-empty-path").unwrap();
+        assert_eq!(empty.chat_path, None);
+
+        // custom-json keeps the base URL verbatim (empty chat path).
+        reg.register_dynamic(
+            "openai-compatible-json",
+            Some("https://gateway.example/v4/chat/completions".into()),
+            Some("custom-json".into()),
+            None,
+            vec![],
+        );
+        let custom_json = reg.get("openai-compatible-json").unwrap();
+        assert_eq!(custom_json.chat_path.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn sanitize_path_rejects_traversal_nul_and_relative_paths() {
+        // valid absolute path passes through unchanged
+        assert_eq!(
+            sanitize_path("/v4/chat/completions").as_deref(),
+            Some("/v4/chat/completions")
+        );
+        assert_eq!(sanitize_path("/").as_deref(), Some("/"));
+        // empty (the custom-json "keep the base verbatim" value) rejects, but
+        // so does any relative path: the caller falls back to the default.
+        assert_eq!(sanitize_path(""), None);
+        assert_eq!(sanitize_path("chat/completions"), None);
+        assert_eq!(sanitize_path("/chat/completions?x=1"), Some("/chat/completions?x=1".to_string()));
+        // path traversal attempts
+        assert_eq!(sanitize_path("/../etc/passwd"), None);
+        assert_eq!(sanitize_path("/chat/../../etc/passwd"), None);
+        // NUL bytes (request splitting / truncation)
+        assert_eq!(sanitize_path("/chat/completions\0x"), None);
+        // over-long path (sanity cap mirrors sanitizePath's 512 limit)
+        let long = format!("/{}", "a".repeat(600));
+        assert_eq!(sanitize_path(&long), None);
     }
 
     /// `passthroughModels` (#19686): OpenRouter multiplexes hundreds of
@@ -1489,6 +1590,7 @@ mod tests {
         reg.register_dynamic(
             "openai-compatible-deepinfra",
             Some("https://api.deepinfra.com/v1/openai".into()),
+            None,
             None,
             vec!["meta-llama/Meta-Llama-3.1-70B".into()],
         );
@@ -1588,6 +1690,7 @@ mod tests {
             "openai-compatible-audio-relay",
             Some("https://relay.example/v1".into()),
             Some("audio-speech".into()),
+            None,
             vec![],
         );
         let a = reg.get("openai-compatible-audio-relay").unwrap();
@@ -1597,11 +1700,18 @@ mod tests {
             "openai-compatible-odd",
             Some("https://relay.example/v1".into()),
             Some("something-else".into()),
+            None,
             vec![],
         );
         assert_eq!(reg.get("openai-compatible-odd").unwrap().compatible_api_type, StoredCompatApiType::Chat);
         // anthropic-compatible never enters the OpenAI media matrix
-        reg.register_dynamic("anthropic-compatible-proxy", None, Some("embeddings".into()), vec![]);
+        reg.register_dynamic(
+            "anthropic-compatible-proxy",
+            None,
+            Some("embeddings".into()),
+            None,
+            vec![],
+        );
         let a = reg.get("anthropic-compatible-proxy").unwrap();
         assert_eq!(a.compatible_api_type, StoredCompatApiType::None);
     }

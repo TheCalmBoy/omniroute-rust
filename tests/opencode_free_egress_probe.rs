@@ -479,6 +479,7 @@ fn account(id: &str, key: &str, upstream: &Upstream, proxy_url: Option<String>) 
         api_key: Some(key.to_string()),
         base_url: Some(format!("{}/zen-accounts/v1", upstream.base)),
         api_type: None,
+        chat_path: None,
         proxy_url,
     }
 }

@@ -70,6 +70,8 @@ pub struct ProviderTuning {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_type: Option<String>,
+    /// Optional custom chat path; sanitized on registration (credential-file
+    /// `providerSpecificData.chatPath` parity).
     #[serde(default)]
     pub chat_path: Option<String>,
     #[serde(default)]
@@ -358,6 +360,11 @@ pub struct ProviderCredentials {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "apiType")]
     pub api_type: Option<String>,
+    /// Optional custom chat path (`providerSpecificData.chatPath` parity) for
+    /// compatible families; sanitized at registration, invalid values fall
+    /// back to the apiType-derived default instead of erroring.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "chatPath")]
+    pub chat_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "models")]
     pub model_list: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -779,7 +786,13 @@ impl Config {
                         continue;
                     }
                 }
-                reg.register_dynamic(&id, c.base_url.clone(), c.api_type.clone(), c.model_list.clone());
+                reg.register_dynamic(
+                    &id,
+                    c.base_url.clone(),
+                    c.api_type.clone(),
+                    c.chat_path.clone(),
+                    c.model_list.clone(),
+                );
             }
         }
         // dynamic families from toml tuning
@@ -797,7 +810,13 @@ impl Config {
                         continue;
                     }
                 }
-                reg.register_dynamic(&id, t.base_url.clone(), t.api_type.clone(), t.models.clone());
+                reg.register_dynamic(
+                    &id,
+                    t.base_url.clone(),
+                    t.api_type.clone(),
+                    t.chat_path.clone(),
+                    t.models.clone(),
+                );
             }
         }
         Arc::new(reg)
