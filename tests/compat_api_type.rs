@@ -50,7 +50,7 @@ fn unknown_api_type_falls_back_to_plain_chat() {
         // ...and through register_dynamic it still resolves to plain OpenAI.
         let r = reg();
         let id = "openai-compatible-unknown-type";
-        r.register_dynamic(id, Some("http://127.0.0.1:9/v1".into()), Some(raw.into()), vec![]);
+        r.register_dynamic(id, Some("http://127.0.0.1:9/v1".into()), Some(raw.into()), None, vec![]);
         let entry = r.get(id).unwrap();
         assert_eq!(entry.format, Format::OpenAI, "unknown apiType `{raw}`");
         assert_eq!(entry.compatible_api_type, StoredCompatApiType::Chat);
@@ -188,7 +188,7 @@ fn registry_entry_carries_the_resolved_type() {
         ("custom-json", Format::OpenAI, StoredCompatApiType::CustomJson),
     ] {
         let id = format!("openai-compatible-type-{raw}");
-        r.register_dynamic(&id, None, Some(raw.into()), vec![]);
+        r.register_dynamic(&id, None, Some(raw.into()), None, vec![]);
         let entry = r.get(&id).unwrap();
         assert_eq!(entry.format, expected_format, "apiType `{raw}`");
         assert_eq!(entry.compatible_api_type, expected_type, "apiType `{raw}`");
@@ -198,10 +198,10 @@ fn registry_entry_carries_the_resolved_type() {
 #[test]
 fn legacy_id_form_sets_the_registry_type() {
     let r = reg();
-    r.register_dynamic("openai-compatible-responses", None, None, vec![]);
-    r.register_dynamic("openai-compatible-chat-team", None, None, vec![]);
-    r.register_dynamic("openai-compatible-embeddings", None, None, vec![]);
-    r.register_dynamic("openai-compatible-custom-json", None, None, vec![]);
+    r.register_dynamic("openai-compatible-responses", None, None, None, vec![]);
+    r.register_dynamic("openai-compatible-chat-team", None, None, None, vec![]);
+    r.register_dynamic("openai-compatible-embeddings", None, None, None, vec![]);
+    r.register_dynamic("openai-compatible-custom-json", None, None, None, vec![]);
 
     assert_eq!(
         r.get("openai-compatible-responses").unwrap().format,
@@ -228,7 +228,7 @@ fn legacy_id_form_sets_the_registry_type() {
 #[test]
 fn non_compatible_dynamic_registration_is_unaffected() {
     let r = reg();
-    r.register_dynamic("anthropic-compatible-zai", None, Some("embeddings".into()), vec![]);
+    r.register_dynamic("anthropic-compatible-zai", None, Some("embeddings".into()), None, vec![]);
     let entry = r.get("anthropic-compatible-zai").unwrap();
     assert_eq!(entry.format, Format::Claude);
     assert_eq!(entry.compatible_api_type, StoredCompatApiType::None);
