@@ -444,3 +444,64 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - **Status:** deliverables written + reviewed + now citation-verified against
   the post-compat tree. Blocker unchanged and is the user's: authorize
   `wave-xlate` Gap 1+2, or `wave-sqlite`.
+
+## Tick 22 (2026-12-05 21:50 +0330) — wave-xlate audited against source; 8 defects fixed
+- **First line-by-line audit of `wave-xlate/TASK.md`** (the sqlite spec got this at
+  tick 21; xlate had only ever been checked for path existence). Every claim
+  cross-read against `~/work/upstream` at EDGE `e5853e43`. All 7 upstream paths
+  confirmed present; 4 fork symbols (`openai_request_to_gemini` gemini.rs:64,
+  `openai_request_to_claude` openai_claude.rs:365, image/file part helpers
+  gemini.rs:10/24) confirmed; none of the 4 new modules exist (all genuinely new).
+- **8 defects found, all fixed in place. Six would have produced a failing or
+  wrong-but-green diff:**
+  1. **Gap 2 fixture `zero_and_negative_fall_to_default` was wrong.** Upstream is
+     `requestedMaxTokens || DEFAULT_MAX_TOKENS`, so `-5` is *truthy* and reaches
+     `Math.max(1,…)` → returns **1**, not 64000. Split into
+     `zero_value_falls_to_default` (0 → 64000) and a `final_result_never_below_one`
+     note that negative → 1. Added 2 new fixtures covering the untested guards
+     (`honorExplicitCap && hasExplicitCap`; `Array.isArray(body.tools)`).
+  2. **Gap 5 used the wrong multipart field.** Upstream reads `formData.get("file")`
+     (`audioTranslation.ts:53`); the spec said `audio`. Worker would have written
+     8 green fixtures against a field the endpoint never sends.
+  3. **Gap 5 invented `language` forwarding + `temperature` clamping.** Upstream
+     copies only `prompt`/`response_format`/`temperature`, stringified, with **no**
+     validation; `language` is deliberately dropped (translate-to-English has no
+     source-language param). Replaced `language_and_prompt_forwarded` with
+     `language_dropped_not_forwarded`; deleted `temperature_clamped`.
+  4. **Gap 5 "swap the passthrough handler" was undoable as written.** `chat.rs:365`
+     is a `raw_passthrough_handler!` macro *invocation*, there is no fn body. Spec
+     now says: remove that invocation, write a real handler above it, reuse
+     `forward_single_provider`. Also: upstream returns **multipart**, never a JSON
+     `build_upstream_body(-> Value)`; signature corrected to
+     `build_upstream_multipart -> (Vec<u8>, String)`.
+  5. **Gap 4 `CompressionResult` was fabricated.** Upstream
+     (`services/compression/types.ts:390`) is `{ body, compressed, stats }`; the
+     spec's `{ tokens_saved, annotation }` does not exist. Saved tokens are
+     *computed* (`stats.originalTokens - stats.compressedTokens`, clamped 0) and
+     **accumulated** (`+=`), and everything is gated on `if (result.compressed)`.
+     Types replaced with the real `CompressionStats`/`CompressionResult`; added
+     the 5 semantics that must be ported (append-with-`; ` meta, fail-open catch,
+     side-channel strip/restore, compressed-flag gate).
+  6. **Gap 2 `injectEmptyReasoningContentForToolCalls` signature was wrong** —
+     real one takes `(messages, provider, model)` and gates on
+     `requiresReasoningReplay(...)`. Spec's `fn(content)` would have injected empty
+     `reasoning_content` into every provider's messages.
+  7. **Gap 2 `hasRootLevelSchemaUnion` omitted `allOf`.** `CLAUDE_ROOT_UNION_KEYWORDS
+     = ["anyOf","oneOf","allOf"]` (`schemaCoercion.ts:712`).
+  8. **Gap 3 API list exported two private functions and had a bad signature.**
+     `extractCall` / `parseDsmlBlocks` are `function`, not `export function`; and
+     `parseDsmlBlocks` takes `(text, requested)`. Marked both `pub(crate)`, added
+     the requested-tools param. Also pinned the validator to **Ajv draft 2020-12**
+     (`Ajv2020({strict:false, allErrors:false, validateFormats:false})`) rather than
+     a hand-picked keyword subset.
+- **Also corrected:** fixture totals were stale everywhere (said 75, actual 77 after
+  the Gap-2 split): 17/22/22/8/8. Updated §Acceptance for Gap 2 (20→22) and both
+  the body and Definition-of-done totals.
+- **Verified:** `wave-xlate/TASK.md` 36,732 bytes (cap 40 KB) · `git diff --check`
+  clean · 581 lines · no stale identifiers left except the two "this was wrong,
+  here is why" call-outs, which are intentional.
+- `wave-sqlite/TASK.md` re-checked at symbol level (unchanged, still correct):
+  `ProviderConnectionStore` `providers_admin.rs:63`, `new` `:70`, `persist` `:82`
+  (0600 + atomic rename), single construction site `state.rs:245`.
+- No `src/`, `Cargo.toml`, or `.github/` edit. No cargo, no push, no fetch.
+- **Ahead count: 40** vs `origin/main` (unchanged; this commit makes 41).

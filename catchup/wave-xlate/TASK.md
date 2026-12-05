@@ -26,7 +26,7 @@ Each gap ships **fixtures first, implementation second** (Phase-4 format).
   `src/translate/mod.rs`.
 - **Tests go in separate `*_tests.rs` files, not inline.** The existing fork
   convention is inline `#[cfg(test)] mod tests` (`openai_claude.rs` 15 `#[test]`s,
-  gemini 14, responses 17, stream 5), but this wave adds ~75 fixtures — inline
+  gemini 14, responses 17, stream 5), but this wave adds ~77 fixtures — inline
   would bury the impl. So: `src/translate/helpers_tests.rs`,
   `src/translate/deepseek_tests.rs`, `src/translate/audio_tests.rs`.
   - Register each in `src/translate/mod.rs` as:
@@ -167,9 +167,17 @@ Upstream: `maxTokensHelper.ts` (`adjustMaxTokens(body, options)`) and
    `honor_explicit_cap` → `32000`.
 5. `honor_explicit_cap_keeps_small_request` — `tools: [ … ]`, `max_tokens: 1`,
    `options.honor_explicit_cap = true` → `1` (prompt-cache warm request).
-6. `zero_and_negative_fall_to_default` — `max_tokens: 0` → `64000`;
-   `max_tokens: -5` → `64000` (upstream uses `|| DEFAULT_MAX_TOKENS`, falsy).
-7. `final_result_never_below_one` — clamp `Math.max(1, …)`.
+6. `zero_value_falls_to_default` — `max_tokens: 0` → `64000` (upstream
+   `requestedMaxTokens || DEFAULT_MAX_TOKENS`, and `0` is falsy).
+7. `final_result_never_below_one` — clamp `Math.max(1, …)`. A negative value
+   (`max_tokens: -5`) also lands on `1` through this clamp — that is the only
+   place a negative is handled, and it returns `1`, not the default.
+8. `honor_cap_ignored_without_explicit_value` — `tools: [ … ]`, **no** max field,
+   `honor_explicit_cap = true` → `64000` still (the guard is
+   `honorExplicitCap && hasExplicitCap`; `hasExplicitCap` is false when the field
+   is absent, so the tool floor path runs and `64000 < 64000` is false).
+9. `non_array_tools_skipped` — `tools: {}` (not an array) with `max_tokens: 1` →
+   `1`; the floor only applies when `Array.isArray(body.tools)` and `length > 0`.
 
 ### Fixtures B — schema coercion (group `schema_coercion`, one test per upstream export)
 
@@ -203,8 +211,9 @@ Cover these (one test each, name after the behaviour — see upstream test file
    gain an empty `reasoning_content` field.
 10. `invalid_schema_constructs_stripped` — placeholders and indexed-object-as-array
     (`{"0":a,"1":b}`) coerced to a real array.
-11. `root_level_union_detected` — `hasRootLevelSchemaUnion` true when `anyOf` /
-    `oneOf` present at the schema root; false otherwise.
+11. `root_level_union_detected` — `hasRootLevelSchemaUnion` true when `anyOf`,
+    `oneOf` **or `allOf`** present at the schema root; false otherwise (all three
+    are in `CLAUDE_ROOT_UNION_KEYWORDS`).
 12. `claude_tool_input_schema_normalized` — object-shaped union branches merged,
     `required` union computed.
 13. `claude_tool_schemas_bulk` — `sanitizeClaudeToolSchemas(tools)` maps over
@@ -234,7 +243,25 @@ Cover these (one test each, name after the behaviour — see upstream test file
   - `pub fn has_root_level_schema_union(schema: &Value) -> bool`.
   - `pub fn normalize_claude_tool_input_schema(schema: &Value) -> Value`.
   - `pub fn sanitize_claude_tool_schema(schema: &Value) -> Value`.
-  - `pub fn sanitize_claude_tool_schemas(tools: &Value) -> Value`.
+  - `pub fn sanitize_claude_tool_schemas(tools: &Value) -> Value` — maps over
+    `tools[*].input_schema`, **not** `parameters`; tools without `input_schema`
+    pass through unchanged (`schemaCoercion.ts:814`).
+- **Three API corrections against the source — do not port the earlier draft:**
+  1. `injectEmptyReasoningContentForToolCalls(messages, provider, model)` takes
+     provider+model and **gates** on `requiresReasoningReplay({ provider, model,
+     thinkingEnabled: true })`. Correct Rust signature:
+     `pub fn inject_empty_reasoning_content_for_tool_calls(messages: &Value, provider: &str, model: &str) -> Value`.
+     The earlier `fn(content: &Value) -> Value` would inject empty
+     `reasoning_content` for every provider — wrong. `requiresReasoningReplay`
+     lives in `open-sse/config/…` (grep it); port the predicate or stub it with
+     the same provider/model allow-list, not a blanket `true`.
+  2. `hasRootLevelSchemaUnion` is true for `anyOf`, `oneOf`, **and `allOf`**
+     (`CLAUDE_ROOT_UNION_KEYWORDS = ["anyOf","oneOf","allOf"]`, line 712). The
+     earlier fixture list omitted `allOf`.
+  3. `stripInvalidRegexPatterns(schema, stats?)` takes an optional `stats`
+     accumulator via `&mut usize` (matches the spec) — but the upstream test file
+     is `open-sse/translator/helpers/__tests__/schemaCoercion.test.ts`. Read it
+     for the canonical cases before writing fixtures.
 - Regex validation: use `fancy-regex` (already in `Cargo.toml`). `Regex::new(...).is_ok()`
   ≈ `stripInvalidRegexPatterns`. `stripUnsupportedRegexPatterns` is a syntactic
   blacklist (lookbehind, `\p{Script=…}` etc.) — port the upstream predicate `hasUnsupportedRegexSyntax`.
@@ -244,7 +271,7 @@ Cover these (one test each, name after the behaviour — see upstream test file
   + `sanitize_claude_tool_schemas` plug into the tool-emitting translation paths.
   Do not change existing observable behaviour unless a fixture demands it.
 
-**Acceptance:**20 fixtures green (7 maxTokens + 13 schema); chat_core/openai_claude
+**Acceptance:**22 fixtures green (9 maxTokens + 13 schema); chat_core/openai_claude
 tests still pass.
 
 ---
@@ -320,21 +347,36 @@ Malformed detection:
   compiled validators keyed on the tools array. Since Rust has no `WeakMap<Value>`, expose
   `pub struct ValidatorCache(HashMap<u64, Option<Compiled>>)` and let the caller hold it
   for the request lifetime; key = `DefaultHasher` hash of the serialized schema. NO new crate.
-- Public API (snake_case of upstream names):
-  - `pub fn serialize_deepseek_tool_prompt(tools: &Value) -> String`
-  - `pub fn build_tool_conversation_prompt(history: &Value, tools: &Value) -> String`
-  - `pub fn parse_deepseek_tool_calls(raw: &str) -> Option<(String, Vec<OpenAiToolCall>)>`
-  - `pub fn parse_loose_json_object(raw: &str) -> Option<Value>`
-  - `pub fn extract_call(block: &str) -> Option<Value>`
-  - `pub fn parse_dsml_blocks(text: &str) -> Vec<Value>`
-  - `pub fn get_requested_tool_names(tools: &Value) -> Vec<String>`
-  - `pub fn resolve_requested_tool_name(name: &str, requested: &[String]) -> Option<String>`
-  - `pub fn get_tool_nonce(tools: &Value) -> String`
-  - `pub fn validate_tool_arguments(tools: &Value, cache: &mut ValidatorCache, name: &str, args: &Value) -> bool`
-  - `pub fn finalize_bound_calls(raw: &str, parsed: (String, Option<Vec<OpenAiToolCall>>), tools: &Value, cache: &mut ValidatorCache) -> (String, Option<Vec<OpenAiToolCall>>)`
-  - `pub fn finalize_parsed_tool_calls(raw: &str, parsed: (String, Option<Vec<OpenAiToolCall>>), tools: &Value, cache: &mut ValidatorCache) -> (String, Option<Vec<OpenAiToolCall>>)`
-  - `pub fn has_malformed_deepseek_tool_markup(text: &str) -> bool`
-  - `pub fn has_malformed_deepseek_tool_intent(text: &str, tools: &Value) -> bool`
+- Public API (snake_case of upstream names). **Two corrections:** upstream keeps
+  `extractCall` and `parseDsmlBlocks` **private** to `deepseekWebTools.ts` (they
+  are `function`, not `export function`) — expose them `pub(crate)` in Rust so
+  only tests and the module surface can reach them, not the crate boundary.
+  - `pub(crate) fn extract_call(block: &str) -> Option<Value>`
+  - `pub(crate) fn parse_dsml_blocks(text: &str, requested: &[String]) -> Vec<Value>`
+    — upstream signature is `parseDsmlBlocks(text, requested: RequestedToolName[])`,
+    it takes the requested-tool list. The earlier `fn parse_dsml_blocks(text)` would
+    not compile against the source.
+  - `pub fn serialize_deepseek_tool_prompt(tools: &Value) -> String` (exported)
+  - `pub fn build_tool_conversation_prompt(history: &Value, tools: &Value) -> String` (exported)
+  - `pub fn parse_deepseek_tool_calls(raw: &str) -> Option<(String, Vec<OpenAiToolCall>)>` (exported)
+  - `pub fn get_requested_tool_names(tools: &Value) -> Vec<String>` (from `webTools.ts`)
+  - `pub fn resolve_requested_tool_name(name: &str, requested: &[String]) -> Option<String>` (from `webTools.ts`)
+  - `pub fn get_tool_nonce(tools: &Value) -> String` (from `webTools.ts`)
+  - `pub fn parse_loose_json_object(raw: &str) -> Option<Value>` (from `webTools.ts`)
+  - `pub fn validate_tool_arguments(tools: &Value, cache: &mut ValidatorCache, name: &str, args: &Value) -> bool` (binding)
+  - `pub fn finalize_bound_calls(raw: &str, parsed: (String, Option<Vec<OpenAiToolCall>>), tools: &Value, cache: &mut ValidatorCache) -> (String, Option<Vec<OpenAiToolCall>>)` (binding)
+  - `pub fn finalize_parsed_tool_calls(raw: &str, parsed: (String, Option<Vec<OpenAiToolCall>>), tools: &Value, cache: &mut ValidatorCache) -> (String, Option<Vec<OpenAiToolCall>>)` (binding)
+  - `pub fn has_malformed_deepseek_tool_markup(text: &str) -> bool` (binding)
+  - `pub fn has_malformed_deepseek_tool_intent(text: &str, tools: &Value) -> bool` (binding)
+  - `pub fn as_record(value: &Value) -> Option<&Map<String, Value>>` (binding)
+- JSON-Schema validation must be **draft 2020-12**, not an arbitrary subset:
+  upstream is `new Ajv2020({ strict:false, allErrors:false, validateFormats:false })`
+  (`deepseekWebToolBinding.ts:5,20`). Note at minimum: draft-2020-12 dropped
+  `definitions`, treats `boolean` schemas as valid, honours `unevaluatedProperties`
+  (optional — skip it if unsupported), and rejects unknown keywords only when
+  `strict`. Validate against the same keyword set Ajv would, and document any
+  keyword the hand-rolled validator does not support as a comment so the gap is
+  visible. Cache key = hash of the serialized `parameters` schema.
 - The fullwidth-pipe regex in `hasMalformedDeepSeekToolMarkup` (`｜｜` / `｜`) must be
   reproduced byte-for-byte as a `&'static str` pattern.
 - Wire-in is OUT OF SCOPE for this task: the deepseek *web-session transport* is missing
@@ -369,11 +411,22 @@ have left; compression is fail-open (never 500s).
 3. `map_valued_private_keys_stripped_before_compress` — any `_`-prefixed key whose value
    is a Rust-side map is removed from the compressor input and re-attached after
    (upstream deletes them from `postInput` and restores them post-transform).
-4. `compression_success_updates_tokens_and_meta` — a stub `run_post_translation_compression`
-   closure returning `CompressionResult { tokens_saved: 42, annotation: Some("x-glyph") }`
-   sets `tokens_compressed = Some(42)` and `compression_response_meta = Some("x-glyph")`.
-5. `compression_failure_is_fail_open` — the closure returns `Err(_)`; the stage returns
-   Ok, leaves `tokens_compressed = None`, and the translated body is unchanged.
+4. `compression_success_updates_tokens_and_meta` — a stub
+   `run_post_translation_compression` closure returning
+   `CompressionResult { body: <compressed body>, compressed: true, stats: Some(CompressionStats { original_tokens: 100, compressed_tokens: 58, .. }) }`
+   sets `tokens_compressed = Some(42)` and `compression_response_meta` to the
+   annotation derived from stats. **The earlier draft's `CompressionResult
+   { tokens_saved: 42, annotation: Some("x-glyph") }` does not exist upstream** —
+   `open-sse/services/compression/types.ts:390` is
+   `{ body, compressed, stats }`, and the saved-token count is *computed* in the
+   stage as `stats.originalTokens - stats.compressedTokens` (clamped at 0), then
+   **accumulated** (`tokensCompressed += …`), not assigned. Fixture must assert
+   accumulation across two calls, and must assert `compressed: false` leaves the
+   body and `tokens_compressed` untouched (upstream gates everything on
+   `if (postResult.compressed)`).
+5. `compression_failure_is_fail_open` — the closure returns `Err(_)`; the stage catches
+   it (upstream wraps the whole body in `try/catch` with a `log.warn`), returns `Ok(())`,
+   leaves `tokens_compressed` at its prior value, and the translated body is unchanged.
 6. `gate_disabled_is_noop` — `run_post_translation_compression = false` → body untouched.
 7. `partial_state_preserved_on_mid_stage_error` — if the analytics write path fails after
    `tokens_compressed` is set, `tokens_compressed` stays set (matches the inline block
@@ -385,18 +438,33 @@ have left; compression is fail-open (never 500s).
 ### Implementation
 
 - New file `src/translate/post_tx_compression.rs` (`pub mod post_tx_compression;`).
-- Types:
-  - `pub struct CompressionResult { pub tokens_saved: i64, pub annotation: Option<String> }`
-    (mirrors `services/compression/types.ts::CompressionResult`).
+- Types (mirror `open-sse/services/compression/types.ts:318,390` verbatim — do not invent fields):
+  - `pub struct CompressionStats { pub original_tokens: i64, pub compressed_tokens: i64,
+    pub savings_percent: f64, pub techniques_used: Vec<String>, pub mode: String,
+    pub timestamp: i64, /* remaining upstream fields optional */ }`
+  - `pub struct CompressionResult { pub body: Value, pub compressed: bool,
+    pub stats: Option<CompressionStats> }`
   - `pub struct PostTranslationCompressionState<'a> { pub translated_body: &'a mut Value,
     pub tokens_compressed: Option<i64>, pub compression_response_meta: Option<String>,
-    pub compression_analytics_write: Option<()> }`.
+    pub compression_analytics_write_promise: Option<()> }`
+    — the fourth upstream field is a *promise* (`compressionAnalyticsWritePromise`),
+    not an analytics record; in sync Rust it is the awaited `Option<()>` marker.
   - `pub struct PostTranslationCompressionCtx<'a> { pub run_enabled: bool,
     pub provider: Option<&'a str>, pub effective_model: Option<&'a str>,
     pub effective_service_tier: Option<&'a str>, pub combo_name: Option<&'a str>,
-    pub skill_request_id: &'a str, pub source_format: &'a str, pub target_format: &'a str }`.
+    pub skill_request_id: &'a str, pub source_format: &'a str, pub target_format: &'a str }`
 - Public API:
   - `pub async fn apply_post_translation_compression<F, Fut>(state: &mut PostTranslationCompressionState<'_>, ctx: PostTranslationCompressionCtx<'_>, run: F) -> Result<(), anyhow::Error> where F: FnOnce(Value) -> Fut, Fut: Future<Output = Result<CompressionResult, anyhow::Error>>`
+- Semantics that must be ported exactly (all from `postTranslationCompression.ts`):
+  - Everything sits inside `if ctx.run_enabled` **and** inside `if result.compressed`.
+    A `compressed: false` result must not touch `translated_body` or the counters.
+  - `translated_body` = `result.body` **plus** the restored private-key map fields;
+    the map-valued side channels are collected *before* compression and re-attached
+    *after* (non-enumerable upstream — in Rust, keep them out of the JSON and carry
+    them in the caller's `HashMap<String,String>`; do not serialize them).
+  - `tokens_compressed = tokens_compressed.unwrap_or(0) + max(0, original - compressed)`.
+  - `compression_response_meta` **appends** with `"; "` when already set, never overwrites.
+  - Any error from the closure → `Ok(())`, body untouched, `warn` log.
 - The OmniGlyph transform itself lives in `services/compression/strategySelector.ts`
   upstream and is NOT in scope — the stage consumes a closure. The fork already has a
   compression service (pre-dispatch); reuse it via the closure. Do NOT port
@@ -419,42 +487,66 @@ backs `/v1/audio/translations`. The fork routes the endpoint as passthrough (see
 
 ### Fixtures (`src/translate/audio_tests.rs`, `mod tests`)
 
-1. `multipart_audio_field_extracted` — a `multipart/form-data` body with `audio` (mp3
-   bytes), `model`, `prompt`, `response_format`, `temperature`, `language` extracts to a
-   typed struct with the right fields.
-2. `required_fields_enforced` — missing `audio` or `model` → error, no upstream call.
-3. `response_format_json_parsed` — upstream returns a JSON object with `text` → forwarded
-   as-is.
-4. `response_format_verbose_json_parsed` — `verbose_json` shape (with `segments`) is
-   forwarded, not flattened.
-5. `response_format_text_passed_through` — plain-text body forwarded with
-   `content-type: text/plain`.
-6. `language_and_prompt_forwarded` — `language="en"`, `prompt="…"` reach the upstream
-   request body.
-7. `temperature_clamped` — `temperature=2.0` → error or clamp per upstream
-   (`temperature` ∈ [0,2]).
-8. `unsupported_format_rejected` — a non-audio content type → 4xx, not a 500.
+Upstream contract, read from `open-sse/handlers/audioTranslation.ts:38-120`:
+the multipart field is **`file`**, not `audio`; `language` is **not** forwarded
+(Whisper translate-to-English has no source-language param — only `prompt`,
+`response_format`, `temperature` are copied); and there is **no** request-side
+`temperature` validation at all. Fixtures below match that, not a guess.
+
+1. `multipart_file_field_extracted` — a `multipart/form-data` body with `file`
+   (mp3 bytes), `model`, `prompt`, `response_format`, `temperature` extracts to a
+   typed struct with the right fields. (The upstream field is `file`; a fixture
+   written against `audio` will fail against the real endpoint.)
+2. `required_fields_enforced` — missing `file` or `model` → 400 with
+   `"file is required"` / `"model is required"`, no upstream call.
+3. `response_format_json_parsed` — upstream returns a JSON object with `text` →
+   forwarded as-is with the upstream `content-type`.
+4. `response_format_verbose_json_parsed` — `verbose_json` shape (with `segments`)
+   is forwarded, not flattened. The fork does not parse it — it relays bytes plus
+   `content-type: application/json`, exactly as upstream does.
+5. `response_format_text_passed_through` — plain-text body forwarded with the
+   upstream `content-type` echoed (`audioTranslation.ts:` `res.headers.get(
+   "content-type") || "application/json"`), not hardcoded `text/plain`.
+6. `prompt_and_response_format_forwarded` — `prompt="…"`, `response_format="json"`
+   appear in the rebuilt multipart body; `temperature` is stringified via
+   `String(val)` like every other extra field.
+7. `language_dropped_not_forwarded` — a multipart body carrying `language="en"`
+   produces an upstream body with **no** `language` field. This is the upstream
+   behaviour (`extraFields` loop only covers prompt/response_format/temperature);
+   forwarding `language` would be a silent divergence.
+8. `non_multipart_content_type_rejected` — a non-`multipart/form-data` content
+   type → 4xx, not a 500 and not a passthrough.
 
 ### Implementation
 
 - New file `src/translate/audio.rs` (`pub mod audio;`).
 - Public API:
-  - `pub struct AudioTranslationRequest { pub audio: Vec<u8>, pub audio_mime: String,
-    pub model: String, pub prompt: Option<String>, pub response_format: AudioResponseFormat,
-    pub temperature: Option<f64>, pub language: Option<String> }`
-  - `pub enum AudioResponseFormat { Text, Json, VerboseJson, Srt, Vtt }`
+  - `pub struct AudioTranslationRequest { pub file: Vec<u8>,
+    pub file_filename: String, pub file_mime: String, pub model: String,
+    pub prompt: Option<String>, pub response_format: Option<String>,
+    pub temperature: Option<String> }` — `temperature` stays a `String` because
+    upstream never parses it (`String(val)`), and `response_format` likewise
+    (`None` = upstream default). Do **not** add a `language` field.
   - `pub fn parse_audio_translation_multipart(content_type: &str, body: &[u8]) -> Result<AudioTranslationRequest, AudioTranslateError>`
-  - `pub fn build_upstream_body(req: &AudioTranslationRequest) -> Result<Value, AudioTranslateError>`
-    (for the JSON-bearing formats; binary formats pass the raw bytes).
+  - `pub fn build_upstream_multipart(req: &AudioTranslationRequest) -> Result<(Vec<u8>, String), AudioTranslateError>`
+    — returns `(body, content_type)`. The fork has no JSON body to build here;
+    every `response_format` upstream accepts is still a multipart *request*, only
+    the *response* varies. `AudioResponseFormat`/`build_upstream_body(-> Value)`
+    from the earlier draft was wrong on both counts.
 - Multipart parsing: hand-rolled from the `multipart/form-data` boundary — NO new crate
   (axum's `Multipart` extractor is available; prefer that at the handler layer and keep
   `parse_audio_translation_multipart` as the pure, testable core).
-- Wire-in: update the existing `/v1/audio/translations` handler to call
-  `parse_audio_translation_multipart` → `build_upstream_body` instead of passing the raw
-  multipart body through. Keep the passthrough fallback for `srt`/`vtt`.
+- Wire-in: `src/server/chat.rs:365` is a `raw_passthrough_handler!` macro invocation
+  (`raw_passthrough_handler!(passthrough_audio_translations, "audio/translations")`),
+  not a hand-written handler — there is no function body to "swap". Remove that
+  one macro invocation and write a real `async fn passthrough_audio_translations`
+  above it that calls `parse_audio_translation_multipart` →
+  `build_upstream_multipart` → the existing `forward_single_provider` path. Keep the
+  route in `src/server/mod.rs:59` unchanged. If that is more surface than the gap
+  is worth, leave the passthrough and mark the gap `partial` — do NOT half-wire it.
 - Do NOT port `audioSpeech.ts` / `audioTranscription.ts` — out of scope.
 
-**Acceptance:**8 fixtures pass; `curl -F audio=@x.mp3 -F model=whisper-1
+**Acceptance:**8 fixtures pass; `curl -F file=@x.mp3 -F model=whisper-1
 http://127.0.0.1:<port>/v1/audio/translations` against a stub upstream returns the same
 body the stub produced (manual smoke, document in the PR).
 
@@ -471,7 +563,9 @@ body the stub produced (manual smoke, document in the PR).
 
 ## Definition of done
 
-- [ ] All 75 fixtures above written and passing (`cargo test --lib translate::`).
+- [ ] All 77 fixtures above written and passing (`cargo test --lib translate::`):
+      Gap 1 = 17, Gap 2 = 22 (9 maxTokens + 13 schema), Gap 3 = 22,
+      Gap 4 = 8, Gap 5 = 8.
 - [ ] `cargo build --release` succeeds; binary ≤ +1 MB vs baseline.
 - [ ] No new clippy warnings introduced (do **not** gate on
       `cargo clippy --all-targets -- -D warnings` — pre-existing warnings make it

@@ -291,3 +291,36 @@ fixtures across 5 new Rust files, no `Cargo.toml` edit, no CI gate.
 
 **Next action (you, <2 min):** reply "go gap 1+2" to dispatch the translator
 wave (no `Cargo.toml` edit, no CI gate), or "go sqlite" to run the spike.
+
+## Tick 22 — 2026-12-05 21:50 +0330
+
+**Headline: the translator spec was audited against upstream source for the first
+time, and six of its fixtures/APIs were wrong.** Same class of bug as tick 21's
+sqlite spec: plausible-looking spec, verified only by path existence, that would
+have produced a green diff that does something different from upstream.
+
+**Fixed in `catchup/wave-xlate/TASK.md` (8 defects):**
+
+| # | Gap | Was | Is |
+|---|---|---|---|
+| 1 | 2 | `max_tokens:-5` → 64000 | → **1** (`\|\|` is truthy for -5, clamp catches it) |
+| 2 | 5 | multipart field `audio` | **`file`** (`audioTranslation.ts:53`) |
+| 3 | 5 | `language` forwarded, temp clamped | dropped / no validation |
+| 4 | 5 | "swap the handler" | handler is a macro call, no body; +multipart not JSON |
+| 5 | 4 | `CompressionResult{tokens_saved,annotation}` | `{body,compressed,stats}`, accumulated |
+| 6 | 2 | `inject_empty_reasoning(fn(content))` | `(messages,provider,model)` + replay gate |
+| 7 | 2 | union = anyOf/oneOf | anyOf/oneOf/**allOf** |
+| 8 | 3 | `extractCall`/`parseDsmlBlocks` public | private; dsml takes `requested` |
+
+Fixture count corrected 75 → **77** (Gap-2 split added 2 guard cases); per-gap
+17/22/22/8/8. Spec 36.7 KB, under the 40 KB cap.
+
+**`wave-sqlite/TASK.md`** re-verified at symbol level, unchanged and correct.
+
+**Verified, not assumed:** every one of the 7 upstream paths exists at EDGE
+`e5853e43`; all 4 fork anchors land on the real symbols; none of the 4 new modules
+exist yet; `git diff --check` clean.
+
+**Next action (you, <2 min):** reply **"go gap 1+2"** to dispatch the translator
+wave (no `Cargo.toml` edit, no CI gate) or **"go sqlite"**. Nothing else is
+blocking — both specs are now source-verified and dispatchable.
