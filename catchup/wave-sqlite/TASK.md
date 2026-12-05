@@ -21,9 +21,10 @@ then date-named ones like this.
 
 ## 1. Why this task exists
 
-The Rust fork has **no SQL persistence**. Durable state lives in JSON files flushed
-with `std::fs::write` (`src/state.rs` lines 765, 827, 854, 947), and aggregate state
-lives in-memory on `AppState`. Upstream (TypeScript, `better-sqlite3`) has **268 SQL
+The Rust fork has **no SQL persistence**. Durable state lives in JSON files written
+by one atomic persist site — `fn persist`, `src/server/providers_admin.rs:82-115`
+(temp file at mode `0o600` + `rename`) — and aggregate state lives in-memory on
+`AppState`. Upstream (TypeScript, `better-sqlite3`) has **268 SQL
 migrations** under `~/work/upstream/src/lib/db/migrations/`. `catchup/DELTA.md:18`
 records this as *structural divergence — needs user decision*. `catchup/REPORT.md:53`
 records the chosen direction: **port via sqlx + SQLite**, not a JSON re-map.
@@ -46,9 +47,10 @@ Out of scope for this spike (do not touch):
 - `Cargo.toml` — the only place a new dependency is added. `[dependencies]` block is
   at the top of the file; `[profile.release]` uses `opt-level=2`, `lto=false`,
   `strip=true`.
-- `src/state.rs` (1169 lines) — `AppState` holds `provider_connections` at line ~220
-  and flushes JSON at lines 765, 827, 854, 947. This is the module that gains a
-  `SqlitePool` handle.
+- `src/state.rs` (1169 lines) — `AppState` holds `provider_connections` at line ~224
+  (`ProviderConnectionStore`, constructed at `:245`) and gains a `SqlitePool` handle
+  here. **No write site lives in this file** — its `provider-connections.json`
+  references at `:854/:881/:974` are `mod tests` fixtures.
 - `src/config.rs` (1151 lines) — `Config` loading; NOT modified. SQLite owns durable
   *state*, TOML/JSON still own *configuration*. First-wins layering unchanged.
 - `src/router/{circuit.rs,combo.rs,rate.rs}` — in-memory circuit/combo/rate state;
@@ -76,18 +78,18 @@ fork-specific deviation is needed.
 |----|---------------------------------------------|------:|------:|----------:|------------|-----------|
 | 001 | `001_initial_schema.sql`                  |  226 | 6420 | ~35 | `src/state.rs` (`AppState`) — new core tables | **yes** |
 | 002 | `002_mcp_a2a_tables.sql`                  |   95 | 3553 | ~18 | MCP/A2A routes missing in fork | no (N/A) |
-| 003 | `003_provider_node_custom_paths.sql`      |    5 |  282 |   2 | `provider_connections.custom_paths` | **yes** |
-| 004 | `004_proxy_registry.sql`                  |   31 | 1080 |   6 | new `proxy_registry` (fork has none) | **yes** |
-| 005 | `005_combo_agent_fields.sql`              |   19 | 1125 |   4 | `combos` (fork `/v1/combos*`, `src/router/combo.rs`) | **yes** |
-| 006 | `006_detailed_request_logs.sql`           |   42 | 1780 |   6 | new `request_logs` (fork has no durable log) | **yes** |
-| 007 | `007_search_request_type.sql`             |    4 |  315 |   2 | `request_logs.request_type` enum | **yes** |
-| 008 | `008_registered_keys.sql`                 |   65 | 3433 |   7 | `api_keys` + 3 quota tables (fork `/v1/api-keys*`) | **yes** |
-| 009 | `009_requested_model.sql`                 |    9 |  532 |   2 | `request_logs.requested_model` column | **yes** |
+| 003 | `003_provider_node_custom_paths.sql`      |    5 |  282 |   2 | `provider_nodes.chat_path` / `.models_path` (fork has none) | **yes** |
+| 004 | `004_proxy_registry.sql`                  |   31 | 1080 |   6 | new `proxy_registry` + `proxy_assignments` | **yes** |
+| 005 | `005_combo_agent_fields.sql`              |   19 | 1125 |   4 | `combos` agent columns (fork `/v1/combos*`, `src/router/combo.rs`) | **yes** |
+| 006 | `006_detailed_request_logs.sql`           |   42 | 1780 |   6 | new `request_detail_logs` (ring-buffer, 500 rows) | **yes** |
+| 007 | `007_search_request_type.sql`             |    4 |  315 |   2 | `call_logs.request_type` + idx | **yes** |
+| 008 | `008_registered_keys.sql`                 |   65 | 3433 |   7 | new `registered_keys` + `provider_key_limits` + `account_key_limits` (fork `/v1/api-keys*`) | **yes** |
+| 009 | `009_requested_model.sql`                 |    9 |  532 |   2 | `call_logs.requested_model` column | **yes** |
 | 010 | `010_model_combo_mappings.sql`            |   19 |  929 |   3 | new `model_combo_mappings` (route missing) | **yes** |
 | 011 | `011_webhooks.sql`                        |   15 |  422 |   1 | webhooks route missing | no (N/A) |
-| 012 | `012_fix_token_input_cache_tokens.sql`    |   14 |  670 |   1 | amends `request_logs.token_*` | **yes** |
+| 012 | `012_fix_token_input_cache_tokens.sql`    |   14 |  670 |   1 | amends `usage_history.tokens_input` | **yes** |
 | 013 | `013_quota_snapshots.sql`                 |   19 |  840 |   4 | new `quota_snapshots` (fork `/v1/quotas` in-memory) | **yes** |
-| 014 | `014_unified_log_artifacts.sql`           |   15 |  478 |   2 | new `log_artifacts` | **yes** |
+| 014 | `014_unified_log_artifacts.sql`           |   15 |  478 |   2 | migrates `key_value` settings | **yes** |
 | 015 | `015_create_memories.sql`                 |   22 |  864 |   5 | memories route missing | no (N/A) |
 | 016 | `016_create_skills.sql`                   |   36 | 1433 |   8 | skills route missing | no (N/A) |
 | 017 | `017_version_manager_upstream_proxy.sql`  |   56 | 3780 |   6 | version-manager route missing | no (N/A) |
@@ -95,10 +97,14 @@ fork-specific deviation is needed.
 | 019 | `019_context_handoffs.sql`                |   28 | 1215 |   4 | context-handoff route missing | no (N/A) |
 | 020 | `020_combo_sort_order.sql`                |   16 |  369 |   2 | `combos.sort_order` column | **yes** |
 
-**In-scope (16):** 001, 003–010, 012–014, 018, 020.
+**In-scope (14):** 001, 003, 004, 005, 006, 007, 008, 009, 010, 012, 013, 014, 018, 020.
 **N/A this spike (6):** 002, 011, 015, 016, 017, 019 — record them in the mapping
 table as "skipped: route missing", but do **not** run their SQL. The migration
 runner must still reserve their sequence numbers so a later wave can slot them in.
+
+> Audit 2026-12-05T22:35+03:30: this block previously read "In-scope (16)" with the
+> same 14/6 split — 14 is correct, the count was off by two. §7 step 9 and §9's
+> in-scope checkbox carry the same number.
 
 ### 3.1 What 001 actually creates (schema spine)
 
@@ -132,7 +138,68 @@ Three tables: `registered_keys` (auto-provisioned API keys with quota metadata;
 first 8 chars for display), `provider_key_limits`, `account_key_limits`.
 All TEXT PK / TEXT ISO timestamps / `INTEGER NOT NULL DEFAULT` booleans.
 
-### 3.3 FTS5 note (informational only)
+### 3.3 Migrations 007 / 009 / 018 are **idempotency-skipped** upstream — `sqlx::migrate!` will fail on them
+
+This is the single most important finding in this spec. Audited 2026-12-05T22:55+03:30
+by extracting every `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` from the 14 in-scope
+files and diffing them against `001`'s column list.
+
+**`001_initial_schema.sql` already declares the columns that 007, 009 and 018 add:**
+
+| Migration | Column(s) it `ADD`s | Already in 001? |
+|-----------|---------------------|-----------------|
+| `007_search_request_type.sql` | `call_logs.request_type` | **yes** (`001:131`) |
+| `009_requested_model.sql` | `call_logs.requested_model` | **yes** (`001:120`) |
+| `018_call_logs_detailed_tokens.sql` | `call_logs.tokens_cache_read`, `.tokens_cache_creation`, `.tokens_reasoning` | **yes** (`001:125-131`) |
+
+That means on a *fresh* database those three emit SQLite error
+`duplicate column name: <col>`.
+
+Upstream does not tolerate this with `IF NOT EXISTS` — it **pre-checks and skips**.
+`migrationRunner.ts:1300` calls `isSchemaAlreadyApplied(db, migration)`
+(`migrationRunner.ts:506`), whose cases are exactly:
+
+```ts
+case "007": return hasColumn(db, "call_logs", "request_type");
+case "009": return hasColumn(db, "call_logs", "requested_model");
+case "018": return (hasColumn(db,"call_logs","tokens_cache_read") &&
+                    hasColumn(db,"call_logs","tokens_cache_creation") &&
+                    hasColumn(db,"call_logs","tokens_reasoning"));
+```
+
+and on a true `duplicate column name` it falls back to
+`applyMigrationSkippingExistingColumns` + `assertAddedColumnsPresent`
+(`:1331-1340`). Every applied version is recorded in `_omniroute_migrations`.
+
+**`sqlx::migrate!` has no equivalent.** It is a strict ordered runner: it executes each
+file and aborts the whole boot on the first SQL error. So the Section 9 acceptance line
+*"All 14 in-scope migrations run cleanly via `sqlx::migrate!`"* is **unsatisfiable as
+written** — the worker would either fail the gate or, worse, "fix" it by editing 007/009/018
+so they diverge from upstream.
+
+**Required resolution (pick one, record the choice in the PR body):**
+
+1. **Preferred — pre-flight filter, mirroring upstream.** Before `sqlx::migrate!`, open one
+   connection and read `PRAGMA table_info(call_logs)`. If the three column groups above are
+   present, mark those three versions as already applied by inserting into sqlx's
+   `_sqlx_migrations` table (or start the runner at a version/set that omits them). Do **not**
+   edit the `.sql` files. Behaviour matches upstream exactly: the columns exist, no error,
+   ledger records the version.
+2. Acceptable — copy the 14 files verbatim into `src/db/migrations/` but ship 007/009/018
+   as `-- fork-note: superseded by 001; columns already present at 001:120-131` comment-only
+   stubs, preserving the filename and sequence number. Diverges from upstream file content,
+   so it must be called out explicitly.
+3. Not acceptable — deleting 007/009/018 from the set. Sequence numbers must stay reserved
+   (see §3 note below) so a later wave can diff cleanly against upstream.
+
+Also note `012_fix_token_input_cache_tokens.sql` is **data-only** (`UPDATE usage_history …
+ SET tokens_input = tokens_input + tokens_cache_read + tokens_cache_creation`). Against an
+empty fresh DB it is a harmless no-op; but if §4.4's JSON→SQLite import runs *before* the
+migration ledger is stamped, it double-counts cache tokens on imported rows. Upstream guards
+this too (`case "012"`, `migrationRunner.ts:526-535`: skip when any version > 12 is recorded).
+Run the import **after** the ledger is complete, or gate 012 the same way.
+
+### 3.4 FTS5 note (informational only)
 
 Upstream `022_add_memory_fts5.sql` and `023_fix_memory_fts_uuid.sql` (out of
 scope) use **SQLite FTS5 virtual tables**. Not relevant to 001–020, but it
@@ -290,11 +357,8 @@ Specifically (all paths verified against this tree at `a1ea7fc`):
   fallback if the DB has 0 rows and the JSON file exists (Section 4.4 case 2).
 - **Write path**: replace the body of `fn persist`
   (`src/server/providers_admin.rs:82-115`) with upserts. **There is exactly one
-  write site, not three** — `upsert` (`:142`) and `remove` (`:157`) both funnel
-  through `persist`. Earlier drafts said "the three
-  `std::fs::write(...provider-connections.json...)` calls (lines 827, 854, 947)";
-  those three are test fixtures in `state.rs`'s `mod tests` and none of them is
-  production. Use a single transaction per `persist` call; do not open a fresh
+  write site** — `upsert` (`:142`) and `remove` (`:157`) both funnel through
+  `persist`. Use a single transaction per `persist` call; do not open a fresh
   connection per write.
 - **Preserve the 0600 contract.** `persist` today writes a temp file at mode
   `0o600` and `rename`s over the target, falling back to
@@ -390,8 +454,12 @@ not skip the gate check at step 0.
    `Cargo.toml` and `Cargo.lock` together — see the BLOCKING note in 4.1.
 4. **`src/db/` module**: `mod.rs`, `pool.rs`, `import.rs`, `tests.rs` per
    Section 4.2–4.5. Wire the pool into `AppState`.
-5. **Swap the write sites**: lines 827, 854, 947 of `src/state.rs` (and any
-   others added since this spec was written — re-grep `provider-connections.json`).
+5. **Swap the write site** (there is exactly one, see §4.5): `fn persist` at
+   `src/server/providers_admin.rs:82-115` (upsert `:142` and remove `:157` both
+   funnel through it). Do **not** touch `src/state.rs` — the line numbers an
+   earlier draft quoted there are `mod tests` fixtures, not production code.
+   Re-grep `provider-connections.json` after your edit to confirm nothing else
+   writes that path.
 6. **Tests**:
    - New: `tests/sqlite_persistence.rs` with `tempfile::TempDir` as
      `$DATA_DIR`. Cover: (a) empty DB boots and migrates, (b) JSON import
@@ -416,11 +484,14 @@ not skip the gate check at step 0.
    - `docs(catchup): record wave-sqlite resource gate results`
    Run `cargo test` before each commit. Do not run `cargo fmt --all`.
 9. **PR body**: link this file, paste the Section 8 gate table, and list
-   which of the 16 in-scope migrations are wired vs staged-only.
+   which of the 14 in-scope migrations are wired vs staged-only.
 
 Stop and ask the user (do not guess) if:
-- Any of the 16 in-scope migrations fails to parse with sqlx (sqlx's parser
+- Any of the 14 in-scope migrations fails to parse with sqlx (sqlx's parser
   is stricter than `better-sqlite3` on some SQLite syntax).
+- You cannot resolve the 007/009/018 duplicate-column conflict with §3.3
+  option 1 or 2 without editing upstream SQL. **Do not "fix" the SQL files to
+  make the gate green** — that silently forks the migration history.
 - The bundled libsqlite3 fails to build on CI.
 - Existing integration tests deadlock on the shared `$DATA_DIR`.
 - The resource gate trips any rollback trigger.
@@ -446,14 +517,18 @@ This spike is done when **all** of the following are true:
 - [ ] `src/db/` module exists with the layout from Section 4.2.
 - [ ] `Cargo.toml` has the sqlx block from Section 4.1 and **no other**
       dependency changes; version is **not** bumped.
-- [ ] All 16 in-scope migrations from Section 3 run cleanly via
-      `sqlx::migrate!` against a fresh `TempDir`.
+- [ ] All 14 in-scope migrations from Section 3 are represented in
+      `src/db/migrations/` verbatim (content, filename, sequence number).
+- [ ] The 007/009/018 duplicate-column problem is handled per §3.3 (option 1 or
+      2). `sqlx::migrate!` against a fresh `TempDir` must boot to completion with
+      all 14 in-scope migrations either applied or ledger-stamped as pre-present.
+      Include the ledger dump (`SELECT version FROM _sqlx_migrations`) in the PR.
 - [ ] The 6 N/A migrations (002, 011, 015, 016, 017, 019 — see the Section 3
       table) are documented as skipped in a `fork-note` or a `SKIPPED.md`
       under `src/db/migrations/`.
-- [ ] `provider_connections` round-trips through SQLite; the JSON writer at
-      `src/state.rs` lines 827 / 854 / 947 is replaced (or those lines have
-      moved — re-grep).
+- [ ] `provider_connections` round-trips through SQLite; the single write site
+      `fn persist` (`src/server/providers_admin.rs:82-115`) is replaced (or those
+      lines have moved — re-grep). `src/state.rs` is unchanged.
 - [ ] New tests in `tests/sqlite_persistence.rs` pass.
 - [ ] `cargo test --locked --all-features` is green (on CI; not run locally).
 - [ ] `Cargo.lock` updated in the same commit as `Cargo.toml`, with the sqlx
