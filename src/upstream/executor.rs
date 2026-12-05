@@ -610,9 +610,9 @@ mod tests {
         let c = cfg();
         let reg = Registry::new(static_registry());
         let e = reg.get("openai").unwrap();
-        let build = |api_type: CompatApiType, chat_path: Option<&str>, base_override: Option<&str>| {
+        let build = |api_type: StoredCompatApiType, chat_path: Option<&str>, base_override: Option<&str>| {
             let mut entry = (*e).clone();
-            entry.compat_api_type = api_type;
+            entry.compatible_api_type = api_type;
             entry.chat_path = chat_path.map(str::to_string);
             let base = base_override.map(str::to_string);
             build_upstream_request(&c, &reg, &entry, "openai", "m", false, None, base)
@@ -620,25 +620,41 @@ mod tests {
                 .0
         };
         assert_eq!(
-            build(CompatApiType::Embeddings, None, Some("https://relay.example/v1")),
+            build(
+                StoredCompatApiType::Embeddings,
+                None,
+                Some("https://relay.example/v1")
+            ),
             "https://relay.example/v1/embeddings"
         );
         assert_eq!(
-            build(CompatApiType::AudioTranscriptions, None, Some("https://relay.example/v1")),
+            build(
+                StoredCompatApiType::AudioTranscriptions,
+                None,
+                Some("https://relay.example/v1")
+            ),
             "https://relay.example/v1/audio/transcriptions"
         );
         assert_eq!(
-            build(CompatApiType::AudioSpeech, None, Some("https://relay.example/v1")),
+            build(
+                StoredCompatApiType::AudioSpeech,
+                None,
+                Some("https://relay.example/v1")
+            ),
             "https://relay.example/v1/audio/speech"
         );
         assert_eq!(
-            build(CompatApiType::ImagesGenerations, None, Some("https://relay.example/v1")),
+            build(
+                StoredCompatApiType::ImagesGenerations,
+                None,
+                Some("https://relay.example/v1")
+            ),
             "https://relay.example/v1/images/generations"
         );
         // custom-json keeps the operator's own path and query
         assert_eq!(
             build(
-                CompatApiType::CustomJson,
+                StoredCompatApiType::CustomJson,
                 None,
                 Some("https://relay.example/gateway/complete?version=2"),
             ),
@@ -646,18 +662,30 @@ mod tests {
         );
         // a sanitized custom chat path wins over the derived default
         assert_eq!(
-            build(CompatApiType::Embeddings, Some("/my/embed"), Some("https://relay.example/v1")),
+            build(
+                StoredCompatApiType::Embeddings,
+                Some("/my/embed"),
+                Some("https://relay.example/v1")
+            ),
             "https://relay.example/v1/my/embed"
         );
         // an invalid custom chat path falls back to the derived default
         assert_eq!(
-            build(CompatApiType::Embeddings, Some("../etc/passwd"), Some("https://relay.example/v1")),
+            build(
+                StoredCompatApiType::Embeddings,
+                Some("../etc/passwd"),
+                Some("https://relay.example/v1")
+            ),
             "https://relay.example/v1/embeddings"
         );
-        // static OpenAI providers (Chat) still get the normalizer, not the
-        // media matrix
+        // static OpenAI providers (nothing stored) still get the normalizer,
+        // not the media matrix
         assert_eq!(
-            build(CompatApiType::Chat, None, Some("https://api.dify.ai")),
+            build(
+                StoredCompatApiType::None,
+                None,
+                Some("https://api.dify.ai")
+            ),
             "https://api.dify.ai/v1/chat/completions"
         );
     }
