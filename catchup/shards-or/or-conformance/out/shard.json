@@ -1,0 +1,126 @@
+{
+  "area": "openrouter",
+  "upstream_sha": "e5853e435d2c3f613ef20f7d983e14bf0c318ac8",
+  "behaviors": [
+    {
+      "id": "openrouter-routing-policy-zdr-enforcement",
+      "upstream_ref": "open-sse/services/openRouterRouting.ts:127",
+      "contract": "Apply the saved OpenRouter policy to requests, force ZDR on completion/audio when configured, and reject policy-unavailable requests with 503.",
+      "fork_status": "missing",
+      "fork_ref": null,
+      "notes": "No saved OpenRouter routing-policy read/apply path or fail-closed 503 equivalent appears in the inspected Rust files."
+    },
+    {
+      "id": "openrouter-precision-quantization-intersection",
+      "upstream_ref": "open-sse/services/openRouterRouting.ts:51",
+      "contract": "Constrain completion quantizations by the configured policy and intersect caller preferences, expanding fp4/fp8 family aliases and rejecting empty intersections.",
+      "fork_status": "missing",
+      "fork_ref": null,
+      "notes": "Rust registry/catalog have no quantization policy or provider-preference intersection in the inspected paths."
+    },
+    {
+      "id": "openrouter-zdr-media-exceptions",
+      "upstream_ref": "open-sse/services/openRouterRouting.ts:76",
+      "contract": "Block image/video requests when caller or policy requires ZDR unless the matching media exception is enabled; image ZDR is marked unverified and video ineligible.",
+      "fork_status": "missing",
+      "fork_ref": null,
+      "notes": "No image/video ZDR gate or allowImageWithoutZdr/allowVideoWithoutZdr policy handling exists in the inspected Rust files."
+    },
+    {
+      "id": "openrouter-free-window-daily-rpm-accounting",
+      "upstream_ref": "open-sse/services/openrouterFreeWindow.ts:29",
+      "contract": "Track :free requests per account with a 20-request rolling 60-second window and a UTC daily cap of 50 or 1000.",
+      "fork_status": "partial",
+      "fork_ref": "src/router/combo.rs:674",
+      "notes": "Rust recognizes free model IDs/names, but this helper only classifies models; no OpenRouter daily counter or rolling RPM window is present in the inspected paths."
+    },
+    {
+      "id": "openrouter-free-window-account-buckets",
+      "upstream_ref": "open-sse/services/openrouterFreeWindow.ts:90",
+      "contract": "Group multiple connections into a shared free-quota bucket via providerSpecificData.openrouterAccountKey, defaulting to one bucket per connection.",
+      "fork_status": "missing",
+      "fork_ref": null,
+      "notes": "No OpenRouter account-bucket resolution or shared :free counter appears in the inspected Rust files."
+    },
+    {
+      "id": "openrouter-free-tier-purchase-quota-sync",
+      "upstream_ref": "open-sse/services/openrouterFreeWindow.ts:122",
+      "contract": "Unlock 1000 daily requests only at $10 lifetime credits and sync server quota/reset headers, including later Retry-After resets.",
+      "fork_status": "missing",
+      "fork_ref": null,
+      "notes": "The Rust free-model predicate and generic cooldown handling do not implement OpenRouter purchase-tier state or X-RateLimit/Retry-After counter correction."
+    },
+    {
+      "id": "openrouter-free-attempt-counting-and-status",
+      "upstream_ref": "open-sse/services/openrouterFreeWindow.ts:173",
+      "contract": "Count every :free attempt, including failed attempts, and expose daily and RPM used/remaining values with reset timestamps.",
+      "fork_status": "missing",
+      "fork_ref": null,
+      "notes": "No local OpenRouter free-window status or attempt-recording API is present in the inspected Rust files."
+    },
+    {
+      "id": "openrouter-key-auth-validation-endpoint",
+      "upstream_ref": "open-sse/config/providers/registry/openrouter/index.ts:12",
+      "contract": "Validate API keys against authenticated /api/v1/auth/key, since public /models does not establish key validity.",
+      "fork_status": "partial",
+      "fork_ref": "src/registry.rs:458",
+      "notes": "Rust registers OpenRouter base URL and auth, but the inspected RegistryEntry has no test-key URL field and no /auth/key probe equivalent."
+    },
+    {
+      "id": "openrouter-model-scoped-passthrough-lockout-protection",
+      "upstream_ref": "open-sse/config/providers/registry/openrouter/index.ts:21",
+      "contract": "Keep OpenRouter failures model-scoped so a stale/dead model does not cool down the connection and block unrelated models.",
+      "fork_status": "partial",
+      "fork_ref": "src/core/chat_core.rs:783",
+      "notes": "Rust has generic model-scoped cooldown handling for rate limits, but the OpenRouter registry lacks passthroughModels behavior and this does not explicitly cover OpenRouter capability/provider-preference 404s."
+    },
+    {
+      "id": "openrouter-capability-404-request-scoped",
+      "upstream_ref": "changelog.d/fixes/19686-openrouter-capability-404-no-lockout.md:1",
+      "contract": "Treat OpenRouter capability/provider-preference 404s as request-scoped failures rather than MODEL_NOT_FOUND lockouts.",
+      "fork_status": "partial",
+      "fork_ref": "src/core/chat_core.rs:763",
+      "notes": "Rust treats generic 4xx client failures as request-scoped, but the inspected code has no OpenRouter-specific recognition of capability/preference 404 messages or explicit classification that prevents a model-not-found lockout."
+    },
+    {
+      "id": "openrouter-anthropic-prompt-cache-breakpoints",
+      "upstream_ref": "changelog.d/fixes/19755-openrouter-anthropic-cache-control.md:1",
+      "contract": "Preserve up to four Claude Code prompt-cache breakpoints for OpenRouter anthropic/* models while leaving other OpenRouter families unchanged.",
+      "fork_status": "missing",
+      "fork_ref": null,
+      "notes": "Generic cache_control text appears only in the unrelated OpenCode Go request sanitizer test; no OpenRouter anthropic-family cache breakpoint preservation/cap exists in the inspected Rust paths."
+    },
+    {
+      "id": "openrouter-reference-image-edit-models",
+      "upstream_ref": "changelog.d/fixes/21271-openrouter-reference-image-edits.md:1",
+      "contract": "Recognize Krea K3 Edit and Gemini Nano Banana 2.1 in OpenRouter image-edit combos, require Krea reference input, and exclude Krea from image generation.",
+      "fork_status": "partial",
+      "fork_ref": "src/core/chat_core.rs:412",
+      "notes": "Rust filters combo candidates by generic vision capability, but the inspected catalog/combo code does not encode these OpenRouter edit-specific model rules or Krea generation exclusion."
+    },
+    {
+      "id": "openrouter-invalid-tool-regex-normalization",
+      "upstream_ref": "open-sse/handlers/chatCore/openrouterToolSchemas.ts:4",
+      "contract": "For OpenRouter only, strip malformed JSON Schema pattern constraints from nested Chat and flat Responses function tools without changing valid schema fields.",
+      "fork_status": "missing",
+      "fork_ref": null,
+      "notes": "No provider-scoped invalid-regex pattern repair appears in the inspected Rust chat core."
+    },
+    {
+      "id": "openrouter-undisclosed-precision-model-exemption",
+      "upstream_ref": "open-sse/services/openRouterRouting.ts:27",
+      "contract": "Skip quantization enforcement when every selected model is a proprietary family whose serving precision is undisclosed, unless using a preset.",
+      "fork_status": "missing",
+      "fork_ref": null,
+      "notes": "The Rust model catalog has capabilities such as modalities/context, but the inspected paths have no precision policy or proprietary-family exemption."
+    },
+    {
+      "id": "openrouter-routing-settings-schema",
+      "upstream_ref": "open-sse/config/openRouterRouting.ts:3",
+      "contract": "Accept only the listed quantization values, deduplicate them, and validate strict routing settings for ZDR and media exceptions.",
+      "fork_status": "missing",
+      "fork_ref": null,
+      "notes": "No OpenRouter routing setting schema or equivalent validated setting is defined in the inspected Rust files."
+    }
+  ]
+}
