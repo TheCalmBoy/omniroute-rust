@@ -159,8 +159,30 @@ Rationale:
 - The `sqlite` feature pulls `libsqlite3-sys`, which bundles and builds
   libsqlite3 from source (C build step). CI has **no** `libsqlite3-dev`
   install step today; bundled is the right call so no `ci.yml` change is
-  needed. Verify by running `cargo build --locked --all-features` locally
-  before pushing.
+  needed.
+
+**BLOCKING: `Cargo.lock` must be regenerated in the same commit.** `Cargo.lock` is
+tracked, and today it contains **no** `sqlx`, `sqlx-core`, `sqlx-sqlite`, or
+`libsqlite3-sys` entries. CI runs `cargo test --locked --all-features`, and
+`--locked` hard-fails with *"the lock file needs to be updated but --locked was
+passed"* the moment `Cargo.toml` gains sqlx. Adding the dependency without the
+lock change makes the first CI run fail for a reason unrelated to the migration
+code. Required sequence:
+
+1. Add the `Cargo.toml` block.
+2. In the **worker sandbox only** (which has cargo + network), run
+   `cargo build --all-features` — deliberately **without** `--locked` — and let it
+   rewrite `Cargo.lock`.
+3. Commit `Cargo.toml` **and** `Cargo.lock` together in the same commit. A
+   `Cargo.toml`-only diff is an automatic review rejection.
+4. Confirm the lock gained exactly the sqlx family (plus `libsqlite3-sys`,
+   `sqlx-macros*`, `hashlink`, `atoi`, `flume`, `futures-intrusive`,
+   `hex`, `home`, `indexmap`, `stringprep`, `unicode-bidi`, `unicode-normalization`)
+   and **no** `native-tls`/`openssl-sys` (that would mean `default-features=false`
+   was dropped).
+5. Do **not** run `cargo update -p <anything else>` — that churns unrelated pins.
+   Only new crates may appear; existing versions must stay byte-identical.
+
 - The `chrono` feature is **omitted** on purpose: upstream timestamps are
   ISO-8601 `TEXT` and the fork already formats them as `String` via
   `serde_json`. Adding chrono here would pull an extra crate for no gain.
@@ -329,9 +351,12 @@ not skip the gate check at step 0.
    from `~/work/upstream/src/lib/db/migrations/`. Do not guess at column
    names. Copy them verbatim into `src/db/migrations/` and only add a
    `# fork-note:` comment if you deviate.
-3. **Cargo.toml**: add the sqlx block from Section 4.1. Run
-   `cargo build --locked --all-features` — this compiles libsqlite3 from
-   source; expect 2–5 minutes on the first build.
+3. **Cargo.toml + Cargo.lock**: add the sqlx block from Section 4.1. Run
+   `cargo build --all-features` **without `--locked`** so Cargo.lock picks up the
+   sqlx family — this compiles libsqlite3 from source; expect 2–5 minutes on the
+   first build. Then re-run `cargo build --locked --all-features` to confirm the
+   lock is now self-consistent (this second run should be instant). Commit
+   `Cargo.toml` and `Cargo.lock` together — see the BLOCKING note in 4.1.
 4. **`src/db/` module**: `mod.rs`, `pool.rs`, `import.rs`, `tests.rs` per
    Section 4.2–4.5. Wire the pool into `AppState`.
 5. **Swap the write sites**: lines 827, 854, 947 of `src/state.rs` (and any
@@ -341,9 +366,17 @@ not skip the gate check at step 0.
      `$DATA_DIR`. Cover: (a) empty DB boots and migrates, (b) JSON import
      path, (c) round-trip a provider connection, (d) corrupted-JSON fallback
      still boots, (e) migration idempotence (run `migrate!` twice).
-   - Existing: `cargo test --locked --all-features` must stay green. Pay
-     special attention to `tests/integration.rs::opencode_free_lane_...`
-     (Section 1: this spike must not touch that lane).
+   - **Do NOT mutate the process env to point at a temp dir.** `tests/` run in
+     parallel, and `tests/integration.rs` already sets `OMNIROUTE_DATA_DIR`
+     globally (`std::env::set_var` at four sites) — a fifth writer races it and
+     produces flaky cross-test contamination. Construct the pool from an
+     explicit `PathBuf`/`&Path` instead: `pool::open(tempdir.path().join("db.sqlite"))`.
+     Pass the path into the state constructor; never read the env var inside the
+     new code path's tests.
+   - Existing: `cargo test --locked --all-features` must stay green (CI; not run
+     on the driver host). Pay special attention to
+     `tests/integration.rs::opencode_free_lane_...` (Section 1: this spike must
+     not touch that lane).
 7. **Resource gate**: run the Section 6 measurements. Fill in Section 8.
 8. **Commit**: Conventional Commits, English, imperative. Suggested split:
    - `feat(db): add sqlx sqlite spine and migrations 001-020`
@@ -391,9 +424,12 @@ This spike is done when **all** of the following are true:
       `src/state.rs` lines 827 / 854 / 947 is replaced (or those lines have
       moved — re-grep).
 - [ ] New tests in `tests/sqlite_persistence.rs` pass.
-- [ ] `cargo test --locked --all-features` is green.
-- [ ] `cargo clippy --all-targets -- -D warnings` adds **no new** warnings
-      (pre-existing ones are fine — see `AGENTS.md`).
+- [ ] `cargo test --locked --all-features` is green (on CI; not run locally).
+- [ ] `Cargo.lock` updated in the same commit as `Cargo.toml`, with the sqlx
+      family added and no unrelated version churn, and no `openssl-sys`.
+- [ ] Clippy adds **no new** warnings. Do **not** gate on
+      `cargo clippy --all-targets -- -D warnings` — the tree has pre-existing
+      warnings and `-D warnings` fails on a clean checkout (`AGENTS.md`).
 - [ ] Section 8 gate table is filled in and all four metrics are within
       limits.
 - [ ] No `.env`, no `$DATA_DIR` contents, no credentials in the diff. Run

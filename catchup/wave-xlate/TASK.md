@@ -23,12 +23,43 @@ Each gap ships **fixtures first, implementation second** (Phase-4 format).
   `deepseekWebTools.ts`, `deepseekWebToolBinding.ts` — use those entries as the
   authoritative upstream_ref per gap.
 - Each gap = one new private module under `src/translate/`, registered in
-  `src/translate/mod.rs`. Tests live in the same file inside `#[cfg(test)] mod tests`
-  (matches the existing fork convention: `openai_claude.rs` has 15 `#[test]`s, gemini 14,
-  responses 17, stream 5 — all inline).
+  `src/translate/mod.rs`.
+- **Tests go in separate `*_tests.rs` files, not inline.** The existing fork
+  convention is inline `#[cfg(test)] mod tests` (`openai_claude.rs` 15 `#[test]`s,
+  gemini 14, responses 17, stream 5), but this wave adds ~75 fixtures — inline
+  would bury the impl. So: `src/translate/helpers_tests.rs`,
+  `src/translate/deepseek_tests.rs`, `src/translate/audio_tests.rs`.
+  - Register each in `src/translate/mod.rs` as:
+    ```rust
+    #[cfg(test)]
+    mod helpers_tests;
+    #[cfg(test)]
+    mod deepseek_tests;
+    ```
+    The `#[cfg(test)]` attribute is required — without it the file compiles into
+    release builds and `cargo build --release` fails on unused code.
+  - Do **not** also add inline `mod tests` blocks for the same fixtures; one home
+    each. Inline is still fine for anything the impl file already has.
+  - Both new `_tests.rs` files hold fixtures for more than one gap
+    (`helpers_tests.rs` carries Gap 1, Gap 2, and Gap 4). Split them into
+    `mod max_tokens { … }`, `mod schema_coercion { … }`,
+    `mod post_tx_compression { … }` sub-modules so `cargo test --lib
+    translate::helpers_tests::max_tokens` still filters cleanly.
 - Public fns use `pub(crate)` if only chat_core consumes them; `pub` otherwise.
 - Acceptance for each gap: `cargo test --lib translate::<mod>` green,
-  `cargo clippy --all-targets -- -D warnings` clean, `cargo build --release` succeeds.
+  **no new** clippy warnings, `cargo build --release` succeeds.
+  - **Do NOT use `cargo clippy --all-targets -- -D warnings` as a gate.** The tree
+    has pre-existing warnings, so `-D warnings` fails on a clean checkout
+    (`AGENTS.md`). Judge "no new warnings" by reading the diff against the
+    pre-existing set.
+  - **Do NOT run cargo/clippy locally.** The host runs no local cargo (Actions
+    only). Acceptance is the CI `cargo test --locked --all-features` run on the
+    pushed branch. Local gates that a worker must run are `git diff --check` and
+    `rustfmt --check` on touched files only (never `cargo fmt --all`).
+  - `validate` filters are substring matches: `translate::helpers` matches
+    `translate::helpers_tests::*`, `translate::deepseek` matches
+    `translate::deepseek_tests::*`. Both need a `#[cfg(test)] mod` line in
+    `src/translate/mod.rs` or the filter finds nothing and "passes" vacuously.
 
 ## Upstream refs (path@SHA)
 
@@ -311,7 +342,8 @@ Malformed detection:
   `src/core/chat_core.rs` as a comment only — no behaviour change there.
 
 **Acceptance:**22 fixtures pass; `cargo test --lib translate::deepseek` green;
-`cargo clippy --all-targets -- -D warnings` clean; no new crates.
+no new clippy warnings (see top-of-file rule: `-D warnings` is not a gate, and
+cargo does not run locally); no new crates.
 
 ---
 
@@ -441,7 +473,9 @@ body the stub produced (manual smoke, document in the PR).
 
 - [ ] All 75 fixtures above written and passing (`cargo test --lib translate::`).
 - [ ] `cargo build --release` succeeds; binary ≤ +1 MB vs baseline.
-- [ ] `cargo clippy --all-targets -- -D warnings` clean.
+- [ ] No new clippy warnings introduced (do **not** gate on
+      `cargo clippy --all-targets -- -D warnings` — pre-existing warnings make it
+      fail on a clean checkout).
 - [ ] No new crates in `Cargo.toml`. No `unsafe`. No `build.rs`. No `.github/` edits.
 - [ ] Idle RSS at `OMNIROUTE_DATA_DIR=$(mktemp -d) ./target/release/omniroute serve
       --port 20129` ≤ 150 MB (AGENTS.md budget).

@@ -230,3 +230,23 @@ upstream change absorbed.**
 
 **Next action (you, <2 min):** reply "go gap 1+2" — then the driver dispatches
 Gap 1+2 (61 fixtures, 5 new Rust files, no CI gate, no `Cargo.toml` edit).
+
+## Tick 21 (2026-12-05 20:24 +0330) — spec audit found and fixed 3 dispatch-blockers
+- **Did real verification** the previous 7 ticks had skipped: ran each spec's
+  acceptance commands against the current tree (no cargo, so via grep + the
+  lock file + `ci.yml` + `AGENTS.md`).
+- **Fixed:** illegal `-D warnings` clippy gate in both specs; missing
+  `Cargo.lock` regeneration step in `wave-sqlite` (would have failed CI on
+  `--locked`); self-contradictory test layout in `wave-xlate` (inline vs
+  separate `_tests.rs` files); vacuous `translate::helpers` test filter; and a
+  parallel-test race on `OMNIROUTE_DATA_DIR` in `wave-sqlite`.
+- **Verified:** 75 fixtures (17+20+22+8+8); 20-row migration table with 16
+  in-scope (consistent with the "16" wording elsewhere); `Cargo.lock` has zero
+  sqlx entries; live 20128 `/healthz` → 200 in 0.004 s.
+- **Still hold on origin push** (39 ahead). No `Cargo.toml` edit, no `src/`
+  change, no cargo run.
+- **8th consecutive no-code tick.** The specs are now executable end-to-end;
+  further sweeps cannot find more.
+
+**Next action (you, <2 min):** reply "go gap 1+2" to dispatch the wave — 75
+fixtures across 5 new Rust files, no `Cargo.toml` edit, no CI gate.

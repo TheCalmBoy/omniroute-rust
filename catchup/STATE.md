@@ -356,3 +356,53 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - **Recommendation: HALT after this tick.** Further ticks can only re-derive the
   above. Resume on (a) explicit Gap 1+2 dispatch authorization, or (b) a widened
   mandate.
+
+## Tick 21 (2026-12-05 20:24 +0330) — both specs had three dispatch-blocking defects; fixed
+- **Real work this tick, not a sweep.** Ran the specs' own acceptance commands to
+  the extent possible without cargo and found defects that would have burned a
+  worker run. All three are fixed in place.
+- **Defect 1 — illegal clippy gate (both specs).** Both said
+  `cargo clippy --all-targets -- -D warnings` **clean**. `AGENTS.md` states that
+  command fails on a clean checkout due to pre-existing warnings; there is no
+  `[lints]` section in `Cargo.toml` and no clippy step in `ci.yml`. A worker
+  following the spec literally would have declared failure on a correct diff.
+  Fixed: gate is now "no new warnings", with an explicit do-not-run note.
+- **Defect 2 — `wave-sqlite` would fail CI on locked mode.** `Cargo.lock` is
+  tracked and contains **zero** `sqlx*` / `libsqlite3-sys` entries today.
+  `ci.yml` runs `cargo test --locked --all-features`; adding sqlx to
+  `Cargo.toml` alone makes `--locked` hard-fail with "lock file needs to be
+  updated". The spec never mentioned `Cargo.lock` at all. Fixed: added a
+  BLOCKING section in 4.1 with the exact sequence (build **without** `--locked`
+  in the worker sandbox to regenerate, then re-run `--locked` to confirm), the
+  expected crate list, the `openssl` negative check, and a "no unrelated
+  `cargo update`" rule. Runbook step 3 and Definition-of-done updated to match.
+- **Defect 3 — `wave-xlate` test layout contradicted itself.** Line 25-28 said
+  tests live inline in `#[cfg(test)] mod tests` (the existing fork convention),
+  while every Fixtures section named separate files (`helpers_tests.rs`,
+  `deepseek_tests.rs`, `audio_tests.rs`). Resolved in favour of separate files
+  (75 fixtures inline would bury the impl), with the required
+  `#[cfg(test)] mod *_tests;` registration, a warning that omitting
+  `#[cfg(test)]` breaks `cargo build --release`, and a note that
+  `helpers_tests.rs` serves three gaps so it needs `mod max_tokens` /
+  `mod schema_coercion` / `mod post_tx_compression` submodules for the
+  substring test filters to work.
+- **Defect 4 (found while checking 1) — vacuous test filters.** `cargo test --lib
+  translate::helpers` passes with zero tests run if the module is never declared.
+  Documented next to the acceptance line so a green result can't be a no-op.
+- **Defect 5 — `wave-sqlite` tests would race.** `tests/integration.rs` already
+  calls `std::env::set_var("OMNIROUTE_DATA_DIR", …)` at four sites; `tests/` run
+  in parallel. A new `tests/sqlite_persistence.rs` that also set the env var
+  would be a fifth writer and flake. Fixed: construct the pool from an explicit
+  path, never the env var.
+- **Verified, not assumed:** fixture count is exactly 75 (17 + 20 + 22 + 8 + 8 —
+  the DoD's "All 75 fixtures" is right); migration inventory table has 20 rows
+  with 16 marked in-spike, and the "16 in-scope" wording elsewhere is consistent
+  with it; `src/translate/` is still 5 files / 3201 LOC with 4 `mod` decls and no
+  test-only modules yet; live 20128 `/healthz` → 200 in 0.004 s.
+- **Specs now 29.2 KB and 25.5 KB** (cap 40 KB) — both still single-file.
+- **Ahead of `origin/main`: 39** after this commit. DECISION 2 HOLD — no fetch,
+  no push. No `Cargo.toml` edit, no `src/` edit, no cargo run.
+- **Status: 8th consecutive tick with no code change.** The specs are now
+  genuinely executable, which is the one thing this tick could still add. What
+  remains is not derivable from the repo.
+- **Recommendation: HALT.** Next move is the user's: say "go gap 1+2".
