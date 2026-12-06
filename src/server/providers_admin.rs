@@ -2,8 +2,27 @@
 //! CRUD + provider nodes — api-key connections persisted in
 //! `$DATA_DIR/provider-connections.json` and registered into the live
 //! registry at runtime).
+//!
+//! Beyond the connection row itself this module owns three things the
+//! dashboard surface needs:
+//!
+//! * [`ConnectionExtras`] — arbitrary per-account HTTP headers + a per-account
+//!   request timeout, stored in their own 0600 sidecar
+//!   (`provider-connection-extras.json`) keyed by connection id. They live
+//!   apart from the row so the row's schema stays stable for every other
+//!   consumer in the tree, and so the secret-bearing header values never end up
+//!   in a file that gets copied around whole.
+//! * [`validate_base_url`] — the SSRF guard every base URL this gateway dials
+//!   must pass, plus [`validate_proxy_url_of`] / [`egress_for`] so the
+//!   per-account proxy is validated on the way in and usable on the way out.
+//! * [`ConnectionTestVerdict`] + [`provider_connection_probe`] — the structured
+//!   reachability / key / chat verdict for one connection.
 
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConnection {
@@ -29,12 +48,17 @@ pub struct ProviderConnection {
     pub chat_path: Option<String>,
     /// Optional outbound proxy for this connection's upstream traffic
     /// (`http://`, `socks5://` or `socks5h://`; see
-    /// `crate::upstream::egress::Egress`). The egress applies only to requests
-    /// that use this account, so it moves that credential onto the exit's
-    /// upstream quota bucket. Hand-editable in `provider-connections.json`;
-    /// there is no dashboard field yet. Values survive every store rewrite
-    /// because they round-trip through this struct, and the password is
-    /// masked wherever the connection is rendered.
+    /// `crate::upstream::egress::Egress`). This is the "one proxy per account"
+    /// rule: the egress applies only to requests that use this account, so it
+    /// moves that credential onto the exit's upstream quota bucket and pins
+    /// this account's exit IP — an account that must leave from a specific IP
+    /// gets exactly one proxy URL and every request on it tunnels through.
+    /// Values survive every store rewrite because they round-trip through this
+    /// struct, and the password is masked wherever the connection is rendered.
+    ///
+    /// Validate with [`validate_proxy_url_of`] before storing, and read the
+    /// dial through [`egress_for`] — that is the accessor the egress layer
+    /// should use.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "proxyUrl")]
     pub proxy_url: Option<String>,
     #[serde(default, alias = "models")]
@@ -61,9 +85,443 @@ fn default_enabled() -> bool {
     true
 }
 
+// ── custom headers ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionHeader {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+/// Reject a header *name* that could break out of the HTTP header block.
+///
+/// A name is only usable if it is a legal field name: no colon (would terminate
+/// the field early), no whitespace (an injected header), and above all no
+/// CR/LF — a name that carries them smuggles a whole extra header line past the
+/// upstream (request smuggling / response splitting). UTF-8 is allowed so a
+/// gateway with a non-ASCII custom header still works.
+pub fn sanitize_header_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("header name is empty".into());
+    }
+    if trimmed.len() > 256 {
+        return Err("header name too long (max 256 bytes)".into());
+    }
+    for ch in trimmed.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => return Err("header name must not contain CR/LF/NUL".into()),
+            ':' => return Err("header name must not contain a colon".into()),
+            ' ' | '\t' => return Err("header name must not contain whitespace".into()),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                return Err(format!(
+                    "header name must not contain control char U+{:04X}",
+                    c as u32
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// The same injection guard applies to values: a value embedding
+/// `\r\nX-Evil: 1` smuggles an extra header. Values may be empty (some
+/// gateways treat a present-but-blank header as a flag) and may contain
+/// spaces / UTF-8.
+pub fn sanitize_header_value(value: &str) -> Result<String, String> {
+    if value.len() > 8192 {
+        return Err("header value too long (max 8192 bytes)".into());
+    }
+    for ch in value.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => return Err("header value must not contain CR/LF/NUL".into()),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                return Err(format!(
+                    "header value must not contain control char U+{:04X}",
+                    c as u32
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(value.to_string())
+}
+
+/// Validate a whole header list and reject duplicate names (case-insensitive).
+/// Returns the normalized list (trimmed names) or the first error, so a caller
+/// can refuse a request before it reaches the store.
+pub fn sanitize_headers(headers: &[ConnectionHeader]) -> Result<Vec<ConnectionHeader>, String> {
+    let mut out: Vec<ConnectionHeader> = Vec::with_capacity(headers.len());
+    for h in headers {
+        let name = sanitize_header_name(&h.name)?;
+        if out.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+            return Err(format!("duplicate header name: {name}"));
+        }
+        let value = sanitize_header_value(&h.value)?;
+        out.push(ConnectionHeader { name, value });
+    }
+    Ok(out)
+}
+
+/// Mask a header value like an api key: a short value is unrecoverable, a long
+/// one keeps only its first/last characters, and a blank one stays blank.
+pub fn mask_header_value(value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= 8 {
+        "••••".to_string()
+    } else {
+        format!(
+            "{}••••{}",
+            chars[..4].iter().collect::<String>(),
+            chars[chars.len() - 4..].iter().collect::<String>()
+        )
+    }
+}
+
+/// Header view for a JSON response: names verbatim, values masked.
+pub fn mask_headers(headers: &[ConnectionHeader]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|h| (h.name.clone(), mask_header_value(&h.value)))
+        .collect()
+}
+
+// ── per-connection extras (headers + timeout) ───────────────────────────────
+
+/// Per-account knobs that are not part of the connection row: the arbitrary
+/// upstream headers and the request-timeout override.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionExtras {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<ConnectionHeader>,
+    /// `None` = inherit the global `request_timeout_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeoutMs")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl ConnectionExtras {
+    pub fn is_empty(&self) -> bool {
+        self.headers.is_empty() && self.timeout_ms.is_none()
+    }
+
+    /// Sanitize in place, dropping any header that fails the injection guard.
+    /// Called on every write, so a rejected payload never reaches disk. A bad
+    /// entry is dropped rather than aborting the whole list — the operator's
+    /// other headers survive, and the PUT handler still returns 400 because it
+    /// validates before calling this.
+    pub fn normalized(mut self) -> Self {
+        self.headers = self
+            .headers
+            .into_iter()
+            .filter_map(|h| {
+                let name = sanitize_header_name(&h.name).ok()?;
+                if sanitize_header_value(&h.value).is_err() {
+                    return None;
+                }
+                Some(ConnectionHeader {
+                    name,
+                    value: h.value,
+                })
+            })
+            .collect();
+        self.timeout_ms = self.timeout_ms.filter(|t| *t > 0);
+        self
+    }
+}
+
+/// Parse the extras out of a request body. Accepts both
+/// `{"headers":[...],"timeoutMs":N}` and a bare `[...]` header array, so the
+/// dashboard can PATCH just the header list.
+pub fn parse_extras(body: &[u8]) -> Result<ConnectionExtras, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid body: {e}"))?;
+    if value.is_array() {
+        let headers: Vec<ConnectionHeader> =
+            serde_json::from_value(value).map_err(|e| format!("invalid headers: {e}"))?;
+        return Ok(ConnectionExtras {
+            headers,
+            timeout_ms: None,
+        });
+    }
+    serde_json::from_value(value).map_err(|e| format!("invalid body: {e}"))
+}
+
+/// The headers this account contributes on top of the registry-derived ones,
+/// already sanitized so a caller cannot forward an injection payload.
+pub fn effective_headers(extras: &ConnectionExtras) -> Vec<(String, String)> {
+    sanitize_headers(&extras.headers)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| (h.name, h.value))
+        .collect()
+}
+
+/// `None`/0 means "inherit the global ceiling". Anything else is clamped to a
+/// 1s floor so a typo like `1` cannot turn every upstream call into an instant
+/// failure.
+pub fn effective_timeout_ms(extras: &ConnectionExtras, global_timeout_ms: u64) -> u64 {
+    extras
+        .timeout_ms
+        .filter(|t| *t > 0)
+        .map(|t| t.max(1_000))
+        .unwrap_or(global_timeout_ms)
+}
+
+/// The egress a connection dials through. This is the accessor the egress pool
+/// should read: a direct dial, or one proxy per account.
+pub fn egress_for(conn: &ProviderConnection) -> crate::upstream::egress::Egress {
+    crate::upstream::egress::Egress::from_proxy_url(conn.proxy_url.as_deref())
+}
+
+// ── SSRF guard ──────────────────────────────────────────────────────────────
+
+/// Which host classes a base URL may point at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsrfPolicy {
+    /// Public hosts only (the default). localhost, loopback, link-local,
+    /// private ranges, unique-local IPv6, `0.0.0.0`, IPv4-mapped IPv6 and
+    /// `::1` are all rejected — a base URL is data an untrusted dashboard user
+    /// supplies, so it must not become an internal port scan.
+    PublicOnly,
+    /// Explicitly allow internal targets. Set only when the operator runs
+    /// OmniRoute on a trusted network and genuinely wants to reach
+    /// `http://192.168.1.10:8000/v1` (a common local-vLLM setup).
+    AllowInternal,
+}
+
+/// RFC1918 + loopback + link-local + "this network" + multicast/reserved.
+fn is_publicly_routable_ipv4(octets: [u8; 4]) -> bool {
+    match octets {
+        [0, _, _, _] => false,         // 0.0.0.0/8 ("this network")
+        [10, _, _, _] => false,        // RFC1918
+        [127, _, _, _] => false,       // loopback
+        [169, 254, _, _] => false,     // link-local 169.254/16
+        [172, 16..=31, _, _] => false, // RFC1918
+        [192, 168, _, _] => false,     // RFC1918
+        [224..=255, _, _, _] => false, // multicast + reserved
+        _ => true,
+    }
+}
+
+/// `true` = the host is allowed under a public-only policy.
+fn classify_host(host: &str) -> bool {
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    if h.eq_ignore_ascii_case("localhost")
+        || h.ends_with(".localhost")
+        || h == "localhost.localdomain"
+    {
+        return false;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        return is_publicly_routable_ipv4(ip.octets());
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            return false;
+        }
+        // ::ffff:127.0.0.1 is still loopback: judge the embedded v4 address.
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return is_publicly_routable_ipv4(v4.octets());
+        }
+        let segs = ip.segments();
+        if (segs[0] & 0xffc0) == 0xfe80 {
+            return false; // link-local fe80::/10
+        }
+        if (segs[0] & 0xfe00) == 0xfc00 {
+            return false; // unique-local fc00::/7
+        }
+        return true;
+    }
+    // A bare-integer host ("2130706433" == 127.0.0.1) is a classic SSRF bypass
+    // spelling: refuse it rather than try to guess.
+    if !h.is_empty() && h.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    !h.to_ascii_lowercase().ends_with(".internal")
+}
+
+/// Validate a `base_url` before it is stored or used for egress.
+///
+/// Rules:
+/// * scheme must be `http` or `https` (no `file:`, no `data:`, no relative);
+/// * no CR/LF/control chars anywhere in the URL (injection / truncation);
+/// * the host must not be localhost, loopback, link-local, a private range
+///   (RFC1918), unique-local IPv6, multicast, `0.0.0.0`, an IPv4-mapped IPv6
+///   address, a bare-integer spelling, or an `*.internal` name;
+/// * [`SsrfPolicy::AllowInternal`] lifts that last group only — the scheme and
+///   control-char rules still hold.
+pub fn validate_base_url(url: &str, policy: SsrfPolicy) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("base_url is empty".into());
+    }
+    if trimmed.len() > 2048 {
+        return Err("base_url too long (max 2048 bytes)".into());
+    }
+    for ch in trimmed.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => return Err("base_url must not contain CR/LF/NUL".into()),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                return Err(format!(
+                    "base_url must not contain control char U+{:04X}",
+                    c as u32
+                ))
+            }
+            _ => {}
+        }
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("base_url is not a valid URL: {e}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("base_url scheme must be http or https, got '{scheme}'"));
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "base_url has no host".to_string())?;
+    if policy == SsrfPolicy::PublicOnly && !classify_host(host) {
+        return Err(format!(
+            "base_url host '{host}' is an internal/loopback address; set allow_internal to reach it deliberately"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate the per-account egress URL. Delegates to
+/// `crate::upstream::egress::validate_proxy_url`, which owns the proxy rules
+/// (scheme + explicit port); this wrapper adds the control-char guard and keeps
+/// callers free of the egress module import. `None`/blank means direct, which is
+/// always fine.
+pub fn validate_proxy_url_of(url: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = url.map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(None);
+    };
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => return Err("proxy_url must not contain CR/LF/NUL".into()),
+            c if (c as u32) < 0x20 => {
+                return Err(format!(
+                    "proxy_url must not contain control char U+{:04X}",
+                    c as u32
+                ))
+            }
+            _ => {}
+        }
+    }
+    crate::upstream::egress::validate_proxy_url(raw).map_err(|e| format!("proxy_url: {e}"))?;
+    Ok(Some(raw.to_string()))
+}
+
+// ── test verdict ────────────────────────────────────────────────────────────
+
+/// Structured result of a per-connection test.
+///
+/// Shape (the contract the dashboard renders):
+///
+/// ```json
+/// { "reachable": true, "latency_ms": 412, "model_count": 63,
+///   "sample_models": ["gpt-4o"], "error": null,
+///   "chat": { "ok": true, "model": "gpt-4o", "latency_ms": 380,
+///             "detail": "connection ok" } }
+/// ```
+///
+/// `reachable` means "the upstream `/models` listing answered and looked like a
+/// models document"; `model_count`/`sample_models` carry what it showed (the
+/// sample capped at [`ConnectionTestVerdict::SAMPLE_LIMIT`]); `error` is a
+/// short human string that never interpolates the api key. `chat` is present
+/// only when a chat probe was requested.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConnectionTestVerdict {
+    pub reachable: bool,
+    pub latency_ms: u64,
+    pub model_count: u64,
+    pub sample_models: Vec<String>,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatProbeVerdict>,
+}
+
+/// Result of the optional chat probe. Mirrors the existing
+/// `probe_connection` contract (`ok`/latency/detail) so both surfaces agree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatProbeVerdict {
+    pub ok: bool,
+    pub model: String,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+impl ConnectionTestVerdict {
+    /// Cap the sample ids so a provider with 300 models does not blow up the
+    /// response (or a log line that echoes it).
+    pub const SAMPLE_LIMIT: usize = 8;
+
+    pub fn unreachable(latency_ms: u64, error: impl Into<String>) -> Self {
+        Self {
+            reachable: false,
+            latency_ms,
+            model_count: 0,
+            sample_models: Vec::new(),
+            error: Some(error.into()),
+            chat: None,
+        }
+    }
+
+    pub fn ok(latency_ms: u64, model_count: u64, sample_models: Vec<String>) -> Self {
+        Self {
+            reachable: true,
+            latency_ms,
+            model_count,
+            sample_models: sample_models.into_iter().take(Self::SAMPLE_LIMIT).collect(),
+            error: None,
+            chat: None,
+        }
+    }
+
+    pub fn with_chat(mut self, chat: ChatProbeVerdict) -> Self {
+        self.chat = Some(chat);
+        self
+    }
+}
+
+/// Extract model ids from a `/models` body, tolerating the shapes gateways
+/// actually return: OpenAI `{data:[{id}]}`, Gemini `{models:[{name:"models/x"}]}`
+/// and a bare array `[{id}]`.
+pub fn model_ids_from_listing(body: &serde_json::Value) -> Vec<String> {
+    let pick = |v: &serde_json::Value| -> Option<String> {
+        v.get("id")
+            .and_then(|i| i.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                v.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| n.strip_prefix("models/").unwrap_or(n).to_string())
+            })
+    };
+    let array = body
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| body.get("models").and_then(|d| d.as_array()))
+        .or_else(|| body.as_array());
+    array
+        .map(|a| a.iter().filter_map(pick).collect())
+        .unwrap_or_default()
+}
+
+// ── store ───────────────────────────────────────────────────────────────────
+
 pub struct ProviderConnectionStore {
     connections: std::sync::RwLock<Vec<ProviderConnection>>,
+    extras: std::sync::RwLock<std::collections::HashMap<String, ConnectionExtras>>,
     path: std::path::PathBuf,
+    extras_path: std::path::PathBuf,
 }
 
 impl ProviderConnectionStore {
@@ -73,46 +531,42 @@ impl ProviderConnectionStore {
             .ok()
             .and_then(|t| serde_json::from_str::<Vec<ProviderConnection>>(&t).ok())
             .unwrap_or_default();
+        let extras_path = data_dir.join("provider-connection-extras.json");
+        let extras = std::fs::read_to_string(&extras_path)
+            .ok()
+            .and_then(|t| {
+                serde_json::from_str::<std::collections::HashMap<String, ConnectionExtras>>(&t)
+                    .ok()
+            })
+            .unwrap_or_default();
         Self {
             connections: std::sync::RwLock::new(connections),
+            extras: std::sync::RwLock::new(extras),
             path,
+            extras_path,
         }
     }
 
     fn persist(&self, connections: &[ProviderConnection]) {
-        // These files hold upstream API keys in plaintext, so they must not
-        // be world-readable. The default umask created them 0644 — on a
-        // shared host that is every credential on the box. Write to a
-        // temporary file with 0600 and rename over the target, which also
-        // makes the update atomic.
-        let payload = serde_json::to_string_pretty(connections).unwrap_or_default();
-        let tmp = self.path.with_extension("tmp");
-        let written = {
-            use std::io::Write;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            match opts.open(&tmp) {
-                Ok(mut f) => f.write_all(payload.as_bytes()).is_ok(),
-                Err(_) => false,
-            }
-        };
-        if written {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            let _ = std::fs::rename(&tmp, &self.path);
-        } else {
-            let _ = crate::write_secret_file(&self.path, &payload);
-        }
+        write_private_json(
+            &self.path,
+            &serde_json::to_string_pretty(connections).unwrap_or_default(),
+        );
     }
 
+    fn persist_extras(&self, extras: &std::collections::HashMap<String, ConnectionExtras>) {
+        // An empty extras row carries no information: drop it so the sidecar
+        // does not grow one entry per connection a user once typed a header
+        // into.
+        let trimmed: std::collections::HashMap<&String, &ConnectionExtras> =
+            extras.iter().filter(|(_, v)| !v.is_empty()).collect();
+        write_private_json(
+            &self.extras_path,
+            &serde_json::to_string_pretty(&trimmed).unwrap_or_default(),
+        );
+    }
+
+    /// Every connection, with api keys masked when `mask`.
     pub fn list(&self, mask: bool) -> Vec<ProviderConnection> {
         let snapshot = self
             .connections
@@ -139,6 +593,35 @@ impl ProviderConnectionStore {
         snapshot.into_iter().find(|x| x.id == id)
     }
 
+    /// The connection's extras (headers + timeout). An unknown id reads as
+    /// empty rather than erroring, so callers need no special case.
+    pub fn extras(&self, id: &str) -> ConnectionExtras {
+        self.extras
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Replace a connection's extras. Headers are sanitized here, so an
+    /// injection payload never reaches disk.
+    pub fn set_extras(&self, id: &str, extras: ConnectionExtras) {
+        let mut snapshot = self
+            .extras
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let extras = extras.normalized();
+        if extras.is_empty() {
+            snapshot.remove(id);
+        } else {
+            snapshot.insert(id.to_string(), extras);
+        }
+        self.persist_extras(&snapshot);
+        *self.extras.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    }
+
     pub fn upsert(&self, conn: ProviderConnection) {
         let mut snapshot = self
             .connections
@@ -154,6 +637,8 @@ impl ProviderConnectionStore {
         *self.connections.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
     }
 
+    /// Remove the connection and everything keyed to it, so a re-created id
+    /// does not inherit a dead account's headers.
     pub fn remove(&self, id: &str) -> bool {
         let mut snapshot = self
             .connections
@@ -164,16 +649,57 @@ impl ProviderConnectionStore {
         snapshot.retain(|x| x.id != id);
         self.persist(&snapshot);
         *self.connections.write().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
+        let mut extras = self
+            .extras
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if extras.remove(id).is_some() {
+            self.persist_extras(&extras);
+            *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
+        }
         snapshot.len() != before
     }
 
     pub fn all_unmasked(&self) -> Vec<ProviderConnection> {
-        let snapshot = self
-            .connections
+        self.connections
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        snapshot
+            .clone()
+    }
+}
+
+/// Write a secret-bearing JSON file atomically with 0600.
+///
+/// These files hold upstream API keys and header values in plaintext, so they
+/// must not be world-readable — the default umask created them 0644, which on a
+/// shared host is every credential on the box. Temp file at 0600 + rename also
+/// makes the update atomic.
+fn write_private_json(path: &std::path::Path, payload: &str) {
+    let tmp = path.with_extension("tmp");
+    let written = {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut f) => f.write_all(payload.as_bytes()).is_ok(),
+            Err(_) => false,
+        }
+    };
+    if written {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = crate::write_secret_file(path, payload);
     }
 }
 
@@ -187,6 +713,664 @@ pub fn mask_key(key: &str) -> String {
             chars[..4].iter().collect::<String>(),
             chars[chars.len() - 4..].iter().collect::<String>()
         )
+    }
+}
+
+// ── HTTP surface ────────────────────────────────────────────────────────────
+
+/// `POST /v1/provider-connections/{id}/probe` — reachability + key + optional
+/// chat verdict for one connection.
+///
+/// Body (all optional): `{"chat": bool, "model": "..."}`. The `/models` probe
+/// always runs because it is the cheap, format-agnostic way to prove the base
+/// URL and key are good; the chat probe costs a real upstream completion and so
+/// is opt-in (`chat: true`) or implied when a `model` is pinned.
+///
+/// The api key is never logged and never echoed: it only ever lands in the auth
+/// header this module builds, via the shared `build_upstream_request`.
+pub async fn provider_connection_probe(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+        return e.into();
+    }
+    let Some(conn) = state.provider_connections.get(&id) else {
+        return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
+    };
+    let request: serde_json::Value =
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let pinned_model = request
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(str::to_string)
+        .filter(|m| !m.trim().is_empty());
+    let want_chat = request
+        .get("chat")
+        .and_then(|c| c.as_bool())
+        .unwrap_or(pinned_model.is_some());
+
+    let verdict = test_connection(&state, &conn, pinned_model, want_chat).await;
+    (axum::http::StatusCode::OK, Json(verdict)).into_response()
+}
+
+/// Run the two-stage probe and assemble the verdict. Split out of the handler so
+/// it can be driven without a router.
+pub async fn test_connection(
+    state: &Arc<crate::server::AppState>,
+    conn: &ProviderConnection,
+    pinned_model: Option<String>,
+    want_chat: bool,
+) -> ConnectionTestVerdict {
+    let extras = state.provider_connections.extras(&conn.id);
+    let timeout = effective_timeout_ms(&extras, state.config.request_timeout_ms);
+
+    let Some(base) = crate::server::admin::connection_probe_creds(state, conn)
+        .1
+        .filter(|b| !b.trim().is_empty())
+    else {
+        return ConnectionTestVerdict::unreachable(0, "no upstream base URL configured");
+    };
+    // The guard runs on every probe too, not just on write: a row hand-edited
+    // into the store file must not turn this endpoint into an internal scanner.
+    if let Err(e) = validate_base_url(&base, SsrfPolicy::PublicOnly) {
+        return ConnectionTestVerdict::unreachable(0, format!("base URL rejected: {e}"));
+    }
+
+    let mut verdict = match probe_models_listing(state, conn, &base, &extras, timeout).await {
+        Ok((latency, ids)) => {
+            let count = ids.len() as u64;
+            ConnectionTestVerdict::ok(latency, count, ids)
+        }
+        Err((latency, err)) => ConnectionTestVerdict::unreachable(latency, err),
+    };
+
+    if want_chat {
+        match pinned_model.or_else(|| conn.model_list.first().cloned()) {
+            Some(model) => {
+                let (ok, latency, detail) = crate::server::admin::probe_connection_with_model(
+                    state,
+                    conn,
+                    Some(model.clone()),
+                )
+                .await;
+                verdict.chat = Some(ChatProbeVerdict {
+                    ok,
+                    model,
+                    latency_ms: latency,
+                    detail,
+                });
+            }
+            None => {
+                verdict.chat = Some(ChatProbeVerdict {
+                    ok: false,
+                    model: String::new(),
+                    latency_ms: 0,
+                    detail: "no model to probe; pass {\"model\":\"...\"} or add one to the connection"
+                        .into(),
+                });
+            }
+        }
+    }
+    verdict
+}
+
+/// GET `{base}/models` and read the ids out of the answer.
+async fn probe_models_listing(
+    state: &Arc<crate::server::AppState>,
+    conn: &ProviderConnection,
+    base: &str,
+    extras: &ConnectionExtras,
+    timeout_ms: u64,
+) -> Result<(u64, Vec<String>), (u64, String)> {
+    let Some(entry) = state.registry.get(&conn.provider) else {
+        return Err((0, format!("provider '{}' not registered", conn.provider)));
+    };
+    let url = crate::server::admin::models_url_for(base);
+    // Mirror the chat path's header derivation so auth behaves identically, then
+    // layer this account's custom headers on top (they win: a custom gateway
+    // may need its own auth scheme).
+    let mut hdrs = match crate::upstream::executor::build_upstream_request(
+        &state.config,
+        &state.registry,
+        &entry,
+        &conn.provider,
+        "model",
+        false,
+        crate::server::admin::connection_probe_creds(state, conn).0,
+        Some(base.to_string()),
+    ) {
+        Ok((_, h)) => h,
+        Err(e) => return Err((0, e.message)),
+    };
+    for (name, value) in effective_headers(extras) {
+        hdrs.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+        hdrs.push((name, value));
+    }
+
+    let started = std::time::Instant::now();
+    let result = state
+        .upstream
+        .execute(&url, reqwest::Method::GET, hdrs, None, timeout_ms)
+        .await;
+    let latency = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                return Err((latency, format!("HTTP {status}: {}", clip(&text, 200))));
+            }
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => Ok((latency, model_ids_from_listing(&v))),
+                Err(_) => Err((latency, format!("unparsable /models body: {}", clip(&text, 120)))),
+            }
+        }
+        Err(e) => Err((latency, e.to_string())),
+    }
+}
+
+/// Keep an upstream error snippet short and free of newlines, so a giant HTML
+/// error page cannot flood the response or a log line.
+fn clip(text: &str, max: usize) -> String {
+    text.chars()
+        .take(max)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn extras_json(extras: &ConnectionExtras) -> serde_json::Value {
+    serde_json::json!({
+        "headers": mask_headers(&extras.headers)
+            .into_iter()
+            .map(|(n, v)| serde_json::json!({"name": n, "value": v}))
+            .collect::<Vec<_>>(),
+        "timeoutMs": extras.timeout_ms,
+    })
+}
+
+/// `GET /v1/provider-connections/{id}/extras` — header names + masked values.
+pub async fn provider_connection_extras_get(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+        return e.into();
+    }
+    if state.provider_connections.get(&id).is_none() {
+        return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
+    }
+    (
+        axum::http::StatusCode::OK,
+        Json(extras_json(&state.provider_connections.extras(&id))),
+    )
+        .into_response()
+}
+
+/// `PUT /v1/provider-connections/{id}/extras` — replace headers / timeout.
+///
+/// Body: `{"headers":[{"name","value"}],"timeoutMs":N}` or a bare header array.
+/// Returns 400 with the offending entry's reason when a name or value fails the
+/// injection guard, so the operator learns what to fix instead of having it
+/// silently dropped.
+pub async fn provider_connection_extras_put(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+        return e.into();
+    }
+    if state.provider_connections.get(&id).is_none() {
+        return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
+    }
+    let extras = match parse_extras(&body) {
+        Ok(e) => e,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    if let Err(e) = sanitize_headers(&extras.headers) {
+        return crate::errors::ApiError::new(400, e).into();
+    }
+    state.provider_connections.set_extras(&id, extras);
+    (
+        axum::http::StatusCode::OK,
+        Json(extras_json(&state.provider_connections.extras(&id))),
+    )
+        .into_response()
+}
+
+/// Routes this module owns. Merge with
+/// `.merge(crate::server::providers_admin::router())` in the server builder.
+pub fn router() -> axum::Router<Arc<crate::server::AppState>> {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route(
+            "/v1/provider-connections/{id}/probe",
+            post(provider_connection_probe),
+        )
+        .route(
+            "/v1/provider-connections/{id}/extras",
+            get(provider_connection_extras_get).put(provider_connection_extras_put),
+        )
+}
+
+#[cfg(test)]
+mod header_guard_tests {
+    use super::*;
+
+    #[test]
+    fn header_names_reject_injection_and_controls() {
+        for bad in ["X-Test\r\nX-Evil: 1", "X-Test\nX-Evil: 1", "\r", "\n", "\0"] {
+            assert!(sanitize_header_name(bad).is_err(), "{bad:?} must be rejected");
+        }
+        for bad in ["", "   ", "X:Y", "X Y", "X\tY", "\u{7f}", "\u{1}"] {
+            assert!(sanitize_header_name(bad).is_err(), "{bad:?} must be rejected");
+        }
+        let long = "x".repeat(257);
+        assert!(sanitize_header_name(&long).is_err(), "oversized name must be rejected");
+        for ok in ["X-Custom", "X-Api-Key", "anthropic-version", "  X-Trim  ", "X-Ünicode"] {
+            assert!(sanitize_header_name(ok).is_ok(), "{ok:?} must be accepted");
+        }
+        assert_eq!(sanitize_header_name("  X-Trim  ").unwrap(), "X-Trim");
+    }
+
+    #[test]
+    fn header_values_reject_cr_lf_but_allow_blanks_and_utf8() {
+        for bad in ["a\r\nX-Evil: 1", "\n", "\0", "\u{1}"] {
+            assert!(sanitize_header_value(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert_eq!(sanitize_header_value("").unwrap(), "");
+        assert_eq!(sanitize_header_value("Bearer abc 123").unwrap(), "Bearer abc 123");
+        assert_eq!(sanitize_header_value("值").unwrap(), "值");
+        let long = "v".repeat(8193);
+        assert!(sanitize_header_value(&long).is_err());
+    }
+
+    #[test]
+    fn sanitize_headers_dedupes_case_insensitively_and_reports_the_offender() {
+        let headers = vec![
+            ConnectionHeader { name: "X-A".into(), value: "1".into() },
+            ConnectionHeader { name: "x-a".into(), value: "2".into() },
+        ];
+        assert!(sanitize_headers(&headers).is_err(), "duplicate names must be refused");
+
+        let ok = sanitize_headers(&[
+            ConnectionHeader { name: " X-A ".into(), value: "1".into() },
+            ConnectionHeader { name: "X-B".into(), value: "".into() },
+        ])
+        .unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].name, "X-A");
+        assert_eq!(ok[0].value, "1");
+        assert_eq!(ok[1].value, "");
+    }
+
+    #[test]
+    fn header_values_are_masked_on_read_and_normalized_on_write() {
+        let extras = ConnectionExtras {
+            headers: vec![
+                ConnectionHeader { name: "X-Tenant".into(), value: "acme-secret-token".into() },
+                ConnectionHeader { name: "X-Flag".into(), value: "".into() },
+            ],
+            timeout_ms: None,
+        };
+        // The JSON view: names verbatim, values unrecoverable, blanks stay blank.
+        let masked = mask_headers(&extras.headers);
+        assert_eq!(masked[0], ("X-Tenant".to_string(), "acme••••oken".to_string()));
+        assert_eq!(masked[1], ("X-Flag".to_string(), String::new()));
+        assert!(!format!("{masked:?}").contains("acme-secret-token"));
+
+        // A write normalizes away an injected row.
+        let mut dirty = extras.clone();
+        dirty.headers.push(ConnectionHeader {
+            name: "X-Evil\r\nX-Inject".into(),
+            value: "1".into(),
+        });
+        let clean = dirty.normalized();
+        assert_eq!(clean.headers.len(), 2);
+        assert_eq!(clean.headers[0].name, "X-Tenant");
+
+        // effective_headers hands the real values to the transport.
+        assert_eq!(
+            effective_headers(&clean),
+            vec![
+                ("X-Tenant".to_string(), "acme-secret-token".to_string()),
+                ("X-Flag".to_string(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_extras_sidecar_persists_masks_and_drops_on_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        store.upsert(ProviderConnection {
+            id: "conn-1".into(),
+            provider: "openai-compatible-gw".into(),
+            name: "gw".into(),
+            api_key: Some("sk-secret".into()),
+            base_url: None,
+            api_type: None,
+            chat_path: None,
+            proxy_url: None,
+            model_list: Vec::new(),
+            synced_models: Vec::new(),
+            model_metadata: Default::default(),
+            synced_at_ms: 0,
+            hidden_models: Vec::new(),
+            enabled: true,
+            created_at_ms: 0,
+        });
+        store.set_extras(
+            "conn-1",
+            ConnectionExtras {
+                headers: vec![ConnectionHeader {
+                    name: "X-Tenant".into(),
+                    value: "acme-secret-token".into(),
+                }],
+                timeout_ms: Some(45_000),
+            },
+        );
+
+        // An unknown id reads as empty, not as an error.
+        assert_eq!(store.extras("nope"), ConnectionExtras::default());
+        let listed = store.extras("conn-1");
+        assert_eq!(listed.timeout_ms, Some(45_000));
+
+        // The sidecar on disk holds the real value, but the JSON view masks it.
+        let raw =
+            std::fs::read_to_string(dir.path().join("provider-connection-extras.json")).unwrap();
+        assert!(raw.contains("acme-secret-token"));
+        let view = extras_json(&listed);
+        assert_eq!(view["headers"][0]["value"], "acme••••oken");
+        assert_eq!(view["timeoutMs"], 45_000);
+        assert!(!view.to_string().contains("acme-secret-token"));
+
+        // Removing the connection drops its extras, so a re-created id cannot
+        // inherit them.
+        assert!(store.remove("conn-1"));
+        assert_eq!(store.extras("conn-1"), ConnectionExtras::default());
+        let raw =
+            std::fs::read_to_string(dir.path().join("provider-connection-extras.json")).unwrap();
+        assert!(!raw.contains("acme-secret-token"));
+    }
+
+    #[test]
+    fn extras_body_accepts_both_shapes_and_rejects_an_injected_header() {
+        let bare = parse_extras(br#"[{"name":"X-A","value":"1"}]"#).unwrap();
+        assert_eq!(bare.headers.len(), 1);
+        assert_eq!(bare.timeout_ms, None);
+
+        let full =
+            parse_extras(br#"{"headers":[{"name":"X-A","value":"1"}],"timeoutMs":9000}"#).unwrap();
+        assert_eq!(full.timeout_ms, Some(9_000));
+
+        assert!(parse_extras(br#"not json"#).is_err());
+
+        // A CR/LF payload parses but must never pass sanitization: this is the
+        // wire-level guard the PUT handler returns 400 with.
+        let injected = parse_extras(br#"[{"name":"X-A\r\nX-Inject","value":"1"}]"#);
+        assert!(injected.is_ok());
+        assert!(sanitize_headers(&injected.unwrap().headers).is_err());
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    fn extras_with(timeout_ms: Option<u64>) -> ConnectionExtras {
+        ConnectionExtras {
+            headers: Vec::new(),
+            timeout_ms,
+        }
+    }
+
+    #[test]
+    fn timeout_override_falls_back_to_the_global_ceiling() {
+        assert_eq!(
+            effective_timeout_ms(&ConnectionExtras::default(), 30_000),
+            30_000
+        );
+        assert_eq!(
+            effective_timeout_ms(&extras_with(Some(0)), 30_000),
+            30_000,
+            "0 means inherit"
+        );
+        assert_eq!(
+            effective_timeout_ms(&extras_with(Some(120_000)), 30_000),
+            120_000,
+            "a slow gateway gets its own ceiling"
+        );
+        assert_eq!(
+            effective_timeout_ms(&extras_with(Some(1)), 30_000),
+            1_000,
+            "a sub-second typo is clamped to a 1s floor"
+        );
+    }
+}
+
+#[cfg(test)]
+mod verdict_shape_tests {
+    use super::*;
+
+    #[test]
+    fn verdict_serializes_the_agreed_contract() {
+        let v = ConnectionTestVerdict::ok(
+            123,
+            2,
+            vec!["m-a".into(), "m-b".into()],
+        )
+        .with_chat(ChatProbeVerdict {
+            ok: true,
+            model: "m-a".into(),
+            latency_ms: 88,
+            detail: "connection ok".into(),
+        });
+        let encoded = serde_json::to_value(&v).unwrap();
+        assert_eq!(encoded["reachable"], true);
+        assert_eq!(encoded["latency_ms"], 123);
+        assert_eq!(encoded["model_count"], 2);
+        assert_eq!(encoded["sample_models"], serde_json::json!(["m-a", "m-b"]));
+        assert_eq!(encoded["error"], serde_json::Value::Null);
+        assert_eq!(encoded["chat"]["ok"], true);
+        assert_eq!(encoded["chat"]["model"], "m-a");
+        assert_eq!(encoded["chat"]["latency_ms"], 88);
+        assert_eq!(encoded["chat"]["detail"], "connection ok");
+
+        // No chat probe -> the block is absent, not null.
+        let bare = ConnectionTestVerdict::ok(5, 0, Vec::new());
+        assert!(serde_json::to_value(&bare).unwrap().get("chat").is_none());
+
+        // Unreachable -> error string present, counts zero.
+        let down = ConnectionTestVerdict::unreachable(7, "HTTP 401: unauthorized");
+        let enc = serde_json::to_value(&down).unwrap();
+        assert_eq!(enc["reachable"], false);
+        assert_eq!(enc["model_count"], 0);
+        assert_eq!(enc["sample_models"], serde_json::json!([]));
+        assert_eq!(enc["error"], "HTTP 401: unauthorized");
+    }
+
+    #[test]
+    fn the_verdict_never_carries_a_credential_field_and_caps_the_sample() {
+        // The verdict shape has no field a key could land in: serialize one and
+        // confirm no credential-looking key name is present.
+        let ids: Vec<String> = (0..40).map(|i| format!("m-{i}")).collect();
+        let v = ConnectionTestVerdict::ok(
+            3,
+            ids.len() as u64,
+            ids.into_iter().take(ConnectionTestVerdict::SAMPLE_LIMIT).collect(),
+        );
+        let text = serde_json::to_string(&v).unwrap();
+        for leaky in ["api_key", "apiKey", "authorization", "x-api-key", "proxy_password"] {
+            assert!(!text.to_ascii_lowercase().contains(leaky), "{text}");
+        }
+        assert_eq!(v.sample_models.len(), ConnectionTestVerdict::SAMPLE_LIMIT);
+
+        // The unreachable branch is the same shape, minus the counts.
+        let down = ConnectionTestVerdict::unreachable(3, "HTTP 401: unauthorized");
+        let text = serde_json::to_string(&down).unwrap();
+        assert!(!text.to_ascii_lowercase().contains("api_key"), "{text}");
+    }
+
+    #[test]
+    fn error_snippets_are_clipped_to_a_single_short_line() {
+        let body: String = std::iter::repeat('a').take(500).collect();
+        let clipped = clip(&format!("<html>\n{body}</html>"), 200);
+        assert!(!clipped.contains('\n'), "{clipped}");
+        assert!(clipped.len() <= 200, "{clipped}");
+    }
+
+    #[test]
+    fn the_models_listing_is_read_out_of_the_three_wire_shapes() {
+        let openai = serde_json::json!({"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]});
+        assert_eq!(
+            model_ids_from_listing(&openai),
+            vec!["gpt-4o".to_string(), "gpt-4o-mini".to_string()]
+        );
+
+        let gemini = serde_json::json!({"models":[{"name":"models/gemini-1.5"}]});
+        assert_eq!(
+            model_ids_from_listing(&gemini),
+            vec!["gemini-1.5".to_string()]
+        );
+
+        let bare = serde_json::json!([{"id":"m-1"}]);
+        assert_eq!(model_ids_from_listing(&bare), vec!["m-1".to_string()]);
+
+        // A body that is not a listing reads as zero models rather than panicking.
+        assert!(model_ids_from_listing(&serde_json::json!({"error":"nope"})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod base_url_validation_tests {
+    use super::*;
+
+    #[test]
+    fn base_url_must_be_http_or_https_with_no_cr_lf() {
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "data:text/plain,x",
+            "ftp://gw.example/v1",
+            "javascript:alert(1)",
+            "https://gw.example\r\n/v1",
+            "https://gw.example\n/v1",
+            "/relative/path",
+        ] {
+            let r = validate_base_url(bad, SsrfPolicy::PublicOnly);
+            assert!(r.is_err(), "{bad:?} must be rejected (got {r:?})");
+        }
+    }
+
+    #[test]
+    fn base_url_rejects_internal_hosts_unless_internal_is_allowed() {
+        for bad in [
+            "http://localhost/v1",
+            "http://LOCALHOST:8080/v1",
+            "http://127.0.0.1:8000/v1",
+            "http://127.1.2.3/v1",
+            "http://0.0.0.0/v1",
+            "http://10.0.0.5/v1",
+            "http://172.16.0.1/v1",
+            "http://172.31.255.254/v1",
+            "http://192.168.1.10:1234/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/v1",
+            "http://[fe80::1]/v1",
+            "http://[fc00::1]/v1",
+            "http://[::ffff:127.0.0.1]/v1",
+            "http://2130706433/v1", // 127.0.0.1 as a bare integer
+            "http://gw.internal/v1",
+            "http://metadata.google.internal/",
+        ] {
+            let r = validate_base_url(bad, SsrfPolicy::PublicOnly);
+            assert!(r.is_err(), "{bad:?} must be rejected as internal (got {r:?})");
+        }
+
+        // Not internal: ordinary public hosts and the ranges just outside the
+        // private blocks.
+        for ok in [
+            "https://api.openai.com/v1",
+            "https://openrouter.ai/api/v1",
+            "http://172.32.0.1/v1",
+            "http://192.169.0.1/v1",
+            "http://8.8.8.8/v1",
+            "http://gateway.example.com/v1",
+        ] {
+            let r = validate_base_url(ok, SsrfPolicy::PublicOnly);
+            assert!(r.is_ok(), "{ok:?} must be accepted (got {r:?})");
+        }
+
+        // AllowInternal lifts exactly the host rule: internal hosts pass, but
+        // the scheme and control-char rules still hold.
+        assert!(
+            validate_base_url("http://192.168.1.10:8000/v1", SsrfPolicy::AllowInternal).is_ok()
+        );
+        assert!(validate_base_url("http://localhost:11434/v1", SsrfPolicy::AllowInternal).is_ok());
+        assert!(validate_base_url("http://[::1]/v1", SsrfPolicy::AllowInternal).is_ok());
+        for bad in ["file:///etc/passwd", "https://gw.example\r\n/v1"] {
+            assert!(
+                validate_base_url(bad, SsrfPolicy::AllowInternal).is_err(),
+                "{bad:?} must still be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_url_is_validated_and_resolves_to_one_egress_per_account() {
+        assert_eq!(validate_proxy_url_of(None).unwrap(), None);
+        assert_eq!(
+            validate_proxy_url_of(Some("   ")).unwrap(),
+            None,
+            "blank means direct"
+        );
+        assert_eq!(
+            validate_proxy_url_of(Some("  http://127.0.0.1:3128 ")).unwrap(),
+            Some("http://127.0.0.1:3128".into())
+        );
+        assert_eq!(
+            validate_proxy_url_of(Some("socks5h://[::1]:1080")).unwrap(),
+            Some("socks5h://[::1]:1080".into())
+        );
+        // No default SOCKS port, wrong scheme, or a CR/LF are all refused.
+        assert!(validate_proxy_url_of(Some("socks5://127.0.0.1")).is_err());
+        assert!(validate_proxy_url_of(Some("ftp://127.0.0.1:21")).is_err());
+        assert!(validate_proxy_url_of(Some("http://p\r\nX:3128")).is_err());
+
+        // A validated proxy lands on the connection and resolves to the matching
+        // tunnel (one proxy per account), without leaking its password.
+        let mut conn = ProviderConnection {
+            id: "p".into(),
+            provider: "openai".into(),
+            name: "p".into(),
+            api_key: None,
+            base_url: None,
+            api_type: None,
+            chat_path: None,
+            proxy_url: None,
+            model_list: Vec::new(),
+            synced_models: Vec::new(),
+            model_metadata: Default::default(),
+            synced_at_ms: 0,
+            hidden_models: Vec::new(),
+            enabled: true,
+            created_at_ms: 0,
+        };
+        assert!(egress_for(&conn).is_direct());
+        conn.proxy_url =
+            validate_proxy_url_of(Some("socks5h://user:pass@127.0.0.1:1080")).unwrap();
+        let egress = egress_for(&conn);
+        assert!(!egress.is_direct());
+        assert!(!format!("{egress:?}").contains("pass"), "{egress:?}");
     }
 }
 
@@ -273,7 +1457,9 @@ mod connection_serialization_tests {
         let connections = store.all_unmasked();
         assert_eq!(connections.len(), 1);
         assert_eq!(connections[0].proxy_url, None);
-        // A rewrite preserves the rest of the row and keeps the new field absent.
+        assert_eq!(connections[0].model_list, Vec::<String>::new());
+        assert_eq!(connections[0].hidden_models, Vec::<String>::new());
+        // A rewrite preserves the rest of the row and keeps the field absent.
         store.upsert(connections[0].clone());
         let reloaded = super::ProviderConnectionStore::new(dir.path());
         assert_eq!(reloaded.all_unmasked()[0].proxy_url, None);
@@ -281,7 +1467,7 @@ mod connection_serialization_tests {
     }
 
     /// The optional proxy survives a JSON round-trip (both key spellings) so
-    /// hand-editing the store cannot silently drop the phase-2 egress.
+    /// hand-editing the store cannot silently drop the egress.
     #[test]
     fn proxy_url_round_trips_and_accepts_the_camel_case_alias() {
         let encoded = serde_json::to_value(sample(Some("http://127.0.0.1:7890".into()))).unwrap();
@@ -289,13 +1475,17 @@ mod connection_serialization_tests {
         let decoded: ProviderConnection = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
 
-        let camel: ProviderConnection =
-            serde_json::from_value(serde_json::json!({"id":"c","provider":"opencode-zen","proxyUrl":"socks5://p:1080"}))
-                .unwrap();
+        let camel: ProviderConnection = serde_json::from_value(
+            serde_json::json!({"id":"c","provider":"opencode-zen","proxyUrl":"socks5://p:1080"}),
+        )
+        .unwrap();
         assert_eq!(camel.proxy_url.as_deref(), Some("socks5://p:1080"));
 
         // Absent means direct egress; serializing a direct connection omits the key.
         let direct = serde_json::to_value(sample(None)).unwrap();
-        assert!(direct.get("proxy_url").is_none(), "direct egress must stay implicit");
+        assert!(
+            direct.get("proxy_url").is_none(),
+            "direct egress must stay implicit"
+        );
     }
 }
