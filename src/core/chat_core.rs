@@ -1078,7 +1078,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 }
                 TryResult::Next(err) => {
                     let kind = FailureKind::from_status(err.status);
-                    if kind == FailureKind::Client {
+                    // A request-capability 404 from a multiplexing provider
+                    // (OpenRouter) is a statement about the *request*, not about
+                    // the model or the key. Cooling either would park every
+                    // healthy sibling model behind the same connection, so it
+                    // joins the client-rejection branch: fall through, no
+                    // cooldown, keep the upstream status/body in `lanes`.
+                    if kind == FailureKind::Client
+                        || is_model_scoped_failure_bypass(&cand.provider, &entry, &err)
+                    {
                         // An upstream 400 is an *upstream-side* rejection, not
                         // proof the caller's request is wrong: a free model may
                         // refuse a large body (`inference_failed`), a flapping
@@ -6085,7 +6093,9 @@ mod normalize_assistant_tool_calls_for_chat_tests {
 #[cfg(test)]
 mod strip_stateful_history_tests {
     use super::strip_stateful_history;
-    use crate::registry::Format as ProvFormat;
+    use super::is_model_scoped_failure_bypass;
+    use crate::errors::ApiError;
+    use crate::registry::{Format as ProvFormat, Registry, RegistryEntry};
     use serde_json::{json, Value};
 
     /// The stateful assistant-history shape an agent client replays: a Responses
@@ -6202,5 +6212,43 @@ mod strip_stateful_history_tests {
         let mut body = original.clone();
         strip_stateful_history(&mut body, "opencode-go", ProvFormat::OpenAI);
         assert_eq!(body, original);
+    }
+
+    // ---------- OpenRouter request-capability 404 (#19686) ----------
+
+    fn capability_err() -> ApiError {
+        ApiError::new(404, "No endpoints found that support image input")
+    }
+
+    fn registry_entry(id: &str) -> std::sync::Arc<RegistryEntry> {
+        Registry::new(crate::registry::static_registry())
+            .get(id)
+            .expect("entry")
+    }
+
+    #[test]
+    fn capability_404_bypasses_the_provider_cooldown_for_multiplexing_providers() {
+        let entry = registry_entry("openrouter");
+        assert!(is_model_scoped_failure_bypass(
+            "openrouter",
+            &entry,
+            &capability_err()
+        ));
+    }
+
+    #[test]
+    fn ordinary_404_and_plain_providers_keep_the_cooldown() {
+        let openrouter = registry_entry("openrouter");
+        assert!(!is_model_scoped_failure_bypass(
+            "openrouter",
+            &openrouter,
+            &ApiError::new(404, "model_not_found")
+        ));
+        let openai = registry_entry("openai");
+        assert!(!is_model_scoped_failure_bypass(
+            "openai",
+            &openai,
+            &capability_err()
+        ));
     }
 }
