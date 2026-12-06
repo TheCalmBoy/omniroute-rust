@@ -5,6 +5,7 @@ pub mod auth;
 pub mod body;
 pub mod providers_admin;
 pub mod combos_admin;
+pub mod discovery_admin;
 pub mod security;
 pub mod chat;
 pub mod dashboard;
@@ -102,7 +103,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/account-quotas", get(models::account_quotas))
         .route("/v1/stats", get(dashboard::stats))
         .route("/v1/logs", get(dashboard::logs))
-        .route("/v1/settings", get(settings::get_settings))
+        .route("/v1/settings", get(models::settings))
+        .route("/v1/discovery/candidates", get(discovery_admin::candidates))
+        .route("/v1/discovery/probe", post(discovery_admin::probe))
         .route("/v1/settings", post(settings::replace_settings))
         .route("/v1/settings", axum::routing::patch(settings::patch_settings))
         .route("/v1/stats/providers", get(dashboard::stats_providers))

@@ -15,6 +15,7 @@ pub mod cli;
 pub mod compression;
 pub mod config;
 pub mod core;
+pub mod discovery;
 pub mod errors;
 pub mod format;
 pub mod model;

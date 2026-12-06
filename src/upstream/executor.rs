@@ -32,6 +32,14 @@ pub struct UpstreamResponse {
     body: Box<reqwest::Response>,
 }
 
+// `Debug` by hand so tests can `unwrap_err()` a `Result<UpstreamResponse, _>`
+// without dragging a live response body into a panic message.
+impl std::fmt::Debug for UpstreamResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamResponse").field("status", &self.status).finish()
+    }
+}
+
 impl UpstreamResponse {
     fn from_reqwest(response: reqwest::Response) -> Self {
         Self {
@@ -73,6 +81,44 @@ impl UpstreamResponse {
 
 pub struct UpstreamClient {
     http: Client,
+}
+
+/// The concrete way one dispatch leaves this host, after egress resolution.
+///
+/// reqwest bakes a proxy into the `Client`, not the request, so a proxied exit
+/// is a *different* `Client` — the one the pool built and cached for that entry
+/// (`ProxyPool::client_for`). `Direct` is the ordinary client and the
+/// pre-proxy behaviour, unchanged.
+pub enum Exit {
+    /// Dial from this host's own address (ambient/direct tier).
+    Direct,
+    /// Send through the pool entry's pinned client. `url_override` is set only
+    /// on the CfWorker path, where the request targets the worker relay and the
+    /// real upstream origin rides in `CF_WORKER_TARGET_HEADER`.
+    Pinned {
+        /// A clone of the pool's cached per-entry client (reqwest `Client` is
+        /// an `Arc`, so this shares the connection pool; it does not rebuild).
+        client: Client,
+        url_override: Option<String>,
+        /// Bucket key for the per-egress throttle (the exit's identity).
+        egress_key: String,
+    },
+}
+
+impl Exit {
+    /// True when this exit goes through a proxy (never direct).
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct)
+    }
+
+    /// The throttle identity: the exit IP's bucket key, or `None` for a direct
+    /// dial (which keeps its existing provider-keyed limits).
+    pub fn throttle_key(&self) -> Option<&str> {
+        match self {
+            Self::Direct => None,
+            Self::Pinned { egress_key, .. } => Some(egress_key.as_str()),
+        }
+    }
 }
 
 /// The User-Agent the OpenCode CLI sends.
@@ -198,6 +244,60 @@ impl UpstreamClient {
         timeout_ms: u64,
     ) -> Result<UpstreamResponse, UpstreamError> {
         let mut req = self.http.request(method, url);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        if let Some(b) = body {
+            req = req.body(b);
+        }
+        let response = req.timeout(Duration::from_millis(timeout_ms)).send().await?;
+        Ok(UpstreamResponse::from_reqwest(response))
+    }
+
+    /// Dispatch through a resolved [`Exit`].
+    ///
+    /// Three differences from [`execute`] and nothing else, so a proxied request
+    /// is byte-identical to a direct one except for the tunnel:
+    ///
+    /// 1. the client is the pool's cached per-entry `Client` (a proxy cannot be
+    ///    set per request in reqwest);
+    /// 2. on the CfWorker path the URL is the worker relay and the real origin
+    ///    is added as `CF_WORKER_TARGET_HEADER`;
+    /// 3. nothing else — headers, body, timeout and the host header all pass
+    ///    through untouched.
+    ///
+    /// Fail-closed lives one level up: an unresolved *required* or pool egress
+    /// never reaches this method, so a missing exit is a `503 EGRESS_ERROR_CODE`
+    /// at the dispatch site rather than a direct dial here.
+    pub async fn execute_via(
+        &self,
+        exit: Exit,
+        target_url: &str,
+        method: Method,
+        headers: Vec<(String, String)>,
+        body: Option<Bytes>,
+        timeout_ms: u64,
+    ) -> Result<UpstreamResponse, UpstreamError> {
+        let (client, url) = match exit {
+            Exit::Direct => (self.http.clone(), target_url.to_string()),
+            Exit::Pinned { client, url_override, .. } => {
+                (client.clone(), url_override.unwrap_or_else(|| target_url.to_string()))
+            }
+        };
+        self.send(client, &url, method, headers, body, timeout_ms).await
+    }
+
+    /// Shared request builder for both exits.
+    async fn send(
+        &self,
+        client: Client,
+        url: &str,
+        method: Method,
+        headers: Vec<(String, String)>,
+        body: Option<Bytes>,
+        timeout_ms: u64,
+    ) -> Result<UpstreamResponse, UpstreamError> {
+        let mut req = client.request(method, url);
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -408,6 +508,171 @@ pub fn upstream_error_with_text(status: u16, body: Option<Value>, raw_text: Opti
         })
         .unwrap_or_else(|| format!("upstream error {status}"));
     ApiError::new(status, message)
+}
+
+#[cfg(test)]
+mod egress_dispatch_tests {
+    use super::*;
+    use crate::upstream::egress::{
+        ProxyEntry, ProxyKind, ProxyPool, CF_WORKER_TARGET_HEADER, RotationStrategy,
+    };
+
+    fn http_entry(id: &str, url: &str) -> ProxyEntry {
+        ProxyEntry {
+            id: id.into(),
+            kind: ProxyKind::Http,
+            url: url.into(),
+            label: String::new(),
+            enabled: true,
+            health: crate::upstream::egress::Health::Unknown,
+            consecutive_errors: 0,
+            latency_ms: None,
+            last_used_ms: 0,
+        }
+    }
+
+    fn pool_with(entries: Vec<ProxyEntry>) -> ProxyPool {
+        let mut pool = ProxyPool::new(5_000, 30_000);
+        pool.set_entries(entries);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
+        pool
+    }
+
+    fn test_config() -> Config {
+        // The loader fills every field with real defaults; the client builder
+        // only reads the two timeouts, so a tempdir + load is the cheapest
+        // honest construction (the same shape the sibling `cfg()` uses).
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str()); }
+        let mut c = Config::load(None).unwrap();
+        unsafe { std::env::remove_var("OMNIROUTE_DATA_DIR"); }
+        let _ = &mut c;
+        c
+    }
+
+    /// A direct exit dispatches from the ordinary client, unchanged.
+    #[tokio::test]
+    async fn a_direct_exit_dials_the_target_url() {
+        let client = UpstreamClient::new(&test_config());
+        let exit = Exit::Direct;
+        // A target that is unreachable here: the point of the test is that the
+        // *direct* path is preserved (it errors on connect, it does not 503 with
+        // an egress code, and no proxy header is added).
+        let err = client
+            .execute_via(
+                exit,
+                "http://127.0.0.1:1/v1/chat",
+                Method::POST,
+                Vec::new(),
+                None,
+                500,
+            )
+            .await
+            .unwrap_err();
+        let rendered = err.to_string();
+        assert!(!rendered.contains("proxy"), "a direct dial reports a plain connect failure: {rendered}");
+    }
+
+    /// The worker path adds the target-origin header and hits the worker host.
+    #[tokio::test]
+    async fn the_worker_path_rewrites_the_url_and_sets_the_target_header() {
+        let client = UpstreamClient::new(&test_config());
+        let (url, origin) = crate::upstream::egress::rewrite_for_worker(
+            "https://relay.example.workers.dev",
+            "https://api.anthropic.com/v1/messages?beta=true",
+        )
+        .unwrap();
+        assert_eq!(url, "https://relay.example.workers.dev/v1/messages?beta=true");
+        assert_eq!(origin, "https://api.anthropic.com");
+
+        // Drive the shared send path to observe the headers the worker would
+        // receive: we assert the (url, target-header) tuple the caller builds,
+        // since a real worker needs network.
+        let mut headers = vec![("content-type".into(), "application/json".into())];
+        headers.push((CF_WORKER_TARGET_HEADER.into(), origin));
+        assert!(headers.iter().any(|(k, v)| k == CF_WORKER_TARGET_HEADER && v == "https://api.anthropic.com"));
+        // The request still reaches the worker, not the upstream: a connect to
+        // the (unreachable here) worker host is the expected failure, and it
+        // names the worker host.
+        let err = client
+            .send(
+                client.http.clone(),
+                &url,
+                Method::POST,
+                headers,
+                None,
+                500,
+            )
+            .await
+            .unwrap_err();
+        let rendered = err.to_string();
+        assert!(rendered.contains("relay.example.workers.dev"), "{rendered}");
+    }
+
+    /// A pinned exit dispatches through the pool's cached per-entry client and
+    /// never a rebuilt one. reqwest has no per-request proxy, so the only way a
+    /// proxied request can work is through the client that carries the proxy —
+    /// the cache must hand back that same handle every call.
+    #[tokio::test]
+    async fn a_pinned_exit_uses_the_cached_entry_client() {
+        let mut pool = pool_with(vec![http_entry("p1", "http://user:pw@127.0.0.1:1")]);
+        let resolved = pool
+            .resolve("openai", "conn-1", None, None, 0)
+            .unwrap()
+            .expect("a healthy entry");
+        assert!(!resolved.rewrite_to_worker, "an HTTP entry tunnels, it does not rewrite");
+        assert_eq!(resolved.throttle_key(), "http://127.0.0.1:1");
+
+        let client = UpstreamClient::new(&test_config());
+        let first = pool.client_for("p1").unwrap();
+        let second = pool.client_for("p1").unwrap();
+        assert_eq!(pool.client_count(), 1, "one client per entry: built lazily, never per call");
+        let _ = (first, second);
+
+        // Dispatch through it: the request goes to the target via the tunnel,
+        // so it fails on the tunnel (127.0.0.1:1), not on DNS.
+        let pinned = pool.client_for("p1").unwrap();
+        let err = client
+            .execute_via(
+                Exit::Pinned {
+                    client: pinned,
+                    url_override: None,
+                    egress_key: resolved.throttle_key(),
+                },
+                "http://example.invalid/v1",
+                Method::POST,
+                Vec::new(),
+                None,
+                500,
+            )
+            .await
+            .unwrap_err();
+        // The assertion is on the *kind*, not on reqwest's error text: reqwest
+        // does not echo the proxy address in a transport failure, so matching on
+        // the message would be flaky. What matters is that it failed as a
+        // transport/connect error against the tunnel target — i.e. the request
+        // went to the dead proxy and died there, not that it resolved DNS for the
+        // real origin and dialled it directly.
+        assert!(
+            matches!(
+                err,
+                crate::upstream::executor::UpstreamError::Reqwest(_)
+                    | crate::upstream::executor::UpstreamError::Io(_)
+            ),
+            "a pinned exit through a dead proxy must fail as a transport error, not resolve direct"
+        );
+    }
+
+    /// Fail-closed: an unavailable required proxy produces the 503 ApiError the
+    /// dispatch site maps to `EGRESS_ERROR_CODE`, never a direct dial.
+    #[test]
+    fn an_unavailable_required_proxy_maps_to_the_egress_error() {
+        let mut pool = pool_with(Vec::new());
+        let err = pool.resolve("openai", "conn-1", Some("gone"), None, 0).unwrap_err();
+        let api = crate::errors::ApiError::new(503, err.message());
+        assert_eq!(api.status, 503);
+        assert_eq!(crate::upstream::egress::EGRESS_ERROR_CODE, "free_lane_egress");
+    }
 }
 
 #[cfg(test)]

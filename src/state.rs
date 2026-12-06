@@ -1,10 +1,12 @@
 //! Shared gateway state (single instance behind `Arc` in the axum server).
 
 use crate::config::Config;
+use crate::errors::ApiError;
 use std::sync::RwLock;
 use crate::registry::Registry;
 use crate::router::circuit::CircuitStore;
 use crate::router::rate::RateLimiter;
+use crate::upstream::egress::{EgressThrottles, ProxyPool};
 use crate::upstream::executor::UpstreamClient;
 
 /// One account of a provider: a single credential pair plus the identity the
@@ -237,6 +239,15 @@ pub struct AppState {
     pub account_pools: std::sync::RwLock<std::collections::HashMap<String, Vec<AccountCredential>>>,
     /// Per-request cursor for account round-robin.
     account_cursor: std::sync::atomic::AtomicU64,
+    /// Egress pool: the proxy registry + per-scope rotation state + one cached
+    /// reqwest `Client` per entry. Resolved per dispatch by
+    /// [`ProxyPool::resolve`] (required proxy → pool assignment → direct) and
+    /// fail-closed: an unavailable *required* or *pooled* exit returns
+    /// `503 EGRESS_ERROR_CODE` rather than silently dialling direct.
+    pub proxy_pool: std::sync::RwLock<ProxyPool>,
+    /// Per-egress throttle for free lanes: the bucket key is the exit address,
+    /// not the credential (parity: `opencodeEgressThrottle.ts`).
+    pub egress_throttles: std::sync::RwLock<EgressThrottles>,
 }
 
 impl AppState {
@@ -317,6 +328,8 @@ impl AppState {
             credential_overlays.insert(c.provider.clone(), cred);
         }
         let upstream = UpstreamClient::new(&config);
+        let proxy_pool = ProxyPool::new(config.connect_timeout_ms, config.request_timeout_ms);
+        let egress_throttles = EgressThrottles::new(60, 350);
         let circuits = CircuitStore::with_limits(config.rate_concurrent_requests);
         let rate = RateLimiter::with_limits(config.rate_rpm, config.rate_min_interval_ms);
         let compression = config.compression.clone();
@@ -348,6 +361,8 @@ impl AppState {
             credentials_overlay: std::sync::RwLock::new(credential_overlays),
             account_pools: std::sync::RwLock::new(account_pools),
             account_cursor: std::sync::atomic::AtomicU64::new(0),
+            proxy_pool: std::sync::RwLock::new(proxy_pool),
+            egress_throttles: std::sync::RwLock::new(egress_throttles),
         }
     }
 
@@ -761,6 +776,93 @@ impl AppState {
         }
         self.config.base_url_for(registry, provider)
     }
+
+    /// Resolve the egress for one dispatch (three tiers, fail-closed).
+    ///
+    /// `required_proxy_url` is the account's own `proxy_url` (a raw URL), which
+    /// is a **hard pin**: when it is set and cannot be dialled, the request is
+    /// refused with `503 EGRESS_ERROR_CODE` instead of falling back to a direct
+    /// dial from this host's real IP.
+    ///
+    /// Returns `Ok(None)` only on tier 3 (no pin, no pool assignment), which is
+    /// where the caller's ordinary direct client still applies.
+    pub fn resolve_egress(
+        &self,
+        provider: &str,
+        connection_id: &str,
+        required_proxy_url: Option<&str>,
+        correlation_id: Option<&str>,
+    ) -> Result<Option<crate::upstream::egress::ResolvedEgress>, ApiError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut pool = self.proxy_pool.write().unwrap_or_else(|e| e.into_inner());
+
+        // Tier 1: the account's own proxy_url. Register it as a pinned entry so
+        // the pool builds (and caches) the one client that can dial it.
+        let pinned_id = match required_proxy_url.map(str::trim).filter(|u| !u.is_empty()) {
+            Some(url) => match pool.adopt_required_url(connection_id, url) {
+                Some(id) => Some(id),
+                None => {
+                    return Err(egress_unavailable(&format!(
+                        "connection '{}' has an unusable proxy_url",
+                        if connection_id.is_empty() { "default" } else { connection_id }
+                    )))
+                }
+            },
+            None => None,
+        };
+
+        match pool.resolve(provider, connection_id, pinned_id.as_deref(), correlation_id, now_ms) {
+            Ok(resolved) => Ok(resolved),
+            Err(reason) => Err(egress_unavailable(&reason.message())),
+        }
+    }
+
+    /// Record a dispatch outcome on the pool so health tracks reality:
+    /// a success clears the failing streak, a failure accumulates toward it.
+    pub fn record_egress_outcome(&self, entry_id: &str, latency_ms: Option<u64>) {
+        let mut pool = self.proxy_pool.write().unwrap_or_else(|e| e.into_inner());
+        match latency_ms {
+            Some(ms) => pool.record_success(entry_id, ms),
+            None => pool.record_failure(entry_id),
+        }
+    }
+
+    /// Milliseconds until this egress bucket admits the next free-lane request
+    /// (0 = now). Keyed on the exit address, not the credential.
+    pub fn egress_next_slot_ms(&self, egress_key: &str) -> u64 {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.egress_throttles
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_slot_ms(egress_key, now_ms)
+    }
+
+    /// Record one free-lane request against its egress bucket.
+    pub fn record_egress_hit(&self, egress_key: &str) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.egress_throttles
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(egress_key, now_ms);
+    }
+}
+
+/// The one place a refused egress becomes an API error. `503` + `EGRESS_ERROR_CODE`
+/// so a client can tell "the exit is down, retry through another" apart from a
+/// credential or model problem, and so a silent direct dial is impossible.
+fn egress_unavailable(detail: &str) -> ApiError {
+    let mut error = ApiError::new(503, detail);
+    error.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
+    error
 }
 
 /// Path of the gateway-wide system prompt setting.

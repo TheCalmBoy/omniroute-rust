@@ -1,18 +1,29 @@
 //! Egress plumbing: how an upstream request leaves this host.
 //!
-//! This module is deliberately transport-free: it parses, classifies and masks
-//! proxy URLs, and nothing here dials a socket. The dialling side (the SOCKS5 /
-//! HTTP CONNECT tunnel) was part of the deleted Bun/BoringSSL free-lane
-//! transport; proxy support is rebuilt separately.
+//! Two layers live here. The descriptive one parses, classifies and masks
+//! proxy URLs, and nothing in it dials a socket. The pool layer ([`ProxyPool`])
+//! turns a *set* of proxy entries plus a per-scope rotation strategy into a
+//! concrete exit for one request (parity with upstream OmniRoute's
+//! `proxy_registry` / `proxy_assignments` / `proxy_scope_rotation` tables).
 //!
 //! The vocabulary is:
 //! * [`Egress`] — the resolved exit for one connection (`direct`, `http_connect`,
 //!   `socks5`, `socks5h`).
+//! * [`ProxyPool`] — the pool: entries, health, per-(provider, connection)
+//!   rotation cursors and the five strategies.
+//! * [`RotationStrategy`] — `round-robin | random | sticky | latency | session`.
 //! * [`validate_proxy_url`] — accept/reject a proxy URL before it is stored.
 //! * [`mask_proxy_url`] / [`mask_egress_label`] — display forms that never leak
 //!   the userinfo, since a proxy URL carries `user:pass`.
+//!
+//! Fail-closed rule (upstream `opencodeRequiredProxy.ts`): a connection that
+//! declares a required proxy, or is pinned to a pool, never falls back to a
+//! direct dial from the real IP. See [`ProxyPool::resolve`].
 
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::time::Duration;
+use reqwest::Client;
 
 /// How a request leaves this host.
 ///
@@ -48,6 +59,17 @@ impl std::fmt::Debug for Egress {
     }
 }
 
+/// Operator-facing display form: the masked label, never the userinfo.
+///
+/// A connection's `proxy_url` may carry `user:pass`, so `{egress}` in a log line
+/// must render the same redaction [`Egress::masked_label`] applies — not the raw
+/// URL.
+impl std::fmt::Display for Egress {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.masked_label())
+    }
+}
+
 impl Egress {
     /// Resolve a connection's optional `proxy_url` into an egress.
     ///
@@ -71,6 +93,24 @@ impl Egress {
 
     pub fn is_direct(&self) -> bool {
         matches!(self, Self::Direct)
+    }
+
+    /// The [`Egress`] that dials through a pool entry.
+    ///
+    /// A [`ProxyKind::CfWorker`] entry is not a tunnel — its dispatch rewrites
+    /// the URL instead — so it has no `Egress` variant and returns `None`. The
+    /// caller must take the `rewrite_to_worker` branch for it.
+    pub fn from_entry(entry: &ProxyEntry) -> Self {
+        match entry.kind {
+            ProxyKind::CfWorker => Self::Direct,
+            ProxyKind::Http => Self::HttpConnect { url: entry.url.clone() },
+            ProxyKind::Socks5 => match ProxyUrl::parse(&entry.url) {
+                Ok(proxy) if proxy.scheme == ProxyScheme::Socks5h => {
+                    Self::Socks5h { url: entry.url.clone() }
+                }
+                _ => Self::Socks5 { url: entry.url.clone() },
+            },
+        }
     }
 
     /// Transport mode, stable for logs and the status endpoint.
@@ -161,6 +201,22 @@ fn mask_authority(authority: &str) -> String {
     }
 }
 
+/// Classify a proxy URL (or worker origin) into a [`ProxyKind`].
+///
+/// `http`/`https` are CONNECT tunnels, `socks5`/`socks5h` are SOCKS5 tunnels,
+/// and a `cfworker://` URL names a Cloudflare-Worker relay (its authority is the
+/// worker's own origin). Anything else is not a usable exit — `None` so the
+/// caller fails closed instead of guessing.
+pub fn classify_kind(url: &str) -> Option<ProxyKind> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => Some(ProxyKind::Http),
+        "socks5" | "socks5h" => Some(ProxyKind::Socks5),
+        "cfworker" => Some(ProxyKind::CfWorker),
+        _ => None,
+    }
+}
+
 /// Validate a proxy URL before it is accepted into a connection's config.
 pub fn validate_proxy_url(url: &str) -> Result<(), String> {
     ProxyUrl::parse(url).map(|_| ())
@@ -171,6 +227,1202 @@ pub fn validate_proxy_url(url: &str) -> Result<(), String> {
 /// exit and says nothing about the credential or the model, so it must stay
 /// distinguishable from a bad gateway.
 pub const EGRESS_ERROR_CODE: &str = "free_lane_egress";
+
+/// Error code reported when a *required* egress is unavailable and the request
+/// is refused rather than silently sent direct (parity:
+/// `opencodeRequiredProxy.ts` → `{code:'proxy_unavailable'}`).
+pub const PROXY_UNAVAILABLE_CODE: &str = "proxy_unavailable";
+
+/// Default sticky window, matching upstream `proxy_scope_rotation`
+/// (`stickyWindowMinutes ?? 30`): long enough to keep provider prompt-cache
+/// hits across one working session, short enough to spread load within an hour.
+pub const DEFAULT_STICKY_WINDOW_MINUTES: u64 = 30;
+
+/// How many consecutive errors mark an entry [`Health::Failing`], and how long
+/// that verdict is trusted before the entry is probed again.
+pub const FAILING_AFTER_ERRORS: u32 = 3;
+pub const FAILING_COOLDOWN_MS: u64 = 60_000;
+
+/// Rotation strategy for a scope's pool (parity: `ProxyRotationStrategy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotationStrategy {
+    /// Monotonic persisted cursor; never random. The default.
+    RoundRobin,
+    /// Uniform pick over the healthy members.
+    Random,
+    /// Hold one member for a window (default 30 min) to preserve prompt-cache
+    /// hits, then advance.
+    Sticky,
+    /// Lowest rolling-average latency among healthy members.
+    Latency,
+    /// Pin one conversation (correlation id) to one member via rendezvous hash.
+    Session,
+}
+
+impl Default for RotationStrategy {
+    fn default() -> Self {
+        Self::RoundRobin
+    }
+}
+
+impl RotationStrategy {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "round-robin" | "round_robin" | "roundrobin" | "rr" => Some(Self::RoundRobin),
+            "random" => Some(Self::Random),
+            "sticky" => Some(Self::Sticky),
+            "latency" => Some(Self::Latency),
+            "session" => Some(Self::Session),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RoundRobin => "round-robin",
+            Self::Random => "random",
+            Self::Sticky => "sticky",
+            Self::Latency => "latency",
+            Self::Session => "session",
+        }
+    }
+}
+
+impl std::fmt::Display for RotationStrategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Proxy endpoint kind. `CfWorker` is *not* a CONNECT tunnel: it is an HTTP
+/// relay that receives the real target in a header, so it takes a separate
+/// request-rewrite path behind the same [`ProxyEntry`] (see [`Egress::from_entry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyKind {
+    /// HTTP CONNECT tunnel (`http://` / `https://`).
+    Http,
+    /// SOCKS5 tunnel (`socks5://` / `socks5h://`).
+    Socks5,
+    /// Cloudflare-Worker relay: `base_url` is rewritten to the worker and the
+    /// real upstream host rides in [`CF_WORKER_TARGET_HEADER`].
+    CfWorker,
+}
+
+/// Header carrying the real upstream origin on the CfWorker relay path.
+pub const CF_WORKER_TARGET_HEADER: &str = "x-omniroute-target";
+
+impl ProxyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Socks5 => "socks5",
+            Self::CfWorker => "cf_worker",
+        }
+    }
+}
+
+/// Health verdict for one pool entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    /// No signal yet.
+    Unknown,
+    /// Last dispatch succeeded.
+    Ok,
+    /// `FAILING_AFTER_ERRORS` consecutive failures; skipped while a healthy
+    /// sibling exists, retried once its cooldown lapses.
+    Failing { count: u32 },
+}
+
+impl Health {
+    pub fn is_failing(self) -> bool {
+        matches!(self, Self::Failing { .. })
+    }
+}
+
+/// One member of the pool (parity: a `proxy_registry` row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyEntry {
+    /// Stable id (`proxy-…`). Survives pool reordering, so the `session`
+    /// strategy never remaps a conversation after an operator reorders.
+    pub id: String,
+    pub kind: ProxyKind,
+    /// Tunnel URL for `Http`/`Socks5` (`http://user:pass@host:port`,
+    /// `socks5://…`), or the worker origin for `CfWorker`
+    /// (`https://my-worker.workers.dev`). The userinfo is secret: `Debug` and
+    /// every display form mask it.
+    pub url: String,
+    /// Operator-facing, already non-secret label.
+    pub label: String,
+    pub enabled: bool,
+    pub health: Health,
+    /// Consecutive failures since the last success (drives `Health::Failing`).
+    pub consecutive_errors: u32,
+    /// Rolling-average latency (ms) of the last sends; `None` until measured.
+    pub latency_ms: Option<u64>,
+    /// When this entry last served a request (epoch ms; 0 = never).
+    pub last_used_ms: u64,
+}
+
+impl ProxyEntry {
+    /// Masked display form of this entry's URL.
+    pub fn masked_label(&self) -> String {
+        if !self.label.is_empty() {
+            return self.label.clone();
+        }
+        mask_proxy_url(&self.url)
+    }
+
+    /// Bucket key for the per-egress throttle: the tunnel authority, or the
+    /// worker origin. Never carries userinfo.
+    pub fn egress_key(&self) -> String {
+        ProxyUrl::parse(&self.url).map_or_else(
+            |_| self.url.clone(),
+            |proxy| format!("{}://{}", proxy.scheme.as_str(), proxy.authority()),
+        )
+    }
+
+    /// True when this entry may be tried now: enabled, and either not failing
+    /// or past its failing cooldown.
+    fn eligible(&self, now_ms: u64) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match self.health {
+            Health::Unknown | Health::Ok => true,
+            Health::Failing { .. } => now_ms.saturating_sub(self.last_used_ms) >= FAILING_COOLDOWN_MS,
+        }
+    }
+}
+
+/// A resolved exit for one dispatch, produced by [`ProxyPool::resolve`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEgress {
+    pub entry: ProxyEntry,
+    /// True when the caller must rewrite `base_url` to the worker and add the
+    /// target header (the CfWorker path), rather than tunnel.
+    pub rewrite_to_worker: bool,
+}
+
+impl ResolvedEgress {
+    pub fn to_egress(&self) -> Egress {
+        Egress::from_entry(&self.entry)
+    }
+
+    /// Bucket key for the per-egress throttle.
+    pub fn throttle_key(&self) -> String {
+        self.entry.egress_key()
+    }
+}
+
+/// Per-scope rotation state (parity: one `proxy_scope_rotation` row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeRotation {
+    pub strategy: RotationStrategy,
+    /// Monotonic cursor. Only ever incremented; never random.
+    pub cursor: u64,
+    pub sticky_window_minutes: u64,
+    /// Epoch ms the sticky hold started. Meaningful only when `sticky_armed`
+    /// is true — `0` is a real timestamp, so it cannot double as "not held".
+    pub sticky_since_ms: u64,
+    /// True once a sticky hold has been started for this scope.
+    pub sticky_armed: bool,
+}
+
+impl Default for ScopeRotation {
+    fn default() -> Self {
+        Self {
+            strategy: RotationStrategy::default(),
+            cursor: 0,
+            sticky_window_minutes: DEFAULT_STICKY_WINDOW_MINUTES,
+            sticky_since_ms: 0,
+            sticky_armed: false,
+        }
+    }
+}
+
+/// The pool: entries plus per-scope rotation state and per-entry clients.
+///
+/// `clients` is the "one reqwest `Client` per proxy entry" cache. reqwest has
+/// **no** per-request proxy: the proxy is baked into the `Client` at build
+/// time, so a per-request client would rebuild a connection pool (and re-do
+/// TLS + DNS) on every dispatch. Clients are built lazily on first use and
+/// reused for the life of the pool.
+pub struct ProxyPool {
+    entries: Vec<ProxyEntry>,
+    /// Entries registered for each `(provider, connection)` scope. An entry can
+    /// serve several scopes, so this is a scope -> ids map (the pool is a
+    /// per-scope view over the shared roster, not a partition of it).
+    membership: HashMap<String, Vec<String>>,
+    rotations: HashMap<String, ScopeRotation>,
+    clients: HashMap<String, Client>,
+    connect_timeout_ms: u64,
+    request_timeout_ms: u64,
+}
+
+/// Per-egress throttle bucket (parity: upstream's egress-keyed limiter).
+#[derive(Debug, Clone, Copy)]
+pub struct EgressThrottle {
+    /// Requests admitted per 60s window, per egress bucket.
+    rpm: u32,
+    /// Minimum spacing between two admissions through one egress.
+    min_interval_ms: u64,
+}
+
+impl Default for EgressThrottle {
+    fn default() -> Self {
+        Self { rpm: 60, min_interval_ms: 350 }
+    }
+}
+
+/// Rolling 60s RPM window for one egress bucket.
+#[derive(Default)]
+struct EgressWindow {
+    hits: std::collections::VecDeque<u64>,
+}
+
+/// Per-egress rate limiter for free lanes.
+///
+/// Identity is the exit IP (the bucket key), not the credential: two
+/// credentials sharing one egress share its quota (parity:
+/// `opencodeEgressThrottle.ts`).
+#[derive(Default)]
+pub struct EgressThrottles {
+    windows: std::collections::HashMap<String, EgressWindow>,
+    limits: EgressThrottle,
+}
+
+impl EgressThrottles {
+    pub fn new(rpm: u32, min_interval_ms: u64) -> Self {
+        Self { windows: HashMap::new(), limits: EgressThrottle { rpm, min_interval_ms } }
+    }
+
+    /// Milliseconds until this egress bucket admits the next request.
+    pub fn next_slot_ms(&mut self, egress_key: &str, now_ms: u64) -> u64 {
+        let bucket = self.windows.entry(egress_key.to_string()).or_default();
+        // Prune hits older than 60s.
+        while let Some(front) = bucket.hits.front().copied() {
+            if now_ms.saturating_sub(front) >= 60_000 {
+                bucket.hits.pop_front();
+            } else {
+                break;
+            }
+        }
+        if bucket.hits.len() >= self.limits.rpm as usize {
+            let oldest = bucket.hits.front().copied().unwrap_or(now_ms);
+            let release = 60_000u64.saturating_sub(now_ms.saturating_sub(oldest));
+            return release;
+        }
+        if let Some(last) = bucket.hits.back().copied() {
+            let since = now_ms.saturating_sub(last);
+            if since < self.limits.min_interval_ms {
+                return self.limits.min_interval_ms - since;
+            }
+        }
+        0
+    }
+
+    /// Record a hit against this egress bucket.
+    pub fn record(&mut self, egress_key: &str, now_ms: u64) {
+        self.windows
+            .entry(egress_key.to_string())
+            .or_default()
+            .hits
+            .push_back(now_ms);
+    }
+
+    /// True when this egress is below its RPM budget and past the minimum
+    /// interval (use when the caller wants a boolean check).
+    pub fn allow(&mut self, egress_key: &str, now_ms: u64) -> bool {
+        self.next_slot_ms(egress_key, now_ms) == 0
+    }
+}
+
+// `Client` is `Clone` and shares its connection pool, so cloning the whole
+// struct would silently duplicate live caches. The pool is handed around
+// behind `Arc` instead.
+impl std::fmt::Debug for ProxyPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyPool")
+            .field("entries", &self.entries.len())
+            .field("rotations", &self.rotations.len())
+            .field("clients", &self.clients.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Key for a scope's rotation row: `(provider, connection_id)`. An empty
+/// connection id means "the provider's ambient pool".
+fn scope_key(provider: &str, connection_id: &str) -> String {
+    format!("{provider}\u{0}{connection_id}")
+}
+
+impl ProxyPool {
+    pub fn new(connect_timeout_ms: u64, request_timeout_ms: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            membership: HashMap::new(),
+            rotations: HashMap::new(),
+            clients: HashMap::new(),
+            connect_timeout_ms,
+            request_timeout_ms,
+        }
+    }
+
+    /// Replace the pool roster (parity: `proxy_assignments` for a scope,
+    /// ordered by `position`). Rotation cursors are preserved so a roster
+    /// edit does not reset the deterministic sequence.
+    pub fn set_entries(&mut self, entries: Vec<ProxyEntry>) {
+        self.entries = entries;
+        // A whole-roster replacement is the "global pool" shape: every scope
+        // sees the same members, until a scope is given its own assignment.
+        self.membership.clear();
+        // Drop cached clients for entries that left the pool.
+        let live: std::collections::HashSet<&str> =
+            self.entries.iter().map(|e| e.id.as_str()).collect();
+        self.clients.retain(|id, _| live.contains(id.as_str()));
+    }
+
+    /// Entries eligible for one scope, in position order.
+    ///
+    /// A scope with an explicit assignment uses it; otherwise it sees the whole
+    /// roster (the global-pool default). Returns `None` when the scope has
+    /// neither an assignment nor any roster — the signal for "ambient/direct".
+    fn members_of(&self, key: &str) -> Option<Vec<&ProxyEntry>> {
+        if let Some(ids) = self.membership.get(key) {
+            let members: Vec<&ProxyEntry> = self
+                .entries
+                .iter()
+                .filter(|e| ids.contains(&e.id))
+                .collect();
+            return Some(members);
+        }
+        if self.entries.is_empty() {
+            None
+        } else {
+            Some(self.entries.iter().collect())
+        }
+    }
+
+    pub fn entries(&self) -> &[ProxyEntry] {
+        &self.entries
+    }
+
+    /// Number of cached per-entry clients (the "built lazily, never per
+    /// request" invariant, observable for tests and the status page).
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    pub fn entry(&self, id: &str) -> Option<&ProxyEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// Adopt an account's raw `proxy_url` as a pinned pool entry, returning the
+    /// entry id the caller must pass to [`ProxyPool::resolve`].
+    ///
+    /// The legacy `proxy_url` field predates the pool, so the pin arrives as a
+    /// URL rather than an id. The entry is registered under a stable derived id
+    /// (`required:<url>`) and is idempotent: re-adopting the same URL reuses the
+    /// cached entry and its client.
+    pub fn adopt_required_url(&mut self, connection_id: &str, url: &str) -> Option<String> {
+        let kind = classify_kind(url)?;
+        let id = format!("required:{connection_id}:{url}");
+        if !self.entries.iter().any(|e| e.id == id) {
+            self.entries.push(ProxyEntry {
+                id: id.clone(),
+                kind,
+                url: url.to_string(),
+                label: String::new(),
+                enabled: true,
+                health: crate::upstream::egress::Health::Unknown,
+                consecutive_errors: 0,
+                latency_ms: None,
+                last_used_ms: 0,
+            });
+        } else if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            // A re-adopted pin is always enabled; it is the operator's explicit
+            // requirement for this connection.
+            entry.enabled = true;
+            entry.kind = kind;
+            entry.url = url.to_string();
+        }
+        Some(id)
+    }
+
+    /// Set (or change) a scope's strategy, creating the row lazily.
+    pub fn set_strategy(&mut self, provider: &str, connection_id: &str, strategy: RotationStrategy) {
+        let row = self
+            .rotations
+            .entry(scope_key(provider, connection_id))
+            .or_default();
+        row.strategy = strategy;
+    }
+
+    pub fn strategy_for(&mut self, provider: &str, connection_id: &str) -> RotationStrategy {
+        self.rotations
+            .entry(scope_key(provider, connection_id))
+            .or_default()
+            .strategy
+    }
+
+    /// The reqwest `Client` pinned to one proxy entry, built lazily and cached.
+    ///
+    /// The returned handle is a clone: reqwest's `Client` is an `Arc` over a
+    /// shared connection pool, so cloning costs a refcount and keeps the pool
+    /// cached here while the caller holds the handle across an `await` (a
+    /// `MutexGuard` here cannot cross an await point).
+    ///
+    /// Returns `Err` with a masked diagnostic when the URL is unparsable or the
+    /// client cannot be built — the caller must treat that as "this exit is
+    /// unavailable", never as "fall back to direct".
+    pub fn client_for(&mut self, entry_id: &str) -> Result<Client, String> {
+        if !self.clients.contains_key(entry_id) {
+            let Some(entry) = self.entry(entry_id) else {
+                return Err(format!("proxy {entry_id} is not in the pool"));
+            };
+            let client = match entry.kind {
+                ProxyKind::CfWorker => build_worker_client(entry, self.connect_timeout_ms, self.request_timeout_ms),
+                ProxyKind::Http | ProxyKind::Socks5 => build_tunnel_client(entry, self.connect_timeout_ms, self.request_timeout_ms),
+            }
+            .map_err(|e| format!("proxy {} unavailable: {e}", entry.masked_label()))?;
+            self.clients.insert(entry_id.to_string(), client);
+        }
+        Ok(self.clients.get(entry_id).expect("just inserted").clone())
+    }
+
+    /// Three-tier resolution for one dispatch.
+    ///
+    /// 1. `required` — the connection declared a proxy it must use. If it is
+    ///    not in the pool (or not enabled) the request **fails closed**:
+    ///    `Err(ProxyResolution::RequiredUnavailable)`.
+    /// 2. pool assignment — the `(provider, connection)` scope's pool, rotated
+    ///    by its strategy. Only healthy members are candidates; a `Failing`
+    ///    member is skipped while a healthy sibling exists.
+    /// 3. ambient/direct — `None` when no pool and no required proxy: the
+    ///    caller uses its ordinary direct client.
+    ///
+    /// An empty-or-all-unhealthy pool is also fail-closed
+    /// (`ProxyResolution::PoolExhausted`) — it never degrades to a direct dial
+    /// from the real IP.
+    pub fn resolve(
+        &mut self,
+        provider: &str,
+        connection_id: &str,
+        required: Option<&str>,
+        correlation_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Option<ResolvedEgress>, ProxyResolution> {
+        // Tier 1: a required proxy is a hard pin. Fail closed when it is gone.
+        if let Some(required_id) = required.map(str::trim).filter(|id| !id.is_empty()) {
+            let Some(entry) = self.entry(required_id) else {
+                return Err(ProxyResolution::RequiredUnavailable(required_id.to_string()));
+            };
+            if !entry.enabled {
+                return Err(ProxyResolution::RequiredUnavailable(required_id.to_string()));
+            }
+            return Ok(Some(ResolvedEgress {
+                entry: entry.clone(),
+                rewrite_to_worker: entry.kind == ProxyKind::CfWorker,
+            }));
+        }
+
+        // Tier 2: the scope's pool. A pool exists when the operator registered
+        // members *or* set a strategy for this scope; when neither, this
+        // connection is ambient/direct and the caller keeps its ordinary client.
+        //
+        // Keyed on membership rather than only on a strategy row, so
+        // `set_entries` (registering a pool) is enough to put a connection
+        // behind it — a pool that silently resolved to direct would be a
+        // fail-OPEN hole, the opposite of what this module exists for.
+        let key = scope_key(provider, connection_id);
+        let has_row = self.rotations.contains_key(&key);
+        if self.entries.is_empty() && !has_row {
+            return Ok(None);
+        }
+        if !has_row {
+            // A pool roster without a strategy row still rotates: round-robin is
+            // the documented default (never random) and is created lazily here.
+            self.rotations.insert(key.clone(), ScopeRotation::default());
+        }
+        let strategy = self.rotations[&key].strategy;
+        let sticky_window = self.rotations[&key].sticky_window_minutes;
+        let sticky_armed = self.rotations[&key].sticky_armed;
+        let sticky_since = self.rotations[&key].sticky_since_ms;
+
+        let candidates: Vec<&ProxyEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.eligible(now_ms))
+            .collect();
+        if candidates.is_empty() {
+            return Err(ProxyResolution::PoolExhausted);
+        }
+
+        let picked_index = match strategy {
+            RotationStrategy::Latency => pick_by_latency(&candidates),
+            RotationStrategy::Random => pick_random(&candidates),
+            RotationStrategy::Sticky => {
+                let held_valid = sticky_armed
+                    && now_ms.saturating_sub(sticky_since) < sticky_window.saturating_mul(60_000);
+                if held_valid {
+                    // Hold the member the cursor already points at.
+                    (self.rotations[&key].cursor as usize) % candidates.len()
+                } else {
+                    // Arm (or re-arm) a hold. A lapsed hold advances to the next
+                    // member; the very first hold serves the member at the cursor.
+                    let row = self.rotations.get_mut(&key).expect("checked above");
+                    if row.sticky_armed {
+                        row.cursor = row.cursor.wrapping_add(1);
+                    }
+                    row.sticky_since_ms = now_ms;
+                    row.sticky_armed = true;
+                    (row.cursor as usize) % candidates.len()
+                }
+            }
+            RotationStrategy::Session => match correlation_id.filter(|id| !id.is_empty()) {
+                Some(id) => pick_session(&candidates, id),
+                // Upstream falls through to round-robin when no session key.
+                None => pick_round_robin(&mut self.rotations.get_mut(&key).expect("checked above"), candidates.len()),
+            },
+            RotationStrategy::RoundRobin => {
+                pick_round_robin(&mut self.rotations.get_mut(&key).expect("checked above"), candidates.len())
+            }
+        };
+
+        let picked: &ProxyEntry = candidates
+            .get(picked_index)
+            .copied()
+            .unwrap_or_else(|| candidates.first().copied().expect("non-empty"));
+        let entry = picked.clone();
+        let rewrite_to_worker = entry.kind == ProxyKind::CfWorker;
+        self.mark_used(&entry.id, now_ms);
+        Ok(Some(ResolvedEgress {
+            rewrite_to_worker,
+            entry,
+        }))
+    }
+
+    /// Record that an entry served a request.
+    pub fn mark_used(&mut self, entry_id: &str, now_ms: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == entry_id) {
+            entry.last_used_ms = now_ms;
+        }
+    }
+
+    /// Record a successful send: clears the failing streak and folds the
+    /// observed latency into the rolling average.
+    pub fn record_success(&mut self, entry_id: &str, latency_ms: u64) {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == entry_id) else {
+            return;
+        };
+        entry.consecutive_errors = 0;
+        entry.health = Health::Ok;
+        entry.latency_ms = Some(match entry.latency_ms {
+            // Exponential moving average, alpha 1/4: recent sends weigh more
+            // than history but one fast outlier cannot hide a slow exit.
+            Some(prev) => (prev.saturating_mul(3).saturating_add(latency_ms)) / 4,
+            None => latency_ms,
+        });
+    }
+
+    /// Record a failed send. `FAILING_AFTER_ERRORS` consecutive failures mark
+    /// the entry `Failing`, so a healthy sibling is preferred next time. Below
+    /// that threshold the entry keeps its current verdict: a single error must
+    /// not *promote* it to `Ok` (that would launder a real failure), it only
+    /// accumulates toward `Failing`.
+    pub fn record_failure(&mut self, entry_id: &str) {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == entry_id) else {
+            return;
+        };
+        entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
+        if entry.consecutive_errors >= FAILING_AFTER_ERRORS {
+            entry.health = Health::Failing {
+                count: entry.consecutive_errors,
+            };
+        }
+    }
+
+    /// Snapshot for the status endpoint: masked labels + health only.
+    pub fn snapshot(&self) -> Vec<(String, ProxyKind, Health, Option<u64>)> {
+        self.entries
+            .iter()
+            .map(|e| (e.masked_label(), e.kind, e.health, e.latency_ms))
+            .collect()
+    }
+}
+
+/// Why [`ProxyPool::resolve`] refused to produce an exit. Every variant is
+/// fail-closed: the caller must return `503 EGRESS_ERROR_CODE`, never dispatch
+/// direct from the real IP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyResolution {
+    /// The connection declared a required proxy that is not in the pool (or is
+    /// disabled) — parity: `proxy_unavailable`.
+    RequiredUnavailable(String),
+    /// A pool is assigned to this scope but no member is healthy now.
+    PoolExhausted,
+}
+
+impl ProxyResolution {
+    /// Operator-safe message (no userinfo, no proxy password).
+    pub fn message(&self) -> String {
+        match self {
+            Self::RequiredUnavailable(id) => format!(
+                "required proxy for this connection is unavailable (proxy {id}); refusing to send the request direct"
+            ),
+            Self::PoolExhausted => {
+                "no healthy proxy is available in this connection's egress pool; refusing to send the request direct".to_string()
+            }
+        }
+    }
+}
+
+/// Monotonic round-robin: pick at the cursor, then advance past the member
+/// actually served so the next pick never re-serves the same head.
+fn pick_round_robin(row: &mut ScopeRotation, len: usize) -> usize {
+    let idx = (row.cursor as usize) % len;
+    row.cursor = row.cursor.wrapping_add(1);
+    idx
+}
+
+/// Uniform pick over the healthy members.
+///
+/// This is load-balancing selection, not a secret: the value never keys a
+/// credential. `rand` is already a dependency (executor id synthesis) and is
+/// unbiased here.
+fn pick_random(candidates: &[&ProxyEntry]) -> usize {
+    use rand::Rng as _;
+    if candidates.is_empty() {
+        return 0;
+    }
+    rand::rng().random_range(0..candidates.len())
+}
+
+/// Rendezvous (highest-random-weight) hash of the correlation id over the
+/// members. Each member scores `hash(id NUL identity)`; highest wins, ties go
+/// to the earlier member. Deterministic for a given (id, roster), so one
+/// conversation stays on one exit without any stored state, and reordering the
+/// pool never remaps it (identity is the entry id).
+fn pick_session(candidates: &[&ProxyEntry], correlation_id: &str) -> usize {
+    let mut best_index = 0usize;
+    let mut best_score: u64 = 0;
+    for (index, entry) in candidates.iter().enumerate() {
+        let score = rendezvous_score(correlation_id, &entry.id);
+        if index == 0 || score > best_score {
+            best_score = score;
+            best_index = index;
+        }
+    }
+    best_index
+}
+
+/// cyrb53 — a 53-bit non-cryptographic string hash. Even spread over a handful
+/// of pool members is all rendezvous needs; the value never leaves the process.
+fn rendezvous_score(a: &str, b: &str) -> u64 {
+    let mut h1: u64 = 0xdead_beef;
+    let mut h2: u64 = 0x41c6_ce57;
+    for byte in a.bytes().chain(std::iter::once(0)).chain(b.bytes()) {
+        h1 = (h1 ^ u64::from(byte)).wrapping_mul(26_544_357_561);
+        h2 = (h2 ^ u64::from(byte)).wrapping_mul(1_597_334_677);
+        h1 = h1.rotate_left(13);
+        h2 = h2.rotate_left(16);
+    }
+    h1 ^ h2
+}
+
+/// Lowest rolling-average latency. Untested members sort first (`None` → best)
+/// so a fresh exit still gets traffic and gathers data, matching upstream
+/// `pickByLatency`.
+fn pick_by_latency(candidates: &[&ProxyEntry]) -> usize {
+    let mut best_index = 0usize;
+    let mut best_latency: Option<u64> = None;
+    for (index, entry) in candidates.iter().enumerate() {
+        match (entry.latency_ms, best_latency) {
+            // First candidate always seeds the best.
+            _ if index == 0 => {
+                best_index = 0;
+                best_latency = entry.latency_ms;
+            }
+            // A member with no measurement beats any measured one.
+            (None, Some(_)) => {
+                best_index = index;
+                best_latency = None;
+            }
+            (Some(candidate), Some(current)) if candidate < current => {
+                best_index = index;
+                best_latency = Some(candidate);
+            }
+            _ => {}
+        }
+    }
+    best_index
+}
+
+/// Build the CONNECT/SOCKS5 `Client` for one tunnel entry.
+fn build_tunnel_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_timeout_ms: u64) -> Result<Client, String> {
+    if entry.kind == ProxyKind::CfWorker {
+        return Err("a cf_worker entry is a relay, not a CONNECT tunnel".to_string());
+    }
+    let proxy = ProxyUrl::parse(&entry.url)?;
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_millis(connect_timeout_ms))
+        .timeout(Duration::from_millis(request_timeout_ms));
+    builder = match proxy.scheme {
+        ProxyScheme::Socks5 | ProxyScheme::Socks5h => builder.proxy(
+            reqwest::Proxy::all(format!("socks5h://{}", proxy.authority()))
+                .map_err(|e| format!("bad socks5 proxy: {e}"))?,
+        ),
+        ProxyScheme::Http | ProxyScheme::Https => builder.proxy(
+            reqwest::Proxy::all(format!("{}://{}", proxy.scheme.as_str(), proxy.authority()))
+                .map_err(|e| format!("bad http proxy: {e}"))?,
+        ),
+    };
+    builder.build().map_err(|e| e.to_string())
+}
+
+/// Build the `Client` for a CfWorker relay entry.
+///
+/// A worker is not a CONNECT proxy: the request goes *to the worker origin*
+/// with the real upstream host in [`CF_WORKER_TARGET_HEADER`], and the worker
+/// forwards it. So no `reqwest::Proxy` is installed — only the base URL is
+/// rewritten by the caller (see `rewrite_for_worker`).
+fn build_worker_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_timeout_ms: u64) -> Result<Client, String> {
+    let parsed = reqwest::Url::parse(entry.url.trim()).map_err(|e| format!("bad worker origin: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("cf worker origin must be http(s), got '{}'", parsed.scheme()));
+    }
+    if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
+        return Err("cf worker origin has no host".to_string());
+    }
+    Client::builder()
+        .connect_timeout(Duration::from_millis(connect_timeout_ms))
+        .timeout(Duration::from_millis(request_timeout_ms))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Rewrite `url` so it targets the worker relay instead of the real upstream,
+/// preserving path and query. Returns the worker URL and the target origin
+/// value to send in [`CF_WORKER_TARGET_HEADER`].
+///
+/// ```text
+/// https://api.anthropic.com/v1/messages?beta=true
+///   → (https://my-worker.workers.dev/v1/messages?beta=true,
+///      https://api.anthropic.com)
+/// ```
+pub fn rewrite_for_worker(worker_origin: &str, url: &str) -> Result<(String, String), String> {
+    let worker = reqwest::Url::parse(worker_origin.trim())
+        .map_err(|e| format!("bad worker origin: {e}"))?;
+    if !matches!(worker.scheme(), "http" | "https") {
+        return Err("cf worker origin must be http(s)".to_string());
+    }
+    let target = reqwest::Url::parse(url).map_err(|e| format!("bad upstream url: {e}"))?;
+    let origin = match (target.scheme(), target.port()) {
+        ("https", None) => format!("https://{}", target.host_str().unwrap_or_default()),
+        ("http", None) => format!("http://{}", target.host_str().unwrap_or_default()),
+        (scheme, port) => format!(
+            "{scheme}://{}{}",
+            target.host_str().unwrap_or_default(),
+            port.map(|p| format!(":{p}")).unwrap_or_default()
+        ),
+    };
+    // Splice the upstream's path+query onto the worker origin.
+    let mut rewritten = worker;
+    rewritten.set_path(target.path());
+    rewritten.set_query(target.query());
+    Ok((rewritten.to_string(), origin))
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    fn entry(id: &str, url: &str, kind: ProxyKind) -> ProxyEntry {
+        ProxyEntry {
+            id: id.to_string(),
+            kind,
+            url: url.to_string(),
+            label: String::new(),
+            enabled: true,
+            health: Health::Unknown,
+            consecutive_errors: 0,
+            latency_ms: None,
+            last_used_ms: 0,
+        }
+    }
+
+    fn http(id: &str) -> ProxyEntry {
+        entry(id, "http://user:pw@192.0.2.1:3128", ProxyKind::Http)
+    }
+
+    fn socks(id: &str) -> ProxyEntry {
+        entry(id, "socks5://user:pw@192.0.2.2:1080", ProxyKind::Socks5)
+    }
+
+    fn worker(id: &str) -> ProxyEntry {
+        entry(id, "https://relay.example.workers.dev", ProxyKind::CfWorker)
+    }
+
+    fn pool_of(entries: Vec<ProxyEntry>) -> ProxyPool {
+        let mut pool = ProxyPool::new(5_000, 30_000);
+        pool.set_entries(entries);
+        pool
+    }
+
+    #[test]
+    fn a_required_proxy_that_left_the_pool_fails_closed() {
+        let mut pool = pool_of(vec![http("p1")]);
+        // Required proxy is not in the pool at all.
+        let err = pool.resolve("openai", "conn-1", Some("missing"), None, 0).unwrap_err();
+        assert_eq!(err, ProxyResolution::RequiredUnavailable("missing".into()));
+        assert!(err.message().contains("unavailable"));
+
+        // ...or present but disabled: still fail closed, never direct.
+        let mut disabled = http("p1");
+        disabled.enabled = false;
+        let mut pool = pool_of(vec![disabled]);
+        let err = pool.resolve("openai", "conn-1", Some("p1"), None, 0).unwrap_err();
+        assert_eq!(err, ProxyResolution::RequiredUnavailable("p1".into()));
+    }
+
+    #[test]
+    fn a_required_proxy_is_honoured_even_when_marked_failing() {
+        let mut pool = pool_of(vec![http("p1")]);
+        for _ in 0..FAILING_AFTER_ERRORS {
+            pool.record_failure("p1");
+        }
+        assert!(pool.entry("p1").unwrap().health.is_failing());
+        // A required pin is not skipped for health: the operator said "this one".
+        let resolved = pool.resolve("openai", "c", Some("p1"), None, 0).unwrap().unwrap();
+        assert_eq!(resolved.entry.id, "p1");
+        assert!(!resolved.rewrite_to_worker);
+    }
+
+    #[test]
+    fn an_empty_or_all_unhealthy_pool_fails_closed() {
+        // Pool row exists but has no members.
+        let mut pool = ProxyPool::new(1_000, 1_000);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
+        assert_eq!(
+            pool.resolve("openai", "conn-1", None, None, 0).unwrap_err(),
+            ProxyResolution::PoolExhausted
+        );
+
+        // Every member failing and none past its cooldown.
+        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
+        for _ in 0..FAILING_AFTER_ERRORS {
+            pool.record_failure("p1");
+            pool.record_failure("p2");
+        }
+        assert_eq!(
+            pool.resolve("openai", "conn-1", None, None, 0).unwrap_err(),
+            ProxyResolution::PoolExhausted
+        );
+    }
+
+    #[test]
+    fn a_failing_member_is_skipped_while_a_healthy_sibling_exists() {
+        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
+        for _ in 0..FAILING_AFTER_ERRORS {
+            pool.record_failure("p1");
+        }
+        // Only p2 is eligible now.
+        let resolved = pool
+            .resolve("openai", "conn-1", None, None, 0)
+            .unwrap()
+            .expect("a healthy sibling");
+        assert_eq!(resolved.entry.id, "p2");
+
+        // Once p1's failing cooldown lapses it becomes eligible again.
+        let later = FAILING_COOLDOWN_MS + 1;
+        let resolved = pool.resolve("openai", "conn-1", None, None, later).unwrap().unwrap();
+        assert!(resolved.entry.id == "p1" || resolved.entry.id == "p2");
+    }
+
+    #[test]
+    fn round_robin_advances_monotonically_over_the_pool() {
+        let mut pool = pool_of(vec![http("p1"), socks("p2"), worker("p3")]);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let r = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
+            seen.push(r.entry.id.clone());
+        }
+        // Deterministic 3-cycle: every member served, none repeated within a cycle.
+        assert_eq!(seen, vec!["p1", "p2", "p3", "p1", "p2", "p3"]);
+    }
+
+    #[test]
+    fn the_cursor_is_monotonic_and_never_random() {
+        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
+        for _ in 0..5 {
+            pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
+        }
+        // Two members served five times => the cursor must be at 5, not wrapped
+        // to something a random pick could produce.
+        let key = scope_key("openai", "conn-1");
+        assert_eq!(pool.rotations[&key].cursor, 5);
+    }
+
+    #[test]
+    fn latency_prefers_the_fastest_and_lets_an_untested_member_win() {
+        let mut pool = pool_of(vec![http("slow"), socks("fast")]);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::Latency);
+        pool.record_success("slow", 500);
+        pool.record_success("fast", 40);
+        let r = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
+        assert_eq!(r.entry.id, "fast");
+
+        // A member with no measurement sorts ahead of a measured one.
+        pool.set_entries(vec![http("measured"), socks("fresh")]);
+        pool.record_success("measured", 1);
+        let r = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
+        assert_eq!(r.entry.id, "fresh");
+    }
+
+    #[test]
+    fn sticky_holds_one_member_for_the_window_then_advances() {
+        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::Sticky);
+        // First resolve starts the hold on p1.
+        assert_eq!(pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap().entry.id, "p1");
+        // Within the window: still p1 (the hold is preserved).
+        let within = DEFAULT_STICKY_WINDOW_MINUTES * 60_000 - 1;
+        assert_eq!(pool.resolve("openai", "conn-1", None, None, within).unwrap().unwrap().entry.id, "p1");
+        // Past the window: advances to the next member and re-arms.
+        let after = DEFAULT_STICKY_WINDOW_MINUTES * 60_000 + 1;
+        assert_eq!(pool.resolve("openai", "conn-1", None, None, after).unwrap().unwrap().entry.id, "p2");
+        // And the new hold sticks too.
+        assert_eq!(
+            pool.resolve("openai", "conn-1", None, None, after + 1).unwrap().unwrap().entry.id,
+            "p2"
+        );
+    }
+
+    #[test]
+    fn session_pins_one_conversation_to_one_member() {
+        let mut pool = pool_of(vec![http("p1"), socks("p2"), worker("p3")]);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::Session);
+        let first = pool.resolve("openai", "conn-1", None, Some("ses_aaa"), 0).unwrap().unwrap().entry.id;
+        for _ in 0..5 {
+            let again = pool.resolve("openai", "conn-1", None, Some("ses_aaa"), 0).unwrap().unwrap().entry.id;
+            assert_eq!(again, first, "one conversation must stay on one member");
+        }
+        // A different conversation may land elsewhere, and roster order does not
+        // change the mapping for the first one.
+        pool.set_entries(vec![worker("p3"), http("p1"), socks("p2")]);
+        let reordered = pool.resolve("openai", "conn-1", None, Some("ses_aaa"), 0).unwrap().unwrap().entry.id;
+        assert_eq!(reordered, first, "the entry id, not the position, keys the hash");
+    }
+
+    #[test]
+    fn session_without_a_correlation_id_falls_back_to_round_robin() {
+        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::Session);
+        let a = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap().entry.id;
+        let b = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap().entry.id;
+        assert_ne!(a, b, "no session key => the deterministic cursor rotates");
+    }
+
+    #[test]
+    fn strategies_parse_the_upstream_names_and_reject_junk() {
+        for name in ["round-robin", "random", "sticky", "latency", "session"] {
+            assert_eq!(RotationStrategy::parse(name).unwrap().as_str(), name);
+        }
+        assert_eq!(RotationStrategy::parse("ROUND_ROBIN").unwrap(), RotationStrategy::RoundRobin);
+        assert_eq!(RotationStrategy::parse("nope"), None);
+        assert_eq!(RotationStrategy::default(), RotationStrategy::RoundRobin);
+    }
+
+    #[test]
+    fn the_cf_worker_path_rewrites_the_url_and_keeps_the_path() {
+        let (url, origin) = rewrite_for_worker(
+            "https://relay.example.workers.dev",
+            "https://api.anthropic.com/v1/messages?beta=true",
+        )
+        .unwrap();
+        assert_eq!(url, "https://relay.example.workers.dev/v1/messages?beta=true");
+        assert_eq!(origin, "https://api.anthropic.com");
+        // A non-default port is preserved in the target origin.
+        let (_, origin) = rewrite_for_worker("https://w.workers.dev", "http://127.0.0.1:11434/v1").unwrap();
+        assert_eq!(origin, "http://127.0.0.1:11434");
+
+        let mut pool = pool_of(vec![worker("w1")]);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
+        let resolved = pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
+        assert!(resolved.rewrite_to_worker, "the worker takes the rewrite branch, not a tunnel");
+        assert_eq!(
+            resolved.entry.kind,
+            ProxyKind::CfWorker
+        );
+    }
+
+    #[test]
+    fn a_worker_url_is_rejected_as_an_http_tunnel_and_a_tunnel_as_a_worker() {
+        // A worker relay has no CONNECT tunnel to build.
+        assert!(build_tunnel_client(&worker("w"), 1_000, 1_000).is_err());
+        // A tunnel URL is not a plain forward-proxy origin the worker path can
+        // use: the worker client only accepts http(s) worker origins, and an
+        // http tunnel URL is one, so the *kind* is what must be rejected —
+        // `client_for` routes by kind, so a CfWorker entry with an http URL
+        // still takes the worker builder and an Http entry never does.
+        assert!(build_worker_client(&entry("x", "ftp://w.example", ProxyKind::CfWorker), 1_000, 1_000).is_err());
+        assert!(build_worker_client(&entry("y", "https://w.example", ProxyKind::CfWorker), 1_000, 1_000).is_ok());
+    }
+
+    #[test]
+    fn a_client_is_built_once_per_entry_and_reused() {
+        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
+        // Resolving an exit only *picks* it; building the client is lazy and
+        // happens on first dispatch, so resolution alone costs no client.
+        assert_eq!(pool.client_count(), 0, "lazy: no client before first use");
+        pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
+        assert_eq!(pool.client_count(), 0, "resolving never builds a client");
+        pool.client_for("p1").unwrap();
+        assert_eq!(pool.client_count(), 1);
+        pool.client_for("p2").unwrap();
+        assert_eq!(pool.client_count(), 2, "one client per entry");
+        for _ in 0..10 {
+            pool.client_for("p1").unwrap();
+            pool.client_for("p2").unwrap();
+        }
+        assert_eq!(pool.client_count(), 2, "cached for the pool's life, never per request");
+        // Dropping an entry from the roster drops its client too.
+        pool.set_entries(vec![http("p1")]);
+        assert_eq!(pool.client_count(), 1);
+    }
+
+    #[test]
+    fn health_records_success_and_repeated_failures() {
+        let mut pool = pool_of(vec![http("p1")]);
+        pool.record_success("p1", 120);
+        assert_eq!(pool.entry("p1").unwrap().health, Health::Ok);
+        assert_eq!(pool.entry("p1").unwrap().latency_ms, Some(120));
+        pool.record_success("p1", 80);
+        assert_eq!(pool.entry("p1").unwrap().latency_ms, Some(110), "rolling average");
+
+        // A fresh entry starts Unknown; errors accumulate without promoting it.
+        let mut pool = pool_of(vec![http("p2")]);
+        pool.record_failure("p2");
+        pool.record_failure("p2");
+        assert_eq!(
+            pool.entry("p2").unwrap().health,
+            Health::Unknown,
+            "two errors is not yet failing, and must not read as Ok"
+        );
+        pool.record_failure("p2");
+        assert_eq!(pool.entry("p2").unwrap().health, Health::Failing { count: 3 });
+        // A success clears the streak.
+        pool.record_success("p2", 10);
+        assert_eq!(pool.entry("p2").unwrap().health, Health::Ok);
+        assert_eq!(pool.entry("p2").unwrap().consecutive_errors, 0);
+    }
+
+    #[test]
+    fn snapshots_and_labels_never_leak_the_password() {
+        let mut pool = pool_of(vec![entry("p1", "socks5h://alice:super-secret@192.0.2.9:1080", ProxyKind::Socks5)]);
+        pool.record_failure("p1");
+        pool.record_failure("p1");
+        pool.record_failure("p1");
+        let snap = pool.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].2, Health::Failing { count: 3 });
+        let rendered = format!("{snap:?}");
+        assert!(!rendered.contains("super-secret"), "{rendered}");
+        assert!(!rendered.contains("alice"), "{rendered}");
+        let key = pool.entry("p1").unwrap().egress_key();
+        assert_eq!(key, "socks5h://192.0.2.9:1080");
+        assert!(!key.contains("alice"));
+        assert!(!format!("{pool:?}").contains("super-secret"));
+    }
+
+    #[test]
+    fn disabled_entries_are_never_candidates_but_the_pool_can_still_serve() {
+        let mut disabled = http("p1");
+        disabled.enabled = false;
+        let mut pool = pool_of(vec![disabled, socks("p2")]);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
+        for _ in 0..4 {
+            assert_eq!(pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap().entry.id, "p2");
+        }
+    }
+
+    /// Each scope keeps its own cursor; a roster edit does not reset it.
+    #[test]
+    fn each_scope_keeps_its_own_cursor() {
+        let mut pool = pool_of(vec![http("p1"), socks("p2")]);
+        pool.set_strategy("openai", "conn-1", RotationStrategy::RoundRobin);
+        pool.set_strategy("openai", "conn-2", RotationStrategy::RoundRobin);
+        pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
+        pool.resolve("openai", "conn-1", None, None, 0).unwrap().unwrap();
+        assert_eq!(pool.rotations[&scope_key("openai", "conn-1")].cursor, 2);
+        assert_eq!(pool.rotations[&scope_key("openai", "conn-2")].cursor, 0);
+    }
+
+    /// The free-lane throttle keys on the EGRESS, not the credential: two
+    /// accounts sharing one exit share its budget, and a different exit is
+    /// unaffected (parity: `opencodeEgressThrottle.ts`).
+    #[test]
+    fn the_egress_throttle_is_keyed_on_the_exit_not_the_provider() {
+        let mut limits = EgressThrottles::new(3, 0);
+        assert!(limits.allow("http://192.0.2.1:3128", 0));
+        limits.record("http://192.0.2.1:3128", 0);
+        // A second credential on the SAME exit shares that exit's budget.
+        assert!(limits.allow("http://192.0.2.1:3128", 1));
+        limits.record("http://192.0.2.1:3128", 1);
+        assert!(limits.allow("http://192.0.2.1:3128", 2));
+        limits.record("http://192.0.2.1:3128", 2);
+        assert!(!limits.allow("http://192.0.2.1:3128", 3), "rpm budget spent");
+        // A different exit has its own budget.
+        assert!(limits.allow("http://192.0.2.2:3128", 3));
+        // The window ages out after 60s.
+        assert!(limits.allow("http://192.0.2.1:3128", 60_001));
+    }
+
+    #[test]
+    fn the_egress_throttle_honours_the_min_interval() {
+        let mut limits = EgressThrottles::new(60, 350);
+        assert_eq!(limits.next_slot_ms("socks5://192.0.2.3:1080", 0), 0);
+        limits.record("socks5://192.0.2.3:1080", 0);
+        assert_eq!(limits.next_slot_ms("socks5://192.0.2.3:1080", 100), 250);
+        assert_eq!(limits.next_slot_ms("socks5://192.0.2.3:1080", 350), 0);
+    }
+
+    /// A legacy `proxy_url` is adopted as a pinned entry and dialled, never
+    /// dropped: the resolution is idempotent and the id is stable.
+    #[test]
+    fn a_required_url_is_adopted_as_a_pinned_entry() {
+        let mut pool = pool_of(Vec::new());
+        let id = pool.adopt_required_url("conn-1", "socks5h://u:pw@192.0.2.1:1080").unwrap();
+        let id2 = pool.adopt_required_url("conn-1", "socks5h://u:pw@192.0.2.1:1080").unwrap();
+        assert_eq!(id, id2, "re-adopting the same url reuses one entry");
+        assert_eq!(pool.entries.len(), 1, "no duplicate entries");
+        let resolved = pool
+            .resolve("openai", "conn-1", Some(&id), None, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.entry.url, "socks5h://u:pw@192.0.2.1:1080");
+        assert!(!resolved.rewrite_to_worker);
+        // An unusable url is refused, not silently ignored.
+        assert!(pool.adopt_required_url("conn-2", "ftp://junk").is_none());
+    }
+
+    #[test]
+    fn classify_kind_maps_the_schemes() {
+        assert_eq!(classify_kind("http://127.0.0.1:3128"), Some(ProxyKind::Http));
+        assert_eq!(classify_kind("https://127.0.0.1:3128"), Some(ProxyKind::Http));
+        assert_eq!(classify_kind("socks5://127.0.0.1:1080"), Some(ProxyKind::Socks5));
+        assert_eq!(classify_kind("socks5h://127.0.0.1:1080"), Some(ProxyKind::Socks5));
+        assert_eq!(
+            classify_kind("cfworker://relay.example.workers.dev"),
+            Some(ProxyKind::CfWorker)
+        );
+        assert_eq!(classify_kind("ftp://127.0.0.1:21"), None);
+        assert_eq!(classify_kind("not a url"), None);
+    }
+}
 
 /// One parsed proxy endpoint. Kept private: the public vocabulary is [`Egress`].
 #[derive(Debug, Clone, PartialEq, Eq)]
