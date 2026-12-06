@@ -1569,3 +1569,47 @@ edits beyond adding the two orphaned files to the index** and did not touch
 
 **Not done (banned / DECISION 2):** no push, no fetch, no force-push, no local
 cargo, no credentials written, live 20128 read-only (`/healthz` → 200).
+
+---
+
+## Tick 35 — 2026-12-06 18:04 (+0330) — last known dead-code router item closed
+
+### Done — `9c4e590`
+
+`providers_admin::router()` was never merged into `build_router`. Its two paths
+(`POST /v1/provider-connections/{id}/probe`, `GET|PUT .../extras`) were dead code
+returning the generic 404 `unknown_route` fallback. Added `.merge(...)` at
+`src/server/mod.rs:139`, before `.fallback` and `.with_state` so the routes
+inherit the router's CORS/body-limit layers and compile as one state type.
+
+New integration test `provider_admin_routes_are_wired_into_the_router`
+(`tests/integration.rs:1258`) hits both paths with a non-existent connection id
+and requires a handler-specific 404 message — the fallback's `unknown_route`
+fails the test, so the wiring itself is pinned for CI.
+
+### Verified without cargo
+
+- route declaration sweep across `build_router` + every module `router()`:
+  **96 declarations, 0 path+method collisions** (the 9 path-only duplicates are
+  ordinary same-path method splits: GET+POST/PATCH etc.).
+- `pub mod` file sweep: **0 missing module files** — tick 34's defect remains
+  fixed in the committed tree.
+- `git diff --check` clean; identity `TheCalmBoy <89049917+TheCalmBoy@…>`.
+- No Cargo.toml / Cargo.lock edits, no unsafe, no network, no credentials.
+
+### Still open
+
+1. **DECISION 2 HOLD is now the only blocker.** 86 commits ahead of `origin/main`
+   with no real compile verdict. Every static self-check available in this
+   environment is green; only CI can actually compile them.
+2. The 8 egress/executor failures reported by the tick 32/33 worker remain
+   **unverified**. Do not read this tick's static checks as resolving them.
+
+### Deliverables
+
+`wave-xlate/TASK.md` 37.4 KB (GO) · `wave-sqlite/TASK.md` 39.1 KB (HOLD on the
+`Cargo.toml` APPROVED-EXCEPTION review). Both still satisfy the original <=40 KB
+assignment; neither was modified.
+
+HEAD `9c4e590`, **86 ahead** of `origin/main`. No push / no fetch. Live 20128
+untouched; separate-session `chat_core.rs` work untouched.

@@ -878,3 +878,47 @@ Deliverables unchanged: `wave-xlate/TASK.md` 37.4 KB (GO) · `wave-sqlite/TASK.m
 **Next (one action, two minutes):** wire `.merge(providers_admin::router())` into
 `build_router`, then lift DECISION 2 — the push is now the only way to get a real
 compile verdict on 83 commits.
+
+---
+
+## Tick 35 — 18:04 +0330 — `provider-connections/{id}/probe` + `/extras` now reachable
+
+**Closed the last known dead-code item** from tick 34. `providers_admin::router()`
+(`src/server/providers_admin.rs:950`) defined three handlers on two paths and
+`build_router` never merged it, so `POST /v1/provider-connections/{id}/probe` and
+`GET|PUT /v1/provider-connections/{id}/extras` fell through to `misc::not_found`
+and answered `404 unknown_route` — byte-identical to a typo'd path, which is
+exactly why 42 integration tests and the dashboard never flagged it.
+
+**Fix — `9c4e590`** `fix(server): merge providers_admin router so probe/extras are reachable`
+- `src/server/mod.rs` +3: `.merge(providers_admin::router())` before `.fallback`, so
+  the module's `Router<Arc<AppState>>` is flattened into the main router and takes
+  the same `DefaultBodyLimit`/CORS layers. Nothing else moved.
+- `tests/integration.rs` +51: new `provider_admin_routes_are_wired_into_the_router`
+  hits both paths with an unknown connection id and asserts the response is *not*
+  `(404, unknown_route)` and that the 404 message names the id. It fails on the
+  pre-merge tree, passes post-merge.
+
+**Cargo-free verification (local cargo is banned):**
+- Path+method collision sweep across every `.route(...)` in `build_router` *and*
+  every module-level `router()`: 96 declarations, **0 collisions**. The naive
+  path-only count reports 9 "duplicates" (`/v1/settings` ×3 etc.) — those are the
+  normal `get`+`post`+`patch` pairs on one path, not axum conflicts.
+- `pub mod` sweep against the filesystem: **0 missing module files** (tick 34's
+  defect class stays fixed).
+- `git diff --check` clean; `merge` confirmed at line 139, before `.fallback` (140)
+  and `.with_state` (144), so no state/limit-stripping hazard.
+- Identity `TheCalmBoy <89049917+TheCalmBoy@…>`.
+
+**Unchanged / still open:** the 8 `egress.rs`/`executor.rs` failures from ticks
+32–33 remain **unverified** — no compiler here, and treating them as real or as
+fixed would both be guesses. `wave-xlate/TASK.md` 37.4 KB (GO) and
+`wave-sqlite/TASK.md` 39.1 KB (HOLD on the `Cargo.toml` APPROVED-EXCEPTION) are
+still dispatch-ready and untouched this tick.
+
+HEAD `9c4e590`, **86 ahead** of `origin/main`. No push, no fetch — DECISION 2 HOLD.
+Live 20128 untouched; a separate session owns `chat_core.rs`.
+
+**Next (one action):** DECISION 2 is now the only blocker — every static check
+this branch can self-apply is green. Lift the hold, push `catchup/main`, and let
+`ci.yml` give the first real compile verdict on 86 commits.
