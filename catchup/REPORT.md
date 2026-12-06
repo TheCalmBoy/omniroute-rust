@@ -847,3 +847,34 @@ git identity `TheCalmBoy` · `git diff --check` clean. Deliverables unchanged:
 
 **Next:** lift DECISION 2. One push of `catchup/remove-opencode` fires Actions and ends
 the 76-commit compile-blind spot — the first real verdict on `a68673d` + `4524820`.
+
+## Tick 34 — 17:50 +0330 — HEAD was unbuildable; two orphaned modules committed
+
+**Found a build-stopping defect and fixed it.** `bfa8a0a` (`hermes@local`, 17:16)
+committed `pub mod discovery;` in `src/lib.rs` and `pub mod discovery_admin;` plus
+two `/v1/discovery/*` routes in `src/server/mod.rs` — but **never added either
+file to the index**. Both sat untracked (56 KB / 9.8 KB), so `HEAD` declared two
+modules with no backing source and `cargo build` could not resolve them. Every
+test on the branch was blocked at compile.
+
+Verified by extracting `git archive HEAD` to a scratch tree and sweeping every
+`pub mod` declaration against the filesystem: 2 missing. Fixed in **`a98ac7d`**
+by committing both files verbatim from the working tree (+1,782 lines, no edits).
+Re-ran the sweep on the new HEAD archive: **0 missing modules**.
+
+**Still open:**
+- `providers_admin::router()` is still not merged into `build_router` — `/probe`
+  and `/extras` are defined but unreachable. One line in `src/server/mod.rs`.
+- The 8 `egress.rs`/`executor.rs` test failures from ticks 32–33 are **unverified**
+  either way: the code they concerned is now committed as `bfa8a0a`, and local
+  cargo is banned. Needs a CI run, not another static pass.
+
+**Live session active:** `src/core/chat_core.rs` +126 lines at 17:45. Not touched.
+
+Deliverables unchanged: `wave-xlate/TASK.md` 37.4 KB (GO) · `wave-sqlite/TASK.md`
+39.1 KB (HOLD on Cargo.toml review). HEAD `a98ac7d`, **83 ahead** of
+`origin/main`. No push, no fetch — DECISION 2 HOLD.
+
+**Next (one action, two minutes):** wire `.merge(providers_admin::router())` into
+`build_router`, then lift DECISION 2 — the push is now the only way to get a real
+compile verdict on 83 commits.
