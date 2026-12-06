@@ -514,3 +514,71 @@ the `e5853e43` pin. Both specs dispatch-ready. Spec sizes 38,845 B / 37,395 B.
 **Next action (you, <2 min):** reply **`go gap 1+2`** — the translator wave needs no
 `Cargo.toml` change and is the higher-value of the two. `go sqlite` still needs your
 manual review of the 48-crate lock delta above.
+
+---
+
+## Tick 2026-12-06 06:20 — found a red tree, wrote the fix spec
+
+**What I found (not what I expected).** `STATE.md` said the last tick was a no-op
+revalidation. It wasn't the tree that was quiet: at **04:56** something staged the
+deletion of the four opencode modules and `lib.rs`'s four `pub mod` lines, edited
+`cli.rs`, and stopped. **The tree has not compiled since.** 145 call sites to the
+deleted modules survive, plus 21 `upstream::bun` refs. `d673c56` (locale) committed
+*over* that half-finished state.
+
+That is the "another process deleted four modules" the handoff manifest saw and
+assumed was a sibling agent. It is a half-applied edit, and it blocks every other
+wave — nothing builds, so no CI-verified merge is possible, so DECISION 2's push
+can never unlock.
+
+**Measured refs to the deleted modules (the work to do):**
+
+| file | module refs |
+|---|---:|
+| `src/config.rs` | 98 |
+| `tests/integration.rs` | 78 |
+| `src/core/chat_core.rs` | 35 |
+| `src/state.rs` | 34 |
+| `src/server/admin.rs` | 28 |
+| `src/router/combo.rs` | 25 |
+| `src/upstream/executor.rs` | 9 |
+| `src/server/mod.rs` | 2 |
+| `src/server/security.rs` | 1 |
+| `tests/opencode_free_egress_probe.rs` | 38 |
+
+**Delivered:** `catchup/wave-opcode/TASK.md`, 18.9 KB, 7 sections, a 12-step edit
+order with each step's exact fns and line ranges.
+
+Correction to a claim above: `d673c56` did **not** swallow the half-deletion — it
+touched only `dashboard.rs` at 04:46. The deletions were staged at 04:56, *after*
+that commit, and never re-committed. So the breakage is uncommitted work on top of
+a clean HEAD, which is the good case: `git stash` or `git checkout -- .` would also
+recover a green tree if the deletion is judged not worth finishing.
+
+**Two corrections to the old manifest, both load-bearing:**
+
+1. **It says delete `src/upstream/bun.rs`. That is wrong.** 19 of bun.rs's 21
+   external references are `Egress`-related (`Egress`×13, `EGRESS_ERROR_CODE`×3,
+   `mask_proxy_url`, `mask_egress_label`, `validate_proxy_url`); only 2 touch the
+   transport itself (`post_via`, `is_egress_failure`). `Egress` is the proxy
+   abstraction Phase C (per-account proxies, user's #7 ask) builds on. Deleting the
+   file rips out the foundation of the next phase. Slim it later in its own
+   commit; keep `Egress` now.
+2. **`registry.rs` / `model_catalog.rs` / `usage_probe.rs` are out of scope.** The
+   three `opencode*` registry entries are ordinary keyed providers (30-model lists);
+   the *free lane* is the anonymous fingerprint-spoofing path. Deleting the
+   providers would break `compat_api_type.rs` and `inflight_leak_probe.rs` for no
+   gain. The spec marks them explicitly out of scope.
+
+**Build floor, measured this tick** (the earlier report's numbers were pre-trim):
+`target/release/omniroute` = **21.4 MB** (20.7 MB text). Running on 20299:
+**3.3 MB RSS + 12.2 MB swap = 15.5 MB** with `MIMALLOC_ARENA_EAGER_COMMIT=0
+MIMALLOC_PURGE_DELAY=0`. `/healthz` 200. The locale trim (83 → 21 MB) landed as
+predicted; RSS was flat because locale data was mmap'd rodata, as the handoff said.
+
+**No src/ edit, no cargo, no push.** DECISION 2 HOLD stands.
+
+**Next action (you):** the tree being red outranks everything queued. `go opcode`
+dispatches this wave; it's large (~13k lines of deletions across 12 files) but
+mechanical outside `chat_core.rs`. Your two older pending calls — `go uiprune all|24`
+and `go gap 1+2` — can run after it or in parallel, since neither touches these files.

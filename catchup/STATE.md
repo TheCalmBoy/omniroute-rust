@@ -715,3 +715,27 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Commit `fd82575`. Only `catchup/wave-sqlite/TASK.md` touched — no `src/`,
   `Cargo.toml`, `.github/`. No cargo build, no push. DECISION 2 HOLD stands.
 - Sizes after edit: sqlite 38,845 B, xlate 37,395 B (cap 40 KB each).
+
+## Overnight tick 2026-12-06 06:20 — tree is red; new wave-opcode spec
+
+- **The working tree does not compile and has not since 04:56.** `d673c56` is the last
+  commit; on top of it a 04:56–05:16 pass staged the deletion of the four opencode
+  modules (8,147 lines) + `lib.rs`, edited `cli.rs`, and stopped. **145 call sites to
+  the deleted modules and 21 to `upstream::bun` remain across 12 files**
+  (config 98, integration 78, chat_core 35, state 34, admin 28, combo 25, executor 9,
+  server/mod 2, security 1, probe test 38). This was the "another process" the
+  opencode manifest noticed mid-write — not a subagent of this job.
+- **Deliverable this tick:** `catchup/wave-opcode/TASK.md` (18.9 KB) — finish the
+  removal, done per-file in a 12-step order, with the measured ref counts inlined.
+  Two corrections to the old manifest: (1) **do not delete `bun.rs`** — 18 of its 21
+  external refs are `Egress`-typed and the proxy path must survive for Phase C;
+  (2) `registry.rs` / `model_catalog.rs` / `usage_probe.rs` are **out of scope** — the
+  three `opencode*` entries are keyed providers, not the free lane.
+- `Cargo.toml` unchanged: `boring`/`flate2`/`brotli`/`ruzstd` are used only inside
+  `bun.rs`, so they stay until the transport half is dropped (separate commit).
+- **Build floor measured:** `target/release/omniroute` 21.4 MB (20.7 MB text, 0.6 data),
+  running on 20299 at **3.3 MB RSS + 12.2 MB swap = 15.5 MB** with the two mimalloc
+  vars; /healthz 200. Locale trim (d673c56) took the binary 83 MB → 21 MB as expected.
+- Also written earlier this run: `wave-uiprune/TASK.md` (14.7 KB) awaiting the user's
+  `go uiprune all|24`. `wave-sqlite` and `wave-xlate` specs untouched, still valid.
+- No src/ edit, no cargo, no push. DECISION 2 HOLD stands.
