@@ -3,6 +3,15 @@
 Status: **spec**. Do not implement in the tick that writes this file. Implementation is
 a separate worker run (Pi on DPSK-B, or Codex) gated by Section 6.
 
+> **APPROVED-EXCEPTION — `Cargo.toml` edit.** This spike is the ONE time a worker may
+> add a dependency without the normal crates.io review: `sqlx` with the `sqlite` +
+> `runtime-tokio-rustls` + `macros` features goes into `[dependencies]` (exact block in
+> §"Append to [dependencies]"). Constraint: `Cargo.toml` and `Cargo.lock` land in the
+> **same commit**, no version outside `sqlx = "0.8"`, no transitive crate name invented by
+> hand. Any diff that touches `Cargo.toml` for a crate other than `sqlx`, or edits
+> `Cargo.lock` alone, is rejected by the reviewer. This exception does NOT extend to normal
+> waves — for all other tasks the "no new crates" rule stands.
+
 Target branch: `catchup/main` on `omniroute-rust`. Upstream reference: full clone at
 `~/work/upstream` (EDGE commit `e5853e43`).
 

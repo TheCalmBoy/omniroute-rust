@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last updated: 2026-12-06 10:35 +0330 (tick 22, cron). Started 03:12 +0330.
+Last updated: 2026-12-07 02:35 +0330 (tick 37, cron). Five gap workers running; both TASK specs verified.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).

@@ -972,3 +972,38 @@ bug to fix.
 `wave-sqlite/TASK.md` HOLD on the `Cargo.toml` APPROVED-EXCEPTION.
 `src/upstream/executor.rs` is dirty from another session — untouched.
 No push, no fetch, no ref moves. Live 20128 read-only.
+
+---
+
+## Tick 37 — 2026-12-07 02:35 +0330 (cron, driver)
+
+Five `or4-*` gap workers still `Up` at 20 min (started 02:15). Each runs one `pi`
+node with the compiled TASK prompt as argv; out/ dirs empty (console.log only), no
+REPORT.md yet. Bridge healthy: `curl 127.0.0.1:20128/healthz` → 200. Budget ~45 min
+→ first `or4-*` reports land ~01:00–01:05 UTC (03:00 +0330); collect next tick.
+
+Both tick-36 deliverables **verified against upstream EDGE `e5853e43`**, not just
+present:
+- `wave-xlate/TASK.md` (37.4 KB): all 22 cited `.ts` paths resolve in
+  `~/work/upstream` (the one apparent miss is a relative `./webTools.ts` import;
+  real file at `open-sse/translator/webTools.ts`). Cites all 5 gaps with
+  `src/translate/*.rs` targets, fixtures-first, "no new crates". Accurate.
+- `wave-sqlite/TASK.md` (39.1 KB): migrations `001`–`022` present upstream; resource
+  gate (5 interleaved runs, ≤150 MB, p99 no >10% regress) present. **Patched in the
+  missing `APPROVED-EXCEPTION` flag** required by DECISION 1 — now an explicit box at
+  the top: sqlx `0.8` only, `Cargo.toml`+`Cargo.lock` in one commit, any other crate
+  change = auto-reject.
+
+Gap closure status on the tree (HEAD `a49cbcc`): still 0 symbols for schema-coerce,
+deepseek-web, post-translate-compression, audio-route — expected, those are the live
+workers. `image_url` present (28) but `video_url` 0.
+
+Added `catchup/collect-gaps.sh`: read-only gate that prints per-task
+report/diff/size/banned-path verdict (rejects no-diff or `Cargo.toml`/`.github/`/`build.rs`
+touches). Run it next tick before applying any patch.
+
+Another session advanced `catchup/main`: `36cc20b` → `a49cbcc` (added `4e84a17`
+OpenRouter 404 no-cool, `a49cbcc` restored 2 lost tests). `catchup/main` ref moved by
+that session — not by me. `tests/integration.rs` dirty in worktree (their edit).
+
+No push, no fetch, no ref moves, no local cargo. Live 20128 read-only.
