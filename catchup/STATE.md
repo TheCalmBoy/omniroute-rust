@@ -897,3 +897,10 @@ four from `Cargo.toml` in a separate `chore(deps):` commit.
 `wave-xlate/TASK.md` (37,395 B) both still ≤40 KB and not referenced by the removal.
 Neither spec cites a free-lane symbol. They stay dispatch-ready on top of whatever
 the removal session finally commits.
+
+**Branch changed under this job: `catchup/main` → `catchup/remove-opencode`.** The live
+session created and checked out that branch for the removal, so the one doc commit this
+tick (`f7fce2f`) landed there, not on `catchup/main` — still a `catchup/*` branch, so the
+push rule holds. `catchup/main` sits at `a68673d`. The removal diff is *unstaged working
+tree* on `remove-opencode`, so a reviewer must look at `git status`, not `git log`, to see
+it. Ahead of `origin/main`: **64**. DECISION 2 HOLD stands.
