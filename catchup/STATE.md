@@ -904,3 +904,62 @@ tick (`f7fce2f`) landed there, not on `catchup/main` — still a `catchup/*` bra
 push rule holds. `catchup/main` sits at `a68673d`. The removal diff is *unstaged working
 tree* on `remove-opencode`, so a reviewer must look at `git status`, not `git log`, to see
 it. Ahead of `origin/main`: **64**. DECISION 2 HOLD stands.
+
+## 08:56 — the removal COMMITTED (`a68673d`), and the quota gate is gone for good
+
+The 08:35 handoff said "check `git status`, not `git log`". That is now backwards: the
+removal is **committed**, not staged. Working tree on `catchup/remove-opencode` still has
+11 modified + 1 added files, but `a68673d refactor: remove the opencode free lane` is the
+real event. `bun.rs` (2,569 L) is deleted in the commit, and the tree is no longer
+"mid-edit and non-compiling" in the sense the 08:35 note meant — it is a coherent
+post-removal tree plus a second, separate dashboard change (`eaa130a`).
+
+**What actually shipped vs what the specs assumed:**
+
+| Spec assumption | Reality at 08:56 |
+|---|---|
+| `wave-opcode` §2: keep `bun.rs` until transport dropped | `bun.rs` **deleted** (`D`, −2,569 L); `UpstreamBody` collapsed to `Box<reqwest::Response>` |
+| `boring`/`flate2`/`brotli`/`ruzstd` leave in a separate `chore(deps):` | **already removed** from `Cargo.toml` in the same unstaged diff (−6 lines, comment included) |
+| `admin.rs:2029` removed-field assignment (07:30 blocker 1) | still closed; `opencode_free_proxy_pool` = 0 hits |
+| 8 orphaned helpers (07:30 blocker 2) | non-blocker, unchanged — no `deny(warnings)` in the crate |
+| **Quota gate deleted, not moved (blocker 3)** | **CONFIRMED WORSE than 08:35.** `src/opencode_quota.rs` and `src/opencode_free.rs` are **filesystem-deleted**, not just symbol-deleted. `gated`, `gate_has_known_reset`, `chain_has_subscription_gated`, `MAX_GATE_MS`, `DEFAULT_GATE_MS` = **0 hits in `src/`**. Only `subscription_gated` (`chat_core.rs:1547`) survives, with one caller (`:1540`, `is_account_quota_refusal`). |
+
+**The failing test is now a hard red, not a warning.** `exhausted_subscription_quota_is_skipped_with_a_diagnostic`
+(`tests/integration.rs:820`) installs a 100%-used monthly window via
+`usage_probe::install_for`, routes a 2-candidate combo, and asserts the response body
+contains `"subscription quota exhausted"` (`:866`). With the pre-dispatch skip gone, the
+combo no longer skips the gated lane first, so it will never emit that diagnostic from the
+skip path. The string survives only in `errors.rs` terminal-text classification (`:234`,
+`:330-331`) and combo unit tests (`chat_core.rs:4071` area) — neither of which the
+integration test exercises. **This test fails on the committed tree.** It is the removal
+session's to fix (restore the gate, or rewrite the test to assert the new behaviour); this
+job does not edit `src/`.
+
+**New in the tree since 08:35 (none of it this job's):**
+- `src/upstream/egress.rs` (new, 13,275 B, untracked) — transport-free egress vocabulary
+  (`Egress::{Direct,HttpConnect,Socks5,Socks5h}`, `validate_proxy_url`, `mask_proxy_url`).
+  Wired into `upstream/mod.rs:5`, `admin.rs:451`, `providers_admin.rs:32`, `state.rs:31`.
+  Its own doc-comment says the dialling side "was part of the deleted Bun/BoringSSL
+  free-lane transport; proxy support is rebuilt separately." This is the replacement path
+  for the `UpstreamError::Egress` arm that `chat_core.rs` dropped (−28 L).
+- `eaa130a feat(dashboard): prune placeholder pages, adopt Editions copper accent` —
+  commits the uiprune work inline: sidebar 92→50 entries, 34 real pages, `upstreamPlaceholder`
+  now **0 hits** in `app.js`, red `#e54d5e` → copper `#e5ac82`. Adds a 42-id prune lock
+  test. `catchup/wave-uiprune/TASK.md` is therefore **already executed** — do not dispatch it.
+- `catchup/PRODUCT-DIRECTION-2026-12-06.md` (181 L) + `catchup/launch-pi.sh` +
+  `catchup/sandbox/skills/` — untracked product-direction artifacts from the voice note.
+- `catchup/wave-sqlite/TASK.md` is modified (+20/−? lines) — review before dispatch.
+
+**Leftover dangling reference:** `errors.rs:439` still lists `("free_lane_unavailable",
+"service_unavailable")` in a test's near-miss table. Harmless (it's asserting the matcher
+*rejects* it), but the vocabulary is now dead.
+
+**Commits this tick:** none. This job wrote only this STATE section + the REPORT line.
+No `src/` edit, no `Cargo.toml` edit, no cargo, no push. **DECISION 2 HOLD: ahead of
+`origin/main` = 66** (was 64 at 08:35; +2 = `a68673d`, `eaa130a`).
+
+**Deliverables still dispatch-ready (unchanged, ≤40 KB):**
+- `catchup/wave-xlate/TASK.md` — 37,395 B. **Dispatch FIRST** (no approval gate).
+- `catchup/wave-sqlite/TASK.md` — 39,064 B, but it is **modified in the working tree**;
+  diff it before dispatch.
+- `catchup/wave-uiprune/TASK.md` (14,749 B) — **OBSOLETE**, superseded by `eaa130a`.

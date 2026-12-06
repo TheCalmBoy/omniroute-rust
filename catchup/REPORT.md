@@ -635,3 +635,23 @@ the substring in `locales/uz.json`), so they should come out in a separate
 
 No `src/` edit, no `Cargo.toml` edit, no commit of `src/`, no cargo, no push.
 `catchup/` diff is whitespace-clean. **DECISION 2 HOLD stands.**
+
+## Tick 28 (08:56, cron) — removal committed; quota-gate test is now hard red
+
+**State change:** `a68673d refactor: remove the opencode free lane` landed (bun.rs −2,569 L,
+`Cargo.toml` −6 lines), plus `eaa130a feat(dashboard): prune placeholder pages`. Ahead of
+`origin/main`: **66**. DECISION 2 HOLD.
+
+**Blocker ledger (3 from 07:30):** 1 closed (`admin.rs` removal), 2 not-a-blocker (no
+`deny(warnings)`), **3 escalated** — the quota gate was deleted *with its source files*
+(`src/opencode_quota.rs`, `src/opencode_free.rs` are gone) and the pre-dispatch skip is
+absent. `exhausted_subscription_quota_is_skipped_with_a_diagnostic` (`integration.rs:820`)
+asserts `"subscription quota exhausted"` from that skip path, so **it fails on the committed
+tree.** Unfixable from this job (no `src/` edits by policy).
+
+**Specs:** `wave-xlate/TASK.md` (37,395 B) dispatch-first, no gate. `wave-sqlite/TASK.md`
+(39,064 B) modified in tree, diff before dispatch. `wave-uiprune/TASK.md` **obsolete** —
+`eaa130a` already did it.
+
+**New:** `src/upstream/egress.rs` (untracked, transport-free proxy vocabulary) is the
+rebuild path for the dropped `UpstreamError::Egress` arm.
