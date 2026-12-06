@@ -26,6 +26,9 @@ pub struct AccountCredential {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub api_type: Option<String>,
+    /// `_omnirouteForceResponsesUpstream` — serve this connection over the
+    /// native `/responses` surface even when `api_type` would pick chat.
+    pub force_responses_upstream: Option<bool>,
     /// Optional sanitized custom chat path (`psd.chatPath` parity) for
     /// compatible-family accounts. Applied by `build_upstream_request`.
     pub chat_path: Option<String>,
@@ -317,6 +320,7 @@ impl AppState {
                     api_key: c.api_key.clone(),
                     base_url: c.base_url.clone(),
                     api_type: c.api_type.clone(),
+                    force_responses_upstream: c.force_responses_upstream,
                     chat_path: c.chat_path.clone(),
                     proxy_url: c.proxy_url.clone(),
                 });
@@ -324,6 +328,7 @@ impl AppState {
                 api_key: c.api_key.clone(),
                 base_url: c.base_url.clone(),
                 api_type: c.api_type.clone(),
+                force_responses_upstream: c.force_responses_upstream,
                 chat_path: c.chat_path.clone(),
                 model_list,
                 enabled: Some(true),
@@ -1393,6 +1398,7 @@ mod tests {
                 api_key: Some("key-a".into()),
                 base_url: None,
                 api_type: None,
+                force_responses_upstream: None,
                 chat_path: None,
                 proxy_url: None,
             }],

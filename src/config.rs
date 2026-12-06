@@ -141,6 +141,14 @@ pub struct ProviderCredentials {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "apiType")]
     pub api_type: Option<String>,
+    /// `_omnirouteForceResponsesUpstream` parity: serve this provider over the
+    /// native `/responses` surface instead of `/chat/completions`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "_omnirouteForceResponsesUpstream"
+    )]
+    pub force_responses_upstream: Option<bool>,
     /// Optional custom chat path (`providerSpecificData.chatPath` parity) for
     /// compatible families; sanitized at registration, invalid values fall
     /// back to the apiType-derived default instead of erroring.

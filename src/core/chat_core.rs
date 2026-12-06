@@ -2732,9 +2732,52 @@ async fn try_candidate(
     entry: &RegistryEntry,
     ctx: &AttemptContext,
 ) -> TryResult {
-    let wire_format = state.format_for_model(&cand.provider, &cand.model);
+    let mut wire_format = state.format_for_model(&cand.provider, &cand.model);
     let mut wire_entry = entry.clone();
     wire_entry.format = wire_format;
+    // `_omnirouteForceResponsesUpstream`: evaluated per attempt on the
+    // *pre-translation* body (`req.body`), because the shape test looks for
+    // `input` / `previous_response_id` / `max_output_tokens` / `reasoning` keys
+    // that only exist before translation. Both `wire_format` (selects the
+    // translator) and `wire_entry.format` (selects the URL arm) must change.
+    let raw_api_type = ctx
+        .account
+        .as_ref()
+        .and_then(|a| a.api_type.as_deref())
+        .or_else(|| {
+            state
+                .config
+                .credentials
+                .get(&cand.provider)
+                .and_then(|c| c.api_type.as_deref())
+        });
+    let operator_forced = ctx
+        .account
+        .as_ref()
+        .and_then(|a| a.force_responses_upstream)
+        .or_else(|| {
+            state
+                .config
+                .credentials
+                .get(&cand.provider)
+                .and_then(|c| c.force_responses_upstream)
+        })
+        .unwrap_or(false);
+    if let Some(forced) = crate::upstream::executor::with_forced_responses_upstream(
+        &wire_entry,
+        &cand.provider,
+        raw_api_type,
+        &req.body,
+        operator_forced,
+    ) {
+        tracing::debug!(
+            provider = %cand.provider,
+            model = %cand.model,
+            "forcing the native /responses upstream surface"
+        );
+        wire_format = forced;
+        wire_entry.format = forced;
+    }
     let want_stream = req.stream;
     let upstream_stream = want_stream || wire_entry.force_stream;
 

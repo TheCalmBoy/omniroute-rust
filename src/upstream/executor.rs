@@ -22,6 +22,92 @@ pub enum UpstreamError {
     Transport(String),
 }
 
+// ---------- `_omnirouteForceResponsesUpstream` ----------
+//
+// Parity: `open-sse/executors/forceResponsesUpstream.ts`. The motivating bug is
+// a Responses-shaped request carrying MCP (`namespace`) or `tool_search*` tools:
+// downgrading it to `/chat/completions` loses Codex's deferred tool discovery, so
+// MCP namespaces never reach the model and `apply_patch` is mishandled.
+
+/// Should this request be served over the native `/responses` surface?
+///
+/// `api_type` must be the **raw** operator setting, not
+/// `RegistryEntry::compatible_api_type`: the latter normalises "unset" to `Chat`,
+/// which would make the chat opt-out fire for every connection that left
+/// `apiType` blank and silently disable the feature.
+pub fn should_force_responses_upstream(
+    provider: &str,
+    api_type: Option<&str>,
+    body: &Value,
+) -> bool {
+    use crate::registry::{get_openai_compatible_type, OPENAI_COMPATIBLE_PREFIX};
+
+    // Only the compatible family is eligible.
+    if !provider.starts_with(OPENAI_COMPATIBLE_PREFIX) {
+        return false;
+    }
+    // Objects only — arrays and null are not records.
+    if !body.is_object() {
+        return false;
+    }
+    // Already Responses: nothing to force.
+    let stored = api_type
+        .map(StoredCompatApiType::from_raw)
+        .unwrap_or(StoredCompatApiType::None);
+    if get_openai_compatible_type(provider, stored) == StoredCompatApiType::Responses {
+        return false;
+    }
+    // The operator explicitly chose the chat wire; do not second-guess it — the
+    // standard namespace->flatten path handles namespace tools on chat backends.
+    if api_type
+        .map(str::trim)
+        .is_some_and(|t| t.eq_ignore_ascii_case("chat"))
+    {
+        return false;
+    }
+    // Responses-shaped: at least one of these keys present (`null` counts, as it
+    // does for JS `!== undefined`).
+    let responses_shaped = ["input", "previous_response_id", "max_output_tokens", "reasoning"]
+        .iter()
+        .any(|key| body.get(*key).is_some());
+    if !responses_shaped {
+        return false;
+    }
+    // An MCP namespace or a `tool_search*` tool is the trigger.
+    body.get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                let Some(kind) = tool.get("type").and_then(Value::as_str) else {
+                    return false;
+                };
+                kind == "namespace" || kind.starts_with("tool_search")
+            })
+        })
+}
+
+/// The format to substitute, or `None` to leave the entry alone.
+///
+/// Parity: `withForcedResponsesUpstream` (`forceResponsesUpstream.ts:58-71`),
+/// including `chatPath` precedence — an operator-set `chat_path` returns before
+/// the format default is even considered (`default.ts:193`).
+pub fn with_forced_responses_upstream(
+    entry: &RegistryEntry,
+    provider: &str,
+    api_type: Option<&str>,
+    body: &Value,
+    operator_forced: bool,
+) -> Option<Format> {
+    let forced = operator_forced || should_force_responses_upstream(provider, api_type, body);
+    if !forced {
+        return None;
+    }
+    if entry.chat_path.is_some() {
+        return None;
+    }
+    Some(Format::OpenAIResponses)
+}
+
 /// One upstream response.
 ///
 /// The call sites only need the status, the headers, the body as text/bytes, or
@@ -679,6 +765,7 @@ mod egress_dispatch_tests {
 mod tests {
     use super::*;
     use crate::registry::static_registry;
+    use serde_json::json;
 
     fn cfg() -> Config {
         let dir = tempfile::tempdir().unwrap();
@@ -1064,6 +1151,110 @@ mod tests {
                 Some("https://api.dify.ai")
             ),
             "https://api.dify.ai/v1/chat/completions"
+        );
+    }
+
+    // ---------- `_omnirouteForceResponsesUpstream` ----------
+
+    fn mcp_body() -> Value {
+        json!({
+            "input": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "namespace", "name": "mcp"}]
+        })
+    }
+
+    #[test]
+    fn force_responses_needs_the_compatible_family() {
+        assert!(!should_force_responses_upstream("openai", None, &mcp_body()));
+        assert!(should_force_responses_upstream(
+            "openai-compatible-acme",
+            None,
+            &mcp_body()
+        ));
+    }
+
+    #[test]
+    fn force_responses_requires_a_responses_shaped_body() {
+        let chat_shaped = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "namespace", "name": "mcp"}]
+        });
+        assert!(!should_force_responses_upstream(
+            "openai-compatible-acme",
+            None,
+            &chat_shaped
+        ));
+        // `null` counts as present, matching JS `!== undefined`.
+        let null_reasoning = json!({"reasoning": null, "tools": [{"type": "namespace"}]});
+        assert!(should_force_responses_upstream(
+            "openai-compatible-acme",
+            None,
+            &null_reasoning
+        ));
+    }
+
+    #[test]
+    fn force_responses_requires_a_trigger_tool() {
+        let plain = json!({
+            "input": [],
+            "tools": [{"type": "function", "function": {"name": "f"}}]
+        });
+        assert!(!should_force_responses_upstream("openai-compatible-acme", None, &plain));
+        let search = json!({
+            "input": [],
+            "tools": [{"type": "tool_search_web"}]
+        });
+        assert!(should_force_responses_upstream("openai-compatible-acme", None, &search));
+    }
+
+    #[test]
+    fn force_responses_honours_the_chat_opt_out() {
+        // The operator explicitly picked the chat wire: do not override.
+        assert!(!should_force_responses_upstream(
+            "openai-compatible-acme",
+            Some("chat"),
+            &mcp_body()
+        ));
+    }
+
+    #[test]
+    fn force_responses_skips_connections_already_on_responses() {
+        assert!(!should_force_responses_upstream(
+            "openai-compatible-acme",
+            Some("responses"),
+            &mcp_body()
+        ));
+    }
+
+    #[test]
+    fn force_responses_rewriter_defers_to_chat_path() {
+        let mut entry = RegistryEntry {
+            id: "openai-compatible-acme".into(),
+            ..Default::default()
+        };
+        entry.chat_path = Some("/custom".into());
+        assert_eq!(
+            with_forced_responses_upstream(&entry, "openai-compatible-acme", None, &mcp_body(), false),
+            None,
+            "an explicit chat_path wins over the forced /responses surface"
+        );
+        entry.chat_path = None;
+        assert_eq!(
+            with_forced_responses_upstream(&entry, "openai-compatible-acme", None, &mcp_body(), false),
+            Some(Format::OpenAIResponses)
+        );
+    }
+
+    #[test]
+    fn operator_flag_forces_without_a_trigger_tool() {
+        let entry = RegistryEntry {
+            id: "openai-compatible-acme".into(),
+            ..Default::default()
+        };
+        let plain = json!({"messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(
+            with_forced_responses_upstream(&entry, "openai-compatible-acme", None, &plain, true),
+            Some(Format::OpenAIResponses)
         );
     }
 }

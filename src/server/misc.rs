@@ -67,6 +67,7 @@ pub async fn combos_test(
                     api_key: None,
                     base_url: None,
                     api_type: None,
+                    force_responses_upstream: None,
                     chat_path: None,
                     proxy_url: None,
                     model_list: vec![candidate.model.clone()],

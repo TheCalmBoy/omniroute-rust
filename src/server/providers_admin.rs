@@ -39,6 +39,15 @@ pub struct ProviderConnection {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "apiType")]
     pub api_type: Option<String>,
+    /// `_omnirouteForceResponsesUpstream` parity (`providerSpecificData`).
+    /// Serialized under the upstream name so a hand-edited connection file
+    /// round-trips unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "_omnirouteForceResponsesUpstream"
+    )]
+    pub force_responses_upstream: Option<bool>,
     /// Optional custom chat path (`providerSpecificData.chatPath` parity).
     /// Sanitized on registration (`crate::registry::sanitize_path`): an
     /// invalid value falls back to the apiType-derived default path instead of
@@ -1062,6 +1071,7 @@ mod header_guard_tests {
             api_key: Some("sk-secret".into()),
             base_url: None,
             api_type: None,
+            force_responses_upstream: None,
             chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
@@ -1361,6 +1371,7 @@ mod base_url_validation_tests {
             api_key: None,
             base_url: None,
             api_type: None,
+            force_responses_upstream: None,
             chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
@@ -1400,6 +1411,7 @@ mod secret_file_permission_tests {
             api_key: Some("sk-secret".into()),
             base_url: None,
             api_type: None,
+            force_responses_upstream: None,
             chat_path: None,
             proxy_url: None,
             model_list: Vec::new(),
@@ -1438,6 +1450,7 @@ mod connection_serialization_tests {
             api_key: Some("sk-secret".into()),
             base_url: None,
             api_type: None,
+            force_responses_upstream: None,
             chat_path: None,
             proxy_url,
             model_list: Vec::new(),
