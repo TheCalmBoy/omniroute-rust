@@ -3447,22 +3447,150 @@ PAGES.settings = {
     const cw = (k, fb) => T('common.' + k) || fb;
     return `
     <h1>${esc(T('sidebar.settingsGeneral') || sw('title', 'Settings · General'))}</h1>
+
+    <h2>${esc(sw('providerTimeouts', 'Upstream timeouts (ms)'))}</h2>
+    <div class="combo">
+      <label>${esc(sw('upstreamTimeoutMs', 'request timeout'))}</label><input type="number" min="1" id="st-req" style="width:120px">
+      <label>${esc(sw('connectTimeoutMs', 'connect timeout'))}</label><input type="number" min="1" id="st-con" style="width:120px">
+      <label>${esc(sw('streamIdleTimeoutMs', 'stream idle timeout'))}</label><input type="number" min="1" id="st-idle" style="width:120px">
+      <label>${esc(sw('sseHeartbeatMs', 'SSE heartbeat'))}</label><input type="number" min="1" id="st-hb" style="width:120px">
+    </div>
+
+    <h2>${esc(sw('promptCache', 'Prompt cache'))}</h2>
+    <div class="combo">
+      <label><input type="checkbox" id="st-strip"> ${esc(sw('stripHistoricalReasoning', 'strip historical thinking blocks'))}</label>
+      <label><input type="checkbox" id="st-preserve"> ${esc(sw('preserveSystemPrompt', 'keep the system prompt stable'))}</label>
+      <label><input type="checkbox" id="st-cachetools"> ${esc(sw('cacheToolDefinitions', 'keep tool definitions in stable order'))}</label>
+      <label><input type="checkbox" id="st-cachesys"> ${esc(sw('cacheSystemPrompts', 'pin the system prompt as first cache block'))}</label>
+    </div>
+
+    <h2>${esc(sw('proxyDefaults', 'Proxy defaults'))}</h2>
+    <div class="combo">
+      <label>${esc(sw('defaultStrategy', 'default strategy'))}</label><input type="text" id="st-strategy" style="width:180px">
+      <label>${esc(sw('stickyWindow', 'sticky session window (s)'))}</label><input type="number" min="0" id="st-sticky" style="width:120px">
+      <label>${esc(sw('egressProxy', 'egress proxy URL'))}</label><input type="text" id="st-egress" placeholder="http:// or socks5://" style="width:260px">
+    </div>
+
+    <h2>${esc(sw('logRetention', 'Log retention'))}</h2>
+    <div class="combo">
+      <label>${esc(sw('maxAgeDays', 'max age (days)'))}</label><input type="number" min="0" id="st-age" style="width:120px">
+      <label>${esc(sw('maxEntries', 'max entries'))}</label><input type="number" min="0" id="st-entries" style="width:120px">
+    </div>
+
+    <h2>${esc(sw('interface', 'Interface'))}</h2>
+    <div class="combo">
+      <label>${esc(sw('theme', 'theme'))}</label>
+      <select id="st-theme"><option value="system">system</option><option value="light">light</option><option value="dark">dark</option></select>
+      <label>${esc(sw('locale', 'locale'))}</label>
+      <select id="st-locale"><option value="en">en</option><option value="zh">zh</option></select>
+      <label>${esc(sw('logPageSize', 'log rows per page'))}</label><input type="number" min="1" id="st-pagesize" style="width:100px">
+      <label><input type="checkbox" id="st-tokens"> ${esc(sw('showTokenBreakdown', 'show token breakdown'))}</label>
+    </div>
+
+    <div style="margin-top:14px">
+      <button class="save" id="st-save">${esc(sw('save', 'Save'))}</button>
+      <span id="st-msg" class="small" style="margin-left:10px"></span>
+    </div>
+    <div class="muted small" style="margin-top:8px">${esc(sw('restartHint', 'Some values are read at boot — restart the service for those to take effect.'))}</div>
+
     <h2>${esc(sw('rateLimitsRuntime', 'Rate limits (server runtime)'))}</h2>
     <table><thead><tr><th>${esc(T('runtime.metric') || cw('title', 'metric'))}</th><th>${esc(T('runtime.value') || 'value')}</th></tr></thead><tbody id="set-rows"></tbody></table>`;
   },
   after: async () => {
     const sw = (k, fb) => T('settings.' + k) || fb;
-    const v = await api('/v1/settings');
-    const t = v.timeouts_ms || {};
+    const s = await api('/v1/settings');
+    const pd = s.provider_defaults || {};
+    const pc = s.prompt_cache || {};
+    const px = s.proxy_defaults || {};
+    const lr = s.log_retention || {};
+    const ui = s.ui || {};
+
+    $('st-req').value = pd.request_timeout_ms ?? '';
+    $('st-con').value = pd.connect_timeout_ms ?? '';
+    $('st-idle').value = pd.stream_idle_timeout_ms ?? '';
+    $('st-hb').value = pd.heartbeat_ms ?? '';
+    $('st-strip').checked = !!pc.strip_historical_reasoning;
+    $('st-preserve').checked = !!pc.preserve_system_prompt;
+    $('st-cachetools').checked = !!pc.cache_tool_definitions;
+    $('st-cachesys').checked = !!pc.cache_system_prompts;
+    $('st-strategy').value = px.default_strategy ?? '';
+    $('st-sticky').value = px.sticky_session_window_seconds ?? 0;
+    $('st-egress').value = px.egress_proxy_url ?? '';
+    // The server masks the userinfo password on every read (`http://u:****@h`).
+    // Saving that string back would persist `****` as the real password, so
+    // remember what was loaded and only send the field when it changed.
+    const egressLoaded = px.egress_proxy_url ?? '';
+    $('st-age').value = lr.max_age_days ?? '';
+    $('st-entries').value = lr.max_entries ?? '';
+    $('st-theme').value = ui.theme || 'system';
+    $('st-locale').value = ui.locale || 'en';
+    $('st-pagesize').value = ui.log_page_size ?? '';
+    $('st-tokens').checked = !!ui.show_token_breakdown;
+
+    // The read-only runtime block reads daemon counters, not stored settings —
+    // several of these keys have no stored counterpart, so render "-" not
+    // "undefined" when the daemon does not serve them.
+    const t = s.timeouts_ms || {};
     $('set-rows').innerHTML = [
-      [sw('requestsPerMinute', 'requests per minute'), v.rate_rpm], [sw('minIntervalMs', 'min interval ms'), v.rate_min_interval_ms],
-      [sw('maxConcurrentPerProvider', 'max concurrent per provider'), v.rate_concurrent_requests], [sw('maxQueueWaitMs', 'max queue wait ms'), v.rate_max_wait_ms],
-      [sw('compressionDefaultMode', 'compression default mode'), v.compression_default_mode], [sw('apiAuthMode', 'api auth mode'), v.api_auth],
-      [sw('upstreamTimeoutMs', 'upstream timeout ms'), t.request], [sw('connectTimeoutMs', 'connect timeout ms'), t.connect],
-      [sw('streamIdleTimeoutMs', 'stream idle timeout ms'), t.stream_idle], [sw('firstByteReadinessMs', 'first-byte readiness ms'), t.stream_readiness],
-      [sw('readinessMaxMs', 'readiness max ms'), t.stream_readiness_max], [sw('sseHeartbeatMs', 'SSE heartbeat ms'), t.sse_heartbeat],
-      [sw('disconnectGraceMs', 'disconnect grace ms'), t.disconnect_grace],
+      [sw('requestsPerMinute', 'requests per minute'), s.rate_rpm],
+      [sw('minIntervalMs', 'min interval ms'), s.rate_min_interval_ms],
+      [sw('maxConcurrentPerProvider', 'max concurrent per provider'), s.rate_concurrent_requests],
+      [sw('maxQueueWaitMs', 'max queue wait ms'), s.rate_max_wait_ms],
+      [sw('apiAuthMode', 'api auth mode'), s.api_auth],
+      [sw('upstreamTimeoutMs', 'upstream timeout ms'), t.request],
+      [sw('connectTimeoutMs', 'connect timeout ms'), t.connect],
+      [sw('streamIdleTimeoutMs', 'stream idle timeout ms'), t.stream_idle],
+      [sw('sseHeartbeatMs', 'SSE heartbeat ms'), t.sse_heartbeat],
     ].map(([k, val]) => `<tr><td>${esc(k)}</td><td>${esc(val ?? '-')}</td></tr>`).join('');
+
+    const num = (id) => { const n = parseInt($(id).value, 10); return Number.isFinite(n) ? n : undefined; };
+    $('st-save').addEventListener('click', async () => {
+      const body = {
+        provider_defaults: {
+          request_timeout_ms: num('st-req'),
+          connect_timeout_ms: num('st-con'),
+          stream_idle_timeout_ms: num('st-idle'),
+          heartbeat_ms: num('st-hb'),
+        },
+        prompt_cache: {
+          strip_historical_reasoning: $('st-strip').checked,
+          preserve_system_prompt: $('st-preserve').checked,
+          cache_tool_definitions: $('st-cachetools').checked,
+          cache_system_prompts: $('st-cachesys').checked,
+        },
+        proxy_defaults: {
+          default_strategy: $('st-strategy').value.trim(),
+          sticky_session_window_seconds: num('st-sticky') ?? 0,
+          // omit when untouched so the masked placeholder never overwrites the
+          // stored credential; send null on an explicit clear.
+          ...($('st-egress').value.trim() === egressLoaded
+            ? {}
+            : { egress_proxy_url: $('st-egress').value.trim() || null }),
+        },
+        log_retention: { max_age_days: num('st-age'), max_entries: num('st-entries') },
+        ui: {
+          theme: $('st-theme').value,
+          locale: $('st-locale').value,
+          log_page_size: num('st-pagesize'),
+          show_token_breakdown: $('st-tokens').checked,
+        },
+      };
+      try {
+        await api('/v1/settings', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        $('st-msg').innerHTML = `<span class="s-ok">${esc(sw('saved', 'saved'))}</span>`;
+        toast(sw('settingsSaved', 'settings saved'));
+      } catch (e) {
+        // api() throws on a non-2xx with "path: HTTP nnn"; the server's own
+        // validation message is not surfaced by that helper, so show the
+        // status and point at the field rather than claiming a generic error.
+        $('st-msg').innerHTML = `<span class="s-err">${esc(sw('failedSave', 'save failed'))} — ${esc(String(e.message || e))}</span>`;
+        toast(sw('failedSave', 'save failed'), false);
+      }
+    });
   },
 };
 
