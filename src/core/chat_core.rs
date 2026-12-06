@@ -777,6 +777,57 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         continue;
                     }
                 }
+                // Subscription quota discovered from the provider's usage
+                // endpoint: an exhausted window sends the combo to the next
+                // candidate instead of burning a request on a guaranteed 429.
+                // A stale reading never gates.
+                //
+                // Only the *paid* ids draw against the subscription: the Go
+                // tier also re-exports zero-cost models, which keep serving
+                // while the paid window is spent (`subscription_gated`).
+                //
+                // A window that published its reset time provably cannot serve
+                // before then, so the candidate is dropped hard — the half-open
+                // probe would only spend one 429 per request until it. A gate
+                // with no known reset stays soft-skipped so the probe can
+                // still escape it.
+                //
+                // The reading is keyed by credential, and for these lanes the
+                // provider id *is* the subscription unit, so it is read by
+                // provider first and by account key second.
+                if subscription_gated(&cand.provider, &cand.model) {
+                    let now = crate::usage_probe::now_ms();
+                    let reading = crate::usage_probe::snapshot_for(&cand.provider).or_else(|| {
+                        state.accounts_for(&cand.provider).iter().find_map(|a| {
+                            let key = a.api_key.as_deref().filter(|k| !k.trim().is_empty())?;
+                            crate::usage_probe::snapshot_for(&crate::usage_probe::credential_id(
+                                key,
+                            ))
+                        })
+                    });
+                    let exhausted = reading
+                        .as_deref()
+                        .filter(|usage| usage.fresh(now))
+                        .and_then(|usage| usage.exhausted_window());
+                    if let Some(window) = exhausted {
+                        let resets_ms = window
+                            .resets_at_ms
+                            .map(|at| at.saturating_sub(now))
+                            .unwrap_or(0);
+                        tracing::debug!(
+                            provider = %cand.provider, model = %cand.model, resets_ms,
+                            "candidate skipped: subscription quota exhausted"
+                        );
+                        skipped.push(format!(
+                            "{}/{} (subscription quota exhausted, resets in {}ms)",
+                            cand.provider, cand.model, resets_ms
+                        ));
+                        if window.resets_at_ms.is_none() {
+                            soft_skipped.push((cand.provider.clone(), cand.model.clone()));
+                        }
+                        continue;
+                    }
+                }
                 // rate gate: the original queues up to maxWaitMs before failing the
                 // dispatch; local providers bypass the interval limiter entirely.
                 if state.config.rate_auto_enable_api_key_providers && !entry.is_local {
