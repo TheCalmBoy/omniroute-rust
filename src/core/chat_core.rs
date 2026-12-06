@@ -2515,18 +2515,6 @@ async fn try_candidate(
         .await;
     let resp = match dispatched {
         Ok(r) => r,
-        Err(crate::upstream::executor::UpstreamError::Egress(message)) => {
-            // The proxy/tunnel failed: report a distinguishable, retryable
-            // error instead of a generic bad gateway.
-            tracing::warn!(
-                provider = %cand.provider, model = %cand.model,
-                msg = %message,
-                "proxy egress failed"
-            );
-            let mut error = ApiError::new(503, format!("network error: {message}"));
-            error.code = crate::upstream::bun::EGRESS_ERROR_CODE.to_string();
-            return TryResult::Next(error);
-        }
         Err(e) => return TryResult::Next(ApiError::new(502, format!("network error: {e}"))),
     };
 
@@ -3990,22 +3978,6 @@ mod tests {
         assert_eq!(terminal_error(&errors, None).unwrap().status, 429);
     }
 
-    #[test]
-    fn terminal_error_prefers_rate_limit_over_a_parked_free_lane() {
-        // A parked zero-cost lane is reported as 503; a real rate limit from the
-        // one working candidate is the more actionable answer, and neither may
-        // be mistaken for an authentication failure.
-        let errors = vec![
-            ApiError::free_lane_unavailable(r#"{"error":{"type":"FreeTierError"}}"#),
-            ApiError::new(429, "slow down"),
-        ];
-        let chosen = terminal_error(&errors, None).unwrap();
-        assert_eq!(chosen.status, 429);
-        let only_lane = vec![ApiError::free_lane_unavailable(r#"{"error":{"type":"FreeTierError"}}"#)];
-        let chosen = terminal_error(&only_lane, None).unwrap();
-        assert_eq!(chosen.status, 503);
-        assert_eq!(chosen.code, "free_lane_unavailable");
-    }
 
     #[test]
     fn terminal_error_prefers_the_head_lane_over_another_lanes_quota_verdict() {

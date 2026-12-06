@@ -1,5 +1,6 @@
 //! Upstream execution layer.
 
-/// Bun/BoringSSL fingerprint transport for the OpenCode free lane.
-pub mod bun;
+/// Egress plumbing: proxy URL parsing, classification and masking. Transport
+/// free — the tunnel itself is rebuilt with the proxy feature.
+pub mod egress;
 pub mod executor;

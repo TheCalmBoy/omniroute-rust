@@ -28,8 +28,8 @@ pub struct AccountCredential {
     /// compatible-family accounts. Applied by `build_upstream_request`.
     pub chat_path: Option<String>,
     /// Optional proxy egress for this account (`http://`, `socks5://` or
-    /// `socks5h://`; see `crate::upstream::bun::Egress`). The free lane tunnels
-    /// this account's traffic through it, which moves the account onto that
+    /// `socks5h://`; see `crate::upstream::egress::Egress`). A proxy
+    /// tunnels this account's traffic through it, which moves the account onto that
     /// exit's upstream quota bucket. `None` keeps the direct dial this gateway
     /// has always used.
     pub proxy_url: Option<String>,

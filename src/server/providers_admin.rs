@@ -27,9 +27,9 @@ pub struct ProviderConnection {
     /// URL verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "chatPath")]
     pub chat_path: Option<String>,
-    /// Optional outbound proxy for this connection's free-lane traffic
+    /// Optional outbound proxy for this connection's upstream traffic
     /// (`http://`, `socks5://` or `socks5h://`; see
-    /// `crate::upstream::bun::Egress`). The egress applies only to requests
+    /// `crate::upstream::egress::Egress`). The egress applies only to requests
     /// that use this account, so it moves that credential onto the exit's
     /// upstream quota bucket. Hand-editable in `provider-connections.json`;
     /// there is no dashboard field yet. Values survive every store rewrite

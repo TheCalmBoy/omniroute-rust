@@ -11,10 +11,7 @@ use reqwest::{Client, Method};
 use serde_json::Value;
 use std::time::Duration;
 
-/// Failed upstream dispatch. One error type covers both the regular reqwest
-/// path and the Bun-shaped free-lane transport, so call sites keep formatting
-/// `network error: {e}` (and their diagnostics keep including the transport's
-/// own message, such as a TLS verification failure).
+/// Failed upstream dispatch.
 #[derive(Debug, thiserror::Error)]
 pub enum UpstreamError {
     #[error(transparent)]
@@ -23,29 +20,16 @@ pub enum UpstreamError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Transport(String),
-    /// The free-lane request never reached the upstream because its egress
-    /// (proxy tunnel) failed. Retryable through another exit; it says nothing
-    /// about the credential or the model.
-    #[error("egress error: {0}")]
-    Egress(String),
 }
 
-/// One upstream response, whichever transport produced it.
+/// One upstream response.
 ///
-/// Almost every provider goes through reqwest. The OpenCode free lane cannot:
-/// its fingerprint gate requires Bun's ClientHello and Bun's HTTP/1.1 header
-/// layout, so its response is a stream of chunks off a raw socket. The call
-/// sites only need the status, the headers, the body as text/bytes, or the
-/// body as a byte stream, so both variants are exposed through one type.
+/// The call sites only need the status, the headers, the body as text/bytes, or
+/// the body as a byte stream, so those are the four accessors.
 pub struct UpstreamResponse {
     status: reqwest::StatusCode,
     headers: reqwest::header::HeaderMap,
-    body: UpstreamBody,
-}
-
-enum UpstreamBody {
-    Reqwest(Box<reqwest::Response>),
-    Stream(BoxStream<'static, std::io::Result<Bytes>>),
+    body: Box<reqwest::Response>,
 }
 
 impl UpstreamResponse {
@@ -53,7 +37,7 @@ impl UpstreamResponse {
         Self {
             status: response.status(),
             headers: response.headers().clone(),
-            body: UpstreamBody::Reqwest(Box::new(response)),
+            body: Box::new(response),
         }
     }
 
@@ -70,43 +54,20 @@ impl UpstreamResponse {
     /// Read the whole body as text (lossy on invalid UTF-8, like reqwest's
     /// `text` for the JSON/SSE payloads this gateway consumes).
     pub async fn text(self) -> Result<String, UpstreamError> {
-        match self.body {
-            UpstreamBody::Reqwest(response) => Ok(response.text().await?),
-            UpstreamBody::Stream(mut stream) => {
-                let mut raw = Vec::new();
-                while let Some(chunk) = stream.next().await {
-                    raw.extend_from_slice(&chunk?);
-                }
-                Ok(String::from_utf8_lossy(&raw).into_owned())
-            }
-        }
+        Ok(self.body.text().await?)
     }
 
     /// Read the whole body as bytes.
     pub async fn bytes(self) -> Result<Bytes, UpstreamError> {
-        match self.body {
-            UpstreamBody::Reqwest(response) => Ok(response.bytes().await?),
-            UpstreamBody::Stream(mut stream) => {
-                let mut raw = Vec::new();
-                while let Some(chunk) = stream.next().await {
-                    raw.extend_from_slice(&chunk?);
-                }
-                Ok(Bytes::from(raw))
-            }
-        }
+        Ok(self.body.bytes().await?)
     }
 
     /// Stream the body as byte chunks. Transport errors surface as
-    /// `std::io::Error` on both paths so the SSE pumps handle them alike.
+    /// `std::io::Error` so the SSE pumps handle them uniformly.
     pub fn bytes_stream(self) -> BoxStream<'static, std::io::Result<Bytes>> {
-        match self.body {
-            UpstreamBody::Reqwest(response) => {
-                Box::pin(response.bytes_stream().map(|chunk| {
-                    chunk.map_err(|error| std::io::Error::other(error.to_string()))
-                }))
-            }
-            UpstreamBody::Stream(stream) => stream,
-        }
+        Box::pin(self.body.bytes_stream().map(|chunk| {
+            chunk.map_err(|error| std::io::Error::other(error.to_string()))
+        }))
     }
 }
 
@@ -245,40 +206,6 @@ impl UpstreamClient {
         }
         let response = req.timeout(Duration::from_millis(timeout_ms)).send().await?;
         Ok(UpstreamResponse::from_reqwest(response))
-    }
-
-    /// Dispatch one OpenCode free-lane request through the Bun-shaped
-    /// transport: BoringSSL ClientHello, Bun's HTTP/1.1 header layout, raw
-    /// socket. The rest of the gateway keeps using [`Self::execute`].
-    pub async fn execute_free_lane(
-        &self,
-        url: &str,
-        headers: Vec<(String, String)>,
-        body: Bytes,
-        timeout_ms: u64,
-        egress: &crate::upstream::bun::Egress,
-    ) -> Result<UpstreamResponse, UpstreamError> {
-        let raw = crate::upstream::bun::post_via(
-            url,
-            &headers,
-            body,
-            Duration::from_millis(timeout_ms),
-            egress,
-        )
-        .await
-        .map_err(|error| {
-            if crate::upstream::bun::is_egress_failure(&error) {
-                UpstreamError::Egress(error.to_string())
-            } else {
-                UpstreamError::Transport(error.to_string())
-            }
-        })?;
-        Ok(UpstreamResponse {
-            status: reqwest::StatusCode::from_u16(raw.status)
-                .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
-            headers: raw.headers,
-            body: UpstreamBody::Stream(raw.body),
-        })
     }
 }
 

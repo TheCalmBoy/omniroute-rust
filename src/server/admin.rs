@@ -448,7 +448,7 @@ fn conn_json(c: &ProviderConnection) -> Value {
         // key: mode + masked host:port, never the credentials. The store keeps
         // the full URL and the update endpoint still accepts it.
         "proxyUrl": match c.proxy_url.as_deref() {
-            Some(url) => Value::String(crate::upstream::bun::mask_proxy_url(url)),
+            Some(url) => Value::String(crate::upstream::egress::mask_proxy_url(url)),
             None => Value::Null,
         },
         "models": c.model_list, "enabled": c.enabled,
@@ -1074,22 +1074,6 @@ async fn dispatch_probe(
         .await
 }
 
-/// The egress a probe should dial through: an explicit per-connection proxy
-/// wins, otherwise the probe dials directly.
-fn probe_egress(
-    conn: &crate::server::providers_admin::ProviderConnection,
-) -> crate::upstream::bun::Egress {
-    if let Some(egress) = conn
-        .proxy_url
-        .as_deref()
-        .map(|url| crate::upstream::bun::Egress::from_proxy_url(Some(url)))
-        .filter(|egress| !matches!(egress, crate::upstream::bun::Egress::Direct))
-    {
-        return egress;
-    }
-    crate::upstream::bun::Egress::Direct
-}
-
 /// Probe one connection with a 1-token chat ping, optionally pinned to a
 /// specific model (parity: the original's per-model Test button).
 pub async fn probe_connection_with_model(
@@ -1110,7 +1094,6 @@ pub async fn probe_connection_with_model(
 
     let started = std::time::Instant::now();
     let (key, base) = connection_probe_creds(state, conn);
-    let _ = probe_egress(conn);
     match crate::upstream::executor::build_upstream_request(
         &state.config,
         &state.registry,
@@ -2021,28 +2004,6 @@ mod tests {
         }
     }
 
-    /// Without a per-connection proxy the probe keeps the historical direct dial.
-    #[test]
-    fn a_probe_without_a_proxy_dials_directly() {
-        assert!(matches!(
-            probe_egress(&probe_conn(None)),
-            crate::upstream::bun::Egress::Direct
-        ));
-    }
-
-    /// An explicit per-connection proxy is the operator's decision.
-    #[test]
-    fn an_explicit_connection_proxy_is_used() {
-        let egress = probe_egress(&probe_conn(Some("http://127.0.0.1:3128")));
-        // The label is masked on purpose (a proxy URL may carry credentials),
-        // so compare the masked form rather than the raw address.
-        assert_eq!(
-            egress.masked_label(),
-            "http://127.0.*.*:3128",
-            "the connection's own proxy must win"
-        );
-        assert_eq!(egress.as_str(), "http_connect");
-    }
     /// compat-placeholder-base-url-rejection (`requireCompatibleBaseUrl` parity):
     /// a compatible endpoint is defined entirely by its `baseUrl`. Saving one with
     /// a placeholder / template base (`your-`, `example.`, `placeholder`) must be
