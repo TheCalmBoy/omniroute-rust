@@ -742,3 +742,29 @@ would leave the test red for a second, avoidable reason.
 **Tree:** HEAD `4524820`, branch `catchup/remove-opencode`, 72 ahead of
 `origin/main`, `src/` clean. The combo session shipped its own roster fix
 (`4975916`) in the same window. No push — DECISION 2 HOLD.
+
+## Tick 27 — 2026-12-06 12:15 +0330 (cron, read-only + records)
+
+No new deliverable was due: `wave-xlate/TASK.md` and `wave-sqlite/TASK.md` were written ticks 3–4 and audited to the STOP CONDITION at tick 23. This run re-measured
+dispatch state after the product-direction reset and corrected four facts in the earlier records.
+
+| Question | Answer |
+|---|---|
+| Has CI ever run? | **No — zero runs.** `gh api .../actions/runs` → `total_count: 0`; `actions/workflows` → empty. Earlier ticks said "two pre-fork runs"; that was wrong. |
+| Why not? | `ci.yml` is tracked on `HEAD` but **not** on `origin/main` (`ls-tree origin/main` → 0 `.github` paths), and no `catchup/*` ref was ever pushed. Repo Actions is enabled, so the first push of the branch will trigger the suite. |
+| `wave-uiprune` status | DONE. `eaa130a` is an ancestor of HEAD, `upstreamPlaceholder` count is 0, prune assertions at `tests/integration.rs:2205–2225`. Do not re-dispatch. |
+| `wave-xlate` / `wave-sqlite` status | xlate GO (no gate); sqlite HOLD on the Cargo.toml APPROVED-EXCEPTION review. Both specs under the 40 KB cap (37.4 / 39.1 KB). |
+| opencode lane really gone? | Yes. No `opencode*` files tracked, no `mod opencode`, egress probe test deleted. `03987d9` also removed `src/upstream/bun.rs` (−2569). |
+
+**New defect (untracked tooling, not blocking):** `catchup/launch-pi.sh` points `SNAP` at `~/.hermes/cache/scratch/snapshots/edge`, which does not exist — every
+launch silently falls back to the live `~/work/upstream` clone, so pinned-snapshot isolation is fiction. The `queue/<tid>` loop also has no `wave-*` dirs to find
+(90 entries, all `cm-*` plus six stale `pi-*` probe dirs).
+
+**Palette note:** `eaa130a` already dropped the hardcoded `#e54d5e`; `grep` finds zero occurrences left in `dashboard_assets/`, and no test asserts on color tokens,
+so the remaining palette ask is an `app.css` token pass only.
+
+**Verification:** `git diff --check` clean · `src/` clean · live 20128 read-only `/healthz` → `ok` · secret scan of untracked `catchup/` trees clean.
+**Tree:** HEAD `3dd5c14`, branch `catchup/remove-opencode`, 73 ahead of `origin/main`. No push, no fetch, no force-push — DECISION 2 HOLD.
+
+**Next owner action:** pushing `catchup/remove-opencode` is now the single highest-value move — it both ends the 73-commit compile-blind spot and tells us whether
+the quota-gate rebuild (`4524820`) and the lane removal (`a68673d`) survive `cargo test --locked --all-features`.

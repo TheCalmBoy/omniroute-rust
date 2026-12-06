@@ -1158,3 +1158,82 @@ branch; the quota-gate test was the last red with no owner, so this is the first
 commit in the removal line that can plausibly go green without a follow-up.
 Remaining: dispatch `wave-xlate/TASK.md` (no gate) and `wave-sqlite/TASK.md`
 (gated on Cargo.toml review).
+
+## Tick 23 (2026-12-06 11:46 +0330, cron) — post-quota-gate tree audit; both specs still dispatch-clean
+
+**Nothing left to write this tick.** The two assigned deliverables (`wave-xlate/TASK.md`,
+`wave-sqlite/TASK.md`) have existed since ticks 3–4 and were source-audited to a STOP
+CONDITION at tick 23 (see line 567: `DONE: both deliverables written + source-reviewed`),
+then re-audited 3rd/4th-pass (ticks 24–25, 3 more defects fixed). This tick audited the
+tree that has moved *since* those audits — `a68673d` (free-lane removal), `eaa130a`
+(dashboard prune), `4524820` (quota-gate skip) — to confirm the specs still hold.
+
+| Check | Result |
+|---|---|
+| `wave-xlate` fork symbols | all present — `openai_request_to_gemini` `gemini.rs:64`, `openai_request_to_claude` `openai_claude.rs:365`, image/file part helpers `gemini.rs:13/30` |
+| `wave-xlate` "5 files / 3201 LOC" claim | still exact — `translate/` = 3201 LOC, 4 `pub mod` decls |
+| None of the 5 new modules exist | correct — `helpers|deepseek|post_tx_compression|audio` absent from `mod.rs` |
+| `wave-sqlite` state.rs anchors | unchanged since tick 24 — `:224` field, `:245` ctor |
+| `Cargo.toml` sqlite/sqlx refs | 0 (spec correctly flags the APPROVED-EXCEPTION gate) |
+| Spec sizes vs 40 KB cap | 37.4 KB xlate / 39.1 KB sqlite / 14.7 KB uiprune — all under |
+| `wave-uiprune` already applied | **yes** — commit `eaa130a` shipped D1+D2 (placeholder pages pruned, Editions copper). `upstreamPlaceholder`=0, the 42-id prune test is in `tests/integration.rs:2212`. Spec should be marked applied, not re-dispatched |
+| `4524820` skip statics | every symbol resolves — `now_ms`/`snapshot_for`/`credential_id`/`fresh`/`exhausted_window` in `usage_probe.rs`, `accounts_for` `state.rs:618`, `subscription_gated` `chat_core.rs:1598`, `skipped`/`soft_skipped` `:687/:691`; no refs to the deleted `opencode_quota` module remain |
+| `git diff --check` | clean |
+| rustfmt on `chat_core.rs` | parses, zero diagnostics |
+| `src/`, `Cargo.toml`, `tests/`, `.github/` uncommitted | none — tree clean |
+
+**The real blocker, unchanged and now sharply stated:** **73 commits on
+`catchup/remove-opencode` and CI has never run once.** `gh run list` shows only the two
+pre-fork upstream-tag runs (2026-11-27/28); origin carries a single branch, `main` at
+`a2952f0`, and no `catchup/*` ref at all. The quota gate and everything behind it is
+statically clean but compile-unverified — a `usage_probe::install_for` test helper
+signature or an integration-suite import could still break the build.
+
+**Dispatch readiness, per spec:**
+- `wave-xlate` — **GO** (no gate). All fixtures/impl targets resolve against this tree.
+- `wave-sqlite` — **HOLD** on the APPROVED-EXCEPTION `Cargo.toml` review (spec §6 gate);
+  worker may not edit `Cargo.toml` itself.
+- `wave-uiprune` — **DONE** (`eaa130a`). Do not re-dispatch. Mark complete.
+
+**Not done (banned / DECISION 2):** no `src/` edit, no `Cargo.toml`, no cargo, no fetch,
+no push to origin, no force-push. Live 20128 read-only `/healthz` untouched. No
+credentials in any file.
+
+## Tick 27 (2026-12-06 12:15 +0330, cron) — dispatch state re-measured; both deliverables already DONE, 4 facts corrected
+
+**Nothing left to write.** Both assigned deliverables exist and are audited (ticks 3–4 written; ticks 23–25 audited; see tick 23 above). The assigned STOP CONDITION
+(`DONE: both deliverables written + source-reviewed`) fired at tick 23. This tick re-measured dispatch state after the product-direction reset (the untracked
+`PRODUCT-DIRECTION-2026-12-06.md`, `launch-pi.sh`, `sandbox/` trees) and confirmed it, plus found four facts the earlier records had wrong.
+
+### Corrections to the record
+
+| Earlier claim | What's actually true |
+|---|---|
+| "`gh run list` shows two pre-fork runs" | **Zero runs** — `gh api .../actions/runs` → `total_count: 0`, and `actions/workflows` → empty. No run has *ever* fired on the fork. |
+| "CI has never run on the 73 commits" | True, and the mechanism is now named: `.github/workflows/ci.yml` (`name: Rust CI`, `on: push`/`pull_request`/`workflow_dispatch`, job `cargo test --locked --all-features`) **is** tracked on `HEAD` but **is not** tracked on `origin/main` (`git ls-tree origin/main` → 0 `.github` paths). So no `catchup/*` push has carried it — Actions never had a trigger. Repo Actions itself is **enabled** (`allowed_actions: all`). |
+| "wave-uiprune DONE, mark complete" | Confirmed on disk: `git show --stat eaa130a` exists and is an ancestor of HEAD; `grep -c upstreamPlaceholder src/server/dashboard_assets/app.js` → **0**; the prune assertions live at `tests/integration.rs:2205–2225` (`"pruned page still listed in NAV"`, `"placeholder page machinery removed with the last placeholder page"`). Nothing to re-dispatch. |
+| "opencode lane removed (`a68673d`)" | Confirmed dead: `git ls-files src/ \| grep opencode` → nothing; `grep "mod opencode"` → nothing; `tests/opencode_free_egress_probe.rs` is **not** in `git ls-files tests/`. The removal commit is real: `a68673d` −3074/−`opencode_free.rs`(3407)/`opencode_free_budget.rs`(3094)/`opencode_quota.rs`(1095)/`opencode_free_egress.rs`(335), `lib.rs` `pub mod` −4. Also gone: `03987d9` dropped `src/upstream/bun.rs` (−2569) + `Cargo.lock`/`Cargo.toml` transport deps. |
+
+### `launch-pi.sh` defect found (untracked, not blocking dispatch)
+
+`launch-pi.sh` sets `SNAP="$HOME/.hermes/cache/scratch/snapshots/edge"`, but that directory **does not exist** on this host (`ls` → No such file or directory), so every Pi
+launch silently falls back to the live clone at `~/work/upstream` — pinned-snapshot isolation is not actually happening. Also stale: the `for tid in "$@"` loop only
+recognises `catchup/queue/<tid>/TASK.md`, and the queue has **no** `wave-*` subdirectories (90 entries; all `cm-*` plus six leftover `pi-*` probe dirs). Fix when Pi
+launch resumes: create the snapshot dir, or drop the snapshot path and make the `~/work/upstream` fallback explicit.
+
+### Product-direction dispatch readiness (measured)
+
+All seven asks in `PRODUCT-DIRECTION-2026-12-06.md` are asset- or single-file-Rust-scoped and none is currently dispatched. Anchors verified this tick: editable
+settings — `GET /v1/settings` exists at `src/server/mod.rs:103`, no `POST`; write-path precedent `persist_compression_config` (`config.rs:226`, tested at `:625`,
+`:669`) with its handler at `models.rs:849`. Palette — `eaa130a` already swapped the accent (no `#e54d5e` remains in `dashboard_assets/`); no test references any
+color token, so the remaining work is `app.css` tokens only. Sidebar prune — DONE via `eaa130a`. Provider/combos/cache/pruning — backend waves, correctly gated behind
+CI.
+
+### Verification this tick (no cargo, per standing rule)
+
+`git diff --check` clean · `src/` clean (129 tracked files, no `opencode*`) · `Cargo.toml` clean · spec sizes 37.4 KB xlate / 39.1 KB sqlite / 14.7 KB uiprune, all
+under the 40 KB cap · live 20128 read-only `/healthz` → `ok` · secret scan of the untracked `catchup/` trees clean · git identity `TheCalmBoy <89049917+TheCalmBoy@users.noreply.github.com>`.
+**No push, no fetch, no force-push — DECISION 2 HOLD stands.**
+
+**Next owner action:** the single highest-value unblock is unchanged — a push of `catchup/remove-opencode` to origin would both run Actions (repo Actions is enabled;
+the CI workflow will ride the push) and end the 73-commit compile-blind spot. Everything else is dispatch-ready against this tree.
