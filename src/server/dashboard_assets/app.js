@@ -171,16 +171,16 @@ const NAV = [
     { id: 'analytics-compression', p: 'compressionstats', k: 'analyticsCompression', icon: 'compress', label: 'Compression', sub: 'Tokens saved' },
     { id: 'provider-stats', p: 'providerstats', k: 'providerStats', icon: 'speed', label: 'Provider Stats', sub: 'Health counters' },
   ]},
-  { title: 'Costs', k: 'costsSection', items: [
-    { id: 'costs-free-tiers', p: 'freetiers', k: 'costsFreeTiers', icon: 'request_quote', label: 'Free tiers', sub: 'Free-tier catalog' },
-    { id: 'radar', p: 'routingtrace', k: 'radar', icon: 'radar', label: 'Radar', sub: 'Routing decisions' },
+  { title: 'Costs', k: 'costsSection', pending: true, items: [
+    { id: 'costs-free-tiers', p: 'freetiers', k: 'costsFreeTiers', icon: 'request_quote', label: 'Free tiers', sub: 'Free-tier catalog', pending: true },
+    { id: 'radar', p: 'routingtrace', k: 'radar', icon: 'radar', label: 'Radar', sub: 'Routing decisions', pending: true },
   ]},
   { title: 'Monitoring', k: 'monitoringSection', items: [
     { id: 'activity', p: 'logs', k: 'activity', icon: 'timeline', label: 'Activity', sub: 'Recent traffic' },
     { title: 'Logs', k: 'logsGroup', grp: true },
     { id: 'logs', p: 'logs', k: 'logs', icon: 'description', label: 'Logs', sub: 'Request ring' },
-    { title: 'Audit', k: 'auditGroup', grp: true },
-    { id: 'audit', p: 'audit', k: 'auditLog', icon: 'policy', label: 'Audit log', sub: 'Management actions' },
+    { title: 'Audit', k: 'auditGroup', grp: true, pending: true },
+    { id: 'audit', p: 'audit', k: 'auditLog', icon: 'policy', label: 'Audit log', sub: 'Management actions', pending: true },
     { title: 'System', k: 'systemGroup', grp: true },
     { id: 'health', p: 'health', k: 'health', icon: 'health_and_safety', label: 'Health', sub: 'Probes' },
     { id: 'runtime', p: 'runtime', k: 'runtime', icon: 'bolt', label: 'Runtime', sub: 'Process & RSS' },
@@ -209,6 +209,14 @@ const NAV = [
   ]},
 ];
 
+// Entries flagged `pending` are built-but-not-implemented features: the route
+// and handler exist, but the feature behind them does not yet. They stay out of
+// the sidebar, search and quick-jump until the feature ships — drop the flag to
+// reveal one. Keeping them here (rather than deleting) is deliberate: the NAV
+// entry is the reminder that the work is outstanding.
+const navVisible = (it) => !it.pending;
+const visibleItems = (sec) => (sec.pending ? [] : sec.items.filter(navVisible));
+
 const EXPANDED_KEY = 'sidebar-expanded-sections';
 let expandedSections = null;
 function loadExpanded() {
@@ -230,7 +238,7 @@ function buildSidebar(filter) {
   let hiddenIds = [];
   try { hiddenIds = JSON.parse(localStorage.getItem('omniroute_hidden_nav') || '[]'); } catch {}
   NAV.forEach((sec, si) => {
-    const items = sec.items
+    const items = visibleItems(sec)
       .filter((it) => it.id === 'home' || !hiddenIds.includes(it.id))
       .filter((it) => !q || (it.label + ' ' + (it.sub || '') + ' ' + (label(it.k, ''))).toLowerCase().includes(q));
     if (!items.length) return;
@@ -3966,7 +3974,7 @@ PAGES.sidebarsettings = {
       if (sec.grp) return;
       rows.push(`<div class="combo"><b>${esc(label(sec.k, sec.title) || '(top)')}</b><div style="margin-top:8px">`);
       sec.items.forEach((it) => {
-        if (it.grp || !it.p) return;
+        if (it.grp || !it.p || it.pending) return;
         const on = !hidden.has(it.id);
         rows.push(`<label style="display:inline-flex;align-items:center;gap:6px;min-width:230px;color:var(--color-text-main)">
           <input type="checkbox" data-nav-id="${esc(it.id)}" ${on ? 'checked' : ''}> ${esc(label(it.k, it.label))}</label>`);
@@ -4473,7 +4481,7 @@ async function bootAuth() {
     const box = document.createElement('div');
     box.style.cssText = 'max-height:60vh;overflow:auto;margin-top:10px';
     const items = [];
-    for (const sec of NAV) for (const it of sec.items) if (!it.grp && !it.href) items.push({ it, sec });
+    for (const sec of NAV) for (const it of visibleItems(sec)) if (!it.grp && !it.href) items.push({ it, sec });
     const render = (q) => {
       box.innerHTML = '';
       for (const { it, sec } of items) {
