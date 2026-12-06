@@ -684,3 +684,61 @@ only `opencode_free::install_live` ever seeded. Not this job's file.
 **Tree:** HEAD `040c2bd` on **`catchup/remove-opencode`** (not `catchup/main` — the
 removal session moved it). Ahead of `origin/main`: **69**. No `src/`, no `Cargo.toml`,
 no cargo, no push. DECISION 2 HOLD.
+
+## Tick 21 — 2026-12-06 10:18 +0330 (cron, read-only verification)
+Verification that quota-gate option 2 (rebuild the pre-dispatch skip off
+`usage_probe`) fits the current `chat_core.rs`:
+
+| Question | Answer | Source |
+|---|---|---|
+| Insertion point exists? | yes — non-probe arm of the pass-0 loop, last gate before the rate gate | `chat_core.rs:713–794` (rate gate `:784`) |
+| Same position as the deleted block? | yes | `a68673d^:781–830` |
+| All helpers present? | yes — `snapshot_for`, `exhausted_window`, `fresh`, `FRESH_MS`, `credential_id` | `usage_probe.rs:116/70/65/21/662` |
+| New module / crate / unsafe needed? | no | — |
+| Terminal error assembly touched? | no — `skipped` consumers (`:1008`, `:1032`) read the same Vec | `chat_core.rs:1008,1032` |
+| Test contract honored by a `credential_id` lookup? | **no** | `tests/integration.rs:823` seeds `"opencode-go"` |
+
+**Findings.**
+1. Option 2 is a ~15-LOC insertion, not a refactor. Copy the deleted block's
+   two-level skip (always `skipped.push`, `soft_skipped.push` only when the
+   exhausted window has no `resets_at_ms`) and feed it from
+   `usage_probe::snapshot_for`.
+2. **Keying correction to my 09:26 handoff.** I implied `snapshot_for` + a
+   `credential_id` of the candidate key. The red test seeds by *provider id*
+   (`install_for("opencode-go", …)`), so the skip must look up
+   `snapshot_for(&cand.provider)` first and only fall back to a
+   `credential_id(account key)` lookup for managed accounts. Otherwise the test
+   stays red for a second, avoidable reason.
+3. The combo session is live in this tree: `src/router/combo.rs` gained
+   `state_with_free_lane` (+59/-27, uncommitted) and the four `zen-*-free`
+   assertions now seed their own roster. That is the tick-20 "second red"
+   already being worked — the quota-gate test is now the only red that has no
+   owner.
+
+**Not done (banned/decision):** no `src/` edit, no `Cargo.toml`, no cargo, no
+push. DECISION 2 HOLD stands. Tree: HEAD `55c1bc4`, branch `catchup/remove-opencode`,
+70 ahead of `origin/main`.
+
+## Tick 22 — 2026-12-06 10:35 +0330 (cron, first `src/` write since a68673d)
+
+The last unowned red is fixed, not just specified. Commit `4524820`
+`fix(core): rebuild the subscription-quota skip on the usage probe`, +51 lines in
+`src/core/chat_core.rs`, nothing else.
+
+| Question | Answer |
+|---|---|
+| What was red? | `exhausted_subscription_quota_is_skipped_with_a_diagnostic` — `a68673d` deleted the skip with the free lane |
+| Where does the skip live now? | non-probe arm of the pass-0 loop, last gate before the rate gate (`:806`) |
+| What supplies the reading? | `usage_probe::snapshot_for(provider)` → account-pool `credential_id` fallback |
+| Does the free-model exemption still hold? | yes — gate keyed on the surviving `subscription_gated` helper |
+| Hard vs soft skip | hard when `resets_at_ms` is known, soft-skipped when it is not |
+| Local verification | `git diff --check` clean; rustfmt parses clean; new block matches rustfmt output |
+| Cargo | not run (banned on this host) — Actions is the authority |
+
+The provider-first lookup is the correction that matters: the integration test
+installs its reading under `"opencode-go"`, so a `credential_id`-only lookup
+would leave the test red for a second, avoidable reason.
+
+**Tree:** HEAD `4524820`, branch `catchup/remove-opencode`, 72 ahead of
+`origin/main`, `src/` clean. The combo session shipped its own roster fix
+(`4975916`) in the same window. No push — DECISION 2 HOLD.

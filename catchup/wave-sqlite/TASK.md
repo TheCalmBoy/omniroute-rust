@@ -44,10 +44,11 @@ This task is the first spike of that port. Scope: **first 20 upstream migrations
 Out of scope for this spike (do not touch):
 - Migrations `021`–`268`.
 - The dashboard (`src/server/dashboard_assets/` is embedded; no UI work here).
-- The OpenCode Zen free lane (`src/opencode_free.rs`) — fingerprint-sensitive; see
-  `AGENTS.md` and the test
-  `tests/integration.rs::opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials`
-  before any change. This spike must not change that lane at all.
+- The OpenCode Zen free lane — **removed** in `a68673d` (`refactor: remove the
+  opencode free lane`). `src/opencode_free.rs` / `src/opencode_quota.rs` are gone,
+  as are all 18 `opencode_free_*` / `opencode_quota_*` Config fields and the
+  `opencode_free_lane_*` integration tests. Do not reintroduce them here; see
+  `catchup/wave-opcode/TASK.md` for the removal checklist if it must return.
 - Config layering (`src/config.rs` + `catchup/ledger/config-db.seed.md`).
 - Cargo version bump, tags, release notes.
 
@@ -475,8 +476,8 @@ Specifically (all paths verified against this tree at `a1ea7fc`):
   `cli::serve` awaits `axum::serve(...).with_graceful_shutdown(shutdown_signal())`
   (`src/cli.rs:104-108`) and `shutdown_signal()` sits right below it
   (`src/cli.rs:118`). Patch the `cli::serve` body *after* `.await?` returns and
-  before the `opencode_free_budget::save_disk` flush — the state it needs is the
-  same `AppState` that function already owns. Do not `std::process::exit` without
+  before the process exits — the state it needs is the `AppState` the handler
+  already owns. Do not `std::process::exit` without
   closing the pool; it leaves the `-wal` file in a state that requires recovery.
   (Verified this tick: `grep -rn with_graceful_shutdown src/` returns only
   `src/cli.rs:105`; neither `src/server/mod.rs` nor `src/main.rs` references it.)
@@ -567,9 +568,10 @@ not skip the gate check at step 0.
      Pass the path into the state constructor; never read the env var inside the
      new code path's tests.
    - Existing: `cargo test --locked --all-features` must stay green (CI; not run
-     on the driver host). Pay special attention to
-     `tests/integration.rs::opencode_free_lane_...` (Section 1: this spike must
-     not touch that lane).
+     on the driver host). Pay special attention to the free-lane removal blockers
+     recorded in `catchup/STATE.md` §07:30 (admin.rs test field, orphaned
+     integration helpers, subscription-quota gate) — this spike must not
+     reintroduce that lane and should not depend on it.
 7. **Resource gate**: run the Section 6 measurements. Fill in Section 8.
 8. **Commit**: Conventional Commits, English, imperative. Suggested split:
    - `feat(db): add sqlx sqlite spine and migrations 001-020`

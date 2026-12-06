@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last updated: 2026-12-05 20:00 +0330 (tick 20, cron). Started 03:12 +0330.
+Last updated: 2026-12-06 10:35 +0330 (tick 22, cron). Started 03:12 +0330.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
@@ -1073,3 +1073,88 @@ dispatch `wave-xlate/TASK.md` (no gate) and — after diffing `wave-sqlite/TASK.
 in-tree — `wave-sqlite/TASK.md` (gated on Cargo.toml review). The two combo
 failures need an owner too; they are the older red and are blocking `cargo test
 --lib` from going green on any branch this tree produces.
+
+## Tick 21 (2026-12-06 10:18 +0330, cron) — option 2 verified; skip fits at the rate-gate boundary
+Read-only verification tick. No `src/` edit, no `Cargo.toml`, no cargo, no push.
+
+**Option 2 (rebuild the pre-dispatch quota skip off `usage_probe`) fits.** Evidence:
+- Insertion point: the non-probe `else` arm of the pass-0 candidate loop
+  (`src/core/chat_core.rs:713–794`), as the last gate before the rate gate at
+  `:784`. The deleted block (`a68673d^:781–830`) sat in exactly that position.
+- Building blocks all present in `src/usage_probe.rs`: `snapshot_for(credential)`
+  `:116`, `Usage::exhausted_window()` `:70`, `Usage::fresh(now_ms)` `:65`,
+  `FRESH_MS` `:21`, `credential_id(key)` `:662` (sha256[..8]). No new module, no
+  `opencode_quota.rs` revival, no new crate.
+- Skip shape is copy-compatible with the deleted block: `skipped.push(...)`
+  always, `soft_skipped.push(...)` only when the exhausted window has no known
+  `resets_at_ms`. Terminal assembly at `:1008` and the rate-floor probe at
+  `:1032` read `skipped` unchanged, so a hard-skipped candidate lands in the
+  final error text with no new plumbing.
+
+**One contract the rebuild must honor (test-derived):** `tests/integration.rs:823`
+seeds the reading with `install_for("opencode-go", …)` — the *provider name*, not
+`credential_id("k-go")`. A `credential_id`-keyed lookup misses that reading and
+the test stays red. The gate must therefore be read per candidate provider id
+(`snapshot_for(&cand.provider)`), with `credential_id` used only when a managed
+account is drawn (`account.as_ref().map(|a| credential_id(&a.api_key…))`).
+Semantics are still correct: for `opencode-go` the provider id *is* the
+subscription unit (`usage_probe` module doc: a subscription belongs to the key,
+`refresh_credentials` dedupes by key).
+
+**Live-session edit detected (not ours, left untouched):** `git status` now shows
+`M src/router/combo.rs` (+59/-27) — the combo session is executing the second red
+from tick 20. It adds `state_with_free_lane(free, paid)` (`combo.rs:955`) which
+seeds a test-owned `openrouter` credential with `model_list`, and rewrites the
+four roster assertions to use it; `free_auto_combos_…` now asserts
+`models[0] == "zen-alpha-free"` (name tiebreak) instead of `"zen-beta-free"`
+(stale "already answered" ordering). Working tree otherwise unchanged: `M
+catchup/wave-sqlite/TASK.md`, untracked product-direction + `wave-uiprune/`
+artifacts. HEAD still `55c1bc4` on `catchup/remove-opencode`, 70 ahead of
+`origin/main`.
+
+**DECISION 2 HOLD stands.** Next owner action unchanged: apply option 2 in
+`chat_core.rs:713–794` (provider-id-keyed, per the contract above), then dispatch
+`wave-xlate/TASK.md` (no gate) and `wave-sqlite/TASK.md` (gated on Cargo.toml
+review).
+
+## Tick 22 (2026-12-06 10:35 +0330, cron) — quota-gate skip applied and committed
+
+**Shipped `4524820`** `fix(core): rebuild the subscription-quota skip on the
+usage probe` (+51/−0, `src/core/chat_core.rs` only). This is the option-2
+rebuild tick 21 verified, now written instead of merely specified.
+
+- Gate sits in the non-probe `else` arm of the pass-0 loop, immediately before
+  the rate gate (`:806` now, was `:782`): same position as the deleted
+  `a68673d^:781–830` block.
+- Guard is `subscription_gated(&cand.provider, &cand.model)` — reused, not
+  re-derived — so the Go tier's free ids stay dispatchable and
+  `exhausted_subscription_quota_keeps_free_opencode_go_models_dispatchable`
+  keeps its contract.
+- Reading lookup is `snapshot_for(&cand.provider)` first, then the account-pool
+  fallback via `credential_id(key)` of a non-empty `api_key`. Provider-first is
+  what `tests/integration.rs:823` seeds (`install_for("opencode-go", …)`); a
+  credential-only lookup misses it.
+- Semantics preserved: `fresh(now)` gate (stale readings never gate),
+  `exhausted_window()`, `resets_at_ms` → `resets_ms` remaining, hard skip when a
+  reset is known, `soft_skipped.push` only when `resets_at_ms.is_none()`.
+- Terminal assembly unchanged: the skip lands in the existing `skipped` Vec and
+  reaches the message at `:1060`, so the test's `text.contains("subscription
+  quota exhausted")` is satisfied by the format string.
+
+**Verification available on this host:** `git diff --check` clean, rustfmt
+`--emit stdout` parses the file with no diagnostics, and the new block is
+byte-identical to what rustfmt produces (no formatting drift introduced).
+**No cargo** — compile + all 4032-line integration suite still need Actions.
+
+**Not touched:** `src/router/combo.rs` (the combo session's `4975916` committed
+its own fix at 10:2x; working tree clean there), `Cargo.toml`,
+`tests/integration.rs`, the three TASK.md specs.
+
+**Tree:** HEAD `4524820` on `catchup/remove-opencode`, `src/` now clean, 72 ahead
+of `origin/main`. DECISION 2 HOLD stands — nothing pushed.
+
+**Next owner action:** let CI run `cargo test --locked --all-features` on the
+branch; the quota-gate test was the last red with no owner, so this is the first
+commit in the removal line that can plausibly go green without a follow-up.
+Remaining: dispatch `wave-xlate/TASK.md` (no gate) and `wave-sqlite/TASK.md`
+(gated on Cargo.toml review).
