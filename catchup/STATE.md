@@ -756,3 +756,144 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
   authoritative. Let it finish, then review `git diff` against the §5 checklist.
 - `wave-opcode/TASK.md` stays as the acceptance checklist rather than a dispatch
   target, until it is clear whether that session finishes all 12 steps.
+
+## 07:30 — reviewed the live session's diff; three blockers it will not catch
+
+The removal session is nearly done. refs to the deleted modules: **145 → 1**
+(`src/upstream/bun.rs:132`, a doc-comment link). All of `src/` now references
+only `usage_probe`, `bun::Egress` and local executor symbols; `registry.rs`,
+`model_catalog.rs` and `upstream/` stayed untouched as the spec required.
+`tests/opencode_free_egress_probe.rs` is deleted, integration.rs is down to
+3,974 lines (from 5,341) with **0** `opencode_free`/`opencode_quota` refs, and
+Config lost all 18 `opencode_free_*` / `opencode_quota_*` fields.
+
+Blockers found in its diff, in the order they must be fixed:
+
+1. **`src/server/admin.rs:2029` does not compile.** The `a_free_lane_probe_uses_a_pool_egress`
+   test body still assigns `state.config.opencode_free_proxy_pool = ...`, a field
+   removed from Config at 06:48. **Delete the test fn** (its 2028-sibling is already
+   rewritten to the surviving `probe_egress(conn)` signature).
+2. **`tests/integration.rs` has 8 orphaned helpers** — defined, never called, so
+   `cargo test` is a dead-code error: `free_lane_pool_state` (510), `free_lane_chat`
+   (565), `free_lane_chat_with` (571), `install_free_account_plan` (381), `install_session_admission`
+   (366), `free_session_calls` (377), `FREE_ROSTER_LOCK` (291). Also delete the now-unused
+   `zen_accounts_chat` (399) / `free_account_calls` (391) pair if its only caller went
+   with the free-lane tests.
+3. **The subscription-quota gate was deleted, not moved.** `chain_has_subscription_gated`
+   is gone; the pre-dispatch skip and the `quota_wait` in the terminal 503 (`crates/…
+   chat_core.rs:797-815` and `:1154-1160` at HEAD) both called
+   `opencode_quota::gated(now_ms())` / `gate_has_known_reset(now_ms())`, which map to
+   `usage_probe`'s `snapshot_all()`/`snapshot_for()` + `Window.exhausted()`/`resets_at_ms`.
+   No `gated` / `gate_until_ms` / `gate_has_known_reset` exists anywhere in `src/`
+   anymore, so the one remaining test asserting
+   "the diagnostic must name the quota gate" (`exhausted_subscription_quota_is_skipped_with_a_diagnostic`,
+   integration.rs:739) will fail even after (1) and (2).
+   Fix: restore the gate in `usage_probe` from `git show HEAD~1:src/opencode_quota.rs`
+   lines 437-470 (the pass-1 half-open probe and its known-reset variant), key it per
+   credential the way `install_for` already does, and re-wire both call sites.
+
+Still open after those three: `src/upstream/bun.rs:132` doc link (s/bun-doc),
+`README.md` §65-68 / §123 / §183 / §193 free-lane prose (s/fork-doc),
+`deploy/opencode-free.env.example` + the 6 `deploy/README.md` references (s/deploy-doc).
+All three are the deferred s-batch from `wave-opcode/TASK.md`.
+
+No `src/` edit by this session, no cargo, no push. DECISION 2 HOLD stands.
+
+## 07:42 — both deliverable TASK.md files exist; refreshed sqlite spec for the free-lane removal
+
+Assigned deliverables for this tick were **already written** by earlier ticks and
+are within the ≤40 KB spec limit:
+
+- `catchup/wave-sqlite/TASK.md` (~38.8 KB) — SQLite/sqlx spike, SPEC ONLY. Ten
+  sections: rationale, fork touch points, upstream migrations `001`–`020`
+  inventory (frozen at `e5853e43`; `021`–`268` explicitly out of scope), spine
+  design with the Cargo.toml `sqlx` addition flagged **NEEDS MANUAL APPROVAL**,
+  backup/data-dir contract, resource gate (5 interleaved runs, idle RSS ≤150 MB,
+  loaded RSS ≤150 MB sustained, p99 no >10% regression vs the JSON baseline),
+  worker runbook, results table, acceptance criteria, non-goals.
+- `catchup/wave-xlate/TASK.md` (~37.4 KB) — the 5 MISSING translator gaps,
+  SPEC NOT IMPLEMENTED. Gaps ranked: (1) image/video media parts, (2) maxTokens /
+  schema coercion, (3) deepseek web tool binding, (4) post-translation
+  compression, (5) audio. Each gap ships **fixtures first** in a new
+  `#[cfg(test)]` file, implementation second, one new private module under
+  `src/translate/`. Upstream refs are path@`e5853e43` per gap, taken from
+  `shards2/xlate-codex/out/shard.json`. Execution order puts deepseek (largest)
+  last. Hard rules inline: no new crates, no unsafe, no build.rs, no `.github/`
+  edits, `Cargo.toml` untouched.
+
+**Refresh applied this tick** — `a68673d` (`refactor: remove the opencode free
+lane`) invalidated three free-lane references inside `wave-sqlite/TASK.md`:
+- §2 out-of-scope list: pointed at the deleted `src/opencode_free.rs` and the
+  `opencode_free_lane_enforces_the_anonymous_contract_...` integration test →
+  now records the lane as removed and points at `wave-opcode/TASK.md`.
+- §7 runbook step: "patch after the `opencode_free_budget::save_disk` flush"
+  (that symbol no longer exists) → now "patch before the process exits".
+- §7 acceptance step: "watch `opencode_free_lane_*` tests" → now points at the
+  three free-lane removal blockers recorded in §07:30 above (admin.rs test
+  field, orphaned integration helpers, subscription-quota gate).
+
+`wave-xlate/TASK.md` needed no edit — it never referenced the free lane.
+
+**Verified, not assumed:** grep of both TASK files for `opencode_free` /
+`opencode_quota` now returns 0 live references (only the new "removed" notes).
+Both files still ≤40 KB after the edits.
+
+No `src/` edit, no Cargo.toml edit (the sqlx addition stays a spec flag for
+manual crates.io review per DECISION 1), no cargo, no push. **DECISION 2 HOLD
+stands** — nothing pushes until a CI-verified wave merges.
+
+Stop condition reached: the two assigned deliverables are written and reviewed.
+
+## 08:35 — removal session is STILL LIVE; do not write a third-pass audit
+
+Re-checked the three 07:30 blockers at 08:32 and they are already overtaken:
+
+- **admin.rs:2029 fixed** — `grep opencode_free_proxy_pool src/server/admin.rs` returns
+  0. Blocker (1) is closed by the live session (mtime 08:32, one minute before this check).
+- **integration.rs orphan helpers** — the dead helpers the 07:30 pass named
+  (`free_lane_pool_state`, `free_lane_chat`, `free_lane_chat_with`, `management_token`,
+  `set_reject_new_sessions`, `install_session_admission`, `free_session_calls`,
+  `install_free_account_plan`, `free_account_calls`) are **still present**, but the crate
+  has **no `deny(warnings)` / `[lints]` / `#![deny]` anywhere** (`Cargo.toml`, `lib.rs`,
+  `main.rs`, all of `tests/`), so unused fns are warnings, not errors. They are
+  `cargo test`-clean and do **not** block CI. `zen_accounts_chat` is still routed at
+  `:266` and reaches into the same helpers, so they are not trivially deletable — leave
+  them for the live session to prune.
+- **quota gate deleted, not moved — STILL REAL.** `gated`, `gate_has_known_reset` and
+  `chain_has_subscription_gated` are gone from `src/`; only `subscription_gated`
+  (`chat_core.rs:1547`) survives, with its one caller `is_account_quota_refusal`
+  (`:1532-1541`). Restore recipe (unchanged from 07:30, confirmed against
+  `a68673d^:src/opencode_quota.rs`):
+  - constants `MAX_GATE_MS = 6*3_600_000`, `DEFAULT_GATE_MS = 120_000`
+    (`opencode_quota.rs:33/35`);
+  - `snapshot() -> Option<Arc<Usage>>` at `:147` is **not** the surviving
+    `usage_probe::snapshot()` — it is a keyed local reading;
+  - `gate_until_ms` at `:437-448`, `gated` at `:452-454`,
+    `gate_has_known_reset` at `:462-470`;
+  - pre-dispatch skip block re-inserts at `chat_core.rs:779`, **between** the
+    model-cooldown `}` (778) and the rate-gate comment (780), using
+    `subscription_gated(&cand.provider, &cand.model)` + `gate_has_known_reset(now_ms())`,
+    `soft_skipped.push` only when `!known_reset`;
+  - terminal 503: restore `chain_has_subscription_gated` (was `chat_core.rs:1748`,
+    `candidates.iter().any(|c| subscription_gated(&c.provider, &c.model))`) and the
+    `quota_wait = if chain_has_subscription_gated(&candidates) { gated(now_ms()) … }`
+    term in the `retry_after_ms` reduction (`:1157`→now `~1011`);
+  - `exhausted_subscription_quota_is_skipped_with_a_diagnostic`
+    (`integration.rs:820`) stays the acceptance test and asserts the literal
+    `"subscription quota exhausted"`.
+- `bun.rs` is **now fully deleted** (`D`), which the 07:30 snapshot missed (it still saw
+  a doc-comment ref at `:132`). The wave-opcode §2 rule that it must survive until the
+  transport half is dropped is **superseded by the live session**, which dropped it this
+  pass. `Cargo.toml` `boring`/`flate2`/`brotli`/`ruzstd` are now almost certainly
+  unused — the next review pass should check them after the tree compiles. **Confirmed at
+08:34:** `grep -rln flate2|brotli|ruzstd` in `src/` returns 0 (boring's only hit is the
+substring in a `locales/uz.json` translation, not the crate). After compile, remove all
+four from `Cargo.toml` in a separate `chore(deps):` commit.
+- `src/` is mid-edit and non-compiling. `git status src/` shows 9 modified + 1 deleted;
+  newest mtimes are this minute. **This session makes no `src/` edit and commits
+  nothing until the tree compiles.** No push (DECISION 2 HOLD).
+
+**Deliverable status unchanged:** `wave-sqlite/TASK.md` (38,845 B) and
+`wave-xlate/TASK.md` (37,395 B) both still ≤40 KB and not referenced by the removal.
+Neither spec cites a free-lane symbol. They stay dispatch-ready on top of whatever
+the removal session finally commits.

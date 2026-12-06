@@ -582,3 +582,56 @@ predicted; RSS was flat because locale data was mmap'd rodata, as the handoff sa
 dispatches this wave; it's large (~13k lines of deletions across 12 files) but
 mechanical outside `chat_core.rs`. Your two older pending calls — `go uiprune all|24`
 and `go gap 1+2` — can run after it or in parallel, since neither touches these files.
+
+## Tick 2026-12-06 07:42 +0330 — deliverables confirmed, sqlite spec refreshed
+
+**Both assigned TASK.md files already existed** from earlier ticks and pass the
+≤40 KB spec limit — this tick confirmed them and fixed staleness, it did not
+rewrite them.
+
+| Deliverable | Size | Status |
+|---|---|---|
+| `catchup/wave-sqlite/TASK.md` | ~38.8 KB | SPEC ONLY, refreshed for free-lane removal |
+| `catchup/wave-xlate/TASK.md` | ~37.4 KB | SPEC NOT IMPLEMENTED, no change needed |
+
+**What changed:** `a68673d` deleted the opencode free lane, which left 3 stale
+references inside `wave-sqlite/TASK.md` (a deleted source path, a deleted
+`save_disk` symbol, and a deleted integration test name in the acceptance step).
+All three rewritten to point at the current tree and at `wave-opcode/TASK.md`.
+`grep opencode_free|opencode_quota` now returns 0 live refs across both specs.
+
+**Next action (you):** both specs are dispatch-ready. To start the translator
+wave — the higher-value of the two and no approval gate — dispatch
+`catchup/wave-xlate/TASK.md`. The SQLite spike stays gated on your manual
+`sqlx` crates.io review (DECISION 1), so dispatch it second, after that sign-off.
+
+No src/ edit, no Cargo.toml edit, no cargo, no push. **DECISION 2 HOLD stands.**
+
+---
+
+## 08:35 — in-flight status: blockers 1 & 2 are already gone, blocker 3 still real
+
+Re-verified the three 07:30 blockers instead of re-auditing the specs (third pass = churn).
+
+| 07:30 blocker | State at 08:32 |
+|---|---|
+| `admin.rs:2029` assigns a removed Config field | **Closed** — 0 hits for `opencode_free_proxy_pool` |
+| 8 orphaned helpers in `integration.rs` | **Not a blocker** — no `deny(warnings)`/`[lints]` anywhere, so dead fns are warnings, not errors |
+| subscription-quota gate deleted, not moved | **Still real** — `gated`/`gate_has_known_reset`/`chain_has_subscription_gated` absent from `src/` |
+
+The restore recipe is recorded verbatim in `STATE.md` §08:35: the two gate constants
+(`6h` cap / `120s` default), `gate_until_ms`/`gated`/`gate_has_known_reset` from
+`a68673d^:src/opencode_quota.rs:437-470`, the pre-dispatch block re-inserted at
+`chat_core.rs:779` (between the model-cooldown `}` and the rate-gate comment), and the
+`chain_has_subscription_gated` term back in the `retry_after_ms` reduction.
+`exhausted_subscription_quota_is_skipped_with_a_diagnostic` (`integration.rs:820`) is the
+acceptance test and asserts the literal `"subscription quota exhausted"`.
+
+**The removal session is still live.** `bun.rs` is now deleted (2,569 lines staged) — so
+`wave-opcode` §2's "keep `bun.rs`" rule is superseded. `Cargo.toml`'s
+`boring`/`flate2`/`brotli`/`ruzstd` have **0** references in `src/` (boring's only hit is
+the substring in `locales/uz.json`), so they should come out in a separate
+`chore(deps):` commit once the tree compiles.
+
+No `src/` edit, no `Cargo.toml` edit, no commit of `src/`, no cargo, no push.
+`catchup/` diff is whitespace-clean. **DECISION 2 HOLD stands.**
