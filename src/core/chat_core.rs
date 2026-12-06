@@ -3190,6 +3190,15 @@ fn stream_response_pump(
         let mut up = UpstreamSource::new(upstream_format, model.clone());
         let mut down = InboundSink::new(inbound, &model);
         let mut got_first = false;
+        // Whether the upstream has produced anything a client can use. A
+        // provider that opens a stream and then answers `{"choices":[]}` has
+        // not answered, and forwarding those frames makes the turn look
+        // successful downstream (the live instance logged 32k of them).
+        let mut saw_output = false;
+        // Frames held back until the stream proves it carries output: usage
+        // and role frames arrive before the first token, and replaying them
+        // for a stream that then dies would leak a half-turn to the client.
+        let mut buffered: Vec<Value> = Vec::new();
         let mut usage = crate::state::TokenUsage::default();
         let mut reply_text = String::new();
         // 200 until something proves otherwise. A mid-stream transport error
@@ -3247,6 +3256,34 @@ fn stream_response_pump(
                                 usage = u;
                             }
                             reply_text.push_str(&reply_text_of(&chunk));
+                            if !saw_output {
+                                if value_has_output(&chunk) {
+                                    saw_output = true;
+                                    // Proven: release the held frames in order
+                                    // before this one, then stream normally.
+                                    for held in buffered.drain(..) {
+                                        for frame in down.emit(&held) {
+                                            if tx.send(Ok(frame)).await.is_err() {
+                                                upstream_status = 499;
+                                                break 'pump;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Role/usage-only frame: hold it. Bounded so
+                                    // a chatty upstream cannot grow this without
+                                    // limit — a real answer follows within a few
+                                    // frames, and past the cap the stream is not
+                                    // answering at all.
+                                    if buffered.len() < 64 {
+                                        buffered.push(chunk);
+                                    }
+                                    continue;
+                                }
+                            }
+                            // Usage-only tail frames after real output are
+                            // legitimate and must reach the client, so they take
+                            // the same emit path.
                             for frame in down.emit(&chunk) {
                                 if tx.send(Ok(frame)).await.is_err() {
                                     upstream_status = 499;
@@ -3269,6 +3306,56 @@ fn stream_response_pump(
                     break;
                 }
             }
+        }
+
+        // A stream that never produced output is a failed turn, not a
+        // successful empty one. The client already has 200 headers (SSE cannot
+        // retro-change status), so the honest signal is an SSE error frame: it
+        // makes clients retry/fall back instead of accepting an empty reply.
+        if !saw_output && upstream_status == 200 {
+            tracing::warn!(
+                model = %request_model, provider = %provider, stream = true,
+                held = buffered.len(),
+                "upstream stream carried no output; failing the turn instead of forwarding an empty answer"
+            );
+            upstream_status = 502;
+            let _ = tx
+                .send(Ok(frame_data(
+                    &json!({
+                        "error": {
+                            "message": "upstream returned no output (empty choices)",
+                            "type": "upstream_error",
+                            "code": "empty_upstream_output"
+                        }
+                    })
+                    .to_string(),
+                )))
+                .await;
+            let _ = tx.send(Ok(frame_data(DONE_MARKER))).await;
+            state_for_log.log_request(crate::state::RequestLogEntry {
+                ts_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0),
+                model: request_model,
+                combo,
+                combo_known: true,
+                routed_model: Some(format!("{provider}/{model}")),
+                provider: Some(provider),
+                account: account_label,
+                requester,
+                endpoint,
+                reasoning_effort,
+                client_ip,
+                status: upstream_status,
+                latency_ms: started.elapsed().as_millis() as u64,
+                tokens_saved,
+                compressed,
+                prompt_tokens: usage.prompt,
+                completion_tokens: 0,
+                stream: true,
+            });
+            return;
         }
 
         // Always close the downstream stream in the inbound format:
@@ -4754,6 +4841,45 @@ mod empty_answer_detection_tests {
             }]
         });
         assert!(value_has_output(&body), "a Gemini text answer must count as output");
+    }
+
+    /// The live instance emitted 32k of these on the DPSK connection: a
+    /// completely successful-looking chunk with an empty `choices` array. It is
+    /// not an answer, so a stream made only of them must fail the turn.
+    #[test]
+    fn an_empty_choices_chunk_is_not_output() {
+        let body = json!({
+            "id": "chatcmpl-x",
+            "object": "chat.completion.chunk",
+            "model": "deepseek-v4.1-flash",
+            "choices": [],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 0, "total_tokens": 12}
+        });
+        assert!(
+            !value_has_output(&body),
+            "an empty choices array must not count as output"
+        );
+    }
+
+    /// The role preamble arrives before the first token; it is not output
+    /// either, so buffering must continue past it.
+    #[test]
+    fn a_role_only_delta_is_not_output() {
+        let body = json!({
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
+        });
+        assert!(!value_has_output(&body), "a role-only delta is not an answer");
+    }
+
+    /// …and the first real token is output, which is what releases the buffer.
+    #[test]
+    fn a_content_delta_is_output() {
+        let body = json!({
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": null}]
+        });
+        assert!(value_has_output(&body), "a content delta must count as output");
     }
 
     #[test]
