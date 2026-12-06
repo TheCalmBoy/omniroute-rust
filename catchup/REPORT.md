@@ -922,3 +922,53 @@ Live 20128 untouched; a separate session owns `chat_core.rs`.
 **Next (one action):** DECISION 2 is now the only blocker — every static check
 this branch can self-apply is green. Lift the hold, push `catchup/main`, and let
 `ci.yml` give the first real compile verdict on 86 commits.
+
+---
+
+## Tick 36 — 2026-12-07 02:20 +0330 — the worker-death loop is closed
+
+### The fix
+
+Every "all 5 workers died" since 22:05 was one bug, and it was ours, not
+OmniRoute's. Mounting the socket **file** pins the inode at container start;
+any bridge restart creates a new inode and the container's handle goes stale —
+`socat: Connection refused`, unrecoverable from inside. Mounting the bridge
+**directory** (`-v <dir>:/run:ro`) always resolves the current inode.
+
+Verified, not assumed: in-container `curl http://127.0.0.1:20128/healthz` → `ok`,
+then a real `pi` run returning `SMOKE_OR2_OK_7`. `run-q.sh` now refuses to launch
+if the bridge healthz fails, so the next outage costs 0 containers.
+
+### What shipped from the live session
+
+`catchup/main` is a clean ancestor of worktree HEAD `36cc20b` (32 commits,
+fast-forwardable). `36cc20b` closed the maxTokens and media gaps and added
+`src/translate/helpers.rs` (336 L). Static checks green: secret scan,
+`diff --check`, no `unsafe`, no Cargo edits, all 16 touched `.rs` parse.
+
+Three of the five translator gaps survive it — verified by grep, not by reading
+the commit message: `schemaCoercion` has no symbol in `helpers.rs`; deepseek web
+tools are absent from `src/translate/`; and the fork's compression pass runs
+**before** translation (`chat_core.rs:625`), so it is not the upstream
+post-translate stage.
+
+### Split the monolith, dispatched five
+
+`wave-xlate/TASK.md` (37.4 KB, all five gaps in one prompt) is replaced by five
+single-gap tasks — an agent handed five gaps does the cheapest one and
+rationalises skipping four. Each task names one upstream file (with line count),
+one output contract, and a fixtures-first gate.
+
+All five `or4-*` containers launched 02:15 and were still `Up` at 02:22.
+
+### Latency is the real constraint now
+
+8-token completions: SUB 79 s, DPSK-B 59 s direct; the unix-socket path timed
+out at 60 s. These runs take ~45 min each. That is a quota-and-load fact, not a
+bug to fix.
+
+### Still open
+
+`wave-sqlite/TASK.md` HOLD on the `Cargo.toml` APPROVED-EXCEPTION.
+`src/upstream/executor.rs` is dirty from another session — untouched.
+No push, no fetch, no ref moves. Live 20128 read-only.

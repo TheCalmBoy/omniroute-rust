@@ -1613,3 +1613,95 @@ assignment; neither was modified.
 
 HEAD `9c4e590`, **86 ahead** of `origin/main`. No push / no fetch. Live 20128
 untouched; separate-session `chat_core.rs` work untouched.
+
+---
+
+## Tick 36 — 2026-12-07 02:20 (+0330) — bridge root-caused and fixed; 5 gap tasks dispatched
+
+### The recurring "all workers died" failure is solved
+
+Five workers died at 22:05 and again at 01:35 with
+`socat: connect /run/or.sock: Connection refused`. Root cause is **not** the
+OmniRoute service (it answered `/healthz` throughout) and **not** the bridge
+process (alive, serving). It is the **bind mount of the socket file**:
+
+- `-v /run/user/1000/or-agent.sock:/run/or.sock` binds the *inode* present at
+  container start. When the bridge is restarted, `socat` creates a **new**
+  inode; the container keeps a handle to the dead one and every connect gets
+  `ECONNREFUSED`. Retrying inside the container cannot help.
+
+Fix: bridge lives at a **stable directory** and the directory is mounted, so a
+recreated socket is always visible:
+
+- bridge: `~/.hermes/cache/scratch/or-bridge/run.sh` (socat `unlink-close=0`,
+  `persist_on_release`, pid 2600152) → `or.sock` in that dir.
+- launch: `-v <bridge dir>:/run:ro` — same path `/run/or.sock` inside, fresh inode.
+- verified end-to-end in-container: `curl http://127.0.0.1:20128/healthz` → `ok`
+  (probe `orsockprobe4`), then a real `pi` smoke run **`SMOKE_OR2_OK_7`** on SUB.
+- `run-q.sh` now hard-gates on `curl --unix-socket` healthz before launching, so
+  a dead bridge costs 0 containers instead of 5.
+
+### HEAD moved — three commits landed from the live session
+
+Worktree is on `catchup/remove-opencode` @ `36cc20b`, and **`catchup/main` is an
+ancestor** of it (fast-forwardable, 32 commits ahead of `catchup/main`). New:
+
+- `36cc20b translate: port maxTokens helper, schema coercion and media mapping`
+  — 16 files, +1055/−161. **Closes 2 of the 5 translator gaps**: maxTokens
+  policy (Gap 2 part 1) in new `src/translate/helpers.rs` (336 L, 9 pub fns) and
+  media mapping directions. Static checks: secret scan clean, `diff --check`
+  clean, 0 `unsafe`, no `Cargo.toml`/`Cargo.lock` change, all 16 touched `.rs`
+  parse under `rustfmt --check`.
+  **Not** closed by it: `schemaCoercion` (helpers.rs has no `schema` symbol),
+  deepseek web tools (0 hits in `src/translate/`), post-translation compression
+  (compression runs **pre**-translate at `chat_core.rs:625`; upstream's pass is
+  post), audio routing (no `src/translate/audio*`).
+- `7f1da1c feat(dashboard): hide not-yet-implemented nav entries behind a pending flag`
+- `930e338` revert of the nav deletion; `9b5505a feat(egress): dispatch chat
+  traffic through the proxy pool`.
+
+### Five worker TASKs written, five workers launched
+
+The old `wave-xlate/TASK.md` (37.4 KB, one monolith) is superseded by five
+single-gap tasks under `catchup/queue/` — one gap each, fixtures-first, same
+hard rules (no new crates, no `unsafe`, no `build.rs`, no `.github/`, no
+`Cargo.toml`, no local cargo, `rustfmt --check` as the only local gate):
+
+| queue task | gap | upstream source (EDGE `e5853e43`) |
+|---|---|---|
+| `post-tx-compress` | post-translation compression | `handlers/chatCore/postTranslationCompression.ts` 136 L |
+| `schema-coerce` | schema coercion | `translator/helpers/schemaCoercion.ts` 820 L |
+| `deepseek-web` | deepseek web tool binding | `translator/deepseekWebToolBinding.ts` 150 L + `deepseekWebTools.ts` 1149 L |
+| `xlate-media` | image/video parts (remaining directions) | `translator/helpers/mediaContentParts.ts` 46 L |
+| `audio-routing` | audio model→provider routing | `config/audioRegistry.ts` + `handlers/audioTranslation.ts` 120 L |
+
+`xlate-media` re-uses the prior 35 KB `pi-xlate-media/out/REPORT.md` (copied to
+`xlate-media/report-prior.md` for the read-only mount). `audio-routing` is
+scoped to **routing only** — multipart passthrough already exists at
+`src/server/chat.rs:320-366`.
+
+Launched 02:15 via `/tmp/../launch-q.sh` → `run-q.sh`, all five `or4-*` containers
+`Up` at 02:22, `--network none`, 1 CPU / 1500m each.
+
+### Provider latency re-measured (was the 20-40 s concern)
+
+Direct HTTP to 20128: SUB **79 s**, DPSK-B **59 s** for an 8-token completion;
+the **unix socket** path timed out at 60 s. Latency has **not** recovered — this
+is why runs take hours, not minutes. Budget accordingly: 5 agents × ~45 min.
+
+### Not done (HOLD / banned)
+
+No push, no fetch, no force-push, no `catchup/main` ref move, no local cargo.
+`src/upstream/executor.rs` is modified in the worktree by another session —
+**left untouched**. Live 20128 read-only.
+
+### Next tick
+
+1. Read the five `catchup/queue/*/out/REPORT.md`; reject anything without a
+   `patch.diff` that applies, or that touched a banned file.
+2. Apply accepted patches to a `catchup/xlate-gaps` branch; do not touch
+   `catchup/main`.
+3. Advisor: `catchup/main` is a clean fast-forward to `36cc20b` whenever the
+   owner wants the 32 commits visible on the integration branch — but that is a
+   ref move, so it stays unexecuted under DECISION 2.
+4. `wave-sqlite/TASK.md` still HOLD on the `Cargo.toml` APPROVED-EXCEPTION.
