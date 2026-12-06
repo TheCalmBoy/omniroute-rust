@@ -6,23 +6,27 @@ use crate::core::chat_core::{handle_chat, ChatRequest};
 use crate::errors::ApiError;
 use crate::format::Format;
 use crate::registry::RegistryEntry;
-use crate::state::AppState;
 use crate::server::body::ApiBytes;
+use crate::state::AppState;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, State};
 use axum::extract::Path;
+use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use serde_json::Value;
-use std::sync::Arc;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 fn parse_body(bytes: &Bytes) -> Result<Value, ApiError> {
     serde_json::from_slice(bytes).map_err(|e| ApiError::new(400, format!("invalid JSON body: {e}")))
 }
 
 fn extract_model(body: &Value) -> Result<String, ApiError> {
-    let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("").trim();
+    let model = body
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .trim();
     if model.is_empty() {
         return Err(ApiError::new(400, "missing required field: model"));
     }
@@ -30,7 +34,9 @@ fn extract_model(body: &Value) -> Result<String, ApiError> {
 }
 
 fn stream_flag(body: &Value) -> bool {
-    body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false)
+    body.get("stream")
+        .and_then(|s| s.as_bool())
+        .unwrap_or(false)
 }
 
 /// `POST /v1/chat/completions`
@@ -40,7 +46,15 @@ pub async fn chat_completions(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     bytes: ApiBytes,
 ) -> axum::response::Response {
-    run(state, headers, remote, bytes.0, Format::OpenAI, "/v1/chat/completions").await
+    run(
+        state,
+        headers,
+        remote,
+        bytes.0,
+        Format::OpenAI,
+        "/v1/chat/completions",
+    )
+    .await
 }
 
 /// `POST /v1/completions` (legacy prompt shape)
@@ -50,7 +64,15 @@ pub async fn completions(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     bytes: ApiBytes,
 ) -> axum::response::Response {
-    run(state, headers, remote, bytes.0, Format::Completions, "/v1/completions").await
+    run(
+        state,
+        headers,
+        remote,
+        bytes.0,
+        Format::Completions,
+        "/v1/completions",
+    )
+    .await
 }
 
 /// `POST /v1/responses`
@@ -60,10 +82,25 @@ pub async fn responses(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     bytes: ApiBytes,
 ) -> axum::response::Response {
-    run(state, headers, remote, bytes.0, Format::OpenAIResponses, "/v1/responses").await
+    run(
+        state,
+        headers,
+        remote,
+        bytes.0,
+        Format::OpenAIResponses,
+        "/v1/responses",
+    )
+    .await
 }
 
-async fn run(state: Arc<AppState>, headers: HeaderMap, remote: SocketAddr, bytes: Bytes, inbound: Format, endpoint: &str) -> axum::response::Response {
+async fn run(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    remote: SocketAddr,
+    bytes: Bytes,
+    inbound: Format,
+    endpoint: &str,
+) -> axum::response::Response {
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
@@ -99,8 +136,15 @@ async fn run(state: Arc<AppState>, headers: HeaderMap, remote: SocketAddr, bytes
 /// 1. `x-omniroute-provider` request header
 /// 2. `model` field in the JSON body (`provider/model`)
 /// 3. `model` form field in multipart bodies (`model=provider/...`)
-fn resolve_passthrough_provider(state: &AppState, headers: &HeaderMap, bytes: &[u8]) -> Result<(String, Option<String>), ApiError> {
-    if let Some(p) = headers.get("x-omniroute-provider").and_then(|v| v.to_str().ok()) {
+fn resolve_passthrough_provider(
+    state: &AppState,
+    headers: &HeaderMap,
+    bytes: &[u8],
+) -> Result<(String, Option<String>), ApiError> {
+    if let Some(p) = headers
+        .get("x-omniroute-provider")
+        .and_then(|v| v.to_str().ok())
+    {
         let parsed = crate::model::parse_model(p);
         return Ok((
             parsed.provider.unwrap_or_else(|| p.to_string()),
@@ -137,9 +181,7 @@ fn resolve_passthrough_provider(state: &AppState, headers: &HeaderMap, bytes: &[
 /// Crude multipart scan: find the `model` field value in a multipart body.
 fn extract_multipart_model(body: &[u8]) -> Option<String> {
     let marker = b"name=\"model\"";
-    let idx = body
-        .windows(marker.len())
-        .position(|w| w == marker)?;
+    let idx = body.windows(marker.len()).position(|w| w == marker)?;
     let after = &body[idx + marker.len()..];
     // skip past the header separator, the value runs until CRLF
     let b = after;
@@ -162,13 +204,20 @@ fn extract_multipart_model(body: &[u8]) -> Option<String> {
     }
 }
 
-fn auth_headers_for(state: &AppState, entry: &RegistryEntry, provider: &str) -> Vec<(String, String)> {
-    let mut req_headers: Vec<(String, String)> = vec![("content-type".into(), "application/json".into())];
+fn auth_headers_for(
+    state: &AppState,
+    entry: &RegistryEntry,
+    provider: &str,
+) -> Vec<(String, String)> {
+    let mut req_headers: Vec<(String, String)> =
+        vec![("content-type".into(), "application/json".into())];
     if let Some(k) = state.api_key_for(provider) {
         match entry.auth_header {
             crate::registry::AuthHeader::XApiKey => req_headers.push(("x-api-key".into(), k)),
             crate::registry::AuthHeader::Key => req_headers.push(("Key".into(), k)),
-            crate::registry::AuthHeader::XGoogApiKey => req_headers.push(("x-goog-api-key".into(), k)),
+            crate::registry::AuthHeader::XGoogApiKey => {
+                req_headers.push(("x-goog-api-key".into(), k))
+            }
             _ => req_headers.push(("authorization".into(), format!("Bearer {k}"))),
         }
     }
@@ -190,9 +239,17 @@ async fn forward_single_provider(
         return ApiError::new(404, format!("unknown provider '{provider}'")).into_response();
     };
     let Some(base) = state.base_url_for(&state.registry, &provider) else {
-        return ApiError::new(500, format!("no upstream configured for provider '{provider}'")).into_response();
+        return ApiError::new(
+            500,
+            format!("no upstream configured for provider '{provider}'"),
+        )
+        .into_response();
     };
-    let url = format!("{}/{}", base.trim_end_matches('/'), sub.trim_start_matches('/'));
+    let url = format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        sub.trim_start_matches('/')
+    );
 
     let mut req_headers: Vec<(String, String)> = auth_headers_for(&state, &entry, &provider);
     // preserve the client's content-type when it is not plain JSON
@@ -204,7 +261,13 @@ async fn forward_single_provider(
     let body = if bytes.is_empty() { None } else { Some(bytes) };
     match state
         .upstream
-        .execute(&url, method, req_headers, body, state.config.request_timeout_ms)
+        .execute(
+            &url,
+            method,
+            req_headers,
+            body,
+            state.config.request_timeout_ms,
+        )
         .await
     {
         Ok(r) => {
@@ -250,12 +313,14 @@ async fn passthrough(
     bytes: Bytes,
     sub: &'static str,
 ) -> axum::response::Response {
-    
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
     // provider resolution: header override first, then body
-    if let Some(p) = headers.get("x-omniroute-provider").and_then(|v| v.to_str().ok()) {
+    if let Some(p) = headers
+        .get("x-omniroute-provider")
+        .and_then(|v| v.to_str().ok())
+    {
         let parsed = crate::model::parse_model(p);
         let provider = parsed.provider.unwrap_or_else(|| p.to_string());
         // Provider-only passthrough: the whole provider is the target, so a
@@ -269,7 +334,8 @@ async fn passthrough(
                 return crate::errors::ApiError::model_not_allowed(&entry.name, &provider).into();
             }
         }
-        return forward_single_provider(state, provider, sub, bytes, None, reqwest::Method::POST).await;
+        return forward_single_provider(state, provider, sub, bytes, None, reqwest::Method::POST)
+            .await;
     }
     let body = match parse_body(&bytes) {
         Ok(b) => b,
@@ -293,7 +359,15 @@ async fn passthrough(
             return crate::errors::ApiError::model_not_allowed(&entry.name, &model).into();
         }
     }
-    forward_single_provider(state, provider, sub, Bytes::from(body.to_string()), None, reqwest::Method::POST).await
+    forward_single_provider(
+        state,
+        provider,
+        sub,
+        Bytes::from(body.to_string()),
+        None,
+        reqwest::Method::POST,
+    )
+    .await
 }
 
 // thin wrappers: JSON passthrough surfaces
@@ -394,11 +468,25 @@ pub async fn passthrough_batches_list(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
-    let provider = match headers.get("x-omniroute-provider").and_then(|v| v.to_str().ok()) {
+    let provider = match headers
+        .get("x-omniroute-provider")
+        .and_then(|v| v.to_str().ok())
+    {
         Some(p) => p.to_string(),
-        None => return ApiError::new(400, "batch listing requires an x-omniroute-provider header").into_response(),
+        None => {
+            return ApiError::new(400, "batch listing requires an x-omniroute-provider header")
+                .into_response()
+        }
     };
-    forward_single_provider(state, provider, "batches", Bytes::new(), None, reqwest::Method::GET).await
+    forward_single_provider(
+        state,
+        provider,
+        "batches",
+        Bytes::new(),
+        None,
+        reqwest::Method::GET,
+    )
+    .await
 }
 
 pub async fn passthrough_batches_get(
@@ -409,9 +497,15 @@ pub async fn passthrough_batches_get(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
-    let provider = match headers.get("x-omniroute-provider").and_then(|v| v.to_str().ok()) {
+    let provider = match headers
+        .get("x-omniroute-provider")
+        .and_then(|v| v.to_str().ok())
+    {
         Some(p) => p.to_string(),
-        None => return ApiError::new(400, "batch lookup requires an x-omniroute-provider header").into_response(),
+        None => {
+            return ApiError::new(400, "batch lookup requires an x-omniroute-provider header")
+                .into_response()
+        }
     };
     // The id is caller-controlled and is interpolated into the upstream path.
     // Percent-decode it so an id that arrives encoded (`batch_%2Fabc`) is
@@ -422,7 +516,15 @@ pub async fn passthrough_batches_get(
         return ApiError::new(400, "batch id must not contain a path separator").into_response();
     }
     let sub = format!("batches/{decoded}");
-    forward_single_provider_owned(state, provider, sub, Bytes::new(), None, reqwest::Method::GET).await
+    forward_single_provider_owned(
+        state,
+        provider,
+        sub,
+        Bytes::new(),
+        None,
+        reqwest::Method::GET,
+    )
+    .await
 }
 
 /// Percent-decode a path segment, leaving an invalid sequence as-is.
@@ -457,12 +559,65 @@ async fn forward_single_provider_owned(
         return ApiError::new(404, format!("unknown provider '{provider}'")).into_response();
     };
     let Some(base) = state.base_url_for(&state.registry, &provider) else {
-        return ApiError::new(500, format!("no upstream configured for provider '{provider}'")).into_response();
+        return ApiError::new(
+            500,
+            format!("no upstream configured for provider '{provider}'"),
+        )
+        .into_response();
     };
-    let url = format!("{}/{}", base.trim_end_matches('/'), sub.trim_start_matches('/'));
+    let url = format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        sub.trim_start_matches('/')
+    );
     let headers_v = auth_headers_for(&state, &entry, &provider);
     let body = if bytes.is_empty() { None } else { Some(bytes) };
-    match state.upstream.execute(&url, method, headers_v, body, state.config.request_timeout_ms).await {
+
+    // Passthrough must honour the same egress tiers as the chat path: an
+    // operator who pinned a `proxy_url` on the provider's connection expects
+    // this traffic to leave through that proxy too. There is no account
+    // selection on this route, so the first connection for the provider owns
+    // the exit; with no such connection the pool may still assign one.
+    let passthrough_conn = state
+        .provider_connections
+        .list(false)
+        .into_iter()
+        .find(|c| c.provider == provider);
+    let pinned_proxy = passthrough_conn
+        .as_ref()
+        .and_then(|c| c.proxy_url.as_deref())
+        .map(str::to_string);
+    let conn_id = passthrough_conn
+        .as_ref()
+        .map(|c| c.id.clone())
+        .unwrap_or_default();
+
+    let (exit, headers_v) = match state.exit_for_egress(
+        &provider,
+        &conn_id,
+        pinned_proxy.as_deref(),
+        &url,
+        None,
+        headers_v,
+    ) {
+        Ok(v) => v,
+        // Fail closed, exactly like the chat path: a pinned proxy that cannot
+        // be dialled must not silently fall back to this host's real IP.
+        Err(e) => return e.into_response(),
+    };
+
+    match state
+        .upstream
+        .execute_via(
+            exit,
+            &url,
+            method,
+            headers_v,
+            body,
+            state.config.request_timeout_ms,
+        )
+        .await
+    {
         Ok(r) => {
             let status = r.status();
             let ct = r
