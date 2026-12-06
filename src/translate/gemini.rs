@@ -23,7 +23,11 @@ pub fn openai_image_to_gemini_part(p: &Value) -> Option<Value> {
 
 pub fn openai_file_to_gemini_part(p: &Value) -> Option<Value> {
     let file = p.get("file").unwrap_or(p);
-    if let Some(value) = file.get("file_data").or_else(|| file.get("file_data_url")).and_then(Value::as_str) {
+    if let Some(value) = file
+        .get("file_data")
+        .or_else(|| file.get("file_data_url"))
+        .and_then(Value::as_str)
+    {
         if let Some(rest) = value.strip_prefix("data:") {
             let sep = rest.find(";base64,")?;
             return Some(json!({"inlineData": {
@@ -32,7 +36,10 @@ pub fn openai_file_to_gemini_part(p: &Value) -> Option<Value> {
             }}));
         }
     }
-    let url = file.get("file_url").or_else(|| file.get("url")).and_then(Value::as_str)?;
+    let url = file
+        .get("file_url")
+        .or_else(|| file.get("url"))
+        .and_then(Value::as_str)?;
     Some(json!({"fileData": {"fileUri": url, "mimeType": "application/pdf"}}))
 }
 
@@ -199,9 +206,32 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
         }
     }
     let mut cfg = json!({});
-    if let Some(t) = body.get("temperature") { cfg["temperature"] = t.clone(); }
-    if let Some(tp) = body.get("top_p") { cfg["topP"] = tp.clone(); }
-    if let Some(mt) = body.get("max_tokens") { cfg["maxOutputTokens"] = mt.clone(); }
+    if let Some(t) = body.get("temperature") {
+        cfg["temperature"] = t.clone();
+    }
+    if let Some(tp) = body.get("top_p") {
+        cfg["topP"] = tp.clone();
+    }
+    // F5: read both spellings, only emit when the client actually asked, and
+    // clamp to the endpoint/model ceiling (translator-explicit-max-tokens-cap).
+    if let Some(req) = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+    {
+        if crate::translate::helpers::is_positive_cap(req) {
+            let mt = crate::translate::helpers::adjust_max_tokens(
+                body,
+                crate::translate::helpers::MaxTokensOptions {
+                    honor_explicit_cap: true,
+                },
+            );
+            let ceiling = crate::translate::helpers::endpoint_max_output_cap(
+                body.get("provider").and_then(Value::as_str).unwrap_or(""),
+                body.get("model").and_then(Value::as_str).unwrap_or(""),
+            );
+            cfg["maxOutputTokens"] = json!(ceiling.map_or(mt, |c| mt.min(c)));
+        }
+    }
     if let Some(stop) = body.get("stop") {
         match stop {
             Value::String(s) => cfg["stopSequences"] = json!([s]),
@@ -210,17 +240,33 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
         }
     }
     if let Some(reasoning) = body.get("reasoning") {
-        if reasoning.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
+        if reasoning
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+        {
             let mut thinking = json!({});
-            if let Some(budget) = reasoning.get("max_tokens").or_else(|| body.get("reasoning_budget")) {
+            if let Some(budget) = reasoning
+                .get("max_tokens")
+                .or_else(|| body.get("reasoning_budget"))
+            {
                 thinking["thinkingBudget"] = budget.clone();
             } else if let Some(effort) = reasoning.get("effort").and_then(Value::as_str) {
-                thinking["thinkingBudget"] = json!(crate::translate::openai_claude::reasoning_budget_for_effort(effort));
+                thinking["thinkingBudget"] =
+                    json!(crate::translate::openai_claude::reasoning_budget_for_effort(effort));
             }
             cfg["thinkingConfig"] = thinking;
         }
     } else if body.get("reasoning_effort").is_some() {
-        let budget = body.get("reasoning_budget").cloned().or_else(|| body.get("reasoning_effort").and_then(Value::as_str).map(|e| json!(crate::translate::openai_claude::reasoning_budget_for_effort(e)))).unwrap_or(json!(1024));
+        let budget = body
+            .get("reasoning_budget")
+            .cloned()
+            .or_else(|| {
+                body.get("reasoning_effort")
+                    .and_then(Value::as_str)
+                    .map(|e| json!(crate::translate::openai_claude::reasoning_budget_for_effort(e)))
+            })
+            .unwrap_or(json!(1024));
         cfg["thinkingConfig"] = json!({"thinkingBudget": budget});
     }
     if cfg.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
@@ -266,7 +312,11 @@ pub fn gemini_response_to_openai(g: &Value, model: &str) -> Value {
     if !tool_calls.is_empty() {
         message["tool_calls"] = Value::Array(tool_calls);
     }
-    let finish = map_gemini_finish(cand.get("finishReason").and_then(|f| f.as_str()).unwrap_or("STOP"));
+    let finish = map_gemini_finish(
+        cand.get("finishReason")
+            .and_then(|f| f.as_str())
+            .unwrap_or("STOP"),
+    );
     let usage = g.get("usageMetadata").cloned().unwrap_or(json!({}));
     json!({
         "id": format!("chatcmpl-gemini-{}", g.get("responseId").and_then(|r| r.as_str()).unwrap_or("0")),
@@ -355,7 +405,13 @@ pub fn gemini_stream_to_openai_chunks(
     chunks
 }
 
-pub fn openai_chunk(chunk_id: &str, created: i64, model: &str, delta: Value, finish: Option<String>) -> Value {
+pub fn openai_chunk(
+    chunk_id: &str,
+    created: i64,
+    model: &str,
+    delta: Value,
+    finish: Option<String>,
+) -> Value {
     json!({
         "id": chunk_id,
         "object": "chat.completion.chunk",
@@ -405,7 +461,10 @@ mod tool_declarations_tests {
         });
         let out = openai_request_to_gemini(&body);
         assert_eq!(out["tools"][0]["functionDeclarations"][0]["name"], "read");
-        assert_eq!(out["tools"][0]["functionDeclarations"][0]["parameters"]["type"], "object");
+        assert_eq!(
+            out["tools"][0]["functionDeclarations"][0]["parameters"]["type"],
+            "object"
+        );
     }
 
     /// R-C1: a `functionResponse` must carry the *tool name* the model
@@ -434,7 +493,10 @@ mod tool_declarations_tests {
             resp["name"]
         );
         // and the functionCall the model saw carried the same name
-        assert_eq!(out["contents"][1]["parts"][0]["functionCall"]["name"], "bash");
+        assert_eq!(
+            out["contents"][1]["parts"][0]["functionCall"]["name"],
+            "bash"
+        );
     }
 
     /// A response whose call id is unknown (a replayed transcript, say) falls
@@ -447,7 +509,10 @@ mod tool_declarations_tests {
             ]
         });
         let out = openai_request_to_gemini(&body);
-        assert_eq!(out["contents"][0]["parts"][0]["functionResponse"]["name"], "orphan_1");
+        assert_eq!(
+            out["contents"][0]["parts"][0]["functionResponse"]["name"],
+            "orphan_1"
+        );
     }
 
     /// A body without tools must not gain a tools key.
@@ -513,8 +578,14 @@ mod tests {
                 {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0="}}
             ]}]
         }));
-        assert_eq!(g["contents"][0]["parts"][0]["inlineData"]["mimeType"], "application/pdf");
-        assert_eq!(g["contents"][0]["parts"][0]["inlineData"]["data"], "JVBERi0=");
+        assert_eq!(
+            g["contents"][0]["parts"][0]["inlineData"]["mimeType"],
+            "application/pdf"
+        );
+        assert_eq!(
+            g["contents"][0]["parts"][0]["inlineData"]["data"],
+            "JVBERi0="
+        );
     }
 
     #[test]
@@ -528,7 +599,10 @@ mod tests {
         });
         let oai = gemini_response_to_openai(&g, "gemini-2.5-flash");
         assert_eq!(oai["choices"][0]["message"]["content"], "hey");
-        assert_eq!(oai["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "f");
+        assert_eq!(
+            oai["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "f"
+        );
         assert_eq!(oai["choices"][0]["finish_reason"], "stop");
         assert_eq!(oai["usage"]["prompt_tokens"], 4);
         assert_eq!(oai["usage"]["completion_tokens"], 9);

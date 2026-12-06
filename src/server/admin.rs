@@ -749,12 +749,15 @@ pub fn apply_connection(state: &Arc<AppState>, conn: &mut ProviderConnection) ->
     {
         let mut models = conn.model_list.clone();
         models.extend(conn.synced_models.clone());
-        state.registry.register_dynamic(
+        state.registry.register_dynamic_with(
             &conn.provider,
             conn.base_url.clone(),
             conn.api_type.clone(),
             conn.chat_path.clone(),
             models,
+            crate::registry::DynamicFlags {
+                requires_plain_string_content: conn.requires_plain_string_content,
+            },
         );
     }
     if conn.api_key.is_some() || conn.base_url.is_some() {
@@ -765,6 +768,7 @@ pub fn apply_connection(state: &Arc<AppState>, conn: &mut ProviderConnection) ->
             chat_path: conn.chat_path.clone(),
             model_list: [conn.model_list.clone(), conn.synced_models.clone()].concat(),
             enabled: Some(conn.enabled),
+            requires_plain_string_content: conn.requires_plain_string_content,
         };
         state
             .credentials_overlay
@@ -1550,6 +1554,7 @@ mod tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         };
         let view = conn_json(&conn);
         assert_eq!(view["proxyUrl"], "http://p***.example:3128");
@@ -1582,6 +1587,7 @@ mod tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         };
         apply_connection(&state, &mut conn).expect("openrouter falls back to its default base");
         assert!(conn.base_url.is_none(), "blank base URL normalized");
@@ -1680,6 +1686,7 @@ mod tests {
             hidden_models: vec!["manual-only".into()],
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         };
         let view = connection_models_view(&state, &conn);
         let cards = view["cards"].as_array().unwrap();
@@ -1715,6 +1722,7 @@ mod tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         };
         assert_eq!(probe_model(&bare, &entry), "auto");
         // the connection's own list wins
@@ -1754,6 +1762,7 @@ mod tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         };
         assert_eq!(probe_model(&conn, &entry), "oversea-free");
         // hidden entries are not probed when a visible one exists
@@ -1785,6 +1794,7 @@ mod tests {
             hidden_models: vec!["alpha".into(), "beta".into()],
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         });
 
         // No `hidden_models` in the request: this is a new account with no
@@ -1805,6 +1815,7 @@ mod tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         };
         inherit_hidden_models(&state, &mut second, None);
         assert_eq!(second.hidden_models, vec!["alpha".to_string(), "beta".to_string()]);
@@ -1832,6 +1843,7 @@ mod tests {
             hidden_models: vec!["alpha".into()],
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         });
         let mut conn = ProviderConnection {
             id: "second".into(),
@@ -1849,6 +1861,7 @@ mod tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         };
         // "Show all" on the second account clears its mask and stays cleared.
         inherit_hidden_models(&state, &mut conn, Some(Vec::new()));
@@ -1886,6 +1899,7 @@ mod tests {
                 hidden_models: Vec::new(),
                 enabled: true,
                 created_at_ms: 0,
+                requires_plain_string_content: false,
             });
             refresh_account_pool(&state, "openai-compatible-four");
             let pool = state.accounts_for("openai-compatible-four");
@@ -1932,6 +1946,7 @@ mod tests {
             hidden_models: vec!["alpha".into()],
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         });
         let mut go = ProviderConnection {
             id: "go".into(),
@@ -1949,6 +1964,7 @@ mod tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         };
         inherit_hidden_models(&state, &mut go, None);
         assert!(go.hidden_models.is_empty(), "zen's mask must not reach opencode-go");
@@ -2001,6 +2017,7 @@ mod tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         }
     }
 
@@ -2041,6 +2058,7 @@ mod tests {
                 hidden_models: Vec::new(),
                 enabled: true,
                 created_at_ms: 0,
+                requires_plain_string_content: false,
             };
             let err = apply_connection(&state, &mut conn)
                 .expect_err("a placeholder base must be refused at save time");
@@ -2073,6 +2091,7 @@ mod tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         };
         apply_connection(&state, &mut blank).expect("blank base is normalized, not rejected");
         assert!(blank.base_url.is_none());

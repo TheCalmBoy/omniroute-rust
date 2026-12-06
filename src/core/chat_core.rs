@@ -9,15 +9,19 @@ use crate::errors::{has_terminal_quota_code, has_terminal_quota_text, ApiError, 
 use crate::format::Format;
 use crate::registry::{Format as ProvFormat, RegistryEntry};
 use crate::router::combo::{self, MAX_GLOBAL_ATTEMPTS};
+use crate::sse::{frame_data, frame_event, frame_keepalive, SseEvent, SseParser, DONE_MARKER};
 use crate::state::AppState;
-use crate::sse::{frame_data, frame_event, frame_keepalive, SseParser, SseEvent, DONE_MARKER};
 use crate::translate::gemini::{
     gemini_response_to_openai, gemini_stream_to_openai_chunks, openai_chunk, GeminiStreamState,
 };
 use crate::translate::openai_claude::{
-    claude_request_to_openai, claude_response_to_openai, openai_request_to_claude, openai_response_to_claude,
+    claude_request_to_openai, claude_response_to_openai, openai_request_to_claude,
+    openai_response_to_claude,
 };
-use crate::translate::responses::{chat_response_to_responses, responses_request_to_chat, responses_response_to_chat, ResponsesStreamState, ResponsesToOpenaiStream};
+use crate::translate::responses::{
+    chat_response_to_responses, responses_request_to_chat_for, responses_response_to_chat,
+    ResponsesStreamState, ResponsesToOpenaiStream,
+};
 use crate::translate::stream::{ClaudeToOpenaiStream, OpenaiToClaudeStream};
 use crate::upstream::executor::build_upstream_request;
 use axum::body::Body;
@@ -63,7 +67,12 @@ pub struct ChatRequest {
 pub fn client_ip_from_headers(headers: &HeaderMap, remote: std::net::SocketAddr) -> Option<String> {
     for name in ["x-forwarded-for", "x-real-ip", "cf-connecting-ip"] {
         if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            if let Some(ip) = value.split(',').next().map(str::trim).filter(|v| !v.is_empty()) {
+            if let Some(ip) = value
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
                 return Some(ip.to_string());
             }
         }
@@ -79,7 +88,11 @@ fn reasoning_effort_from_body(body: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-        .or_else(|| body.get("reasoning_budget").and_then(Value::as_i64).map(|v| format!("budget:{v}")))
+        .or_else(|| {
+            body.get("reasoning_budget")
+                .and_then(Value::as_i64)
+                .map(|v| format!("budget:{v}"))
+        })
 }
 
 /// Result of one candidate attempt.
@@ -96,11 +109,20 @@ enum TryResult {
 // ---------------------------------------------------------------------------
 
 /// Translate a request body between wire formats and aim it at `model`.
-fn translate_request_body(from: Format, to: ProvFormat, body: &Value, model: String, stream: bool) -> Value {
+fn translate_request_body(
+    from: Format,
+    to: ProvFormat,
+    body: &Value,
+    model: String,
+    stream: bool,
+    requires_plain_string_content: bool,
+) -> Value {
     let mut openai_shape: Value = match from {
         Format::OpenAI => body.clone(),
         Format::Claude => claude_request_to_openai(body),
-        Format::OpenAIResponses => responses_request_to_chat(body),
+        Format::OpenAIResponses => {
+            responses_request_to_chat_for(body, requires_plain_string_content)
+        }
         Format::Gemini => body.clone(),
         Format::Completions => completions_request_to_chat(body),
     };
@@ -149,7 +171,9 @@ fn translate_request_body(from: Format, to: ProvFormat, body: &Value, model: Str
 /// a non-function `type` is left alone — rewriting it would change what
 /// the tool *is*.
 fn normalize_openai_tools(body: &mut Value) {
-    let Some(arr) = body.get_mut("tools").and_then(|t| t.as_array_mut()) else { return };
+    let Some(arr) = body.get_mut("tools").and_then(|t| t.as_array_mut()) else {
+        return;
+    };
 
     // Lift nested group tools (`tools[].tools`) to the top level.
     //
@@ -163,13 +187,10 @@ fn normalize_openai_tools(body: &mut Value) {
     for tool in arr.iter() {
         // The group may nest its children under the tool or under its
         // `function` object — both spellings appear in the wild.
-        for children in [
-            tool.get("tools"),
-            tool.pointer("/function/tools"),
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c.as_array())
+        for children in [tool.get("tools"), tool.pointer("/function/tools")]
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_array())
         {
             for child in children {
                 // Recurse: a group may itself nest.
@@ -205,7 +226,9 @@ fn normalize_openai_tools(body: &mut Value) {
     }
 
     for tool in arr.iter_mut() {
-        let Some(map) = tool.as_object_mut() else { continue };
+        let Some(map) = tool.as_object_mut() else {
+            continue;
+        };
         if map.contains_key("function") {
             continue; // already in the nested shape
         }
@@ -217,7 +240,11 @@ fn normalize_openai_tools(body: &mut Value) {
             Some(t) if t != "function" => continue,
             _ => {}
         }
-        let Some(name) = map.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+        let Some(name) = map
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+        else {
             continue;
         };
         // The flat form may use `parameters` (OpenAI-ish) or `input_schema`
@@ -449,13 +476,38 @@ fn synthesize_canonical_chunks(upstream_json: &Value, model: &str) -> Vec<Value>
         Some("response") => responses_response_to_chat(upstream_json, model),
         _ => upstream_json.clone(),
     };
-    let created = openai_json.get("created").and_then(|c| c.as_i64()).unwrap_or(0);
-    let choice = openai_json.pointer("/choices/0").cloned().unwrap_or(json!({}));
-    let content = choice.pointer("/message/content").cloned().unwrap_or(json!(""));
-    let finish = choice.get("finish_reason").and_then(|f| f.as_str()).unwrap_or("stop").to_string();
+    let created = openai_json
+        .get("created")
+        .and_then(|c| c.as_i64())
+        .unwrap_or(0);
+    let choice = openai_json
+        .pointer("/choices/0")
+        .cloned()
+        .unwrap_or(json!({}));
+    let content = choice
+        .pointer("/message/content")
+        .cloned()
+        .unwrap_or(json!(""));
+    let finish = choice
+        .get("finish_reason")
+        .and_then(|f| f.as_str())
+        .unwrap_or("stop")
+        .to_string();
     let mut chunks = vec![
-        openai_chunk("chatcmpl-synth", created, model, json!({"role": "assistant"}), None),
-        openai_chunk("chatcmpl-synth", created, model, json!({"content": content}), None),
+        openai_chunk(
+            "chatcmpl-synth",
+            created,
+            model,
+            json!({"role": "assistant"}),
+            None,
+        ),
+        openai_chunk(
+            "chatcmpl-synth",
+            created,
+            model,
+            json!({"content": content}),
+            None,
+        ),
     ];
     let mut last = openai_chunk("chatcmpl-synth", created, model, json!({}), Some(finish));
     if let Some(u) = openai_json.get("usage") {
@@ -509,7 +561,10 @@ pub(crate) fn scope_target(state: &AppState, model_str: &str) -> (String, bool) 
 
 /// Handle a chat-family request end-to-end and produce the downstream reply.
 pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::response::Response {
-    req.reasoning_effort = req.reasoning_effort.take().or_else(|| reasoning_effort_from_body(&req.body));
+    req.reasoning_effort = req
+        .reasoning_effort
+        .take()
+        .or_else(|| reasoning_effort_from_body(&req.body));
     // Per-key model scoping, enforced here — the single funnel every
     // chat-shaped entry (`/v1/chat/completions`, `/v1/completions`,
     // `/v1/responses`, `/v1/messages`) passes through. A restricted key may
@@ -519,7 +574,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         .api_key
         .as_deref()
         .and_then(|key| state.api_keys.by_key(key))
-        .filter(|entry| entry.enabled && entry.model_access_mode == "restricted" && entry.role != "admin")
+        .filter(|entry| {
+            entry.enabled && entry.model_access_mode == "restricted" && entry.role != "admin"
+        })
     {
         let (target, is_combo) = scope_target(&state, &req.model_str);
         if !state.api_keys.admits_model(&entry, &target, is_combo) {
@@ -531,7 +588,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     if let Some(prompt) = state.custom_system_prompt() {
         if req.inbound_format == Format::OpenAI {
             let empty = Vec::new();
-            let messages = req.body.get("messages").and_then(|m| m.as_array()).unwrap_or(&empty);
+            let messages = req
+                .body
+                .get("messages")
+                .and_then(|m| m.as_array())
+                .unwrap_or(&empty);
             let has_system = messages
                 .iter()
                 .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"));
@@ -542,7 +603,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             }
         }
     }
-    apply_thinking_policy(&mut req.body, &state.config.thinking_mode, state.config.thinking_budget);
+    apply_thinking_policy(
+        &mut req.body,
+        &state.config.thinking_mode,
+        state.config.thinking_budget,
+    );
     if state.config.strip_historical_reasoning {
         strip_historical_reasoning(&mut req.body);
     }
@@ -556,10 +621,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         .read()
         .map(|c| c.clone())
         .unwrap_or_else(|_| state.config.compression.clone());
-    let compression = crate::compression::apply(&req.body, &runtime_cfg, req.compression_header.as_deref());
+    let compression =
+        crate::compression::apply(&req.body, &runtime_cfg, req.compression_header.as_deref());
     let compression_header_value = compression.response_header.clone();
-    let tokens_saved = compression.stats.as_ref().map(|s| (s.original_tokens - s.compressed_tokens).max(0)).unwrap_or(0);
-    let compressed_flag = compression.stats.is_some_and(|s| s.compressed_tokens < s.original_tokens);
+    let tokens_saved = compression
+        .stats
+        .as_ref()
+        .map(|s| (s.original_tokens - s.compressed_tokens).max(0))
+        .unwrap_or(0);
+    let compressed_flag = compression
+        .stats
+        .is_some_and(|s| s.compressed_tokens < s.original_tokens);
     let req = ChatRequest {
         inbound_format: req.inbound_format,
         api_key: req.api_key.clone(),
@@ -585,10 +657,18 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let needs_image = request_contains_type(&req.body, &["image_url", "image", "input_image"]);
     let needs_pdf = request_contains_type(&req.body, &["file", "input_file", "document"]);
     if needs_image {
-        candidates.retain(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_vision);
+        candidates.retain(|candidate| {
+            state
+                .capabilities_for_model(&candidate.provider, &candidate.model)
+                .supports_vision
+        });
     }
     if needs_pdf {
-        candidates.retain(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_pdf);
+        candidates.retain(|candidate| {
+            state
+                .capabilities_for_model(&candidate.provider, &candidate.model)
+                .supports_pdf
+        });
     }
     // The model exists but cannot take this attachment: say so. Reporting the
     // generic `model_not_found` (or a context-window error) misdescribes the
@@ -621,11 +701,18 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     if prompt_context > 0 || requested_output > 0 {
         candidates.retain(|candidate| {
             let caps = state.capabilities_for_model(&candidate.provider, &candidate.model);
-            let required = combo::candidate_required_context_tokens(prompt_context, requested_output, caps.max_output_tokens);
+            let required = combo::candidate_required_context_tokens(
+                prompt_context,
+                requested_output,
+                caps.max_output_tokens,
+            );
             if caps.context_window >= required {
                 true
             } else {
-                smallest_window = Some(smallest_window.map_or(caps.context_window, |w: i64| w.max(caps.context_window)));
+                smallest_window = Some(
+                    smallest_window
+                        .map_or(caps.context_window, |w: i64| w.max(caps.context_window)),
+                );
                 smallest_required = smallest_required.max(required);
                 false
             }
@@ -644,7 +731,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // never dispatches must still show up as `<estimate>|0`, not
             // vanish from the recent-requests view.
             state.log_request(crate::state::RequestLogEntry {
-                ts_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+                ts_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0),
                 model: req.model_str.clone(),
                 combo: None,
                 combo_known: true,
@@ -670,7 +760,8 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     }
 
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(crate::router::combo::COMBO_LOOP_SAFETY_TIMEOUT_MS);
+    let deadline =
+        started + Duration::from_millis(crate::router::combo::COMBO_LOOP_SAFETY_TIMEOUT_MS);
     let mut attempts = 0usize;
     // Upstream requests issued beyond the candidate count (sibling retries of
     // one candidate after a credential-scoped quota refusal). Folded into
@@ -689,7 +780,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // open breaker / rate queue). They stay eligible for the half-open probe
     // pass below, so a transient breaker can no longer hard-fail a combo.
     let mut soft_skipped: Vec<(String, String)> = Vec::new();
-    let combo_name = candidates.first().and_then(|c| c.combo.clone()).unwrap_or_default();
+    let combo_name = candidates
+        .first()
+        .and_then(|c| c.combo.clone())
+        .unwrap_or_default();
 
     // pass 0 = normal dispatch; pass 1 = half-open probe (one candidate per
     // soft-skipped provider) run after every candidate of pass 0 failed.
@@ -711,14 +805,20 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 break 'passes;
             }
             let Some(entry) = state.registry.get(&cand.provider) else {
-                last_err = Some(ApiError::new(500, format!("unknown provider '{}'", cand.provider)));
+                last_err = Some(ApiError::new(
+                    500,
+                    format!("unknown provider '{}'", cand.provider),
+                ));
                 continue;
             };
             if probe {
                 // Hard gates still apply while probing: only candidates that the
                 // normal pass skipped for a soft reason may be retried, and
                 // only the first such candidate of each provider.
-                if !soft_skipped.iter().any(|(p, m)| p == &cand.provider && m == &cand.model) {
+                if !soft_skipped
+                    .iter()
+                    .any(|(p, m)| p == &cand.provider && m == &cand.model)
+                {
                     continue;
                 }
                 if probed_providers.iter().any(|p| p == &cand.provider) {
@@ -729,7 +829,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 if !state.circuits.is_available(&cand.provider) {
                     let wait = state.circuits.cooldown_remaining_ms(&cand.provider);
                     tracing::debug!(provider = %cand.provider, wait_ms = wait, "candidate skipped: circuit open / cooldown / concurrency");
-                    skipped.push(format!("{}/{} (unavailable, retry in {}ms)", cand.provider, cand.model, wait));
+                    skipped.push(format!(
+                        "{}/{} (unavailable, retry in {}ms)",
+                        cand.provider, cand.model, wait
+                    ));
                     soft_skipped.push((cand.provider.clone(), cand.model.clone()));
                     continue;
                 }
@@ -753,14 +856,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         || accounts.iter().any(|a| {
                             // An account with no cooldown of its own is live even
                             // if the provider-wide verdict is set.
-                            state
-                                .circuits
-                                .account_model_cooldown_remaining_ms(
-                                    &cand.provider,
-                                    &cand.model,
-                                    &a.circuit_key(&cand.provider),
-                                )
-                                <= 0
+                            state.circuits.account_model_cooldown_remaining_ms(
+                                &cand.provider,
+                                &cand.model,
+                                &a.circuit_key(&cand.provider),
+                            ) <= 0
                         });
                     if !any_live {
                         let wait = state
@@ -833,11 +933,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 if state.config.rate_auto_enable_api_key_providers && !entry.is_local {
                     let granted = state
                         .rate
-                        .wait_permit(&cand.provider, Duration::from_millis(state.config.rate_max_wait_ms))
+                        .wait_permit(
+                            &cand.provider,
+                            Duration::from_millis(state.config.rate_max_wait_ms),
+                        )
                         .await;
                     if !granted {
                         tracing::debug!(provider = %cand.provider, "candidate skipped: rate queue wait exceeded");
-                        skipped.push(format!("{}/{} (rate queue wait exceeded)", cand.provider, cand.model));
+                        skipped.push(format!(
+                            "{}/{} (rate queue wait exceeded)",
+                            cand.provider, cand.model
+                        ));
                         soft_skipped.push((cand.provider.clone(), cand.model.clone()));
                         continue;
                     }
@@ -863,64 +969,70 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // above; only the sibling retries are extra upstream calls.
             let mut first_try = true;
             let (account, result) = loop {
-                    let circuit_key = match &account {
-                        Some(a) => a.circuit_key(&cand.provider),
-                        None => cand.provider.clone(),
-                    };
-                    if account.is_some() {
-                        tried_keys.push(circuit_key.clone());
-                    }
-                    let result = {
-                        let _in_flight = state.circuits.begin_request_guard(&circuit_key);
-                        let out = try_candidate(&state, &req, cand, &entry, &AttemptContext {
+                let circuit_key = match &account {
+                    Some(a) => a.circuit_key(&cand.provider),
+                    None => cand.provider.clone(),
+                };
+                if account.is_some() {
+                    tried_keys.push(circuit_key.clone());
+                }
+                let result = {
+                    let _in_flight = state.circuits.begin_request_guard(&circuit_key);
+                    let out = try_candidate(
+                        &state,
+                        &req,
+                        cand,
+                        &entry,
+                        &AttemptContext {
                             started,
                             tokens_saved,
                             compressed: compressed_flag,
                             account: account.clone(),
-                        })
-                        .await;
-                        // Each sibling retry is a real upstream request, so it
-                        // must draw from the same global attempt budget the
-                        // candidate loop is bounded by; otherwise one candidate
-                        // could fan out to every account and overshoot the cap.
-                        if !first_try {
-                            extra_attempts += 1;
-                        }
-                        first_try = false;
-                        out
-                    };
-                    // An upstream quota refusal answers *this credential*, not
-                    // the model: each account carries its own subscription
-                    // budget, so a spent sibling must not park an id the other
-                    // keys can still serve. Cool only the account that said no
-                    // and retry the same candidate on the next one; when every
-                    // account has refused, fall through to the next candidate
-                    // so the chain keeps moving.
-                    let Some(err) = quota_refusal(&result) else {
-                        break (account, result);
-                    };
-                    if !is_account_quota_refusal(cand, err) {
-                        break (account, result);
+                        },
+                    )
+                    .await;
+                    // Each sibling retry is a real upstream request, so it
+                    // must draw from the same global attempt budget the
+                    // candidate loop is bounded by; otherwise one candidate
+                    // could fan out to every account and overshoot the cap.
+                    if !first_try {
+                        extra_attempts += 1;
                     }
-                    state.circuits.record_account_model_failure(
-                        &cand.provider,
-                        &cand.model,
-                        &circuit_key,
-                        FailureKind::RateLimit,
-                        entry.is_local,
-                    );
-                    tracing::warn!(
-                        provider = %cand.provider, model = %cand.model, account = ?account.as_ref().map(|a| a.label()),
-                        status = err.status, "account quota exhausted; retrying this candidate on a sibling account"
-                    );
-                    accounts_left = accounts_left.saturating_sub(1);
-                    if accounts_left == 0 {
-                        break (account, result);
-                    }
-                    match state.pick_account_excluding(&cand.provider, Some(&cand.model), &tried_keys) {
-                        Some(next) => account = Some(next),
-                        None => break (account, result),
-                    }
+                    first_try = false;
+                    out
+                };
+                // An upstream quota refusal answers *this credential*, not
+                // the model: each account carries its own subscription
+                // budget, so a spent sibling must not park an id the other
+                // keys can still serve. Cool only the account that said no
+                // and retry the same candidate on the next one; when every
+                // account has refused, fall through to the next candidate
+                // so the chain keeps moving.
+                let Some(err) = quota_refusal(&result) else {
+                    break (account, result);
+                };
+                if !is_account_quota_refusal(cand, err) {
+                    break (account, result);
+                }
+                state.circuits.record_account_model_failure(
+                    &cand.provider,
+                    &cand.model,
+                    &circuit_key,
+                    FailureKind::RateLimit,
+                    entry.is_local,
+                );
+                tracing::warn!(
+                    provider = %cand.provider, model = %cand.model, account = ?account.as_ref().map(|a| a.label()),
+                    status = err.status, "account quota exhausted; retrying this candidate on a sibling account"
+                );
+                accounts_left = accounts_left.saturating_sub(1);
+                if accounts_left == 0 {
+                    break (account, result);
+                }
+                match state.pick_account_excluding(&cand.provider, Some(&cand.model), &tried_keys) {
+                    Some(next) => account = Some(next),
+                    None => break (account, result),
+                }
             };
             let circuit_key = match &account {
                 Some(a) => a.circuit_key(&cand.provider),
@@ -934,7 +1046,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // writes that entry itself (usage == None).
                     if let Some(u) = usage {
                         state.log_request(crate::state::RequestLogEntry {
-                            ts_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+                            ts_ms: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0),
                             model: req.model_str.clone(),
                             combo: (!combo_name.is_empty()).then(|| combo_name.clone()),
                             combo_known: true,
@@ -1018,9 +1133,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             "candidate rejected the model (model-scoped cooldown only); falling back"
                         );
                     } else {
-                        state
-                            .circuits
-                            .record_failure(&circuit_key, kind, entry.is_local, entry.auth_type);
+                        state.circuits.record_failure(
+                            &circuit_key,
+                            kind,
+                            entry.is_local,
+                            entry.auth_type,
+                        );
                         tracing::warn!(
                             provider = %cand.provider,
                             account = %account_label.as_deref().unwrap_or("-"),
@@ -1051,13 +1169,24 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let mut message = format!(
         "All providers failed for model '{}' (combo '{}', attempts: {attempts}).",
         req.model_str,
-        if combo_name.is_empty() { "-" } else { &combo_name }
+        if combo_name.is_empty() {
+            "-"
+        } else {
+            &combo_name
+        }
     );
     if let Some(e) = &terminal {
-        message.push_str(&format!(" Last error: [{} {}] {}", e.etype, e.code, e.message));
+        message.push_str(&format!(
+            " Last error: [{} {}] {}",
+            e.etype, e.code, e.message
+        ));
     }
     if !skipped.is_empty() {
-        message.push_str(&format!(" Skipped {} candidate(s): {}.", skipped.len(), skipped.join("; ")));
+        message.push_str(&format!(
+            " Skipped {} candidate(s): {}.",
+            skipped.len(),
+            skipped.join("; ")
+        ));
     }
     let retry_after_ms = if dispatched_anything {
         0
@@ -1073,7 +1202,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         // whole cooldown.
         let model_cooldown = candidates
             .iter()
-            .map(|c| state.circuits.model_cooldown_remaining_ms(&c.provider, &c.model))
+            .map(|c| {
+                state
+                    .circuits
+                    .model_cooldown_remaining_ms(&c.provider, &c.model)
+            })
             .max()
             .unwrap_or(0);
         // A pure rate-limit refusal carries no cooldown at all, yet the
@@ -1100,7 +1233,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         "request failed: every candidate was unavailable or errored"
     );
     state.log_request(crate::state::RequestLogEntry {
-        ts_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+        ts_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
         model: req.model_str.clone(),
         combo: (!combo_name.is_empty()).then(|| combo_name.clone()),
         combo_known: true,
@@ -1123,8 +1259,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         completion_tokens: 0,
         stream: req.stream,
     });
-    let mut resp: axum::response::Response =
-        ApiError { status, message, ..ApiError::new(status, "") }.into();
+    let mut resp: axum::response::Response = ApiError {
+        status,
+        message,
+        ..ApiError::new(status, "")
+    }
+    .into();
     if retry_after_ms > 0 {
         // Seconds-remaining hint so clients wait out a cooldown/open breaker
         // instead of treating the combo failure as permanent.
@@ -1180,7 +1320,6 @@ const OPENROUTER_CAPABILITY_404_PATTERNS: [&str; 3] = [
     "no endpoints found matching your data policy",
 ];
 
-
 /// Is this upstream body an OpenRouter *request-capability* 404 (parity:
 /// `isRequestCapabilityNotFoundResponse` in `errorClassifier.ts`)?
 ///
@@ -1195,7 +1334,9 @@ pub fn is_openrouter_capability_404(status: u16, body: &str) -> bool {
         return false;
     }
     let lower = body.to_ascii_lowercase();
-    OPENROUTER_CAPABILITY_404_PATTERNS.iter().any(|p| lower.contains(p))
+    OPENROUTER_CAPABILITY_404_PATTERNS
+        .iter()
+        .any(|p| lower.contains(p))
 }
 
 /// Should this upstream failure be treated as *request-scoped* for a provider
@@ -1219,11 +1360,11 @@ pub fn is_model_scoped_failure_bypass(
 
 fn error_meaning(e: &ApiError) -> u8 {
     match e.status {
-        402 | 403 => 0,         // out of quota / payment required: operator action
-        429 => 1,               // rate limited / quota window: wait
-        401 => 2,               // credentials
-        500..=504 => 3,         // upstream broken
-        400 | 404 | 422 => 4,   // request-level
+        402 | 403 => 0,       // out of quota / payment required: operator action
+        429 => 1,             // rate limited / quota window: wait
+        401 => 2,             // credentials
+        500..=504 => 3,       // upstream broken
+        400 | 404 | 422 => 4, // request-level
         _ => 5,
     }
 }
@@ -1272,7 +1413,10 @@ fn gemini_quota_metric_is_daily(error: &ApiError) -> Option<bool> {
     if lower.contains("_per_day") || lower.contains("per day") {
         return Some(true);
     }
-    if lower.contains("input_token_count") || lower.contains("token_count") || lower.contains("_requests") {
+    if lower.contains("input_token_count")
+        || lower.contains("token_count")
+        || lower.contains("_requests")
+    {
         return Some(false);
     }
     None
@@ -1297,7 +1441,10 @@ fn terminal_quota_lane_verdict(provider: &str, error: &ApiError) -> bool {
 
 /// A combo-wide terminal-quota verdict keeps the selected error's status,
 /// message and type unchanged; only `code` becomes `quota_exhausted`.
-fn terminal_error_for_lanes(lanes: &[(String, ApiError)], last: Option<ApiError>) -> Option<ApiError> {
+fn terminal_error_for_lanes(
+    lanes: &[(String, ApiError)],
+    last: Option<ApiError>,
+) -> Option<ApiError> {
     if !lanes.is_empty()
         && lanes
             .iter()
@@ -1373,11 +1520,16 @@ fn terminal_error_for_lanes(lanes: &[(String, ApiError)], last: Option<ApiError>
 }
 
 /// Append the compression meta header when compression ran.
-pub fn attach_compression_header(mut resp: axum::response::Response, value: Option<String>) -> axum::response::Response {
+pub fn attach_compression_header(
+    mut resp: axum::response::Response,
+    value: Option<String>,
+) -> axum::response::Response {
     if let Some(v) = value {
         if let Ok(hv) = axum::http::HeaderValue::from_str(&v) {
-            resp.headers_mut()
-                .insert(axum::http::HeaderName::from_static("x-omniroute-compression"), hv);
+            resp.headers_mut().insert(
+                axum::http::HeaderName::from_static("x-omniroute-compression"),
+                hv,
+            );
         }
     }
     resp
@@ -1405,7 +1557,9 @@ fn strip_historical_reasoning(body: &mut Value) {
         return;
     };
     for message in messages.iter_mut() {
-        let Some(obj) = message.as_object_mut() else { continue };
+        let Some(obj) = message.as_object_mut() else {
+            continue;
+        };
         if obj.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
@@ -1441,17 +1595,28 @@ fn apply_thinking_policy(body: &mut Value, mode: &str, budget: Option<i64>) {
     if mode == "passthrough" || mode.is_empty() {
         return;
     }
-    let Some(obj) = body.as_object_mut() else { return };
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
     if matches!(mode.as_str(), "auto" | "adaptive") {
-        for key in ["reasoning", "reasoning_effort", "thinking", "thinking_config", "enable_thinking"] {
+        for key in [
+            "reasoning",
+            "reasoning_effort",
+            "thinking",
+            "thinking_config",
+            "enable_thinking",
+        ] {
             obj.remove(key);
         }
         if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
             for message in messages {
                 if let Some(message) = message.as_object_mut() {
                     message.remove("reasoning_content");
-                    if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
-                        content.retain(|block| block.get("type").and_then(Value::as_str) != Some("thinking"));
+                    if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut)
+                    {
+                        content.retain(|block| {
+                            block.get("type").and_then(Value::as_str) != Some("thinking")
+                        });
                     }
                 }
             }
@@ -1460,7 +1625,8 @@ fn apply_thinking_policy(body: &mut Value, mode: &str, budget: Option<i64>) {
     if mode == "custom" {
         if let Some(budget) = budget.filter(|v| *v > 0) {
             obj.insert("reasoning_budget".into(), json!(budget));
-            obj.entry("reasoning_effort").or_insert_with(|| json!("medium"));
+            obj.entry("reasoning_effort")
+                .or_insert_with(|| json!("medium"));
         }
     }
 }
@@ -1470,7 +1636,9 @@ fn request_contains_type(body: &Value, types: &[&str]) -> bool {
         match value {
             Value::Array(values) => values.iter().any(|v| contains_requested_type(v, types)),
             Value::Object(map) => {
-                map.get("type").and_then(Value::as_str).is_some_and(|t| types.contains(&t))
+                map.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| types.contains(&t))
                     || map.values().any(|v| contains_requested_type(v, types))
             }
             _ => false,
@@ -1482,7 +1650,9 @@ fn request_contains_type(body: &Value, types: &[&str]) -> bool {
 fn request_prompt_tokens(body: &Value) -> i64 {
     fn text_tokens(value: &Value, key: Option<&str>) -> i64 {
         match value {
-            Value::String(text) if matches!(key, Some("content" | "text" | "input" | "instructions")) => {
+            Value::String(text)
+                if matches!(key, Some("content" | "text" | "input" | "instructions")) =>
+            {
                 crate::compression::estimate::estimate_tokens(text)
             }
             Value::Array(values) => values.iter().map(|v| text_tokens(v, key)).sum(),
@@ -1527,11 +1697,12 @@ fn generic_400_is_size_refusal(required: i64, required_full: i64, window: i64) -
 }
 
 /// Output tokens the client asked to reserve, in its own wire spelling.
+///
+/// Upstream precedence (`max_tokens ?? max_completion_tokens`) plus the
+/// `max_output_tokens` and Gemini nested spellings, keeping the existing
+/// `i64` / `>= 0` contract for the window-fit math.
 fn request_output_tokens(body: &Value) -> i64 {
-    body.get("max_completion_tokens")
-        .or_else(|| body.get("max_output_tokens"))
-        .or_else(|| body.get("max_tokens"))
-        .and_then(Value::as_i64)
+    crate::translate::helpers::request_output_tokens(body)
         .unwrap_or(0)
         .max(0)
 }
@@ -1561,7 +1732,10 @@ fn clamp_output_tokens(body: &mut Value, cap: i64) {
             }
         }
         // Gemini dialect: `generationConfig.maxOutputTokens`.
-        if let Some(gen) = map.get_mut("generationConfig").and_then(|g| g.as_object_mut()) {
+        if let Some(gen) = map
+            .get_mut("generationConfig")
+            .and_then(|g| g.as_object_mut())
+        {
             if let Some(value) = gen.get_mut("maxOutputTokens") {
                 clamp(value);
             }
@@ -1724,9 +1898,7 @@ fn opencode_go_text_part(part: &Value) -> Option<&str> {
 /// (measured 2026-11-07).
 fn opencode_go_normalize_content(content: Option<&Value>) -> Option<Value> {
     match content {
-        Some(Value::String(text)) => {
-            (!text.trim().is_empty()).then(|| Value::String(text.clone()))
-        }
+        Some(Value::String(text)) => (!text.trim().is_empty()).then(|| Value::String(text.clone())),
         Some(Value::Array(parts)) => {
             let normalized: Vec<Value> = parts
                 .iter()
@@ -1746,9 +1918,7 @@ fn opencode_go_normalize_content(content: Option<&Value>) -> Option<Value> {
 /// Flatten content to the single string Chat defines for a `tool` message.
 fn opencode_go_content_text(content: Option<&Value>) -> Option<String> {
     match content {
-        Some(Value::String(text)) => {
-            (!text.trim().is_empty()).then(|| text.clone())
-        }
+        Some(Value::String(text)) => (!text.trim().is_empty()).then(|| text.clone()),
         Some(Value::Array(parts)) => {
             let text = parts
                 .iter()
@@ -1757,9 +1927,7 @@ fn opencode_go_content_text(content: Option<&Value>) -> Option<String> {
                 .join("\n");
             (!text.trim().is_empty()).then_some(text)
         }
-        Some(Value::Object(_)) => {
-            opencode_go_text_part(content?).map(str::to_string)
-        }
+        Some(Value::Object(_)) => opencode_go_text_part(content?).map(str::to_string),
         _ => None,
     }
 }
@@ -1788,7 +1956,9 @@ fn opencode_go_normalize_tool_calls(
     };
     let mut normalized = Vec::with_capacity(calls.len());
     for (call_index, call) in calls.iter_mut().enumerate() {
-        let Some(call) = call.as_object_mut() else { continue };
+        let Some(call) = call.as_object_mut() else {
+            continue;
+        };
         let function = call.get("function").and_then(Value::as_object);
         let name = function
             .and_then(|f| f.get("name"))
@@ -1838,7 +2008,9 @@ fn opencode_go_normalize_tools(object: &mut serde_json::Map<String, Value>) {
         return;
     };
     tools.retain_mut(|tool| {
-        let Some(tool) = tool.as_object_mut() else { return false };
+        let Some(tool) = tool.as_object_mut() else {
+            return false;
+        };
         let has_function = tool.get("function").is_some_and(Value::is_object);
         match tool.get("type").and_then(Value::as_str) {
             Some("function") => {}
@@ -1858,7 +2030,12 @@ fn opencode_go_normalize_tools(object: &mut serde_json::Map<String, Value>) {
             return false;
         };
         function.insert("name".into(), json!(name));
-        function.retain(|key, _| matches!(key.as_str(), "name" | "description" | "parameters" | "strict"));
+        function.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "name" | "description" | "parameters" | "strict"
+            )
+        });
         if function
             .get("description")
             .is_some_and(|description| !description.is_string())
@@ -1867,10 +2044,16 @@ fn opencode_go_normalize_tools(object: &mut serde_json::Map<String, Value>) {
         }
         if let Some(parameters) = function.get("parameters") {
             if !parameters.is_object() {
-                function.insert("parameters".into(), json!({"type": "object", "properties": {}}));
+                function.insert(
+                    "parameters".into(),
+                    json!({"type": "object", "properties": {}}),
+                );
             }
         }
-        if function.get("strict").is_some_and(|strict| !strict.is_boolean()) {
+        if function
+            .get("strict")
+            .is_some_and(|strict| !strict.is_boolean())
+        {
             function.remove("strict");
         }
         tool.retain(|key, _| matches!(key.as_str(), "type" | "function"));
@@ -1886,7 +2069,9 @@ fn opencode_go_normalize_tools(object: &mut serde_json::Map<String, Value>) {
 /// Normalise `tool_choice` to the nested Chat shape and drop values the Go tier
 /// rejects. A Responses-style flat choice is lifted, not forwarded verbatim.
 fn opencode_go_normalize_tool_choice(object: &mut serde_json::Map<String, Value>) {
-    let Some(choice) = object.get("tool_choice").cloned() else { return };
+    let Some(choice) = object.get("tool_choice").cloned() else {
+        return;
+    };
     let normalized = match choice {
         Value::String(choice) if matches!(choice.as_str(), "none" | "auto" | "required") => {
             Some(Value::String(choice))
@@ -1914,7 +2099,9 @@ fn sanitize_opencode_go_request(body: &mut Value, provider: &str, wire_format: P
     if provider != "opencode-go" || wire_format != ProvFormat::OpenAI {
         return;
     }
-    let Some(object) = body.as_object_mut() else { return };
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
     // DSH and other modern clients send the cross-provider reasoning object.
     // OpenCode Go's Chat Completions schema rejects that key; its native
     // DeepSeek-compatible field is the flat reasoning_effort string.
@@ -1995,14 +2182,18 @@ fn sanitize_opencode_go_request(body: &mut Value, provider: &str, wire_format: P
     {
         object.remove("logit_bias");
     }
-    if !matches!(object.get("seed"), Some(Value::Number(number)) if number.is_i64() || number.is_u64()) {
+    if !matches!(object.get("seed"), Some(Value::Number(number)) if number.is_i64() || number.is_u64())
+    {
         object.remove("seed");
     }
     if object.get("user").is_some_and(|user| !user.is_string()) {
         object.remove("user");
     }
     // Chat only defines `include_usage` here, and only as a boolean.
-    if let Some(options) = object.get_mut("stream_options").and_then(Value::as_object_mut) {
+    if let Some(options) = object
+        .get_mut("stream_options")
+        .and_then(Value::as_object_mut)
+    {
         options.retain(|key, value| key == "include_usage" && value.is_boolean());
         if options.is_empty() {
             object.remove("stream_options");
@@ -2091,13 +2282,18 @@ fn sanitize_opencode_go_request(body: &mut Value, provider: &str, wire_format: P
     messages.retain_mut(|message| {
         let index = message_index;
         message_index += 1;
-        let Some(message) = message.as_object_mut() else { return false };
+        let Some(message) = message.as_object_mut() else {
+            return false;
+        };
         let role = message
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if !matches!(role.as_str(), "system" | "user" | "assistant" | "tool" | "developer") {
+        if !matches!(
+            role.as_str(),
+            "system" | "user" | "assistant" | "tool" | "developer"
+        ) {
             return false;
         }
         let fields = opencode_go_message_fields(&role);
@@ -2145,9 +2341,7 @@ fn sanitize_opencode_go_request(body: &mut Value, provider: &str, wire_format: P
                 pending_call_ids.clear();
                 if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
                     pending_call_ids.extend(calls.iter().filter_map(|call| {
-                        call.get("id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
+                        call.get("id").and_then(Value::as_str).map(str::to_string)
                     }));
                 }
             }
@@ -2201,7 +2395,6 @@ fn sanitize_opencode_go_request(body: &mut Value, provider: &str, wire_format: P
     });
 }
 
-
 /// Normalise `role: "tool"` content for **every** OpenAI-format upstream.
 ///
 /// The Chat Completions schema defines tool content as a string, but clients
@@ -2221,12 +2414,16 @@ fn normalize_tool_content(body: &mut Value, wire_format: ProvFormat) {
     if wire_format != ProvFormat::OpenAI {
         return;
     }
-    let Some(object) = body.as_object_mut() else { return };
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
     let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
     for message in messages {
-        let Some(msg) = message.as_object_mut() else { continue };
+        let Some(msg) = message.as_object_mut() else {
+            continue;
+        };
         if msg.get("role").and_then(Value::as_str) != Some("tool") {
             continue;
         }
@@ -2247,7 +2444,9 @@ fn normalize_tool_content(body: &mut Value, wire_format: ProvFormat) {
 }
 
 fn is_assistant_tool_call_block(part: &Value) -> bool {
-    let Some(ty) = part.get("type").and_then(Value::as_str) else { return false };
+    let Some(ty) = part.get("type").and_then(Value::as_str) else {
+        return false;
+    };
     ty.eq_ignore_ascii_case("tool-call")
         || ty.eq_ignore_ascii_case("toolCall")
         || ty.eq_ignore_ascii_case("tool_use")
@@ -2270,11 +2469,23 @@ fn assistant_tool_call_block_to_openai(part: &Value, index: usize) -> Option<Val
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .or_else(|| part.get("call_id").and_then(Value::as_str).filter(|s| !s.is_empty()))
-        .or_else(|| part.get("tool_call_id").and_then(Value::as_str).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            part.get("call_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            part.get("tool_call_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| {
             part.get("function")
-                .and_then(|f| f.get("id").or_else(|| f.get("call_id")).or_else(|| f.get("tool_call_id")))
+                .and_then(|f| {
+                    f.get("id")
+                        .or_else(|| f.get("call_id"))
+                        .or_else(|| f.get("tool_call_id"))
+                })
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         })
@@ -2315,14 +2526,18 @@ fn is_openai_chat_text_part(part: &Value) -> bool {
             (ty.eq_ignore_ascii_case("text")
                 || ty.eq_ignore_ascii_case("output_text")
                 || ty.eq_ignore_ascii_case("input_text"))
-                && o.get("text").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())
+                && o.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.trim().is_empty())
         }
         _ => false,
     }
 }
 
 fn assistant_content_has_text(content: &[Value]) -> bool {
-    content.iter().any(|part| !is_assistant_tool_call_block(part) && is_openai_chat_text_part(part))
+    content
+        .iter()
+        .any(|part| !is_assistant_tool_call_block(part) && is_openai_chat_text_part(part))
 }
 
 /// Normalize assistant tool-call blocks embedded in `content` for OpenAI Chat.
@@ -2337,18 +2552,26 @@ fn normalize_assistant_tool_calls_for_chat(body: &mut Value, wire_format: ProvFo
     if wire_format != ProvFormat::OpenAI {
         return;
     }
-    let Some(object) = body.as_object_mut() else { return };
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
     let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
     for message in messages {
-        let Some(msg) = message.as_object_mut() else { continue };
+        let Some(msg) = message.as_object_mut() else {
+            continue;
+        };
         let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
         if !role.eq_ignore_ascii_case("assistant") {
             continue;
         }
-        let Some(content) = msg.get("content").cloned() else { continue };
-        let Value::Array(parts) = content else { continue };
+        let Some(content) = msg.get("content").cloned() else {
+            continue;
+        };
+        let Value::Array(parts) = content else {
+            continue;
+        };
         if !parts.iter().any(is_assistant_tool_call_block) {
             continue;
         }
@@ -2447,7 +2670,9 @@ fn strip_stateful_history(body: &mut Value, provider: &str, wire_format: ProvFor
         return;
     };
     for (index, message) in messages.iter_mut().enumerate() {
-        let Some(object) = message.as_object_mut() else { continue };
+        let Some(object) = message.as_object_mut() else {
+            continue;
+        };
         for field in ["reasoning_details", "provider_metadata"] {
             if object.remove(field).is_some() {
                 tracing::debug!(
@@ -2466,7 +2691,9 @@ fn sanitize_non_stream_options(body: &mut Value, wire_format: ProvFormat) {
     if wire_format != ProvFormat::OpenAI {
         return;
     }
-    let Some(object) = body.as_object_mut() else { return };
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
     if object.get("stream").and_then(Value::as_bool) != Some(true) {
         object.remove("stream_options");
     }
@@ -2477,14 +2704,22 @@ fn sanitize_developer_role(body: &mut Value, provider: &str, wire_format: ProvFo
         return;
     }
     let provider_id = provider.trim().to_ascii_lowercase();
-    let preserves_developer = matches!(provider_id.as_str(), "openai" | "azure" | "azure-openai" | "github")
-        || provider_id.contains("openai");
+    let preserves_developer = matches!(
+        provider_id.as_str(),
+        "openai" | "azure" | "azure-openai" | "github"
+    ) || provider_id.contains("openai");
     if preserves_developer {
         return;
     }
-    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else { return };
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
     for message in messages {
-        if message.get("role").and_then(Value::as_str).is_some_and(|role| role.eq_ignore_ascii_case("developer")) {
+        if message
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|role| role.eq_ignore_ascii_case("developer"))
+        {
             message["role"] = json!("system");
         }
     }
@@ -2503,14 +2738,46 @@ async fn try_candidate(
     let want_stream = req.stream;
     let upstream_stream = want_stream || wire_entry.force_stream;
 
-    let mut upstream_body = translate_request_body(req.inbound_format, wire_format, &req.body, cand.model.clone(), upstream_stream);
+    let mut upstream_body = translate_request_body(
+        req.inbound_format,
+        wire_format,
+        &req.body,
+        cand.model.clone(),
+        upstream_stream,
+        wire_entry.requires_plain_string_content,
+    );
     // Never ask an upstream for more output than it advertises. The client cap
     // is already clamped this way inside the window-fit test, so clamping here
     // keeps the dispatched request consistent with the fit decision.
-    clamp_output_tokens(
+    //
+    // Ceiling = min(model cap, provider cap, endpoint rule) — the same three
+    // layers upstream applies (PROVIDER_MAX_TOKENS in
+    // normalizeUpstreamRequestParams, then enforceOutputTokenBudget last).
+    let model_cap = state
+        .capabilities_for_model(&cand.provider, &cand.model)
+        .max_output_tokens;
+    let ceiling = [
+        Some(model_cap),
+        crate::translate::helpers::provider_max_tokens(&cand.provider),
+        crate::translate::helpers::endpoint_max_output_cap(&cand.provider, &cand.model),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|c| *c > 0)
+    .min();
+    clamp_output_tokens(&mut upstream_body, ceiling.unwrap_or(model_cap));
+    // outputTokenBudget.ts:21-27 — drop non-positive caps and floor fractions
+    // that the integer clamp above leaves untouched (e.g. `max_tokens: 1.9`).
+    let coerced = crate::translate::helpers::coerce_output_tokens(
         &mut upstream_body,
-        state.capabilities_for_model(&cand.provider, &cand.model).max_output_tokens,
+        ceiling.unwrap_or(model_cap),
     );
+    if !coerced.is_empty() {
+        tracing::info!(
+            "adjusted invalid or oversized output token fields ({})",
+            coerced.join(", ")
+        );
+    }
     normalize_tool_content(&mut upstream_body, wire_format);
     normalize_assistant_tool_calls_for_chat(&mut upstream_body, wire_format);
     strip_stateful_history(&mut upstream_body, &cand.provider, wire_format);
@@ -2605,8 +2872,18 @@ async fn try_candidate(
             // Temporary probe for long-session 400s: what size did the gateway
             // think this request was when the upstream refused it?
             let body_bytes = serde_json::to_vec(&req.body).map(|b| b.len()).unwrap_or(0);
-            let msg_count = req.body.get("messages").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0);
-            let tool_count = req.body.get("tools").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0);
+            let msg_count = req
+                .body
+                .get("messages")
+                .and_then(|m| m.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let tool_count = req
+                .body
+                .get("tools")
+                .and_then(|m| m.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
             tracing::warn!(
                 provider = %cand.provider, model = %cand.model,
                 body_bytes, messages = msg_count, tools = tool_count,
@@ -2624,7 +2901,9 @@ async fn try_candidate(
         // instead of shrinking the conversation and retrying.
         if is_context_length_refusal(status, &text) {
             let estimate = conservative_prompt_tokens(&req.body);
-            let window = state.capabilities_for_model(&cand.provider, &cand.model).context_window;
+            let window = state
+                .capabilities_for_model(&cand.provider, &cand.model)
+                .context_window;
             return TryResult::Next(ApiError::context_window_exceeded(
                 estimate,
                 window,
@@ -2684,7 +2963,25 @@ async fn try_candidate(
     if is_sse {
         if want_stream {
             TryResult::Responded(
-                stream_response_pump(state, resp, req.inbound_format, wire_format, cand.model.clone(), cand.provider.clone(), req.model_str.clone(), cand.combo.clone(), account_label.clone(), crate::compression::estimate_body_tokens(&req.body).max(0) as u64, ctx.started, ctx.tokens_saved, ctx.compressed, req.endpoint.clone(), req.reasoning_effort.clone(), req.client_ip.clone(), req.requester.clone()),
+                stream_response_pump(
+                    state,
+                    resp,
+                    req.inbound_format,
+                    wire_format,
+                    cand.model.clone(),
+                    cand.provider.clone(),
+                    req.model_str.clone(),
+                    cand.combo.clone(),
+                    account_label.clone(),
+                    crate::compression::estimate_body_tokens(&req.body).max(0) as u64,
+                    ctx.started,
+                    ctx.tokens_saved,
+                    ctx.compressed,
+                    req.endpoint.clone(),
+                    req.reasoning_effort.clone(),
+                    req.client_ip.clone(),
+                    req.requester.clone(),
+                ),
                 None,
             )
         } else {
@@ -2699,17 +2996,29 @@ async fn try_candidate(
                             provider = %cand.provider, model = %cand.model,
                             "upstream stream folded to empty content; falling back"
                         );
-                        return TryResult::Next(ApiError::new(502, "upstream returned empty content"));
+                        return TryResult::Next(ApiError::new(
+                            502,
+                            "upstream returned empty content",
+                        ));
                     }
                     let mut u = crate::state::usage_from_value(&full);
                     if u.is_zero() {
                         u = synthesized_usage(&req.body, &reply_text_of(&full));
                         tracing::warn!(
-                            prompt = u.prompt, completion = u.completion,
+                            prompt = u.prompt,
+                            completion = u.completion,
                             "upstream reported no usage on a folded stream; reporting an estimate"
                         );
                     }
-                    TryResult::Responded(json_response(translate_json_response(wire_format, req.inbound_format, &full, &cand.model)), Some(u))
+                    TryResult::Responded(
+                        json_response(translate_json_response(
+                            wire_format,
+                            req.inbound_format,
+                            &full,
+                            &cand.model,
+                        )),
+                        Some(u),
+                    )
                 }
                 Err(e) => TryResult::Next(e),
             }
@@ -2717,7 +3026,9 @@ async fn try_candidate(
     } else {
         let text = match resp.text().await {
             Ok(t) => t,
-            Err(e) => return TryResult::Next(ApiError::new(502, format!("upstream read error: {e}"))),
+            Err(e) => {
+                return TryResult::Next(ApiError::new(502, format!("upstream read error: {e}")))
+            }
         };
         let upstream_json: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
@@ -2757,7 +3068,12 @@ async fn try_candidate(
             }
         } else {
             {
-                let mut reply = translate_json_response(wire_format, req.inbound_format, &upstream_json, &cand.model);
+                let mut reply = translate_json_response(
+                    wire_format,
+                    req.inbound_format,
+                    &upstream_json,
+                    &cand.model,
+                );
                 let mut u = crate::state::usage_from_value(&upstream_json);
                 if u.is_zero() {
                     u = synthesized_usage(&req.body, &reply_text_of(&upstream_json));
@@ -2841,7 +3157,9 @@ fn value_has_output(value: &Value) -> bool {
     if let Some(choices) = value.get("choices").and_then(|c| c.as_array()) {
         for choice in choices {
             for holder in [choice.get("message"), choice.get("delta"), Some(choice)] {
-                let Some(obj) = holder.and_then(|h| h.as_object()) else { continue };
+                let Some(obj) = holder.and_then(|h| h.as_object()) else {
+                    continue;
+                };
                 for key in ["content", "tool_calls", "text"] {
                     match obj.get(key) {
                         Some(Value::String(v)) if !v.is_empty() => return true,
@@ -2857,13 +3175,21 @@ fn value_has_output(value: &Value) -> bool {
         for block in blocks {
             match block.get("type").and_then(|t| t.as_str()) {
                 Some("text") => {
-                    if block.get("text").and_then(|t| t.as_str()).is_some_and(|t| !t.is_empty()) {
+                    if block
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| !t.is_empty())
+                    {
                         return true;
                     }
                 }
                 Some("tool_use") => return true,
                 _ => {
-                    if block.get("text").and_then(|t| t.as_str()).is_some_and(|t| !t.is_empty()) {
+                    if block
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| !t.is_empty())
+                    {
                         return true;
                     }
                 }
@@ -2878,13 +3204,18 @@ fn value_has_output(value: &Value) -> bool {
                 .and_then(|c| c.as_array())
                 .is_some_and(|blocks| {
                     blocks.iter().any(|b| {
-                        b.get("text").and_then(|t| t.as_str()).is_some_and(|t| !t.is_empty())
+                        b.get("text")
+                            .and_then(|t| t.as_str())
+                            .is_some_and(|t| !t.is_empty())
                     })
                 })
             {
                 return true;
             }
-            if matches!(item.get("type").and_then(|t| t.as_str()), Some("function_call")) {
+            if matches!(
+                item.get("type").and_then(|t| t.as_str()),
+                Some("function_call")
+            ) {
                 return true;
             }
         }
@@ -2968,7 +3299,9 @@ fn reply_text_of(value: &Value) -> String {
             append_reply_text(&mut out, choice.get("text"));
             append_reply_text(&mut out, choice.get("content"));
             for holder in [choice.get("message"), choice.get("delta")] {
-                let Some(obj) = holder.and_then(|h| h.as_object()) else { continue };
+                let Some(obj) = holder.and_then(|h| h.as_object()) else {
+                    continue;
+                };
                 append_reply_text(&mut out, obj.get("content"));
                 append_reply_text(&mut out, obj.get("reasoning_content"));
                 if let Some(tcs) = obj.get("tool_calls").and_then(|t| t.as_array()) {
@@ -3016,7 +3349,11 @@ fn upstream_content_is_empty(value: &Value) -> bool {
         {
             return false;
         }
-        if let Some(text) = arr.first().and_then(|c| c.get("text")).and_then(|t| t.as_str()) {
+        if let Some(text) = arr
+            .first()
+            .and_then(|c| c.get("text"))
+            .and_then(|t| t.as_str())
+        {
             return text.is_empty();
         }
     }
@@ -3052,7 +3389,10 @@ pub fn completions_request_to_chat(body: &Value) -> Value {
 /// Project an openai chat.completion JSON onto the legacy completion shape.
 pub fn chat_completion_to_completions(chat: &Value) -> Value {
     let choice = chat.pointer("/choices/0").cloned().unwrap_or(json!({}));
-    let text = choice.pointer("/message/content").and_then(|t| t.as_str()).unwrap_or("");
+    let text = choice
+        .pointer("/message/content")
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
     json!({
         "id": chat.get("id").cloned().unwrap_or(json!("cmpl-omniroute")),
         "object": "text_completion",
@@ -3069,7 +3409,10 @@ pub fn chat_chunk_to_completions(chunk: &Value) -> Value {
         .pointer("/choices/0/delta/content")
         .cloned()
         .unwrap_or(json!(""));
-    let finish = chunk.pointer("/choices/0/finish_reason").cloned().unwrap_or(Value::Null);
+    let finish = chunk
+        .pointer("/choices/0/finish_reason")
+        .cloned()
+        .unwrap_or(Value::Null);
     let mut out = json!({
         "id": chunk.get("id").cloned().unwrap_or(json!("cmpl-omniroute")),
         "object": "text_completion",
@@ -3102,7 +3445,9 @@ impl UpstreamSource {
         match format {
             ProvFormat::Claude => UpstreamSource::Claude(ClaudeToOpenaiStream::new()),
             ProvFormat::Gemini => UpstreamSource::Gemini(GeminiStreamState::default(), model, 0),
-            ProvFormat::OpenAIResponses => UpstreamSource::Responses(ResponsesToOpenaiStream::default()),
+            ProvFormat::OpenAIResponses => {
+                UpstreamSource::Responses(ResponsesToOpenaiStream::default())
+            }
             _ => UpstreamSource::Openai,
         }
     }
@@ -3113,7 +3458,10 @@ impl UpstreamSource {
                 if ev.data.trim() == DONE_MARKER {
                     Vec::new()
                 } else {
-                    serde_json::from_str::<Value>(&ev.data).ok().into_iter().collect()
+                    serde_json::from_str::<Value>(&ev.data)
+                        .ok()
+                        .into_iter()
+                        .collect()
                 }
             }
             UpstreamSource::Claude(inner) => inner.translate(ev),
@@ -3140,7 +3488,9 @@ impl InboundSink {
     fn new(inbound: Format, response_id: &str) -> Self {
         match inbound {
             Format::Claude => InboundSink::Claude(OpenaiToClaudeStream::new()),
-            Format::OpenAIResponses => InboundSink::Responses(ResponsesStreamState::default(), response_id.to_string()),
+            Format::OpenAIResponses => {
+                InboundSink::Responses(ResponsesStreamState::default(), response_id.to_string())
+            }
             Format::Completions => InboundSink::Completions,
             _ => InboundSink::Openai,
         }
@@ -3159,7 +3509,9 @@ impl InboundSink {
                 .into_iter()
                 .map(|v| frame_event(v["type"].as_str().unwrap_or("event"), &v.to_string()))
                 .collect(),
-            InboundSink::Completions => vec![frame_data(&chat_chunk_to_completions(chunk).to_string())],
+            InboundSink::Completions => {
+                vec![frame_data(&chat_chunk_to_completions(chunk).to_string())]
+            }
         }
     }
 
@@ -3392,7 +3744,8 @@ fn stream_response_pump(
         if usage.prompt == 0 && usage.completion == 0 {
             usage = crate::state::TokenUsage {
                 prompt: prompt_estimate,
-                completion: crate::compression::estimate::estimate_tokens(&reply_text).max(0) as u64,
+                completion: crate::compression::estimate::estimate_tokens(&reply_text).max(0)
+                    as u64,
             };
             tracing::warn!(
                 model = %request_model, provider = %provider, stream = true,
@@ -3453,7 +3806,9 @@ fn stream_response_pump(
         .header("cache-control", "no-cache")
         .header("connection", "keep-alive")
         .header("x-accel-buffering", "no")
-        .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
+        .body(Body::from_stream(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
         .unwrap()
 }
 
@@ -3513,19 +3868,32 @@ pub struct CompletionAccumulator {
 impl CompletionAccumulator {
     pub fn fold(&mut self, chunk: &Value) {
         if self.id.is_empty() {
-            self.id = chunk.get("id").and_then(|i| i.as_str()).unwrap_or("chatcmpl-omniroute").to_string();
+            self.id = chunk
+                .get("id")
+                .and_then(|i| i.as_str())
+                .unwrap_or("chatcmpl-omniroute")
+                .to_string();
             self.created = chunk.get("created").and_then(|c| c.as_i64()).unwrap_or(0);
-            self.model = chunk.get("model").and_then(|m| m.as_str()).unwrap_or("unknown").to_string();
+            self.model = chunk
+                .get("model")
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown")
+                .to_string();
         }
         if let Some(u) = chunk.get("usage") {
             if u.is_object() && !u.as_object().map(|m| m.is_empty()).unwrap_or(false) {
                 self.usage = Some(u.clone());
             }
         }
-        let Some(choice) = chunk.pointer("/choices/0") else { return };
+        let Some(choice) = chunk.pointer("/choices/0") else {
+            return;
+        };
         let delta = choice.get("delta").cloned().unwrap_or(json!({}));
         if self.role.is_none() {
-            self.role = delta.get("role").and_then(|r| r.as_str()).map(str::to_string);
+            self.role = delta
+                .get("role")
+                .and_then(|r| r.as_str())
+                .map(str::to_string);
         }
         if let Some(c) = delta.get("content").and_then(|c| c.as_str()) {
             self.content.push_str(c);
@@ -3543,7 +3911,10 @@ impl CompletionAccumulator {
                 let idx = tc.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
                 let entry = self.tool_calls.entry(idx).or_insert_with(|| {
                     (
-                        tc.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string(),
+                        tc.get("id")
+                            .and_then(|i| i.as_str())
+                            .unwrap_or("")
+                            .to_string(),
                         String::new(),
                         String::new(),
                     )
@@ -3640,8 +4011,14 @@ mod tests {
         assert_eq!(combo::candidate_output_tokens(4_096, 8_000), 4_096);
         // Unknown ceiling (0) keeps the client's request.
         assert_eq!(combo::candidate_output_tokens(384_000, 0), 384_000);
-        assert_eq!(combo::candidate_required_context_tokens(10_000, 384_000, 8_000), 18_000);
-        assert_eq!(combo::candidate_required_context_tokens(10_000, 384_000, 0), 394_000);
+        assert_eq!(
+            combo::candidate_required_context_tokens(10_000, 384_000, 8_000),
+            18_000
+        );
+        assert_eq!(
+            combo::candidate_required_context_tokens(10_000, 384_000, 0),
+            394_000
+        );
     }
 
     #[test]
@@ -3663,13 +4040,17 @@ mod tests {
     #[test]
     fn request_output_tokens_reads_every_wire_spelling() {
         assert_eq!(request_output_tokens(&json!({"max_tokens": 12})), 12);
-        assert_eq!(request_output_tokens(&json!({"max_completion_tokens": 34})), 34);
+        assert_eq!(
+            request_output_tokens(&json!({"max_completion_tokens": 34})),
+            34
+        );
         assert_eq!(request_output_tokens(&json!({"max_output_tokens": 56})), 56);
         assert_eq!(request_output_tokens(&json!({"messages": []})), 0);
     }
 
     #[test]
-    fn accumulator_folds_stream() {        let mut acc = CompletionAccumulator::default();
+    fn accumulator_folds_stream() {
+        let mut acc = CompletionAccumulator::default();
         acc.fold(&json!({
             "id": "c1", "created": 9, "model": "m",
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hel"}, "finish_reason": null}]
@@ -3693,7 +4074,10 @@ mod tests {
         }));
         let out = acc.finish();
         assert_eq!(out["choices"][0]["message"]["content"], "hello");
-        assert_eq!(out["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"x\":1}");
+        assert_eq!(
+            out["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"x\":1}"
+        );
         assert_eq!(out["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(out["usage"]["prompt_tokens"], 4);
         assert_eq!(out["id"], "c1");
@@ -3716,7 +4100,14 @@ mod tests {
     #[test]
     fn request_translation_openai_to_claude_sets_stream() {
         let body = json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 12});
-        let out = translate_request_body(Format::OpenAI, ProvFormat::Claude, &body, "claude-x".into(), true);
+        let out = translate_request_body(
+            Format::OpenAI,
+            ProvFormat::Claude,
+            &body,
+            "claude-x".into(),
+            true,
+            false,
+        );
         assert_eq!(out["stream"], true);
         assert_eq!(out["max_tokens"], 12);
         assert_eq!(out["model"], "claude-x");
@@ -3726,7 +4117,14 @@ mod tests {
     #[test]
     fn request_translation_openai_to_gemini() {
         let body = json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]});
-        let out = translate_request_body(Format::OpenAI, ProvFormat::Gemini, &body, "gemini-2.5-flash".into(), false);
+        let out = translate_request_body(
+            Format::OpenAI,
+            ProvFormat::Gemini,
+            &body,
+            "gemini-2.5-flash".into(),
+            false,
+            false,
+        );
         assert_eq!(out["contents"][0]["parts"][0]["text"], "hi");
     }
 
@@ -4095,11 +4493,17 @@ mod tests {
         assert!(value_has_output(&top_level));
         assert!(!upstream_content_is_empty(&top_level));
         let text = reply_text_of(&top_level);
-        assert_eq!(text, "legacy reply", "the estimate sees the reply: {text:?}");
+        assert_eq!(
+            text, "legacy reply",
+            "the estimate sees the reply: {text:?}"
+        );
 
         // And the estimate is never a silent zero for either.
         for reply in [array_content, top_level] {
-            let usage = synthesized_usage(&json!({"messages": [{"role": "user", "content": "hi"}]}), &reply_text_of(&reply));
+            let usage = synthesized_usage(
+                &json!({"messages": [{"role": "user", "content": "hi"}]}),
+                &reply_text_of(&reply),
+            );
             assert!(usage.completion > 0, "zero completion on a non-empty reply");
         }
     }
@@ -4115,7 +4519,11 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "developer");
 
         let mut body = json!({"messages": [{"role": "developer", "content": "rules"}]});
-        sanitize_developer_role(&mut body, "qwen-cloud-token-plan", ProvFormat::OpenAIResponses);
+        sanitize_developer_role(
+            &mut body,
+            "qwen-cloud-token-plan",
+            ProvFormat::OpenAIResponses,
+        );
         assert_eq!(body["messages"][0]["role"], "developer");
     }
 
@@ -4144,7 +4552,6 @@ mod tests {
         assert_eq!(terminal_error(&errors, None).unwrap().status, 429);
     }
 
-
     #[test]
     fn terminal_error_prefers_the_head_lane_over_another_lanes_quota_verdict() {
         // coding-plan = [opencode-go, qwen-token-plan, …]. When the head lane
@@ -4172,8 +4579,14 @@ mod tests {
         // Same provider, both quota-class: 402/403 (out of credit) is the
         // actionable truth; a 401 would be rendered as "invalid API key".
         let lanes = vec![
-            ("qwen-cloud-token-plan".to_string(), ApiError::new(502, "boom")),
-            ("qwen-cloud-token-plan".to_string(), ApiError::new(401, "bad key")),
+            (
+                "qwen-cloud-token-plan".to_string(),
+                ApiError::new(502, "boom"),
+            ),
+            (
+                "qwen-cloud-token-plan".to_string(),
+                ApiError::new(401, "bad key"),
+            ),
             (
                 "qwen-cloud-token-plan".to_string(),
                 ApiError::new(402, "Insufficient account balance"),
@@ -4189,7 +4602,10 @@ mod tests {
         // clients as "invalid API key"; when a sibling lane reports an
         // exhausted account, "out of credit" is the actionable truth.
         let lanes = vec![
-            ("opencode-go".to_string(), ApiError::new(401, "invalid api key")),
+            (
+                "opencode-go".to_string(),
+                ApiError::new(401, "invalid api key"),
+            ),
             (
                 "qwen-cloud-token-plan".to_string(),
                 ApiError::new(402, "Insufficient account balance"),
@@ -4253,7 +4669,10 @@ mod tests {
         // The phrase is gated on 402/429/403; a 401 that merely mentions the
         // words (or a 502 relay of it) keeps its own classification.
         for status in [401, 500, 502] {
-            let lanes = vec![("opencode-go".to_string(), ApiError::new(status, "credits exhausted"))];
+            let lanes = vec![(
+                "opencode-go".to_string(),
+                ApiError::new(status, "credits exhausted"),
+            )];
             let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
             assert_ne!(
                 chosen.code, "quota_exhausted",
@@ -4365,7 +4784,10 @@ mod tests {
         let cases: Vec<Vec<(String, ApiError)>> = vec![
             vec![
                 ("opencode-go".to_string(), terminal()),
-                ("qwen-cloud-token-plan".to_string(), ApiError::new(429, "slow down")),
+                (
+                    "qwen-cloud-token-plan".to_string(),
+                    ApiError::new(429, "slow down"),
+                ),
             ],
             vec![
                 ("opencode-go".to_string(), ApiError::new(429, "slow down")),
@@ -4396,7 +4818,10 @@ mod tests {
             },
         )];
         let chosen = terminal_error_for_lanes(&neutral, None).unwrap();
-        assert_eq!(chosen.code, "quota_exhausted", "a terminal code alone is terminal");
+        assert_eq!(
+            chosen.code, "quota_exhausted",
+            "a terminal code alone is terminal"
+        );
         assert_eq!(chosen.status, 429);
         assert_eq!(chosen.etype, "rate_limit_error", "the upstream type stands");
         assert_eq!(chosen.message, "upstream refused the request");
@@ -4448,7 +4873,10 @@ mod tests {
             chosen.code, "quota_exhausted",
             "an RPM verdict is not the combo's quota verdict: {chosen:?}"
         );
-        assert_eq!(chosen.code, "credits_exhausted", "the head lane's own code stands");
+        assert_eq!(
+            chosen.code, "credits_exhausted",
+            "the head lane's own code stands"
+        );
     }
 
     #[test]
@@ -4473,7 +4901,10 @@ mod tests {
                 "opencode-go".to_string(),
                 ApiError::new(429, "billing hard limit reached"),
             ),
-            ("qwen-cloud-token-plan".to_string(), ApiError::new(429, "slow down")),
+            (
+                "qwen-cloud-token-plan".to_string(),
+                ApiError::new(429, "slow down"),
+            ),
         ];
         let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
         assert_eq!(chosen.status, 429);
@@ -4600,7 +5031,9 @@ mod tests {
         assert_eq!(chosen.status, 429, "the upstream status stands: {chosen:?}");
         assert_eq!(chosen.etype, "rate_limit_error");
         assert_eq!(chosen.code, "quota_exhausted");
-        assert!(chosen.message.contains("generate_content_free_tier_per_day"));
+        assert!(chosen
+            .message
+            .contains("generate_content_free_tier_per_day"));
     }
 
     #[test]
@@ -4628,10 +5061,16 @@ mod tests {
         // daily verdict.
         let lanes = vec![(
             "gemini".to_string(),
-            ApiError::new(429, "Quota exceeded for metric: generate_content_per day, limit: 100"),
+            ApiError::new(
+                429,
+                "Quota exceeded for metric: generate_content_per day, limit: 100",
+            ),
         )];
         let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
-        assert_eq!(chosen.code, "rate_limit_exceeded", "no namespace: {chosen:?}");
+        assert_eq!(
+            chosen.code, "rate_limit_exceeded",
+            "no namespace: {chosen:?}"
+        );
     }
 
     #[test]
@@ -4682,10 +5121,16 @@ mod tests {
         // exhaustion, so the previous rate-limit classification wins.
         let lanes = vec![(
             "gemini".to_string(),
-            ApiError::new(429, "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content"),
+            ApiError::new(
+                429,
+                "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content",
+            ),
         )];
         let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
-        assert_eq!(chosen.code, "rate_limit_exceeded", "unproven metric: {chosen:?}");
+        assert_eq!(
+            chosen.code, "rate_limit_exceeded",
+            "unproven metric: {chosen:?}"
+        );
     }
 
     #[test]
@@ -4701,11 +5146,12 @@ mod tests {
         let cases: Vec<Vec<(String, ApiError)>> = vec![
             vec![
                 ("gemini".to_string(), daily()),
-                ("qwen-cloud-token-plan".to_string(), ApiError::new(429, "rate limited")),
+                (
+                    "qwen-cloud-token-plan".to_string(),
+                    ApiError::new(429, "rate limited"),
+                ),
             ],
-            vec![
-                ("gemini-vertex".to_string(), daily()),
-            ],
+            vec![("gemini-vertex".to_string(), daily())],
             vec![
                 ("gemini".to_string(), daily()),
                 ("gemini".to_string(), ApiError::new(429, "slow down")),
@@ -4727,7 +5173,8 @@ mod tests {
         // (e.g. an unknown provider) still has to be reported, and an empty
         // set yields None so the caller can pick 502/503.
         let errors: Vec<ApiError> = Vec::new();
-        let chosen = terminal_error(&errors, Some(ApiError::new(500, "unknown provider 'x'"))).unwrap();
+        let chosen =
+            terminal_error(&errors, Some(ApiError::new(500, "unknown provider 'x'"))).unwrap();
         assert_eq!(chosen.status, 500);
         assert!(terminal_error(&errors, None).is_none());
     }
@@ -4740,10 +5187,14 @@ mod usage_synthesis_tests {
     #[test]
     fn synthesizes_from_request_and_reply() {
         let body = json!({"messages": [{"role": "user", "content": "hello there"}]});
-        let reply = json!({"choices": [{"message": {"role": "assistant", "content": "hi back to you"}}]});
+        let reply =
+            json!({"choices": [{"message": {"role": "assistant", "content": "hi back to you"}}]});
         let u = synthesized_usage(&body, &reply_text_of(&reply));
         assert!(u.prompt > 0, "prompt estimate must be non-zero");
-        assert!(u.completion > 0, "completion estimate must follow the reply text");
+        assert!(
+            u.completion > 0,
+            "completion estimate must follow the reply text"
+        );
     }
 
     #[test]
@@ -4784,7 +5235,10 @@ mod openai_tools_normalization_tests {
         assert_eq!(t["function"]["name"], "bash");
         assert_eq!(t["function"]["description"], "run a command");
         assert_eq!(t["function"]["parameters"]["type"], "object");
-        assert!(t.get("name").is_none(), "the flat fields must be moved, not copied");
+        assert!(
+            t.get("name").is_none(),
+            "the flat fields must be moved, not copied"
+        );
     }
 
     #[test]
@@ -4826,7 +5280,10 @@ mod window_fit_error_tests {
     fn an_oversized_request_reports_context_length_not_unknown_model() {
         let state = crate::state::AppState::for_tests(Vec::new(), None);
         // A fit that no candidate can hold.
-        let fit = Some(RequestFit { prompt_tokens: 10_000_000, output_tokens: 1_000_000 });
+        let fit = Some(RequestFit {
+            prompt_tokens: 10_000_000,
+            output_tokens: 1_000_000,
+        });
         let candidates = resolve_candidates_with(&state, "openai", fit);
         // The pool resolves, then the size filter empties it.
         let resolved_any = !candidates.is_empty();
@@ -4835,9 +5292,12 @@ mod window_fit_error_tests {
         for c in &candidates {
             let caps = state.capabilities_for_model(&c.provider, &c.model);
             let required = crate::router::combo::candidate_required_context_tokens(
-                10_000_000, 1_000_000, caps.max_output_tokens,
+                10_000_000,
+                1_000_000,
+                caps.max_output_tokens,
             );
-            smallest_window = Some(smallest_window.map_or(caps.context_window, |w| w.max(caps.context_window)));
+            smallest_window =
+                Some(smallest_window.map_or(caps.context_window, |w| w.max(caps.context_window)));
             smallest_required = smallest_required.max(required);
         }
         let had_viable_candidates = resolved_any;
@@ -4847,7 +5307,10 @@ mod window_fit_error_tests {
         );
         // The honest answer depends on whether the pool resolved at all.
         if had_viable_candidates {
-            assert!(smallest_required > 0, "an oversized request must carry a size");
+            assert!(
+                smallest_required > 0,
+                "an oversized request must carry a size"
+            );
         }
     }
 }
@@ -4868,7 +5331,10 @@ mod empty_answer_detection_tests {
                 "finishReason": "STOP"
             }]
         });
-        assert!(value_has_output(&body), "a Gemini text answer must count as output");
+        assert!(
+            value_has_output(&body),
+            "a Gemini text answer must count as output"
+        );
     }
 
     /// The live instance emitted 32k of these on the DPSK connection: a
@@ -4897,7 +5363,10 @@ mod empty_answer_detection_tests {
             "object": "chat.completion.chunk",
             "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
         });
-        assert!(!value_has_output(&body), "a role-only delta is not an answer");
+        assert!(
+            !value_has_output(&body),
+            "a role-only delta is not an answer"
+        );
     }
 
     /// …and the first real token is output, which is what releases the buffer.
@@ -4907,7 +5376,10 @@ mod empty_answer_detection_tests {
             "object": "chat.completion.chunk",
             "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": null}]
         });
-        assert!(value_has_output(&body), "a content delta must count as output");
+        assert!(
+            value_has_output(&body),
+            "a content delta must count as output"
+        );
     }
 
     #[test]
@@ -4918,7 +5390,10 @@ mod empty_answer_detection_tests {
         let body = json!({
             "candidates": [{"content": {"parts": [], "role": "model"}, "finishReason": "STOP"}]
         });
-        assert!(!value_has_output(&body), "a stop with no parts is an empty answer");
+        assert!(
+            !value_has_output(&body),
+            "a stop with no parts is an empty answer"
+        );
     }
 
     #[test]
@@ -4974,17 +5449,29 @@ mod context_refusal_tests {
     /// `try_candidate`).
     #[test]
     fn generic_invalid_request_is_only_a_size_signal_when_oversized() {
-        use super::{conservative_prompt_tokens, is_generic_invalid_request, request_prompt_tokens};
+        use super::{
+            conservative_prompt_tokens, is_generic_invalid_request, request_prompt_tokens,
+        };
         use serde_json::json;
-        assert!(is_generic_invalid_request(r#"{"error":{"message":"Invalid request"}}"#));
-        assert!(!is_generic_invalid_request("Invalid schema for function 'read'"));
+        assert!(is_generic_invalid_request(
+            r#"{"error":{"message":"Invalid request"}}"#
+        ));
+        assert!(!is_generic_invalid_request(
+            "Invalid schema for function 'read'"
+        ));
         // The measured DSH failure: conservative 807k + 131k output still
         // under the 1,048,576 window, raw-required 752k is not half of it
         // either way round — 752k*2 exceeds the window, so it classifies.
-        assert!(super::generic_400_is_size_refusal(938_444, 752_128, 1_048_576));
+        assert!(super::generic_400_is_size_refusal(
+            938_444, 752_128, 1_048_576
+        ));
         // A small malformed request stays a plain 400.
-        assert!(!super::generic_400_is_size_refusal(10_000, 10_000, 1_048_576));
-        assert!(!super::generic_400_is_size_refusal(10_000_000, 10_000_000, 0));
+        assert!(!super::generic_400_is_size_refusal(
+            10_000, 10_000, 1_048_576
+        ));
+        assert!(!super::generic_400_is_size_refusal(
+            10_000_000, 10_000_000, 0
+        ));
         let small = json!({"messages": [{"role": "user", "content": "hello"}]});
         assert!(conservative_prompt_tokens(&small) > request_prompt_tokens(&small));
         assert!(conservative_prompt_tokens(&small) < 1_000);
@@ -5003,7 +5490,10 @@ mod context_refusal_tests {
         for s in samples {
             assert!(!is_context_length_refusal(400, s), "misclassified: {s}");
         }
-        assert!(!is_context_length_refusal(500, "context window"), "status 5xx is not a refusal");
+        assert!(
+            !is_context_length_refusal(500, "context window"),
+            "status 5xx is not a refusal"
+        );
     }
 }
 
@@ -5032,7 +5522,10 @@ mod stream_gap_timer_tests {
             }
         }
         let elapsed = started.elapsed();
-        assert!(ticks >= 4, "the heartbeat should have fired several times, got {ticks}");
+        assert!(
+            ticks >= 4,
+            "the heartbeat should have fired several times, got {ticks}"
+        );
         assert!(
             elapsed.as_millis() >= 120,
             "the gap timer must fire at its own deadline even with keepalives; fired after {elapsed:?}"
@@ -5046,7 +5539,10 @@ mod stream_gap_timer_tests {
         let mut gap = Box::pin(tokio::time::sleep(idle));
         for i in 0..3u32 {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            assert!(!gap.is_elapsed(), "the stream died although progress was made at tick {i}");
+            assert!(
+                !gap.is_elapsed(),
+                "the stream died although progress was made at tick {i}"
+            );
             gap = Box::pin(tokio::time::sleep(idle));
         }
     }
@@ -5103,7 +5599,10 @@ mod output_clamp_tests {
         let mut body = json!({"max_tokens": 384000, "max_completion_tokens": 100});
         clamp_output_tokens(&mut body, 65536);
         assert_eq!(body["max_tokens"], 65536);
-        assert_eq!(body["max_completion_tokens"], 100, "a smaller cap is left alone");
+        assert_eq!(
+            body["max_completion_tokens"], 100,
+            "a smaller cap is left alone"
+        );
     }
 
     #[test]
@@ -5151,7 +5650,11 @@ mod nested_tools_tests {
         let mut sorted = names.clone();
         sorted.sort();
         sorted.dedup();
-        assert_eq!(sorted.len(), names.len(), "a child was lifted twice: {names:?}");
+        assert_eq!(
+            sorted.len(),
+            names.len(),
+            "a child was lifted twice: {names:?}"
+        );
     }
 
     /// A deeply nested group is lifted too.
@@ -5295,8 +5798,10 @@ mod strip_historical_reasoning_tests {
             body["messages"][0]["content"][0]["signature"], "sig_abc",
             "a signed thinking block was altered"
         );
-        assert!(body["messages"][1].get("reasoning_details").is_some(),
-            "signed reasoning_details was dropped");
+        assert!(
+            body["messages"][1].get("reasoning_details").is_some(),
+            "signed reasoning_details was dropped"
+        );
 
         // A message with no signed form keeps nothing unsigned.
         let mut unsigned = json!({"messages": [
@@ -5313,7 +5818,10 @@ mod strip_historical_reasoning_tests {
             {"role": "user", "content": "keep", "reasoning_content": "user field, not ours"}
         ]});
         strip_historical_reasoning(&mut body);
-        assert_eq!(body["messages"][0]["reasoning_content"], "user field, not ours");
+        assert_eq!(
+            body["messages"][0]["reasoning_content"],
+            "user field, not ours"
+        );
 
         let mut empty = json!({});
         strip_historical_reasoning(&mut empty);
@@ -5388,9 +5896,15 @@ mod normalize_assistant_tool_calls_for_chat_tests {
         assert_eq!(calls[0]["id"], "c1");
         assert_eq!(calls[0]["type"], "function");
         assert_eq!(calls[0]["function"]["name"], "bash");
-        assert_eq!(calls[0]["function"]["arguments"], "{\"command\":\"echo 1\"}");
+        assert_eq!(
+            calls[0]["function"]["arguments"],
+            "{\"command\":\"echo 1\"}"
+        );
         assert_eq!(calls[1]["id"], "c2");
-        assert_eq!(calls[1]["function"]["arguments"].as_str().unwrap(), "{\"command\":\"echo 2\"}");
+        assert_eq!(
+            calls[1]["function"]["arguments"].as_str().unwrap(),
+            "{\"command\":\"echo 2\"}"
+        );
         // tool message untouched
         assert_eq!(body["messages"][1]["role"], "tool");
         assert_eq!(body["messages"][1]["content"], "1");
@@ -5412,12 +5926,18 @@ mod normalize_assistant_tool_calls_for_chat_tests {
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[0]["id"], "u1");
         assert_eq!(calls[0]["function"]["name"], "read");
-        assert!(calls[0]["function"]["arguments"].as_str().unwrap().contains("\"path\""));
+        assert!(calls[0]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("\"path\""));
         assert_eq!(calls[1]["id"], "u2");
         assert_eq!(calls[1]["function"]["arguments"], "{\"x\":1}");
         assert_eq!(calls[2]["id"], "call_2");
         assert_eq!(calls[2]["function"]["name"], "grep");
-        assert!(calls[2]["function"]["arguments"].as_str().unwrap().contains("\"q\""));
+        assert!(calls[2]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("\"q\""));
     }
 
     #[test]
@@ -5512,7 +6032,10 @@ mod normalize_assistant_tool_calls_for_chat_tests {
         normalize_assistant_tool_calls_for_chat(&mut body, ProvFormat::OpenAI);
         let msg = &body["messages"][0];
         assert!(msg["content"].is_null(), "leaked tool-call content: {msg}");
-        assert!(msg.get("tool_calls").is_none(), "no valid tool_calls: {msg}");
+        assert!(
+            msg.get("tool_calls").is_none(),
+            "no valid tool_calls: {msg}"
+        );
     }
 }
 
@@ -5575,10 +6098,19 @@ mod strip_stateful_history_tests {
     #[test]
     fn other_wire_formats_keep_the_stateful_fields() {
         let original = stateful_body();
-        for wire_format in [ProvFormat::Claude, ProvFormat::OpenAIResponses, ProvFormat::Gemini] {
+        for wire_format in [
+            ProvFormat::Claude,
+            ProvFormat::OpenAIResponses,
+            ProvFormat::Gemini,
+        ] {
             let mut body = original.clone();
             strip_stateful_history(&mut body, "opencode-go", wire_format);
-            assert_eq!(body, original, "a {} target was rewritten", wire_format.as_str());
+            assert_eq!(
+                body,
+                original,
+                "a {} target was rewritten",
+                wire_format.as_str()
+            );
         }
     }
 
@@ -5629,4 +6161,3 @@ mod strip_stateful_history_tests {
         assert_eq!(body, original);
     }
 }
-

@@ -3418,6 +3418,7 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
         hidden_models: Vec::new(),
         enabled: true,
         created_at_ms: 0,
+        requires_plain_string_content: false,
     };
     omniroute_rust::server::admin::apply_connection(&state, &mut conn)
         .expect("a mock local base is a usable baseUrl");

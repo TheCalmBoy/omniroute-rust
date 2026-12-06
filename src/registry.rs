@@ -246,6 +246,13 @@ pub struct RegistryEntry {
     /// public OpenAI/Anthropic API when the operator stored no `baseUrl`
     /// (`requireCompatibleBaseUrl`, #13452).
     pub is_compatible: bool,
+    /// Parity: `RegistryEntry.requiresPlainStringContent`
+    /// (open-sse/config/providers/shared.ts:271-278). True for strict/naive
+    /// OpenAI-compatible facades that reject a single-text-part content array
+    /// (`[{ "type": "text", "text": .. }]`) and only accept the plain string.
+    /// Read by the Responses→Chat translator to scope its collapse workaround
+    /// (open-sse/translator/request/openai-responses.ts:248, 1148-1161).
+    pub requires_plain_string_content: bool,
 }
 
 fn entry(id: &str, format: Format, base_url: &str, auth_header: AuthHeader, models: &[&str]) -> RegistryEntry {
@@ -266,6 +273,7 @@ fn entry(id: &str, format: Format, base_url: &str, auth_header: AuthHeader, mode
         passthrough_models: false,
         compatible_api_type: StoredCompatApiType::None,
         is_compatible: false,
+        requires_plain_string_content: false,
     }
 }
 
@@ -1080,6 +1088,13 @@ pub fn resolve_provider_alias(token: &str) -> Option<&'static str> {
     provider_aliases().get(token).copied()
 }
 
+/// Per-connection flags a dynamic compatible entry has to remember.
+/// Default is the upstream default: nothing opted in.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DynamicFlags {
+    pub requires_plain_string_content: bool,
+}
+
 /// The live registry: static entries + dynamic compatible families built from
 /// credentials (`openai-compatible-<name>`, `anthropic-compatible-<name>`,
 /// `anthropic-compatible-cc-<name>`).
@@ -1112,6 +1127,22 @@ impl Registry {
         api_type: Option<String>,
         chat_path: Option<String>,
         models: Vec<String>,
+    ) {
+        self.register_dynamic_with(id, base_url, api_type, chat_path, models, DynamicFlags::default());
+    }
+
+    /// Same as [`Registry::register_dynamic`] but carries per-connection flags
+    /// the registry entry has to remember (today only
+    /// `requiresPlainStringContent`). The 5-arg form delegates here so every
+    /// existing call site keeps compiling and keeps the `false` default.
+    pub fn register_dynamic_with(
+        &self,
+        id: &str,
+        base_url: Option<String>,
+        api_type: Option<String>,
+        chat_path: Option<String>,
+        models: Vec<String>,
+        flags: DynamicFlags,
     ) {
         // The circuit store namespaces per-model bans and cooldowns as
         // `ban:provider|model` / `cool:provider|model`. A provider id that
@@ -1180,6 +1211,7 @@ impl Registry {
             passthrough_models: false,
             compatible_api_type: resolved_api_type,
             is_compatible: is_compatible_id(id),
+            requires_plain_string_content: flags.requires_plain_string_content,
         };
         if is_cc {
             // The Claude-Code-compatible family keeps its own default path and
@@ -1306,6 +1338,30 @@ impl Registry {
     /// self-hosted server is a statement about that server.
     pub fn is_passthrough_models(&self, provider: &str) -> bool {
         self.get(provider).is_some_and(|entry| entry.passthrough_models)
+    }
+
+    /// Parity: `requiresPlainStringContent()` (providerRegistry.ts:288-296).
+    /// Resolves an id or alias like `getRegistryEntry` does; unknown ⇒ false.
+    pub fn requires_plain_string_content(&self, provider: &str) -> bool {
+        let entry = self
+            .get(provider)
+            .or_else(|| resolve_provider_alias(provider).and_then(|id| self.get(id)));
+        entry.is_some_and(|e| e.requires_plain_string_content)
+    }
+
+    /// A connection can be PATCHed after it is registered; flipping the flag in
+    /// place is cheaper than re-registering and cannot lose the model list.
+    pub fn set_requires_plain_string_content(&self, id: &str, value: bool) {
+        let Some(old) = self.get(id) else { return };
+        if old.requires_plain_string_content == value {
+            return;
+        }
+        let mut next = (*old).clone();
+        next.requires_plain_string_content = value;
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), Arc::new(next));
     }
 
     pub fn ids(&self) -> Vec<String> {

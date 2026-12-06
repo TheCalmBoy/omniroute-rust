@@ -20,10 +20,21 @@ pub fn reasoning_budget_for_effort(effort: &str) -> i64 {
 pub fn claude_request_to_openai(body: &Value) -> Value {
     let mut out = json!({
         "model": body.get("model").cloned().unwrap_or(json!("claude")),
-        "max_tokens": body.get("max_tokens").cloned()
-            .or_else(|| body.get("max_completion_tokens").cloned())
-            .unwrap_or(json!(4096)),
     });
+    // Upstream leaves the key absent when the client sent no cap
+    // (claude-to-openai.ts:197-199); the policy only runs when one exists.
+    let requested = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .or_else(|| body.get("max_output_tokens"));
+    if requested.is_some_and(crate::translate::helpers::is_positive_cap) {
+        out["max_tokens"] = json!(crate::translate::helpers::adjust_max_tokens(
+            body,
+            crate::translate::helpers::MaxTokensOptions {
+                honor_explicit_cap: true
+            },
+        ));
+    }
     for key in ["temperature", "top_p", "stop", "user", "metadata", "stream"] {
         if let Some(v) = body.get(key) {
             if !v.is_null() {
@@ -73,8 +84,12 @@ pub fn claude_request_to_openai(body: &Value) -> Value {
             .filter_map(|t| {
                 let name = t.get("name")?.as_str()?;
                 let mut f = json!({"name": name});
-                if let Some(d) = t.get("description") { f["description"] = d.clone(); }
-                if let Some(s) = t.get("input_schema") { f["parameters"] = s.clone(); }
+                if let Some(d) = t.get("description") {
+                    f["description"] = d.clone();
+                }
+                if let Some(s) = t.get("input_schema") {
+                    f["parameters"] = s.clone();
+                }
                 Some(json!({"type": "function", "function": f}))
             })
             .collect();
@@ -217,7 +232,10 @@ fn claude_image_source_to_url(src: &Value) -> Value {
     let stype = src.get("type").and_then(|t| t.as_str()).unwrap_or("url");
     match stype {
         "base64" => {
-            let media = src.get("media_type").and_then(|m| m.as_str()).unwrap_or("image/png");
+            let media = src
+                .get("media_type")
+                .and_then(|m| m.as_str())
+                .unwrap_or("image/png");
             let data = src.get("data").and_then(|d| d.as_str()).unwrap_or("");
             json!({"url": format!("data:{media};base64,{data}")})
         }
@@ -229,17 +247,25 @@ fn claude_document_to_openai_part(block: &Value) -> Value {
     let source = block.get("source").cloned().unwrap_or(json!({}));
     match source.get("type").and_then(Value::as_str).unwrap_or("url") {
         "base64" => {
-            let media = source.get("media_type").and_then(Value::as_str).unwrap_or("application/pdf");
+            let media = source
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("application/pdf");
             let data = source.get("data").and_then(Value::as_str).unwrap_or("");
             json!({"type": "file", "file": {"filename": "document.pdf", "file_data": format!("data:{media};base64,{data}")}})
         }
-        _ => json!({"type": "file", "file": {"filename": "document.pdf", "file_url": source.get("url").cloned().unwrap_or(json!(""))}}),
+        _ => {
+            json!({"type": "file", "file": {"filename": "document.pdf", "file_url": source.get("url").cloned().unwrap_or(json!(""))}})
+        }
     }
 }
 
 fn openai_file_to_claude_block(part: &Value) -> Option<Value> {
     let file = part.get("file").unwrap_or(part);
-    let data = file.get("file_data").or_else(|| file.get("file_data_url")).and_then(Value::as_str);
+    let data = file
+        .get("file_data")
+        .or_else(|| file.get("file_data_url"))
+        .and_then(Value::as_str);
     if let Some(value) = data {
         if let Some(rest) = value.strip_prefix("data:") {
             if let Some(sep) = rest.find(";base64,") {
@@ -250,7 +276,10 @@ fn openai_file_to_claude_block(part: &Value) -> Option<Value> {
             }
         }
     }
-    let url = file.get("file_url").or_else(|| file.get("url")).and_then(Value::as_str)?;
+    let url = file
+        .get("file_url")
+        .or_else(|| file.get("url"))
+        .and_then(Value::as_str)?;
     Some(json!({"type": "document", "source": {"type": "url", "url": url}}))
 }
 
@@ -286,7 +315,11 @@ pub fn openai_response_to_claude(oai: &Value, model: &str) -> Value {
         .unwrap_or(json!({}));
     let message = choice.get("message").cloned().unwrap_or(json!({}));
     let mut blocks: Vec<Value> = Vec::new();
-    if let Some(reasoning) = message.get("reasoning_content").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+    if let Some(reasoning) = message
+        .get("reasoning_content")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+    {
         blocks.push(json!({"type": "thinking", "thinking": reasoning}));
     }
     if let Some(text) = message.get("content").and_then(|c| c.as_str()) {
@@ -319,10 +352,20 @@ pub fn openai_response_to_claude(oai: &Value, model: &str) -> Value {
     if blocks.is_empty() {
         blocks.push(json!({"type": "text", "text": ""}));
     }
-    let finish = choice.get("finish_reason").and_then(|f| f.as_str()).unwrap_or("stop");
+    let finish = choice
+        .get("finish_reason")
+        .and_then(|f| f.as_str())
+        .unwrap_or("stop");
     let usage = oai.get("usage").cloned().unwrap_or(json!({}));
-    let id = oai.get("id").and_then(|i| i.as_str()).unwrap_or("chatcmpl-omniroute");
-    let msg_id = if id.starts_with("msg_") { id.to_string() } else { format!("msg_{}", id.trim_start_matches("chatcmpl-")) };
+    let id = oai
+        .get("id")
+        .and_then(|i| i.as_str())
+        .unwrap_or("chatcmpl-omniroute");
+    let msg_id = if id.starts_with("msg_") {
+        id.to_string()
+    } else {
+        format!("msg_{}", id.trim_start_matches("chatcmpl-"))
+    };
     json!({
         "id": msg_id,
         "type": "message",
@@ -363,9 +406,18 @@ pub fn claude_stop_to_finish_reason(stop: &str) -> &'static str {
 /// Convert an OpenAI Chat Completions request body into an Anthropic Messages
 /// request body.
 pub fn openai_request_to_claude(body: &Value) -> Value {
+    // maxTokensHelper.ts:18-35 — Anthropic requires `max_tokens`, so the policy
+    // always produces one (default 64000, no tool floor when the client was
+    // explicit).
+    let max_tokens = crate::translate::helpers::adjust_max_tokens(
+        body,
+        crate::translate::helpers::MaxTokensOptions {
+            honor_explicit_cap: true,
+        },
+    );
     let mut out = json!({
         "model": body.get("model").cloned().unwrap_or(json!("claude")),
-        "max_tokens": body.get("max_tokens").cloned().unwrap_or(json!(4096)),
+        "max_tokens": max_tokens,
     });
     for key in ["temperature", "top_p", "metadata", "user"] {
         if let Some(v) = body.get(key) {
@@ -389,21 +441,56 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
     // (an effort-derived budget of 8192 against a default 4096 was a
     // guaranteed 400).
     if let Some(reasoning) = body.get("reasoning") {
-        if reasoning.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
-            let budget = reasoning.get("max_tokens").cloned()
+        if reasoning
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+        {
+            let budget = reasoning
+                .get("max_tokens")
+                .cloned()
                 .or_else(|| body.get("reasoning_budget").cloned())
-                .or_else(|| reasoning.get("effort").and_then(Value::as_str).map(|e| json!(reasoning_budget_for_effort(e))))
+                .or_else(|| {
+                    reasoning
+                        .get("effort")
+                        .and_then(Value::as_str)
+                        .map(|e| json!(reasoning_budget_for_effort(e)))
+                })
                 .or_else(|| body.get("max_completion_tokens").cloned())
                 .unwrap_or(json!(1024));
             out["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
         }
     } else if body.get("reasoning_effort").is_some() {
-        let budget = body.get("reasoning_budget").cloned().or_else(|| body.get("reasoning_effort").and_then(Value::as_str).map(|e| json!(reasoning_budget_for_effort(e)))).unwrap_or(json!(1024));
+        let budget = body
+            .get("reasoning_budget")
+            .cloned()
+            .or_else(|| {
+                body.get("reasoning_effort")
+                    .and_then(Value::as_str)
+                    .map(|e| json!(reasoning_budget_for_effort(e)))
+            })
+            .unwrap_or(json!(1024));
         out["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
     }
     // One clamp for both branches, so the invariant cannot drift between them.
-    let cap = out.get("max_tokens").and_then(Value::as_i64).unwrap_or(4096).max(1);
-    if let Some(thinking) = out.get_mut("thinking") {
+    // Source the cap from the policy result — no bare 4096.
+    let cap = out
+        .get("max_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1);
+    // thinkingBudget.ts:78-104 — if the squeezed budget leaves no room for
+    // reasoning, drop `thinking` entirely and keep the caller's cap.
+    let drop_thinking = out
+        .get("thinking")
+        .filter(|t| t.get("type").and_then(Value::as_str) == Some("enabled"))
+        .and_then(|t| t.get("budget_tokens").and_then(Value::as_i64))
+        .is_some_and(|budget| budget.min(cap) < 1024);
+    if drop_thinking {
+        if let Some(map) = out.as_object_mut() {
+            map.remove("thinking");
+        }
+    } else if let Some(thinking) = out.get_mut("thinking") {
         if thinking.get("type").and_then(Value::as_str) == Some("enabled") {
             if let Some(budget) = thinking.get("budget_tokens").and_then(Value::as_i64) {
                 thinking["budget_tokens"] = json!(budget.min(cap));
@@ -418,7 +505,9 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
             match role {
                 "system" | "developer" => {
-                    system_parts.push(flatten_content(&msg.get("content").cloned().unwrap_or(json!(""))));
+                    system_parts.push(flatten_content(
+                        &msg.get("content").cloned().unwrap_or(json!("")),
+                    ));
                 }
                 "tool" => {
                     let inner = msg.get("content").cloned().unwrap_or(json!(""));
@@ -430,7 +519,9 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                 "assistant" => {
                     let mut blocks: Vec<Value> = Vec::new();
                     match msg.get("content") {
-                        Some(Value::String(s)) if !s.is_empty() => blocks.push(json!({"type": "text", "text": s})),
+                        Some(Value::String(s)) if !s.is_empty() => {
+                            blocks.push(json!({"type": "text", "text": s}))
+                        }
                         Some(Value::Array(parts)) => {
                             for p in parts {
                                 if p.get("type").and_then(|t| t.as_str()) == Some("text") {
@@ -458,14 +549,13 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                     }
                     messages.push(json!({"role": "assistant", "content": blocks}));
                 }
-                _ => {
-                    match msg.get("content") {
-                        Some(Value::String(s)) => messages.push(json!({"role": "user", "content": s})),
-                        Some(Value::Array(parts)) => {
-                            let mut blocks: Vec<Value> = Vec::new();
-                            for p in parts {
-                                let ptype = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
-                                match ptype {
+                _ => match msg.get("content") {
+                    Some(Value::String(s)) => messages.push(json!({"role": "user", "content": s})),
+                    Some(Value::Array(parts)) => {
+                        let mut blocks: Vec<Value> = Vec::new();
+                        for p in parts {
+                            let ptype = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+                            match ptype {
                                     "text" => blocks.push(json!({"type": "text", "text": p.get("text").cloned().unwrap_or(json!(""))})),
                                     "image_url" => {
                                         let url = p.pointer("/image_url/url").and_then(|u| u.as_str()).unwrap_or("");
@@ -478,12 +568,13 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                                     }
                                      _ => blocks.push(json!({"type": "text", "text": flatten_content(p)})),
                                 }
-                            }
-                            messages.push(json!({"role": "user", "content": blocks}));
                         }
-                        other => messages.push(json!({"role": "user", "content": other.cloned().unwrap_or(json!(""))})),
+                        messages.push(json!({"role": "user", "content": blocks}));
                     }
-                }
+                    other => messages.push(
+                        json!({"role": "user", "content": other.cloned().unwrap_or(json!(""))}),
+                    ),
+                },
             }
         }
     }
@@ -503,7 +594,9 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                 let f = t.get("function").unwrap_or(t);
                 let name = f.get("name")?.as_str()?;
                 let mut c = json!({"name": name});
-                if let Some(d) = f.get("description") { c["description"] = d.clone(); }
+                if let Some(d) = f.get("description") {
+                    c["description"] = d.clone();
+                }
                 if let Some(p) = f.get("parameters").or_else(|| f.get("input_schema")) {
                     c["input_schema"] = p.clone();
                 }
@@ -543,8 +636,18 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
     if let Some(blocks) = cl.get("content").and_then(|c| c.as_array()) {
         for b in blocks {
             match b.get("type").and_then(|t| t.as_str()) {
-                Some("text") => text_parts.push(b.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string()),
-                Some("thinking") => reasoning_parts.push(b.get("thinking").and_then(|t| t.as_str()).unwrap_or("").to_string()),
+                Some("text") => text_parts.push(
+                    b.get("text")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+                Some("thinking") => reasoning_parts.push(
+                    b.get("thinking")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                ),
                 Some("tool_use") => {
                     tool_calls.push(json!({
                         "id": b.get("id").cloned().unwrap_or(json!("call_0")),
@@ -569,10 +672,20 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
     if !reasoning_parts.is_empty() {
         message["reasoning_content"] = json!(reasoning_parts.join(""));
     }
-    let stop = cl.get("stop_reason").and_then(|s| s.as_str()).unwrap_or("end_turn");
+    let stop = cl
+        .get("stop_reason")
+        .and_then(|s| s.as_str())
+        .unwrap_or("end_turn");
     let usage = cl.get("usage").cloned().unwrap_or(json!({}));
-    let id = cl.get("id").and_then(|i| i.as_str()).unwrap_or("msg_omniroute");
-    let cid = if id.starts_with("chatcmpl-") { id.to_string() } else { format!("chatcmpl-{}", id.trim_start_matches("msg_")) };
+    let id = cl
+        .get("id")
+        .and_then(|i| i.as_str())
+        .unwrap_or("msg_omniroute");
+    let cid = if id.starts_with("chatcmpl-") {
+        id.to_string()
+    } else {
+        format!("chatcmpl-{}", id.trim_start_matches("msg_"))
+    };
     json!({
         "id": cid,
         "object": "chat.completion",
@@ -765,7 +878,10 @@ mod tests {
         });
         let cl = openai_request_to_claude(&oai);
         assert_eq!(cl["messages"][0]["content"][1]["type"], "document");
-        assert_eq!(cl["messages"][0]["content"][1]["source"]["media_type"], "application/pdf");
+        assert_eq!(
+            cl["messages"][0]["content"][1]["source"]["media_type"],
+            "application/pdf"
+        );
 
         let back = claude_request_to_openai(&json!({
             "model": "claude-sonnet-4-5",
@@ -775,12 +891,19 @@ mod tests {
             }]}]
         }));
         assert_eq!(back["messages"][0]["content"][0]["type"], "file");
-        assert_eq!(back["messages"][0]["content"][0]["file"]["filename"], "document.pdf");
+        assert_eq!(
+            back["messages"][0]["content"][0]["file"]["filename"],
+            "document.pdf"
+        );
     }
 
     #[test]
     fn stop_reason_roundtrip() {
-        for (finish, stop) in [("stop", "end_turn"), ("length", "max_tokens"), ("tool_calls", "tool_use")] {
+        for (finish, stop) in [
+            ("stop", "end_turn"),
+            ("length", "max_tokens"),
+            ("tool_calls", "tool_use"),
+        ] {
             assert_eq!(finish_reason_to_claude_stop(finish), stop);
             assert_eq!(claude_stop_to_finish_reason(stop), finish);
         }
@@ -856,11 +979,18 @@ mod claude_lane_fidelity_tests {
         let out = openai_request_to_claude(&body);
         let names: Vec<&str> = out["tools"]
             .as_array()
-            .map(|a| a.iter().filter_map(|t| t.get("name").and_then(|n| n.as_str())).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+                    .collect()
+            })
             .unwrap_or_default();
         println!("claude tools: {names:?}");
         assert!(names.contains(&"top_level"));
-        assert!(names.contains(&"run_sql"), "the custom tool was dropped: {names:?}");
+        assert!(
+            names.contains(&"run_sql"),
+            "the custom tool was dropped: {names:?}"
+        );
     }
 
     /// N5a: `tool_choice: "none"` must reach the upstream as "none" — dropping

@@ -9,14 +9,28 @@ pub fn chat_request_to_responses(chat: &Value) -> Value {
     let mut out = json!({
         "model": chat.get("model").cloned().unwrap_or(json!("gpt-5")),
     });
-    for key in ["temperature", "top_p", "user", "stream", "metadata", "tool_choice", "parallel_tool_calls"] {
+    for key in [
+        "temperature",
+        "top_p",
+        "user",
+        "stream",
+        "metadata",
+        "tool_choice",
+        "parallel_tool_calls",
+    ] {
         if let Some(v) = chat.get(key) {
             if !v.is_null() {
                 out[key] = v.clone();
             }
         }
     }
-    if let Some(mt) = chat.get("max_tokens") {
+    // F6: Priority max_output_tokens > max_completion_tokens > max_tokens
+    // (toResponses.ts:585-590).
+    if let Some(mt) = chat
+        .get("max_output_tokens")
+        .or_else(|| chat.get("max_completion_tokens"))
+        .or_else(|| chat.get("max_tokens"))
+    {
         out["max_output_tokens"] = mt.clone();
     }
     // Chat tools use the nested {"type":"function","function":{...}} shape while
@@ -67,7 +81,9 @@ pub fn chat_request_to_responses(chat: &Value) -> Value {
         for msg in arr {
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
             match role {
-                "system" | "developer" => instructions.push(crate::translate::openai_claude::flatten_content(&msg["content"])),
+                "system" | "developer" => instructions.push(
+                    crate::translate::openai_claude::flatten_content(&msg["content"]),
+                ),
                 "tool" => items.push(json!({
                     "type": "function_call_output",
                     "call_id": msg.get("tool_call_id").cloned().unwrap_or(json!("")),
@@ -140,18 +156,43 @@ pub fn chat_request_to_responses(chat: &Value) -> Value {
 }
 
 /// Convert an OpenAI Responses request body into a Chat Completions body.
+///
+/// Legacy 1-arg form: no provider hint ⇒ upstream's default shape (the
+/// standard `[{ "type": "text", "text": .. }]` array survives untouched).
 pub fn responses_request_to_chat(body: &Value) -> Value {
+    responses_request_to_chat_for(body, false)
+}
+
+/// Same as [`responses_request_to_chat`] but scoped to a provider that
+/// declared `requiresPlainStringContent` (open-sse/config/providers/
+/// shared.ts:271-278). Only then does a lone text part collapse to a plain
+/// string (openai-responses.ts:248, 1148-1161).
+pub fn responses_request_to_chat_for(body: &Value, plain_string_content: bool) -> Value {
     let mut out = json!({
         "model": body.get("model").cloned().unwrap_or(json!("gpt-5")),
     });
-    for key in ["temperature", "top_p", "user", "stream", "tools", "metadata", "tool_choice", "parallel_tool_calls"] {
+    for key in [
+        "temperature",
+        "top_p",
+        "user",
+        "stream",
+        "tools",
+        "metadata",
+        "tool_choice",
+        "parallel_tool_calls",
+    ] {
         if let Some(v) = body.get(key) {
             if !v.is_null() {
                 out[key] = v.clone();
             }
         }
     }
-    if let Some(mot) = body.get("max_output_tokens") {
+    // F7: same precedence on the way back (toResponses.ts:585-590).
+    if let Some(mot) = body
+        .get("max_output_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .or_else(|| body.get("max_tokens"))
+    {
         out["max_tokens"] = mot.clone();
     }
     if let Some(reasoning) = body.get("reasoning") {
@@ -165,10 +206,16 @@ pub fn responses_request_to_chat(body: &Value) -> Value {
         let chat_tools: Vec<Value> = tools
             .iter()
             .map(|t| {
-                if t.get("type").and_then(|x| x.as_str()) == Some("function") && t.get("function").is_none() {
+                if t.get("type").and_then(|x| x.as_str()) == Some("function")
+                    && t.get("function").is_none()
+                {
                     let mut f = json!({"name": t.get("name").cloned().unwrap_or(json!(""))});
-                    if let Some(d) = t.get("description") { f["description"] = d.clone(); }
-                    if let Some(p) = t.get("parameters") { f["parameters"] = p.clone(); }
+                    if let Some(d) = t.get("description") {
+                        f["description"] = d.clone();
+                    }
+                    if let Some(p) = t.get("parameters") {
+                        f["parameters"] = p.clone();
+                    }
                     json!({"type": "function", "function": f})
                 } else {
                     t.clone()
@@ -190,7 +237,10 @@ pub fn responses_request_to_chat(body: &Value) -> Value {
         Some(Value::String(s)) => messages.push(json!({"role": "user", "content": s})),
         Some(Value::Array(items)) => {
             for item in items {
-                let itype = item.get("type").and_then(|t| t.as_str()).unwrap_or("message");
+                let itype = item
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("message");
                 match itype {
                     "message" => {
                         let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
@@ -221,7 +271,10 @@ pub fn responses_request_to_chat(body: &Value) -> Value {
                                         }
                                     })
                                     .collect();
-                                if mapped.len() == 1 && mapped[0]["type"] == "text" {
+                                if mapped.len() == 1
+                                    && mapped[0]["type"] == "text"
+                                    && plain_string_content
+                                {
                                     mapped[0]["text"].clone()
                                 } else if mapped.is_empty() {
                                     json!("")
@@ -295,7 +348,11 @@ pub fn responses_response_to_chat(body: &Value, model: &str) -> Value {
                     }
                 }
                 "function_call" => {
-                    let id = item.get("call_id").or_else(|| item.get("id")).cloned().unwrap_or(json!("call_0"));
+                    let id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .cloned()
+                        .unwrap_or(json!("call_0"));
                     tool_calls.push(json!({
                         "id": id,
                         "type": "function",
@@ -310,13 +367,27 @@ pub fn responses_response_to_chat(body: &Value, model: &str) -> Value {
         }
     }
     let mut message = json!({"role": "assistant"});
-    if !text.is_empty() { message["content"] = json!(text); }
-    if !reasoning.is_empty() { message["reasoning_content"] = json!(reasoning); }
-    if !tool_calls.is_empty() { message["tool_calls"] = Value::Array(tool_calls); }
-    let status = body.get("status").and_then(|v| v.as_str()).unwrap_or("completed");
+    if !text.is_empty() {
+        message["content"] = json!(text);
+    }
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = json!(reasoning);
+    }
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = Value::Array(tool_calls);
+    }
+    let status = body
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("completed");
     let finish = if message.get("tool_calls").is_some() {
         "tool_calls"
-    } else if status == "incomplete" || body.pointer("/incomplete_details/reason").and_then(|v| v.as_str()) == Some("max_output_tokens") {
+    } else if status == "incomplete"
+        || body
+            .pointer("/incomplete_details/reason")
+            .and_then(|v| v.as_str())
+            == Some("max_output_tokens")
+    {
         "length"
     } else if status == "failed" {
         "content_filter"
@@ -324,7 +395,10 @@ pub fn responses_response_to_chat(body: &Value, model: &str) -> Value {
         "stop"
     };
     let usage = body.get("usage").cloned().unwrap_or(json!({}));
-    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("resp-omniroute");
+    let id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("resp-omniroute");
     json!({
         "id": format!("chatcmpl-{}", id.trim_start_matches("resp_")),
         "object": "chat.completion",
@@ -363,16 +437,26 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
         .cloned()
         .unwrap_or(json!({}));
     let message = choice.get("message").cloned().unwrap_or(json!({}));
-    let text = message.get("content").and_then(|c| c.as_str()).unwrap_or("");
+    let text = message
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
     let usage = chat.get("usage").cloned().unwrap_or(json!({}));
-    let finish = choice.get("finish_reason").and_then(|f| f.as_str()).unwrap_or("stop");
+    let finish = choice
+        .get("finish_reason")
+        .and_then(|f| f.as_str())
+        .unwrap_or("stop");
     let incomplete_reason = match finish {
         "length" => Some("max_output_tokens"),
         "content_filter" => Some("content_filter"),
         _ => None,
     };
     let mut output: Vec<Value> = Vec::new();
-    if let Some(reasoning) = message.get("reasoning_content").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+    if let Some(reasoning) = message
+        .get("reasoning_content")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+    {
         output.push(json!({
             "type": "reasoning",
             "id": "rs_0",
@@ -433,56 +517,153 @@ pub struct ResponsesToOpenaiStream {
 
 impl ResponsesToOpenaiStream {
     pub fn translate(&mut self, event: &crate::sse::SseEvent) -> Vec<Value> {
-        let Ok(data) = serde_json::from_str::<Value>(&event.data) else { return Vec::new() };
-        let kind = event.event.as_deref().or_else(|| data.get("type").and_then(|v| v.as_str())).unwrap_or("");
+        let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
+            return Vec::new();
+        };
+        let kind = event
+            .event
+            .as_deref()
+            .or_else(|| data.get("type").and_then(|v| v.as_str()))
+            .unwrap_or("");
         let response = data.get("response").unwrap_or(&data);
         if self.response_id.is_empty() {
-            self.response_id = response.get("id").and_then(|v| v.as_str()).unwrap_or("resp-omniroute").to_string();
-            self.model = response.get("model").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-            self.created = response.get("created_at").and_then(|v| v.as_i64()).unwrap_or(0);
+            self.response_id = response
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("resp-omniroute")
+                .to_string();
+            self.model = response
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            self.created = response
+                .get("created_at")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
         }
-        let id = if self.response_id.starts_with("chatcmpl-") { self.response_id.clone() } else { format!("chatcmpl-{}", self.response_id.trim_start_matches("resp_")) };
+        let id = if self.response_id.starts_with("chatcmpl-") {
+            self.response_id.clone()
+        } else {
+            format!("chatcmpl-{}", self.response_id.trim_start_matches("resp_"))
+        };
         match kind {
             "response.created" | "response.in_progress" => {
-                if self.role_sent { Vec::new() } else {
+                if self.role_sent {
+                    Vec::new()
+                } else {
                     self.role_sent = true;
-                    vec![crate::translate::gemini::openai_chunk(&id, self.created, &self.model, json!({"role": "assistant"}), None)]
+                    vec![crate::translate::gemini::openai_chunk(
+                        &id,
+                        self.created,
+                        &self.model,
+                        json!({"role": "assistant"}),
+                        None,
+                    )]
                 }
             }
             "response.output_text.delta" => {
                 let value = data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
-                if value.is_empty() { Vec::new() } else { self.role_sent = true; vec![crate::translate::gemini::openai_chunk(&id, self.created, &self.model, json!({"content": value}), None)] }
+                if value.is_empty() {
+                    Vec::new()
+                } else {
+                    self.role_sent = true;
+                    vec![crate::translate::gemini::openai_chunk(
+                        &id,
+                        self.created,
+                        &self.model,
+                        json!({"content": value}),
+                        None,
+                    )]
+                }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 let value = data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
-                if value.is_empty() { Vec::new() } else { vec![crate::translate::gemini::openai_chunk(&id, self.created, &self.model, json!({"reasoning_content": value}), None)] }
+                if value.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![crate::translate::gemini::openai_chunk(
+                        &id,
+                        self.created,
+                        &self.model,
+                        json!({"reasoning_content": value}),
+                        None,
+                    )]
+                }
             }
             "response.output_item.added" => {
                 let item = data.get("item").unwrap_or(&Value::Null);
-                if item.get("type").and_then(|v| v.as_str()) != Some("function_call") { return Vec::new(); }
-                let item_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if item.get("type").and_then(|v| v.as_str()) != Some("function_call") {
+                    return Vec::new();
+                }
+                let item_id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 // `id` (fc_…) keys the argument deltas; `call_id` (call_…) is what
                 // the follow-up function_call_output must echo. OpenAI's
                 // tool_calls[].id is the call id, so surface that one to the client
                 // and keep the item id as a lookup alias.
-                let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or(item_id.as_str()).to_string();
+                let call_id = item
+                    .get("call_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(item_id.as_str())
+                    .to_string();
                 let index = self.next_tool;
                 self.next_tool += 1;
                 self.tool_indexes.insert(item_id, index);
                 self.tool_indexes.insert(call_id.clone(), index);
                 self.has_tool = true;
-                vec![crate::translate::gemini::openai_chunk(&id, self.created, &self.model, json!({"tool_calls": [{"index": index, "id": call_id, "type": "function", "function": {"name": item.get("name").cloned().unwrap_or(json!("")), "arguments": ""}}]}), None)]
+                vec![crate::translate::gemini::openai_chunk(
+                    &id,
+                    self.created,
+                    &self.model,
+                    json!({"tool_calls": [{"index": index, "id": call_id, "type": "function", "function": {"name": item.get("name").cloned().unwrap_or(json!("")), "arguments": ""}}]}),
+                    None,
+                )]
             }
             "response.function_call_arguments.delta" => {
-                let item_id = data.get("item_id").or_else(|| data.get("call_id")).and_then(|v| v.as_str()).unwrap_or("");
-                let index = *self.tool_indexes.entry(item_id.to_string()).or_insert_with(|| { let i = self.next_tool; self.next_tool += 1; i });
+                let item_id = data
+                    .get("item_id")
+                    .or_else(|| data.get("call_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let index = *self
+                    .tool_indexes
+                    .entry(item_id.to_string())
+                    .or_insert_with(|| {
+                        let i = self.next_tool;
+                        self.next_tool += 1;
+                        i
+                    });
                 let value = data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
-                vec![crate::translate::gemini::openai_chunk(&id, self.created, &self.model, json!({"tool_calls": [{"index": index, "function": {"arguments": value}}]}), None)]
+                vec![crate::translate::gemini::openai_chunk(
+                    &id,
+                    self.created,
+                    &self.model,
+                    json!({"tool_calls": [{"index": index, "function": {"arguments": value}}]}),
+                    None,
+                )]
             }
             "response.completed" | "response.incomplete" | "response.failed" => {
-                let finish = if kind == "response.incomplete" { "length" } else if self.has_tool { "tool_calls" } else { "stop" };
-                let mut chunk = crate::translate::gemini::openai_chunk(&id, self.created, &self.model, json!({}), Some(finish.to_string()));
-                if let Some(usage) = response.get("usage") { chunk["usage"] = json!({"prompt_tokens": usage.get("input_tokens").cloned().unwrap_or(json!(0)), "completion_tokens": usage.get("output_tokens").cloned().unwrap_or(json!(0)), "total_tokens": usage.get("total_tokens").cloned().unwrap_or(json!(0))}); }
+                let finish = if kind == "response.incomplete" {
+                    "length"
+                } else if self.has_tool {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                let mut chunk = crate::translate::gemini::openai_chunk(
+                    &id,
+                    self.created,
+                    &self.model,
+                    json!({}),
+                    Some(finish.to_string()),
+                );
+                if let Some(usage) = response.get("usage") {
+                    chunk["usage"] = json!({"prompt_tokens": usage.get("input_tokens").cloned().unwrap_or(json!(0)), "completion_tokens": usage.get("output_tokens").cloned().unwrap_or(json!(0)), "total_tokens": usage.get("total_tokens").cloned().unwrap_or(json!(0))});
+                }
                 vec![chunk]
             }
             _ => Vec::new(),
@@ -525,13 +706,22 @@ impl ResponsesStreamState {
     /// Produce responses-format SSE event values for one openai chat chunk.
     /// `end_stream` finalizes the response. Returned values are serialized as
     /// `event: <type>\ndata: <json>` frames by the caller.
-    pub fn translate_chunk(&mut self, chunk: &Value, end_stream: bool, response_id: &str) -> Vec<Value> {
+    pub fn translate_chunk(
+        &mut self,
+        chunk: &Value,
+        end_stream: bool,
+        response_id: &str,
+    ) -> Vec<Value> {
         let mut out = Vec::new();
         let mut seq = || {
             self.seq += 1;
             self.seq
         };
-        let model = chunk.get("model").and_then(|m| m.as_str()).unwrap_or("unknown").to_string();
+        let model = chunk
+            .get("model")
+            .and_then(|m| m.as_str())
+            .unwrap_or("unknown")
+            .to_string();
         if self.model.is_empty() && model != "unknown" {
             self.model = model.clone();
         }
@@ -541,9 +731,15 @@ impl ResponsesStreamState {
 
         if !self.started && !end_stream {
             self.started = true;
-            let mut resp = response_skeleton(response_id, &model, chunk.get("created").and_then(|c| c.as_i64()).unwrap_or(0));
+            let mut resp = response_skeleton(
+                response_id,
+                &model,
+                chunk.get("created").and_then(|c| c.as_i64()).unwrap_or(0),
+            );
             resp["sequence_number"] = json!(seq());
-            out.push(json!({"type": "response.created", "sequence_number": seq(), "response": resp}));
+            out.push(
+                json!({"type": "response.created", "sequence_number": seq(), "response": resp}),
+            );
         }
 
         if let Some(choice) = chunk.pointer("/choices/0") {
@@ -624,7 +820,10 @@ impl ResponsesStreamState {
                     }));
                 }
             }
-            if let Some(tool_calls) = choice.pointer("/delta/tool_calls").and_then(Value::as_array) {
+            if let Some(tool_calls) = choice
+                .pointer("/delta/tool_calls")
+                .and_then(Value::as_array)
+            {
                 for tool_call in tool_calls {
                     let tool_index = tool_call.get("index").and_then(Value::as_i64).unwrap_or(0);
                     if !self.tools.contains_key(&tool_index) {
@@ -663,7 +862,11 @@ impl ResponsesStreamState {
                             "item": {"type": "function_call", "id": item_id, "call_id": call_id, "name": name, "arguments": "", "status": "in_progress"}
                         }));
                     }
-                    if let Some(arguments) = tool_call.pointer("/function/arguments").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+                    if let Some(arguments) = tool_call
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
                         if let Some(tool) = self.tools.get_mut(&tool_index) {
                             tool.arguments.push_str(arguments);
                             out.push(json!({
@@ -685,7 +888,11 @@ impl ResponsesStreamState {
                 Some("content_filter") => Some("content_filter"),
                 _ => None,
             };
-            let item_status = if incomplete_reason.is_some() { "incomplete" } else { "completed" };
+            let item_status = if incomplete_reason.is_some() {
+                "incomplete"
+            } else {
+                "completed"
+            };
             if let Some(output_index) = self.reasoning_output_index {
                 out.push(json!({
                     "type": "response.reasoning_summary_text.done",
@@ -741,8 +948,20 @@ impl ResponsesStreamState {
                     "item": {"type": "function_call", "id": tool.item_id, "call_id": tool.call_id, "name": tool.name, "arguments": tool.arguments, "status": item_status}
                 }));
             }
-            let mut resp = response_skeleton(response_id, if self.model.is_empty() { &model } else { &self.model }, 0);
-            resp["status"] = json!(if incomplete_reason.is_some() { "incomplete" } else { "completed" });
+            let mut resp = response_skeleton(
+                response_id,
+                if self.model.is_empty() {
+                    &model
+                } else {
+                    &self.model
+                },
+                0,
+            );
+            resp["status"] = json!(if incomplete_reason.is_some() {
+                "incomplete"
+            } else {
+                "completed"
+            });
             if let Some(reason) = incomplete_reason {
                 resp["incomplete_details"] = json!({"reason": reason});
             }
@@ -773,7 +992,11 @@ impl ResponsesStreamState {
                     "total_tokens": u.get("total_tokens").cloned().unwrap_or(json!(0)),
                 });
             }
-            let event_type = if incomplete_reason.is_some() { "response.incomplete" } else { "response.completed" };
+            let event_type = if incomplete_reason.is_some() {
+                "response.incomplete"
+            } else {
+                "response.completed"
+            };
             out.push(json!({"type": event_type, "sequence_number": seq(), "response": resp}));
         }
         out
@@ -842,14 +1065,17 @@ mod tests {
 
     #[test]
     fn responses_json_maps_assistant_text_and_usage() {
-        let chat = responses_response_to_chat(&json!({
-            "id": "resp_1",
-            "object": "response",
-            "status": "completed",
-            "model": "custom-model",
-            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "2"}]}],
-            "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}
-        }), "custom-model");
+        let chat = responses_response_to_chat(
+            &json!({
+                "id": "resp_1",
+                "object": "response",
+                "status": "completed",
+                "model": "custom-model",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "2"}]}],
+                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}
+            }),
+            "custom-model",
+        );
         assert_eq!(chat["choices"][0]["message"]["content"], "2");
         assert_eq!(chat["choices"][0]["finish_reason"], "stop");
         assert_eq!(chat["usage"]["total_tokens"], 4);
@@ -859,7 +1085,10 @@ mod tests {
     fn responses_stream_maps_text_to_chat_chunks() {
         let mut stream = ResponsesToOpenaiStream::default();
         let created = crate::sse::SseEvent { event: Some("response.created".into()), data: json!({"type":"response.created","response":{"id":"resp_1","model":"custom-model","created_at":1}}).to_string() };
-        let delta = crate::sse::SseEvent { event: Some("response.output_text.delta".into()), data: json!({"type":"response.output_text.delta","delta":"2"}).to_string() };
+        let delta = crate::sse::SseEvent {
+            event: Some("response.output_text.delta".into()),
+            data: json!({"type":"response.output_text.delta","delta":"2"}).to_string(),
+        };
         let completed = crate::sse::SseEvent { event: Some("response.completed".into()), data: json!({"type":"response.completed","response":{"id":"resp_1","model":"custom-model","usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}).to_string() };
         let first = stream.translate(&created);
         let text = stream.translate(&delta);
@@ -891,11 +1120,20 @@ mod tests {
         let args = stream.translate(&delta);
         let last = stream.translate(&completed);
         // the client must echo a `call_id`, not the `fc_…` output-item id
-        assert_eq!(open[0]["choices"][0]["delta"]["tool_calls"][0]["id"], "call_1");
-        assert_eq!(open[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "get_weather");
+        assert_eq!(
+            open[0]["choices"][0]["delta"]["tool_calls"][0]["id"],
+            "call_1"
+        );
+        assert_eq!(
+            open[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+            "get_weather"
+        );
         // the delta is keyed by the item id but must land on the same tool index
         assert_eq!(args[0]["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
-        assert_eq!(args[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], "{\"city\":\"Beijing\"}");
+        assert_eq!(
+            args[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
+            "{\"city\":\"Beijing\"}"
+        );
         assert_eq!(last[0]["choices"][0]["finish_reason"], "tool_calls");
     }
 
@@ -908,7 +1146,10 @@ mod tests {
             }]}]
         }));
         assert_eq!(chat["messages"][0]["content"][0]["type"], "file");
-        assert_eq!(chat["messages"][0]["content"][0]["file"]["filename"], "a.pdf");
+        assert_eq!(
+            chat["messages"][0]["content"][0]["file"]["filename"],
+            "a.pdf"
+        );
     }
 
     #[test]
@@ -931,7 +1172,10 @@ mod tests {
         assert_eq!(responses["tools"][0]["name"], "get_weather");
         assert!(responses["tools"][0].get("function").is_none());
         assert_eq!(responses["tools"][0]["parameters"]["required"][0], "city");
-        assert_eq!(responses["tool_choice"], json!({"type": "function", "name": "get_weather"}));
+        assert_eq!(
+            responses["tool_choice"],
+            json!({"type": "function", "name": "get_weather"})
+        );
 
         // and back again, so an openai-responses hop is lossless for tools
         let round_trip = responses_request_to_chat(&responses);
@@ -1006,7 +1250,10 @@ mod tests {
         });
         let evs = st.translate_chunk(&chunk2, true, "resp_1");
         assert_eq!(evs.last().unwrap()["type"], "response.completed");
-        assert_eq!(evs.last().unwrap()["response"]["output"][0]["content"][0]["text"], "he");
+        assert_eq!(
+            evs.last().unwrap()["response"]["output"][0]["content"][0]["text"],
+            "he"
+        );
         assert_eq!(evs.last().unwrap()["response"]["usage"]["input_tokens"], 2);
     }
 
@@ -1023,14 +1270,29 @@ mod tests {
         });
         let start_events = st.translate_chunk(&start, false, "resp_1");
         let call_events = st.translate_chunk(&call, false, "resp_1");
-        let done_events = st.translate_chunk(&json!({"usage": {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4}}), true, "resp_1");
+        let done_events = st.translate_chunk(
+            &json!({"usage": {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4}}),
+            true,
+            "resp_1",
+        );
         assert_eq!(start_events[0]["type"], "response.created");
-        let added = call_events.iter().find(|event| event["type"] == "response.output_item.added").unwrap();
+        let added = call_events
+            .iter()
+            .find(|event| event["type"] == "response.output_item.added")
+            .unwrap();
         assert_eq!(added["item"]["type"], "function_call");
         assert_eq!(added["item"]["name"], "exec");
-        assert!(call_events.iter().any(|event| event["type"] == "response.function_call_arguments.delta"));
-        assert!(done_events.iter().any(|event| event["type"] == "response.output_item.done" && event["item"]["type"] == "function_call"));
-        let completed = done_events.iter().find(|event| event["type"] == "response.completed").unwrap();
+        assert!(call_events
+            .iter()
+            .any(|event| event["type"] == "response.function_call_arguments.delta"));
+        assert!(done_events
+            .iter()
+            .any(|event| event["type"] == "response.output_item.done"
+                && event["item"]["type"] == "function_call"));
+        let completed = done_events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
         assert_eq!(completed["response"]["output"][0]["type"], "function_call");
     }
 
@@ -1053,10 +1315,18 @@ mod tests {
             true,
             "resp_1",
         );
-        let incomplete = events.iter().find(|event| event["type"] == "response.incomplete").unwrap();
+        let incomplete = events
+            .iter()
+            .find(|event| event["type"] == "response.incomplete")
+            .unwrap();
         assert_eq!(incomplete["response"]["status"], "incomplete");
-        assert_eq!(incomplete["response"]["incomplete_details"]["reason"], "max_output_tokens");
-        assert!(!events.iter().any(|event| event["type"] == "response.completed"));
+        assert_eq!(
+            incomplete["response"]["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert!(!events
+            .iter()
+            .any(|event| event["type"] == "response.completed"));
     }
 }
 
@@ -1089,7 +1359,10 @@ mod responses_stream_reasoning_tests {
             .iter()
             .find(|e| e["type"] == "response.output_item.added")
             .unwrap();
-        assert_eq!(opened["item"]["type"], "reasoning", "opened the wrong item: {opened}");
+        assert_eq!(
+            opened["item"]["type"], "reasoning",
+            "opened the wrong item: {opened}"
+        );
         let delta = evs
             .iter()
             .find(|e| e["type"] == "response.reasoning_summary_text.delta")
@@ -1128,7 +1401,11 @@ mod responses_stream_reasoning_tests {
         let output = completed["response"]["output"].as_array().unwrap();
         let kinds: Vec<&str> = output.iter().filter_map(|o| o["type"].as_str()).collect();
         println!("final output: {kinds:?}");
-        assert_eq!(kinds, vec!["reasoning", "message"], "wrong output mix: {kinds:?}");
+        assert_eq!(
+            kinds,
+            vec!["reasoning", "message"],
+            "wrong output mix: {kinds:?}"
+        );
         assert_eq!(
             output[0]["summary"][0]["text"], "think more",
             "the reasoning summary is incomplete"
@@ -1152,7 +1429,10 @@ mod responses_stream_reasoning_tests {
             !kinds.iter().any(|k| k.contains("reasoning")),
             "an empty reasoning item appeared: {kinds:?}"
         );
-        let completed = evs.iter().find(|e| e["type"] == "response.completed").unwrap();
+        let completed = evs
+            .iter()
+            .find(|e| e["type"] == "response.completed")
+            .unwrap();
         let output = completed["response"]["output"].as_array().unwrap();
         assert_eq!(output.len(), 1, "unexpected extra output item: {output:?}");
         assert_eq!(output[0]["type"], "message");

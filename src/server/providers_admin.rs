@@ -61,6 +61,11 @@ pub struct ProviderConnection {
     /// should use.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "proxyUrl")]
     pub proxy_url: Option<String>,
+    /// `requiresPlainStringContent` parity: this connection's compatible facade
+    /// only accepts plain-string message content (see
+    /// `crate::registry::RegistryEntry::requires_plain_string_content`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "requiresPlainStringContent")]
+    pub requires_plain_string_content: bool,
     #[serde(default, alias = "models")]
     pub model_list: Vec<String>,
     /// models discovered from the upstream `/models` listing (see sync-models)
@@ -1066,6 +1071,7 @@ mod header_guard_tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         });
         store.set_extras(
             "conn-1",
@@ -1364,6 +1370,7 @@ mod base_url_validation_tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         };
         assert!(egress_for(&conn).is_direct());
         conn.proxy_url =
@@ -1402,6 +1409,7 @@ mod secret_file_permission_tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         });
 
         let mode = std::fs::metadata(dir.join("provider-connections.json"))
@@ -1439,6 +1447,7 @@ mod connection_serialization_tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         }
     }
 

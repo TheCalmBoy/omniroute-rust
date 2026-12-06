@@ -285,12 +285,15 @@ impl AppState {
                     .base_url
                     .clone()
                     .filter(|b| !b.trim().is_empty());
-                registry.register_dynamic(
+                registry.register_dynamic_with(
                     &c.provider,
                     base,
                     c.api_type.clone(),
                     c.chat_path.clone(),
                     models,
+                    crate::registry::DynamicFlags {
+                        requires_plain_string_content: c.requires_plain_string_content,
+                    },
                 );
             }
         }
@@ -324,6 +327,7 @@ impl AppState {
                 chat_path: c.chat_path.clone(),
                 model_list,
                 enabled: Some(true),
+                requires_plain_string_content: false,
             };
             credential_overlays.insert(c.provider.clone(), cred);
         }

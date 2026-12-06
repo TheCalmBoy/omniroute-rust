@@ -78,6 +78,11 @@ pub struct ProviderTuning {
     pub models: Vec<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// `requiresPlainStringContent` parity: this endpoint's OpenAI-compatible
+    /// facade only accepts a plain-string message content, not the
+    /// single-text-part array shape.
+    #[serde(default, alias = "requiresPlainStringContent")]
+    pub requires_plain_string_content: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -145,6 +150,11 @@ pub struct ProviderCredentials {
     pub model_list: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// `requiresPlainStringContent` parity (see `ProviderTuning`). Kept
+    /// skipped-unless-true so credentials.json stays byte-identical for every
+    /// connection that does not opt in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "requiresPlainStringContent")]
+    pub requires_plain_string_content: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -467,12 +477,15 @@ impl Config {
                         continue;
                     }
                 }
-                reg.register_dynamic(
+                reg.register_dynamic_with(
                     &id,
                     c.base_url.clone(),
                     c.api_type.clone(),
                     c.chat_path.clone(),
                     c.model_list.clone(),
+                    crate::registry::DynamicFlags {
+                        requires_plain_string_content: c.requires_plain_string_content,
+                    },
                 );
             }
         }
@@ -491,12 +504,15 @@ impl Config {
                         continue;
                     }
                 }
-                reg.register_dynamic(
+                reg.register_dynamic_with(
                     &id,
                     t.base_url.clone(),
                     t.api_type.clone(),
                     t.chat_path.clone(),
                     t.models.clone(),
+                    crate::registry::DynamicFlags {
+                        requires_plain_string_content: t.requires_plain_string_content,
+                    },
                 );
             }
         }

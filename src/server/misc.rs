@@ -76,6 +76,7 @@ pub async fn combos_test(
                     hidden_models: Vec::new(),
                     enabled: true,
                     created_at_ms: 0,
+                    requires_plain_string_content: false,
                 });
             let (ok, latency, detail) = crate::server::admin::probe_connection_with_model(
                 &state,

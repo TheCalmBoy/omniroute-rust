@@ -1392,6 +1392,7 @@ mod tests {
             hidden_models: vec!["gpt-4o".into()],
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         });
 
         let cands = resolve_candidates(&st, "code");
@@ -1469,6 +1470,7 @@ mod tests {
             hidden_models: vec!["glm-5.3-flash".into()],
             enabled: true,
             created_at_ms: 0,
+            requires_plain_string_content: false,
         });
         state.config.credentials.insert(
             "openai".into(),

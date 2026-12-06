@@ -40,7 +40,10 @@ impl OpenaiToClaudeStream {
         let mut out: Vec<(String, Value)> = Vec::new();
         if !self.started {
             self.started = true;
-            let id = chunk.get("id").and_then(|i| i.as_str()).unwrap_or("chatcmpl-omniroute");
+            let id = chunk
+                .get("id")
+                .and_then(|i| i.as_str())
+                .unwrap_or("chatcmpl-omniroute");
             let msg_id = format!("msg_{}", id.trim_start_matches("chatcmpl-"));
             let model = chunk.get("model").cloned().unwrap_or(json!("unknown"));
             out.push((
@@ -60,7 +63,11 @@ impl OpenaiToClaudeStream {
 
         if let Some(choice) = chunk.pointer("/choices/0") {
             let delta = choice.get("delta").cloned().unwrap_or(json!({}));
-            if let Some(reasoning) = delta.get("reasoning_content").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+            if let Some(reasoning) = delta
+                .get("reasoning_content")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+            {
                 let idx = if self.reasoning_started {
                     self.reasoning_index
                 } else if self.has_text_block {
@@ -89,7 +96,11 @@ impl OpenaiToClaudeStream {
             }
             if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
                 if !text.is_empty() {
-                    let idx = if self.has_text_block { self.text_index } else { self.block_count };
+                    let idx = if self.has_text_block {
+                        self.text_index
+                    } else {
+                        self.block_count
+                    };
                     if !self.has_text_block {
                         self.has_text_block = true;
                         self.text_index = idx;
@@ -183,17 +194,26 @@ impl OpenaiToClaudeStream {
 
     fn close_blocks(&mut self, out: &mut Vec<(String, Value)>) {
         if self.reasoning_started && !self.reasoning_closed {
-            out.push(("content_block_stop".into(), json!({"type": "content_block_stop", "index": self.reasoning_index})));
+            out.push((
+                "content_block_stop".into(),
+                json!({"type": "content_block_stop", "index": self.reasoning_index}),
+            ));
             self.reasoning_closed = true;
         }
         if self.has_text_block && !self.text_closed {
-            out.push(("content_block_stop".into(), json!({"type": "content_block_stop", "index": self.text_index})));
+            out.push((
+                "content_block_stop".into(),
+                json!({"type": "content_block_stop", "index": self.text_index}),
+            ));
             self.text_closed = true;
         }
         let mut idxs: Vec<i64> = self.tool_blocks.values().copied().collect();
         idxs.sort();
         for bidx in idxs {
-            out.push(("content_block_stop".into(), json!({"type": "content_block_stop", "index": bidx})));
+            out.push((
+                "content_block_stop".into(),
+                json!({"type": "content_block_stop", "index": bidx}),
+            ));
         }
     }
 }
@@ -255,7 +275,11 @@ impl ClaudeToOpenaiStream {
             }
             "content_block_start" => {
                 let idx = data.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
-                let btype = data.pointer("/content_block/type").and_then(|x| x.as_str()).unwrap_or("text").to_string();
+                let btype = data
+                    .pointer("/content_block/type")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("text")
+                    .to_string();
                 if btype == "tool_use" {
                     let tool_idx = self.next_tool_idx;
                     self.next_tool_idx += 1;
@@ -295,21 +319,36 @@ impl ClaudeToOpenaiStream {
             }
             "content_block_delta" => {
                 let idx = data.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
-                let dtype = data.pointer("/delta/type").and_then(|x| x.as_str()).unwrap_or("");
+                let dtype = data
+                    .pointer("/delta/type")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
                 match dtype {
                     "text_delta" => {
-                        let text = data.pointer("/delta/text").and_then(|t| t.as_str()).unwrap_or("");
+                        let text = data
+                            .pointer("/delta/text")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("");
                         if text.is_empty() {
                             Vec::new()
                         } else {
-                            vec![openai_chunk(&self.chunk_id, self.created, &self.model, json!({"content": text}), None)]
+                            vec![openai_chunk(
+                                &self.chunk_id,
+                                self.created,
+                                &self.model,
+                                json!({"content": text}),
+                                None,
+                            )]
                         }
                     }
                     "input_json_delta" => {
                         let Some(&tool_idx) = self.tool_idx_by_block.get(&idx) else {
                             return Vec::new();
                         };
-                        let args = data.pointer("/delta/partial_json").and_then(|t| t.as_str()).unwrap_or("");
+                        let args = data
+                            .pointer("/delta/partial_json")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("");
                         if args.is_empty() {
                             return Vec::new();
                         }
@@ -322,11 +361,20 @@ impl ClaudeToOpenaiStream {
                         )]
                     }
                     "thinking_delta" => {
-                        let thinking = data.pointer("/delta/thinking").and_then(|t| t.as_str()).unwrap_or("");
+                        let thinking = data
+                            .pointer("/delta/thinking")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("");
                         if thinking.is_empty() {
                             Vec::new()
                         } else {
-                            vec![openai_chunk(&self.chunk_id, self.created, &self.model, json!({"reasoning_content": thinking}), None)]
+                            vec![openai_chunk(
+                                &self.chunk_id,
+                                self.created,
+                                &self.model,
+                                json!({"reasoning_content": thinking}),
+                                None,
+                            )]
                         }
                     }
                     _ => Vec::new(),
@@ -336,7 +384,10 @@ impl ClaudeToOpenaiStream {
                 if let Some(sr) = data.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
                     self.finish = Some(claude_stop_to_finish_reason(sr).to_string());
                 }
-                if let Some(ot) = data.pointer("/usage/output_tokens").and_then(|x| x.as_i64()) {
+                if let Some(ot) = data
+                    .pointer("/usage/output_tokens")
+                    .and_then(|x| x.as_i64())
+                {
                     self.output_tokens = ot;
                 }
                 Vec::new()
@@ -352,7 +403,10 @@ impl ClaudeToOpenaiStream {
             }
             "ping" | "content_block_stop" => Vec::new(),
             "error" => {
-                let msg = data.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("upstream error");
+                let msg = data
+                    .pointer("/error/message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("upstream error");
                 vec![openai_chunk(
                     &self.chunk_id,
                     self.created,
@@ -419,14 +473,19 @@ mod tests {
         assert_eq!(evs[0].1["content_block"]["name"], "f");
 
         let evs = t.translate(
-            &chunk(json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"a\":"}}]}), None),
+            &chunk(
+                json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"a\":"}}]}),
+                None,
+            ),
             false,
         );
         assert_eq!(evs[0].1["delta"]["type"], "input_json_delta");
         assert_eq!(evs[0].1["delta"]["partial_json"], "{\"a\":");
 
         let evs = t.translate(&chunk(json!({}), Some("tool_calls")), false);
-        assert!(evs.iter().any(|(e, d)| e == "message_delta" && d["delta"]["stop_reason"] == "tool_use"));
+        assert!(evs
+            .iter()
+            .any(|(e, d)| e == "message_delta" && d["delta"]["stop_reason"] == "tool_use"));
         assert!(evs.iter().any(|(e, _)| e == "message_stop"));
     }
 
@@ -490,13 +549,24 @@ mod tests {
         // the first chunk carries the id and the name (OpenAI streaming
         // contract); the arguments arrive on the following chunks
         assert_eq!(c0[0]["choices"][0]["delta"]["tool_calls"][0]["id"], "tu1");
-        assert_eq!(c0[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "get");
-        assert_eq!(c0[0]["choices"][0]["delta"]["tool_calls"][0]["type"], "function");
+        assert_eq!(
+            c0[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+            "get"
+        );
+        assert_eq!(
+            c0[0]["choices"][0]["delta"]["tool_calls"][0]["type"],
+            "function"
+        );
         let c = t.translate(&dj);
         assert_eq!(c[0]["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
-        assert_eq!(c[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], "{\"x\":1}");
+        assert_eq!(
+            c[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
+            "{\"x\":1}"
+        );
         assert!(
-            c[0]["choices"][0]["delta"]["tool_calls"][0].get("id").is_none(),
+            c[0]["choices"][0]["delta"]["tool_calls"][0]
+                .get("id")
+                .is_none(),
             "argument chunks carry only the index"
         );
         let md = SseEvent {
@@ -534,6 +604,9 @@ mod tests {
         };
         let _ = to_openai.translate(&start);
         let chunks = to_openai.translate(&delta);
-        assert_eq!(chunks[0]["choices"][0]["delta"]["reasoning_content"], "plan");
+        assert_eq!(
+            chunks[0]["choices"][0]["delta"]["reasoning_content"],
+            "plan"
+        );
     }
 }
