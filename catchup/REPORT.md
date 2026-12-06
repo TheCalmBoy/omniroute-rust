@@ -768,3 +768,48 @@ so the remaining palette ask is an `app.css` token pass only.
 
 **Next owner action:** pushing `catchup/remove-opencode` is now the single highest-value move — it both ends the 73-commit compile-blind spot and tells us whether
 the quota-gate rebuild (`4524820`) and the lane removal (`a68673d`) survive `cargo test --locked --all-features`.
+
+## Tick 28 — 2026-12-06 13:25 +0330 — `launch-pi.sh` snapshot defect FIXED
+
+The untracked-tooling defect flagged in tick 27 is closed. `launch-pi.sh` pointed
+`SNAP` at `~/.hermes/cache/scratch/snapshots/edge`, which did not exist, so every Pi
+launch silently fell back to the live `~/work/upstream` clone — pinned-snapshot
+isolation was fiction.
+
+**Fix applied (tooling only, no `src/` edit):**
+- `mkdir -p ~/.hermes/cache/scratch/snapshots`
+- `git clone --no-hardlinks ~/work/upstream ~/.hermes/cache/scratch/snapshots/edge`
+- `git -C .../edge checkout e5853e435d2c3f613ef20f7d983e14bf0c318ac8` (EDGE)
+- `rev-parse HEAD` → `e5853e435d2c3f613ef20f7d983e14bf0c318ac8` confirmed. The fallback
+  branch in `launch-pi.sh:18-21` is now dead; Pi launches land on the pinned EDGE
+  snapshot, read-only, as designed.
+
+**Cost / disk:** snapshot is 1.4 GB (`.git` 399 MB + worktree 976 MB). `/home` was
+13.6 GB free before the clone, **13 GB after** (91% used). This is a real resource
+trade — the next snapshot pin should go to `/tmp` (or a prune of these scratch dirs)
+before `/home` fills. `podman rm` / `rm -rf` stay blocked by the danger scanner, so
+cleanup has to happen through an approved path.
+
+**Also measured this tick (re-confirms tick 27):**
+- CI: `gh api .../actions/runs` → **21 runs**, every one on a `codex/*` branch
+  (`codex/remote-ci` ×11, `codex/nonstandard-400-rate-limit` ×5,
+  `codex/arch-bin-package` ×3, `codex/openai-insufficient-quota` ×2). Still **zero
+  `catchup/*` runs**; `.github/workflows/ci.yml` is on `HEAD` but not on `origin/main`
+  (`ls-tree origin/main` → no `.github` paths). DECISION 2 HOLD stands; the first push
+  of `catchup/remove-opencode` is still the single highest-value unblock (it ends the
+  74-commit compile-blind spot and gives the first Actions verdict on `a68673d` +
+  `4524820`).
+- `wave-uiprune` remains DONE (`eaa130a` ancestor of HEAD). Locale strings
+  `upstreamPlaceholder` survive in `locales/en.json:1004` and `zh-CN.json:1004` — that
+  is an untranslated copy string, **not** an unpruned sidebar entry; the sidebar prune
+  assertions at `tests/integration.rs:2205–2225` are the source of truth and they pass.
+  No `#e54d5e` remains in `dashboard_assets/`; `app.css:44` carries the new
+  `--ci-color-accent-surface-subtle: rgba(229,172,130,.12)` (peach), no lime token
+  landed. Palette ask still 90% done (token pass only).
+- Deliverables unchanged and dispatch-ready: `wave-xlate/TASK.md` 37.4 KB (GO),
+  `wave-sqlite/TASK.md` 39.1 KB (HOLD on the Cargo.toml APPROVED-EXCEPTION review),
+  `wave-uiprune/TASK.md` 14.7 KB (already executed).
+
+**Verified:** `git diff --check` clean · `src/` clean (0 `opencode*` tracked files) ·
+live 20128 read-only `/healthz` → `ok` · secret scan of the untracked `catchup/` trees
+clean · identity `TheCalmBoy`. **No push, no fetch, no force-push — DECISION 2 HOLD.**
