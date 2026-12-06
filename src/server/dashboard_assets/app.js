@@ -110,6 +110,21 @@ function iconAccent(itemId) {
     .join('');
 }
 
+// ── accent theme ── apply the stored accent choice before paint so there is no flash.
+try {
+  const accent = localStorage.getItem('omniroute_accent');
+  if (accent === 'copper' || accent === 'red') {
+    document.documentElement.dataset.accent = accent === 'red' ? '' : 'copper';
+  }
+} catch (e) { /* storage blocked: keep the default red */ }
+
+function setAccent(accent) {
+  const root = document.documentElement;
+  if (accent === 'copper') root.dataset.accent = 'copper';
+  else delete root.dataset.accent;
+  try { localStorage.setItem('omniroute_accent', accent); } catch (e) {}
+}
+
 // ── state ──
 let modelsCache = [];
 
@@ -1996,7 +2011,7 @@ PAGES.combos = {
           .map(([n, icon, t, d], i) => `
           <div class="step-card">
             <span class="step-num">${n}</span>
-            <span class="material-symbols-outlined" style="color:${['#f472b6', '#ef4444', '#22c55e', '#e5ac82'][i]}">${icon}</span>
+            <span class="material-symbols-outlined" style="color:${['#f472b6', '#ef4444', '#22c55e', '#e54d5e'][i]}">${icon}</span>
             <b>${esc(t)}</b><span class="muted small">${esc(d)}</span>
           </div>`).join('<span class="material-symbols-outlined step-arrow">chevron_right</span>')}
       </div>
