@@ -134,6 +134,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/dashboard/{*path}", get(dashboard::asset))
         .route("/", get(dashboard::root_redirect))
         .route("/v1/combos/test", post(misc::combos_test))
+        // per-connection probe + header/timeout sidecar; the module owns its
+        // own `Router` so the routes stay next to the handlers.
+        .merge(providers_admin::router())
         .fallback(misc::not_found)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::Extension(body::MaxBodyBytes(max_body_bytes)))

@@ -1247,6 +1247,57 @@ async fn health_endpoints_and_404_and_401() {
     assert_eq!(e["error"]["code"], "invalid_api_key");
 }
 
+/// The per-connection `probe` / `extras` routes live in
+/// `server::providers_admin::router()` and reach `build_router` only through
+/// an explicit `.merge(...)`. Without that merge they fall through to
+/// `misc::not_found`, which answers 404 `unknown_route` — indistinguishable
+/// from a typo'd path, so nothing else in the suite notices. Pin the wiring:
+/// an unknown connection id must reach the handler's own 404 message.
+#[tokio::test]
+async fn provider_admin_routes_are_wired_into_the_router() {
+    let (mock_base, _seen) = spawn_mock().await;
+    let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
+    let client = reqwest::Client::new();
+    let missing = "conn-does-not-exist";
+
+    let r = client
+        .get(format!("{gw}/v1/provider-connections/{missing}/extras"))
+        .bearer_auth("test-key")
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let body = r.json::<Value>().await.unwrap();
+    assert_ne!(
+        (status.as_u16(), body["error"]["code"].as_str()),
+        (404, Some("unknown_route")),
+        "extras route is not merged into build_router: {body}"
+    );
+    assert_eq!(status, 404, "unknown connection must 404: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(missing),
+        "404 must come from the handler, not the fallback: {body}"
+    );
+
+    let r = client
+        .post(format!("{gw}/v1/provider-connections/{missing}/probe"))
+        .bearer_auth("test-key")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let body = r.json::<Value>().await.unwrap();
+    assert_ne!(
+        (status.as_u16(), body["error"]["code"].as_str()),
+        (404, Some("unknown_route")),
+        "probe route is not merged into build_router: {body}"
+    );
+}
+
 #[tokio::test]
 async fn nonstream_chat_openai_compatible() {
     let (mock_base, seen) = spawn_mock().await;
