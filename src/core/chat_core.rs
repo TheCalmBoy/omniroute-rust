@@ -2560,9 +2560,37 @@ async fn try_candidate(
         Err(e) => return TryResult::Next(e),
     };
     let body_bytes = Bytes::from(upstream_body.to_string());
+    // Resolve the egress for this attempt BEFORE dialling. Fail-closed: a
+    // required or pool proxy that cannot resolve returns 503 here and must never
+    // fall through to a direct dial — that leak is exactly what the TS proxy
+    // path did in the live logs ("falling back to native fetch").
+    let egress_connection_id = account
+        .as_ref()
+        .map(|a| a.connection_id.clone())
+        .unwrap_or_default();
+    let (exit, headers) = match state.exit_for_egress(
+        &cand.provider,
+        &egress_connection_id,
+        account.as_ref().and_then(|a| a.proxy_url.as_deref()),
+        &url,
+        None,
+        headers,
+    ) {
+        Ok(v) => v,
+        // Fail closed: an unresolvable required or pool egress is a candidate
+        // failure (503 via EGRESS_ERROR_CODE), never a direct dial.
+        Err(e) => return TryResult::Next(e),
+    };
     let dispatched = state
         .upstream
-        .execute(&url, reqwest::Method::POST, headers, Some(body_bytes), state.config.request_timeout_ms)
+        .execute_via(
+            exit,
+            &url,
+            reqwest::Method::POST,
+            headers,
+            Some(body_bytes),
+            state.config.request_timeout_ms,
+        )
         .await;
     let resp = match dispatched {
         Ok(r) => r,

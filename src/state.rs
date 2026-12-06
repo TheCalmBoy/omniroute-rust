@@ -820,6 +820,98 @@ impl AppState {
         }
     }
 
+    /// Resolve the exit for one dispatch and build the [`Exit`] the executor
+    /// needs, in a single pass over the pool.
+    ///
+    /// This exists because building the exit needs `&mut pool` (the per-entry
+    /// `Client` is cached inside it, and reqwest cannot set a proxy per
+    /// request), while the caller only has `&AppState`. Splitting it into
+    /// resolve-then-build would release and retake the lock and could hand back
+    /// a client for an entry another thread just removed.
+    ///
+    /// Fail-closed: any unresolvable *required* or pool egress is an error here.
+    /// The caller maps it to `EGRESS_ERROR_CODE`; it must never dial directly.
+    pub fn exit_for_egress(
+        &self,
+        provider: &str,
+        connection_id: &str,
+        required_proxy_url: Option<&str>,
+        target_url: &str,
+        correlation_id: Option<&str>,
+        mut headers: Vec<(String, String)>,
+    ) -> Result<(crate::upstream::executor::Exit, Vec<(String, String)>), ApiError> {
+        use crate::upstream::executor::Exit;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut pool = self.proxy_pool.write().unwrap_or_else(|e| e.into_inner());
+
+        // Tier 1: the account's own proxy_url wins and is registered as a pinned
+        // entry so the pool builds (and caches) the single client that dials it.
+        let pinned_id = match required_proxy_url.map(str::trim).filter(|u| !u.is_empty()) {
+            Some(url) => match pool.adopt_required_url(connection_id, url) {
+                Some(id) => Some(id),
+                None => {
+                    return Err(egress_unavailable(&format!(
+                        "connection '{}' has an unusable proxy_url",
+                        if connection_id.is_empty() {
+                            "default"
+                        } else {
+                            connection_id
+                        }
+                    )))
+                }
+            },
+            None => None,
+        };
+
+        let resolved = match pool.resolve(provider, connection_id, pinned_id.as_deref(), correlation_id, now_ms) {
+            Ok(Some(r)) => r,
+            // No egress applies: the ordinary direct dial.
+            Ok(None) => return Ok((Exit::Direct, headers)),
+            Err(reason) => return Err(egress_unavailable(&reason.message())),
+        };
+
+        // CfWorker is a URL rewrite plus a target header, not a tunnel, so it
+        // dials from the ambient client with the worker as the destination.
+        if resolved.rewrite_to_worker {
+            let (worker_url, target_origin) =
+                crate::upstream::egress::rewrite_for_worker(&resolved.entry.url, target_url)
+                    .map_err(|e| egress_unavailable(&e))?;
+            // The worker relays to the real origin named in this header, so the
+            // rewrite is only correct when the header rides along with it.
+            headers.retain(|(k, _)| k != crate::upstream::egress::CF_WORKER_TARGET_HEADER);
+            headers.push((
+                crate::upstream::egress::CF_WORKER_TARGET_HEADER.to_string(),
+                target_origin,
+            ));
+            let client = pool
+                .client_for(&resolved.entry.id)
+                .map_err(|e| egress_unavailable(&e))?;
+            return Ok((
+                Exit::Pinned {
+                    client,
+                    url_override: Some(worker_url),
+                    egress_key: resolved.throttle_key(),
+                },
+                headers,
+            ));
+        }
+
+        let client = pool
+            .client_for(&resolved.entry.id)
+            .map_err(|e| egress_unavailable(&e))?;
+        Ok((
+            Exit::Pinned {
+                client,
+                url_override: None,
+                egress_key: resolved.throttle_key(),
+            },
+            headers,
+        ))
+    }
+
     /// Record a dispatch outcome on the pool so health tracks reality:
     /// a success clears the failing streak, a failure accumulates toward it.
     pub fn record_egress_outcome(&self, entry_id: &str, latency_ms: Option<u64>) {
