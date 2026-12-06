@@ -655,3 +655,32 @@ tree.** Unfixable from this job (no `src/` edits by policy).
 
 **New:** `src/upstream/egress.rs` (untracked, transport-free proxy vocabulary) is the
 rebuild path for the dropped `UpstreamError::Egress` arm.
+
+## Tick 34 (09:26, cron) — quota-gate red re-triaged; both specs path-audited
+
+**Correction to Tick 28.** `a68673d` did not delete the *whole* quota gate — it deleted
+the **pre-dispatch skip** and kept the **post-hoc 429 retry** (`is_account_quota_refusal`
+→ `subscription_gated`, both present at `a68673d^` and still present now). The skip block
+at old `chat_core.rs:781-830` was the only producer of `"subscription quota exhausted"` in
+a response body; `tests/integration.rs:820` asserts on exactly that string. So the test
+is red because it covers a removed behavior, not because a surviving feature broke.
+
+**Two fixes, both `src/`-side:** delete the test (accept the loss; the sibling-account
+retry stays) **or** rebuild the skip off `src/usage_probe.rs`'s already-public
+`snapshot_for` / `Usage::exhausted_window` / `FRESH_MS` — ~15 LOC in the candidate loop,
+no `opencode_quota.rs` revival, and the test passes unchanged. Recommended: rebuild.
+
+**Spec audit (new this tick, all 3 TASK.md files):** every cited repo path checked
+against HEAD. `wave-xlate` 7 missing paths = exactly the new files the worker is told to
+create (clean). `wave-sqlite` 6 missing = 3 to-create + 1 verified-present upstream stub
++ the 2 free-lane files its in-tree edit already re-described. Migrations 001–020 all
+present in the upstream clone. `wave-uiprune`'s 3 missing = the deleted placeholders it
+already pruned. **All three specs are dispatch-safe on paths; none cite a dangling
+reference.**
+
+**Second red, unowned:** 6 `src/router/combo.rs` tests assert on `zen-*-free` ids that
+only `opencode_free::install_live` ever seeded. Not this job's file.
+
+**Tree:** HEAD `040c2bd` on **`catchup/remove-opencode`** (not `catchup/main` — the
+removal session moved it). Ahead of `origin/main`: **69**. No `src/`, no `Cargo.toml`,
+no cargo, no push. DECISION 2 HOLD.

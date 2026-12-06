@@ -994,3 +994,82 @@ function `a68673d` deleted, so the free roster resolves to nothing and
 `auto/*-free` asserts against `zen-*-free` ids that no longer exist. Pre-existing
 at `8cdc26f`, not caused here, and not fixed here — `combo.rs` is another
 session's file.
+
+## 09:26 — quota-gate test re-triaged; the test (not the gate) is the owner
+
+**Quota gate verdict re-triaged: "test is red" is right, but the reason is narrower
+than 08:56 recorded.** `is_account_quota_refusal` and `subscription_gated` both
+existed before the removal (`a68673d^` `chat_core.rs:1691` / `:1738`) and both
+survive (`:1539` / `:1547`). That is the **post-hoc** path: a paid 429 is retried
+on a sibling account (`a909896`). What `a68673d` removed is the **pre-dispatch
+skip**: `git show a68673d^:src/core/chat_core.rs` `781-830` held
+`if let Some(reset_ms) = crate::opencode_quota::gated(now_ms()) { if
+subscription_gated(..) { … skipped.push("{}/{} (subscription quota exhausted,
+resets in {}ms)") … continue } }`. That block is gone, and with it the only
+producer of the literal the integration test asserts on.
+
+So `exhausted_subscription_quota_is_skipped_with_a_diagnostic`
+(`tests/integration.rs:820`) tests a **feature the tree no longer has**, not a
+broken test. It installs a 100%-used `opencode-go` window via
+`usage_probe::install_for` (which still exists — moved into `usage_probe.rs` in
+`a68673d`) and asserts the response names the gate. There is no gate to name.
+**Two honest fixes, both in `src/`:**
+1. **Accept the loss** — delete the test (and its `QUOTA_LOCK` if now unused) and
+   note the skip in `REPORT.md`. The 429 retry path (`is_account_quota_refusal`)
+   is the surviving behavior.
+2. **Rebuild the skip** — `src/usage_probe.rs` already exposes `Usage`,
+   `Window::exhausted()`, `Usage::exhausted_window()`, `FRESH_MS`,
+   `snapshot_for()`. The gate is ~15 lines: in the candidate loop, before
+   dispatch, read `snapshot_for(&credential)`, if `.fresh(now)` and
+   `.exhausted_window()` → push to `skipped` with
+   `"{provider}/{model} (subscription quota exhausted, resets in {}ms)"`, then
+   `continue`. `gate_has_known_reset` = `.resets_at_ms > now`. ~15 LOC + one unit
+   test, all in `src/core/chat_core.rs` + `src/router/combo.rs`. The test as
+   written then passes unchanged.
+
+**Recommendation for the owner session:** option 2. `a909896` was *about* this
+behavior and its sibling retry only fires *after* a paid 429 is observed; without
+the skip the combo still burns a request on a known-spent window. Rebuild it off
+`usage_probe` (no new module, no `opencode_quota.rs` revival). ~30 min.
+
+**Second red, confirmed pre-existing:** the 6 combo failures. `free_auto_combos_…`
+(`combo.rs:1084`) and friends seed via `AppState::for_tests` and assert against
+`zen-alpha-free`/`zen-one-free` etc. The seeding came from `opencode_free.rs`
+`install_live(ids)` (`a68673d^` line 1829), deleted with the lane. `combo.rs` has
+no `install_live`/`opencode_free` references left and `AppState::for_tests`
+(`state.rs:359`) seeds a static registry only. Fix belongs in the combo session:
+either pin the roster in `for_tests` or rewrite the assertions against whatever
+zero-cost ids the static registry advertises.
+
+**Tree state unchanged this tick:** HEAD `040c2bd`, branch `catchup/remove-opencode`
+(NOT `catchup/main` — the removal session moved the branch; this job did not),
+ahead of `origin/main`: **69**. Only working-tree change is
+`catchup/wave-sqlite/TASK.md` (M) + untracked product-direction artifacts.
+
+**Deliverable integrity re-check (path-mention audit vs HEAD):**
+- `wave-xlate/TASK.md` 37,395 B — 16 distinct repo paths cited, **7 point at files
+  that do not exist yet** (`src/translate/audio.rs`, `audio_tests.rs`,
+  `deepseek.rs`, `deepseek_tests.rs`, `helpers.rs`, `helpers_tests.rs`,
+  `post_tx_compression.rs`). All 7 are the NEW files the task tells the worker to
+  create — expected, not drift. Upstream refs cited as `open-sse/...@e5853e43…`
+  (truncated SHA). **Dispatch-first: yes, no gate.**
+- `wave-sqlite/TASK.md` 39,064 B — 23 repo paths cited, 6 missing: `src/db/pool.rs`,
+  `src/migrate/migrator.rs`, `tests/sqlite_persistence.rs` (all to be created by
+  the spike), `src/lib/db/better-sqlite3.stub.js` (verified present in the
+  upstream clone at 1,356 B — the task cites it as upstream context, correct),
+  `src/opencode_free.rs`/`src/opencode_quota.rs` (already fixed in-tree at 09:05 —
+  the in-tree TASK.md edit replaced the "fingerprint-sensitive lane" warning with
+  a "removed in a68673d, do not reintroduce" pointer). Migrations 001–020
+  verified present in `~/work/upstream/src/lib/db/migrations/` (268 total; the
+  14 in-scope files all exist).
+- `wave-uiprune/TASK.md` — obsolete (`eaa130a` shipped it). The 3 "missing" paths
+  (`src/app/globals.css`, `src/ci-editions.css`, `src/ci-tokens.css`) are the
+  deleted dashboard placeholders — the wave already executed.
+
+**No `src/` edit, no `Cargo.toml` edit, no cargo, no push. DECISION 2 HOLD.**
+
+**Next action (owner):** pick quota-gate option 1 or 2 above, then in parallel
+dispatch `wave-xlate/TASK.md` (no gate) and — after diffing `wave-sqlite/TASK.md`
+in-tree — `wave-sqlite/TASK.md` (gated on Cargo.toml review). The two combo
+failures need an owner too; they are the older red and are blocking `cargo test
+--lib` from going green on any branch this tree produces.
