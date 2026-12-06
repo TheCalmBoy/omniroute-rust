@@ -12,6 +12,8 @@ pub mod health;
 pub mod messages;
 pub mod misc;
 pub mod models;
+pub mod settings;
+pub mod settings_store;
 
 use crate::state::AppState;
 use axum::extract::DefaultBodyLimit;
@@ -100,7 +102,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/account-quotas", get(models::account_quotas))
         .route("/v1/stats", get(dashboard::stats))
         .route("/v1/logs", get(dashboard::logs))
-        .route("/v1/settings", get(models::settings))
+        .route("/v1/settings", get(settings::get_settings))
+        .route("/v1/settings", post(settings::replace_settings))
+        .route("/v1/settings", axum::routing::patch(settings::patch_settings))
         .route("/v1/stats/providers", get(dashboard::stats_providers))
         .route("/v1/usage/analytics", get(dashboard::usage_analytics))
         .route("/v1/combo-health", get(dashboard::combo_health))
