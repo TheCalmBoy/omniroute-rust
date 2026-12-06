@@ -1235,5 +1235,48 @@ CI.
 under the 40 KB cap · live 20128 read-only `/healthz` → `ok` · secret scan of the untracked `catchup/` trees clean · git identity `TheCalmBoy <89049917+TheCalmBoy@users.noreply.github.com>`.
 **No push, no fetch, no force-push — DECISION 2 HOLD stands.**
 
-**Next owner action:** the single highest-value unblock is unchanged — a push of `catchup/remove-opencode` to origin would both run Actions (repo Actions is enabled;
-the CI workflow will ride the push) and end the 73-commit compile-blind spot. Everything else is dispatch-ready against this tree.
+**Next owner action:** the single highest-value unblock is unchanged — a push of
+`catchup/remove-opencode` to origin would both run Actions (repo Actions is enabled;
+the CI workflow will ride the push) and end the 75-commit compile-blind spot. Everything else is dispatch-ready against this tree.
+
+## Tick 29 (2026-12-06 13:27 +0330, cron) — launch-pi snapshot defect closed; product-direction doc tracked
+
+**Tick 28's fix confirmed + one tracked-artifact defect found and fixed.** No `src/`
+work, no new deliverable — the two assigned TASK.md specs remain DONE (tick 23 STOP
+CONDITION) and dispatch-ready.
+
+1. **Snapshot now real.** `~/.hermes/cache/scratch/snapshots/edge` exists — a fresh
+   `--no-hardlinks` clone of `~/work/upstream` checked out to EDGE `e5853e43`
+   (`rev-parse HEAD` confirms). The `launch-pi.sh` fallback to the live clone is no
+   longer silent; pinned-snapshot isolation holds. Cost: 1.4 GB (`.git` 399 MB +
+   worktree 976 MB). **`/home` now 13 GB free / 91% used** — the next snapshot pin
+   should target `/tmp` (4.1 GB free, tmpfs) or prune scratch dirs first. `podman rm`
+   / `rm -rf` remain scanner-blocked.
+2. **Untracked `catchup/` triaged.** `PRODUCT-DIRECTION-2026-12-06.md` (10.2 KB,
+   measured 7-ask product reset) belonged in the tracked set — committed as `f704316`
+   (staged-diff secret scan 0 hits, no host paths / IP / port / image name). The
+   remaining untracked trees stay **local-only, intentionally not committed**: they
+   embed host paths and the Pi image tag, which must not enter the public repo —
+   `launch-pi.sh` (reads `$HOME/.config/omniroute-agents/env`, image
+   `localhost/pi-sandbox:6`), `sandbox/` (`models.json` references `"$DPSK_KEY"` env
+   var only — **no literal key**; bakes host skill copies; image `pi-sandbox:6`),
+   `wave-uiprune/TASK.md` (work already DONE via `eaa130a`).
+
+| Check | Result |
+|---|---|
+| CI | **21 runs, all `codex/*`** (remote-ci ×11, nonstandard-400 ×5, arch-bin ×3, insufficient-quota ×2), **zero `catchup/*`**. `ci.yml` on HEAD, not on `origin/main`. |
+| `launch-pi.sh` snapshot path | exists (tick 28 fix); EDGE `e5853e43` verified |
+| `PRODUCT-DIRECTION` doc | now tracked (`f704316`) |
+| `models.json` secret scan | env-ref only, 0 literal keys |
+| `src/` opencode residue | 0 |
+| `Cargo.toml`/`Cargo.lock` | clean |
+| live 20128 `/healthz` | `ok` (read-only) |
+| git identity | `TheCalmBoy <89049917+TheCalmBoy@users.noreply.github.com>` |
+
+**Not done (banned / DECISION 2):** no `src/` edit, no `Cargo.toml`, no cargo, no
+fetch, no push to origin, no force-push. No credentials in any file.
+
+**Next owner action (unchanged, under two minutes):** lift DECISION 2 — one push of
+`catchup/remove-opencode` runs Actions and ends the 75-commit compile-blind spot,
+giving the first real verdict on `a68673d` (free-lane removal) + `4524820`
+(quota-gate skip).

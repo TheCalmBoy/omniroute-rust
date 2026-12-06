@@ -813,3 +813,37 @@ cleanup has to happen through an approved path.
 **Verified:** `git diff --check` clean · `src/` clean (0 `opencode*` tracked files) ·
 live 20128 read-only `/healthz` → `ok` · secret scan of the untracked `catchup/` trees
 clean · identity `TheCalmBoy`. **No push, no fetch, no force-push — DECISION 2 HOLD.**
+
+## Tick 29 — untracked-set triage: one doc tracked, sandbox tooling deliberately left out
+
+Tick 28 closed the `launch-pi.sh` snapshot defect. This tick went at the remaining
+open loose end from the tick-27 record: five untracked `catchup/` trees sitting in a
+public-repo working directory with nothing recording whether they belong.
+
+**Triage result — one in, four out (deliberate):**
+
+| Path | Size | Decision |
+|---|---|---|
+| `PRODUCT-DIRECTION-2026-12-06.md` | 10.2 KB | **Committed `f704316`** — the measured 7-ask product reset; belongs in the tracked catch-up set. Staged-diff secret scan: 0 hits; no host path, IP, port, or image name in the file. |
+| `launch-pi.sh` | 4.0 KB | **Stays untracked.** Reads `$HOME/.config/omniroute-agents/env`, names image `localhost/pi-sandbox:6`, hardcodes host snapshot/board paths. Host-local tooling, not repo content. |
+| `sandbox/` | 772 KB | **Stays untracked.** 39 files: `models.json`, `settings.json`, `skills-manifest.txt`, 4 baked skill trees. `models.json` holds `"apiKey": "$DPSK_KEY"` — an env-var reference, **no literal key** (verified by grep for quoted key values); still a sandbox image input, not gateway source. |
+| `wave-uiprune/` | 14.7 KB | **Stays untracked.** Work already shipped via `eaa130a`; the spec is a local artifact of a finished wave. |
+
+**Why not track the tooling:** the repository is public and every committed byte is
+public. Committing `launch-pi.sh` + `sandbox/` would publish host absolute paths, the
+private image tag, and the DPSK key *variable name and sourcing convention* — none of
+which are gateway source. If the Pi harness ever wants to be reproducible, it needs a
+scrubbed variant (placeholders for home paths and image names) as its own commit, not
+a raw copy of the working host.
+
+**Also re-confirmed (unchanged):** CI **21 runs, all `codex/*`, zero `catchup/*`** ·
+`/healthz` on 20128 → `ok` · `src/` 0 `opencode*` · `Cargo.toml`/`Cargo.lock` clean ·
+git identity `TheCalmBoy` · `git diff --check` clean. Deliverables unchanged:
+`wave-xlate/TASK.md` 37.4 KB (GO), `wave-sqlite/TASK.md` 39.1 KB (HOLD on the
+`Cargo.toml` APPROVED-EXCEPTION review).
+
+**Tree:** HEAD `f704316` on `catchup/remove-opencode`, 76 ahead of `origin/main`.
+**No push, no fetch, no force-push — DECISION 2 HOLD.**
+
+**Next:** lift DECISION 2. One push of `catchup/remove-opencode` fires Actions and ends
+the 76-commit compile-blind spot — the first real verdict on `a68673d` + `4524820`.
