@@ -53,7 +53,6 @@ fn plain_string_content_never_touches_multipart_file_or_tool_content() {
     });
     let out = responses_request_to_chat_for(&multipart, true);
     let content = &out["messages"][0]["content"];
-    assert_eq(output.json.con, json!(null));
     assert!(content.is_array());
     assert_eq!(content.as_array().unwrap().len(), 2);
     assert_eq!(content[0], json!({"type": "text", "text": "look"}));

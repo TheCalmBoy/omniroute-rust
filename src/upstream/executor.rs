@@ -3,7 +3,9 @@
 
 use crate::config::Config;
 use crate::errors::ApiError;
-use crate::registry::{sanitize_path, AuthHeader, Format, Registry, RegistryEntry, StoredCompatApiType};
+use crate::registry::{
+    sanitize_path, AuthHeader, Format, Registry, RegistryEntry, StoredCompatApiType,
+};
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
@@ -67,9 +69,14 @@ pub fn should_force_responses_upstream(
     }
     // Responses-shaped: at least one of these keys present (`null` counts, as it
     // does for JS `!== undefined`).
-    let responses_shaped = ["input", "previous_response_id", "max_output_tokens", "reasoning"]
-        .iter()
-        .any(|key| body.get(*key).is_some());
+    let responses_shaped = [
+        "input",
+        "previous_response_id",
+        "max_output_tokens",
+        "reasoning",
+    ]
+    .iter()
+    .any(|key| body.get(*key).is_some());
     if !responses_shaped {
         return false;
     }
@@ -122,7 +129,9 @@ pub struct UpstreamResponse {
 // without dragging a live response body into a panic message.
 impl std::fmt::Debug for UpstreamResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UpstreamResponse").field("status", &self.status).finish()
+        f.debug_struct("UpstreamResponse")
+            .field("status", &self.status)
+            .finish()
     }
 }
 
@@ -159,9 +168,11 @@ impl UpstreamResponse {
     /// Stream the body as byte chunks. Transport errors surface as
     /// `std::io::Error` so the SSE pumps handle them uniformly.
     pub fn bytes_stream(self) -> BoxStream<'static, std::io::Result<Bytes>> {
-        Box::pin(self.body.bytes_stream().map(|chunk| {
-            chunk.map_err(|error| std::io::Error::other(error.to_string()))
-        }))
+        Box::pin(
+            self.body
+                .bytes_stream()
+                .map(|chunk| chunk.map_err(|error| std::io::Error::other(error.to_string()))),
+        )
     }
 }
 
@@ -257,7 +268,11 @@ fn new_oc_shape_id(descending: bool) -> String {
         .unwrap_or(0);
     let counter = u128::from(next_oc_counter(now) % 64);
     let raw = ((now << 12) + counter) & 0xffff_ffff_ffff;
-    let value = if descending { (!raw) & 0xffff_ffff_ffff } else { raw };
+    let value = if descending {
+        (!raw) & 0xffff_ffff_ffff
+    } else {
+        raw
+    };
     format!("{value:012x}{}", random_base62_tail())
 }
 
@@ -296,17 +311,11 @@ fn add_opencode_headers(provider: &str, headers: &mut Vec<(String, String)>) {
     set_session_headers(headers, &session);
     headers.push(("x-opencode-client".into(), "cli".into()));
     headers.push(("x-opencode-project".into(), "global".into()));
-    headers.push((
-        "user-agent".into(),
-        OFFICIAL_USER_AGENT.into(),
-    ));
+    headers.push(("user-agent".into(), OFFICIAL_USER_AGENT.into()));
     if provider == "opencode-go" {
         // The Go surface expects the ascending message id; the inference
         // surface rejects the header's mere presence.
-        headers.push((
-            "x-opencode-request".into(),
-            new_request_id(),
-        ));
+        headers.push(("x-opencode-request".into(), new_request_id()));
     }
 }
 
@@ -336,7 +345,10 @@ impl UpstreamClient {
         if let Some(b) = body {
             req = req.body(b);
         }
-        let response = req.timeout(Duration::from_millis(timeout_ms)).send().await?;
+        let response = req
+            .timeout(Duration::from_millis(timeout_ms))
+            .send()
+            .await?;
         Ok(UpstreamResponse::from_reqwest(response))
     }
 
@@ -366,11 +378,17 @@ impl UpstreamClient {
     ) -> Result<UpstreamResponse, UpstreamError> {
         let (client, url) = match exit {
             Exit::Direct => (self.http.clone(), target_url.to_string()),
-            Exit::Pinned { client, url_override, .. } => {
-                (client.clone(), url_override.unwrap_or_else(|| target_url.to_string()))
-            }
+            Exit::Pinned {
+                client,
+                url_override,
+                ..
+            } => (
+                client.clone(),
+                url_override.unwrap_or_else(|| target_url.to_string()),
+            ),
         };
-        self.send(client, &url, method, headers, body, timeout_ms).await
+        self.send(client, &url, method, headers, body, timeout_ms)
+            .await
     }
 
     /// Shared request builder for both exits.
@@ -390,7 +408,10 @@ impl UpstreamClient {
         if let Some(b) = body {
             req = req.body(b);
         }
-        let response = req.timeout(Duration::from_millis(timeout_ms)).send().await?;
+        let response = req
+            .timeout(Duration::from_millis(timeout_ms))
+            .send()
+            .await?;
         Ok(UpstreamResponse::from_reqwest(response))
     }
 }
@@ -475,7 +496,9 @@ pub fn build_upstream_request(
             if let Some(k) = key {
                 match entry.auth_header {
                     AuthHeader::XApiKey => headers.push(("x-api-key".into(), k)),
-                    AuthHeader::Bearer => headers.push(("authorization".into(), format!("Bearer {k}"))),
+                    AuthHeader::Bearer => {
+                        headers.push(("authorization".into(), format!("Bearer {k}")))
+                    }
                     _ => headers.push(("authorization".into(), format!("Bearer {k}"))),
                 }
             }
@@ -514,14 +537,19 @@ pub fn build_upstream_request(
             for (k, v) in &entry.extra_headers {
                 headers.push((k.clone(), v.clone()));
             }
-            let action = if stream { "streamGenerateContent?alt=sse" } else { "generateContent" };
+            let action = if stream {
+                "streamGenerateContent?alt=sse"
+            } else {
+                "generateContent"
+            };
             let url = format!("{base}/models/{model}:{action}");
             Ok((url, headers))
         }
         Format::OpenAI | Format::OpenAIResponses => {
             headers.push(("content-type".into(), "application/json".into()));
             if let Some(k) = key {
-                if entry.auth_header == AuthHeader::Bearer || entry.auth_header == AuthHeader::None {
+                if entry.auth_header == AuthHeader::Bearer || entry.auth_header == AuthHeader::None
+                {
                     headers.push(("authorization".into(), format!("Bearer {k}")));
                 } else {
                     headers.push(("x-api-key".into(), k));
@@ -577,7 +605,11 @@ pub fn upstream_error(status: u16, body: Option<Value>) -> ApiError {
 /// Preserve a bounded plain-text upstream diagnostic when the provider does
 /// not return the usual JSON error envelope. This keeps clients from seeing
 /// only the unhelpful `upstream error <status>` fallback.
-pub fn upstream_error_with_text(status: u16, body: Option<Value>, raw_text: Option<&str>) -> ApiError {
+pub fn upstream_error_with_text(
+    status: u16,
+    body: Option<Value>,
+    raw_text: Option<&str>,
+) -> ApiError {
     let message = body
         .as_ref()
         .and_then(|b| {
@@ -600,7 +632,7 @@ pub fn upstream_error_with_text(status: u16, body: Option<Value>, raw_text: Opti
 mod egress_dispatch_tests {
     use super::*;
     use crate::upstream::egress::{
-        ProxyEntry, ProxyKind, ProxyPool, CF_WORKER_TARGET_HEADER, RotationStrategy,
+        ProxyEntry, ProxyKind, ProxyPool, RotationStrategy, CF_WORKER_TARGET_HEADER,
     };
 
     fn http_entry(id: &str, url: &str) -> ProxyEntry {
@@ -629,9 +661,13 @@ mod egress_dispatch_tests {
         // only reads the two timeouts, so a tempdir + load is the cheapest
         // honest construction (the same shape the sibling `cfg()` uses).
         let dir = tempfile::tempdir().unwrap();
-        unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str()); }
+        unsafe {
+            std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str());
+        }
         let mut c = Config::load(None).unwrap();
-        unsafe { std::env::remove_var("OMNIROUTE_DATA_DIR"); }
+        unsafe {
+            std::env::remove_var("OMNIROUTE_DATA_DIR");
+        }
         let _ = &mut c;
         c
     }
@@ -656,7 +692,10 @@ mod egress_dispatch_tests {
             .await
             .unwrap_err();
         let rendered = err.to_string();
-        assert!(!rendered.contains("proxy"), "a direct dial reports a plain connect failure: {rendered}");
+        assert!(
+            !rendered.contains("proxy"),
+            "a direct dial reports a plain connect failure: {rendered}"
+        );
     }
 
     /// The worker path adds the target-origin header and hits the worker host.
@@ -668,7 +707,10 @@ mod egress_dispatch_tests {
             "https://api.anthropic.com/v1/messages?beta=true",
         )
         .unwrap();
-        assert_eq!(url, "https://relay.example.workers.dev/v1/messages?beta=true");
+        assert_eq!(
+            url,
+            "https://relay.example.workers.dev/v1/messages?beta=true"
+        );
         assert_eq!(origin, "https://api.anthropic.com");
 
         // Drive the shared send path to observe the headers the worker would
@@ -676,19 +718,14 @@ mod egress_dispatch_tests {
         // since a real worker needs network.
         let mut headers = vec![("content-type".into(), "application/json".into())];
         headers.push((CF_WORKER_TARGET_HEADER.into(), origin));
-        assert!(headers.iter().any(|(k, v)| k == CF_WORKER_TARGET_HEADER && v == "https://api.anthropic.com"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == CF_WORKER_TARGET_HEADER && v == "https://api.anthropic.com"));
         // The request still reaches the worker, not the upstream: a connect to
         // the (unreachable here) worker host is the expected failure, and it
         // names the worker host.
         let err = client
-            .send(
-                client.http.clone(),
-                &url,
-                Method::POST,
-                headers,
-                None,
-                500,
-            )
+            .send(client.http.clone(), &url, Method::POST, headers, None, 500)
             .await
             .unwrap_err();
         let rendered = err.to_string();
@@ -706,13 +743,20 @@ mod egress_dispatch_tests {
             .resolve("openai", "conn-1", None, None, 0)
             .unwrap()
             .expect("a healthy entry");
-        assert!(!resolved.rewrite_to_worker, "an HTTP entry tunnels, it does not rewrite");
+        assert!(
+            !resolved.rewrite_to_worker,
+            "an HTTP entry tunnels, it does not rewrite"
+        );
         assert_eq!(resolved.throttle_key(), "http://127.0.0.1:1");
 
         let client = UpstreamClient::new(&test_config());
         let first = pool.client_for("p1").unwrap();
         let second = pool.client_for("p1").unwrap();
-        assert_eq!(pool.client_count(), 1, "one client per entry: built lazily, never per call");
+        assert_eq!(
+            pool.client_count(),
+            1,
+            "one client per entry: built lazily, never per call"
+        );
         let _ = (first, second);
 
         // Dispatch through it: the request goes to the target via the tunnel,
@@ -754,10 +798,15 @@ mod egress_dispatch_tests {
     #[test]
     fn an_unavailable_required_proxy_maps_to_the_egress_error() {
         let mut pool = pool_with(Vec::new());
-        let err = pool.resolve("openai", "conn-1", Some("gone"), None, 0).unwrap_err();
+        let err = pool
+            .resolve("openai", "conn-1", Some("gone"), None, 0)
+            .unwrap_err();
         let api = crate::errors::ApiError::new(503, err.message());
         assert_eq!(api.status, 503);
-        assert_eq!(crate::upstream::egress::EGRESS_ERROR_CODE, "free_lane_egress");
+        assert_eq!(
+            crate::upstream::egress::EGRESS_ERROR_CODE,
+            "free_lane_egress"
+        );
     }
 }
 
@@ -769,12 +818,34 @@ mod tests {
 
     fn cfg() -> Config {
         let dir = tempfile::tempdir().unwrap();
-        unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str()); }
+        unsafe {
+            std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str());
+        }
         let mut c = Config::load(None).unwrap();
-        unsafe { std::env::remove_var("OMNIROUTE_DATA_DIR"); }
-        c.credentials.insert("anthropic".into(), crate::config::ProviderCredentials { api_key: Some("sk-ant".into()), ..Default::default() });
-        c.credentials.insert("openai".into(), crate::config::ProviderCredentials { api_key: Some("sk-oai".into()), ..Default::default() });
-        c.credentials.insert("gemini".into(), crate::config::ProviderCredentials { api_key: Some("g-key".into()), ..Default::default() });
+        unsafe {
+            std::env::remove_var("OMNIROUTE_DATA_DIR");
+        }
+        c.credentials.insert(
+            "anthropic".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("sk-ant".into()),
+                ..Default::default()
+            },
+        );
+        c.credentials.insert(
+            "openai".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("sk-oai".into()),
+                ..Default::default()
+            },
+        );
+        c.credentials.insert(
+            "gemini".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("g-key".into()),
+                ..Default::default()
+            },
+        );
         c
     }
 
@@ -786,12 +857,25 @@ mod tests {
         // public OpenAI/Anthropic API: registration keeps no base and the
         // executor refuses the request instead of shipping the stored key
         // upstream (#13452).
-        reg.register_dynamic("openai-compatible-missing", None, None, None, vec!["m".into()]);
+        reg.register_dynamic(
+            "openai-compatible-missing",
+            None,
+            None,
+            None,
+            vec!["m".into()],
+        );
         let missing = reg.get("openai-compatible-missing").unwrap();
         assert!(missing.is_compatible);
         assert!(missing.base_url.is_empty());
         let err = build_upstream_request(
-            &c, &reg, &missing, "openai-compatible-missing", "m", false, Some("sk-leak".into()), None,
+            &c,
+            &reg,
+            &missing,
+            "openai-compatible-missing",
+            "m",
+            false,
+            Some("sk-leak".into()),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.status, 500);
@@ -800,10 +884,23 @@ mod tests {
             "provider node \"openai-compatible-missing\" has no baseUrl — node missing or connection not hydrated"
         );
 
-        reg.register_dynamic("anthropic-compatible-blank", Some("   ".into()), None, None, vec![]);
+        reg.register_dynamic(
+            "anthropic-compatible-blank",
+            Some("   ".into()),
+            None,
+            None,
+            vec![],
+        );
         let blank = reg.get("anthropic-compatible-blank").unwrap();
         let err = build_upstream_request(
-            &c, &reg, &blank, "anthropic-compatible-blank", "m", false, Some("sk-leak".into()), None,
+            &c,
+            &reg,
+            &blank,
+            "anthropic-compatible-blank",
+            "m",
+            false,
+            Some("sk-leak".into()),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.status, 500);
@@ -822,7 +919,14 @@ mod tests {
         );
         let local = reg.get("openai-compatible-local").unwrap();
         let (url, _) = build_upstream_request(
-            &c, &reg, &local, "openai-compatible-local", "m", false, Some("sk-x".into()), None,
+            &c,
+            &reg,
+            &local,
+            "openai-compatible-local",
+            "m",
+            false,
+            Some("sk-x".into()),
+            None,
         )
         .unwrap();
         assert_eq!(url, "http://127.0.0.1:9999/v1/chat/completions");
@@ -830,15 +934,24 @@ mod tests {
         // Static providers are untouched: they keep the public-API default.
         let openai = reg.get("openai").unwrap();
         assert!(!openai.is_compatible);
-        let (url, _) = build_upstream_request(&c, &reg, &openai, "openai", "gpt-4o", false, None, None).unwrap();
+        let (url, _) =
+            build_upstream_request(&c, &reg, &openai, "openai", "gpt-4o", false, None, None)
+                .unwrap();
         assert_eq!(url, "https://api.openai.com/v1/chat/completions");
     }
 
     #[test]
     fn upstream_error_preserves_plain_text_diagnostic() {
-        let error = upstream_error_with_text(400, None, Some("stream_options is only valid with stream=true"));
+        let error = upstream_error_with_text(
+            400,
+            None,
+            Some("stream_options is only valid with stream=true"),
+        );
         assert_eq!(error.status, 400);
-        assert_eq!(error.message, "stream_options is only valid with stream=true");
+        assert_eq!(
+            error.message,
+            "stream_options is only valid with stream=true"
+        );
     }
 
     #[test]
@@ -846,9 +959,12 @@ mod tests {
         let c = cfg();
         let reg = Registry::new(static_registry());
         let e = reg.get("openai").unwrap();
-        let (url, headers) = build_upstream_request(&c, &reg, &e, "openai", "gpt-4o", false, None, None).unwrap();
+        let (url, headers) =
+            build_upstream_request(&c, &reg, &e, "openai", "gpt-4o", false, None, None).unwrap();
         assert_eq!(url, "https://api.openai.com/v1/chat/completions");
-        assert!(headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer sk-oai"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer sk-oai"));
     }
 
     #[test]
@@ -856,12 +972,26 @@ mod tests {
         let c = cfg();
         let reg = Registry::new(static_registry());
         let e = reg.get("anthropic").unwrap();
-        let (url, headers) = build_upstream_request(&c, &reg, &e, "anthropic", "claude-sonnet-4-5", true, None, None).unwrap();
+        let (url, headers) = build_upstream_request(
+            &c,
+            &reg,
+            &e,
+            "anthropic",
+            "claude-sonnet-4-5",
+            true,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(url.starts_with("https://api.anthropic.com/v1/messages"));
         assert!(url.contains("beta=true"));
         assert!(url.contains("stream=true"));
-        assert!(headers.iter().any(|(k, v)| k == "x-api-key" && v == "sk-ant"));
-        assert!(headers.iter().any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "x-api-key" && v == "sk-ant"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
     }
 
     #[test]
@@ -869,14 +999,28 @@ mod tests {
         let c = cfg();
         let reg = Registry::new(static_registry());
         let e = reg.get("gemini").unwrap();
-        let (url, headers) = build_upstream_request(&c, &reg, &e, "gemini", "gemini-2.5-flash", true, None, None).unwrap();
+        let (url, headers) =
+            build_upstream_request(&c, &reg, &e, "gemini", "gemini-2.5-flash", true, None, None)
+                .unwrap();
         assert_eq!(
             url,
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
         );
-        assert!(headers.iter().any(|(k, v)| k == "x-goog-api-key" && v == "g-key"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "x-goog-api-key" && v == "g-key"));
 
-        let (url, _) = build_upstream_request(&c, &reg, &e, "gemini", "gemini-2.5-flash", false, None, None).unwrap();
+        let (url, _) = build_upstream_request(
+            &c,
+            &reg,
+            &e,
+            "gemini",
+            "gemini-2.5-flash",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(url.ends_with(":generateContent"));
     }
 
@@ -892,8 +1036,21 @@ mod tests {
             vec![],
         );
         let e = reg.get("openai-compatible-deepinfra").unwrap();
-        let (url, _) = build_upstream_request(&c, &reg, &e, "openai-compatible-deepinfra", "m", false, None, None).unwrap();
-        assert_eq!(url, "https://api.deepinfra.com/v1/openai/v4/chat/completions");
+        let (url, _) = build_upstream_request(
+            &c,
+            &reg,
+            &e,
+            "openai-compatible-deepinfra",
+            "m",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://api.deepinfra.com/v1/openai/v4/chat/completions"
+        );
     }
 
     #[test]
@@ -912,7 +1069,17 @@ mod tests {
         );
         let e = reg.get("openai-compatible-no-slash").unwrap();
         assert_eq!(e.chat_path, None);
-        let (url, _) = build_upstream_request(&c, &reg, &e, "openai-compatible-no-slash", "m", false, None, None).unwrap();
+        let (url, _) = build_upstream_request(
+            &c,
+            &reg,
+            &e,
+            "openai-compatible-no-slash",
+            "m",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(url, "https://gateway.example/api/v1/chat/completions");
 
         // `..` traversal is refused the same way.
@@ -925,7 +1092,17 @@ mod tests {
         );
         let e = reg.get("openai-compatible-traversal").unwrap();
         assert_eq!(e.chat_path, None);
-        let (url, _) = build_upstream_request(&c, &reg, &e, "openai-compatible-traversal", "m", false, None, None).unwrap();
+        let (url, _) = build_upstream_request(
+            &c,
+            &reg,
+            &e,
+            "openai-compatible-traversal",
+            "m",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(url, "https://gateway.example/api/v1/chat/completions");
 
         // An empty stored chatPath rejects too (only a real path overrides).
@@ -937,7 +1114,17 @@ mod tests {
             vec![],
         );
         let e = reg.get("openai-compatible-empty-path").unwrap();
-        let (url, _) = build_upstream_request(&c, &reg, &e, "openai-compatible-empty-path", "m", false, None, None).unwrap();
+        let (url, _) = build_upstream_request(
+            &c,
+            &reg,
+            &e,
+            "openai-compatible-empty-path",
+            "m",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(url, "https://gateway.example/api/v1/chat/completions");
     }
 
@@ -953,7 +1140,17 @@ mod tests {
             vec![],
         );
         let e = reg.get("anthropic-compatible-proxy").unwrap();
-        let (url, _) = build_upstream_request(&c, &reg, &e, "anthropic-compatible-proxy", "m", false, None, None).unwrap();
+        let (url, _) = build_upstream_request(
+            &c,
+            &reg,
+            &e,
+            "anthropic-compatible-proxy",
+            "m",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(url, "https://proxy.example/v1/messages");
     }
 
@@ -972,7 +1169,17 @@ mod tests {
             vec![],
         );
         let e = reg.get("anthropic-compatible-cc-no-path").unwrap();
-        let (url, _) = build_upstream_request(&c, &reg, &e, "anthropic-compatible-cc-no-path", "m", false, None, None).unwrap();
+        let (url, _) = build_upstream_request(
+            &c,
+            &reg,
+            &e,
+            "anthropic-compatible-cc-no-path",
+            "m",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(url.starts_with("https://cc-relay.example/chat_completion"));
         assert!(url.contains("beta=true"));
     }
@@ -984,22 +1191,40 @@ mod tests {
         let e = reg.get("openai").unwrap();
         // full-path bases pass through untouched (glm/perplexity/doubao shape)
         let (url, _) = build_upstream_request(
-            &c, &reg, &e, "openai", "gpt-4o", false,
-            None, Some("https://api.z.ai/api/coding/paas/v4/chat/completions".into()),
+            &c,
+            &reg,
+            &e,
+            "openai",
+            "gpt-4o",
+            false,
+            None,
+            Some("https://api.z.ai/api/coding/paas/v4/chat/completions".into()),
         )
         .unwrap();
         assert_eq!(url, "https://api.z.ai/api/coding/paas/v4/chat/completions");
         // .../v1 gains /chat/completions
         let (url, _) = build_upstream_request(
-            &c, &reg, &e, "openai", "gpt-4o", false,
-            None, Some("https://api.openai.com/v1/".into()),
+            &c,
+            &reg,
+            &e,
+            "openai",
+            "gpt-4o",
+            false,
+            None,
+            Some("https://api.openai.com/v1/".into()),
         )
         .unwrap();
         assert_eq!(url, "https://api.openai.com/v1/chat/completions");
         // bare hosts gain /v1/chat/completions
         let (url, _) = build_upstream_request(
-            &c, &reg, &e, "openai", "gpt-4o", false,
-            None, Some("https://api.dify.ai".into()),
+            &c,
+            &reg,
+            &e,
+            "openai",
+            "gpt-4o",
+            false,
+            None,
+            Some("https://api.dify.ai".into()),
         )
         .unwrap();
         assert_eq!(url, "https://api.dify.ai/v1/chat/completions");
@@ -1012,20 +1237,36 @@ mod tests {
         let e = reg.get("openai").unwrap();
         // managed key/base replace the static config
         let (url, headers) = build_upstream_request(
-            &c, &reg, &e, "openai", "gpt-4o", false,
-            Some("sk-managed".into()), Some("https://proxy.local/v1/".into()),
+            &c,
+            &reg,
+            &e,
+            "openai",
+            "gpt-4o",
+            false,
+            Some("sk-managed".into()),
+            Some("https://proxy.local/v1/".into()),
         )
         .unwrap();
         assert_eq!(url, "https://proxy.local/v1/chat/completions");
-        assert!(headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer sk-managed"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer sk-managed"));
         // blank overrides never shadow the registry defaults
         let (url, headers) = build_upstream_request(
-            &c, &reg, &e, "openai", "gpt-4o", false,
-            Some("".into()), Some("  ".into()),
+            &c,
+            &reg,
+            &e,
+            "openai",
+            "gpt-4o",
+            false,
+            Some("".into()),
+            Some("  ".into()),
         )
         .unwrap();
         assert_eq!(url, "https://api.openai.com/v1/chat/completions");
-        assert!(headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer sk-oai"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer sk-oai"));
     }
 
     #[test]
@@ -1034,10 +1275,22 @@ mod tests {
         let reg = Registry::new(static_registry());
         let e = reg.get("opencode-go").unwrap();
         let (_, headers) = build_upstream_request(
-            &c, &reg, &e, "opencode-go", "glm-5.2", false, Some("sk-test".into()), None,
+            &c,
+            &reg,
+            &e,
+            "opencode-go",
+            "glm-5.2",
+            false,
+            Some("sk-test".into()),
+            None,
         )
         .unwrap();
-        let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
         let session = header("x-opencode-session").unwrap();
         let request = header("x-opencode-request").unwrap();
         assert!(session.starts_with("ses_") && session.len() >= 16);
@@ -1056,10 +1309,22 @@ mod tests {
         let reg = Registry::new(static_registry());
         let e = reg.get("opencode").unwrap();
         let (_, headers) = build_upstream_request(
-            &c, &reg, &e, "opencode", "deepseek-v4.1-flash-free", true, Some("public".into()), None,
+            &c,
+            &reg,
+            &e,
+            "opencode",
+            "deepseek-v4.1-flash-free",
+            true,
+            Some("public".into()),
+            None,
         )
         .unwrap();
-        let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
         let session = header("x-opencode-session").unwrap();
         assert!(session.starts_with("ses_") && session.len() >= 16);
         for name in SESSION_HEADER_NAMES {
@@ -1074,7 +1339,9 @@ mod tests {
         let c = cfg();
         let reg = Registry::new(static_registry());
         let e = reg.get("openai").unwrap();
-        let build = |api_type: StoredCompatApiType, chat_path: Option<&str>, base_override: Option<&str>| {
+        let build = |api_type: StoredCompatApiType,
+                     chat_path: Option<&str>,
+                     base_override: Option<&str>| {
             let mut entry = (*e).clone();
             entry.compatible_api_type = api_type;
             entry.chat_path = chat_path.map(str::to_string);
@@ -1145,11 +1412,7 @@ mod tests {
         // static OpenAI providers (nothing stored) still get the normalizer,
         // not the media matrix
         assert_eq!(
-            build(
-                StoredCompatApiType::None,
-                None,
-                Some("https://api.dify.ai")
-            ),
+            build(StoredCompatApiType::None, None, Some("https://api.dify.ai")),
             "https://api.dify.ai/v1/chat/completions"
         );
     }
@@ -1165,7 +1428,11 @@ mod tests {
 
     #[test]
     fn force_responses_needs_the_compatible_family() {
-        assert!(!should_force_responses_upstream("openai", None, &mcp_body()));
+        assert!(!should_force_responses_upstream(
+            "openai",
+            None,
+            &mcp_body()
+        ));
         assert!(should_force_responses_upstream(
             "openai-compatible-acme",
             None,
@@ -1199,12 +1466,20 @@ mod tests {
             "input": [],
             "tools": [{"type": "function", "function": {"name": "f"}}]
         });
-        assert!(!should_force_responses_upstream("openai-compatible-acme", None, &plain));
+        assert!(!should_force_responses_upstream(
+            "openai-compatible-acme",
+            None,
+            &plain
+        ));
         let search = json!({
             "input": [],
             "tools": [{"type": "tool_search_web"}]
         });
-        assert!(should_force_responses_upstream("openai-compatible-acme", None, &search));
+        assert!(should_force_responses_upstream(
+            "openai-compatible-acme",
+            None,
+            &search
+        ));
     }
 
     #[test]
@@ -1230,17 +1505,44 @@ mod tests {
     fn force_responses_rewriter_defers_to_chat_path() {
         let mut entry = RegistryEntry {
             id: "openai-compatible-acme".into(),
-            ..Default::default()
+            aliases: vec![],
+            format: Format::OpenAI,
+            base_url: "https://acme.example/v1".into(),
+            auth_header: AuthHeader::Bearer,
+            auth_type: crate::registry::AuthType::ApiKey,
+            is_local: false,
+            force_stream: false,
+            url_suffix: "".into(),
+            extra_headers: Vec::new(),
+            default_models: vec![],
+            chat_path: None,
+            is_cc: false,
+            passthrough_models: false,
+            compatible_api_type: StoredCompatApiType::None,
+            is_compatible: true,
+            requires_plain_string_content: false,
         };
         entry.chat_path = Some("/custom".into());
         assert_eq!(
-            with_forced_responses_upstream(&entry, "openai-compatible-acme", None, &mcp_body(), false),
+            with_forced_responses_upstream(
+                &entry,
+                "openai-compatible-acme",
+                None,
+                &mcp_body(),
+                false
+            ),
             None,
             "an explicit chat_path wins over the forced /responses surface"
         );
         entry.chat_path = None;
         assert_eq!(
-            with_forced_responses_upstream(&entry, "openai-compatible-acme", None, &mcp_body(), false),
+            with_forced_responses_upstream(
+                &entry,
+                "openai-compatible-acme",
+                None,
+                &mcp_body(),
+                false
+            ),
             Some(Format::OpenAIResponses)
         );
     }
@@ -1249,7 +1551,22 @@ mod tests {
     fn operator_flag_forces_without_a_trigger_tool() {
         let entry = RegistryEntry {
             id: "openai-compatible-acme".into(),
-            ..Default::default()
+            aliases: vec![],
+            format: Format::OpenAI,
+            base_url: "https://acme.example/v1".into(),
+            auth_header: AuthHeader::Bearer,
+            auth_type: crate::registry::AuthType::ApiKey,
+            is_local: false,
+            force_stream: false,
+            url_suffix: "".into(),
+            extra_headers: Vec::new(),
+            default_models: vec![],
+            chat_path: None,
+            is_cc: false,
+            passthrough_models: false,
+            compatible_api_type: StoredCompatApiType::None,
+            is_compatible: true,
+            requires_plain_string_content: false,
         };
         let plain = json!({"messages": [{"role": "user", "content": "hi"}]});
         assert_eq!(
