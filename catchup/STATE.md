@@ -963,3 +963,34 @@ No `src/` edit, no `Cargo.toml` edit, no cargo, no push. **DECISION 2 HOLD: ahea
 - `catchup/wave-sqlite/TASK.md` — 39,064 B, but it is **modified in the working tree**;
   diff it before dispatch.
 - `catchup/wave-uiprune/TASK.md` (14,749 B) — **OBSOLETE**, superseded by `eaa130a`.
+
+## 09:05 — Bun/BoringSSL transport deleted (`03987d9`, -3,074 lines)
+
+`a68673d` left the free lane's transport behind: `execute_free_lane`
+(`executor.rs:253`) had **zero callers** and `bun::post_via` was reachable only
+from it, so the whole 2,569-line `src/upstream/bun.rs` is gone — BoringSSL
+ClientHello + JA3/JA4 consts, the raw-socket HTTP/1.1 writer, HTTP CONNECT and
+SOCKS5 tunnels, `RawResponse`, the four compression decoders and their tests.
+
+`boring`, `flate2`, `brotli`, `ruzstd` are out of `Cargo.toml`; `boring-sys`,
+`ruzstd` and `cmake` are out of `Cargo.lock`, so the **cmake >= 3.22 / C++
+toolchain build requirement is gone**. `reqwest`'s own `brotli` feature is
+untouched, which is why `flate2`/`brotli` still appear in the lock as
+`compression-codecs` transitive deps.
+
+**Kept for Phase C:** `Egress`, `mask_proxy_url`, `mask_egress_label`,
+`validate_proxy_url`, `EGRESS_ERROR_CODE` now live in the transport-free
+`src/upstream/egress.rs`. The tunnel that used them is what was deleted.
+
+**Removed as orphaned:** `UpstreamError::Egress` + its `chat_core` arm,
+`ApiError::free_lane_unavailable` + `redact_auth_status_tokens` + two tests,
+`admin.rs::probe_egress` (already reduced to `let _ = probe_egress(..)`), and
+`UpstreamBody::Stream` (one transport left).
+
+**Verified:** `cargo build --release` green in 45 s; `cargo test --lib` 405 pass.
+The 6 failures are all in `src/router/combo.rs`, which this commit does not
+touch: they seed their fixtures with `crate::opencode_free::install_live`, a
+function `a68673d` deleted, so the free roster resolves to nothing and
+`auto/*-free` asserts against `zen-*-free` ids that no longer exist. Pre-existing
+at `8cdc26f`, not caused here, and not fixed here — `combo.rs` is another
+session's file.
