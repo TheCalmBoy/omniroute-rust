@@ -739,3 +739,20 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - Also written earlier this run: `wave-uiprune/TASK.md` (14.7 KB) awaiting the user's
   `go uiprune all|24`. `wave-sqlite` and `wave-xlate` specs untouched, still valid.
 - No src/ edit, no cargo, no push. DECISION 2 HOLD stands.
+
+## 06:36 — live session is executing the removal; do not touch src/
+
+- While this tick was measuring, **a second Hermes session began applying the removal
+  for real.** File mtimes: `chat_core.rs` 06:28, `config.rs` 06:33 — both after my
+  06:20 snapshot. `git diff --stat` shows `chat_core.rs −1057`, `models.rs −510`,
+  `state.rs −57/−3`, `usage_probe.rs +363` (the balance-parse move), `config.rs ±100`.
+- **Progress: 145 → 98 refs to the deleted modules in ~8 min.** Remaining:
+  integration 29, combo 23, admin 17, executor 9, config 9, probe test 7, state 3,
+  security 1.
+- **It is following the out-of-scope rule from `wave-opcode/TASK.md`:** `registry.rs`,
+  `model_catalog.rs`, `upstream/` and `upstream/bun.rs` are all untouched.
+- **Do not `git add -A` or commit `src/`, and do not edit `src/` this tick or next.**
+  A background job committing mid-edit produces a non-compiling commit that looks
+  authoritative. Let it finish, then review `git diff` against the §5 checklist.
+- `wave-opcode/TASK.md` stays as the acceptance checklist rather than a dispatch
+  target, until it is clear whether that session finishes all 12 steps.
