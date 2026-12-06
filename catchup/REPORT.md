@@ -467,3 +467,50 @@ APPROVED-EXCEPTION review for sqlx 0.9; dispatch authorization).
 **Next action (you, <2 min):** reply **"go gap 1+2"** (translator wave, no
 `Cargo.toml` touch) or **"go sqlite"** (needs your manual `Cargo.toml` +
 `Cargo.lock` review first).
+
+---
+
+## Tick 27 — measured the sqlite lock delta; two spec errors fixed (2026-12-06 03:30 +0330)
+
+`DONE: spec corrected with measured lock numbers; both waves dispatch-ready.`
+
+Previous ticks predicted what `Cargo.lock` would gain. This one **measured it**, by
+resolving the §4.1 sqlx block against the real repo manifest (v1.2.1, mimalloc
+included) with existing pins held:
+
+| | |
+|---|---|
+| Entries | 269 → 317 (**+48 added**) |
+| Removed | 0 |
+| Version bumps | 0 (every pre-existing crate keeps its exact version) |
+| sqlx | 0.9.1, `libsqlite3-sys` 0.40.0 |
+
+**Two spec claims were wrong and would have failed a correct lock at review:**
+
+1. It predicted `home` and `indexmap` would appear. Neither does — sqlx 0.9 uses
+   `etcetera` + `whoami`, and `indexmap 2.14.2` is already in the tree.
+2. It listed five crates (`block-buffer`, `crypto-common`, `digest`, `hashbrown`,
+   `sha2`) as things that must not change. They **do** change — each gains a
+   *second* version beside the existing one, because sqlx 0.9 pulls the sha2-0.11
+   stack while the fork keeps its own `sha2 = "0.10"` pin. The old wording would
+   have made a correct lock look like unrelated churn.
+
+**Also fixed a blocking defect in the migration recipe.** §3.3 built the migrator
+with `Migrator::new(Path)`, a *runtime* directory read — contradicting §4.2's
+compile-time embedding and breaking any deployed binary with no `src/` beside it.
+Now uses the embedded `sqlx::migrate!` macro feeding `with_migrations`. §4.3's pool
+bootstrap was still calling raw `migrate!`, which aborts on the 007/009/018
+duplicate columns — also fixed, and the API claims re-verified against the local
+`sqlx-core-0.9.1` source (`with_migrations:89`, `iter():149`, `Migration: Clone`).
+
+**Pitfall recorded for the worker:** `cargo generate-lockfile` re-resolves the whole
+graph (136 changed lines when I tried it) — never use it to confirm this delta.
+Compare `[[package]]` name+version pairs; a name-keyed diff hides exactly the five
+dual-version crates above.
+
+**Drift: none.** Fetched `3a3e817a`; all 7 xlate gap files are byte-identical to
+the `e5853e43` pin. Both specs dispatch-ready. Spec sizes 38,845 B / 37,395 B.
+
+**Next action (you, <2 min):** reply **`go gap 1+2`** — the translator wave needs no
+`Cargo.toml` change and is the higher-value of the two. `go sqlite` still needs your
+manual review of the 48-crate lock delta above.

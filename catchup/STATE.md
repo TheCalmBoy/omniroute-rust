@@ -687,3 +687,31 @@ Verify the wave-1 smoke (single `cm-translator-001` shard via `dispatch.sh`) suc
 - **SQLite spec:** migrations `001`–`020` byte-identical between `e5853e43` and tip `3a3e817a` (`git diff --stat` → empty). Inventory + sqlx 0.9 pin note unchanged.
 - **Xlate spec:** all 7 cited upstream target files (`mediaContentParts`, `maxTokensHelper`, `schemaCoercion`, `deepseekWebTools`, `deepseekWebToolBinding`, `postTranslationCompression`, `audioTranslation`) `SAME` at tip. The 10 changed translator files between pin and tip are all *out of scope*.
 - No TASK.md edit, no src/ edit, no cargo, no push. DECISION 2 HOLD stands. Stop condition remains met — next step is user-gated code work.
+
+## Overnight tick 2026-12-06 03:30 — measured the sqlite lock delta, fixed two spec errors
+
+- **Did real work, not another re-validation pass.** Resolved the actual `Cargo.lock`
+  delta for the §4.1 sqlx block in a scratch copy (`~/…/scratch/lockdelta3`) with
+  the real repo manifest (v1.2.1, mimalloc present) and existing pins held.
+- **Measured:** `269 → 317` entries, **+48 added, 0 removed, 0 bumps**. `sqlx`
+  resolves to **0.9.1**; `libsqlite3-sys` 0.40.0.
+- **Corrected two wrong spec claims** (both would have failed a correct lock at
+  review): `home`/`indexmap` do **not** appear (`etcetera` + `whoami` do);
+  five crates (`block-buffer`, `crypto-common`, `digest`, `hashbrown`, `sha2`)
+  gain a **second** version beside the old one (sha2-0.11 stack vs fork's own
+  sha2-0.10 pin) — old wording called that "unrelated churn".
+- **Fixed a real blocking defect in §3.3/§4.3:** the recipe used
+  `Migrator::new(Path)`, a runtime directory read that contradicts §4.2's
+  compile-time embedding and breaks a deployed binary. Now uses the embedded
+  `sqlite::migrate!` macro → `with_migrations`. §4.3's pool bootstrap was still
+  calling raw `migrate!`, which aborts on 007/009/018 — also fixed.
+- **API re-verified against local `sqlx-core-0.9.1`** (`with_migrations:89`,
+  `iter():149`, `Migration: Clone`), not 0.9.0 as the spec claimed.
+- Recorded the resolver pitfall: `cargo generate-lockfile` re-resolves the whole
+  graph (136 changed lines) — never use it to verify this delta; diff
+  `[[package]]` name+version pairs, since name-keyed diffs hide dual-version crates.
+- **Upstream drift: none.** Fetch of `3a3e817a` done; `git diff --stat e5853e43
+  3a3e817a` over the 7 xlate gap files → empty. Both specs dispatch-ready.
+- Commit `fd82575`. Only `catchup/wave-sqlite/TASK.md` touched — no `src/`,
+  `Cargo.toml`, `.github/`. No cargo build, no push. DECISION 2 HOLD stands.
+- Sizes after edit: sqlite 38,845 B, xlate 37,395 B (cap 40 KB each).
