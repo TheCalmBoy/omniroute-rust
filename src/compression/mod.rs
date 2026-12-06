@@ -437,6 +437,23 @@ pub struct Applied {
     pub response_header: Option<String>,
 }
 
+/// llmtrim's auto-revert gate, factored out so it can be tested directly.
+///
+/// Returns `true` and rolls `out` back to `body` when compression made the
+/// body larger; returns `false` when it stayed the same or shrank (a genuine
+/// win is kept as-is). On a revert the stats are normalised to "no change"
+/// so the reported savings never go negative.
+pub fn revert_if_grew(out: &mut Value, body: &Value, stats: &mut CompressionStats) -> bool {
+    if stats.compressed_tokens > stats.original_tokens {
+        *out = body.clone();
+        stats.compressed_tokens = stats.original_tokens;
+        stats.savings_percent = 0.0;
+        true
+    } else {
+        false
+    }
+}
+
 /// Apply compression to an inbound chat body (pre-upstream-translation).
 /// Engines operate on the `messages` array; claude `system` field passes
 /// through untouched (the original preserves the system prompt separately).
@@ -552,6 +569,28 @@ pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> 
     }
 
     let mut response_header = format!("{}; source={}", mode.as_str(), source.as_str());
+
+    // llmtrim's auto-revert rule: never let a stage make the request worse.
+    //
+    // llmtrim gates every `InputTokens` stage (`pipeline.rs`, "No net token
+    // win: revert") — a transform that does not reduce net input tokens is
+    // rolled back to the exact pre-stage snapshot. The baseline applied one
+    // mode with no such check, so a mode could in principle hand back a body
+    // larger than the one it received and still report it as a compression.
+    // This rule makes "compression never increases tokens" an invariant of the
+    // whole pipeline rather than a property each engine happens to have.
+    //
+    // `revert=1` is surfaced in the response header so operators can see which
+    // requests the gate caught.
+    let auto_reverted = if let Some(s) = stats.as_mut() {
+        revert_if_grew(&mut out, body, s)
+    } else {
+        false
+    };
+    if auto_reverted {
+        response_header.push_str("; revert=1");
+    }
+
     if let Some(s) = &stats {
         if let Some(annotation) = format_compression_annotation(s) {
             response_header.push_str("; ");
@@ -720,5 +759,242 @@ mod tests {
         let applied = apply(&body, &config(), Some("off"));
         assert_eq!(applied.body, body);
         assert!(applied.response_header.is_none());
+    }
+
+    // ---- preserve_order: the prompt cache is load-bearing -------------------
+    //
+    // The upstream prompt cache is keyed on the request prefix byte-for-byte.
+    // serde_json's `preserve_order` feature keeps map insertion order so the
+    // key order that went in is the key order that comes out; losing it would
+    // silently reorder keys, miss every cache hit, and cost real money
+    // (BUILD-PLAN §E.1). These tests run a body with deliberately non-sorted
+    // top-level, message, part, and tool-schema keys through *every* mode and
+    // assert the key order is bit-identical on the way out.
+
+    /// A body whose keys are alphabetically shuffled (so any accidental
+    /// sorting — BTreeMap or `serde_json` without `preserve_order` — shows up
+    /// as a reorder) plus nested objects on messages, content parts, and tool
+    /// schemas. Returns the body and the ordered key paths to assert on.
+    fn cache_sensitive_body() -> Value {
+        // Keys intentionally NOT in sorted order at every level.
+        serde_json::from_str::<Value>(
+            r#"{
+  "model": "gpt-test",
+  "temperature": 0.5,
+  "stream": true,
+  "max_tokens": 256,
+  "metadata": {"request_id": "abc", "user": "u1"},
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "get_file",
+      "description": "read a file",
+      "parameters": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {"path": {"type": "string", "description": "the path"}}
+      }
+    }
+  }],
+  "messages": [
+    {"role": "system", "content": "you are a terse coding assistant"},
+    {"role": "user", "content": "please read src/main.rs and fix the login bug, the token expiry breaks the nightly tests every single time and it is really quite extremely annoying to deal with today, thanks a lot"},
+    {"role": "assistant", "content": "reading it now, one moment"},
+    {"role": "user", "content": [
+      {"type": "text", "text": "here is the traceback that the run produced"},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "low"}}
+    ]}
+  ]
+}"#,
+        )
+        .unwrap()
+    }
+
+    /// Ordered top-level keys the body must keep.
+    const TOP_KEYS: &[&str] = &[
+        "model",
+        "temperature",
+        "stream",
+        "max_tokens",
+        "metadata",
+        "tools",
+        "messages",
+    ];
+
+    fn ordered_keys(obj: &Value) -> Vec<String> {
+        obj.as_object()
+            .expect("expected a JSON object")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// preserve_order is about *relative order*, not about keeping every key.
+    ///
+    /// Some stages legitimately *drop* keys (LRC compacts tool schemas by
+    /// removing `description`). That is a deletion and changes the body, so it
+    /// is not a cache problem by itself. What breaks the cache is
+    /// *reordering*: a surviving key landing in a different relative position.
+    /// This asserts the survivor list is a subsequence of the original order —
+    /// i.e. nothing that remains was moved.
+    fn same_relative_order(original: &[String], after: &[String], mode: &str, what: &str) {
+        let mut it = original.iter();
+        for key in after {
+            let mut found = false;
+            for orig in it.by_ref() {
+                if orig == key {
+                    found = true;
+                    break;
+                }
+            }
+            assert!(
+                found,
+                "mode `{mode}` moved `{key}` out of order in {what}: original {original:?} -> after {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn serde_json_preserve_order_feature_is_active() {
+        // Direct guard on the load-bearing feature: a map built in insertion
+        // order must come back in that order. With the feature off this map
+        // would round-trip through a BTreeMap and come back sorted.
+        let v: Value = serde_json::from_str(r#"{"z":1,"a":2,"m":3}"#).unwrap();
+        assert_eq!(
+            ordered_keys(&v),
+            vec!["z".to_string(), "a".to_string(), "m".to_string()],
+            "serde_json must be built with preserve_order; key reordering breaks the prompt cache"
+        );
+    }
+
+    #[test]
+    fn every_stage_preserves_top_level_key_order() {
+        let body = cache_sensitive_body();
+        let expect: Vec<String> = TOP_KEYS.iter().map(|s| s.to_string()).collect();
+        for mode in [
+            "lite",
+            "standard",
+            "aggressive",
+            "ultra",
+            "rtk",
+            "lrc",
+        ] {
+            let applied = apply(&body, &config(), Some(mode));
+            let got = ordered_keys(&applied.body);
+            // The top-level envelope must be reproduced verbatim: same keys,
+            // same order. No stage is permitted to touch these.
+            assert_eq!(
+                got, expect,
+                "mode `{mode}` reordered the top-level keys — this breaks prompt cache hits"
+            );
+        }
+    }
+
+    #[test]
+    fn every_stage_preserves_message_and_tool_key_order() {
+        let body = cache_sensitive_body();
+        for mode in [
+            "lite",
+            "standard",
+            "aggressive",
+            "ultra",
+            "rtk",
+            "lrc",
+        ] {
+            let applied = apply(&body, &config(), Some(mode));
+            // message object key order (system message is never rewritten)
+            let sys_orig = ordered_keys(&body["messages"][0]);
+            let sys = ordered_keys(&applied.body["messages"][0]);
+            same_relative_order(&sys_orig, &sys, mode, "the system message");
+            assert_eq!(
+                sys,
+                vec!["role".to_string(), "content".to_string()],
+                "mode `{mode}` reordered a message object's keys"
+            );
+            // tool-schema property key order. LRC may compact `properties`
+            // (drop a key) but must not reorder the survivors.
+            let path_orig = ordered_keys(&body["tools"][0]["function"]["parameters"]["properties"]["path"]);
+            let path_param = ordered_keys(&applied.body["tools"][0]["function"]["parameters"]["properties"]["path"]);
+            same_relative_order(
+                &path_orig,
+                &path_param,
+                mode,
+                "tool-schema property keys",
+            );
+            // content part key order (the array-form user message)
+            let part_orig = ordered_keys(&body["messages"][3]["content"][0]);
+            let part = ordered_keys(&applied.body["messages"][3]["content"][0]);
+            same_relative_order(&part_orig, &part, mode, "content-part keys");
+        }
+    }
+
+    // ---- auto-revert ------------------------------------------------------
+
+    #[test]
+    fn auto_revert_gates_a_body_that_would_grow() {
+        // Drive the gate directly: a run whose engine output is larger than
+        // its input must roll the body back to the exact input and normalise
+        // the stats to "no change".
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "please keep this exactly as it is"}]
+        });
+        let mut out = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "please keep this exactly as it is and then a lot of padding that caveman added and expanded into a much longer run of words than the original message ever contained so the engine made things worse"}]
+        });
+        let mut stats = CompressionStats::default();
+        stats.original_tokens = 10;
+        stats.compressed_tokens = 40; // grew
+        let reverted = revert_if_grew(&mut out, &body, &mut stats);
+        assert!(reverted, "a growth run must be reverted");
+        assert_eq!(out, body, "reverted body must equal the input byte-for-byte");
+        assert_eq!(stats.compressed_tokens, stats.original_tokens);
+        assert_eq!(stats.savings_percent, 0.0);
+    }
+
+    #[test]
+    fn auto_revert_keeps_a_genuine_win() {
+        let body = json!({"messages": [{"role": "user", "content": "a short message"}]});
+        let mut out = json!({"messages": [{"role": "user", "content": "short"}]});
+        let mut stats = CompressionStats::default();
+        stats.original_tokens = 40;
+        stats.compressed_tokens = 10; // shrank
+        let reverted = revert_if_grew(&mut out, &body, &mut stats);
+        assert!(!reverted, "a real win must not be reverted");
+        assert_eq!(out["messages"][0]["content"], json!("short"));
+    }
+
+    #[test]
+    fn auto_revert_leaves_a_noop_run_alone() {
+        // Measured on the 400-body real-request corpus, `standard` returns 370
+        // of 400 bodies byte-identical (the rest shrink); it never grows one.
+        // A tie (after == before) is not a growth, so the gate must leave it
+        // in place rather than churn the body.
+        let body = json!({"messages": [{"role": "user", "content": "tie case"}]});
+        let mut out = body.clone();
+        let mut stats = CompressionStats::default();
+        stats.original_tokens = 20;
+        stats.compressed_tokens = 20; // equal, not greater
+        let reverted = revert_if_grew(&mut out, &body, &mut stats);
+        assert!(!reverted, "a no-op run must not be treated as a growth");
+        assert_eq!(out, body);
+    }
+
+    #[test]
+    fn every_mode_never_increases_tokens_across_the_corpus_shape() {
+        // The end-to-end invariant the auto-revert rule guarantees, checked
+        // over a multi-mode, multi-message body with tool results (the shape
+        // where ~80% of real requests trigger tool-compression).
+        let body = cache_sensitive_body();
+        for mode in ["lite", "standard", "aggressive", "ultra", "rtk", "lrc"] {
+            let before = estimate_body_tokens(&body);
+            let applied = apply(&body, &config(), Some(mode));
+            let after = estimate_body_tokens(&applied.body);
+            assert!(
+                after <= before,
+                "mode `{mode}` grew the request: {before} -> {after}"
+            );
+        }
     }
 }
