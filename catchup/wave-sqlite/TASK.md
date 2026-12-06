@@ -189,26 +189,33 @@ so they diverge from upstream.
 **Required resolution (pick one, record the choice in the PR body):**
 
 1. **Preferred — filter the migrator in code, mirroring upstream.** sqlx exposes a public
-   constructor for exactly this: `Migrator::with_migrations(vec![...])`. Build the source
-   once, drop the three colliding versions, run the rest:
+   constructor for exactly this: `Migrator::with_migrations(vec![...])`. Build from the
+   **embedded** source (keep `include_str!` / compile-time embedding as §4.2 specifies —
+   do **not** read the directory at runtime; a deployed binary has no `src/` next to it),
+   drop the three colliding versions, run the rest:
 
    ```rust
-   let full = sqlx::migrate::Migrator::new(std::path::Path::new("src/db/migrations")).await?;
-   let kept: Vec<sqlx::migrate::Migration> = full
-       .iter()
-       .filter(|m| ![7_i64, 9, 18].contains(&m.version))
-       .cloned()
-       .collect();
-   sqlx::migrate::Migrator::with_migrations(kept).run(&pool).await?;
+   // Embedded Source: the same macro §4.2 uses. `SQLX_OFFLINE`-safe, no runtime fs read.
+   static FULL: sqlx::migrate::Migrator = sqlx::migrate!("./src/db/migrations");
+
+   fn migrator() -> sqlx::migrate::Migrator {
+       let kept: Vec<sqlx::migrate::Migration> = FULL
+           .iter()
+           .filter(|m| ![7_i64, 9, 18].contains(&m.version))
+           .cloned()
+           .collect();
+       sqlx::migrate::Migrator::with_migrations(kept)
+   }
+   // boot: migrator().run(&pool).await?;
    ```
 
-   `iter()` and `with_migrations` are both `pub` (`sqlx-core/src/migrate/migrator.rs:89,149`),
-   and `Migration: Clone`. The `.sql` files stay **verbatim** on disk, filenames and sequence
-   numbers preserved, so a later wave can still diff them against upstream. Behaviour matches
-   upstream on a fresh DB: upstream also skips 007/009/018 there, because 001 has already
-   created the columns by the time the runner reaches them. **API verified against
-   sqlx-core 0.9.0** (the version in the local registry); if Cargo.toml pins a different
-   major, re-read `migrator.rs` before relying on it.
+   `Migrator::iter()` (`sqlx-core 0.9.1:149`) returns `slice::Iter<'_, Migration>`,
+   `Migration` derives `Clone` (`migration.rs:9`), and `with_migrations`
+   (`migrator.rs:89`) is `pub fn(mut migrations: Vec<Migration>) -> Self` — verified in the
+   local `sqlx-core-0.9.1` source, not 0.9.0. The `.sql` files stay **verbatim** on disk,
+   filenames and sequence numbers preserved, so a later wave can still diff them against
+   upstream. Behaviour matches upstream on a fresh DB: upstream also skips 007/009/018
+   there, because 001 has already created the columns by the time the runner reaches them.
 
    **Do not hand-`INSERT` into `_sqlx_migrations`.** The runner compares the stored
    `checksum` blob against SHA-384 of the file text and returns
@@ -289,13 +296,45 @@ code. Required sequence:
    rewrite `Cargo.lock`.
 3. Commit `Cargo.toml` **and** `Cargo.lock` together in the same commit. A
    `Cargo.toml`-only diff is an automatic review rejection.
-4. Confirm the lock gained exactly the sqlx family (plus `libsqlite3-sys`,
-   `sqlx-macros*`, `hashlink`, `atoi`, `flume`, `futures-intrusive`,
-   `hex`, `home`, `indexmap`, `stringprep`, `unicode-bidi`, `unicode-normalization`)
-   and **no** `native-tls`/`openssl-sys` (that would mean `default-features=false`
-   was dropped).
+4. Confirm the lock gained the sqlx family. **Measured delta** (resolved
+   locally with cargo, existing pins held): `269 → 317` entries, **`+48`
+   added, `0` removed, `0` version bumps** — every pre-existing crate
+   keeps its exact version. `sqlx` resolves to **0.9.1**, not 0.9.0.
+   The full added set (48) is:
+   `allocator-api2, atoi, autocfg, block-buffer 0.12.1, byteorder, cmov,
+   crc, crc-catalog, crossbeam-queue, crypto-common 0.2.2, ctutils,
+   digest 0.11.3, dotenvy, etcetera, event-listener, flume, foldhash,
+   futures-intrusive, hashbrown 0.16.1, hashlink, hex, hkdf, hmac,
+   hybrid-array, libredox, libsqlite3-sys 0.40.0, md-5, num-traits,
+   objc2-core-foundation, objc2-system-configuration, parking,
+   pkg-config, sha1, sha2 0.11.3, spin, sqlx, sqlx-core, sqlx-macros,
+   sqlx-macros-core, sqlx-mysql, sqlx-postgres, sqlx-sqlite,
+   stringprep, unicode-bidi, unicode-normalization, unicode-properties,
+   vcpkg, whoami`.
+   **Five crates gain a second version beside the existing one** (the
+   lockfile now carries both): `block-buffer` 0.10.4 + 0.12.1,
+   `crypto-common` 0.1.7 + 0.2.2, `digest` 0.10.7 + 0.11.3,
+   `hashbrown` 0.14.5 + 0.16.1 + 0.17.1, `sha2` 0.10.9 + 0.11.3. This is
+   the sha2-0.11 stack sqlx 0.9 pulls in; the old versions stay because
+   the fork's own `sha2 = "0.10"` still needs them. **This is correct and
+   expected — do not "fix" it** and do not bump the fork's own pin.
+   The spec's earlier prediction was wrong on two crates: **`home` does
+   not appear** (sqlx 0.9 uses `etcetera` + `whoami`), and **`indexmap`
+   does not appear as new** (`2.14.2` already in the tree).
+   Authoritative check: **`home` absent; `etcetera` + `whoami` present;
+   `sqlx-mysql` + `sqlx-postgres` present**. The last two are optional
+   (`?`) deps of `sqlx-macros-core`; `Cargo.lock` is feature-independent,
+   so they are recorded even though only the `sqlite` feature is on —
+   they are **not** compiled into the binary. Do not remove them from the
+   lock by hand.
 5. Do **not** run `cargo update -p <anything else>` — that churns unrelated pins.
    Only new crates may appear; existing versions must stay byte-identical.
+   **Verification pitfall:** `cargo generate-lockfile` re-resolves the
+   whole graph and rewrites unrelated pins (136 changed lines when tried).
+   Use `cargo build`/`cargo metadata` on the *existing* lock instead, and
+   compare with a `[[package]]`-aware diff (name+version pairs) — a
+   name-keyed diff hides the dual-version crates above and will make a
+   correct lock look like it "bumped" sha2.
 
 - The `chrono` feature is **omitted** on purpose: upstream timestamps are
   ISO-8601 `TEXT` and the fork already formats them as `String` via
@@ -339,7 +378,9 @@ let pool = SqlitePoolOptions::new()
     .max_connections(4)           // 1 writer + 3 readers; WAL allows concurrent reads
     .acquire_timeout(Duration::from_secs(5))
     .connect_with(opts).await?;
-sqlx::migrate!("./src/db/migrations").run(&pool).await?;
+// NOT `sqlx::migrate!(...).run(&pool)` — the raw migrator aborts on 007/009/018.
+// Use the filtered migrator from §3.3 (embedded, minus the three colliding versions).
+super::migrator().run(&pool).await?;
 ```
 
 - WAL mode produces `-wal` and `-shm` sidecar files next to `omniroute.db`.
@@ -585,8 +626,11 @@ This spike is done when **all** of the following are true:
       lines have moved — re-grep). `src/state.rs` is unchanged.
 - [ ] New tests in `tests/sqlite_persistence.rs` pass.
 - [ ] `cargo test --locked --all-features` is green (on CI; not run locally).
-- [ ] `Cargo.lock` updated in the same commit as `Cargo.toml`, with the sqlx
-      family added and no unrelated version churn, and no `openssl-sys`.
+- [ ] `Cargo.lock` updated in the same commit as `Cargo.toml`, gaining exactly
+      the 48 crates listed in §4.1 step 4 (`+48`, `0` removed, `0` bumps; five
+      crates gain a second version alongside the old one — `block-buffer`,
+      `crypto-common`, `digest`, `hashbrown`, `sha2`), `home` absent,
+      `etcetera` + `whoami` present, and no `openssl-sys`/`native-tls`.
 - [ ] Clippy adds **no new** warnings. Do **not** gate on
       `cargo clippy --all-targets -- -D warnings` — the tree has pre-existing
       warnings and `-D warnings` fails on a clean checkout (`AGENTS.md`).
