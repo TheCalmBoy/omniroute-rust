@@ -39,6 +39,12 @@ if [ ! -x /usr/local/bin/pi ] && [ -f "$PI_JS" ]; then
   export PATH="$(dirname "$PI_BIN"):$PATH"
 fi
 
+# Model is chosen by PI_MODEL (default SUB). It MUST live before "$@" so a
+# prompt passed as a positional arg can never shadow it, and it must not be
+# hardcoded — a hardcoded --model here silently overrode every caller's choice.
+PI_MODEL="${PI_MODEL:-SUB}"
+PI_THINK="${PI_THINK:-high}"
+
 exec pi --print --no-session --approve \
-  --provider omniroute --model DPSK-B \
+  --provider omniroute --model "$PI_MODEL" --thinking "$PI_THINK" \
   "$@"
