@@ -2202,6 +2202,29 @@ async fn dashboard_shell_served() {
     assert!(js.contains("iconAccent"), "icon accent helper");
     assert!(js.contains("dataset.theme"), "theme toggle");
 
+    // sidebar prune: unimplemented subsystems must not appear as nav entries.
+    // Each id below pointed at an upstreamPlaceholder() page with no backend.
+    for gone in [
+        "a2a", "acpagents", "agentbridge", "agentskills", "analyticsevals",
+        "analyticssearch", "apiendpoints", "audita2a", "auditmcp", "chaos",
+        "cliagents", "cloudagents", "conductor", "conversations", "costs",
+        "costsbudget", "costspricing", "discovery", "freeproviderrankings",
+        "gamificationadmin", "leaderboard", "logsconsole", "logsproxy",
+        "logstimeline", "mcp", "media", "memory", "omniskills", "orchestration",
+        "plugins", "profile", "proxy", "searchtools", "settingsaccesstokens",
+        "settingsadvanced", "settingsai", "settingscache", "settingsfeatureflags",
+        "settingsmodalitybridge", "settingsrouting", "tokens", "webhooks",
+    ] {
+        assert!(
+            !js.contains(&format!("p: '{gone}'")),
+            "pruned page still listed in NAV: {gone}"
+        );
+    }
+    assert!(
+        !js.contains("upstreamPlaceholder"),
+        "placeholder page machinery removed with the last placeholder page"
+    );
+
     // shell chrome parity: sidebar search + service actions, topbar page header + quick nav
     for id in [
         "nav-search", "svc-restart", "svc-stop", "page-icon", "page-title", "page-sub",

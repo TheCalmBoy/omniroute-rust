@@ -144,19 +144,9 @@ const NAV = [
     { id: 'compression-exclusions', p: 'compression', k: 'compressionExclusions', icon: 'block', label: 'Exclusions', sub: 'Per-model/endpoint bypass' },
     { title: 'Tools', k: 'toolsGroup', grp: true },
     { id: 'cli-code', p: 'clicode', k: 'cliCode', icon: 'terminal', label: 'CLI Code', sub: 'Connect coding CLIs' },
-    { id: 'cli-agents', p: 'cliagents', k: 'cliAgents', icon: 'smart_toy', label: 'CLI Agents', sub: 'Agent runtimes' },
-    { id: 'acp-agents', p: 'acpagents', k: 'acpAgents', icon: 'device_hub', label: 'ACP Agents', sub: 'Agent Client Protocol' },
-    { id: 'cloud-agents', p: 'cloudagents', k: 'cloudAgents', icon: 'cloud', label: 'Cloud Agents', sub: 'Hosted agents' },
-    { id: 'conductor', p: 'conductor', k: 'conductor', icon: 'account_tree', label: 'Conductor', sub: 'CLI-agent fleet' },
-    { id: 'orchestration', p: 'orchestration', k: 'orchestration', icon: 'account_tree', label: 'Orchestration', sub: 'Agent workflows' },
-    { id: 'agent-bridge', p: 'agentbridge', k: 'agentBridge', icon: 'link', label: 'Agent Bridge', sub: 'Bridge external agents' },
     { id: 'traffic-inspector', p: 'logs', k: 'trafficInspector', icon: 'network_check', label: 'Traffic inspector', sub: 'Request details' },
-    { id: 'discovery', p: 'discovery', k: 'discovery', icon: 'travel_explore', label: 'Discovery', sub: 'Model scan' },
     { title: 'Integrations', k: 'integrationsGroup', grp: true },
-    { id: 'api-endpoints', p: 'apiendpoints', k: 'apiEndpoints', icon: 'api', label: 'API Endpoints', sub: 'Try-it console' },
-    { id: 'webhooks', p: 'webhooks', k: 'webhooks', icon: 'webhook', label: 'Webhooks', sub: 'Delivery engine' },
     { id: 'log-export', p: 'logexport', k: 'logExport', icon: 'cloud_upload', label: 'Log export', sub: 'Ship call logs out' },
-    { id: 'proxy', p: 'proxy', k: 'proxy', icon: 'dns', label: 'Proxy', sub: 'Mitm proxy subsystem' },
   ]},
   { title: 'Analytics', k: 'analyticsSection', items: [
     { id: 'analytics', p: 'usage', k: 'usage', icon: 'analytics', label: 'Usage', sub: 'Request analytics' },
@@ -164,30 +154,18 @@ const NAV = [
     { id: 'analytics-utilization', p: 'utilization', k: 'analyticsUtilization', icon: 'bar_chart', label: 'Utilization', sub: 'Rate-limit usage' },
     { id: 'cache', p: 'cachehealth', k: 'cache', icon: 'cached', label: 'Cache Health', sub: 'Dedup effectiveness' },
     { id: 'analytics-compression', p: 'compressionstats', k: 'analyticsCompression', icon: 'compress', label: 'Compression', sub: 'Tokens saved' },
-    { id: 'analytics-search', p: 'analyticssearch', k: 'analyticsSearch', icon: 'manage_search', label: 'Search analytics', sub: 'Search & RAG usage' },
-    { id: 'analytics-evals', p: 'analyticsevals', k: 'analyticsEvals', icon: 'labs', label: 'Evals', sub: 'Eval harness' },
     { id: 'provider-stats', p: 'providerstats', k: 'providerStats', icon: 'speed', label: 'Provider Stats', sub: 'Health counters' },
   ]},
   { title: 'Costs', k: 'costsSection', items: [
-    { id: 'costs', p: 'costs', k: 'costsOverview', icon: 'account_balance_wallet', label: 'Costs', sub: 'Spend overview' },
-    { id: 'costs-pricing', p: 'costspricing', k: 'costsPricing', icon: 'price_change', label: 'Pricing', sub: 'Model price table' },
-    { id: 'costs-budget', p: 'costsbudget', k: 'costsBudget', icon: 'savings', label: 'Budget', sub: 'Spend limits' },
     { id: 'costs-free-tiers', p: 'freetiers', k: 'costsFreeTiers', icon: 'request_quote', label: 'Free tiers', sub: 'Free-tier catalog' },
-    { id: 'free-provider-rankings', p: 'freeproviderrankings', k: 'freeProviderRankings', icon: 'leaderboard', label: 'Free provider rankings', sub: 'Task-fit rankings' },
     { id: 'radar', p: 'routingtrace', k: 'radar', icon: 'radar', label: 'Radar', sub: 'Routing decisions' },
   ]},
   { title: 'Monitoring', k: 'monitoringSection', items: [
     { id: 'activity', p: 'logs', k: 'activity', icon: 'timeline', label: 'Activity', sub: 'Recent traffic' },
     { title: 'Logs', k: 'logsGroup', grp: true },
     { id: 'logs', p: 'logs', k: 'logs', icon: 'description', label: 'Logs', sub: 'Request ring' },
-    { id: 'logs-proxy', p: 'logsproxy', k: 'logsProxy', icon: 'lan', label: 'Proxy logs', sub: 'Mitm traffic' },
-    { id: 'logs-console', p: 'logsconsole', k: 'consoleLogs', icon: 'terminal', label: 'Console logs', sub: 'Service output' },
-    { id: 'logs-timeline', p: 'logstimeline', k: 'logsTimeline', icon: 'view_timeline', label: 'Timeline', sub: 'Request timeline' },
-    { id: 'conversations', p: 'conversations', k: 'conversations', icon: 'forum', label: 'Conversations', sub: 'Turn bodies' },
     { title: 'Audit', k: 'auditGroup', grp: true },
     { id: 'audit', p: 'audit', k: 'auditLog', icon: 'policy', label: 'Audit log', sub: 'Management actions' },
-    { id: 'audit-mcp', p: 'auditmcp', k: 'auditMcp', icon: 'security', label: 'MCP audit', sub: 'MCP actions' },
-    { id: 'audit-a2a', p: 'audita2a', k: 'auditA2a', icon: 'device_hub', label: 'A2A audit', sub: 'A2A actions' },
     { title: 'System', k: 'systemGroup', grp: true },
     { id: 'health', p: 'health', k: 'health', icon: 'health_and_safety', label: 'Health', sub: 'Probes' },
     { id: 'runtime', p: 'runtime', k: 'runtime', icon: 'bolt', label: 'Runtime', sub: 'Process & RSS' },
@@ -196,24 +174,8 @@ const NAV = [
   { title: 'Dev Tools', k: 'devtoolsSection', items: [
     { id: 'translator', p: 'translator', k: 'translator', icon: 'translate', label: 'Translator', sub: 'Format conversion' },
     { id: 'playground', p: 'playground', k: 'playground', icon: 'science', label: 'Playground', sub: 'Send a chat request' },
-    { id: 'search-tools', p: 'searchtools', k: 'searchTools', icon: 'manage_search', label: 'Search tools', sub: 'Search workbench' },
-  ]},
-  { title: 'Agentic Features', k: 'agenticFeaturesSection', items: [
-    { id: 'memory', p: 'memory', k: 'memory', icon: 'psychology', label: 'Memory', sub: 'Persistent memory' },
-    { id: 'agent-skills', p: 'agentskills', k: 'agentSkills', icon: 'share', label: 'Agent Skills', sub: 'Skill registry' },
-    { id: 'chaos-config', p: 'chaos', k: 'chaosConfig', icon: 'blender', label: 'Chaos Mode', sub: 'Multi-model parallel execution' },
-    { id: 'skills', p: 'omniskills', k: 'omniSkills', icon: 'auto_fix_high', label: 'Omni Skills', sub: 'Skill packs' },
-    { id: 'mcp', p: 'mcp', k: 'mcp', icon: 'hub', label: 'MCP', sub: 'Model Context Protocol' },
-    { id: 'a2a', p: 'a2a', k: 'a2a', icon: 'device_hub', label: 'A2A', sub: 'Agent-to-agent' },
-    { id: 'plugins', p: 'plugins', k: 'plugins', icon: 'extension', label: 'Plugins', sub: 'Plugin runtime' },
   ]},
   { title: 'Other Features', k: 'otherFeaturesSection', items: [
-    { title: 'Gamification', k: 'gamificationGroup', grp: true },
-    { id: 'leaderboard', p: 'leaderboard', k: 'leaderboard', icon: 'emoji_events', label: 'Leaderboard', sub: 'Top users' },
-    { id: 'profile', p: 'profile', k: 'profile', icon: 'person', label: 'Profile', sub: 'Your stats' },
-    { id: 'tokens', p: 'tokens', k: 'tokens', icon: 'toll', label: 'Tokens', sub: 'Earn & spend' },
-    { id: 'gamification-admin', p: 'gamificationadmin', k: 'gamificationAdmin', icon: 'admin_panel_settings', label: 'Gamification admin', sub: 'Configure rewards' },
-    { id: 'media', p: 'media', k: 'media', icon: 'perm_media', label: 'Media', sub: 'Media pipelines' },
     { title: 'Batch', k: 'batchGroup', grp: true },
     { id: 'batch', p: 'batch', k: 'batch', icon: 'view_list', label: 'Batch', sub: 'Batch API status' },
     { id: 'batch-files', p: 'batchfiles', k: 'batchFiles', icon: 'folder', label: 'Batch files', sub: 'Files API passthrough' },
@@ -221,15 +183,8 @@ const NAV = [
   { title: 'Configuration', k: 'configurationSection', items: [
     { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'Settings · General', sub: 'Limits & auth' },
     { id: 'settings-appearance', p: 'appearance', k: 'settingsAppearance', icon: 'palette', label: 'Settings · Appearance', sub: 'Theme & language' },
-    { id: 'settings-ai', p: 'settingsai', k: 'settingsAi', icon: 'auto_awesome', label: 'Settings · AI', sub: 'AI runtimes' },
-    { id: 'settings-modality-bridge', p: 'settingsmodalitybridge', k: 'settingsModalityBridge', icon: 'image_search', label: 'Settings · Modality bridge', sub: 'Image & audio bridging' },
-    { id: 'settings-routing', p: 'settingsrouting', k: 'globalRouting', icon: 'route', label: 'Global Routing', sub: 'Default routing rules' },
     { id: 'settings-resilience', p: 'resilience', k: 'settingsResilience', icon: 'health_and_safety', label: 'Settings · Resilience', sub: 'Cooldown profiles' },
-    { id: 'settings-advanced', p: 'settingsadvanced', k: 'settingsAdvanced', icon: 'engineering', label: 'Settings · Advanced', sub: 'Executor flags' },
     { id: 'settings-security', p: 'security', k: 'settingsSecurity', icon: 'shield', label: 'Settings · Security', sub: 'Password & auth' },
-    { id: 'settings-access-tokens', p: 'settingsaccesstokens', k: 'settingsAccessTokens', icon: 'key', label: 'Access Tokens', sub: 'Personal tokens' },
-    { id: 'settings-feature-flags', p: 'settingsfeatureflags', k: 'settingsFeatureFlags', icon: 'flag', label: 'Settings · Feature flags', sub: 'Runtime toggles' },
-    { id: 'settings-cache', p: 'settingscache', k: 'settingsCache', icon: 'memory', label: 'Settings · Cache', sub: 'Cache tuning' },
     { id: 'settings-sidebar', p: 'sidebarsettings', k: 'settingsSidebar', icon: 'view_sidebar', label: 'Settings · Sidebar', sub: 'Visible sections' },
   ]},
   { title: 'Help', k: 'helpSection', items: [
@@ -387,7 +342,7 @@ PAGES.home = {
           ${step(1, 'vpn_key', 'var(--color-accent-light)', 'apikeys', hw('step1Title', '1. Create an API key'), hw('step1Desc', 'Go to <endpoint>API Manager</endpoint> and issue one key per environment.'))}
           ${step(2, 'dns', '#38d39f', 'providers', hw('step2Title', '2. Connect a provider'), hw('step2Desc', 'Add an account under Providers. OAuth, API key and free tiers are supported.'))}
           ${step(3, 'terminal', '#f59e0b', 'endpoints', hw('step3Title', '3. Configure your client'), hw('step3Desc', 'Point your IDE or API client at <code>' + base + '</code>.'))}
-          ${step(4, 'monitoring', '#e54d5e', 'logs', hw('step4Title', '4. Monitor &amp; optimise'), hw('step4Desc', 'Track tokens, cost and errors in the request log and analytics.'))}
+          ${step(4, 'monitoring', 'var(--color-primary)', 'logs', hw('step4Title', '4. Monitor &amp; optimise'), hw('step4Desc', 'Track tokens, cost and errors in the request log and analytics.'))}
         </div>
       </div>
       <div class="panels panels-stack">
@@ -2041,7 +1996,7 @@ PAGES.combos = {
           .map(([n, icon, t, d], i) => `
           <div class="step-card">
             <span class="step-num">${n}</span>
-            <span class="material-symbols-outlined" style="color:${['#f472b6', '#ef4444', '#22c55e', '#e54d5e'][i]}">${icon}</span>
+            <span class="material-symbols-outlined" style="color:${['#f472b6', '#ef4444', '#22c55e', '#e5ac82'][i]}">${icon}</span>
             <b>${esc(t)}</b><span class="muted small">${esc(d)}</span>
           </div>`).join('<span class="material-symbols-outlined step-arrow">chevron_right</span>')}
       </div>
@@ -2423,13 +2378,12 @@ PAGES.combos = {
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
             <button class="mini" data-goto="combohealth"><span class="material-symbols-outlined" style="font-size:14px;vertical-align:-3px">monitor_heart</span> ${esc(ccw('comboHealth', 'Combo Health'))}</button>
             <button class="mini" data-goto="logs"><span class="material-symbols-outlined" style="font-size:14px;vertical-align:-3px">description</span> ${esc(ccw('callLogs', 'Call Logs'))}</button>
-            <button class="mini" data-goto="costs"><span class="material-symbols-outlined" style="font-size:14px;vertical-align:-3px">account_balance_wallet</span> ${esc(ccw('costs', 'Costs'))}</button>
             <button class="mini" data-goto="playground"><span class="material-symbols-outlined" style="font-size:14px;vertical-align:-3px">science</span> ${esc(ccw('playground', 'Playground'))}</button>
           </div>
         </div>
         <div class="section-card">
           <div class="section-head"><h3 style="margin:0">${esc(kw('responseValidationTitle', 'Response validation'))} · ${esc(kw('proxyConfig', 'Proxy configuration'))}</h3></div>
-          <div class="info-strip"><span class="material-symbols-outlined" style="font-size:16px;vertical-align:-3px;margin-right:6px">info</span>${esc(T('common.upstreamPlaceholder') || 'Part of the upstream OmniRoute feature set — this subsystem is not ported to the Rust gateway yet.')}</div>
+
           <div class="info-strip"><span class="material-symbols-outlined" style="font-size:16px;vertical-align:-3px;margin-right:6px">info</span>${esc(ccw('noQuotaSnapshots', 'No quota snapshots for this combo window.'))}</div>
         </div>`;
       window.scrollTo(0, 0);
@@ -4276,40 +4230,6 @@ PAGES.cachehealth = {
   },
 };
 
-// ── upstream placeholder factory: modules that live in the original TS
-// upstream (sections.ts) but have no Rust backend yet (parity gaps, see
-// docs/PARITY.md). Renders the original's visual language — section-card +
-// plogo icon + sidebar title/sub — with an honest empty state. No fake data. ──
-function upstreamPlaceholder(p) {
-  const it = navItemFor(p) || {};
-  const color = iconAccent(it.id || p);
-  return {
-    title: it.label || p,
-    body: () => `
-      <div class="section-card">
-        <div class="section-head">
-          <span class="plogo" style="background:${color}15;color:${color}"><span class="material-symbols-outlined">${esc(it.icon || 'widgets')}</span></span>
-          <div>
-            <h3>${esc(it.label || p)}</h3>
-            <div class="muted small">${esc(it.sub || '')}</div>
-          </div>
-        </div>
-        <div class="info-strip"><span class="material-symbols-outlined" style="font-size:16px;vertical-align:-3px;margin-right:6px">info</span>${esc(T('common.upstreamPlaceholder') || 'Part of the upstream OmniRoute feature set — this subsystem is not ported to the Rust gateway yet, so there is nothing to configure or display here.')}</div>
-      </div>`,
-  };
-}
-[
-  'proxy', 'cliagents', 'acpagents', 'cloudagents', 'conductor', 'orchestration', 'agentbridge', 'discovery',
-  'apiendpoints', 'webhooks',
-  'logsproxy', 'logsconsole', 'logstimeline', 'conversations',
-  'auditmcp', 'audita2a',
-  'searchtools', 'analyticssearch', 'analyticsevals',
-  'costs', 'costspricing', 'costsbudget', 'freeproviderrankings',
-  'memory', 'agentskills', 'chaos', 'omniskills', 'mcp', 'a2a', 'plugins',
-  'leaderboard', 'profile', 'tokens', 'gamificationadmin', 'media',
-  'settingsai', 'settingsmodalitybridge', 'settingsrouting', 'settingsadvanced',
-  'settingsaccesstokens', 'settingsfeatureflags', 'settingscache',
-].forEach((p) => { PAGES[p] = upstreamPlaceholder(p); });
 
 // ── Tools: CLI Code (static parity of the original cli-code page — the
 // upstream CLI tool catalog, filtered to code tools with base-URL support;
