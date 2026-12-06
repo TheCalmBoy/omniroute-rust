@@ -2,12 +2,12 @@
 
 use crate::config::Config;
 use crate::errors::ApiError;
-use std::sync::RwLock;
 use crate::registry::Registry;
 use crate::router::circuit::CircuitStore;
 use crate::router::rate::RateLimiter;
 use crate::upstream::egress::{EgressThrottles, ProxyPool};
 use crate::upstream::executor::UpstreamClient;
+use std::sync::RwLock;
 
 /// One account of a provider: a single credential pair plus the identity the
 /// dashboard shows.
@@ -156,11 +156,17 @@ impl TokenUsage {
 
 /// Pull usage out of any provider's response shape.
 pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
-    let num = |x: &serde_json::Value| x.as_u64().or_else(|| x.as_i64().map(|i| i.max(0) as u64)).unwrap_or(0);
+    let num = |x: &serde_json::Value| {
+        x.as_u64()
+            .or_else(|| x.as_i64().map(|i| i.max(0) as u64))
+            .unwrap_or(0)
+    };
     // openai / openai-compatible
     if let Some(u) = v.get("usage") {
         let prompt = num(u.get("prompt_tokens").unwrap_or(&serde_json::Value::Null));
-        let completion = num(u.get("completion_tokens").unwrap_or(&serde_json::Value::Null));
+        let completion = num(u
+            .get("completion_tokens")
+            .unwrap_or(&serde_json::Value::Null));
         if prompt > 0 || completion > 0 {
             return TokenUsage { prompt, completion };
         }
@@ -168,13 +174,20 @@ pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
         let input = num(u.get("input_tokens").unwrap_or(&serde_json::Value::Null));
         let output = num(u.get("output_tokens").unwrap_or(&serde_json::Value::Null));
         if input > 0 || output > 0 {
-            return TokenUsage { prompt: input, completion: output };
+            return TokenUsage {
+                prompt: input,
+                completion: output,
+            };
         }
     }
     // gemini
     if let Some(u) = v.get("usageMetadata") {
-        let prompt = num(u.get("promptTokenCount").unwrap_or(&serde_json::Value::Null));
-        let completion = num(u.get("candidatesTokenCount").unwrap_or(&serde_json::Value::Null));
+        let prompt = num(u
+            .get("promptTokenCount")
+            .unwrap_or(&serde_json::Value::Null));
+        let completion = num(u
+            .get("candidatesTokenCount")
+            .unwrap_or(&serde_json::Value::Null));
         if prompt > 0 || completion > 0 {
             return TokenUsage { prompt, completion };
         }
@@ -234,7 +247,8 @@ pub struct AppState {
     /// gateway-wide system prompt injected into every chat request
     system_prompt: RwLock<Option<String>>,
     /// runtime credential overlays (managed connections) consulted first
-    pub credentials_overlay: std::sync::RwLock<std::collections::HashMap<String, crate::config::ProviderCredentials>>,
+    pub credentials_overlay:
+        std::sync::RwLock<std::collections::HashMap<String, crate::config::ProviderCredentials>>,
     /// Managed accounts per provider, in stable (file) order. This is the pool a
     /// request draws its credential from; `credentials_overlay` stays as the
     /// "last writer wins" single-credential view for the paths that still want
@@ -284,10 +298,7 @@ impl AppState {
                 }
                 let mut models = c.model_list.clone();
                 models.extend(c.synced_models.clone());
-                let base = c
-                    .base_url
-                    .clone()
-                    .filter(|b| !b.trim().is_empty());
+                let base = c.base_url.clone().filter(|b| !b.trim().is_empty());
                 registry.register_dynamic_with(
                     &c.provider,
                     base,
@@ -365,7 +376,9 @@ impl AppState {
             api_keys: api_key_store,
             provider_connections: connection_store,
             combos: crate::server::combos_admin::ComboStore::new(&data_dir_for_stores),
-            quota_overrides: crate::server::combos_admin::QuotaStore::new(&data_dir_for_stores.clone()),
+            quota_overrides: crate::server::combos_admin::QuotaStore::new(
+                &data_dir_for_stores.clone(),
+            ),
             system_prompt: RwLock::new(load_custom_system_prompt(&data_dir_for_stores)),
             credentials_overlay: std::sync::RwLock::new(credential_overlays),
             account_pools: std::sync::RwLock::new(account_pools),
@@ -380,13 +393,17 @@ impl AppState {
         Self::build(config)
     }
 
-    pub fn for_tests(combos: Vec<crate::config::ComboConfig>, data_dir: Option<std::path::PathBuf>) -> Self {
+    pub fn for_tests(
+        combos: Vec<crate::config::ComboConfig>,
+        data_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         use crate::config::*;
         let config = Config {
             host: "127.0.0.1".into(),
             port: 0,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-            data_dir: data_dir.unwrap_or_else(|| std::path::PathBuf::from("/tmp/omniroute-rust-tests")),
+            data_dir: data_dir
+                .unwrap_or_else(|| std::path::PathBuf::from("/tmp/omniroute-rust-tests")),
             api_key: None,
             request_timeout_ms: REQUEST_TIMEOUT_MS,
             connect_timeout_ms: CONNECT_TIMEOUT_MS,
@@ -426,8 +443,13 @@ impl AppState {
             if !c.enabled {
                 continue;
             }
-            let usable = c.api_key.as_ref().is_some_and(|k| crate::config::is_usable_api_key(k))
-                || c.base_url.as_ref().is_some_and(|b| crate::config::is_usable_base_url(b))
+            let usable = c
+                .api_key
+                .as_ref()
+                .is_some_and(|k| crate::config::is_usable_api_key(k))
+                || c.base_url
+                    .as_ref()
+                    .is_some_and(|b| crate::config::is_usable_base_url(b))
                 || self.registry.get(&c.provider).is_some_and(|e| e.is_local);
             if usable && self.registry.get(&c.provider).is_some() {
                 ids.push(c.provider);
@@ -484,7 +506,11 @@ impl AppState {
 
     /// Resolve inferred model capabilities and overlay the latest metadata
     /// discovered from a provider's `/models` endpoint when available.
-    pub fn capabilities_for_model(&self, provider: &str, model: &str) -> crate::registry::ModelCapabilities {
+    pub fn capabilities_for_model(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> crate::registry::ModelCapabilities {
         let mut capabilities = crate::registry::capabilities(provider, model);
         for connection in self.provider_connections.all_unmasked() {
             if connection.enabled && connection.provider == provider {
@@ -499,13 +525,23 @@ impl AppState {
     pub fn format_for_model(&self, provider: &str, model: &str) -> crate::registry::Format {
         let mut format = self.registry.format_for_model(provider, model);
         for connection in self.provider_connections.all_unmasked() {
-            if !connection.enabled || connection.provider != provider { continue; }
+            if !connection.enabled || connection.provider != provider {
+                continue;
+            }
             if let Some(metadata) = connection.model_metadata.get(model) {
-                if let Some(candidate) = metadata.format.as_deref().and_then(crate::registry::Format::parse) {
+                if let Some(candidate) = metadata
+                    .format
+                    .as_deref()
+                    .and_then(crate::registry::Format::parse)
+                {
                     return candidate;
                 }
             }
-            if let Some(candidate) = connection.api_type.as_deref().and_then(crate::registry::Format::parse) {
+            if let Some(candidate) = connection
+                .api_type
+                .as_deref()
+                .and_then(crate::registry::Format::parse)
+            {
                 format = candidate;
             }
         }
@@ -519,7 +555,10 @@ impl AppState {
             .any(|connection| {
                 connection.enabled
                     && connection.provider == provider
-                    && connection.hidden_models.iter().any(|hidden| hidden == model)
+                    && connection
+                        .hidden_models
+                        .iter()
+                        .any(|hidden| hidden == model)
             })
     }
 
@@ -535,7 +574,10 @@ impl AppState {
         if entry.combo_known && entry.routed_model.is_some() {
             if let Some(combo) = entry.combo.as_deref() {
                 if let Ok(mut map) = self.model_aggregates.lock() {
-                    let key = (combo.to_string(), entry.routed_model.clone().unwrap_or_default());
+                    let key = (
+                        combo.to_string(),
+                        entry.routed_model.clone().unwrap_or_default(),
+                    );
                     map.entry(key)
                         .or_default()
                         .record(entry.status, entry.latency_ms);
@@ -629,7 +671,10 @@ impl AppState {
     /// Called after any connection create/update/delete so requests see the new
     /// roster immediately instead of at the next restart.
     pub fn refresh_account_pool(&self, provider: &str, accounts: Vec<AccountCredential>) {
-        let mut pools = self.account_pools.write().unwrap_or_else(|e| e.into_inner());
+        let mut pools = self
+            .account_pools
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if accounts.is_empty() {
             pools.remove(provider);
         } else {
@@ -684,23 +729,37 @@ impl AppState {
         }
         let key_free: Vec<AccountCredential> = accounts
             .iter()
-            .filter(|a| self.circuits.cooldown_remaining_ms(&a.circuit_key(provider)) <= 0)
+            .filter(|a| {
+                self.circuits
+                    .cooldown_remaining_ms(&a.circuit_key(provider))
+                    <= 0
+            })
             .cloned()
             .collect();
-        let pool = if key_free.is_empty() { accounts } else { key_free };
+        let pool = if key_free.is_empty() {
+            accounts
+        } else {
+            key_free
+        };
         // Narrow further by model verdict when one is known.
         let narrowed: Vec<AccountCredential> = match model {
             Some(m) => {
                 let live: Vec<AccountCredential> = pool
                     .iter()
                     .filter(|a| {
-                        self.circuits
-                            .account_model_cooldown_remaining_ms(provider, m, &a.circuit_key(provider))
-                            <= 0
+                        self.circuits.account_model_cooldown_remaining_ms(
+                            provider,
+                            m,
+                            &a.circuit_key(provider),
+                        ) <= 0
                     })
                     .cloned()
                     .collect();
-                if live.is_empty() { pool } else { live }
+                if live.is_empty() {
+                    pool
+                } else {
+                    live
+                }
             }
             None => pool,
         };
@@ -816,14 +875,24 @@ impl AppState {
                 None => {
                     return Err(egress_unavailable(&format!(
                         "connection '{}' has an unusable proxy_url",
-                        if connection_id.is_empty() { "default" } else { connection_id }
+                        if connection_id.is_empty() {
+                            "default"
+                        } else {
+                            connection_id
+                        }
                     )))
                 }
             },
             None => None,
         };
 
-        match pool.resolve(provider, connection_id, pinned_id.as_deref(), correlation_id, now_ms) {
+        match pool.resolve(
+            provider,
+            connection_id,
+            pinned_id.as_deref(),
+            correlation_id,
+            now_ms,
+        ) {
             Ok(resolved) => Ok(resolved),
             Err(reason) => Err(egress_unavailable(&reason.message())),
         }
@@ -875,7 +944,13 @@ impl AppState {
             None => None,
         };
 
-        let resolved = match pool.resolve(provider, connection_id, pinned_id.as_deref(), correlation_id, now_ms) {
+        let resolved = match pool.resolve(
+            provider,
+            connection_id,
+            pinned_id.as_deref(),
+            correlation_id,
+            now_ms,
+        ) {
             Ok(Some(r)) => r,
             // No egress applies: the ordinary direct dial.
             Ok(None) => return Ok((Exit::Direct, headers)),
@@ -980,12 +1055,18 @@ fn load_custom_system_prompt(data_dir: &std::path::Path) -> Option<String> {
 
 impl AppState {
     pub fn custom_system_prompt(&self) -> Option<String> {
-        self.system_prompt.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.system_prompt
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Persist the gateway-wide system prompt (empty/None clears it).
     pub fn set_custom_system_prompt(&self, value: Option<String>) {
-        *self.system_prompt.write().unwrap_or_else(|e| e.into_inner()) = value.clone();
+        *self
+            .system_prompt
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = value.clone();
         let path = custom_prompt_path(&self.config.data_dir);
         match value {
             Some(v) => {
@@ -1040,7 +1121,10 @@ mod tests {
             "the log is a 500-entry ring"
         );
         // …but the cumulative counter still knows about all 1,000.
-        let map = state.model_aggregates.lock().unwrap_or_else(|e| e.into_inner());
+        let map = state
+            .model_aggregates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let agg = map
             .get(&("c".to_string(), "p/m".to_string()))
             .expect("the combo/model was recorded");
@@ -1069,7 +1153,9 @@ mod tests {
         .unwrap();
         let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
         assert!(state.registry.get("openai-compatible-kaopu").is_some());
-        assert!(state.providers_with_keys().contains(&"openai-compatible-kaopu".to_string()));
+        assert!(state
+            .providers_with_keys()
+            .contains(&"openai-compatible-kaopu".to_string()));
         assert_eq!(
             state.models_for_provider("openai-compatible-kaopu"),
             vec!["kaopu-model", "kaopu-synced"]
@@ -1105,11 +1191,21 @@ mod tests {
             "enabled": true
         }));
         let builtin = state.registry.models_for("opencode-zen");
-        assert!(!builtin.is_empty(), "fixture needs registry seeds to be meaningful");
+        assert!(
+            !builtin.is_empty(),
+            "fixture needs registry seeds to be meaningful"
+        );
         let models = state.models_for_provider("opencode-zen");
-        assert_eq!(models, vec!["synced-only-model".to_string()], "only synced ids may remain");
+        assert_eq!(
+            models,
+            vec!["synced-only-model".to_string()],
+            "only synced ids may remain"
+        );
         for seed in builtin {
-            assert!(!models.contains(&seed), "built-in seed {seed} leaked: {models:?}");
+            assert!(
+                !models.contains(&seed),
+                "built-in seed {seed} leaked: {models:?}"
+            );
         }
     }
 
@@ -1159,7 +1255,12 @@ mod tests {
     fn consecutive_requests_rotate_across_accounts() {
         let (_dir, state) = two_accounts();
         let mut seen: Vec<String> = (0..4)
-            .map(|_| state.pick_account("opencode-go").expect("an account").label())
+            .map(|_| {
+                state
+                    .pick_account("opencode-go")
+                    .expect("an account")
+                    .label()
+            })
             .collect();
         assert_eq!(seen.len(), 4);
         // Two picks of each within four draws.
@@ -1197,7 +1298,11 @@ mod tests {
         );
         for _ in 0..4 {
             let picked = state.pick_account("opencode-go").expect("an account");
-            assert_eq!(picked.label(), "backup", "a cooling account must be skipped");
+            assert_eq!(
+                picked.label(),
+                "backup",
+                "a cooling account must be skipped"
+            );
         }
     }
 
@@ -1214,7 +1319,10 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert_ne!(keys[0], keys[1]);
         assert!(keys.iter().all(|k| k.starts_with("opencode-go#")));
-        assert!(!keys.iter().any(|k| k == "opencode-go"), "must not reuse the provider key");
+        assert!(
+            !keys.iter().any(|k| k == "opencode-go"),
+            "must not reuse the provider key"
+        );
     }
 
     /// A 429 answers the key that sent it. Cooling `provider|model` parked the
@@ -1227,7 +1335,11 @@ mod tests {
         let provider = "opencode-go";
         let model = "deepseek-v4.1-flash";
         let accounts = state.accounts_for(provider);
-        let hot = accounts.iter().find(|a| a.label() == "primary").unwrap().clone();
+        let hot = accounts
+            .iter()
+            .find(|a| a.label() == "primary")
+            .unwrap()
+            .clone();
 
         state.circuits.record_account_model_failure(
             provider,
@@ -1239,10 +1351,11 @@ mod tests {
 
         // The rejected account reports a cooldown for this model...
         assert!(
-            state
-                .circuits
-                .account_model_cooldown_remaining_ms(provider, model, &hot.circuit_key(provider))
-                > 0
+            state.circuits.account_model_cooldown_remaining_ms(
+                provider,
+                model,
+                &hot.circuit_key(provider)
+            ) > 0
         );
         // ...its sibling does not, and keeps being selected.
         for _ in 0..4 {
@@ -1283,7 +1396,11 @@ mod tests {
         let picked = state
             .pick_account_excluding(provider, Some(model), &[])
             .expect("the sibling is still eligible");
-        assert_eq!(picked.label(), "backup", "the cooling account must be skipped");
+        assert_eq!(
+            picked.label(),
+            "backup",
+            "the cooling account must be skipped"
+        );
 
         // With every key cooling there is nothing left to retry: the caller
         // must be told so it can move on to the next candidate.
@@ -1300,7 +1417,9 @@ mod tests {
             false,
         );
         assert!(
-            state.pick_account_excluding(provider, Some(model), &[]).is_none(),
+            state
+                .pick_account_excluding(provider, Some(model), &[])
+                .is_none(),
             "no account is left to retry once every key is cooling"
         );
     }
@@ -1319,7 +1438,11 @@ mod tests {
             })
             .collect();
         let unique: std::collections::HashSet<&String> = labels.iter().collect();
-        assert_eq!(unique.len(), 2, "both accounts must participate: {labels:?}");
+        assert_eq!(
+            unique.len(),
+            2,
+            "both accounts must participate: {labels:?}"
+        );
     }
 
     /// The request log must name the account that served the request: the
@@ -1348,7 +1471,11 @@ mod tests {
             completion_tokens: 1,
             stream: false,
         });
-        let row = state.request_log_snapshot(1).into_iter().next().expect("a row");
+        let row = state
+            .request_log_snapshot(1)
+            .into_iter()
+            .next()
+            .expect("a row");
         assert_eq!(row.account.as_deref(), Some("backup"));
         // Serialized for /v1/logs: the dashboard reads `account` directly.
         let json = serde_json::to_value(&row).unwrap();
@@ -1381,7 +1508,10 @@ mod tests {
             stream: false,
         };
         let json = serde_json::to_value(&row).unwrap();
-        assert!(json.get("account").is_none(), "unmanaged traffic must not carry an account");
+        assert!(
+            json.get("account").is_none(),
+            "unmanaged traffic must not carry an account"
+        );
     }
 
     /// The pool follows the connection store: a deleted account stops being

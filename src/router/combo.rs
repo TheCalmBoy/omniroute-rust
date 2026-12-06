@@ -179,7 +179,11 @@ pub fn candidate_output_tokens(requested_output: i64, candidate_cap: i64) -> i64
 
 /// Context tokens `candidate` needs: prompt plus its own effective output
 /// reservation.
-pub fn candidate_required_context_tokens(prompt: i64, requested_output: i64, candidate_cap: i64) -> i64 {
+pub fn candidate_required_context_tokens(
+    prompt: i64,
+    requested_output: i64,
+    candidate_cap: i64,
+) -> i64 {
     prompt
         .saturating_add(candidate_output_tokens(requested_output, candidate_cap))
         .max(0)
@@ -197,7 +201,12 @@ pub fn candidate_fits(
         return true;
     };
     let caps = state.capabilities_for_model(provider, model);
-    caps.context_window >= candidate_required_context_tokens(fit.prompt_tokens, fit.output_tokens, caps.max_output_tokens)
+    caps.context_window
+        >= candidate_required_context_tokens(
+            fit.prompt_tokens,
+            fit.output_tokens,
+            caps.max_output_tokens,
+        )
 }
 
 /// Approximate relative unit cost used by `cost-optimized`.
@@ -205,7 +214,8 @@ fn provider_cost(provider: &str) -> u64 {
     match provider {
         "ollama" | "lmstudio" | "vllm" => 0,
         "groq" | "deepseek" | "glm" | "kimi" | "zai" | "ollama-cloud" | "dashscope" => 1,
-        "openai" | "anthropic" | "gemini" | "openrouter" | "xai" | "mistral" | "together" | "fireworks" => 2,
+        "openai" | "anthropic" | "gemini" | "openrouter" | "xai" | "mistral" | "together"
+        | "fireworks" => 2,
         _ => 1,
     }
 }
@@ -223,7 +233,11 @@ pub fn provider_cost_for_test(provider: &str) -> u64 {
 /// into `priority` for any combo that merely *contains* an `auto/best-free`
 /// step — which is exactly what made `coding-free` always start at candidate
 /// #1.
-pub fn order_candidates(state: &AppState, strategy: &str, mut cands: Vec<Candidate>) -> Vec<Candidate> {
+pub fn order_candidates(
+    state: &AppState,
+    strategy: &str,
+    mut cands: Vec<Candidate>,
+) -> Vec<Candidate> {
     if cands.len() <= 1 {
         return cands;
     }
@@ -268,7 +282,11 @@ pub fn order_candidates(state: &AppState, strategy: &str, mut cands: Vec<Candida
                 // chain, not merely swapped between two sampled slots — otherwise
                 // the busiest candidate keeps its declared position and the
                 // load-balancing never reaches the dispatch order.
-                let lighter = if a != b && load(&sub[a]) > load(&sub[b]) { b } else { a };
+                let lighter = if a != b && load(&sub[a]) > load(&sub[b]) {
+                    b
+                } else {
+                    a
+                };
                 sub.swap(0, lighter);
             }
         }
@@ -422,7 +440,15 @@ fn candidates_for_combo(
         model_str.to_string()
     };
     let mut chain = vec![combo_name.to_string()];
-    let mut cands = expand_specs(state, providers, &member_model, 0, &mut chain, combo_name, fit);
+    let mut cands = expand_specs(
+        state,
+        providers,
+        &member_model,
+        0,
+        &mut chain,
+        combo_name,
+        fit,
+    );
     // Hidden models are excluded from combo dispatch as well as catalog
     // discovery. Otherwise a failed visible target can fall through to a
     // model the operator explicitly disabled in the dashboard.
@@ -439,7 +465,11 @@ fn candidates_for_combo(
     // whole combo — which is what used to freeze `round-robin` into
     // `priority` for every combo that merely *contained* an `auto/best-free`
     // step, making it always start at candidate #1.
-    Some(order_candidates(state, strategy.unwrap_or("priority"), cands))
+    Some(order_candidates(
+        state,
+        strategy.unwrap_or("priority"),
+        cands,
+    ))
 }
 
 /// Does `name` refer to a combo whose own steps expand the scored free roster?
@@ -450,7 +480,10 @@ fn free_combo_reference(state: &AppState, name: &str) -> bool {
     combo_reference(state, name)
         .map(|reference| {
             reference.providers.iter().any(|spec| {
-                let bare = spec.rsplit_once('=').map(|(head, _)| head).unwrap_or(spec.as_str());
+                let bare = spec
+                    .rsplit_once('=')
+                    .map(|(head, _)| head)
+                    .unwrap_or(spec.as_str());
                 AUTO_FREE_COMBO_NAMES.contains(&bare)
             })
         })
@@ -469,12 +502,16 @@ fn combo_reference(state: &AppState, name: &str) -> Option<ComboRef> {
     let bare = name.strip_prefix("combo/").unwrap_or(name);
     for combo in state.combos.list().into_iter().filter(|c| c.enabled) {
         if combo.name == bare {
-            return Some(ComboRef { providers: combo.providers });
+            return Some(ComboRef {
+                providers: combo.providers,
+            });
         }
     }
     for combo in &state.config.combos {
         if combo.name == bare {
-            return Some(ComboRef { providers: combo.providers.clone() });
+            return Some(ComboRef {
+                providers: combo.providers.clone(),
+            });
         }
     }
     None
@@ -541,7 +578,15 @@ fn expand_specs(
                     continue;
                 }
                 chain.push(spec_name.to_string());
-                for mut candidate in expand_specs(state, &nested.providers, member_model, depth + 1, chain, combo_name, fit) {
+                for mut candidate in expand_specs(
+                    state,
+                    &nested.providers,
+                    member_model,
+                    depth + 1,
+                    chain,
+                    combo_name,
+                    fit,
+                ) {
                     candidate.weight *= weight;
                     out.push(candidate);
                 }
@@ -708,7 +753,9 @@ pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
         let free: Vec<String> = state
             .models_for_provider(&provider)
             .into_iter()
-            .filter(|model| is_free_model(&provider, model) && !state.model_is_hidden(&provider, model))
+            .filter(|model| {
+                is_free_model(&provider, model) && !state.model_is_hidden(&provider, model)
+            })
             .collect();
         for model in rank_models(state, &provider, free) {
             candidates.push(Candidate {
@@ -739,7 +786,11 @@ pub fn is_combo_target(state: &AppState, model_str: &str) -> bool {
     if AUTO_COMBO_NAMES.contains(&name) {
         return true;
     }
-    state.combos.list().iter().any(|c| c.enabled && c.name == name)
+    state
+        .combos
+        .list()
+        .iter()
+        .any(|c| c.enabled && c.name == name)
         || state.config.combos.iter().any(|c| c.name == name)
 }
 
@@ -779,17 +830,30 @@ pub fn resolve_candidates_with(
     // claim on the name: it must not veto the bare-model resolution below.
     let requested = model_str.strip_prefix("combo/").unwrap_or(model_str);
     let is_named = |name: &str| name == requested;
-    let managed: Vec<_> = state.combos.list().into_iter().filter(|c| c.enabled).collect();
+    let managed: Vec<_> = state
+        .combos
+        .list()
+        .into_iter()
+        .filter(|c| c.enabled)
+        .collect();
     let ordered = managed
         .iter()
-        .map(|c| (c.name.as_str(), c.strategy.as_deref(), &c.providers, &c.models))
-        .chain(
-            state
-                .config
-                .combos
-                .iter()
-                .map(|c| (c.name.as_str(), c.strategy.as_deref(), &c.providers, &c.models)),
-        );
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.strategy.as_deref(),
+                &c.providers,
+                &c.models,
+            )
+        })
+        .chain(state.config.combos.iter().map(|c| {
+            (
+                c.name.as_str(),
+                c.strategy.as_deref(),
+                &c.providers,
+                &c.models,
+            )
+        }));
     // Only a combo with at least one provider step can claim the request's
     // name: `candidates_for_combo` refuses provider-less combos outright, so a
     // models-only or empty combo can never field it — counting either as a
@@ -797,9 +861,8 @@ pub fn resolve_candidates_with(
     // below, and a models-only combo can never grow into serving one. Shells
     // stay in `rest`: they can neither veto the request nor outrank a healthy
     // mirror there.
-    let (named, rest): (Vec<_>, Vec<_>) = ordered.partition(|(name, _, providers, _)| {
-        is_named(name) && !providers.is_empty()
-    });
+    let (named, rest): (Vec<_>, Vec<_>) =
+        ordered.partition(|(name, _, providers, _)| is_named(name) && !providers.is_empty());
     if !named.is_empty() {
         for (name, strategy, providers, models) in &named {
             if let Some(cands) = candidates_for_combo(
@@ -819,9 +882,9 @@ pub fn resolve_candidates_with(
         return Vec::new();
     }
     for (name, strategy, providers, models) in rest {
-        if let Some(cands) =
-            candidates_for_combo(state, name, strategy, providers, models, model_str, &parsed, fit)
-        {
+        if let Some(cands) = candidates_for_combo(
+            state, name, strategy, providers, models, model_str, &parsed, fit,
+        ) {
             return cands;
         }
     }
@@ -836,7 +899,7 @@ pub fn resolve_candidates_with(
             combo: None,
             position: 0,
             weight: 1.0,
-        order_locked: false,
+            order_locked: false,
         });
         // fallback chain: other keyed providers with the same wire format
         //
@@ -866,7 +929,7 @@ pub fn resolve_candidates_with(
                     combo: None,
                     position: out.len(),
                     weight: 1.0,
-                order_locked: false,
+                    order_locked: false,
                 });
             }
         }
@@ -886,7 +949,7 @@ pub fn resolve_candidates_with(
                 combo: None,
                 position: out.len(),
                 weight: 1.0,
-            order_locked: false,
+                order_locked: false,
             });
         }
     }
@@ -914,12 +977,21 @@ mod load_order_tests {
     fn least_used_prefers_the_lightest_candidate() {
         let state = crate::state::AppState::for_tests(Vec::new(), None);
         // Give p0 a load the others do not have.
-        let _guard_p0: Vec<_> = (0..5).map(|_| state.circuits.begin_request_guard("p0")).collect();
+        let _guard_p0: Vec<_> = (0..5)
+            .map(|_| state.circuits.begin_request_guard("p0"))
+            .collect();
         state.circuits.begin_request("p1");
-        let out = order_candidates(&state, "least-used", vec![cand("p0"), cand("p1"), cand("p2")]);
+        let out = order_candidates(
+            &state,
+            "least-used",
+            vec![cand("p0"), cand("p1"), cand("p2")],
+        );
         let head = out[0].provider.clone();
         assert_ne!(head, "p0", "the busiest provider must not lead the chain");
-        assert!(head == "p1" || head == "p2", "an idle or light provider must lead, got {head}");
+        assert!(
+            head == "p1" || head == "p2",
+            "an idle or light provider must lead, got {head}"
+        );
     }
 
     #[test]
@@ -927,20 +999,29 @@ mod load_order_tests {
         let state = crate::state::AppState::for_tests(Vec::new(), None);
         state.circuits.record_success("p2"); // p2 has the most recent success
         let out = order_candidates(&state, "lkgp", vec![cand("p0"), cand("p1"), cand("p2")]);
-        assert_eq!(out[0].provider, "p2", "the most recent success must lead the chain");
+        assert_eq!(
+            out[0].provider, "p2",
+            "the most recent success must lead the chain"
+        );
     }
 
     #[test]
     fn p2c_moves_the_lighter_choice_to_the_front() {
         let state = crate::state::AppState::for_tests(Vec::new(), None);
-        let _busy: Vec<_> = (0..8).map(|_| state.circuits.begin_request_guard("p0")).collect();
+        let _busy: Vec<_> = (0..8)
+            .map(|_| state.circuits.begin_request_guard("p0"))
+            .collect();
         let mut heads = std::collections::HashMap::new();
         for _ in 0..40 {
             let out = order_candidates(&state, "p2c", vec![cand("p0"), cand("p1"), cand("p2")]);
             *heads.entry(out[0].provider.clone()).or_insert(0usize) += 1;
         }
         let busiest = heads.get("p0").copied().unwrap_or(0);
-        let others: usize = heads.iter().filter(|(k, _)| *k != "p0").map(|(_, v)| *v).sum();
+        let others: usize = heads
+            .iter()
+            .filter(|(k, _)| *k != "p0")
+            .map(|(_, v)| *v)
+            .sum();
         println!("D3/p2c heads={heads:?}");
         assert!(
             others > busiest,
@@ -969,7 +1050,11 @@ mod tests {
             "openrouter".into(),
             crate::config::ProviderCredentials {
                 api_key: Some("k".into()),
-                model_list: free.iter().chain(paid.iter()).map(|m| m.to_string()).collect(),
+                model_list: free
+                    .iter()
+                    .chain(paid.iter())
+                    .map(|m| m.to_string())
+                    .collect(),
                 ..Default::default()
             },
         );
@@ -992,30 +1077,44 @@ mod tests {
         // credential, so give this one a key.
         state.config.credentials.insert(
             "opencode-go".into(),
-            crate::config::ProviderCredentials { api_key: Some("k".into()), ..Default::default() },
+            crate::config::ProviderCredentials {
+                api_key: Some("k".into()),
+                ..Default::default()
+            },
         );
-            // Two opencode-go models with very different windows: `grok-4.5` (500k)
+        // Two opencode-go models with very different windows: `grok-4.5` (500k)
         // and `kimi-k3` (1M). Alphabetically `grok-4.5` comes first, but the
         // bigger request must not pick it.
         let small = resolve_candidates_with(
             &state,
             "auto/fast",
-            Some(RequestFit { prompt_tokens: 1_000, output_tokens: 1_000 }),
+            Some(RequestFit {
+                prompt_tokens: 1_000,
+                output_tokens: 1_000,
+            }),
         );
         assert!(!small.is_empty(), "a small request resolves");
         let big = resolve_candidates_with(
             &state,
             "auto/fast",
-            Some(RequestFit { prompt_tokens: 900_000, output_tokens: 64_000 }),
+            Some(RequestFit {
+                prompt_tokens: 900_000,
+                output_tokens: 64_000,
+            }),
         );
         // Whatever each provider offers, every candidate must be able to hold
         // the request: resolution and the later dispatch filter now agree.
         for candidate in &big {
             assert!(
-                candidate_fits(&state, &candidate.provider, &candidate.model, Some(RequestFit {
-                    prompt_tokens: 900_000,
-                    output_tokens: 64_000
-                })),
+                candidate_fits(
+                    &state,
+                    &candidate.provider,
+                    &candidate.model,
+                    Some(RequestFit {
+                        prompt_tokens: 900_000,
+                        output_tokens: 64_000
+                    })
+                ),
                 "{} / {} cannot hold 900k+64k",
                 candidate.provider,
                 candidate.model
@@ -1031,7 +1130,10 @@ mod tests {
         assert!(
             small.iter().any(|c| c.provider == "opencode-go"),
             "{:?}",
-            small.iter().map(|c| format!("{}/{}", c.provider, c.model)).collect::<Vec<_>>()
+            small
+                .iter()
+                .map(|c| format!("{}/{}", c.provider, c.model))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1040,7 +1142,10 @@ mod tests {
         let state = state_with_free_lane(&["tiny-free"], &[]);
         // A provider whose every model is tiny is skipped rather than proposed
         // as a guaranteed context failure.
-        let fit = RequestFit { prompt_tokens: 1_500_000, output_tokens: 8_000 };
+        let fit = RequestFit {
+            prompt_tokens: 1_500_000,
+            output_tokens: 8_000,
+        };
         let candidates = resolve_candidates_with(&state, "auto/chat", Some(fit));
         // Two cases, both honest:
         //  * something fits → only fitting candidates are proposed;
@@ -1128,34 +1233,43 @@ mod tests {
     }
 
     /// Register a dashboard-managed combo with an explicit strategy.
-    fn managed_combo_with_strategy(state: &AppState, name: &str, strategy: &str, providers: Vec<String>) {
-        state.combos.upsert(crate::server::combos_admin::ManagedCombo {
-            id: format!("combo_test_{name}"),
-            name: name.to_string(),
-            strategy: Some(strategy.to_string()),
-            providers,
-            models: vec![],
-            enabled: true,
-            default_model: None,
-            tags: vec![],
-            created_at_ms: 0,
-        });
+    fn managed_combo_with_strategy(
+        state: &AppState,
+        name: &str,
+        strategy: &str,
+        providers: Vec<String>,
+    ) {
+        state
+            .combos
+            .upsert(crate::server::combos_admin::ManagedCombo {
+                id: format!("combo_test_{name}"),
+                name: name.to_string(),
+                strategy: Some(strategy.to_string()),
+                providers,
+                models: vec![],
+                enabled: true,
+                default_model: None,
+                tags: vec![],
+                created_at_ms: 0,
+            });
     }
 
     /// Register a dashboard-managed combo (the dashboard path matches a combo
     /// by its exact name, unlike config combos which double as catch-alls).
     fn managed_combo(state: &AppState, name: &str, providers: Vec<String>) {
-        state.combos.upsert(crate::server::combos_admin::ManagedCombo {
-            id: format!("combo_test_{name}"),
-            name: name.to_string(),
-            strategy: Some("priority".into()),
-            providers,
-            models: vec![],
-            enabled: true,
-            default_model: None,
-            tags: vec![],
-            created_at_ms: 0,
-        });
+        state
+            .combos
+            .upsert(crate::server::combos_admin::ManagedCombo {
+                id: format!("combo_test_{name}"),
+                name: name.to_string(),
+                strategy: Some("priority".into()),
+                providers,
+                models: vec![],
+                enabled: true,
+                default_model: None,
+                tags: vec![],
+                created_at_ms: 0,
+            });
     }
 
     #[test]
@@ -1169,11 +1283,18 @@ mod tests {
         assert!(models.contains(&"zen-two-free".to_string()), "{models:?}");
         // The virtual id itself is never dispatched as a provider.
         assert!(
-            candidates.iter().all(|c| state.registry.contains(&c.provider)),
+            candidates
+                .iter()
+                .all(|c| state.registry.contains(&c.provider)),
             "{:?}",
-            candidates.iter().map(|c| c.provider.clone()).collect::<Vec<_>>()
+            candidates
+                .iter()
+                .map(|c| c.provider.clone())
+                .collect::<Vec<_>>()
         );
-        assert!(candidates.iter().all(|c| c.combo.as_deref() == Some("coding-free")));
+        assert!(candidates
+            .iter()
+            .all(|c| c.combo.as_deref() == Some("coding-free")));
     }
 
     /// Regression: a `round-robin` combo that also contains the scored free
@@ -1231,9 +1352,15 @@ mod tests {
             vec!["leaf-combo".into(), "groq/llama-3.1-8b-instant=2".into()],
         );
         let candidates = resolve_candidates(&state, "parent-combo");
-        let ids: Vec<String> = candidates.iter().map(|c| format!("{}/{}", c.provider, c.model)).collect();
+        let ids: Vec<String> = candidates
+            .iter()
+            .map(|c| format!("{}/{}", c.provider, c.model))
+            .collect();
         assert_eq!(ids[0], "openai/gpt-4o", "{ids:?}");
-        assert!(ids.contains(&"groq/llama-3.1-8b-instant".to_string()), "{ids:?}");
+        assert!(
+            ids.contains(&"groq/llama-3.1-8b-instant".to_string()),
+            "{ids:?}"
+        );
         // the weight on the referencing step scales the expanded leaves
         let weighted = candidates.iter().find(|c| c.provider == "groq").unwrap();
         assert_eq!(weighted.weight, 2.0);
@@ -1243,7 +1370,11 @@ mod tests {
     fn nested_combo_cycles_terminate_and_are_skipped() {
         let state = AppState::for_tests(Vec::new(), None);
         // a → b → a, plus a plain tail so the cycle is not the only step.
-        managed_combo(&state, "cycle-a", vec!["cycle-b".into(), "openai/gpt-4o".into()]);
+        managed_combo(
+            &state,
+            "cycle-a",
+            vec!["cycle-b".into(), "openai/gpt-4o".into()],
+        );
         managed_combo(&state, "cycle-b", vec!["cycle-a".into()]);
         let candidates = resolve_candidates(&state, "cycle-a");
         let ids: Vec<String> = candidates.iter().map(|c| c.model.clone()).collect();
@@ -1264,7 +1395,10 @@ mod tests {
         assert!(
             candidates.is_empty(),
             "a chain deeper than MAX_COMBO_DEPTH must resolve to nothing, got {:?}",
-            candidates.iter().map(|c| c.provider.clone()).collect::<Vec<_>>()
+            candidates
+                .iter()
+                .map(|c| c.provider.clone())
+                .collect::<Vec<_>>()
         );
         // ...and a chain within the bound does reach its leaf.
         managed_combo(&state, "e0", vec!["e1".into()]);
@@ -1314,9 +1448,27 @@ mod tests {
         let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
         // credentials: two openai-format providers with keys
         let mut st = state;
-        st.config.credentials.insert("openai".into(), crate::config::ProviderCredentials { api_key: Some("k".into()), ..Default::default() });
-        st.config.credentials.insert("groq".into(), crate::config::ProviderCredentials { api_key: Some("k".into()), ..Default::default() });
-        st.config.credentials.insert("anthropic".into(), crate::config::ProviderCredentials { api_key: Some("k".into()), ..Default::default() });
+        st.config.credentials.insert(
+            "openai".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k".into()),
+                ..Default::default()
+            },
+        );
+        st.config.credentials.insert(
+            "groq".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k".into()),
+                ..Default::default()
+            },
+        );
+        st.config.credentials.insert(
+            "anthropic".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k".into()),
+                ..Default::default()
+            },
+        );
         let cands = resolve_candidates(&st, "openai/gpt-4o");
         assert_eq!(cands[0].provider, "openai");
         assert_eq!(cands[0].model, "gpt-4o");
@@ -1334,8 +1486,12 @@ mod tests {
             models: vec!["claude-sonnet-4-5".into()],
         };
         let mut st = AppState::for_tests(vec![combo], None);
-        st.config.credentials.insert("anthropic".into(), Default::default());
-        st.config.credentials.insert("openai".into(), Default::default());
+        st.config
+            .credentials
+            .insert("anthropic".into(), Default::default());
+        st.config
+            .credentials
+            .insert("openai".into(), Default::default());
         let cands = resolve_candidates(&st, "claude-sonnet-4-5");
         assert_eq!(cands.len(), 2);
         assert_eq!(cands[0].provider, "anthropic");
@@ -1346,11 +1502,14 @@ mod tests {
     #[test]
     fn bare_model_uses_advertising_providers() {
         let mut st = AppState::for_tests(Vec::new(), None);
-        st.config.credentials.insert("deepseek".into(), crate::config::ProviderCredentials {
-            api_key: Some("k".into()),
-            model_list: vec!["deepseek-chat".into(), "custom-model-x".into()],
-            ..Default::default()
-        });
+        st.config.credentials.insert(
+            "deepseek".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k".into()),
+                model_list: vec!["deepseek-chat".into(), "custom-model-x".into()],
+                ..Default::default()
+            },
+        );
         // a bare model with no known prefix that only deepseek advertises
         let cands = resolve_candidates(&st, "custom-model-x");
         assert_eq!(cands.len(), 1);
@@ -1368,33 +1527,40 @@ mod tests {
             models: vec![],
         };
         let mut st = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
-        st.config.credentials.insert("openai".into(), crate::config::ProviderCredentials {
-            api_key: Some("k-openai".into()),
-            ..Default::default()
-        });
-        st.config.credentials.insert("groq".into(), crate::config::ProviderCredentials {
-            api_key: Some("k-groq".into()),
-            ..Default::default()
-        });
-        st.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
-            id: "hidden-openai-model".into(),
-            provider: "openai".into(),
-            name: "OpenAI".into(),
-            api_key: Some("k-openai".into()),
-            base_url: None,
-            api_type: None,
-            force_responses_upstream: None,
-            chat_path: None,
-            proxy_url: None,
-            model_list: vec!["gpt-4o".into()],
-            synced_models: Vec::new(),
-            model_metadata: std::collections::HashMap::new(),
-            synced_at_ms: 0,
-            hidden_models: vec!["gpt-4o".into()],
-            enabled: true,
-            created_at_ms: 0,
-            requires_plain_string_content: false,
-        });
+        st.config.credentials.insert(
+            "openai".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k-openai".into()),
+                ..Default::default()
+            },
+        );
+        st.config.credentials.insert(
+            "groq".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k-groq".into()),
+                ..Default::default()
+            },
+        );
+        st.provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "hidden-openai-model".into(),
+                provider: "openai".into(),
+                name: "OpenAI".into(),
+                api_key: Some("k-openai".into()),
+                base_url: None,
+                api_type: None,
+                force_responses_upstream: None,
+                chat_path: None,
+                proxy_url: None,
+                model_list: vec!["gpt-4o".into()],
+                synced_models: Vec::new(),
+                model_metadata: std::collections::HashMap::new(),
+                synced_at_ms: 0,
+                hidden_models: vec!["gpt-4o".into()],
+                enabled: true,
+                created_at_ms: 0,
+                requires_plain_string_content: false,
+            });
 
         let cands = resolve_candidates(&st, "code");
         assert_eq!(cands.len(), 1);
@@ -1434,7 +1600,9 @@ mod tests {
         let combos: Vec<_> = cands.iter().filter_map(|c| c.combo.as_deref()).collect();
         assert_eq!(combos, vec!["deepseek-v4.1-flash"], "{cands:?}");
         assert!(
-            !cands.iter().any(|c| c.provider.starts_with("openai-compatible-")),
+            !cands
+                .iter()
+                .any(|c| c.provider.starts_with("openai-compatible-")),
             "the declaring combo's members must not become reachable: {cands:?}"
         );
     }
@@ -1455,25 +1623,27 @@ mod tests {
             "round-robin",
             vec!["openai/glm-5.3-flash".into()],
         );
-        state.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
-            id: "hidden-glm".into(),
-            provider: "openai".into(),
-            name: "OpenAI".into(),
-            api_key: Some("k".into()),
-            base_url: None,
-            api_type: None,
-            force_responses_upstream: None,
-            chat_path: None,
-            proxy_url: None,
-            model_list: vec!["glm-5.3-flash".into()],
-            synced_models: Vec::new(),
-            model_metadata: std::collections::HashMap::new(),
-            synced_at_ms: 0,
-            hidden_models: vec!["glm-5.3-flash".into()],
-            enabled: true,
-            created_at_ms: 0,
-            requires_plain_string_content: false,
-        });
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "hidden-glm".into(),
+                provider: "openai".into(),
+                name: "OpenAI".into(),
+                api_key: Some("k".into()),
+                base_url: None,
+                api_type: None,
+                force_responses_upstream: None,
+                chat_path: None,
+                proxy_url: None,
+                model_list: vec!["glm-5.3-flash".into()],
+                synced_models: Vec::new(),
+                model_metadata: std::collections::HashMap::new(),
+                synced_at_ms: 0,
+                hidden_models: vec!["glm-5.3-flash".into()],
+                enabled: true,
+                created_at_ms: 0,
+                requires_plain_string_content: false,
+            });
         state.config.credentials.insert(
             "openai".into(),
             crate::config::ProviderCredentials {
@@ -1501,23 +1671,25 @@ mod tests {
     fn a_nameless_shell_does_not_veto_the_bare_model() {
         let dir = tempfile::tempdir().unwrap();
         let combo = ComboConfig {
-
             name: "gpt-4o-mini".into(),
             strategy: Some("priority".into()),
             providers: vec![],
             models: vec![],
         };
         let mut state = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
-        state
-            .config
-            .credentials
-            .insert("openai".into(), crate::config::ProviderCredentials {
+        state.config.credentials.insert(
+            "openai".into(),
+            crate::config::ProviderCredentials {
                 api_key: Some("k".into()),
                 ..Default::default()
-            });
+            },
+        );
 
         let cands = resolve_candidates(&state, "gpt-4o-mini");
-        assert!(!cands.is_empty(), "the bare model must still resolve: {cands:?}");
+        assert!(
+            !cands.is_empty(),
+            "the bare model must still resolve: {cands:?}"
+        );
     }
 
     /// A models-only combo (providers empty) can never field a request —
@@ -1534,16 +1706,19 @@ mod tests {
             models: vec!["gpt-4o-mini".into()],
         };
         let mut state = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
-        state
-            .config
-            .credentials
-            .insert("openai".into(), crate::config::ProviderCredentials {
+        state.config.credentials.insert(
+            "openai".into(),
+            crate::config::ProviderCredentials {
                 api_key: Some("k".into()),
                 ..Default::default()
-            });
+            },
+        );
 
         let cands = resolve_candidates(&state, "gpt-4o-mini");
-        assert!(!cands.is_empty(), "the bare model must still resolve: {cands:?}");
+        assert!(
+            !cands.is_empty(),
+            "the bare model must still resolve: {cands:?}"
+        );
     }
 
     /// Naming a combo must outrank a *declaring* combo even across storages:
@@ -1559,7 +1734,12 @@ mod tests {
             models: vec![],
         };
         let state = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
-        managed_combo_with_strategy(&state, "shared", "priority", vec!["openai/custom-model-x".into()]);
+        managed_combo_with_strategy(
+            &state,
+            "shared",
+            "priority",
+            vec!["openai/custom-model-x".into()],
+        );
 
         let cands = resolve_candidates(&state, "custom-model-x");
         assert_eq!(cands.len(), 1, "{cands:?}");
@@ -1600,7 +1780,10 @@ mod preview_guard_tests {
 
         // A real dispatch still advances it.
         let _ = order_candidates(&state, "round-robin", vec![cand("a"), cand("b"), cand("c")]);
-        assert!(cursor() > before, "a real dispatch no longer advances the cursor");
+        assert!(
+            cursor() > before,
+            "a real dispatch no longer advances the cursor"
+        );
 
         // And the guard restores itself: nested guards must not leak.
         {
@@ -1616,15 +1799,23 @@ mod preview_guard_tests {
         let state = AppState::for_tests(Vec::new(), None);
         let order = |strategy: &str| {
             let _guard = PreviewGuard::enter();
-            order_candidates(&state, strategy, vec![cand("a"), cand("b"), cand("c"), cand("d")])
-                .iter()
-                .map(|c| c.provider.clone())
-                .collect::<Vec<_>>()
+            order_candidates(
+                &state,
+                strategy,
+                vec![cand("a"), cand("b"), cand("c"), cand("d")],
+            )
+            .iter()
+            .map(|c| c.provider.clone())
+            .collect::<Vec<_>>()
         };
         for strategy in ["round-robin", "random", "p2c", "weighted"] {
             let first = order(strategy);
             for _ in 0..8 {
-                assert_eq!(order(strategy), first, "{strategy} was not stable under preview");
+                assert_eq!(
+                    order(strategy),
+                    first,
+                    "{strategy} was not stable under preview"
+                );
             }
         }
     }

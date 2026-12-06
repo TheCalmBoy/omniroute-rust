@@ -20,14 +20,20 @@ pub async fn login(
 ) -> axum::response::Response {
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
-        Err(e) => return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into(),
+        Err(e) => {
+            return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into()
+        }
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     if !state.auth.login_allowed(remote.ip(), now) {
-        return crate::errors::ApiError::new(429, "too many failed login attempts; try again later").into();
+        return crate::errors::ApiError::new(
+            429,
+            "too many failed login attempts; try again later",
+        )
+        .into();
     }
     let password = body.get("password").and_then(|p| p.as_str()).unwrap_or("");
     match state.auth.login(password) {
@@ -43,7 +49,10 @@ pub async fn login(
                 axum::http::StatusCode::OK,
                 [
                     (axum::http::header::SET_COOKIE, cookie),
-                    (axum::http::header::CONTENT_TYPE, "application/json".to_string()),
+                    (
+                        axum::http::header::CONTENT_TYPE,
+                        "application/json".to_string(),
+                    ),
                 ],
                 json!({"ok": true, "token": token, "expires_in_days": 7}).to_string(),
             )
@@ -58,10 +67,7 @@ pub async fn login(
 
 /// `POST /v1/auth/logout` — revoke the presented session (and expire the
 /// session cookie so a stale cookie cannot resurrect the login).
-pub async fn logout(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
+pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     if let Some(t) = crate::server::auth::session_token(&headers) {
         state.auth.logout(&t);
     }
@@ -96,11 +102,17 @@ pub async fn change_password(
     let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
         return crate::errors::ApiError::new(400, "invalid JSON body").into();
     };
-    let new_password = body.get("new_password").and_then(|p| p.as_str()).unwrap_or("");
+    let new_password = body
+        .get("new_password")
+        .and_then(|p| p.as_str())
+        .unwrap_or("");
     if new_password.chars().count() < 8 {
         return crate::errors::ApiError::new(400, "new password too short (min 8 chars)").into();
     }
-    let current = body.get("current_password").and_then(|p| p.as_str()).unwrap_or("");
+    let current = body
+        .get("current_password")
+        .and_then(|p| p.as_str())
+        .unwrap_or("");
     // An untouched default password may be replaced without re-verification (the
     // forced-change flow). Any real password must be proved first — otherwise a
     // stale literal "CHANGEME" would let a hijacked session rotate the password.
@@ -121,10 +133,7 @@ pub async fn change_password(
 }
 
 /// `GET /v1/auth/me` — session state for dashboard boot.
-pub async fn me(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
+pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     let authed = crate::server::auth::management_allowed(&state, &headers).is_ok();
     let method = if crate::server::auth::session_token(&headers)
         .map(|t| state.auth.session_valid(&t))
@@ -227,8 +236,14 @@ pub async fn api_keys_create(
         return e.into();
     }
     let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
-    let name = body.get("name").and_then(|n| n.as_str()).unwrap_or("default");
-    let role = body.get("role").and_then(|r| r.as_str()).unwrap_or("default");
+    let name = body
+        .get("name")
+        .and_then(|n| n.as_str())
+        .unwrap_or("default");
+    let role = body
+        .get("role")
+        .and_then(|r| r.as_str())
+        .unwrap_or("default");
     // validate name (parity: MAX 200 chars)
     if name.chars().count() > 200 {
         return crate::errors::ApiError::new(400, "name too long (max 200)").into();
@@ -250,8 +265,7 @@ pub async fn api_keys_create(
     }
     // An admin role bypasses the allow list, so `role: "admin"` together with
     // `restricted` would store a scope that never takes effect.
-    if role == "admin"
-        && body.get("modelAccessMode").and_then(|x| x.as_str()) == Some("restricted")
+    if role == "admin" && body.get("modelAccessMode").and_then(|x| x.as_str()) == Some("restricted")
     {
         return crate::errors::ApiError::new(
             400,
@@ -262,12 +276,21 @@ pub async fn api_keys_create(
     // Both spellings are accepted on create: the dashboard historically posts
     // camelCase, while PATCH (and the documented shape) uses snake_case.
     let scoping_arr = |camel: &str, snake: &str| -> Option<&Vec<Value>> {
-        body.get(camel).or_else(|| body.get(snake)).and_then(|x| x.as_array())
+        body.get(camel)
+            .or_else(|| body.get(snake))
+            .and_then(|x| x.as_array())
     };
-    for (camel, snake) in [("allowedModels", "allowed_models"), ("allowedCombos", "allowed_combos")] {
+    for (camel, snake) in [
+        ("allowedModels", "allowed_models"),
+        ("allowedCombos", "allowed_combos"),
+    ] {
         if let Some(arr) = scoping_arr(camel, snake) {
             if arr.iter().any(|v| v.as_str().is_none()) {
-                return crate::errors::ApiError::new(400, format!("{snake} must be an array of strings")).into();
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("{snake} must be an array of strings"),
+                )
+                .into();
             }
         }
     }
@@ -304,11 +327,17 @@ pub async fn api_keys_create(
         allowed_models,
         allowed_combos,
         body.get("noLog").and_then(|x| x.as_bool()).unwrap_or(false),
-        body.get("allowUsageCommand").and_then(|x| x.as_bool()).unwrap_or(false),
-        body.get("usageLimitEnabled").and_then(|x| x.as_bool()).unwrap_or(false),
+        body.get("allowUsageCommand")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        body.get("usageLimitEnabled")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
         body.get("dailyUsageLimitUsd").and_then(|x| x.as_f64()),
         body.get("weeklyUsageLimitUsd").and_then(|x| x.as_f64()),
-        body.get("chaosModeEnabled").and_then(|x| x.as_bool()).unwrap_or(false),
+        body.get("chaosModeEnabled")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
     );
     (
         axum::http::StatusCode::CREATED,
@@ -359,12 +388,20 @@ pub async fn api_keys_update(
         }
         if let Some(models) = body.get("allowed_models").and_then(|v| v.as_array()) {
             if models.iter().any(|v| v.as_str().is_none()) {
-                return crate::errors::ApiError::new(400, "allowed_models must be an array of strings").into();
+                return crate::errors::ApiError::new(
+                    400,
+                    "allowed_models must be an array of strings",
+                )
+                .into();
             }
         }
         if let Some(combos) = body.get("allowed_combos").and_then(|v| v.as_array()) {
             if combos.iter().any(|v| v.as_str().is_none()) {
-                return crate::errors::ApiError::new(400, "allowed_combos must be an array of strings").into();
+                return crate::errors::ApiError::new(
+                    400,
+                    "allowed_combos must be an array of strings",
+                )
+                .into();
             }
         }
     }
@@ -382,9 +419,18 @@ pub async fn api_keys_update(
             "api_key.scope",
             format!(
                 "id={id} mode={:?} models={:?} combos={:?}",
-                updated.as_ref().map(|e| e.model_access_mode.clone()).unwrap_or_default(),
-                updated.as_ref().map(|e| e.allowed_models.clone()).unwrap_or_default(),
-                updated.as_ref().map(|e| e.allowed_combos.clone()).unwrap_or_default(),
+                updated
+                    .as_ref()
+                    .map(|e| e.model_access_mode.clone())
+                    .unwrap_or_default(),
+                updated
+                    .as_ref()
+                    .map(|e| e.allowed_models.clone())
+                    .unwrap_or_default(),
+                updated
+                    .as_ref()
+                    .map(|e| e.allowed_combos.clone())
+                    .unwrap_or_default(),
             ),
             updated.is_some(),
         );
@@ -495,9 +541,9 @@ fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnection) {
             Ok(count) => tracing::info!(
                 "provider sync: immediate sync for {provider} ({id}) synced {count} models"
             ),
-            Err(e) => tracing::warn!(
-                "provider sync: immediate sync for {provider} ({id}) failed: {e}"
-            ),
+            Err(e) => {
+                tracing::warn!("provider sync: immediate sync for {provider} ({id}) failed: {e}")
+            }
         }
     });
 }
@@ -532,7 +578,11 @@ pub async fn provider_connections_create(
         .get("hidden_models")
         .or_else(|| raw.get("hiddenModels"))
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect());
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.as_str().map(str::to_string))
+                .collect()
+        });
     if conn.id.is_empty() {
         conn.id = format!("conn-{}", crate::server::security::random_id(8));
     }
@@ -719,9 +769,17 @@ fn inherit_hidden_models(
 /// (`requireCompatibleBaseUrl` parity). A blank base stays allowed: it means
 /// "inherit the registry default", which the request-time guard then refuses
 /// for compatible ids (see compat-base-url-required-guard).
-pub fn apply_connection(state: &Arc<AppState>, conn: &mut ProviderConnection) -> Result<(), String> {
+pub fn apply_connection(
+    state: &Arc<AppState>,
+    conn: &mut ProviderConnection,
+) -> Result<(), String> {
     for field in [&mut conn.api_key, &mut conn.base_url] {
-        if field.as_deref().map(str::trim).unwrap_or_default().is_empty() {
+        if field
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty()
+        {
             *field = None;
         }
     }
@@ -820,7 +878,10 @@ pub async fn provider_connections_delete(
     };
     state.audit("provider_connection.remove", format!("id={id}"), true);
     state.provider_connections.remove(&id);
-    if !crate::registry::static_registry().iter().any(|e| e.id == conn.provider) {
+    if !crate::registry::static_registry()
+        .iter()
+        .any(|e| e.id == conn.provider)
+    {
         state.registry.unregister(&conn.provider);
     }
     refresh_account_pool(&state, &conn.provider);
@@ -904,13 +965,16 @@ pub(crate) fn models_url_for(base: &str) -> String {
         b[..i + 3].to_string()
     } else if b.ends_with("/v1") {
         b.to_string()
-    } else if b.ends_with("/chat/completions") || b.ends_with("/responses") || b.ends_with("/chat") {
+    } else if b.ends_with("/chat/completions") || b.ends_with("/responses") || b.ends_with("/chat")
+    {
         b.rsplit_once('/')
             .and_then(|(h, _)| h.rsplit_once('/'))
             .map(|(hh, _)| hh.to_string())
             .unwrap_or_else(|| format!("{b}/v1"))
     } else if b.ends_with("/messages") {
-        b.rsplit_once('/').map(|(h, _)| h.to_string()).unwrap_or_else(|| format!("{b}/v1"))
+        b.rsplit_once('/')
+            .map(|(h, _)| h.to_string())
+            .unwrap_or_else(|| format!("{b}/v1"))
     } else {
         format!("{b}/v1")
     };
@@ -931,7 +995,10 @@ fn positive_i64(value: Option<&serde_json::Value>) -> Option<i64> {
     value.and_then(|v| v.as_i64()).filter(|v| *v > 0)
 }
 
-fn metadata_from_model(format: crate::registry::Format, value: &serde_json::Value) -> crate::registry::ModelMetadata {
+fn metadata_from_model(
+    format: crate::registry::Format,
+    value: &serde_json::Value,
+) -> crate::registry::ModelMetadata {
     let limit = value.get("limit");
     let context_window = positive_i64(value.get("contextWindow"))
         .or_else(|| positive_i64(value.get("context_window")))
@@ -950,20 +1017,51 @@ fn metadata_from_model(format: crate::registry::Format, value: &serde_json::Valu
         .get("input")
         .or_else(|| value.get("modalities"))
         .and_then(|v| v.as_array())
-        .map(|values| values.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>())
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
         .filter(|values| !values.is_empty());
-    let supports_vision = value.get("supportsVision").or_else(|| value.get("supports_vision")).and_then(|v| v.as_bool())
-        .or_else(|| input.as_ref().map(|values| values.iter().any(|v| v == "image")));
-    let supports_pdf = value.get("supportsPdf").or_else(|| value.get("supports_pdf")).and_then(|v| v.as_bool())
-        .or_else(|| input.as_ref().map(|values| values.iter().any(|v| v == "pdf")));
-    let supports_reasoning = value.get("supportsReasoning").or_else(|| value.get("supports_reasoning")).or_else(|| value.get("reasoning")).and_then(|v| v.as_bool());
+    let supports_vision = value
+        .get("supportsVision")
+        .or_else(|| value.get("supports_vision"))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            input
+                .as_ref()
+                .map(|values| values.iter().any(|v| v == "image"))
+        });
+    let supports_pdf = value
+        .get("supportsPdf")
+        .or_else(|| value.get("supports_pdf"))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            input
+                .as_ref()
+                .map(|values| values.iter().any(|v| v == "pdf"))
+        });
+    let supports_reasoning = value
+        .get("supportsReasoning")
+        .or_else(|| value.get("supports_reasoning"))
+        .or_else(|| value.get("reasoning"))
+        .and_then(|v| v.as_bool());
     let reasoning_efforts = value
         .get("reasoningEfforts")
         .or_else(|| value.get("reasoning_efforts"))
         .or_else(|| value.get("thinkingLevels"))
         .and_then(|v| {
-            v.as_object().map(|map| map.keys().cloned().collect())
-                .or_else(|| v.as_array().map(|values| values.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()))
+            v.as_object()
+                .map(|map| map.keys().cloned().collect())
+                .or_else(|| {
+                    v.as_array().map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                })
         });
     let wire_format = value
         .get("api")
@@ -988,25 +1086,52 @@ fn metadata_from_model(format: crate::registry::Format, value: &serde_json::Valu
 pub(crate) fn parse_models_list_with_metadata(
     format: crate::registry::Format,
     body: &serde_json::Value,
-) -> (Vec<String>, std::collections::HashMap<String, crate::registry::ModelMetadata>) {
+) -> (
+    Vec<String>,
+    std::collections::HashMap<String, crate::registry::ModelMetadata>,
+) {
     let mut metadata = std::collections::HashMap::new();
     if format == crate::registry::Format::Gemini {
         let models: Vec<(String, serde_json::Value)> = body
             .get("models")
             .and_then(|m| m.as_array())
-            .map(|a| a.iter().filter_map(|m| {
-                let name = m.get("name").and_then(|n| n.as_str())?;
-                Some((name.strip_prefix("models/").unwrap_or(name).to_string(), m.clone()))
-            }).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| {
+                        let name = m.get("name").and_then(|n| n.as_str())?;
+                        Some((
+                            name.strip_prefix("models/").unwrap_or(name).to_string(),
+                            m.clone(),
+                        ))
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
-        let ids = models.iter().map(|(id, value)| { metadata.insert(id.clone(), metadata_from_model(format, value)); id.clone() }).collect();
+        let ids = models
+            .iter()
+            .map(|(id, value)| {
+                metadata.insert(id.clone(), metadata_from_model(format, value));
+                id.clone()
+            })
+            .collect();
         return (ids, metadata);
     }
-    let models: Vec<(String, serde_json::Value)> = body.get("data")
+    let models: Vec<(String, serde_json::Value)> = body
+        .get("data")
         .and_then(|d| d.as_array())
-        .map(|a| a.iter().filter_map(|m| Some((m.get("id")?.as_str()?.to_string(), m.clone()))).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| Some((m.get("id")?.as_str()?.to_string(), m.clone())))
+                .collect()
+        })
         .unwrap_or_default();
-    let ids = models.iter().map(|(id, value)| { metadata.insert(id.clone(), metadata_from_model(format, value)); id.clone() }).collect();
+    let ids = models
+        .iter()
+        .map(|(id, value)| {
+            metadata.insert(id.clone(), metadata_from_model(format, value));
+            id.clone()
+        })
+        .collect();
     (ids, metadata)
 }
 
@@ -1070,10 +1195,7 @@ async fn dispatch_probe(
     url: &str,
     headers: Vec<(String, String)>,
     payload: axum::body::Bytes,
-) -> Result<
-    crate::upstream::executor::UpstreamResponse,
-    crate::upstream::executor::UpstreamError,
-> {
+) -> Result<crate::upstream::executor::UpstreamResponse, crate::upstream::executor::UpstreamError> {
     state
         .upstream
         .execute(url, reqwest::Method::POST, headers, Some(payload), 15_000)
@@ -1122,7 +1244,14 @@ pub async fn probe_connection_with_model(
                     if ok_flag {
                         (true, latency, "connection ok".to_string())
                     } else {
-                        (false, latency, format!("HTTP {status}: {}", text.chars().take(200).collect::<String>()))
+                        (
+                            false,
+                            latency,
+                            format!(
+                                "HTTP {status}: {}",
+                                text.chars().take(200).collect::<String>()
+                            ),
+                        )
                     }
                 }
                 Err(e) => (false, latency, e.to_string()),
@@ -1134,7 +1263,10 @@ pub async fn probe_connection_with_model(
 
 /// Drop stream-only options from a probe body: a probe always wants a JSON
 /// answer it can inspect for a bare status.
-fn sanitize_non_stream_probe_options(body: &mut serde_json::Value, _wire_format: crate::registry::Format) {
+fn sanitize_non_stream_probe_options(
+    body: &mut serde_json::Value,
+    _wire_format: crate::registry::Format,
+) {
     if let Some(obj) = body.as_object_mut() {
         obj.insert("stream".to_string(), serde_json::Value::Bool(false));
     }
@@ -1158,7 +1290,11 @@ pub async fn provider_connections_test(
         .and_then(|b| b.get("model").and_then(|m| m.as_str()).map(str::to_string))
         .filter(|m| !m.trim().is_empty());
     let Some(entry) = state.registry.get(&conn.provider) else {
-        return crate::errors::ApiError::new(404, format!("provider '{}' not registered", conn.provider)).into();
+        return crate::errors::ApiError::new(
+            404,
+            format!("provider '{}' not registered", conn.provider),
+        )
+        .into();
     };
     let Some(_base) = conn
         .base_url
@@ -1166,7 +1302,11 @@ pub async fn provider_connections_test(
         .filter(|b| !b.trim().is_empty())
         .or_else(|| state.base_url_for(&state.registry, &conn.provider))
     else {
-        return crate::errors::ApiError::new(500, format!("no upstream base for '{}'", conn.provider)).into();
+        return crate::errors::ApiError::new(
+            500,
+            format!("no upstream base for '{}'", conn.provider),
+        )
+        .into();
     };
 
     // One probe implementation for every surface (this per-model Test button,
@@ -1208,11 +1348,19 @@ pub async fn provider_connections_sync_models(
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
     let Some(entry) = state.registry.get(&conn.provider) else {
-        return crate::errors::ApiError::new(404, format!("provider '{}' not registered", conn.provider)).into();
+        return crate::errors::ApiError::new(
+            404,
+            format!("provider '{}' not registered", conn.provider),
+        )
+        .into();
     };
     let (key, base) = connection_probe_creds(&state, &conn);
     let Some(base) = base else {
-        return crate::errors::ApiError::new(500, format!("no upstream base for '{}'", conn.provider)).into();
+        return crate::errors::ApiError::new(
+            500,
+            format!("no upstream base for '{}'", conn.provider),
+        )
+        .into();
     };
     let url = models_url_for(&base);
     // headers mirror the chat path so auth behaves identically
@@ -1237,7 +1385,11 @@ pub async fn provider_connections_sync_models(
     {
         Ok(r) => r,
         Err(e) => {
-            state.audit("provider_connection.sync_models", format!("id={id} network: {e}"), false);
+            state.audit(
+                "provider_connection.sync_models",
+                format!("id={id} network: {e}"),
+                false,
+            );
             return (
                 axum::http::StatusCode::BAD_GATEWAY,
                 axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
@@ -1249,7 +1401,11 @@ pub async fn provider_connections_sync_models(
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
     if !(200..300).contains(&status) {
-        state.audit("provider_connection.sync_models", format!("id={id} HTTP {status}"), false);
+        state.audit(
+            "provider_connection.sync_models",
+            format!("id={id} HTTP {status}"),
+            false,
+        );
         return (
             axum::http::StatusCode::OK,
             axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
@@ -1284,7 +1440,10 @@ pub async fn provider_connections_sync_models(
         .into_response()
 }
 
-fn connection_models_view(state: &Arc<AppState>, conn: &crate::server::providers_admin::ProviderConnection) -> serde_json::Value {
+fn connection_models_view(
+    state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
+) -> serde_json::Value {
     let registry = state.registry.models_for(&conn.provider);
     let hidden: std::collections::HashSet<&str> =
         conn.hidden_models.iter().map(String::as_str).collect();
@@ -1311,7 +1470,8 @@ fn connection_models_view(state: &Arc<AppState>, conn: &crate::server::providers
     };
     effective.sort();
     effective.dedup();
-    let mut chosen: std::collections::HashMap<String, (usize, String)> = std::collections::HashMap::new();
+    let mut chosen: std::collections::HashMap<String, (usize, String)> =
+        std::collections::HashMap::new();
     for (rank, (source, models)) in [
         (0, ("manual", &conn.model_list)),
         (1, ("synced", &conn.synced_models)),
@@ -1339,7 +1499,10 @@ fn connection_models_view(state: &Arc<AppState>, conn: &crate::server::providers
     let mut capabilities = serde_json::Map::new();
     let mut cards = Vec::new();
     for model in card_models {
-        let (rank, source) = chosen.get(&model).cloned().unwrap_or((3, "registry".to_string()));
+        let (rank, source) = chosen
+            .get(&model)
+            .cloned()
+            .unwrap_or((3, "registry".to_string()));
         let _ = rank;
         let caps = state.capabilities_for_model(&conn.provider, &model);
         let capability = serde_json::json!({
@@ -1445,7 +1608,9 @@ pub async fn service_restart(
     state.audit("service.restart", "requested from dashboard", true);
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        eprintln!("[SERVICE] restart requested from the dashboard — exiting for systemd to restart");
+        eprintln!(
+            "[SERVICE] restart requested from the dashboard — exiting for systemd to restart"
+        );
         std::process::abort();
     });
     (
@@ -1493,13 +1658,14 @@ pub async fn api_keys_reveal(
     }
     match state.api_keys.reveal(&id) {
         Some(entry) => {
-            state.audit("api_key.reveal", format!("id={id} name={}", entry.name), true);
+            state.audit(
+                "api_key.reveal",
+                format!("id={id} name={}", entry.name),
+                true,
+            );
             (
                 axum::http::StatusCode::OK,
-                [(
-                    axum::http::header::CACHE_CONTROL,
-                    "no-store",
-                )],
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
                 axum::Json(json!({ "id": entry.id, "key": entry.key })),
             )
                 .into_response()
@@ -1573,7 +1739,10 @@ mod tests {
     #[test]
     fn blank_connection_fields_fall_back_to_registry_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
         let mut conn = ProviderConnection {
             id: "c1".into(),
             provider: "openrouter".into(),
@@ -1609,12 +1778,18 @@ mod tests {
 
     #[test]
     fn models_url_collapses_chat_paths_to_the_listing() {
-        assert_eq!(models_url_for("https://api.openai.com/v1"), "https://api.openai.com/v1/models");
+        assert_eq!(
+            models_url_for("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/models"
+        );
         assert_eq!(
             models_url_for("https://api.openai.com/v1/chat/completions"),
             "https://api.openai.com/v1/models"
         );
-        assert_eq!(models_url_for("https://api.dify.ai"), "https://api.dify.ai/v1/models");
+        assert_eq!(
+            models_url_for("https://api.dify.ai"),
+            "https://api.dify.ai/v1/models"
+        );
         assert_eq!(
             models_url_for("https://tabitoken.com/v1/messages"),
             "https://tabitoken.com/v1/models"
@@ -1634,7 +1809,10 @@ mod tests {
             models_url_for("https://opencode.ai/inference/v1/chat/completions"),
             "https://opencode.ai/inference/v1/models"
         );
-        assert_eq!(models_url_for("https://opencode.ai/inference/v1"), "https://opencode.ai/inference/v1/models");
+        assert_eq!(
+            models_url_for("https://opencode.ai/inference/v1"),
+            "https://opencode.ai/inference/v1/models"
+        );
     }
 
     #[test]
@@ -1673,7 +1851,10 @@ mod tests {
     #[test]
     fn model_cards_prefer_manual_then_synced_then_registry() {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
         let conn = ProviderConnection {
             id: "cards".into(),
             provider: "openrouter".into(),
@@ -1696,7 +1877,10 @@ mod tests {
         let view = connection_models_view(&state, &conn);
         let cards = view["cards"].as_array().unwrap();
         let card = |model: &str| {
-            cards.iter().find(|card| card["model"] == model).unwrap_or_else(|| panic!("missing {model} card"))
+            cards
+                .iter()
+                .find(|card| card["model"] == model)
+                .unwrap_or_else(|| panic!("missing {model} card"))
         };
         assert_eq!(card("auto")["source"], "manual");
         assert_eq!(card("synced-only")["source"], "synced");
@@ -1708,7 +1892,10 @@ mod tests {
     #[test]
     fn probe_model_prefers_saved_then_registry_then_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
         let entry = state.registry.get("openrouter").unwrap();
         // registry default (openrouter's `auto`: bare ids are a 404 upstream)
         let bare = ProviderConnection {
@@ -1743,7 +1930,10 @@ mod tests {
     #[test]
     fn probe_model_uses_synced_models_for_custom_endpoints() {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
         state.registry.register_dynamic(
             "openai-compatible-omniroute-server",
             Some("http://10.0.0.1:20128/v1".into()),
@@ -1751,7 +1941,10 @@ mod tests {
             None,
             Vec::new(),
         );
-        let entry = state.registry.get("openai-compatible-omniroute-server").unwrap();
+        let entry = state
+            .registry
+            .get("openai-compatible-omniroute-server")
+            .unwrap();
         let conn = ProviderConnection {
             id: "chain".into(),
             provider: "openai-compatible-omniroute-server".into(),
@@ -1784,7 +1977,10 @@ mod tests {
     #[test]
     fn new_account_inherits_hidden_models_of_the_provider() {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
         state.provider_connections.upsert(ProviderConnection {
             id: "first".into(),
             provider: "opencode-go".into(),
@@ -1827,7 +2023,10 @@ mod tests {
             requires_plain_string_content: false,
         };
         inherit_hidden_models(&state, &mut second, None);
-        assert_eq!(second.hidden_models, vec!["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(
+            second.hidden_models,
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
     }
 
     /// An explicit list — including an empty one — is the operator speaking,
@@ -1835,7 +2034,10 @@ mod tests {
     #[test]
     fn explicit_hidden_list_wins_over_inheritance() {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
         state.provider_connections.upsert(ProviderConnection {
             id: "first".into(),
             provider: "opencode-go".into(),
@@ -1891,7 +2093,10 @@ mod tests {
     #[test]
     fn the_account_pool_includes_the_account_just_saved() {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
         for n in 1..=4 {
             let id = format!("conn-{n}");
             state.provider_connections.upsert(ProviderConnection {
@@ -1933,7 +2138,11 @@ mod tests {
             .collect();
         labels.sort();
         labels.dedup();
-        assert_eq!(labels.len(), 4, "all four accounts must be rotated: {labels:?}");
+        assert_eq!(
+            labels.len(),
+            4,
+            "all four accounts must be rotated: {labels:?}"
+        );
     }
 
     /// Providers are independent: hiding a model on one must not leak into
@@ -1941,7 +2150,10 @@ mod tests {
     #[test]
     fn inheritance_does_not_cross_providers() {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
         state.provider_connections.upsert(ProviderConnection {
             id: "zen".into(),
             provider: "opencode-zen".into(),
@@ -1981,7 +2193,10 @@ mod tests {
             requires_plain_string_content: false,
         };
         inherit_hidden_models(&state, &mut go, None);
-        assert!(go.hidden_models.is_empty(), "zen's mask must not reach opencode-go");
+        assert!(
+            go.hidden_models.is_empty(),
+            "zen's mask must not reach opencode-go"
+        );
     }
 
     /// The probe must not starve a reasoning model: at `max_tokens: 1` the whole
@@ -2011,7 +2226,10 @@ mod tests {
             .pointer("/generationConfig/maxOutputTokens")
             .and_then(|t| t.as_u64())
             .unwrap_or(0);
-        assert!(used >= 64, "gemini probe budget must leave room, got {used}");
+        assert!(
+            used >= 64,
+            "gemini probe budget must leave room, got {used}"
+        );
     }
 
     fn probe_conn(proxy_url: Option<&str>) -> ProviderConnection {
@@ -2047,7 +2265,10 @@ mod tests {
     #[test]
     fn a_placeholder_base_url_is_rejected_at_connection_save() {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
 
         for bad in [
             "https://your-provider.example/v1",
@@ -2119,14 +2340,16 @@ mod tests {
         good_local.id = "c-local".into();
         good_local.provider = "openai-compatible-local".into();
         good_local.base_url = Some(local.into());
-        apply_connection(&state, &mut good_local)
-            .expect("a valid local base is accepted");
+        apply_connection(&state, &mut good_local).expect("a valid local base is accepted");
         let entry = state
             .registry
             .get("openai-compatible-local")
             .expect("local connection registered");
         assert_eq!(entry.base_url, local);
-        assert!(entry.is_local, "a valid local base must register as is_local");
+        assert!(
+            entry.is_local,
+            "a valid local base must register as is_local"
+        );
 
         // A legitimate public base is unaffected.
         let public = "https://api.deepseek.com/v1";
@@ -2134,8 +2357,7 @@ mod tests {
         good_public.id = "c-public".into();
         good_public.provider = "openai-compatible-public".into();
         good_public.base_url = Some(public.into());
-        apply_connection(&state, &mut good_public)
-            .expect("a valid public base is accepted");
+        apply_connection(&state, &mut good_public).expect("a valid public base is accepted");
         let entry = state
             .registry
             .get("openai-compatible-public")
@@ -2143,5 +2365,4 @@ mod tests {
         assert_eq!(entry.base_url, public);
         assert!(!entry.is_local, "a public base must not be flagged local");
     }
-
 }

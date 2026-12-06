@@ -161,7 +161,11 @@ pub struct ProviderCredentials {
     /// `requiresPlainStringContent` parity (see `ProviderTuning`). Kept
     /// skipped-unless-true so credentials.json stays byte-identical for every
     /// connection that does not opt in.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "requiresPlainStringContent")]
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "requiresPlainStringContent"
+    )]
     pub requires_plain_string_content: bool,
 }
 
@@ -229,7 +233,9 @@ pub fn resolve_data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("DATA_DIR") {
         return PathBuf::from(d);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     home.join(".omniroute-rust")
 }
 
@@ -248,14 +254,17 @@ pub fn persist_compression_config(
     let path = data_dir.join("omniroute.toml");
 
     let mut root: toml::Value = match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).unwrap_or_else(|_| toml::Value::Table(Default::default())),
+        Ok(text) => {
+            toml::from_str(&text).unwrap_or_else(|_| toml::Value::Table(Default::default()))
+        }
         Err(_) => toml::Value::Table(Default::default()),
     };
     if !root.is_table() {
         root = toml::Value::Table(Default::default());
     }
 
-    let table = toml::Value::try_from(c).map_err(|e| format!("serialize compression config: {e}"))?;
+    let table =
+        toml::Value::try_from(c).map_err(|e| format!("serialize compression config: {e}"))?;
     root.as_table_mut()
         .ok_or_else(|| "omniroute.toml is not a table".to_string())?
         .insert("compression".to_string(), table);
@@ -278,7 +287,9 @@ pub fn parse_env_file(text: &str) -> HashMap<String, String> {
             continue;
         }
         let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         let k = k.trim();
         let mut v = v.trim().to_string();
         if (v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
@@ -299,7 +310,9 @@ pub fn load_env_layers(data_dir: &Path) -> HashMap<String, String> {
     let candidates = [
         data_dir.join(".env"),
         home_dir().join(".omniroute-rust").join(".env"),
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(".env"),
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".env"),
     ];
     for path in candidates {
         if let Ok(text) = std::fs::read_to_string(&path) {
@@ -312,20 +325,27 @@ pub fn load_env_layers(data_dir: &Path) -> HashMap<String, String> {
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Read provider-credentials.json from the data dir (same filename/schema as
 /// the TS gateway). Accepts both:
 ///   {"providers": {"<id>": {...}}} and flat {"<id>": {...}}
-pub fn load_credentials_file(data_dir: &Path) -> anyhow::Result<HashMap<String, ProviderCredentials>> {
+pub fn load_credentials_file(
+    data_dir: &Path,
+) -> anyhow::Result<HashMap<String, ProviderCredentials>> {
     let path = data_dir.join("provider-credentials.json");
     if !path.exists() {
         return Ok(HashMap::new());
     }
     let text = std::fs::read_to_string(&path)?;
     let root: serde_json::Value = serde_json::from_str(&text)?;
-    let obj = root.get("providers").and_then(|p| p.as_object()).cloned()
+    let obj = root
+        .get("providers")
+        .and_then(|p| p.as_object())
+        .cloned()
         .or_else(|| root.as_object().cloned())
         .unwrap_or_default();
     let mut out = HashMap::new();
@@ -342,14 +362,18 @@ impl Config {
         let data_dir = resolve_data_dir();
         let env = load_env_layers(&data_dir);
         let env_get = |k: &str| -> Option<String> {
-            std::env::var(k).ok().filter(|v| !v.is_empty()).or_else(|| env.get(k).cloned())
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| env.get(k).cloned())
         };
 
         // port: CLI --port > PORT env > toml > 20128
         let toml_path = data_dir.join("omniroute.toml");
         let toml_file: TomlFile = if toml_path.exists() {
             let text = std::fs::read_to_string(&toml_path)?;
-            toml::from_str(&text).map_err(|e| anyhow::anyhow!("parse {}: {e}", toml_path.display()))?
+            toml::from_str(&text)
+                .map_err(|e| anyhow::anyhow!("parse {}: {e}", toml_path.display()))?
         } else {
             TomlFile::default()
         };
@@ -429,17 +453,39 @@ impl Config {
             max_body_bytes,
             data_dir,
             api_key: env_get("OMNIROUTE_API_KEY"),
-            request_timeout_ms: env_get("REQUEST_TIMEOUT_MS").and_then(|v| v.parse().ok()).unwrap_or(REQUEST_TIMEOUT_MS),
-            connect_timeout_ms: env_get("FETCH_CONNECT_TIMEOUT_MS").and_then(|v| v.parse().ok()).unwrap_or(CONNECT_TIMEOUT_MS),
-            stream_idle_timeout_ms: env_get("STREAM_IDLE_TIMEOUT_MS").and_then(|v| v.parse().ok()).unwrap_or(STREAM_IDLE_TIMEOUT_MS),
-            heartbeat_ms: env_get("SSE_HEARTBEAT_INTERVAL_MS").and_then(|v| v.parse().ok()).unwrap_or(SSE_HEARTBEAT_INTERVAL_MS),
-            readiness_timeout_ms: env_get("STREAM_READINESS_TIMEOUT_MS").and_then(|v| v.parse().ok()).unwrap_or(STREAM_READINESS_TIMEOUT_MS),
-            readiness_max_timeout_ms: env_get("STREAM_READINESS_MAX_TIMEOUT_MS").and_then(|v| v.parse().ok()).unwrap_or(STREAM_READINESS_MAX_TIMEOUT_MS),
-            disconnect_grace_ms: env_get("STREAM_DISCONNECT_GRACE_PERIOD_MS").and_then(|v| v.parse().ok()).unwrap_or(DISCONNECT_GRACE_MS),
-            rate_rpm: env_get("OMNIROUTE_REQUESTS_PER_MINUTE").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_RATE_RPM),
-            rate_min_interval_ms: env_get("OMNIROUTE_MIN_TIME_BETWEEN_REQUESTS_MS").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_RATE_MIN_INTERVAL_MS),
-            rate_concurrent_requests: env_get("OMNIROUTE_CONCURRENT_REQUESTS").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_RATE_CONCURRENCY),
-            rate_max_wait_ms: env_get("RATE_LIMIT_MAX_WAIT_MS").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_RATE_MAX_WAIT_MS),
+            request_timeout_ms: env_get("REQUEST_TIMEOUT_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(REQUEST_TIMEOUT_MS),
+            connect_timeout_ms: env_get("FETCH_CONNECT_TIMEOUT_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(CONNECT_TIMEOUT_MS),
+            stream_idle_timeout_ms: env_get("STREAM_IDLE_TIMEOUT_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(STREAM_IDLE_TIMEOUT_MS),
+            heartbeat_ms: env_get("SSE_HEARTBEAT_INTERVAL_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(SSE_HEARTBEAT_INTERVAL_MS),
+            readiness_timeout_ms: env_get("STREAM_READINESS_TIMEOUT_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(STREAM_READINESS_TIMEOUT_MS),
+            readiness_max_timeout_ms: env_get("STREAM_READINESS_MAX_TIMEOUT_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(STREAM_READINESS_MAX_TIMEOUT_MS),
+            disconnect_grace_ms: env_get("STREAM_DISCONNECT_GRACE_PERIOD_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DISCONNECT_GRACE_MS),
+            rate_rpm: env_get("OMNIROUTE_REQUESTS_PER_MINUTE")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_RATE_RPM),
+            rate_min_interval_ms: env_get("OMNIROUTE_MIN_TIME_BETWEEN_REQUESTS_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_RATE_MIN_INTERVAL_MS),
+            rate_concurrent_requests: env_get("OMNIROUTE_CONCURRENT_REQUESTS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_RATE_CONCURRENCY),
+            rate_max_wait_ms: env_get("RATE_LIMIT_MAX_WAIT_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_RATE_MAX_WAIT_MS),
             rate_auto_enable_api_key_providers: env_get("RATE_LIMIT_AUTO_ENABLE_API_KEY")
                 .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
                 .unwrap_or(true),
@@ -585,17 +631,24 @@ impl Config {
     }
 
     pub fn auth_type_for(&self, reg: &Registry, provider: &str) -> AuthType {
-        reg.get(provider).map(|e| e.auth_type).unwrap_or(AuthType::ApiKey)
+        reg.get(provider)
+            .map(|e| e.auth_type)
+            .unwrap_or(AuthType::ApiKey)
     }
 
     pub fn format_for(&self, reg: &Registry, provider: &str) -> Format {
-        reg.get(provider).map(|e| e.format).unwrap_or(Format::OpenAI)
+        reg.get(provider)
+            .map(|e| e.format)
+            .unwrap_or(Format::OpenAI)
     }
 }
 
 /// Ids that participate in `<ID>_API_KEY` env lookup (static registry ids).
 pub fn known_provider_ids() -> Vec<&'static str> {
-    crate::registry::static_registry().iter().map(|e| Box::leak(e.id.clone().into_boxed_str()) as &'static str).collect()
+    crate::registry::static_registry()
+        .iter()
+        .map(|e| Box::leak(e.id.clone().into_boxed_str()) as &'static str)
+        .collect()
 }
 
 #[cfg(test)]
@@ -621,12 +674,19 @@ mod tests {
         assert_eq!(m.get("openai").unwrap().api_key.as_deref(), Some("sk-1"));
 
         let p2 = dir.path().join("flat.json");
-        std::fs::write(&p2, r#"{"gemini":{"api_key":"g-1","baseUrl":"https://x.y"}}"#).unwrap();
+        std::fs::write(
+            &p2,
+            r#"{"gemini":{"api_key":"g-1","baseUrl":"https://x.y"}}"#,
+        )
+        .unwrap();
         // flat shape at another path is not loaded by name; verify via rename
         std::fs::rename(&p2, dir.path().join("provider-credentials.json")).unwrap();
         let m = load_credentials_file(dir.path()).unwrap();
         assert_eq!(m.get("gemini").unwrap().api_key.as_deref(), Some("g-1"));
-        assert_eq!(m.get("gemini").unwrap().base_url.as_deref(), Some("https://x.y"));
+        assert_eq!(
+            m.get("gemini").unwrap().base_url.as_deref(),
+            Some("https://x.y")
+        );
     }
 
     #[test]
@@ -634,15 +694,27 @@ mod tests {
         // ZAI_API_KEY maps to provider "zai" (uppercased id + _API_KEY)
         let dir = tempfile::tempdir().unwrap();
         let env_path = dir.path().join(".env");
-        std::fs::write(&env_path, "OMNIROUTE_API_KEY=sk-master\nZAI_API_KEY=z-key\nPORT=21234\n").unwrap();
-        unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path()); }
-        unsafe { std::env::remove_var("ZAI_API_KEY"); }
-        unsafe { std::env::remove_var("PORT"); }
+        std::fs::write(
+            &env_path,
+            "OMNIROUTE_API_KEY=sk-master\nZAI_API_KEY=z-key\nPORT=21234\n",
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("OMNIROUTE_DATA_DIR", dir.path());
+        }
+        unsafe {
+            std::env::remove_var("ZAI_API_KEY");
+        }
+        unsafe {
+            std::env::remove_var("PORT");
+        }
         let cfg = Config::load(None).unwrap();
         assert_eq!(cfg.port, 21234);
         assert_eq!(cfg.api_key.as_deref(), Some("sk-master"));
         assert_eq!(cfg.api_key_for("zai").as_deref(), Some("z-key"));
-        unsafe { std::env::remove_var("OMNIROUTE_DATA_DIR"); }
+        unsafe {
+            std::env::remove_var("OMNIROUTE_DATA_DIR");
+        }
     }
 
     #[test]
@@ -665,10 +737,22 @@ mod tests {
         let doc: toml::Value = toml::from_str(&text).unwrap();
         let table = doc.get("compression").expect("[compression] table");
         assert_eq!(table.get("enabled").and_then(|v| v.as_bool()), Some(true));
-        assert_eq!(table.get("default_mode").and_then(|v| v.as_str()), Some("lrc"));
-        assert_eq!(table.get("lrc_profile").and_then(|v| v.as_str()), Some("aggressive"));
-        assert_eq!(table.get("lrc_recent_turns").and_then(|v| v.as_integer()), Some(5));
-        assert_eq!(table.get("lrc_retire_args").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            table.get("default_mode").and_then(|v| v.as_str()),
+            Some("lrc")
+        );
+        assert_eq!(
+            table.get("lrc_profile").and_then(|v| v.as_str()),
+            Some("aggressive")
+        );
+        assert_eq!(
+            table.get("lrc_recent_turns").and_then(|v| v.as_integer()),
+            Some(5)
+        );
+        assert_eq!(
+            table.get("lrc_retire_args").and_then(|v| v.as_bool()),
+            Some(true)
+        );
         assert_eq!(table.get("lrc_dump").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(
             table.get("lrc_dump_dir").and_then(|v| v.as_str()),
@@ -677,13 +761,24 @@ mod tests {
 
         // Other sections of the file must survive the write.
         let other = dir.path().join("omniroute.toml");
-        std::fs::write(&other, "[server]\nport = 20128\n\n[thinking]\nmode = \"passthrough\"\n").unwrap();
+        std::fs::write(
+            &other,
+            "[server]\nport = 20128\n\n[thinking]\nmode = \"passthrough\"\n",
+        )
+        .unwrap();
         persist_compression_config(dir.path(), &c).unwrap();
         let text = std::fs::read_to_string(&other).unwrap();
         let doc: toml::Value = toml::from_str(&text).unwrap();
-        assert_eq!(doc.get("server").and_then(|v| v.get("port")).and_then(|v| v.as_integer()), Some(20128));
         assert_eq!(
-            doc.get("thinking").and_then(|v| v.get("mode")).and_then(|v| v.as_str()),
+            doc.get("server")
+                .and_then(|v| v.get("port"))
+                .and_then(|v| v.as_integer()),
+            Some(20128)
+        );
+        assert_eq!(
+            doc.get("thinking")
+                .and_then(|v| v.get("mode"))
+                .and_then(|v| v.as_str()),
             Some("passthrough")
         );
         assert!(doc.get("compression").is_some());
@@ -699,14 +794,21 @@ mod tests {
         c.lrc_profile = "extreme".to_string();
         persist_compression_config(dir.path(), &c).unwrap();
 
-        unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path()); }
-        unsafe { std::env::remove_var("OMNIROUTE_COMPRESSION"); }
+        unsafe {
+            std::env::set_var("OMNIROUTE_DATA_DIR", dir.path());
+        }
+        unsafe {
+            std::env::remove_var("OMNIROUTE_COMPRESSION");
+        }
         let cfg = Config::load(None).unwrap();
         assert!(cfg.compression.enabled);
-        assert_eq!(cfg.compression.default_mode, crate::compression::CompressionMode::Lrc);
+        assert_eq!(
+            cfg.compression.default_mode,
+            crate::compression::CompressionMode::Lrc
+        );
         assert_eq!(cfg.compression.lrc_profile, "extreme");
-        unsafe { std::env::remove_var("OMNIROUTE_DATA_DIR"); }
+        unsafe {
+            std::env::remove_var("OMNIROUTE_DATA_DIR");
+        }
     }
-
 }
-

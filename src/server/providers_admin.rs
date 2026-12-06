@@ -73,7 +73,11 @@ pub struct ProviderConnection {
     /// `requiresPlainStringContent` parity: this connection's compatible facade
     /// only accepts plain-string message content (see
     /// `crate::registry::RegistryEntry::requires_plain_string_content`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "requiresPlainStringContent")]
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "requiresPlainStringContent"
+    )]
     pub requires_plain_string_content: bool,
     #[serde(default, alias = "models")]
     pub model_list: Vec<String>,
@@ -390,11 +394,13 @@ pub fn validate_base_url(url: &str, policy: SsrfPolicy) -> Result<String, String
             _ => {}
         }
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| format!("base_url is not a valid URL: {e}"))?;
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|e| format!("base_url is not a valid URL: {e}"))?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
-        return Err(format!("base_url scheme must be http or https, got '{scheme}'"));
+        return Err(format!(
+            "base_url scheme must be http or https, got '{scheme}'"
+        ));
     }
     let host = parsed
         .host_str()
@@ -549,8 +555,7 @@ impl ProviderConnectionStore {
         let extras = std::fs::read_to_string(&extras_path)
             .ok()
             .and_then(|t| {
-                serde_json::from_str::<std::collections::HashMap<String, ConnectionExtras>>(&t)
-                    .ok()
+                serde_json::from_str::<std::collections::HashMap<String, ConnectionExtras>>(&t).ok()
             })
             .unwrap_or_default();
         Self {
@@ -822,8 +827,9 @@ pub async fn test_connection(
                     ok: false,
                     model: String::new(),
                     latency_ms: 0,
-                    detail: "no model to probe; pass {\"model\":\"...\"} or add one to the connection"
-                        .into(),
+                    detail:
+                        "no model to probe; pass {\"model\":\"...\"} or add one to the connection"
+                            .into(),
                 });
             }
         }
@@ -879,7 +885,10 @@ async fn probe_models_listing(
             }
             match serde_json::from_str::<serde_json::Value>(&text) {
                 Ok(v) => Ok((latency, model_ids_from_listing(&v))),
-                Err(_) => Err((latency, format!("unparsable /models body: {}", clip(&text, 120)))),
+                Err(_) => Err((
+                    latency,
+                    format!("unparsable /models body: {}", clip(&text, 120)),
+                )),
             }
         }
         Err(e) => Err((latency, e.to_string())),
@@ -981,14 +990,29 @@ mod header_guard_tests {
     #[test]
     fn header_names_reject_injection_and_controls() {
         for bad in ["X-Test\r\nX-Evil: 1", "X-Test\nX-Evil: 1", "\r", "\n", "\0"] {
-            assert!(sanitize_header_name(bad).is_err(), "{bad:?} must be rejected");
+            assert!(
+                sanitize_header_name(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
         }
         for bad in ["", "   ", "X:Y", "X Y", "X\tY", "\u{7f}", "\u{1}"] {
-            assert!(sanitize_header_name(bad).is_err(), "{bad:?} must be rejected");
+            assert!(
+                sanitize_header_name(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
         }
         let long = "x".repeat(257);
-        assert!(sanitize_header_name(&long).is_err(), "oversized name must be rejected");
-        for ok in ["X-Custom", "X-Api-Key", "anthropic-version", "  X-Trim  ", "X-Ünicode"] {
+        assert!(
+            sanitize_header_name(&long).is_err(),
+            "oversized name must be rejected"
+        );
+        for ok in [
+            "X-Custom",
+            "X-Api-Key",
+            "anthropic-version",
+            "  X-Trim  ",
+            "X-Ünicode",
+        ] {
             assert!(sanitize_header_name(ok).is_ok(), "{ok:?} must be accepted");
         }
         assert_eq!(sanitize_header_name("  X-Trim  ").unwrap(), "X-Trim");
@@ -997,10 +1021,16 @@ mod header_guard_tests {
     #[test]
     fn header_values_reject_cr_lf_but_allow_blanks_and_utf8() {
         for bad in ["a\r\nX-Evil: 1", "\n", "\0", "\u{1}"] {
-            assert!(sanitize_header_value(bad).is_err(), "{bad:?} must be rejected");
+            assert!(
+                sanitize_header_value(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
         }
         assert_eq!(sanitize_header_value("").unwrap(), "");
-        assert_eq!(sanitize_header_value("Bearer abc 123").unwrap(), "Bearer abc 123");
+        assert_eq!(
+            sanitize_header_value("Bearer abc 123").unwrap(),
+            "Bearer abc 123"
+        );
         assert_eq!(sanitize_header_value("值").unwrap(), "值");
         let long = "v".repeat(8193);
         assert!(sanitize_header_value(&long).is_err());
@@ -1009,14 +1039,29 @@ mod header_guard_tests {
     #[test]
     fn sanitize_headers_dedupes_case_insensitively_and_reports_the_offender() {
         let headers = vec![
-            ConnectionHeader { name: "X-A".into(), value: "1".into() },
-            ConnectionHeader { name: "x-a".into(), value: "2".into() },
+            ConnectionHeader {
+                name: "X-A".into(),
+                value: "1".into(),
+            },
+            ConnectionHeader {
+                name: "x-a".into(),
+                value: "2".into(),
+            },
         ];
-        assert!(sanitize_headers(&headers).is_err(), "duplicate names must be refused");
+        assert!(
+            sanitize_headers(&headers).is_err(),
+            "duplicate names must be refused"
+        );
 
         let ok = sanitize_headers(&[
-            ConnectionHeader { name: " X-A ".into(), value: "1".into() },
-            ConnectionHeader { name: "X-B".into(), value: "".into() },
+            ConnectionHeader {
+                name: " X-A ".into(),
+                value: "1".into(),
+            },
+            ConnectionHeader {
+                name: "X-B".into(),
+                value: "".into(),
+            },
         ])
         .unwrap();
         assert_eq!(ok.len(), 2);
@@ -1029,14 +1074,23 @@ mod header_guard_tests {
     fn header_values_are_masked_on_read_and_normalized_on_write() {
         let extras = ConnectionExtras {
             headers: vec![
-                ConnectionHeader { name: "X-Tenant".into(), value: "acme-secret-token".into() },
-                ConnectionHeader { name: "X-Flag".into(), value: "".into() },
+                ConnectionHeader {
+                    name: "X-Tenant".into(),
+                    value: "acme-secret-token".into(),
+                },
+                ConnectionHeader {
+                    name: "X-Flag".into(),
+                    value: "".into(),
+                },
             ],
             timeout_ms: None,
         };
         // The JSON view: names verbatim, values unrecoverable, blanks stay blank.
         let masked = mask_headers(&extras.headers);
-        assert_eq!(masked[0], ("X-Tenant".to_string(), "acme••••oken".to_string()));
+        assert_eq!(
+            masked[0],
+            ("X-Tenant".to_string(), "acme••••oken".to_string())
+        );
         assert_eq!(masked[1], ("X-Flag".to_string(), String::new()));
         assert!(!format!("{masked:?}").contains("acme-secret-token"));
 
@@ -1178,17 +1232,14 @@ mod verdict_shape_tests {
 
     #[test]
     fn verdict_serializes_the_agreed_contract() {
-        let v = ConnectionTestVerdict::ok(
-            123,
-            2,
-            vec!["m-a".into(), "m-b".into()],
-        )
-        .with_chat(ChatProbeVerdict {
-            ok: true,
-            model: "m-a".into(),
-            latency_ms: 88,
-            detail: "connection ok".into(),
-        });
+        let v = ConnectionTestVerdict::ok(123, 2, vec!["m-a".into(), "m-b".into()]).with_chat(
+            ChatProbeVerdict {
+                ok: true,
+                model: "m-a".into(),
+                latency_ms: 88,
+                detail: "connection ok".into(),
+            },
+        );
         let encoded = serde_json::to_value(&v).unwrap();
         assert_eq!(encoded["reachable"], true);
         assert_eq!(encoded["latency_ms"], 123);
@@ -1221,10 +1272,18 @@ mod verdict_shape_tests {
         let v = ConnectionTestVerdict::ok(
             3,
             ids.len() as u64,
-            ids.into_iter().take(ConnectionTestVerdict::SAMPLE_LIMIT).collect(),
+            ids.into_iter()
+                .take(ConnectionTestVerdict::SAMPLE_LIMIT)
+                .collect(),
         );
         let text = serde_json::to_string(&v).unwrap();
-        for leaky in ["api_key", "apiKey", "authorization", "x-api-key", "proxy_password"] {
+        for leaky in [
+            "api_key",
+            "apiKey",
+            "authorization",
+            "x-api-key",
+            "proxy_password",
+        ] {
             assert!(!text.to_ascii_lowercase().contains(leaky), "{text}");
         }
         assert_eq!(v.sample_models.len(), ConnectionTestVerdict::SAMPLE_LIMIT);
@@ -1309,7 +1368,10 @@ mod base_url_validation_tests {
             "http://metadata.google.internal/",
         ] {
             let r = validate_base_url(bad, SsrfPolicy::PublicOnly);
-            assert!(r.is_err(), "{bad:?} must be rejected as internal (got {r:?})");
+            assert!(
+                r.is_err(),
+                "{bad:?} must be rejected as internal (got {r:?})"
+            );
         }
 
         // Not internal: ordinary public hosts and the ranges just outside the
@@ -1384,8 +1446,7 @@ mod base_url_validation_tests {
             requires_plain_string_content: false,
         };
         assert!(egress_for(&conn).is_direct());
-        conn.proxy_url =
-            validate_proxy_url_of(Some("socks5h://user:pass@127.0.0.1:1080")).unwrap();
+        conn.proxy_url = validate_proxy_url_of(Some("socks5h://user:pass@127.0.0.1:1080")).unwrap();
         let egress = egress_for(&conn);
         assert!(!egress.is_direct());
         assert!(!format!("{egress:?}").contains("pass"), "{egress:?}");
@@ -1485,7 +1546,10 @@ mod connection_serialization_tests {
         store.upsert(connections[0].clone());
         let reloaded = super::ProviderConnectionStore::new(dir.path());
         assert_eq!(reloaded.all_unmasked()[0].proxy_url, None);
-        assert_eq!(reloaded.all_unmasked()[0].api_key.as_deref(), Some("sk-secret"));
+        assert_eq!(
+            reloaded.all_unmasked()[0].api_key.as_deref(),
+            Some("sk-secret")
+        );
     }
 
     /// The optional proxy survives a JSON round-trip (both key spellings) so

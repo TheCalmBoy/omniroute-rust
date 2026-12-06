@@ -38,7 +38,10 @@ pub async fn combos_test(
     let Some(model) = body.get("model").and_then(|m| m.as_str()) else {
         return ApiError::new(400, "missing required field: model").into();
     };
-    let execute = body.get("execute").and_then(|v| v.as_bool()).unwrap_or(false);
+    let execute = body
+        .get("execute")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let candidates = combo::resolve_candidates(&state, model);
     let mut chain: Vec<Value> = candidates
         .iter()
@@ -91,8 +94,14 @@ pub async fn combos_test(
             result["detail"] = json!(detail);
         }
     }
-    let tested = chain.iter().filter(|c| c["tested"].as_bool().unwrap_or(false)).count();
-    let passed = chain.iter().filter(|c| c["ok"].as_bool().unwrap_or(false)).count();
+    let tested = chain
+        .iter()
+        .filter(|c| c["tested"].as_bool().unwrap_or(false))
+        .count();
+    let passed = chain
+        .iter()
+        .filter(|c| c["ok"].as_bool().unwrap_or(false))
+        .count();
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
