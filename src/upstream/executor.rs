@@ -114,6 +114,83 @@ pub struct UpstreamClient {
     http: Client,
 }
 
+/// The User-Agent the OpenCode CLI sends.
+pub const OFFICIAL_USER_AGENT: &str = "opencode/latest/2.1.4/cli";
+
+/// The four header names the official client uses for one session value.
+pub const SESSION_HEADER_NAMES: [&str; 4] = [
+    "x-opencode-session",
+    "x-opencode-session-id",
+    "x-session-id",
+    "x-session-affinity",
+];
+
+const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+fn oc_id_clock() -> &'static std::sync::Mutex<(u64, u64)> {
+    static CLOCK: std::sync::OnceLock<std::sync::Mutex<(u64, u64)>> = std::sync::OnceLock::new();
+    CLOCK.get_or_init(|| std::sync::Mutex::new((0, 0)))
+}
+
+fn next_oc_counter(now_ms: u128) -> u64 {
+    let now = now_ms.min(u128::from(u64::MAX)) as u64;
+    let mut clock = oc_id_clock().lock().unwrap_or_else(|e| e.into_inner());
+    if clock.0 != now {
+        clock.0 = now;
+        clock.1 = 0;
+    }
+    clock.1 = clock.1.wrapping_add(1);
+    clock.1
+}
+
+fn random_base62_tail() -> String {
+    use rand::Rng as _;
+    let mut rng = rand::rng();
+    (0..14)
+        .map(|_| BASE62[rng.random_range(0..BASE62.len())] as char)
+        .collect()
+}
+
+/// One 26-character OpenCode id body: a 12-hex timestamp prefix plus 14 random
+/// base62 characters. `descending` is true for `ses_`, false for `msg_`.
+///
+/// The free tier decodes the 12-hex prefix as a timestamp+counter (inverted for
+/// `ses_` so ids sort newest-first) and refuses arbitrary shapes with
+/// `403 FreeTierError`, so the prefix is not cosmetic.
+fn new_oc_shape_id(descending: bool) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let counter = u128::from(next_oc_counter(now) % 64);
+    let raw = ((now << 12) + counter) & 0xffff_ffff_ffff;
+    let value = if descending { (!raw) & 0xffff_ffff_ffff } else { raw };
+    format!("{value:012x}{}", random_base62_tail())
+}
+
+/// A fresh `ses_` session id.
+pub fn new_session_id() -> String {
+    format!("ses_{}", new_oc_shape_id(true))
+}
+
+/// A fresh `msg_` request id.
+pub fn new_request_id() -> String {
+    format!("msg_{}", new_oc_shape_id(false))
+}
+
+/// Point every session header at `session`, adding any the caller did not set.
+pub fn set_session_headers(headers: &mut Vec<(String, String)>, session: &str) {
+    for name in SESSION_HEADER_NAMES {
+        match headers
+            .iter_mut()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        {
+            Some(slot) => slot.1 = session.to_string(),
+            None => headers.push((name.to_string(), session.to_string())),
+        }
+    }
+}
+
 fn add_opencode_headers(provider: &str, headers: &mut Vec<(String, String)>) {
     if !matches!(provider, "opencode" | "opencode-zen" | "opencode-go") {
         return;
@@ -122,20 +199,20 @@ fn add_opencode_headers(provider: &str, headers: &mut Vec<(String, String)>) {
     // tier decodes the first 12 hex characters as an inverted timestamp
     // (`ses_` descending, `msg_` ascending); a random UUID is refused with
     // 403 FreeTierError even when every header is present.
-    let session = crate::opencode_free::new_session_id();
-    crate::opencode_free::set_session_headers(headers, &session);
+    let session = new_session_id();
+    set_session_headers(headers, &session);
     headers.push(("x-opencode-client".into(), "cli".into()));
     headers.push(("x-opencode-project".into(), "global".into()));
     headers.push((
         "user-agent".into(),
-        crate::opencode_free::OFFICIAL_USER_AGENT.into(),
+        OFFICIAL_USER_AGENT.into(),
     ));
     if provider == "opencode-go" {
         // The Go surface expects the ascending message id; the inference
         // surface rejects the header's mere presence.
         headers.push((
             "x-opencode-request".into(),
-            crate::opencode_free::new_request_id(),
+            new_request_id(),
         ));
     }
 }
@@ -684,14 +761,14 @@ mod tests {
         let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
         let session = header("x-opencode-session").unwrap();
         let request = header("x-opencode-request").unwrap();
-        assert!(crate::opencode_free::is_canonical_session(session));
+        assert!(session.starts_with("ses_") && session.len() >= 16);
         assert!(request.starts_with("msg_") && request.len() == 30);
-        for name in crate::opencode_free::SESSION_HEADER_NAMES {
+        for name in SESSION_HEADER_NAMES {
             assert_eq!(header(name), Some(session), "{name}");
         }
         assert_eq!(header("x-opencode-client"), Some("cli"));
         assert_eq!(header("x-opencode-project"), Some("global"));
-        assert_eq!(header("user-agent"), Some(crate::opencode_free::OFFICIAL_USER_AGENT));
+        assert_eq!(header("user-agent"), Some(OFFICIAL_USER_AGENT));
     }
 
     #[test]
@@ -705,8 +782,8 @@ mod tests {
         .unwrap();
         let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
         let session = header("x-opencode-session").unwrap();
-        assert!(crate::opencode_free::is_canonical_session(session));
-        for name in crate::opencode_free::SESSION_HEADER_NAMES {
+        assert!(session.starts_with("ses_") && session.len() >= 16);
+        for name in SESSION_HEADER_NAMES {
             assert_eq!(header(name), Some(session), "{name}");
         }
         assert_eq!(header("x-opencode-project"), Some("global"));

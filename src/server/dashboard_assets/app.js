@@ -3069,7 +3069,7 @@ PAGES.quota = {
       const btn = $('pq-usage-refresh');
       btn.disabled = true;
       try {
-        const r = await api('/v1/opencode-usage/refresh', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+        const r = await api('/v1/provider-usage/refresh', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
         renderUsage((r && r.groups) || []);
         toast(cw('saved', 'saved'));
       } catch {

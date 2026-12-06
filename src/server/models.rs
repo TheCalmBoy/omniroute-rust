@@ -120,8 +120,9 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             }
             let caps = state.capabilities_for_model(id, &m);
             let model_format = state.format_for_model(id, &m);
-            let free_lane = crate::opencode_free::is_free_lane_provider(id)
-                && crate::opencode_free::decide(&m, id).allowed;
+            let free_lane = crate::model_catalog::lookup(id, &m)
+                .map(|entry| entry.free == Some(true))
+                .unwrap_or(false);
             data.push(json!({
                 "id": full,
                 "name": m,
@@ -150,92 +151,10 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
     // dashboard connections and applies connection-level hidden models.
     // Keeping this as one pass prevents a synced model re-entering through a
     // second registry/config path after a connection PATCH.
-    // `opencode` and `opencode-zen` are two names for one upstream: same base
-    // URL, same catalogue, identical routing. `providers_with_keys` admits both
-    // (either may be the configured one, and the lane must stay reachable with
-    // no connection at all), so presenting every id it returns listed each free
-    // model twice under two ids the client cannot tell apart. Show one alias:
-    // the id that actually has a connection, else the canonical one.
-    let connected_ids: Vec<String> = state
-        .provider_connections
-        .all_unmasked()
-        .into_iter()
-        .filter(|c| c.enabled)
-        .map(|c| c.provider)
-        .collect();
-    let lane_alias: Option<&str> = if crate::opencode_free::is_free_lane_provider(
-        &connected_ids
-            .iter()
-            .find(|p| crate::opencode_free::is_free_lane_provider(p))
-            .cloned()
-            .unwrap_or_default(),
-    ) {
-        connected_ids
-            .iter()
-            .find(|p| crate::opencode_free::is_free_lane_provider(p))
-            .map(String::as_str)
-    } else {
-        None
-    };
     for id in state.providers_with_keys() {
-        // opencode / opencode-zen are two names for one upstream, presented as
-        // the canonical id. A restricted key's allow list may use either
-        // spelling, so the free-lane filter must admit the union of both
-        // spellings — otherwise an entry written against the alias hides
-        // models the key is allowed to call (and vice versa).
-        let free_lane_alias = crate::opencode_free::is_free_lane_provider(&id);
-        let keep = lane_alias.unwrap_or(crate::opencode_free::CANONICAL_LANE_PROVIDER);
-        if free_lane_alias && id != keep {
-            continue;
-        }
         let mut models = state.models_for_provider(&id);
-        // A keyless OpenCode Zen provider exists only because of the anonymous
-        // free lane, so expose exactly what the lane can actually serve —
-        // the live directory ∩ the free verdict — rather than the static seed
-        // list, whose delisted `*-free` ids would 404 on the first call.
-        if state.api_key_for(&id).is_none() && crate::opencode_free::is_free_lane_provider(&id) {
-            let roster: std::collections::HashSet<String> =
-                crate::opencode_free::models().into_iter().collect();
-            models.retain(|m| roster.contains(m));
-        }
-        if free_lane_alias {
-            // Present under one id, but a restricted key's allow list may name
-            // the model under either lane spelling (`opencode/…` or
-            // `opencode-zen/…`) or bare. Judge the union of every spelling so
-            // the picker never hides a model the same key can actually call —
-            // including when neither spelling has a connection and the lane is
-            // served by the anonymous credential.
-            let spellings = [
-                id.clone(),
-                lane_alias.unwrap_or(crate::opencode_free::CANONICAL_LANE_PROVIDER).to_string(),
-                "opencode".to_string(),
-                "opencode-zen".to_string(),
-            ];
-            let extra_filter = |m: &str| -> bool {
-                if model_filter(m) {
-                    return true;
-                }
-                spellings.iter().any(|p| {
-                    access
-                        .as_ref()
-                        .map(|entry| {
-                            state
-                                .api_keys
-                                .admits_model(entry, &format!("{p}/{m}"), false)
-                        })
-                        .unwrap_or(true)
-                })
-            };
-            let models: Vec<String> = models.into_iter().filter(|m| extra_filter(m)).collect();
-            push_models(&id, models, &mut data, &mut seen, &|full: &str| {
-                // `extra_filter` already proved the allow list admits this
-                // model under some lane spelling; do not re-judge it here on
-                // the single presented id.
-                extra_filter(full.rsplit_once('/').map(|(_, m)| m).unwrap_or(full))
-            });
-        } else {
-            push_models(&id, models, &mut data, &mut seen, &model_filter);
-        }
+        models.retain(|m| !state.model_is_hidden(&id, m));
+        push_models(&id, models, &mut data, &mut seen, &model_filter);
     }
     // Combos are first-class model ids for OpenAI-compatible clients. Include
     // persisted dashboard combos, TOML combos and the built-in auto/* catalog
@@ -314,31 +233,11 @@ pub async fn catalog_choices(
         .filter(|c| c.enabled)
         .map(|c| c.provider)
         .collect();
-    let lane_keep = crate::opencode_free::CANONICAL_LANE_PROVIDER;
-    let connected_lane = connected
-        .iter()
-        .find(|p| crate::opencode_free::is_free_lane_provider(p));
-    let presented = |id: &str| -> bool {
-        if !crate::opencode_free::is_free_lane_provider(id) {
-            return true;
-        }
-        match connected_lane {
-            Some(keep) => id == keep.as_str(),
-            None => id == lane_keep,
-        }
-    };
     let mut providers: Vec<Value> = Vec::new();
     let mut choices: Vec<String> = Vec::new();
     for id in state.providers_with_keys() {
-        if !presented(&id) {
-            continue;
-        }
         let mut models = state.models_for_provider(&id);
-        if state.api_key_for(&id).is_none() && crate::opencode_free::is_free_lane_provider(&id) {
-            let roster: std::collections::HashSet<String> =
-                crate::opencode_free::models().into_iter().collect();
-            models.retain(|m| roster.contains(m));
-        }
+        models.retain(|m| !state.model_is_hidden(&id, m));
         models.sort();
         models.dedup();
         if models.is_empty() {
@@ -490,309 +389,30 @@ pub async fn quotas(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
             })
         })
         .collect();
-    // OpenCode discloses no anonymous-lane quota API (three independent DSH
-    // quota plugins say so explicitly), so the free lane reports what it can
-    // observe: the discovered roster, its learned denials and the counts.
-    let free = crate::opencode_free::snapshot();
-    let free_lane = json!({
-        "status": crate::opencode_free::status().as_str(),
-        "models": crate::opencode_free::models(),
-        "directoryIds": free.live.len(),
-        "lastRefreshMs": if free.live_at_ms == 0 { Value::Null } else { json!(free.live_at_ms) },
-        "lastError": free.live_error,
-        "denied": free.denials.iter().map(|(model, denial)| json!({
-            "model": model,
-            "reason": denial.reason.as_str(),
-            "status": denial.status,
-            "untilMs": denial.until_ms,
-        })).collect::<Vec<Value>>(),
-        "verified": free.verified.iter().map(|(model, at)| json!({"model": model, "atMs": at})).collect::<Vec<Value>>(),
-        "successes": free.success_count,
-        "failures": free.failure_count,
-        // A keyed call refused by the workspace opt-in parks the lane on the
-        // anonymous credential until this moment.
-        "consentGateUntilMs": free.consent_gate_until_ms,
-        // The lane's own gate refusing every shape this gateway can build parks
-        // the automatic zero-cost chain until this moment (0 = gate open).
-        "laneGateUntilMs": free.lane_gate_until_ms,
-    });
-    // Subscription tier: rolling/weekly/monthly percentages read straight from
-    // the provider's own usage endpoint.
-    let subscription = crate::opencode_quota::snapshot().map(|usage| {
-        json!({
-            "provider": usage.provider,
-            "url": usage.url,
-            "fetchedAtMs": usage.fetched_at_ms,
-            "fresh": usage.fresh(now_ms()),
-            "error": usage.error,
-            "rolling": usage.rolling,
-            "weekly": usage.weekly,
-            "monthly": usage.monthly,
-            "gatedForMs": crate::opencode_quota::gated(now_ms()).unwrap_or(0),
-        })
-    });
     (
         axum::http::StatusCode::OK,
-        axum::Json(json!({ "quotas": rows, "opencodeFreeLane": free_lane, "opencodeSubscription": subscription })),
+        axum::Json(json!({ "quotas": rows })),
     )
         .into_response()
 }
 
-fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
-
-/// Operator-facing label and `anonymous` flag for one budget bucket view.
-///
-/// A bucket id is a masked credential half plus, for a proxied attempt, the
-/// masked egress (`public @ socks5h://192.0.*.*:1080`). The credential half is
-/// what identifies the credential, so the anonymous check must look at it, not
-/// at the composite string: an egress suffix used to turn the anonymous
-/// bucket into "unavailable connection".
-fn budget_credential_label(
-    bucket: &crate::opencode_free_budget::BucketView,
-    account_labels: &std::collections::HashMap<String, String>,
-) -> (String, bool) {
-    let base_id = bucket.id.split(" @ ").next().unwrap_or(&bucket.id);
-    let anonymous =
-        bucket.anonymous || base_id == crate::opencode_free_budget::PUBLIC_BUCKET;
-    let label = if anonymous {
-        "anonymous".to_string()
-    } else if base_id.starts_with("config:") {
-        "env/config credential".to_string()
-    } else {
-        account_labels
-            .get(base_id)
-            .cloned()
-            .unwrap_or_else(|| "unavailable connection".to_string())
-    };
-    (label, anonymous)
-}
-
-/// `GET /v1/opencode-free` — the discovered anonymous free roster and the
-/// learned per-model availability (management auth).
-pub async fn opencode_free_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
-        return e.into();
-    }
-    crate::opencode_free::prune();
-    let snapshot = crate::opencode_free::snapshot();
-    // Local UTC-day budget: credential mode, learned scope and per-credential
-    // counters. Ids are masked (`conn:ab••••yz`); the label is the
-    // operator-visible connection name, so the dashboard can tell which
-    // account is spent without exposing its internal id or its key.
-    let limits = crate::opencode_free_budget::BudgetLimits::from_config(&state.config);
-    let budget = crate::opencode_free_budget::snapshot(now_ms(), &limits);
-    let sessions = crate::opencode_free::session_runtime();
-    let warm_sessions: Vec<Value> = sessions
-        .warm
-        .iter()
-        .map(|lane| {
-            json!({
-                "lane": lane.lane,
-                // First six characters only: enough to correlate a session in
-                // the log, not enough to reuse it.
-                "sessions": lane.sessions,
-            })
-        })
-        .collect();
-    let mut labels: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for provider in ["opencode", "opencode-zen"] {
-        for account in state.accounts_for(provider) {
-            let bucket = crate::opencode_free_budget::account_bucket(&account, provider);
-            labels
-                .entry(crate::opencode_free_budget::mask_bucket(&bucket))
-                .or_insert_with(|| account.label());
-        }
-    }
-    // A proxied bucket id carries the masked egress (`conn:ab••••yz @
-    // 192.0.*.*:3128`); the credential half decides the operator label.
-    let credentials: Vec<Value> = budget
-        .buckets
-        .iter()
-        .map(|bucket| {
-            let (label, anonymous) = budget_credential_label(bucket, &labels);
-            json!({
-                "id": bucket.id,
-                "label": label,
-                "anonymous": anonymous,
-                "used": bucket.used,
-                "limit": bucket.limit,
-                "learnedLimit": bucket.learned_limit,
-                "learnedAtMs": bucket.learned_at_ms,
-                "learnedAtIso": if bucket.learned_at_ms == 0 {
-                    Value::Null
-                } else {
-                    json!(crate::opencode_free_budget::utc_iso(bucket.learned_at_ms))
-                },
-                "effectiveLimit": bucket.effective_limit,
-                "resetAtMs": bucket.reset_at_ms,
-                // UTC ISO alongside the epoch ms: the window boundary is the
-                // next 00:00 UTC, which is what an operator actually reads.
-                "resetAtIso": crate::opencode_free_budget::utc_iso(bucket.reset_at_ms),
-                "cooldownUntilMs": bucket.cooldown_until_ms,
-                "cooldownUntilIso": if bucket.cooldown_until_ms == 0 {
-                    Value::Null
-                } else {
-                    json!(crate::opencode_free_budget::utc_iso(bucket.cooldown_until_ms))
-                },
-                "inFlight": bucket.in_flight,
-                "exhausted": bucket.exhausted,
-            })
-        })
-        .collect();
-    // Egress view: configured exits (pool + per-account proxy_url) merged with
-    // whatever the budget has already observed. Proxy credentials never appear:
-    // the labels are masked `host:port` and the mode is a scheme name.
-    let free_accounts = crate::opencode_free_budget::free_lane_accounts(&state);
-    let exits = crate::opencode_free_egress::exit_statuses(
-        &state.config,
-        &free_accounts,
-        &budget.egresses,
-    );
-    let pool_size = crate::opencode_free_egress::pool_egresses(&state.config).len();
-    let payload = json!({
-        "provider": "opencode",
-        "alias": "opencode-zen",
-        "credentialMode": state.config.opencode_free_credential_mode.as_str(),
-        "egress": {
-            "poolSize": pool_size,
-            "maxExitsPerRequest": state.config.opencode_free_max_proxy_exits,
-            "proxyCooldownSecs": state.config.opencode_free_proxy_cooldown_secs,
-            // The anonymous credential anchors its start exit on the
-            // conversation seed, so consecutive turns keep the same IP.
-            "sticky": "session",
-            "exits": exits,
-        },
-        "bucketScope": budget.scope.as_str(),
-        "sessionFallback": state.config.opencode_free_session_fallback,
-        "sessionAdmissionSuspected": budget.session_admission_suspected,
-        "shortQuotaRefusals": budget.short_quota_refusals,
-        "sessionAdmissionBlocked": sessions.admission_blocked,
-        "newSessionRefusals": sessions.new_session_refusals,
-        "sessionMemoEntries": sessions.memo_entries,
-        "warmSessions": warm_sessions,
-        "budget": {
-            "dailyLimitPerAccount": limits.per_account,
-            "dailyLimitPublic": limits.public,
-            "learnedLimit": limits.learned,
-            "learnedLimitTtlDays": state.config.opencode_free_learned_limit_ttl_days,
-            "learnedMinSamples": limits.learned_min_samples,
-            "shortQuotaCooldownSecs": state.config.opencode_free_short_quota_cooldown_secs,
-            "maxInFlightPerAccount": limits.max_in_flight,
-            "windowResetAtMs": budget.window_reset_at_ms,
-            "windowResetAtIso": crate::opencode_free_budget::utc_iso(budget.window_reset_at_ms),
-            "scope": budget.scope.as_str(),
-            "credentials": credentials,
-        },
-        "baseUrl": state
-            .base_url_for(&state.registry, "opencode")
-            .unwrap_or_else(|| crate::opencode_free::ZEN_BASE_URL.to_string()),
-        "status": crate::opencode_free::status().as_str(),
-        "autoUpdate": state.config.opencode_free_auto_update,
-        "ttlSeconds": state.config.opencode_free_ttl_seconds,
-        "directory": {
-            "url": format!("{}/v1/models", state.config.opencode_free_url.trim_end_matches('/')),
-            "count": snapshot.live.len(),
-            "fetchedAtMs": if snapshot.live_at_ms == 0 { Value::Null } else { json!(snapshot.live_at_ms) },
-            "error": snapshot.live_error,
-        },
-        "exposed": crate::opencode_free::models(),
-        "roster": crate::opencode_free::roster_rows(),
-        "totals": {
-            "successes": snapshot.success_count,
-            "failures": snapshot.failure_count,
-            "verified": snapshot.verified.len(),
-            "denied": snapshot.denials.len(),
-        },
-        "cacheFile": state.config.data_dir.join(crate::opencode_free::CACHE_FILE),
-    });
-    (axum::http::StatusCode::OK, axum::Json(payload)).into_response()
-}
-
-/// `POST /v1/opencode-free/refresh` — force a live-directory refresh now.
-pub async fn opencode_free_refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+/// `POST /v1/provider-usage/refresh` — re-read every credential's usage now.
+pub async fn provider_usage_refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
     let client = reqwest::Client::new();
-    let base = state
-        .base_url_for(&state.registry, "opencode")
-        .unwrap_or_else(|| state.config.opencode_free_url.clone());
-    match crate::opencode_free::refresh(&client, &base).await {
-        Ok(count) => {
-            let _ = crate::opencode_free::save_disk(&state.config.data_dir);
-            state.audit("opencode_free.refresh", format!("ids={count}"), true);
-            (
-                axum::http::StatusCode::OK,
-                axum::Json(json!({"ok": true, "directoryIds": count,
-                    "exposed": crate::opencode_free::models(),
-                    "status": crate::opencode_free::status().as_str()})),
-            )
-                .into_response()
-        }
-        Err(error) => {
-            state.audit("opencode_free.refresh", format!("error: {error}"), false);
-            (
-                axum::http::StatusCode::BAD_GATEWAY,
-                axum::Json(json!({"ok": false, "detail": error, "status": crate::opencode_free::status().as_str()})),
-            )
-                .into_response()
-        }
-    }
-}
-
-/// `GET /v1/opencode-usage` — discovered OpenCode Go subscription quota.
-pub async fn opencode_usage(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
-        return e.into();
-    }
-    let usage = crate::opencode_quota::snapshot();
-    (
-        axum::http::StatusCode::OK,
-        axum::Json(json!({
-            "autoUpdate": state.config.opencode_quota_auto_update,
-            "ttlSeconds": state.config.opencode_quota_ttl_seconds,
-            "usage": usage.as_ref().map(|u| json!({
-                "provider": u.provider,
-                "url": u.url,
-                "fetchedAtMs": u.fetched_at_ms,
-                "fresh": u.fresh(now_ms()),
-                "error": u.error,
-                "rolling": u.rolling,
-                "weekly": u.weekly,
-                "monthly": u.monthly,
-            })),
-            "gatedForMs": crate::opencode_quota::gated(now_ms()).unwrap_or(0),
-        })),
-    )
-        .into_response()
-}
-
-/// `POST /v1/opencode-usage/refresh` — re-read every credential's usage now.
-pub async fn opencode_usage_refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
-        return e.into();
-    }
-    let client = reqwest::Client::new();
-    let updated = crate::opencode_quota::refresh_all_credentials(&state, &client).await;
+    let updated = crate::usage_probe::refresh_credentials(&state, &client).await;
     state.audit(
-        "opencode_usage.refresh",
+        "provider_usage.refresh",
         format!("credentials refreshed: {updated}"),
         updated > 0,
     );
-    // Keep the legacy single-reading shape for existing callers, and add the
-    // per-credential view the new section renders.
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
             "ok": true,
             "updated": updated,
-            "usage": crate::opencode_quota::snapshot().as_deref().cloned(),
-            "gatedForMs": crate::opencode_quota::gated(now_ms()).unwrap_or(0),
             "groups": account_quota_groups(&state),
         })),
     )
@@ -818,7 +438,7 @@ pub async fn account_quotas(State(state): State<Arc<AppState>>, headers: HeaderM
 
 /// Build the grouped view shared by both endpoints.
 fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
-    let readings = crate::opencode_quota::snapshot_all();
+    let readings = crate::usage_probe::snapshot_all();
     let overrides = state.quota_overrides.list();
 
     // credential fingerprint → the connection names registered with it
@@ -1296,80 +916,7 @@ pub async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{budget_credential_label, context_length_for};
-    use crate::opencode_free_budget::BucketView;
-
-    fn bucket_view(id: &str, anonymous: bool) -> BucketView {
-        BucketView {
-            id: id.to_string(),
-            used: 1,
-            limit: 200,
-            learned_limit: 0,
-            learned_at_ms: 0,
-            effective_limit: 200,
-            reset_at_ms: 0,
-            cooldown_until_ms: 0,
-            in_flight: 0,
-            exhausted: false,
-            anonymous,
-        }
-    }
-
-    /// D1: a proxied anonymous bucket (`public @ socks5h://host:port`) used to
-    /// fall through to "unavailable connection" because the label logic
-    /// compared the whole composite id. The credential half must decide, both
-    /// when the snapshot flag is right and when it is stale.
-    #[test]
-    fn a_proxied_anonymous_bucket_keeps_its_anonymous_label() {
-        let labels = std::collections::HashMap::new();
-        let flagged = bucket_view("public @ socks5h://192.0.*.*:1080", true);
-        assert_eq!(
-            budget_credential_label(&flagged, &labels),
-            ("anonymous".to_string(), true)
-        );
-        // Defense in depth: even a BucketView that lost the flag must still be
-        // recognized from its credential half.
-        let stale = bucket_view("public @ socks5h://192.0.*.*:1080", false);
-        assert_eq!(
-            budget_credential_label(&stale, &labels),
-            ("anonymous".to_string(), true)
-        );
-        // The direct bucket is unchanged.
-        assert_eq!(
-            budget_credential_label(&bucket_view("public", true), &labels),
-            ("anonymous".to_string(), true)
-        );
-    }
-
-    /// A proxied account/config bucket is labelled from the credential half,
-    /// not from the composite id.
-    #[test]
-    fn a_proxied_account_bucket_is_labelled_from_the_credential_half() {
-        let mut labels = std::collections::HashMap::new();
-        labels.insert("conn:ab••••yz".to_string(), "account zen-1".to_string());
-        assert_eq!(
-            budget_credential_label(
-                &bucket_view("conn:ab••••yz @ http://192.0.*.*:3128", false),
-                &labels
-            ),
-            ("account zen-1".to_string(), false)
-        );
-        assert_eq!(
-            budget_credential_label(
-                &bucket_view("conn:zz••••yy @ socks5h://192.0.*.*:1080", false),
-                &labels
-            ),
-            ("unavailable connection".to_string(), false)
-        );
-        assert_eq!(
-            budget_credential_label(
-                &bucket_view("config:opencode-zen @ socks5h://192.0.*.*:1080", false),
-                &labels
-            ),
-            ("env/config credential".to_string(), false)
-        );
-    }
-
+    use super::context_length_for;
     #[test]
     fn context_length_uses_model_capability_before_provider_default() {
         assert_eq!(context_length_for("openai-compatible-test", "gpt-5.6-luna"), 1_000_000);
@@ -1378,26 +925,5 @@ mod tests {
         assert_eq!(context_length_for("openai", "gpt-4.1"), 1_047_576);
     }
 
-    /// `opencode` and `opencode-zen` are one upstream under two names: same base
-    /// URL, same catalogue, identical routing. Listing both made every free
-    /// model appear twice under ids a client cannot distinguish.
-    #[test]
-    fn only_one_free_lane_alias_is_presented() {
-        for connected in [None, Some("opencode"), Some("opencode-zen")] {
-            let keep = connected.unwrap_or(crate::opencode_free::CANONICAL_LANE_PROVIDER);
-            for id in ["opencode", "opencode-zen"] {
-                let presented = id == keep;
-                // A connected alias always wins; otherwise the canonical one
-                // stands in. Exactly one of the two may be presented.
-                let expected = match connected {
-                    Some(c) => id == c,
-                    None => id == crate::opencode_free::CANONICAL_LANE_PROVIDER,
-                };
-                assert_eq!(
-                    presented, expected,
-                    "connected={connected:?} id={id}: exactly one alias must be shown"
-                );
-            }
-        }
-    }
 }
+

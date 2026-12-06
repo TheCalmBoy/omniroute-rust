@@ -289,13 +289,17 @@ pub struct ApiKeyStore {
     path: std::path::PathBuf,
 }
 
-/// The free lane answers to two provider names for the same upstream and
+/// The provider id under which the one upstream is presented when both
+/// `opencode` and `opencode-zen` are spelled in allow lists.
+pub const CANONICAL_LANE_PROVIDER: &str = "opencode";
+
+/// The Zen lane answers to two provider names for the same upstream and
 /// catalogue (`opencode` and `opencode-zen`). An allow entry may name either
 /// spelling, so matching compares the canonical one — otherwise a key could
 /// list a model, see it in the picker, and still be refused at request time.
 fn canonical_lane(model: &str) -> String {
     match model.strip_prefix("opencode-zen/") {
-        Some(rest) => format!("{}/{rest}", crate::opencode_free::CANONICAL_LANE_PROVIDER),
+        Some(rest) => format!("{CANONICAL_LANE_PROVIDER}/{rest}"),
         None => model.to_string(),
     }
 }

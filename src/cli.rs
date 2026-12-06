@@ -48,50 +48,10 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
             config.model_catalog_url.clone(),
         );
     }
-    // OpenCode Zen free lane: warm the roster from the on-disk snapshot (so a
-    // cold boot answers immediately) and keep the live directory fresh.
-    let free_cached = crate::opencode_free::bootstrap(&config.data_dir);
-    if config.opencode_free_auto_update {
-        tracing::info!(
-            "opencode free lane: {} cached ids; refreshing from {}",
-            free_cached,
-            config.opencode_free_url
-        );
-        crate::opencode_free::spawn_background(
-            config.data_dir.clone(),
-            config.opencode_free_url.clone(),
-            config.opencode_free_ttl_seconds,
-        );
-    }
-    // Free-lane budget: resume the persisted UTC-day counters (managed accounts
-    // and the anonymous credential) so a restart does not re-spend a window, and
-    // keep them flushed while the gateway runs.
-    let free_budget_buckets = crate::opencode_free_budget::bootstrap(&config.data_dir);
-    if free_budget_buckets > 0 {
-        tracing::info!(
-            "opencode free lane: resumed {free_budget_buckets} budget bucket(s)"
-        );
-    }
-    crate::opencode_free_budget::spawn_background(config.data_dir.clone());
-    // Session memo/warm set: a restart must keep reusing the `ses_` ids the
-    // upstream already accepts instead of minting a fresh (now refused) one per
-    // conversation.
-    let session_file = config.opencode_free_session_memo_file.clone();
-    let free_sessions_cached =
-        crate::opencode_free::bootstrap_sessions(&config.data_dir, &session_file);
-    if free_sessions_cached > 0 {
-        tracing::info!(
-            "opencode free lane: resumed {free_sessions_cached} memoized session(s)"
-        );
-    }
-    crate::opencode_free::spawn_session_saver(config.data_dir.clone(), session_file);
-    let addr = format!("{}:{}", config.host, config.port);
-    let state = std::sync::Arc::new(crate::state::AppState::new(config));
     // OpenCode Go subscription quota: read the provider's own usage endpoint so
     // routing can step over an exhausted window instead of collecting 429s.
-    if state.config.opencode_quota_auto_update {
-        crate::opencode_quota::spawn_background(state.clone(), state.config.opencode_quota_ttl_seconds);
-    }
+    let addr = format!("{}:{}", config.host, config.port);
+    let state = std::sync::Arc::new(crate::state::AppState::new(config));
     // Provider connection models sync: keep `synced_models` fresh from upstream /models.
     if state.config.provider_sync_auto_update {
         crate::provider_sync::spawn_background(state.clone(), state.config.provider_sync_ttl_seconds);
@@ -105,13 +65,6 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("server run")?;
-    // Flush the last few seconds of budget accounting before leaving; the
-    // background saver already wrote the rest.
-    let _ = crate::opencode_free_budget::save_disk(&state.config.data_dir);
-    let _ = crate::opencode_free::save_sessions_disk(
-        &state.config.data_dir,
-        &state.config.opencode_free_session_memo_file,
-    );
     let _ = std::fs::remove_file(pid_file());
     Ok(())
 }

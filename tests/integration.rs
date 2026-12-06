@@ -290,32 +290,14 @@ static ZEN_HEADERS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None
 /// The free roster is process-wide, so tests that install one must not overlap.
 static FREE_ROSTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Reset the process-wide free-lane accounting state. Every test that takes
-/// [`FREE_ROSTER_LOCK`] starts from a clean slate: the UTC-day budget (learned
-/// ceilings, egress scope) and the consent suspension are global, so one
-/// test's learned egress scope would otherwise park the next test's lane.
-fn reset_free_lane_state() {
-    omniroute_rust::opencode_free_budget::reset();
-    omniroute_rust::opencode_free::clear_consent_rejection();
-    // The session memo/warm set is process-wide too: a warm id learned by one
-    // test must not make another test's admission fallback fire.
-    omniroute_rust::opencode_free::reset_sessions();
-    install_session_admission(false);
-}
-
-/// Simulated per-account allowance of the keyed free lane: token -> remaining
-/// requests (`-1` = always 429, absent = allow). Installed by a test, cleared by
-/// the next install, so the keyed-free tests stay independent.
-static FREE_ACCOUNT_PLAN: std::sync::Mutex<Option<std::collections::HashMap<String, i64>>> =
-    std::sync::Mutex::new(None);
-
-/// Keys whose subscription window the `subquota` mock reports as spent, plus the
-/// keys it saw. A spent key is answered with the tier's own monthly refusal —
-/// per credential, like the real upstream, so a sibling key still serves.
+/// Subscription plan the sub-quota mock reports as spent (`sk-spent` and friends).
 static SUBQUOTA_SPENT: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
     std::sync::Mutex::new(None);
-/// Authorization tokens the `subquota` mock saw, in arrival order.
+/// Authorization tokens the sub-quota mock saw, in arrival order.
 static SUBQUOTA_CALLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Per-account free plan the keyed mock treats as still free, keyed by token.
+static FREE_ACCOUNT_PLAN: std::sync::Mutex<Option<std::collections::HashMap<String, i64>>> =
+    std::sync::Mutex::new(None);
 
 fn install_subquota_plan(spent: &[&str]) {
     *SUBQUOTA_SPENT.lock().unwrap() =
@@ -580,18 +562,6 @@ async fn management_token(gateway: &str) -> String {
         .to_string()
 }
 
-async fn free_lane_status(gateway: &str, token: &str) -> Value {
-    reqwest::Client::new()
-        .get(format!("{gateway}/v1/opencode-free"))
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap()
-}
-
 async fn free_lane_chat(gateway: &str) -> (reqwest::StatusCode, Value) {
     free_lane_chat_with(gateway, "hi").await
 }
@@ -770,1539 +740,6 @@ async fn zen_chat(
 /// here, because the routing gate reads the same snapshot their requests do.
 static QUOTA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A discovered subscription quota feeds routing: an exhausted OpenCode Go
-/// window is soft-skipped (with a diagnostic) so the combo spends its other
-/// candidates first, instead of collecting a guaranteed 429.
-#[tokio::test]
-#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
-async fn exhausted_subscription_quota_is_skipped_with_a_diagnostic() {
-    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mock_base, _seen) = spawn_mock().await;
-    omniroute_rust::opencode_quota::install(omniroute_rust::opencode_quota::Usage {
-        provider: "opencode-go".into(),
-        url: "https://opencode.ai/zen/go/v1/usage".into(),
-        fetched_at_ms: now_ms_test(),
-        monthly: Some(omniroute_rust::opencode_quota::Window {
-            status: "rate-limited".into(),
-            used_percent: 100.0,
-            resets_at_ms: Some(now_ms_test() + 3_600_000),
-        }),
-        ..Default::default()
-    });
-
-    let combo = ComboConfig {
-        name: "quota-combo".into(),
-        strategy: Some("priority".into()),
-        providers: vec![
-            "opencode-go/mock-model".into(),
-            // same always-500 upstream, so the combo ends in its terminal error
-            "openai-compatible-alpha/mock-model".into(),
-        ],
-        models: vec![],
-    };
-    let mut cfg = test_config(&mock_base, vec![combo]);
-    cfg.credentials.insert(
-        "opencode-go".into(),
-        ProviderCredentials {
-            api_key: Some("k-go".into()),
-            base_url: Some(format!("{mock_base}/alpha/v1")),
-            ..Default::default()
-        },
-    );
-    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({"model": "quota-combo", "messages": [{"role": "user", "content": "hi"}]}),
-    )
-    .await;
-    let status = resp.status();
-    let text = resp.text().await.unwrap();
-    omniroute_rust::opencode_quota::clear();
-    assert!(status.is_server_error(), "status {status}: {text}");
-    assert!(
-        text.contains("subscription quota exhausted"),
-        "the diagnostic must name the quota gate: {text}"
-    );
-}
-
-fn now_ms_test() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
-
-/// The subscription window covers the paid Go tier only. Free ids on the same
-/// provider do not consume it, so `coding-free` must still dispatch
-/// `opencode-go/beam-free` while the paid window reports 100% used. Before this
-/// fix the gate keyed on the provider and skipped every `opencode-go`
-/// candidate, so the combo failed locally instead of reaching the free model.
-#[tokio::test]
-#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
-async fn exhausted_subscription_quota_keeps_free_opencode_go_models_dispatchable() {
-    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mock_base, seen) = spawn_mock().await;
-    omniroute_rust::opencode_quota::install(omniroute_rust::opencode_quota::Usage {
-        provider: "opencode-go".into(),
-        url: "https://opencode.ai/zen/go/v1/usage".into(),
-        fetched_at_ms: now_ms_test(),
-        monthly: Some(omniroute_rust::opencode_quota::Window {
-            status: "rate-limited".into(),
-            used_percent: 100.0,
-            resets_at_ms: Some(now_ms_test() + 6 * 3_600_000),
-        }),
-        ..Default::default()
-    });
-
-    let combo = ComboConfig {
-        name: "coding-free".into(),
-        strategy: Some("priority".into()),
-        providers: vec![
-            // Paid Go id: the subscription gate still skips it.
-            "opencode-go/glm-5.2".into(),
-            // Free Go id: not billed to the subscription, must dispatch.
-            "opencode-go/beam-free".into(),
-        ],
-        models: vec![],
-    };
-    let mut cfg = test_config(&mock_base, vec![combo]);
-    cfg.credentials.insert(
-        "opencode-go".into(),
-        ProviderCredentials {
-            api_key: Some("k-go".into()),
-            base_url: Some(format!("{mock_base}/beta/v1")),
-            ..Default::default()
-        },
-    );
-    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({"model": "coding-free", "messages": [{"role": "user", "content": "hi"}]}),
-    )
-    .await;
-    let status = resp.status();
-    let text = resp.text().await.unwrap();
-    let recorded = seen.lock().unwrap().clone();
-    omniroute_rust::opencode_quota::clear();
-    assert_eq!(
-        status, 200,
-        "the free Go model must serve while the paid window is exhausted: {text}"
-    );
-    assert!(text.contains("MOCK-SAYS-HI"), "the mock upstream must answer: {text}");
-    let recorded = recorded.expect("the mock upstream never saw the request");
-    assert_eq!(
-        recorded["model"], "beam-free",
-        "the paid candidate must be skipped, not dispatched: {recorded}"
-    );
-}
-
-/// A subscription refusal answers the *credential*, not the model: each key of
-/// the tier carries its own monthly window, so one spent key must not take an
-/// id offline while its siblings still hold budget. The live symptom was
-/// `All providers failed for model 'coding-flash' ... usage limit reached`
-/// reported by an account set whose other four keys were at ~40% monthly.
-#[tokio::test]
-#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
-async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() {
-    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mock_base, _seen) = spawn_mock().await;
-    // No discovered reading: the refusal must be learned from the 429 itself,
-    // which is what the live gateway saw (its usage probe returns no window for
-    // the credential that is actually spent).
-    omniroute_rust::opencode_quota::clear();
-    install_subquota_plan(&["sk-spent"]);
-
-    let combo = ComboConfig {
-        name: "coding-flash".into(),
-        strategy: Some("priority".into()),
-        providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
-        models: vec![],
-    };
-    let mut cfg = test_config(&mock_base, vec![combo]);
-    cfg.credentials.insert(
-        "opencode-go".into(),
-        ProviderCredentials {
-            api_key: Some("sk-spent".into()),
-            base_url: Some(format!("{mock_base}/subquota/v1")),
-            ..Default::default()
-        },
-    );
-    let state = Arc::new(AppState::build(cfg));
-    state.refresh_account_pool(
-        "opencode-go",
-        vec![
-            omniroute_rust::state::AccountCredential {
-                connection_id: "conn-spent".into(),
-                name: "go-spent".into(),
-                api_key: Some("sk-spent".into()),
-                base_url: None,
-                api_type: None,
-                proxy_url: None,
-            },
-            omniroute_rust::state::AccountCredential {
-                connection_id: "conn-live".into(),
-                name: "go-live".into(),
-                api_key: Some("sk-live".into()),
-                base_url: None,
-                api_type: None,
-                proxy_url: None,
-            },
-        ],
-    );
-    let gw = spawn_gateway(state).await;
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({"model": "coding-flash", "messages": [{"role": "user", "content": "hi"}]}),
-    )
-    .await;
-    let status = resp.status();
-    let text = resp.text().await.unwrap();
-    let calls = SUBQUOTA_CALLS.lock().unwrap().clone();
-    omniroute_rust::opencode_quota::clear();
-    assert_eq!(status, 200, "the sibling account must serve the same candidate: {text}");
-    assert!(text.contains("SUBQUOTA-HI"), "the healthy key must answer: {text}");
-    assert!(
-        calls.contains(&"sk-spent".to_string()) && calls.contains(&"sk-live".to_string()),
-        "both keys of the candidate must be tried: {calls:?}"
-    );
-}
-
-/// The same refusal must not park the model for the *next* request either: the
-/// spent key is cooled on its own, the sibling keeps serving, and no
-/// model-level verdict is recorded from a credential-level 429.
-#[tokio::test]
-#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
-async fn a_spent_subscription_account_does_not_cool_the_model() {
-    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mock_base, _seen) = spawn_mock().await;
-    omniroute_rust::opencode_quota::clear();
-    install_subquota_plan(&["sk-spent"]);
-
-    let combo = ComboConfig {
-        name: "coding-flash".into(),
-        strategy: Some("priority".into()),
-        providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
-        models: vec![],
-    };
-    let mut cfg = test_config(&mock_base, vec![combo]);
-    cfg.credentials.insert(
-        "opencode-go".into(),
-        ProviderCredentials {
-            api_key: Some("sk-spent".into()),
-            base_url: Some(format!("{mock_base}/subquota/v1")),
-            ..Default::default()
-        },
-    );
-    let state = Arc::new(AppState::build(cfg));
-    state.refresh_account_pool(
-        "opencode-go",
-        vec![
-            omniroute_rust::state::AccountCredential {
-                connection_id: "conn-spent".into(),
-                name: "go-spent".into(),
-                api_key: Some("sk-spent".into()),
-                base_url: None,
-                api_type: None,
-                proxy_url: None,
-            },
-            omniroute_rust::state::AccountCredential {
-                connection_id: "conn-live".into(),
-                name: "go-live".into(),
-                api_key: Some("sk-live".into()),
-                base_url: None,
-                api_type: None,
-                proxy_url: None,
-            },
-        ],
-    );
-    let gw = spawn_gateway(state).await;
-    for round in 0..2 {
-        let resp = post_json(
-            &format!("{gw}/v1/chat/completions"),
-            Some("test-key"),
-            json!({"model": "coding-flash", "messages": [{"role": "user", "content": "hi"}]}),
-        )
-        .await;
-        let status = resp.status();
-        let text = resp.text().await.unwrap();
-        assert_eq!(status, 200, "round {round} must still be served: {text}");
-        assert!(text.contains("SUBQUOTA-HI"), "round {round}: {text}");
-    }
-    omniroute_rust::opencode_quota::clear();
-}
-
-/// `auto/free` is a real free strategy: it resolves to the discovered zero-cost
-/// roster (here the mock's Zen directory), never to a paid model, and needs no
-/// combo edit when the roster changes.
-#[tokio::test]
-async fn auto_free_combo_routes_to_discovered_free_models_only() {
-    let _roster = FREE_ROSTER_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    let (mock_base, _seen) = spawn_mock().await;
-    omniroute_rust::opencode_free::install_live(vec![
-        "zen-test-free".into(),
-        "zen-region-blocked-free".into(),
-    ]);
-    let gw = spawn_gateway(Arc::new(zen_state(&mock_base))).await;
-    let client = reqwest::Client::new();
-
-    // The virtual model is advertised alongside the built-in auto/* ids.
-    let models: Value = client
-        .get(format!("{gw}/v1/models"))
-        .bearer_auth("test-key")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let ids: Vec<&str> = models["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|m| m["id"].as_str())
-        .collect();
-    assert!(ids.contains(&"auto/free"), "catalog: {ids:?}");
-    assert!(ids.contains(&"auto/best-free"), "catalog: {ids:?}");
-
-    // A request to auto/free lands on the free-lane model, non-streaming.
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({
-            "model": "auto/free",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": false
-        }),
-    )
-    .await;
-    let status = resp.status();
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(status, 200, "auto/free failed: {body}");
-    assert_eq!(body["choices"][0]["message"]["content"], "ZEN-OK");
-    let recorded = ZEN_HEADERS.lock().unwrap().clone().unwrap();
-    assert_eq!(recorded["authorization"], "Bearer public");
-    assert_eq!(recorded["_body"]["model"], "zen-test-free");
-}
-
-/// The dashboard path the operator actually uses: create a combo whose step is
-/// `auto/free`, see it expand in the response, then route through it.
-#[tokio::test]
-async fn managed_combo_can_use_an_auto_virtual_combo_as_a_step() {
-    let _roster = FREE_ROSTER_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    let (mock_base, _seen) = spawn_mock().await;
-    omniroute_rust::opencode_free::install_live(vec![
-        "zen-test-free".into(),
-        "zen-region-blocked-free".into(),
-    ]);
-    let gw = spawn_gateway(Arc::new(zen_state(&mock_base))).await;
-    let client = reqwest::Client::new();
-    let token = client
-        .post(format!("{gw}/v1/auth/login"))
-        .json(&json!({"password": "CHANGEME"}))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    // `coding-free → auto/free` as the only step.
-    let created: Value = client
-        .post(format!("{gw}/v1/combos/managed"))
-        .bearer_auth(&token)
-        .json(&json!({
-            "name": "coding-free",
-            "strategy": "priority",
-            "providers": ["auto/free"],
-            "models": []
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let resolved: Vec<String> = created["resolved"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect();
-    assert!(
-        resolved.contains(&"opencode-zen/zen-test-free".to_string()),
-        "the virtual step must expand to the discovered roster: {resolved:?}"
-    );
-    assert!(
-        !resolved.iter().any(|id| id.starts_with("auto/")),
-        "no virtual id may survive expansion: {resolved:?}"
-    );
-
-    // The combo is now first-class: request it by name and land on the lane.
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({
-            "model": "coding-free",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": false
-        }),
-    )
-    .await;
-    let status = resp.status();
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(status, 200, "coding-free failed: {body}");
-    assert_eq!(body["choices"][0]["message"]["content"], "ZEN-OK");
-
-    // A nested reference to another combo expands the same way, and the outer
-    // combo joins the catalog with capabilities taken from the expansion.
-    client
-        .post(format!("{gw}/v1/combos/managed"))
-        .bearer_auth(&token)
-        .json(&json!({
-            "name": "outer",
-            "strategy": "priority",
-            "providers": ["coding-free"],
-            "models": []
-        }))
-        .send()
-        .await
-        .unwrap();
-    let models: Value = client
-        .get(format!("{gw}/v1/models"))
-        .bearer_auth("test-key")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let outer = models["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["id"] == "outer")
-        .expect("the combo joins the catalog");
-    assert!(
-        outer["contextLength"].as_i64().unwrap_or(0) > 0,
-        "capabilities come from the expanded steps: {outer}"
-    );
-}
-
-/// Point the real `opencode-zen` provider entry at the mock upstream. The
-/// registry keeps its static seed models and its wire format; only the base
-/// URL moves, exactly like a dashboard-managed connection override.
-fn zen_state(mock_base: &str) -> AppState {
-    let mut state = AppState::new(test_config(mock_base, vec![]));
-    state.config.credentials.insert(
-        "opencode-zen".into(),
-        ProviderCredentials {
-            base_url: Some(format!("{mock_base}/zen/v1")),
-            ..Default::default()
-        },
-    );
-    state
-}
-
-/// End-to-end proof of the anonymous Zen free lane: a **non-streaming** client
-/// request must reach the upstream as a streaming, agent-shaped body carrying
-/// the literal `public` credential and a canonical session id, and the
-/// aggregated SSE must come back as ordinary JSON. The mock rejects anything
-/// that does not satisfy the gate, so a regression fails the test rather than
-/// silently 403-ing in production.
-#[test]
-fn free_lane_candidates_fall_back_in_the_documented_order() {
-    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    let mut cfg = test_config("http://127.0.0.1:1", vec![]);
-    cfg.opencode_free_credential_mode = omniroute_rust::opencode_free_budget::CredentialMode::Auto;
-    cfg.opencode_free_proxy_pool = vec![
-        "socks5h://127.0.0.1:9101".to_string(),
-        "socks5h://127.0.0.1:9102".to_string(),
-    ];
-    let state = AppState::new(cfg);
-    state.refresh_account_pool(
-        "opencode-zen",
-        vec![omniroute_rust::state::AccountCredential {
-            connection_id: "conn-acct".into(),
-            name: "acct".into(),
-            api_key: Some("sk-test-account".into()),
-            base_url: None,
-            api_type: None,
-            chat_path: None,
-            proxy_url: None,
-        }],
-    );
-    let creds = omniroute_rust::opencode_free_budget::lane_credentials(
-        &state,
-        "opencode-zen",
-        "zen-test-free",
-        omniroute_rust::opencode_free_budget::CredentialMode::Auto,
-        1_700_000_000_000,
-        "seed",
-    );
-    // ① account over each pool exit, ② anonymous over each exit,
-    // ③ account over the direct dial, ④ anonymous direct dial.
-    let order: Vec<(bool, bool)> = creds
-        .iter()
-        .map(|c| (c.anonymous, c.egress.as_str() == "direct"))
-        .collect();
-    assert_eq!(
-        order,
-        vec![
-            (false, false),
-            (false, false),
-            (true, false),
-            (true, false),
-            (false, true),
-            (true, true),
-        ],
-        "expected account-proxy, anonymous-proxy, account-direct, anonymous-direct; got {order:?}"
-    );
-}
-
-#[tokio::test]
-async fn opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials() {
-    let _roster = FREE_ROSTER_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    let (mock_base, _seen) = spawn_mock().await;
-    // The roster this test's directory would publish (no network in tests).
-    omniroute_rust::opencode_free::install_live(vec![
-        "zen-test-free".into(),
-        "zen-region-blocked-free".into(),
-    ]);
-    let gw = spawn_gateway(Arc::new(zen_state(&mock_base))).await;
-    let client = reqwest::Client::new();
-
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({
-            "model": "opencode-zen/zen-test-free",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": false
-        }),
-    )
-    .await;
-    let status = resp.status();
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(status, 200, "free-lane call failed: {body}");
-    // The upstream answered SSE; the gateway folded it back into JSON.
-    assert_eq!(body["object"], "chat.completion");
-    assert_eq!(body["choices"][0]["message"]["content"], "ZEN-OK");
-
-    let recorded = ZEN_HEADERS.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        recorded["authorization"], "Bearer public",
-        "the anonymous lane must use the literal public credential"
-    );
-    // Outbound URL: the configured (mock) base is kept verbatim — the family
-    // route rewrite only applies to the real opencode.ai host.
-    assert_eq!(
-        recorded["_path"], "/zen/v1/chat/completions",
-        "the free-lane dispatch must hit the configured base path"
-    );
-    // The 2.1 client identity the gate fingerprints.
-    assert_eq!(recorded["user-agent"], "opencode/latest/2.1.4/cli");
-    assert_eq!(recorded["x-opencode-client"], "cli");
-    assert_eq!(
-        recorded["x-opencode-request"],
-        Value::Null,
-        "the inference surface refuses the Go-tier request id"
-    );
-    // All four session headers carry one canonical current-time `ses_` id.
-    let session = recorded["x-opencode-session"].as_str().unwrap();
-    assert!(session.starts_with("ses_") && session.len() == 30, "session: {session}");
-    for name in ["x-opencode-session-id", "x-session-affinity", "x-session-id"] {
-        assert_eq!(
-            recorded[name].as_str().unwrap(),
-            session,
-            "{name} must mirror the session for upstream prompt-cache grouping"
-        );
-    }
-    let inverted = u128::from_str_radix(&session[4..16], 16).unwrap();
-    let timestamp = ((!inverted) & 0xffff_ffff_ffff) >> 12;
-    let now = now_ms_test() & 0xf_ffff_ffff;
-    assert!(
-        timestamp <= now + 5_000 && timestamp + 5_000 >= now,
-        "the session id must carry the current clock: {session}"
-    );
-    // Agent-shaped body: streamed, official CLI prompt, official `read` tool.
-    assert_eq!(recorded["_body"]["stream"], true, "the lane only answers streamed bodies");
-    assert_eq!(recorded["_body"]["stream_options"]["include_usage"], true);
-    let system = recorded["_body"]["messages"][0]["content"].as_str().unwrap();
-    assert_eq!(recorded["_body"]["messages"][0]["role"], "system");
-    assert!(
-        system.contains("You are an AI agent running in OpenCode"),
-        "the official CLI system prompt is load-bearing"
-    );
-    let tools = recorded["_body"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1, "only the gate tool is needed: {tools:?}");
-    assert_eq!(tools[0].pointer("/function/name").and_then(|n| n.as_str()), Some("read"));
-    assert!(tools[0]
-        .pointer("/function/description")
-        .and_then(|description| description.as_str())
-        .is_some_and(|description| description.contains("Read the contents of a file or directory")));
-    assert_eq!(recorded["_body"]["tool_choice"], "none");
-
-    // A *keyed* provider must still reach the lane anonymously: keyed free
-    // access is gated by the workspace privacy opt-in (the mock answers 400
-    // for any non-`public` credential, like the real upstream does).
-    let mut keyed = zen_state(&mock_base);
-    if let Some(connection) = keyed.config.credentials.get_mut("opencode-zen") {
-        connection.api_key = Some("sk-configured-but-must-not-be-sent".into());
-    }
-    let keyed_gw = spawn_gateway(Arc::new(keyed)).await;
-    let keyed_resp = post_json(
-        &format!("{keyed_gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({
-            "model": "opencode-zen/zen-test-free",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": false
-        }),
-    )
-    .await;
-    let keyed_status = keyed_resp.status();
-    let keyed_body: Value = keyed_resp.json().await.unwrap();
-    assert_eq!(keyed_status, 200, "keyed free-lane call failed: {keyed_body}");
-    let keyed_seen = ZEN_HEADERS.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        keyed_seen["authorization"], "Bearer public",
-        "a configured key must not be sent to the anonymous lane"
-    );
-
-    // ...and the opt-in knob does switch to the key when an operator asks for it.
-    let mut opted_in = zen_state(&mock_base);
-    opted_in.config.opencode_free_credential_mode =
-        omniroute_rust::opencode_free_budget::CredentialMode::Key;
-    if let Some(connection) = opted_in.config.credentials.get_mut("opencode-zen") {
-        connection.api_key = Some("sk-opted-in".into());
-    }
-    let opted_gw = spawn_gateway(Arc::new(opted_in)).await;
-    let opted = post_json(
-        &format!("{opted_gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({
-            "model": "opencode-zen/zen-test-free",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": false
-        }),
-    )
-    .await;
-    assert_eq!(
-        opted.status(),
-        400,
-        "with the opt-in the key is used, and the mock (like the upstream) rejects it"
-    );
-    let opted_seen = ZEN_HEADERS.lock().unwrap().clone().unwrap();
-    assert_eq!(opted_seen["authorization"], "Bearer sk-opted-in");
-
-    // ...but a refusal by the workspace opt-in must not break the lane: the
-    // first keyed call fails, the next one falls back to `public` and succeeds.
-    let healed = post_json(
-        &format!("{opted_gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({
-            "model": "opencode-zen/zen-test-free",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": false
-        }),
-    )
-    .await;
-    assert_eq!(healed.status(), 200, "the lane must self-heal to the anonymous credential");
-    let healed_seen = ZEN_HEADERS.lock().unwrap().clone().unwrap();
-    assert_eq!(healed_seen["authorization"], "Bearer public");
-    omniroute_rust::opencode_free::clear_consent_rejection();
-
-
-    // A region-blocked model fails fast — and the failure is learned, so the
-    // roster stops advertising it (the live self-healing path).
-    let blocked = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({
-            "model": "opencode-zen/zen-region-blocked-free",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": false
-        }),
-    )
-    .await;
-    assert_eq!(blocked.status(), 403);
-
-    // Management session for the observability endpoint.
-    let token = client
-        .post(format!("{gw}/v1/auth/login"))
-        .json(&json!({"password": "CHANGEME"}))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let status_body: Value = client
-        .get(format!("{gw}/v1/opencode-free"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(status_body["status"], "ready");
-    assert_eq!(status_body["directory"]["count"], 2);
-    let denied: Vec<&str> = status_body["roster"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["allowed"] == false)
-        .filter_map(|row| row["model"].as_str())
-        .collect();
-    assert!(denied.contains(&"zen-region-blocked-free"), "roster: {denied:?}");
-
-    // A model-level answer must not cool the provider: the tier's healthy
-    // siblings stay usable (and the Combo Studio must not paint the whole tier
-    // as "cooling").
-    let providers: Value = client
-        .get(format!("{gw}/v1/providers"))
-        .header("authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let zen = providers["providers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["id"] == "opencode-zen")
-        .expect("opencode-zen is registered");
-    assert_eq!(
-        zen["cooldownMs"], 0,
-        "a region-blocked model must not put the provider in cooldown: {zen}"
-    );
-
-    // The dashboard "Test" button must not report a false 403: a free-lane
-    // probe speaks the same streaming, gate-tooled, canonical-session shape a
-    // real request does (the mock rejects anything else with FreeTierError).
-    let created = client
-        .post(format!("{gw}/v1/provider-connections"))
-        .header("authorization", format!("Bearer {token}"))
-        .json(&json!({
-            "id": "zen-probe",
-            "provider": "opencode-zen",
-            "name": "zen probe",
-            "api_key": "sk-configured",
-            "base_url": format!("{mock_base}/zen/v1"),
-            "models": ["zen-test-free"],
-            "enabled": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status(), 201, "connection create: {:?}", created.text().await);
-    let probed = client
-        .post(format!("{gw}/v1/provider-connections/zen-probe/test"))
-        .header("authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap();
-    let probed_body: Value = probed.json().await.unwrap();
-    assert_eq!(probed_body["ok"], true, "free-lane probe: {probed_body}");
-    let probe_seen = ZEN_HEADERS.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        probe_seen["authorization"], "Bearer public",
-        "the probe must obey the same credential rule as a real request"
-    );
-    assert_eq!(probe_seen["_body"]["stream"], true, "the probe must stream");
-    assert_eq!(probe_seen["user-agent"], "opencode/latest/2.1.4/cli");
-    let probe_tools: Vec<&str> = probe_seen["_body"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|tool| tool.pointer("/function/name").and_then(|n| n.as_str()))
-        .collect();
-    assert_eq!(probe_tools, vec!["read"], "the probe speaks the same agent shape");
-    let probe_system = probe_seen["_body"]["messages"][0]["content"].as_str().unwrap();
-    assert!(
-        probe_system.contains("You are an AI agent running in OpenCode"),
-        "the probe must carry the official CLI prompt"
-    );
-
-    // The Providers page "model test" (a body carrying the model) shares the
-    // same implementation, and must not report a false 403 either.
-    let per_model = client
-        .post(format!("{gw}/v1/provider-connections/zen-probe/test"))
-        .header("authorization", format!("Bearer {token}"))
-        .json(&json!({"model": "zen-test-free"}))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    assert_eq!(per_model["ok"], true, "per-model probe: {per_model}");
-    assert_eq!(per_model["model"], "zen-test-free");
-
-    // The Combos page "Test combo" button posts execute:true, which dispatches
-    // every candidate through the same probe.
-    client
-        .post(format!("{gw}/v1/combos/managed"))
-        .header("authorization", format!("Bearer {token}"))
-        .json(&json!({
-            "name": "lane-combo",
-            "strategy": "priority",
-            "providers": ["auto/free"],
-            "models": []
-        }))
-        .send()
-        .await
-        .unwrap();
-    let combo_test = client
-        .post(format!("{gw}/v1/combos/test"))
-        .header("authorization", format!("Bearer {token}"))
-        .json(&json!({"model": "lane-combo", "execute": true}))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    let first = &combo_test["candidates"][0];
-    assert_eq!(first["tested"], true, "combo test must dispatch: {combo_test}");
-    assert_eq!(first["ok"], true, "combo test on the free lane: {combo_test}");
-
-    // ...and the learned denial removes it from the exposed catalog.
-    let models: Value = client
-        .get(format!("{gw}/v1/models"))
-        .bearer_auth("test-key")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let ids: Vec<&str> = models["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|m| m["id"].as_str())
-        .collect();
-    assert!(ids.contains(&"opencode-zen/zen-test-free"), "catalog: {ids:?}");
-    assert!(
-        !ids.contains(&"opencode-zen/zen-region-blocked-free"),
-        "a region-blocked model must leave the roster: {ids:?}"
-    );
-    // The free flag lets model pickers separate the zero-cost lane.
-    let free_row = models["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["id"] == "opencode-zen/zen-test-free")
-        .unwrap();
-    assert_eq!(free_row["free"], true);
-}
-
-/// The free lane rotates the provider's managed accounts, spends each one's
-/// local UTC-day budget, then falls back to the anonymous credential — and once
-/// both are spent it refuses *locally* without an upstream request, so the combo
-/// can walk to its next candidate instead of collecting a guaranteed 429.
-// The roster/budget lock intentionally spans the whole test: the state it
-// guards is process-wide, so it must be held across these awaits.
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn opencode_free_lane_rotates_accounts_and_then_skips_locally() {
-    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
-    let (mock_base, _seen) = spawn_mock().await;
-    install_free_account_plan(&[], None);
-    let dir = tempfile::tempdir().unwrap();
-    let state = free_lane_pool_state(
-        dir.path(),
-        &mock_base,
-        &[("conn-alpha-0001", "acct-a"), ("conn-bravo-0002", "acct-b")],
-        |cfg| {
-            cfg.opencode_free_daily_limit_per_account = 1;
-            cfg.opencode_free_daily_limit_public = 1;
-            // This test pins the pure budget verdict. The warm-session probe is
-            // covered by `opencode_free_lane_serves_a_warm_session_past_the_budget`.
-            cfg.opencode_free_session_fallback = false;
-        },
-    );
-    let gw = spawn_gateway(Arc::new(state)).await;
-
-    let (status, body) = free_lane_chat(&gw).await;
-    assert_eq!(status, 200, "first request: {body}");
-    let (status, body) = free_lane_chat(&gw).await;
-    assert_eq!(status, 200, "second request rotates to the sibling: {body}");
-    let (status, body) = free_lane_chat(&gw).await;
-    assert_eq!(status, 200, "third request falls back to anonymous: {body}");
-    assert_eq!(
-        free_account_calls(),
-        vec!["acct-a", "acct-b", "public"],
-        "accounts are rotated in order, the anonymous credential is the fallback"
-    );
-
-    let (status, body) = free_lane_chat(&gw).await;
-    assert_eq!(status, 429, "every bucket is spent: {body}");
-    assert_eq!(body["error"]["type"], "rate_limit_error", "{body}");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("skipped locally"),
-        "the caller must see why nothing was dispatched: {body}"
-    );
-    assert_eq!(
-        free_account_calls().len(),
-        3,
-        "an exhausted budget must not reach the upstream"
-    );
-
-    let token = management_token(&gw).await;
-    let status_body = free_lane_status(&gw, &token).await;
-    assert_eq!(status_body["credentialMode"], "auto");
-    assert!(
-        status_body["budget"]["windowResetAtIso"]
-            .as_str()
-            .unwrap()
-            .ends_with("T00:00:00Z"),
-        "the UTC window reset is exposed in ISO: {status_body}"
-    );
-    let credentials = status_body["budget"]["credentials"].as_array().unwrap();
-    assert_eq!(credentials.len(), 3, "{credentials:?}");
-    for credential in credentials {
-        assert_eq!(credential["used"], 1, "{credential}");
-        assert_eq!(credential["limit"], 1, "{credential}");
-        assert_eq!(credential["exhausted"], true, "{credential}");
-        assert!(
-            credential["resetAtIso"]
-                .as_str()
-                .unwrap()
-                .ends_with("T00:00:00Z"),
-            "{credential}"
-        );
-    }
-    let anonymous = credentials
-        .iter()
-        .find(|credential| credential["anonymous"] == true)
-        .expect("the anonymous bucket is listed");
-    assert_eq!(anonymous["label"], "anonymous");
-    let named: Vec<&str> = credentials
-        .iter()
-        .filter(|credential| credential["anonymous"] == false)
-        .filter_map(|credential| credential["label"].as_str())
-        .collect();
-    assert!(named.contains(&"account conn-alpha-0001"), "{named:?}");
-    assert!(named.contains(&"account conn-bravo-0002"), "{named:?}");
-}
-
-/// Two accounts of the same model answering the daily 429 inside the probe
-/// window means the budget follows the egress, not the account: the scope is
-/// learned as `egress`, every bucket is parked for the UTC window, and the next
-/// request is skipped locally without touching the upstream again.
-// The roster/budget lock intentionally spans the whole test: the state it
-// guards is process-wide, so it must be held across these awaits.
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn opencode_free_lane_learns_the_egress_scope_and_stops_probing() {
-    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
-    let (mock_base, _seen) = spawn_mock().await;
-    // No Retry-After: the lane's `FreeUsageLimitError` is the daily budget.
-    install_free_account_plan(&[("acct-a", 0), ("acct-b", 0)], None);
-    let dir = tempfile::tempdir().unwrap();
-    let state = free_lane_pool_state(
-        dir.path(),
-        &mock_base,
-        &[("conn-alpha-0001", "acct-a"), ("conn-bravo-0002", "acct-b")],
-        |cfg| {
-            // This test is about egress-scope learning; the low-usage
-            // admission suspicion is covered by its own tests.
-            cfg.opencode_free_learned_min_samples = 0;
-        },
-    );
-    let gw = spawn_gateway(Arc::new(state)).await;
-
-    let (status, body) = free_lane_chat(&gw).await;
-    assert_eq!(status, 429, "both accounts answer the daily 429: {body}");
-    assert_eq!(
-        free_account_calls(),
-        vec!["acct-a", "acct-b"],
-        "the same candidate is retried on the sibling account first"
-    );
-    assert_eq!(body["error"]["type"], "rate_limit_error", "{body}");
-
-    let token = management_token(&gw).await;
-    let status_body = free_lane_status(&gw, &token).await;
-    assert_eq!(
-        status_body["bucketScope"], "egress",
-        "a second account's 429 must be attributed to the shared egress: {status_body}"
-    );
-    let calls_before = free_account_calls().len();
-    let (status, body) = free_lane_chat(&gw).await;
-    assert_eq!(status, 429, "the parked window refuses locally: {body}");
-    assert_eq!(
-        free_account_calls().len(),
-        calls_before,
-        "an egress-parked window must not probe accounts again"
-    );
-}
-
-/// A short `Retry-After` (burst rate limiting) cools one credential briefly but
-/// teaches no daily ceiling and must not be mistaken for an egress-scoped budget:
-/// the next account serves the same request.
-// The roster/budget lock intentionally spans the whole test: the state it
-// guards is process-wide, so it must be held across these awaits.
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn opencode_free_lane_treats_a_short_retry_after_as_a_burst_limit() {
-    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
-    let (mock_base, _seen) = spawn_mock().await;
-    install_free_account_plan(&[("acct-a", 0)], Some(30));
-    let dir = tempfile::tempdir().unwrap();
-    let state = free_lane_pool_state(
-        dir.path(),
-        &mock_base,
-        &[("conn-alpha-0001", "acct-a"), ("conn-bravo-0002", "acct-b")],
-        |_cfg| {},
-    );
-    let gw = spawn_gateway(Arc::new(state)).await;
-
-    let (status, body) = free_lane_chat(&gw).await;
-    assert_eq!(
-        status, 200,
-        "a burst-limited account is skipped for its sibling: {body}"
-    );
-    assert_eq!(free_account_calls(), vec!["acct-a", "acct-b"]);
-
-    let token = management_token(&gw).await;
-    let status_body = free_lane_status(&gw, &token).await;
-    assert_eq!(
-        status_body["bucketScope"], "unknown",
-        "a burst limit teaches nothing about the daily scope: {status_body}"
-    );
-    let credentials = status_body["budget"]["credentials"].as_array().unwrap();
-    let burst = credentials
-        .iter()
-        .find(|credential| credential["cooldownUntilMs"].as_u64().unwrap_or(0) > 0)
-        .expect("the burst-limited credential is cooling");
-    assert_eq!(burst["learnedLimit"], 0, "a burst limit teaches no ceiling: {burst}");
-    assert_eq!(burst["used"], 1, "{burst}");
-    let served = credentials
-        .iter()
-        .find(|credential| credential["used"] == 1 && credential["cooldownUntilMs"] == 0)
-        .expect("the sibling account served the request");
-    assert_eq!(served["learnedLimit"], 0);
-}
-
-/// A fresh session refused with a daily-style 429 while an already-accepted one
-/// still answers is the upstream's **session-admission** quota, not the request
-/// budget: the gateway retries the same body once on a warm session, serves the
-/// request, and does not cool the credential or learn a ceiling from it.
-#[allow(clippy::await_holding_lock)]
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn opencode_free_lane_serves_a_warm_session_past_the_budget() {
-    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
-    let (mock_base, _seen) = spawn_mock().await;
-    install_free_account_plan(&[], None);
-    install_session_admission(false);
-    let dir = tempfile::tempdir().unwrap();
-    let state = free_lane_pool_state(
-        dir.path(),
-        &mock_base,
-        &[("conn-alpha-0001", "acct-a")],
-        |cfg| {
-            // One account, one request of budget: the warm session is the only
-            // thing that can serve the second turn.
-            cfg.opencode_free_daily_limit_per_account = 1;
-            cfg.opencode_free_daily_limit_public = 1;
-            cfg.opencode_free_session_fallback = true;
-        },
-    );
-    let gw = spawn_gateway(Arc::new(state)).await;
-
-    let (status, body) = free_lane_chat_with(&gw, "alpha conversation").await;
-    assert_eq!(status, 200, "first request spends the only slot: {body}");
-    let warm_id = free_session_calls()[0].1.clone();
-
-    // The budget is spent, yet the accepted session still serves: the exhaustion
-    // verdict is a local guess and the probe is what disproves it.
-    let (status, body) = free_lane_chat_with(&gw, "alpha conversation").await;
-    assert_eq!(
-        status, 200,
-        "a warm session must serve past the exhausted budget: {body}"
-    );
-    let calls = free_session_calls();
-    assert_eq!(
-        calls.last().map(|call| call.1.clone()),
-        Some(warm_id),
-        "the probe reuses the accepted session: {calls:?}"
-    );
-}
-
-#[tokio::test]
-async fn opencode_free_lane_falls_back_to_a_warm_session_when_fresh_sessions_are_refused() {
-    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
-    let (mock_base, _seen) = spawn_mock().await;
-    install_free_account_plan(&[], None);
-    install_session_admission(false);
-    let dir = tempfile::tempdir().unwrap();
-    let state = free_lane_pool_state(
-        dir.path(),
-        &mock_base,
-        &[("conn-alpha-0001", "acct-a")],
-        |cfg| cfg.opencode_free_session_fallback = true,
-    );
-    let gw = spawn_gateway(Arc::new(state)).await;
-
-    // A normal turn admits and remembers one session.
-    let (status, body) = free_lane_chat_with(&gw, "alpha conversation").await;
-    assert_eq!(status, 200, "first request: {body}");
-    let calls = free_session_calls();
-    assert_eq!(calls.len(), 1);
-    let warm_id = calls[0].1.clone();
-    let token = management_token(&gw).await;
-    let before = free_lane_status(&gw, &token).await;
-    assert_eq!(
-        warm_ids(&before),
-        vec![warm_id.chars().take(6).collect::<String>()],
-        "a 2xx session becomes warm and is shown masked: {before}"
-    );
-    assert_eq!(before["sessionAdmissionBlocked"], false);
-
-    // The upstream now refuses every *new* session, exactly like the live
-    // egress after its admission quota is spent.
-    set_reject_new_sessions(true);
-    let (status, body) = free_lane_chat_with(&gw, "beta conversation").await;
-    assert_eq!(
-        status, 200,
-        "the warm retry must serve a fresh conversation: {body}"
-    );
-    let calls = free_session_calls();
-    assert_eq!(calls.len(), 3, "fresh (429) then warm (200): {calls:?}");
-    assert_ne!(calls[1].1, warm_id, "the second call used a freshly minted session");
-    assert_eq!(calls[2].1, warm_id, "the retry reused the accepted session");
-
-    let after = free_lane_status(&gw, &token).await;
-    assert_eq!(after["sessionAdmissionBlocked"], true, "{after}");
-    assert_eq!(after["newSessionRefusals"], 1, "{after}");
-    assert_eq!(after["credentialMode"], "auto");
-    let credentials = after["budget"]["credentials"].as_array().unwrap();
-    let account = credentials
-        .iter()
-        .find(|credential| credential["anonymous"] == false)
-        .expect("the account bucket");
-    assert_eq!(account["used"], 2, "the refused attempt must be refunded: {account}");
-    assert_eq!(account["learnedLimit"], 0, "admission refusal teaches no ceiling");
-    assert_eq!(account["cooldownUntilMs"], 0, "the credential stays usable");
-    assert_eq!(after["bucketScope"], "unknown");
-
-    // The conversation was rebound to the warm id: its next turn does not even
-    // try a fresh session.
-    let (status, body) = free_lane_chat_with(&gw, "beta conversation").await;
-    assert_eq!(status, 200, "follow-up turn: {body}");
-    let calls = free_session_calls();
-    assert_eq!(calls.len(), 4, "{calls:?}");
-    assert_eq!(calls[3].1, warm_id, "the rebound conversation reuses the warm id");
-}
-
-/// If the warm session is refused too, the admission theory is wrong: this is
-/// real quota exhaustion and the d596655 budget path applies (cooldown +
-/// learned ceiling), with the refused fresh attempt still refunded.
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn opencode_free_lane_treats_a_warm_session_refusal_as_quota_exhaustion() {
-    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
-    let (mock_base, _seen) = spawn_mock().await;
-    install_free_account_plan(&[], None);
-    install_session_admission(false);
-    let dir = tempfile::tempdir().unwrap();
-    let state = free_lane_pool_state(
-        dir.path(),
-        &mock_base,
-        &[("conn-alpha-0001", "acct-a")],
-        |cfg| {
-            cfg.opencode_free_session_fallback = true;
-            // This test is about the post-warm-retry budget path; the low-usage
-            // admission suspicion has its own tests.
-            cfg.opencode_free_learned_min_samples = 0;
-            // One credential keeps this test about the budget path: with the
-            // anonymous fallback in play a second daily 429 would (correctly)
-            // teach the egress scope instead.
-            cfg.opencode_free_credential_mode =
-                omniroute_rust::opencode_free_budget::CredentialMode::Public;
-        },
-    );
-    let gw = spawn_gateway(Arc::new(state)).await;
-
-    let (status, body) = free_lane_chat_with(&gw, "alpha conversation").await;
-    assert_eq!(status, 200, "first request: {body}");
-    let warm_id = free_session_calls()[0].1.clone();
-
-    // The upstream starts refusing every session, warm included: a real quota
-    // wall rather than the admission gate.
-    *FREE_ACCEPTED_SESSIONS.lock().unwrap() = Some(std::collections::HashSet::new());
-    set_reject_new_sessions(true);
-    let (status, body) = free_lane_chat_with(&gw, "beta conversation").await;
-    assert_eq!(status, 429, "quota exhaustion is still reported: {body}");
-    let calls = free_session_calls();
-    assert_eq!(calls.len(), 3, "fresh then warm retry: {calls:?}");
-    assert_eq!(calls[2].1, warm_id);
-
-    let token = management_token(&gw).await;
-    let status_body = free_lane_status(&gw, &token).await;
-    assert_eq!(
-        status_body["sessionAdmissionBlocked"], false,
-        "a warm 429 proves nothing about session admission: {status_body}"
-    );
-    assert_eq!(status_body["newSessionRefusals"], 0);
-    let bucket = status_body["budget"]["credentials"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|credential| credential["anonymous"] == true)
-        .expect("the anonymous bucket");
-    assert_eq!(
-        bucket["used"], 2,
-        "only the real quota check counts (refused fresh attempt refunded): {bucket}"
-    );
-    assert_eq!(
-        bucket["learnedLimit"], 2,
-        "the learned ceiling now records the observed wall: {bucket}"
-    );
-    assert!(
-        bucket["cooldownUntilMs"].as_u64().unwrap_or(0) > 0,
-        "the credential is cooled like any daily 429: {bucket}"
-    );
-    assert_eq!(status_body["bucketScope"], "account", "{status_body}");
-}
-
-/// K1 regression: a daily-class 429 after a single accepted request (the live
-/// session-admission symptom) must only back off briefly — no week-long learned
-/// ceiling, no whole-window park — so the sibling account can still serve and
-/// the next UTC window is not throttled to one attempt.
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn opencode_free_lane_suspects_admission_on_a_low_usage_429() {
-    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
-    let (mock_base, _seen) = spawn_mock().await;
-    // The first account is out of quota; the sibling still serves.
-    install_free_account_plan(&[("acct-a", 0)], None);
-    install_session_admission(false);
-    let dir = tempfile::tempdir().unwrap();
-    let state = free_lane_pool_state(
-        dir.path(),
-        &mock_base,
-        &[("conn-alpha-0001", "acct-a"), ("conn-bravo-0002", "acct-b")],
-        |_cfg| {},
-    );
-    let gw = spawn_gateway(Arc::new(state)).await;
-
-    let (status, body) = free_lane_chat(&gw).await;
-    assert_eq!(
-        status, 200,
-        "the sibling account must serve after a low-usage 429: {body}"
-    );
-    let token = management_token(&gw).await;
-    let status_body = free_lane_status(&gw, &token).await;
-    assert_eq!(
-        status_body["sessionAdmissionSuspected"], true,
-        "a 429 after one request is a suspected admission refusal: {status_body}"
-    );
-    assert_eq!(status_body["shortQuotaRefusals"], 1, "{status_body}");
-    assert_eq!(
-        status_body["bucketScope"], "unknown",
-        "a suspicion must not teach the egress scope: {status_body}"
-    );
-    let credentials = status_body["budget"]["credentials"].as_array().unwrap();
-    let cooled = credentials
-        .iter()
-        .find(|credential| credential["cooldownUntilMs"].as_u64().unwrap_or(0) > 0)
-        .expect("the refused credential has a short cooldown");
-    assert_eq!(cooled["used"], 1, "{cooled}");
-    assert_eq!(
-        cooled["learnedLimit"], 0,
-        "no week-long learned ceiling from a suspicion: {cooled}"
-    );
-    let window_reset = status_body["budget"]["windowResetAtMs"].as_u64().unwrap() as u128;
-    assert!(
-        cooled["cooldownUntilMs"].as_u64().unwrap() as u128 + 120_000 < window_reset,
-        "the cooldown must be short, not a park until the UTC window: {cooled}"
-    );
-}
-
-/// Every dashboard probe of one provider speaks the same session: minting one
-/// per model is exactly what the admission gate refuses.
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn opencode_free_probes_share_one_session_per_provider() {
-    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    // Two ids that other tests do not mark as region-blocked (the learned
-    // denial map is process-wide): the point here is the session, not routing.
-    omniroute_rust::opencode_free::install_live(vec![
-        "zen-test-free".into(),
-        "big-pickle".into(),
-    ]);
-    let (mock_base, _seen) = spawn_mock().await;
-    install_free_account_plan(&[], None);
-    install_session_admission(false);
-    let dir = tempfile::tempdir().unwrap();
-    let state = free_lane_pool_state(dir.path(), &mock_base, &[("conn-alpha-0001", "acct-a")], |_| {});
-    let gw = spawn_gateway(Arc::new(state)).await;
-    let token = management_token(&gw).await;
-    let client = reqwest::Client::new();
-    let created = client
-        .post(format!("{gw}/v1/provider-connections"))
-        .header("authorization", format!("Bearer {token}"))
-        .json(&json!({
-            "id": "zen-probe-shared",
-            "provider": "opencode-zen",
-            "name": "zen probe",
-            "api_key": "sk-probe",
-            "base_url": format!("{mock_base}/zen-accounts/v1"),
-            "models": ["zen-test-free", "big-pickle"],
-            "enabled": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status(), 201, "connection create");
-
-    for model in ["zen-test-free", "big-pickle"] {
-        let probed = client
-            .post(format!("{gw}/v1/provider-connections/zen-probe-shared/test"))
-            .header("authorization", format!("Bearer {token}"))
-            .json(&json!({"model": model}))
-            .send()
-            .await
-            .unwrap()
-            .json::<Value>()
-            .await
-            .unwrap();
-        assert_eq!(probed["ok"], true, "probe {model}: {probed}");
-    }
-    let sessions: std::collections::HashSet<String> = free_session_calls()
-        .into_iter()
-        .map(|(_, session)| session)
-        .collect();
-    assert_eq!(
-        sessions.len(),
-        1,
-        "both models must share one probe session, saw {sessions:?}"
-    );
-}
-
-/// The probe obeys the same admission fallback: a refused fresh probe session is
-/// retried on a warm one, so the operator does not see a false 429 for a lane
-/// that still serves accepted sessions.
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn opencode_free_probe_falls_back_to_a_warm_session() {
-    let _roster = FREE_ROSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
-    let (mock_base, _seen) = spawn_mock().await;
-    install_free_account_plan(&[], None);
-    install_session_admission(false);
-    let dir = tempfile::tempdir().unwrap();
-    let state = free_lane_pool_state(
-        dir.path(),
-        &mock_base,
-        &[("conn-alpha-0001", "acct-a")],
-        |cfg| cfg.opencode_free_session_fallback = true,
-    );
-    let gw = spawn_gateway(Arc::new(state)).await;
-    let (status, body) = free_lane_chat_with(&gw, "seed conversation").await;
-    assert_eq!(status, 200, "seeding request: {body}");
-    let warm_id = free_session_calls()[0].1.clone();
-
-    set_reject_new_sessions(true);
-    let token = management_token(&gw).await;
-    let client = reqwest::Client::new();
-    client
-        .post(format!("{gw}/v1/provider-connections"))
-        .header("authorization", format!("Bearer {token}"))
-        .json(&json!({
-            "id": "zen-probe-warm",
-            "provider": "opencode-zen",
-            "name": "zen probe",
-            "api_key": "sk-probe",
-            "base_url": format!("{mock_base}/zen-accounts/v1"),
-            "models": ["zen-test-free"],
-            "enabled": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    let probed = client
-        .post(format!("{gw}/v1/provider-connections/zen-probe-warm/test"))
-        .header("authorization", format!("Bearer {token}"))
-        .json(&json!({"model": "zen-test-free"}))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    assert_eq!(probed["ok"], true, "the probe must fall back, not report 429: {probed}");
-    let calls = free_session_calls();
-    assert_eq!(calls.len(), 3, "seed, refused probe session, warm retry: {calls:?}");
-    assert_eq!(calls[2].1, warm_id, "the probe retried on the warm id");
-    let status_body = free_lane_status(&gw, &token).await;
-    assert_eq!(status_body["sessionAdmissionBlocked"], true, "{status_body}");
-    assert_eq!(status_body["newSessionRefusals"], 1);
-}
-
-/// `psd.chatPath` parity end to end: a compatible connection whose stored
-/// custom chat path is honoured by the built URL, and one whose invalid path
-/// falls back to the apiType-derived default instead of erroring.
-#[tokio::test]
-async fn compatible_custom_chat_path_override() {
-    let (mock_base, seen) = spawn_mock().await;
-    let mut cfg = test_config(&mock_base, vec![]);
-    cfg.thinking_mode = "passthrough".into();
-    cfg.strip_historical_reasoning = true;
-    let state = Arc::new(AppState::new(cfg));
-    let gw = spawn_gateway(state).await;
-    let token = management_token(&gw).await;
-    let client = reqwest::Client::new();
-
-    // A valid custom chat path is used verbatim.
-    let r = client
-        .post(format!("{gw}/v1/provider-connections"))
-        .header("authorization", format!("Bearer {token}"))
-        .json(&json!({
-            "id": "custom-path",
-            "provider": "openai-compatible-custompath",
-            "name": "custom path",
-            "api_key": "k",
-            "base_url": format!("{mock_base}/custom-chat-path/v1"),
-            "chat_path": "/endpoint",
-            "models": ["m"],
-            "enabled": true
-        }))
-        .send().await.unwrap();
-    assert_eq!(r.status(), 201);
-    let created: Value = r.json().await.unwrap();
-    assert_eq!(created["connection"]["chatPath"], "/endpoint");
-
-    seen.lock().unwrap().take();
-    let r = client
-        .post(format!("{gw}/v1/chat/completions"))
-        .header("authorization", "Bearer test-key")
-        .json(&json!({"model": "openai-compatible-custompath/m",
-                      "messages": [{"role": "user", "content": "hi"}]}))
-        .send().await.unwrap();
-    assert_eq!(r.status(), 200, "valid custom chat path routes to the mock");
-    // The custom path carried the request; a derived /chat/completions would
-    // have hit nothing (the mock has no such route on this base).
-    assert_eq!(
-        last_mock_path(&seen),
-        "/custom-chat-path/v1/endpoint",
-        "the custom chat path reached the endpoint"
-    );
-
-    // An invalid (relative) chat path falls back to the derived default path.
-    let r = client
-        .post(format!("{gw}/v1/provider-connections"))
-        .header("authorization", format!("Bearer {token}"))
-        .json(&json!({
-            "id": "bad-path",
-            "provider": "openai-compatible-badpath",
-            "name": "bad path",
-            "api_key": "k",
-            "base_url": format!("{mock_base}/beta/v1"),
-            "chat_path": "endpoint",
-            "models": ["m"],
-            "enabled": true
-        }))
-        .send().await.unwrap();
-    assert_eq!(r.status(), 201);
-    let r = client
-        .post(format!("{gw}/v1/chat/completions"))
-        .header("authorization", "Bearer test-key")
-        .json(&json!({"model": "openai-compatible-badpath/m",
-                      "messages": [{"role": "user", "content": "hi"}]}))
-        .send().await.unwrap();
-    assert_eq!(r.status(), 200, "invalid chat path still routes: {r:?}");
-    assert_eq!(
-        last_mock_path(&seen),
-        "/beta/v1/chat/completions",
-        "invalid chat path fell back to the derived path"
-    );
-
-    // PATCH can clear a chat path; `null` returns the connection to the default.
-    let r = client
-        .patch(format!("{gw}/v1/provider-connections/custom-path"))
-        .header("authorization", format!("Bearer {token}"))
-        .json(&json!({"chat_path": null}))
-        .send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    let cleared: Value = r.json().await.unwrap();
-    assert_eq!(cleared["connection"]["chatPath"], Value::Null);
-    unsafe { std::env::remove_var("OMNIROUTE_DATA_DIR"); }
-}
-
-/// The mock path of the last body `openai_chat` recorded (the custom
-/// chat-path test uses it to tell a custom chatPath apart from the derived
-/// default, both of which the gateway routes to this same handler).
-fn last_mock_path(seen: &Seen) -> String {
-    seen.lock().unwrap().clone().and_then(|v| {
-        v.get("__mock_path")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    }).expect("the mock never saw the request")
-}
-
-async fn spawn_mock() -> (String, Seen) {
-    let seen: Seen = Arc::new(std::sync::Mutex::new(None));
-    let app = mock_router(seen.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
-    (format!("http://127.0.0.1:{port}"), seen)
-}
-
-async fn spawn_gateway(state: Arc<AppState>) -> String {
-    let app = omniroute_rust::server::build_router(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
-    format!("http://127.0.0.1:{port}")
-}
-
 fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
     let mut cfg = Config {
         host: "127.0.0.1".into(),
@@ -2333,27 +770,6 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         model_catalog_auto_update: false,
         model_catalog_ttl_hours: 24,
         model_catalog_url: omniroute_rust::model_catalog::CATALOG_URL.to_string(),
-        opencode_free_auto_update: false,
-        opencode_free_ttl_seconds: omniroute_rust::opencode_free::DEFAULT_REFRESH_SECONDS,
-        opencode_free_url: omniroute_rust::opencode_free::ZEN_BASE_URL.to_string(),
-        opencode_free_credential_mode: omniroute_rust::opencode_free_budget::CredentialMode::Auto,
-        opencode_free_daily_limit_per_account: 200,
-        opencode_free_daily_limit_public: 200,
-        opencode_free_learned_limit: true,
-        opencode_free_learned_limit_ttl_days: 7,
-        opencode_free_max_in_flight_per_account: 2,
-        opencode_free_session_fallback: true,
-        opencode_free_session_memo_file: omniroute_rust::opencode_free::SESSION_FILE.to_string(),
-        opencode_free_learned_min_samples:
-            omniroute_rust::opencode_free_budget::DEFAULT_LEARNED_MIN_SAMPLES,
-        opencode_free_short_quota_cooldown_secs:
-            omniroute_rust::opencode_free_budget::DEFAULT_SHORT_QUOTA_COOLDOWN_SECS,
-        opencode_free_proxy_pool: Vec::new(),
-        opencode_free_max_proxy_exits: omniroute_rust::opencode_free_egress::DEFAULT_MAX_PROXY_EXITS,
-        opencode_free_proxy_cooldown_secs:
-            omniroute_rust::opencode_free_egress::DEFAULT_PROXY_COOLDOWN_SECS,
-        opencode_quota_auto_update: false,
-        opencode_quota_ttl_seconds: 300,
         provider_sync_auto_update: false,
         provider_sync_ttl_seconds: omniroute_rust::config::DEFAULT_PROVIDER_SYNC_TTL_SECONDS,
         credentials: std::collections::HashMap::new(),
@@ -2394,6 +810,302 @@ fn test_config_for(dir: &std::path::Path, mock_base: &str) -> Config {
     cfg.data_dir = dir.to_path_buf();
     cfg.api_key = None; // dashboard-session-driven management
     cfg
+}
+
+/// A discovered subscription quota feeds routing: an exhausted OpenCode Go
+/// window is soft-skipped (with a diagnostic) so the combo spends its other
+/// candidates first, instead of collecting a guaranteed 429.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
+async fn exhausted_subscription_quota_is_skipped_with_a_diagnostic() {
+    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mock_base, _seen) = spawn_mock().await;
+    omniroute_rust::usage_probe::install_for("opencode-go", omniroute_rust::usage_probe::Usage {
+        provider: "opencode-go".into(),
+        url: "https://opencode.ai/zen/go/v1/usage".into(),
+        fetched_at_ms: now_ms_test(),
+        monthly: Some(omniroute_rust::usage_probe::Window {
+            status: "rate-limited".into(),
+            used_percent: 100.0,
+            resets_at_ms: Some(now_ms_test() + 3_600_000),
+        }),
+        ..Default::default()
+    });
+
+    let combo = ComboConfig {
+        name: "quota-combo".into(),
+        strategy: Some("priority".into()),
+        providers: vec![
+            "opencode-go/mock-model".into(),
+            // same always-500 upstream, so the combo ends in its terminal error
+            "openai-compatible-alpha/mock-model".into(),
+        ],
+        models: vec![],
+    };
+    let mut cfg = test_config(&mock_base, vec![combo]);
+    cfg.credentials.insert(
+        "opencode-go".into(),
+        ProviderCredentials {
+            api_key: Some("k-go".into()),
+            base_url: Some(format!("{mock_base}/alpha/v1")),
+            ..Default::default()
+        },
+    );
+    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({"model": "quota-combo", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    omniroute_rust::usage_probe::clear();
+    assert!(status.is_server_error(), "status {status}: {text}");
+    assert!(
+        text.contains("subscription quota exhausted"),
+        "the diagnostic must name the quota gate: {text}"
+    );
+}
+
+fn now_ms_test() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// The subscription window covers the paid Go tier only. Free ids on the same
+/// provider do not consume it, so `coding-free` must still dispatch
+/// `opencode-go/beam-free` while the paid window reports 100% used. Before this
+/// fix the gate keyed on the provider and skipped every `opencode-go`
+/// candidate, so the combo failed locally instead of reaching the free model.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
+async fn exhausted_subscription_quota_keeps_free_opencode_go_models_dispatchable() {
+    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mock_base, seen) = spawn_mock().await;
+    omniroute_rust::usage_probe::install_for("opencode-go", omniroute_rust::usage_probe::Usage {
+        provider: "opencode-go".into(),
+        url: "https://opencode.ai/zen/go/v1/usage".into(),
+        fetched_at_ms: now_ms_test(),
+        monthly: Some(omniroute_rust::usage_probe::Window {
+            status: "rate-limited".into(),
+            used_percent: 100.0,
+            resets_at_ms: Some(now_ms_test() + 6 * 3_600_000),
+        }),
+        ..Default::default()
+    });
+
+    let combo = ComboConfig {
+        name: "coding-free".into(),
+        strategy: Some("priority".into()),
+        providers: vec![
+            // Paid Go id: the subscription gate still skips it.
+            "opencode-go/glm-5.2".into(),
+            // Free Go id: not billed to the subscription, must dispatch.
+            "opencode-go/beam-free".into(),
+        ],
+        models: vec![],
+    };
+    let mut cfg = test_config(&mock_base, vec![combo]);
+    cfg.credentials.insert(
+        "opencode-go".into(),
+        ProviderCredentials {
+            api_key: Some("k-go".into()),
+            base_url: Some(format!("{mock_base}/beta/v1")),
+            ..Default::default()
+        },
+    );
+    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({"model": "coding-free", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    let recorded = seen.lock().unwrap().clone();
+    omniroute_rust::usage_probe::clear();
+    assert_eq!(
+        status, 200,
+        "the free Go model must serve while the paid window is exhausted: {text}"
+    );
+    assert!(text.contains("MOCK-SAYS-HI"), "the mock upstream must answer: {text}");
+    let recorded = recorded.expect("the mock upstream never saw the request");
+    assert_eq!(
+        recorded["model"], "beam-free",
+        "the paid candidate must be skipped, not dispatched: {recorded}"
+    );
+}
+
+/// A subscription refusal answers the *credential*, not the model: each key of
+/// the tier carries its own monthly window, so one spent key must not take an
+/// id offline while its siblings still hold budget. The live symptom was
+/// `All providers failed for model 'coding-flash' ... usage limit reached`
+/// reported by an account set whose other four keys were at ~40% monthly.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
+async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() {
+    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mock_base, _seen) = spawn_mock().await;
+    // No discovered reading: the refusal must be learned from the 429 itself,
+    // which is what the live gateway saw (its usage probe returns no window for
+    // the credential that is actually spent).
+    omniroute_rust::usage_probe::clear();
+    install_subquota_plan(&["sk-spent"]);
+
+    let combo = ComboConfig {
+        name: "coding-flash".into(),
+        strategy: Some("priority".into()),
+        providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
+        models: vec![],
+    };
+    let mut cfg = test_config(&mock_base, vec![combo]);
+    cfg.credentials.insert(
+        "opencode-go".into(),
+        ProviderCredentials {
+            api_key: Some("sk-spent".into()),
+            base_url: Some(format!("{mock_base}/subquota/v1")),
+            ..Default::default()
+        },
+    );
+    let state = Arc::new(AppState::build(cfg));
+    state.refresh_account_pool(
+        "opencode-go",
+        vec![
+            omniroute_rust::state::AccountCredential {
+                connection_id: "conn-spent".into(),
+                name: "go-spent".into(),
+                api_key: Some("sk-spent".into()),
+                base_url: None,
+                api_type: None,
+                chat_path: None,
+                proxy_url: None,
+            },
+            omniroute_rust::state::AccountCredential {
+                connection_id: "conn-live".into(),
+                name: "go-live".into(),
+                api_key: Some("sk-live".into()),
+                base_url: None,
+                api_type: None,
+                chat_path: None,
+                proxy_url: None,
+            },
+        ],
+    );
+    let gw = spawn_gateway(state).await;
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({"model": "coding-flash", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    let calls = SUBQUOTA_CALLS.lock().unwrap().clone();
+    omniroute_rust::usage_probe::clear();
+    assert_eq!(status, 200, "the sibling account must serve the same candidate: {text}");
+    assert!(text.contains("SUBQUOTA-HI"), "the healthy key must answer: {text}");
+    assert!(
+        calls.contains(&"sk-spent".to_string()) && calls.contains(&"sk-live".to_string()),
+        "both keys of the candidate must be tried: {calls:?}"
+    );
+}
+
+/// The same refusal must not park the model for the *next* request either: the
+/// spent key is cooled on its own, the sibling keeps serving, and no
+/// model-level verdict is recorded from a credential-level 429.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
+async fn a_spent_subscription_account_does_not_cool_the_model() {
+    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mock_base, _seen) = spawn_mock().await;
+    omniroute_rust::usage_probe::clear();
+    install_subquota_plan(&["sk-spent"]);
+
+    let combo = ComboConfig {
+        name: "coding-flash".into(),
+        strategy: Some("priority".into()),
+        providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
+        models: vec![],
+    };
+    let mut cfg = test_config(&mock_base, vec![combo]);
+    cfg.credentials.insert(
+        "opencode-go".into(),
+        ProviderCredentials {
+            api_key: Some("sk-spent".into()),
+            base_url: Some(format!("{mock_base}/subquota/v1")),
+            ..Default::default()
+        },
+    );
+    let state = Arc::new(AppState::build(cfg));
+    state.refresh_account_pool(
+        "opencode-go",
+        vec![
+            omniroute_rust::state::AccountCredential {
+                connection_id: "conn-spent".into(),
+                name: "go-spent".into(),
+                api_key: Some("sk-spent".into()),
+                base_url: None,
+                api_type: None,
+                chat_path: None,
+                proxy_url: None,
+            },
+            omniroute_rust::state::AccountCredential {
+                connection_id: "conn-live".into(),
+                name: "go-live".into(),
+                api_key: Some("sk-live".into()),
+                base_url: None,
+                api_type: None,
+                chat_path: None,
+                proxy_url: None,
+            },
+        ],
+    );
+    let gw = spawn_gateway(state).await;
+    for round in 0..2 {
+        let resp = post_json(
+            &format!("{gw}/v1/chat/completions"),
+            Some("test-key"),
+            json!({"model": "coding-flash", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        assert_eq!(status, 200, "round {round} must still be served: {text}");
+        assert!(text.contains("SUBQUOTA-HI"), "round {round}: {text}");
+    }
+}
+
+
+/// The mock path of the last body `openai_chat` recorded (the custom
+/// chat-path test uses it to tell a custom chatPath apart from the derived
+/// default, both of which the gateway routes to this same handler).
+fn last_mock_path(seen: &Seen) -> String {
+    seen.lock().unwrap().clone().and_then(|v| {
+        v.get("__mock_path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }).expect("the mock never saw the request")
+}
+
+async fn spawn_mock() -> (String, Seen) {
+    let seen: Seen = Arc::new(std::sync::Mutex::new(None));
+    let app = mock_router(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+    (format!("http://127.0.0.1:{port}"), seen)
+}
+
+async fn spawn_gateway(state: Arc<AppState>) -> String {
+    let app = omniroute_rust::server::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+    format!("http://127.0.0.1:{port}")
 }
 
 /// Models.dev-shaped payload served by a local mock, so the catalog refresh
@@ -4805,50 +3517,6 @@ async fn over_limit_body_is_context_length_exceeded_413() {
     assert_eq!(ok.status(), 200);
 }
 
-/// A model that exists but cannot take the attachment must be described as
-/// such — not as a missing model (a client treats 404 `model_not_found` as
-/// unfixable and gives up).
-#[tokio::test]
-async fn an_unsupported_attachment_is_not_reported_as_a_missing_model() {
-    let _roster = FREE_ROSTER_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    reset_free_lane_state();
-    let (mock_base, _seen) = spawn_mock().await;
-    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
-    let gw = spawn_gateway(Arc::new(zen_state(&mock_base))).await;
-
-    // `zen-test-free` is on the free roster, so it resolves — but the
-    // capability layer does not give it PDF input, so the attachment filter
-    // removes every candidate.
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({
-            "model": "opencode-zen/zen-test-free",
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": "read this"},
-                {"type": "file", "file": {"filename": "a.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}}
-            ]}],
-            "stream": false
-        }),
-    )
-    .await;
-    let status = resp.status();
-    let body: Value = resp.json().await.unwrap();
-    let text = body.to_string();
-    assert_ne!(status, 404, "a capability mismatch is not a missing model: {body}");
-    assert!(
-        text.contains("does not accept") || text.contains("unsupported_modality"),
-        "the error must name the attachment problem: {body}"
-    );
-    assert!(text.contains("PDF"), "the error must name the attachment: {body}");
-}
-
-/// A request that fits no candidate's context window is a context-size error,/// A request that fits no candidate's context window is a context-size error,
-/// not `404 model_not_found`: the misleading 404 made agent clients drop the
-/// turn instead of compacting the conversation and retrying.
-#[tokio::test]
 async fn over_context_window_is_not_model_not_found() {
     let (mock_base, _seen) = spawn_mock().await;
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;

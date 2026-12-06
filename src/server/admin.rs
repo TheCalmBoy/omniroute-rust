@@ -1058,55 +1058,26 @@ fn probe_body(format: crate::registry::Format, model: &str) -> Value {
     }
 }
 
-/// The one probe session a provider uses. Shared across its models on purpose:
-/// a fresh `ses_` id per model is exactly what the upstream's session-admission
-/// gate refuses once its egress quota is spent.
-fn probe_session_seed(provider: &str) -> String {
-    format!("probe:{provider}")
-}
-
 /// Dispatch one probe request through the lane-aware transport.
 async fn dispatch_probe(
     state: &Arc<AppState>,
     url: &str,
     headers: Vec<(String, String)>,
     payload: axum::body::Bytes,
-    free_lane: bool,
-    egress: &crate::upstream::bun::Egress,
 ) -> Result<
     crate::upstream::executor::UpstreamResponse,
     crate::upstream::executor::UpstreamError,
 > {
-    if free_lane {
-        state
-            .upstream
-            .execute_free_lane(url, headers, payload, 15_000, egress)
-            .await
-    } else {
-        state
-            .upstream
-            .execute(url, reqwest::Method::POST, headers, Some(payload), 15_000)
-            .await
-    }
+    state
+        .upstream
+        .execute(url, reqwest::Method::POST, headers, Some(payload), 15_000)
+        .await
 }
 
-/// The egress a probe should dial through.
-///
-/// A real free-lane request expands the anonymous credential over
-/// `opencode_free.proxy_pool`, because the free budget is booked per *egress*
-/// IP: a pool entry is a separate quota bucket. The probe used to dial directly
-/// and ignore the pool, so testing a healthy connection from an exhausted
-/// household egress reported `429 FreeUsageLimitError` while real traffic
-/// succeeded through a proxy — a false alarm that pointed the operator at a
-/// connection that was in fact fine.
-///
-/// So the probe follows the same rule as traffic: an explicit per-connection
-/// proxy wins, otherwise the free lane takes an exit from the pool, otherwise
-/// it dials directly.
+/// The egress a probe should dial through: an explicit per-connection proxy
+/// wins, otherwise the probe dials directly.
 fn probe_egress(
-    state: &Arc<AppState>,
     conn: &crate::server::providers_admin::ProviderConnection,
-    free_lane: bool,
 ) -> crate::upstream::bun::Egress {
     if let Some(egress) = conn
         .proxy_url
@@ -1115,18 +1086,6 @@ fn probe_egress(
         .filter(|egress| !matches!(egress, crate::upstream::bun::Egress::Direct))
     {
         return egress;
-    }
-    if free_lane {
-        // The probe is not a conversation, so any stable seed will do; using the
-        // connection id keeps one connection's probes on one exit instead of
-        // bouncing across the pool on every click.
-        let exits = crate::opencode_free_egress::ordered_pool_egresses(
-            &state.config,
-            &format!("probe:{}", conn.id),
-        );
-        if let Some(egress) = exits.into_iter().next() {
-            return egress;
-        }
     }
     crate::upstream::bun::Egress::Direct
 }
@@ -1147,177 +1106,29 @@ pub async fn probe_connection_with_model(
         .unwrap_or_else(|| probe_model(conn, &entry));
     let (wire_entry, wire_format) = probe_wire_entry(state, &conn.provider, &model, &entry);
     let mut body = probe_body(wire_format, &model);
-    // The anonymous Zen lane answers only a streaming, agent-shaped body with a
-    // canonical `ses_*` session (see `crate::opencode_free`). A probe that skips
-    // that contract gets `403 FreeTierError`, which is a false alarm about the
-    // operator's connection — so the probe speaks the same shape a real request
-    // does, and reads only the status (a stream needs no JSON body to prove the
-    // credential and the shape were accepted).
-    let free_lane = crate::opencode_free::is_free_lane_provider(&conn.provider)
-        && crate::opencode_free::decide(&model, &conn.provider).allowed;
-    if free_lane {
-        if let Some(wire) = crate::opencode_free::LaneWire::from_format(wire_format) {
-            crate::opencode_free::apply_agent_shape(&mut body, &model, wire);
-        }
-    }
+    sanitize_non_stream_probe_options(&mut body, wire_format);
 
     let started = std::time::Instant::now();
     let (key, base) = connection_probe_creds(state, conn);
-    let egress = probe_egress(state, conn, free_lane);
-    let key = if free_lane {
-        // A probe stays anonymous unless the operator explicitly selected the
-        // keyed mode: guessing a keyed credential here would burn a 400
-        // "allow free endpoints" refusal on a lane whose privacy opt-in may be
-        // off, and report a false failure for a healthy connection.
-        crate::opencode_free::lane_credential(
-            state.config.opencode_free_credential_mode
-                == crate::opencode_free_budget::CredentialMode::Key,
-            key,
-            crate::server::security::now_ms(),
-        )
-    } else {
-        key
-    };
+    let _ = probe_egress(conn);
     match crate::upstream::executor::build_upstream_request(
         &state.config,
         &state.registry,
         &wire_entry,
         &conn.provider,
         &model,
-        free_lane,
+        false,
         key,
         base,
     ) {
-        Ok((url, mut hdrs)) => {
-            let mut url = url;
-            let mut session_used: Option<String> = None;
-            if free_lane {
-                if let Some(rehomed) = crate::opencode_free::inference_url(&url) {
-                    url = rehomed;
-                }
-                if let Some(family) = crate::opencode_free::lane_url(&url) {
-                    url = family;
-                }
-                // One shared probe session per provider, not one per model: a
-                // brand-new `ses_` id per model is exactly what the upstream's
-                // session-admission gate refuses once its egress quota is
-                // spent, and the official client keeps reusing accepted
-                // sessions too.
-                let session = crate::opencode_free::session_for(
-                    &probe_session_seed(&conn.provider),
-                    crate::server::security::now_ms(),
-                );
-                crate::opencode_free::apply_lane_headers(&mut hdrs, &session);
-                session_used = Some(session);
-            }
+        Ok((url, headers)) => {
             let payload = axum::body::Bytes::from(body.to_string());
-            let r = dispatch_probe(state, &url, hdrs.clone(), payload.clone(), free_lane, &egress).await;
+            let r = dispatch_probe(state, &url, headers, payload).await;
             let latency = started.elapsed().as_millis() as u64;
             match r {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    if free_lane && (200..300).contains(&status) {
-                        if let Some(session) = &session_used {
-                            crate::opencode_free::note_session_success(
-                                &conn.provider,
-                                session,
-                            );
-                        }
-                        // Streaming body: the status is the proof.
-                        drop(resp);
-                        return (true, latency, "connection ok".to_string());
-                    }
-                    // The admission fallback needs the headers before the body
-                    // is consumed.
-                    let retry_after_ms = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(crate::opencode_free_budget::parse_retry_after_ms);
                     let text = resp.text().await.unwrap_or_default();
-                    // A fresh probe session refused with a long Retry-After may
-                    // be the session-admission gate rather than a dead
-                    // connection: retry the probe once on a warm session
-                    // before reporting a false failure to the operator.
-                    if free_lane
-                        && status == 429
-                        && state.config.opencode_free_session_fallback
-                        && crate::opencode_free::is_free_usage_limit(status, &text)
-                        && crate::opencode_free_budget::classify_quota_429(
-                            retry_after_ms.unwrap_or(0),
-                        ) == crate::opencode_free_budget::QuotaClass::Daily
-                    {
-                        let session = session_used.clone().unwrap_or_default();
-                        if !crate::opencode_free::is_warm_session(&conn.provider, &session) {
-                            if let Some(warm) =
-                                crate::opencode_free::warm_session_for(&conn.provider)
-                            {
-                                let warm_prefix: String = warm.chars().take(6).collect();
-                                tracing::info!(
-                                    provider = %conn.provider, warm_session = %warm_prefix,
-                                    retry_after_ms = retry_after_ms.unwrap_or(0),
-                                    "opencode free lane probe: fresh session refused with a long Retry-After; retrying once with a warm session"
-                                );
-                                let mut retry_headers = hdrs.clone();
-                                crate::opencode_free::apply_lane_headers(
-                                    &mut retry_headers,
-                                    &warm,
-                                );
-                                let retry = dispatch_probe(
-                                    state,
-                                    &url,
-                                    retry_headers,
-                                    payload.clone(),
-                                    true,
-                                    &egress,
-                                )
-                                .await;
-                                let retry_latency = started.elapsed().as_millis() as u64;
-                                return match retry {
-                                    Ok(resp) => {
-                                        let retry_status = resp.status().as_u16();
-                                        if (200..300).contains(&retry_status) {
-                                            drop(resp);
-                                            let now = crate::server::security::now_ms();
-                                            crate::opencode_free::note_session_admission_refusal(now);
-                                            crate::opencode_free::rebind_session(
-                                                &probe_session_seed(&conn.provider),
-                                                &warm,
-                                                now,
-                                            );
-                                            crate::opencode_free::note_session_success(
-                                                &conn.provider,
-                                                &warm,
-                                            );
-                                            tracing::info!(
-                                                provider = %conn.provider, warm_session = %warm_prefix,
-                                                result = 200,
-                                                "opencode free lane probe: warm session served the probe; new-session admission is blocked"
-                                            );
-                                            (true, retry_latency, "connection ok".to_string())
-                                        } else {
-                                            let retry_text =
-                                                resp.text().await.unwrap_or_default();
-                                            tracing::info!(
-                                                provider = %conn.provider, warm_session = %warm_prefix,
-                                                result = retry_status,
-                                                "opencode free lane probe: warm session was refused too; reporting the quota failure"
-                                            );
-                                            (
-                                                false,
-                                                retry_latency,
-                                                format!(
-                                                    "HTTP {retry_status}: {}",
-                                                    retry_text.chars().take(200).collect::<String>()
-                                                ),
-                                            )
-                                        }
-                                    }
-                                    Err(error) => (false, retry_latency, error.to_string()),
-                                };
-                            }
-                        }
-                    }
                     let ok_flag = (200..300).contains(&status) && !text.contains("\"error\"");
                     if ok_flag {
                         (true, latency, "connection ok".to_string())
@@ -1329,6 +1140,14 @@ pub async fn probe_connection_with_model(
             }
         }
         Err(e) => (false, 0, e.message),
+    }
+}
+
+/// Drop stream-only options from a probe body: a probe always wants a JSON
+/// answer it can inspect for a bare status.
+fn sanitize_non_stream_probe_options(body: &mut serde_json::Value, _wire_format: crate::registry::Format) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("stream".to_string(), serde_json::Value::Bool(false));
     }
 }
 
@@ -2202,55 +2021,19 @@ mod tests {
         }
     }
 
-    /// A probe must dial like traffic does. Real free-lane requests pay for a
-    /// separate quota bucket per pool exit; a probe that dialled the exhausted
-    /// household egress directly reported `429` for connections that worked
-    /// fine through a proxy.
+    /// Without a per-connection proxy the probe keeps the historical direct dial.
     #[test]
-    fn a_free_lane_probe_uses_a_pool_egress() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
-        state.config.opencode_free_proxy_pool =
-            vec!["socks5h://127.0.0.1:1081".to_string()];
-        let state = std::sync::Arc::new(state);
-
-        let egress = probe_egress(&state, &probe_conn(None), true);
-        assert!(
-            !matches!(egress, crate::upstream::bun::Egress::Direct),
-            "a free-lane probe must take a pool exit, got {egress:?}"
-        );
-    }
-
-    /// Without a pool there is nothing to tunnel through, so the probe keeps the
-    /// historical direct dial.
-    #[test]
-    fn a_probe_without_a_pool_dials_directly() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
-        let state = std::sync::Arc::new(state);
-
+    fn a_probe_without_a_proxy_dials_directly() {
         assert!(matches!(
-            probe_egress(&state, &probe_conn(None), true),
-            crate::upstream::bun::Egress::Direct
-        ));
-        // A non-free-lane probe never consults the free pool.
-        assert!(matches!(
-            probe_egress(&state, &probe_conn(None), false),
+            probe_egress(&probe_conn(None)),
             crate::upstream::bun::Egress::Direct
         ));
     }
 
-    /// An explicit per-connection proxy is the operator's decision and outranks
-    /// the pool.
+    /// An explicit per-connection proxy is the operator's decision.
     #[test]
-    fn an_explicit_connection_proxy_outranks_the_pool() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
-        state.config.opencode_free_proxy_pool =
-            vec!["socks5h://127.0.0.1:1081".to_string()];
-        let state = std::sync::Arc::new(state);
-
-        let egress = probe_egress(&state, &probe_conn(Some("http://127.0.0.1:3128")), true);
+    fn an_explicit_connection_proxy_is_used() {
+        let egress = probe_egress(&probe_conn(Some("http://127.0.0.1:3128")));
         // The label is masked on purpose (a proxy URL may carry credentials),
         // so compare the masked form rather than the raw address.
         assert_eq!(

@@ -383,32 +383,6 @@ impl AppState {
             model_catalog_auto_update: false,
             model_catalog_ttl_hours: 24,
             model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
-            opencode_free_auto_update: false,
-            opencode_free_ttl_seconds: crate::opencode_free::DEFAULT_REFRESH_SECONDS,
-            opencode_free_url: crate::opencode_free::ZEN_BASE_URL.to_string(),
-            opencode_free_credential_mode: crate::opencode_free_budget::CredentialMode::Auto,
-            opencode_free_daily_limit_per_account:
-                crate::opencode_free_budget::DEFAULT_DAILY_LIMIT_PER_ACCOUNT,
-            opencode_free_daily_limit_public:
-                crate::opencode_free_budget::DEFAULT_DAILY_LIMIT_PUBLIC,
-            opencode_free_learned_limit: true,
-            opencode_free_learned_limit_ttl_days:
-                crate::opencode_free_budget::DEFAULT_LEARNED_LIMIT_TTL_DAYS,
-            opencode_free_max_in_flight_per_account:
-                crate::opencode_free_budget::DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT,
-            opencode_free_session_fallback: true,
-            opencode_free_session_memo_file: crate::opencode_free::SESSION_FILE.to_string(),
-            opencode_free_learned_min_samples:
-                crate::opencode_free_budget::DEFAULT_LEARNED_MIN_SAMPLES,
-            opencode_free_short_quota_cooldown_secs:
-                crate::opencode_free_budget::DEFAULT_SHORT_QUOTA_COOLDOWN_SECS,
-            opencode_free_proxy_pool: Vec::new(),
-            opencode_free_max_proxy_exits:
-                crate::opencode_free_egress::DEFAULT_MAX_PROXY_EXITS,
-            opencode_free_proxy_cooldown_secs:
-                crate::opencode_free_egress::DEFAULT_PROXY_COOLDOWN_SECS,
-            opencode_quota_auto_update: false,
-            opencode_quota_ttl_seconds: 300,
             provider_sync_auto_update: false,
             provider_sync_ttl_seconds: crate::config::DEFAULT_PROVIDER_SYNC_TTL_SECONDS,
             credentials: std::collections::HashMap::new(),
@@ -424,18 +398,6 @@ impl AppState {
     /// `Config::providers_with_keys`, which only knows env/file credentials.
     pub fn providers_with_keys(&self) -> Vec<String> {
         let mut ids = self.config.providers_with_keys();
-        // The OpenCode Zen free lane is usable with the literal `public`
-        // credential and no registration at all (DSH reference:
-        // `opencode2dsh` catalog.ts `Bearer public`), so the provider must be
-        // routable even when no key is configured.
-        for id in self.registry.ids() {
-            if crate::opencode_free::is_free_lane_provider(&id)
-                && self.registry.get(&id).is_some()
-                && !ids.contains(&id)
-            {
-                ids.push(id);
-            }
-        }
         for c in self.provider_connections.all_unmasked() {
             if !c.enabled {
                 continue;
@@ -490,20 +452,7 @@ impl AppState {
             models.extend(c.synced_models);
             hidden.extend(c.hidden_models);
         }
-        // OpenCode Zen: the live directory is the only part of the roster that
-        // changes without a redeploy, so the discovered free ids ride along
-        // with the static seeds and any hand-declared models — but only when
-        // the provider has NOT yet synced its own authoritative model list.
-        if crate::opencode_free::is_free_lane_provider(provider) && !synced_authoritative {
-            models.extend(crate::opencode_free::models());
-        }
         models.retain(|m| !hidden.contains(m));
-        // A learned free-lane denial survives a later `/models` sync: the raw
-        // upstream list is authoritative for discovery, not for the verdict
-        // that this exit/account cannot serve the id.
-        if crate::opencode_free::is_free_lane_provider(provider) || provider == "opencode-go" {
-            models.retain(|m| !crate::opencode_free::is_denied(m));
-        }
         models.sort();
         models.dedup();
         models
@@ -806,12 +755,7 @@ impl AppState {
         {
             if c.enabled != Some(false) {
                 if let Some(b) = c.base_url.clone().filter(|b| !b.trim().is_empty()) {
-                    // A dashboard connection may still point at the retired
-                    // OpenCode Zen inference surface; the registry default is
-                    // the supported one now.
-                    return Some(
-                        crate::opencode_free::normalize_base(provider, &b).unwrap_or(b),
-                    );
+                    return Some(b);
                 }
             }
         }
@@ -964,43 +908,6 @@ mod tests {
         for seed in builtin {
             assert!(!models.contains(&seed), "built-in seed {seed} leaked: {models:?}");
         }
-    }
-
-    #[test]
-    fn a_synced_provider_also_drops_the_live_free_roster() {
-        // The free-lane live directory is a second built-in source. It must
-        // also stand down once the provider has an authoritative synced list,
-        // otherwise the roster ids reappear beside the synced ones.
-        let _guard = crate::opencode_free::test_lock();
-        crate::opencode_free::install_live(vec!["roster-only-free".to_string()]);
-        let unsynced = state_with_connection(serde_json::json!({
-            "id": "zen",
-            "provider": "opencode-zen",
-            "name": "Zen",
-            "api_key": "k",
-            "synced_models": [],
-            "synced_at_ms": 0,
-            "enabled": true
-        }))
-        .1;
-        assert!(
-            unsynced.models_for_provider("opencode-zen").contains(&"roster-only-free".to_string()),
-            "before a sync the live roster is a legitimate source"
-        );
-
-        let synced = state_with_connection(serde_json::json!({
-            "id": "zen",
-            "provider": "opencode-zen",
-            "name": "Zen",
-            "api_key": "k",
-            "synced_models": ["synced-only-model"],
-            "synced_at_ms": 1_790_000_000_000_u64,
-            "enabled": true
-        }))
-        .1;
-        let models = synced.models_for_provider("opencode-zen");
-        assert!(!models.contains(&"roster-only-free".to_string()), "roster leaked: {models:?}");
-        assert_eq!(models, vec!["synced-only-model".to_string()]);
     }
 
     #[test]

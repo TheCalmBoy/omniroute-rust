@@ -112,227 +112,6 @@ struct ThinkingTuning {
     budget: Option<i64>,
 }
 
-/// `[opencode_free]` table of `omniroute.toml`: credential mode and local
-/// budget knobs of the OpenCode Zen free lane.
-///
-/// Everything here is also settable from the environment (which wins), so an
-/// operator can roll a window limit onto a running host without editing TOML.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct OpenCodeFreeTuning {
-    #[serde(default, alias = "credentialMode")]
-    pub credential_mode: Option<String>,
-    #[serde(default, alias = "dailyLimitPerAccount")]
-    pub daily_limit_per_account: Option<u64>,
-    #[serde(default, alias = "dailyLimitPublic")]
-    pub daily_limit_public: Option<u64>,
-    #[serde(default, alias = "learnedLimit")]
-    pub learned_limit: Option<bool>,
-    #[serde(default, alias = "learnedLimitTtlDays")]
-    pub learned_limit_ttl_days: Option<u64>,
-    #[serde(default, alias = "maxInFlightPerAccount")]
-    pub max_in_flight_per_account: Option<usize>,
-    #[serde(default, alias = "sessionFallback")]
-    pub session_fallback: Option<bool>,
-    #[serde(default, alias = "sessionMemoFile")]
-    pub session_memo_file: Option<String>,
-    #[serde(default, alias = "learnedMinSamples")]
-    pub learned_min_samples: Option<u64>,
-    #[serde(default, alias = "shortQuotaCooldownSecs")]
-    pub short_quota_cooldown_secs: Option<u64>,
-    /// Anonymous free-lane egress pool: `http://user:pass@host:port` /
-    /// `socks5://…` / `socks5h://…` entries. Empty keeps the direct dial.
-    #[serde(default, alias = "proxyPool")]
-    pub proxy_pool: Option<Vec<String>>,
-    #[serde(default, alias = "maxProxyExits")]
-    pub max_proxy_exits: Option<usize>,
-    #[serde(default, alias = "proxyCooldownSecs")]
-    pub proxy_cooldown_secs: Option<u64>,
-}
-
-/// The resolved free-lane tuning (`env` > `[opencode_free]` > defaults).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenCodeFreeSettings {
-    pub credential_mode: crate::opencode_free_budget::CredentialMode,
-    pub daily_limit_per_account: u64,
-    pub daily_limit_public: u64,
-    pub learned_limit: bool,
-    pub learned_limit_ttl_days: u64,
-    pub max_in_flight_per_account: usize,
-    pub session_fallback: bool,
-    pub session_memo_file: String,
-    pub learned_min_samples: u64,
-    pub short_quota_cooldown_secs: u64,
-    /// Validated free-lane proxy pool (empty = direct dial).
-    pub proxy_pool: Vec<String>,
-    pub max_proxy_exits: usize,
-    pub proxy_cooldown_secs: u64,
-}
-
-fn truthy(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "true" | "1" | "on" | "yes"
-    )
-}
-
-fn falsy(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "false" | "0" | "off" | "no"
-    )
-}
-
-/// Resolve the free-lane tuning from an environment reader and the TOML table.
-///
-/// Split out of [`Config::load`] so the precedence and the defaults are testable
-/// without mutating process environment (tests run in parallel).
-pub fn resolve_opencode_free_settings(
-    env_get: &dyn Fn(&str) -> Option<String>,
-    toml: &OpenCodeFreeTuning,
-) -> OpenCodeFreeSettings {
-    use crate::opencode_free_budget::{
-        CredentialMode, DEFAULT_DAILY_LIMIT_PER_ACCOUNT, DEFAULT_DAILY_LIMIT_PUBLIC,
-        DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT,
-    };
-    // Both the documented bare name and the module-prefixed name are accepted;
-    // the prefixed one wins, matching the rest of the OpenCode knobs.
-    let env = |name: &str| -> Option<String> {
-        env_get(&format!("OMNIROUTE_{name}")).or_else(|| env_get(name))
-    };
-    // `OMNIROUTE_OPENCODE_FREE_USE_KEY` predates the mode knob: map it so an
-    // existing deployment keeps the behaviour it asked for.
-    let legacy_mode = env("OPENCODE_FREE_USE_KEY").map(|value| {
-        if truthy(&value) {
-            CredentialMode::Key
-        } else {
-            CredentialMode::Public
-        }
-    });
-    let credential_mode = env("OPENCODE_FREE_CREDENTIAL_MODE")
-        .and_then(|value| CredentialMode::parse(&value))
-        .or(legacy_mode)
-        .or_else(|| {
-            toml.credential_mode
-                .as_deref()
-                .and_then(CredentialMode::parse)
-        })
-        .unwrap_or_default();
-    let daily_limit_per_account = env("OPENCODE_FREE_DAILY_LIMIT_PER_ACCOUNT")
-        .and_then(|value| value.trim().parse().ok())
-        .or(toml.daily_limit_per_account)
-        .unwrap_or(DEFAULT_DAILY_LIMIT_PER_ACCOUNT)
-        .max(1);
-    let daily_limit_public = env("OPENCODE_FREE_DAILY_LIMIT_PUBLIC")
-        .and_then(|value| value.trim().parse().ok())
-        .or(toml.daily_limit_public)
-        .unwrap_or(DEFAULT_DAILY_LIMIT_PUBLIC)
-        .max(1);
-    let learned_limit = env("OPENCODE_FREE_LEARNED_LIMIT")
-        .map(|value| !falsy(&value))
-        .or(toml.learned_limit)
-        .unwrap_or(true);
-    // A learned ceiling only moves down while 429s keep proving it; after this
-    // many days without a fresh 429 it is raised by 20 % per elapsed period so
-    // an upstream that relaxed its quota is picked up without a restart.
-    // 0 disables the re-evaluation (the learned value then never expires).
-    let learned_limit_ttl_days = env("OPENCODE_FREE_LEARNED_LIMIT_TTL_DAYS")
-        .and_then(|value| value.trim().parse().ok())
-        .or(toml.learned_limit_ttl_days)
-        .unwrap_or(crate::opencode_free_budget::DEFAULT_LEARNED_LIMIT_TTL_DAYS);
-    let max_in_flight_per_account = env("OPENCODE_FREE_MAX_IN_FLIGHT_PER_ACCOUNT")
-        .and_then(|value| value.trim().parse().ok())
-        .or(toml.max_in_flight_per_account)
-        .unwrap_or(DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT);
-    // A fresh session refused with a long Retry-After while an already-accepted
-    // one still answers is the upstream's session-admission quota, not a budget
-    // exhaustion: retry the same body once on a warm session instead of
-    // cooling the credential.
-    //
-    // Default OFF until the upstream confirms that a warm id is accepted for a
-    // *different* body (the observed admission behaviour is new and still being
-    // validated); the persistent memo and the shared probe session are the
-    // parts that are unconditionally safe.
-    let session_fallback = env("OPENCODE_FREE_SESSION_FALLBACK")
-        .map(|value| !falsy(&value))
-        .or(toml.session_fallback)
-        .unwrap_or(false);
-    // A daily-class 429 after only a handful of accepted requests is much more
-    // likely the upstream's session-admission gate than a tiny daily quota;
-    // below this many samples the gateway only backs off briefly instead of
-    // parking the bucket and learning `learned_limit = 1` (which used to lock
-    // a near-unused account to one attempt per window for a week).
-    let learned_min_samples = env("OPENCODE_FREE_LEARNED_MIN_SAMPLES")
-        .and_then(|value| value.trim().parse().ok())
-        .or(toml.learned_min_samples)
-        .unwrap_or(crate::opencode_free_budget::DEFAULT_LEARNED_MIN_SAMPLES);
-    let short_quota_cooldown_secs = env("OPENCODE_FREE_SHORT_QUOTA_COOLDOWN_SECS")
-        .and_then(|value| value.trim().parse().ok())
-        .or(toml.short_quota_cooldown_secs)
-        .unwrap_or(crate::opencode_free_budget::DEFAULT_SHORT_QUOTA_COOLDOWN_SECS);
-    let session_memo_file = env("OPENCODE_FREE_SESSION_MEMO_FILE")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| toml.session_memo_file.clone())
-        .unwrap_or_else(|| crate::opencode_free::SESSION_FILE.to_string());
-    // Anonymous egress pool: each entry is an independent upstream IP budget
-    // bucket. A comma-separated env value wins over the TOML array; empty
-    // entries are dropped and invalid URLs are rejected here (with a reason)
-    // rather than failing every request later.
-    let proxy_pool: Vec<String> = env("OPENCODE_FREE_PROXY_POOL")
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .or_else(|| toml.proxy_pool.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|entry| {
-            let entry = entry.trim();
-            if entry.is_empty() {
-                return false;
-            }
-            match crate::upstream::bun::validate_proxy_url(entry) {
-                Ok(()) => true,
-                Err(reason) => {
-                    tracing::warn!(
-                        reason = %reason,
-                        "opencode free lane: ignoring an invalid proxy pool entry"
-                    );
-                    false
-                }
-            }
-        })
-        .collect();
-    let max_proxy_exits = env("OPENCODE_FREE_MAX_PROXY_EXITS")
-        .and_then(|value| value.trim().parse().ok())
-        .or(toml.max_proxy_exits)
-        .unwrap_or(crate::opencode_free_egress::DEFAULT_MAX_PROXY_EXITS)
-        .max(1);
-    let proxy_cooldown_secs = env("OPENCODE_FREE_PROXY_COOLDOWN_SECS")
-        .and_then(|value| value.trim().parse().ok())
-        .or(toml.proxy_cooldown_secs)
-        .unwrap_or(crate::opencode_free_egress::DEFAULT_PROXY_COOLDOWN_SECS);
-    OpenCodeFreeSettings {
-        credential_mode,
-        daily_limit_per_account,
-        daily_limit_public,
-        learned_limit,
-        learned_limit_ttl_days,
-        max_in_flight_per_account,
-        session_fallback,
-        session_memo_file,
-        learned_min_samples,
-        short_quota_cooldown_secs,
-        proxy_pool,
-        max_proxy_exits,
-        proxy_cooldown_secs,
-    }
-}
-
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 struct TomlFile {
     #[serde(default)]
@@ -347,9 +126,6 @@ struct TomlFile {
     compression: Option<serde_json::Value>,
     #[serde(default)]
     thinking: ThinkingTuning,
-    /// `[opencode_free]` free-lane credential mode and local budget.
-    #[serde(default)]
-    opencode_free: OpenCodeFreeTuning,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -419,53 +195,6 @@ pub struct Config {
     pub model_catalog_auto_update: bool,
     pub model_catalog_ttl_hours: u64,
     pub model_catalog_url: String,
-    /// Discover the anonymous OpenCode Zen free roster from the live directory.
-    pub opencode_free_auto_update: bool,
-    pub opencode_free_ttl_seconds: u64,
-    pub opencode_free_url: String,
-    /// How free-lane models authenticate: `auto` rotates the provider's
-    /// managed account keys and falls back to the anonymous credential,
-    /// `key` also uses the env/config key, `public` is always anonymous.
-    pub opencode_free_credential_mode: crate::opencode_free_budget::CredentialMode,
-    /// Local UTC-day request ceiling per managed account (default 200). The
-    /// upstream ceiling is undocumented, so this is a budget to spend against,
-    /// tightened per window by `opencode_free_learned_limit`.
-    pub opencode_free_daily_limit_per_account: u64,
-    /// Local UTC-day request ceiling of the anonymous `public` credential.
-    pub opencode_free_daily_limit_public: u64,
-    /// Learn the real ceiling from observed `429 FreeUsageLimitError` answers
-    /// (`learned_limit = min(learned, used_at_429)`, persisted across windows)
-    /// and skip locally afterwards.
-    pub opencode_free_learned_limit: bool,
-    /// Days after which a stale learned ceiling is raised by 20 % per elapsed
-    /// period (0 = never re-evaluate).
-    pub opencode_free_learned_limit_ttl_days: u64,
-    /// Requests a single account may have in flight before the request rotates
-    /// to a sibling (0 = unlimited).
-    pub opencode_free_max_in_flight_per_account: usize,
-    /// Retry once on a warm (already accepted) session when a fresh session is
-    /// refused with a long `Retry-After`, before treating it as quota
-    /// exhaustion.
-    pub opencode_free_session_fallback: bool,
-    /// Daily-class 429s observed after fewer accepted requests than this are
-    /// treated as suspected session admission (short cooldown only, no learned
-    /// ceiling, no whole-window park). 0 keeps the old behaviour.
-    pub opencode_free_learned_min_samples: u64,
-    /// Cooldown of one suspected low-usage refusal.
-    pub opencode_free_short_quota_cooldown_secs: u64,
-    /// Anonymous free-lane egress pool: each entry is an independent upstream
-    /// quota bucket (HTTP CONNECT / SOCKS5 / SOCKS5H proxy). Empty keeps the
-    /// historical direct dial.
-    pub opencode_free_proxy_pool: Vec<String>,
-    /// Cap on proxy exits one request may try (also bounded by the pool size).
-    pub opencode_free_max_proxy_exits: usize,
-    /// Short cooldown of a proxy exit whose tunnel failed.
-    pub opencode_free_proxy_cooldown_secs: u64,
-    /// Filename of the persisted conversation-session memo inside the data dir.
-    pub opencode_free_session_memo_file: String,
-    /// Discover OpenCode Go rolling/weekly/monthly subscription usage.
-    pub opencode_quota_auto_update: bool,
-    pub opencode_quota_ttl_seconds: u64,
     /// Sync provider `synced_models` from upstream `/models` endpoints.
     pub provider_sync_auto_update: bool,
     /// Cadence in seconds. Sub-hour values are the point of the seconds knob:
@@ -659,32 +388,6 @@ impl Config {
             .unwrap_or(24);
         let model_catalog_url = env_get("OMNIROUTE_MODEL_CATALOG_URL")
             .unwrap_or_else(|| crate::model_catalog::CATALOG_URL.to_string());
-        // OpenCode lanes: the anonymous Zen free roster is discovered from the
-        // live directory (~7 KB), so its cadence can be much shorter than the
-        // models.dev capability catalog.
-        let opencode_free_auto_update = env_get("OMNIROUTE_OPENCODE_FREE_AUTOUPDATE")
-            .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
-            .unwrap_or(true);
-        // The Zen directory is a slow-moving roster (~7 KB); 12h is plenty.
-        // Availability is learned per request (`record_verdict`), and the
-        // composite ranking is recomputed continuously at read time, so a
-        // shorter directory cadence buys nothing.
-        let opencode_free_ttl_seconds = env_get("OMNIROUTE_OPENCODE_FREE_TTL_SECONDS")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(crate::opencode_free::DEFAULT_REFRESH_SECONDS);
-        let opencode_free_url = env_get("OMNIROUTE_OPENCODE_FREE_URL")
-            .unwrap_or_else(|| crate::opencode_free::ZEN_BASE_URL.to_string());
-        // Free-lane credential mode and local budget: env > [opencode_free] >
-        // defaults. `OMNIROUTE_OPENCODE_FREE_USE_KEY` keeps working as a legacy
-        // alias of the `key`/`public` modes.
-        let opencode_free_settings = resolve_opencode_free_settings(&env_get, &toml_file.opencode_free);
-        // OpenCode Go publishes rolling/weekly/monthly subscription usage.
-        let opencode_quota_auto_update = env_get("OMNIROUTE_OPENCODE_QUOTA_AUTOUPDATE")
-            .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
-            .unwrap_or(true);
-        let opencode_quota_ttl_seconds = env_get("OMNIROUTE_OPENCODE_QUOTA_TTL_SECONDS")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(300);
         // Sync provider synced_models from upstream /models.
         let provider_sync_auto_update = env_get("OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE")
             .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
@@ -732,28 +435,6 @@ impl Config {
             model_catalog_auto_update,
             model_catalog_ttl_hours,
             model_catalog_url,
-            opencode_free_auto_update,
-            opencode_free_ttl_seconds,
-            opencode_free_url,
-            opencode_free_credential_mode: opencode_free_settings.credential_mode,
-            opencode_free_daily_limit_per_account: opencode_free_settings
-                .daily_limit_per_account,
-            opencode_free_daily_limit_public: opencode_free_settings.daily_limit_public,
-            opencode_free_learned_limit: opencode_free_settings.learned_limit,
-            opencode_free_learned_limit_ttl_days: opencode_free_settings
-                .learned_limit_ttl_days,
-            opencode_free_max_in_flight_per_account: opencode_free_settings
-                .max_in_flight_per_account,
-            opencode_free_session_fallback: opencode_free_settings.session_fallback,
-            opencode_free_session_memo_file: opencode_free_settings.session_memo_file,
-            opencode_free_learned_min_samples: opencode_free_settings.learned_min_samples,
-            opencode_free_short_quota_cooldown_secs: opencode_free_settings
-                .short_quota_cooldown_secs,
-            opencode_free_proxy_pool: opencode_free_settings.proxy_pool,
-            opencode_free_max_proxy_exits: opencode_free_settings.max_proxy_exits,
-            opencode_free_proxy_cooldown_secs: opencode_free_settings.proxy_cooldown_secs,
-            opencode_quota_auto_update,
-            opencode_quota_ttl_seconds,
             provider_sync_auto_update,
             provider_sync_ttl_seconds,
             log_level,
@@ -866,18 +547,14 @@ impl Config {
     }
 
     pub fn base_url_for(&self, reg: &Registry, provider: &str) -> Option<String> {
-        // A stored base still pinned to the retired OpenCode Zen inference
-        // surface is superseded by the registry default (see
-        // `opencode_free::normalize_base`); any other configured base wins.
-        let normalized = |b: &str| crate::opencode_free::normalize_base(provider, b);
         if let Some(t) = self.tuning.get(provider) {
             if let Some(b) = t.base_url.as_ref().filter(|b| is_usable_base_url(b)) {
-                return Some(normalized(b).unwrap_or_else(|| b.clone()));
+                return Some(b.clone());
             }
         }
         if let Some(c) = self.credentials.get(provider) {
             if let Some(b) = c.base_url.as_ref().filter(|b| is_usable_base_url(b)) {
-                return Some(normalized(b).unwrap_or_else(|| b.clone()));
+                return Some(b.clone());
             }
         }
         reg.get(provider).map(|e| e.base_url.clone())
@@ -1007,184 +684,5 @@ mod tests {
         unsafe { std::env::remove_var("OMNIROUTE_DATA_DIR"); }
     }
 
-    #[test]
-    fn opencode_free_settings_default_to_the_documented_values() {
-        let none = |_: &str| None;
-        let settings = resolve_opencode_free_settings(&none, &OpenCodeFreeTuning::default());
-        assert_eq!(
-            settings.credential_mode,
-            crate::opencode_free_budget::CredentialMode::Auto,
-            "auto: rotate account keys when a pool exists, else anonymous"
-        );
-        assert_eq!(settings.daily_limit_per_account, 200);
-        assert_eq!(settings.daily_limit_public, 200);
-        assert!(settings.learned_limit);
-        assert_eq!(settings.learned_limit_ttl_days, 7);
-        assert_eq!(settings.max_in_flight_per_account, 2);
-        assert!(
-            !settings.session_fallback,
-            "warm-session fallback ships off until the upstream validates cross-body reuse"
-        );
-        assert_eq!(
-            settings.session_memo_file,
-            crate::opencode_free::SESSION_FILE
-        );
-        assert_eq!(settings.learned_min_samples, 10);
-        assert_eq!(settings.short_quota_cooldown_secs, 60);
-        assert!(
-            settings.proxy_pool.is_empty(),
-            "no pool means the historical direct dial"
-        );
-        assert_eq!(
-            settings.max_proxy_exits,
-            crate::opencode_free_egress::DEFAULT_MAX_PROXY_EXITS
-        );
-        assert_eq!(
-            settings.proxy_cooldown_secs,
-            crate::opencode_free_egress::DEFAULT_PROXY_COOLDOWN_SECS
-        );
-    }
-
-    #[test]
-    fn opencode_free_settings_take_env_over_toml_over_defaults() {
-        let toml = OpenCodeFreeTuning {
-            credential_mode: Some("public".into()),
-            daily_limit_per_account: Some(50),
-            daily_limit_public: Some(25),
-            learned_limit: Some(false),
-            learned_limit_ttl_days: Some(3),
-            max_in_flight_per_account: Some(4),
-            session_fallback: Some(false),
-            session_memo_file: Some("sessions-test.json".into()),
-            learned_min_samples: Some(4),
-            short_quota_cooldown_secs: Some(15),
-            proxy_pool: Some(vec![
-                "http://user:pass@127.0.0.1:3128".to_string(),
-                "socks5h://127.0.0.1:1080".to_string(),
-            ]),
-            max_proxy_exits: Some(2),
-            proxy_cooldown_secs: Some(45),
-        };
-        // TOML only.
-        let none = |_: &str| None;
-        let settings = resolve_opencode_free_settings(&none, &toml);
-        assert_eq!(
-            settings.credential_mode,
-            crate::opencode_free_budget::CredentialMode::Public
-        );
-        assert_eq!(settings.daily_limit_per_account, 50);
-        assert_eq!(settings.daily_limit_public, 25);
-        assert!(!settings.learned_limit);
-        assert_eq!(settings.learned_limit_ttl_days, 3);
-        assert_eq!(settings.max_in_flight_per_account, 4);
-        assert!(!settings.session_fallback);
-        assert_eq!(settings.session_memo_file, "sessions-test.json");
-        assert_eq!(settings.learned_min_samples, 4);
-        assert_eq!(settings.short_quota_cooldown_secs, 15);
-        assert_eq!(
-            settings.proxy_pool,
-            vec![
-                "http://user:pass@127.0.0.1:3128".to_string(),
-                "socks5h://127.0.0.1:1080".to_string()
-            ]
-        );
-        assert_eq!(settings.max_proxy_exits, 2);
-        assert_eq!(settings.proxy_cooldown_secs, 45);
-
-        // Environment wins, and the prefixed name wins over the bare one.
-        let env = |name: &str| match name {
-            "OMNIROUTE_OPENCODE_FREE_CREDENTIAL_MODE" => Some("key".to_string()),
-            "OPENCODE_FREE_CREDENTIAL_MODE" => Some("public".to_string()),
-            "OPENCODE_FREE_DAILY_LIMIT_PER_ACCOUNT" => Some("7".to_string()),
-            "OMNIROUTE_OPENCODE_FREE_DAILY_LIMIT_PUBLIC" => Some("3".to_string()),
-            "OMNIROUTE_OPENCODE_FREE_LEARNED_LIMIT" => Some("true".to_string()),
-            "OPENCODE_FREE_LEARNED_LIMIT_TTL_DAYS" => Some("0".to_string()),
-            "OMNIROUTE_OPENCODE_FREE_MAX_IN_FLIGHT_PER_ACCOUNT" => Some("0".to_string()),
-            "OPENCODE_FREE_SESSION_FALLBACK" => Some("false".to_string()),
-            "OMNIROUTE_OPENCODE_FREE_SESSION_MEMO_FILE" => Some("sess-env.json".to_string()),
-            "OPENCODE_FREE_LEARNED_MIN_SAMPLES" => Some("0".to_string()),
-            "OMNIROUTE_OPENCODE_FREE_SHORT_QUOTA_COOLDOWN_SECS" => Some("5".to_string()),
-            "OMNIROUTE_OPENCODE_FREE_PROXY_POOL" => Some(
-                " socks5://alice:secret@127.0.0.1:1080 , http://127.0.0.1:3128 , not-a-url,, "
-                    .to_string(),
-            ),
-            "OMNIROUTE_OPENCODE_FREE_MAX_PROXY_EXITS" => Some("2".to_string()),
-            "OMNIROUTE_OPENCODE_FREE_PROXY_COOLDOWN_SECS" => Some("10".to_string()),
-            _ => None,
-        };
-        let settings = resolve_opencode_free_settings(&env, &toml);
-        assert_eq!(
-            settings.credential_mode,
-            crate::opencode_free_budget::CredentialMode::Key
-        );
-        assert_eq!(settings.daily_limit_per_account, 7);
-        assert_eq!(settings.daily_limit_public, 3);
-        assert!(settings.learned_limit);
-        assert_eq!(
-            settings.learned_limit_ttl_days, 0,
-            "0 disables re-evaluating the learned ceiling"
-        );
-        assert_eq!(settings.max_in_flight_per_account, 0, "0 means unlimited");
-        assert!(!settings.session_fallback, "a falsy env value disables the fallback");
-        assert_eq!(settings.session_memo_file, "sess-env.json");
-        assert_eq!(
-            settings.learned_min_samples, 0,
-            "0 disables the low-usage gate"
-        );
-        assert_eq!(settings.short_quota_cooldown_secs, 5);
-        assert_eq!(
-            settings.proxy_pool,
-            vec![
-                "socks5://alice:secret@127.0.0.1:1080".to_string(),
-                "http://127.0.0.1:3128".to_string()
-            ],
-            "a comma-separated env pool wins; invalid/empty entries are dropped"
-        );
-        assert_eq!(settings.max_proxy_exits, 2);
-        assert_eq!(settings.proxy_cooldown_secs, 10);
-    }
-
-    #[test]
-    fn the_legacy_use_key_flag_maps_onto_the_mode() {
-        let toml = OpenCodeFreeTuning::default();
-        let on = |name: &str| (name == "OMNIROUTE_OPENCODE_FREE_USE_KEY").then(|| "true".into());
-        assert_eq!(
-            resolve_opencode_free_settings(&on, &toml).credential_mode,
-            crate::opencode_free_budget::CredentialMode::Key
-        );
-        let off = |name: &str| (name == "OMNIROUTE_OPENCODE_FREE_USE_KEY").then(|| "false".into());
-        assert_eq!(
-            resolve_opencode_free_settings(&off, &toml).credential_mode,
-            crate::opencode_free_budget::CredentialMode::Public,
-            "an explicit false keeps the old anonymous behaviour"
-        );
-    }
-
-    #[test]
-    fn the_opencode_free_toml_table_parses() {
-        let parsed: TomlFile = toml::from_str(
-            "[opencode_free]\ncredential_mode = \"key\"\ndaily_limit_per_account = 120\ndaily_limit_public = 60\nlearned_limit = false\nlearned_limit_ttl_days = 14\nmax_in_flight_per_account = 3\nsession_fallback = false\nsession_memo_file = \"warm.json\"\nlearned_min_samples = 12\nshort_quota_cooldown_secs = 30\nproxy_pool = [\"http://user:pass@127.0.0.1:3128\", \"socks5h://127.0.0.1:1080\"]\nmax_proxy_exits = 2\nproxy_cooldown_secs = 45\n",
-        )
-        .unwrap();
-        assert_eq!(parsed.opencode_free.credential_mode.as_deref(), Some("key"));
-        assert_eq!(parsed.opencode_free.daily_limit_per_account, Some(120));
-        assert_eq!(parsed.opencode_free.daily_limit_public, Some(60));
-        assert_eq!(parsed.opencode_free.learned_limit, Some(false));
-        assert_eq!(parsed.opencode_free.learned_limit_ttl_days, Some(14));
-        assert_eq!(parsed.opencode_free.max_in_flight_per_account, Some(3));
-        assert_eq!(parsed.opencode_free.session_fallback, Some(false));
-        assert_eq!(parsed.opencode_free.session_memo_file.as_deref(), Some("warm.json"));
-        assert_eq!(parsed.opencode_free.learned_min_samples, Some(12));
-        assert_eq!(parsed.opencode_free.short_quota_cooldown_secs, Some(30));
-        assert_eq!(
-            parsed.opencode_free.proxy_pool,
-            Some(vec![
-                "http://user:pass@127.0.0.1:3128".to_string(),
-                "socks5h://127.0.0.1:1080".to_string()
-            ])
-        );
-        assert_eq!(parsed.opencode_free.max_proxy_exits, Some(2));
-        assert_eq!(parsed.opencode_free.proxy_cooldown_secs, Some(45));
-    }
 }
 
