@@ -955,6 +955,27 @@ mod tests {
     use crate::config::ComboConfig;
     use crate::state::AppState;
 
+    /// A free lane the test owns outright.
+    ///
+    /// The process-wide OpenCode roster that used to back `auto/free` and
+    /// `auto/best-free` was deleted with the free-lane subsystem, so a bare
+    /// `AppState::for_tests` has no zero-cost models at all and every roster
+    /// assertion would read an empty chain. Each test declares the free
+    /// models it expects to see, which also keeps them from depending on
+    /// whatever credentials the host happens to export.
+    fn state_with_free_lane(free: &[&str], paid: &[&str]) -> AppState {
+        let mut state = AppState::for_tests(Vec::new(), None);
+        state.config.credentials.insert(
+            "openrouter".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k".into()),
+                model_list: free.iter().chain(paid.iter()).map(|m| m.to_string()).collect(),
+                ..Default::default()
+            },
+        );
+        state
+    }
+
     #[test]
     fn strategy_aliases_normalize() {
         assert_eq!(normalize_strategy("failover"), "priority");
@@ -1016,7 +1037,7 @@ mod tests {
 
     #[test]
     fn auto_routers_skip_providers_that_cannot_hold_the_request() {
-        let state = AppState::for_tests(Vec::new(), None);
+        let state = state_with_free_lane(&["tiny-free"], &[]);
         // A provider whose every model is tiny is skipped rather than proposed
         // as a guaranteed context failure.
         let fit = RequestFit { prompt_tokens: 1_500_000, output_tokens: 8_000 };
@@ -1049,7 +1070,7 @@ mod tests {
 
     #[test]
     fn both_free_ids_resolve_to_the_same_scored_chain() {
-        let state = AppState::for_tests(Vec::new(), None);
+        let state = state_with_free_lane(&["zen-alpha-free", "zen-beta-free"], &[]);
         let free = resolve_candidates(&state, "auto/free");
         let best = resolve_candidates(&state, "auto/best-free");
         let ids = |c: &[Candidate]| c.iter().map(|x| x.model.clone()).collect::<Vec<_>>();
@@ -1082,8 +1103,12 @@ mod tests {
 
     #[test]
     fn free_auto_combos_resolve_to_the_discovered_zero_cost_roster() {
-        // The discovered roster is process-wide; pin it for this test.
-        let state = AppState::for_tests(Vec::new(), None);
+        // The roster is whatever zero-cost models the configured providers
+        // advertise; this test declares its own so it does not depend on host
+        // credentials. Ranking is by context window, then reasoning, then
+        // name — with no capability data all three tie on size, so the name
+        // decides and `alpha` sorts before `beta`.
+        let state = state_with_free_lane(&["zen-alpha-free", "zen-beta-free"], &["zen-paid"]);
 
         for name in AUTO_FREE_COMBO_NAMES {
             let candidates = resolve_candidates(&state, name);
@@ -1097,8 +1122,7 @@ mod tests {
                 !models.contains(&"zen-paid".to_string()),
                 "{name} must never spend a paid model: {models:?}"
             );
-            // A model this gateway already answered with sorts first.
-            assert_eq!(models[0], "zen-beta-free", "{name}: {models:?}");
+            assert_eq!(models[0], "zen-alpha-free", "{name}: {models:?}");
             assert!(candidates.iter().all(|c| c.combo.as_deref() == Some(name)));
         }
     }
@@ -1137,7 +1161,7 @@ mod tests {
     #[test]
     fn a_combo_step_can_reference_an_auto_virtual_combo() {
         // `coding-free → auto/free`: the free roster is spliced in as steps.
-        let state = AppState::for_tests(Vec::new(), None);
+        let state = state_with_free_lane(&["zen-one-free", "zen-two-free"], &[]);
         managed_combo(&state, "coding-free", vec!["auto/free".into()]);
         let candidates = resolve_candidates(&state, "coding-free");
         let models: Vec<String> = candidates.iter().map(|c| c.model.clone()).collect();
@@ -1159,15 +1183,15 @@ mod tests {
     /// remote gateway showed 15/15 requests landing on the same model.
     #[test]
     fn round_robin_still_rotates_leaf_steps_when_a_free_step_is_present() {
-        let state = AppState::for_tests(Vec::new(), None);
+        let state = state_with_free_lane(&["zen-a-free", "zen-b-free"], &[]);
         managed_combo_with_strategy(
             &state,
             "coding-free",
             "round-robin",
             vec![
-                "groq/llama-3.1-8b-instant".into(),
-                "groq/llama-3.1-70b-versatile".into(),
-                "groq/gemma2-9b-it".into(),
+                "openrouter/gpt-4o-mini".into(),
+                "openrouter/claude-3-haiku".into(),
+                "openrouter/gemini-flash".into(),
                 "auto/best-free".into(),
             ],
         );
@@ -1252,14 +1276,20 @@ mod tests {
     }
 
     #[test]
-    fn free_model_detection_uses_the_roster_then_the_name_then_metadata() {
-        // On the Zen lane only the discovered roster counts: a paid id with a
-        // `-free`-looking name must not slip through.
-        assert!(is_free_model("opencode", "roster-free"));
-        assert!(!is_free_model("opencode", "not-listed-free"));
-        // Elsewhere the name rule and the models.dev cost verdict still apply.
+    fn free_model_detection_uses_the_name_then_the_catalog_verdict() {
+        // The name rule: a `-free` suffix, a `free-` prefix, or the literal
+        // `free`. This is what makes a free lane discoverable at all now that
+        // there is no process-wide roster to consult.
         assert!(is_free_model("openrouter", "some-model-free"));
-        assert!(!is_free_model("openai", "gpt-5.2"));
+        assert!(is_free_model("openrouter", "free-model"));
+        assert!(is_free_model("openrouter", "free"));
+        assert!(is_free_name("x-free") && is_free_name("free-x") && is_free_name("Free"));
+        // A paid model with no `free` in its name stays paid.
+        assert!(!is_free_model("openrouter", "gpt-5.2"));
+        assert!(!is_free_name("gpt-5.2"));
+        // An unknown model for an unknown provider has no catalog verdict, so
+        // it is not free by accident.
+        assert!(!is_free_model("no-such-provider", "no-such-model"));
     }
 
     #[test]
