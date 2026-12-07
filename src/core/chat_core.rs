@@ -2797,7 +2797,6 @@ async fn try_candidate(
         upstream_stream,
         wire_entry.requires_plain_string_content,
     );
-    crate::translate::deepseek::bind_deepseek_web_tools(&mut upstream_body, &cand.model, true);
     // Never ask an upstream for more output than it advertises. The client cap
     // is already clamped this way inside the window-fit test, so clamping here
     // keeps the dispatched request consistent with the fit decision.

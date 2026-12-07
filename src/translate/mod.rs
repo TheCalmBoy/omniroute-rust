@@ -6,7 +6,6 @@
 //! `schema_guard` mirrors the `coerceToolSchemas` / `sanitizeToolDescriptions`
 //! pre-serialisation pass that upstream applies to every translated body.
 
-pub mod deepseek;
 pub mod gemini;
 pub mod helpers;
 pub mod openai_claude;
