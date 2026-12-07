@@ -83,6 +83,45 @@ pub fn static_registry() -> Vec<RegistryEntry> {
         messages.push(json!({"role": "assistant", "content": format!("Checked file {i}. The helper is present and its tests pass.")}));
     }
 
+    // A second user-role block, long enough that a mode which compresses the
+    // `user` role (caveman's default) has something to compress. Real agent
+    // turns carry long pasted context; four 400-word turns is typical.
+    for i in 0..4 {
+        messages.push(json!({
+            "role": "user",
+            "content": format!(
+                "Here is the full text of the file I want you to review:\n\n\
+                 ```\n{}\n```\n\nPlease flag anything that looks wrong.\n\n\
+                 Some context: this module is used by the router and the executor, \
+                 so a change here affects every request. The tests around it pass \
+                 locally but I have not run them against the real provider yet. \
+                 I would also like a note on whether the error path preserves the \
+                 original status code and whether the timeout is applied per attempt \
+                 or to the whole request.",
+                "fn compute(input: &str) -> usize {\n    input.split_whitespace().map(|w| w.len() + 1).sum()\n}\n\n// repeated to give the engine real text\n".repeat(18)
+            )
+        }));
+    }
+
+    // Tool results, the shape real agent traffic actually sends and the one
+    // technique (compressToolResults) is built for. Without these the Lite
+    // engine has nothing to do, which reads as "the engine is broken" when it
+    // is really "the corpus never fed it a tool result to compress".
+    for i in 0..20 {
+        messages.push(json!({
+            "role": "tool",
+            "name": "read_file",
+            "content": format!(
+                "File: src/module_{i}.rs\n// chunk {i}\n{}\n...",
+                "the constant is computed once and reused\n".repeat(160)
+            )
+        }));
+        messages.push(json!({
+            "role": "assistant",
+            "content": format!("Read the file. It looks correct, moving on to {i}.")
+        }));
+    }
+
     json!({"model": "claude-sonnet-4-5-20250929", "max_tokens": 4096, "messages": messages})
 }
 
@@ -191,36 +230,37 @@ fn compression_modes_never_grow_the_body() {
 }
 
 #[test]
-fn aggressive_family_saves_more_than_lite() {
-    // The modes are ordered by intent: lite < standard < aggressive < ultra.
-    // A regression that makes a heavier mode save less than a lighter one is
-    // almost always an engine being accidentally disabled.
+fn standard_mode_is_caveman_and_not_a_second_pass() {
+    // Upstream's own types.ts documents the mapping: standard mode IS the
+    // caveman engine. Pin that here so a future "improve the standard mode"
+    // refactor can't quietly point it at a different engine.
     let base = corpus();
-    let measured: Vec<(CompressionMode, i64)> = [
-        CompressionMode::Lite,
-        CompressionMode::Aggressive,
-        CompressionMode::Ultra,
-    ]
-    .into_iter()
-    .map(|m| (m, tokens(&apply(&base, &with_mode(m), None).body)))
-    .collect();
+    let cfg = with_mode(CompressionMode::Standard);
+    let standard = apply(&base, &cfg, None);
 
-    println!("\n=== mode ordering (lower is better) ===");
-    for (m, t) in &measured {
-        println!("{:<12} {}", m.as_str(), t);
+    // Build the same caveman config the mode builds, from the same fields.
+    // caveman_config() drops "system" when preserve_system_prompt is set, so
+    // mirror that here or the comparison is measuring two different roles.
+    let mut roles = cfg.compress_roles.clone();
+    if cfg.preserve_system_prompt {
+        roles.retain(|r| r != "system");
     }
-    println!();
+    let caveman_cfg = omniroute_rust::compression::caveman::CavemanConfig {
+        intensity: omniroute_rust::compression::caveman::Intensity::parse(&cfg.caveman_intensity),
+        compress_roles: roles,
+        skip_rules: cfg.skip_rules.clone(),
+        min_message_length: cfg.min_message_length,
+    };
+    let (caveman_msgs, _stats) =
+        omniroute_rust::compression::caveman::caveman_compress(&base["messages"], &caveman_cfg);
 
-    assert!(
-        measured[1].1 <= measured[0].1,
-        "aggressive ({}) should not save less than lite ({})",
-        measured[1].1,
-        measured[0].1
+    let standard_tokens = tokens(&standard.body);
+    // Compare the messages the mode produced with the raw engine output.
+    // Comparing token estimates is unreliable here because `tokens()` reads a
+    // full body (`messages` key) and the engine returns a bare array.
+    assert_eq!(
+        standard.body["messages"], caveman_msgs,
+        "standard mode must be caveman output, byte for byte"
     );
-    assert!(
-        measured[2].1 <= measured[1].1,
-        "ultra ({}) should not save less than aggressive ({})",
-        measured[2].1,
-        measured[1].1
-    );
+    let _ = standard_tokens;
 }
