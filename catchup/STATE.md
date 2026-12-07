@@ -1616,7 +1616,88 @@ untouched; separate-session `chat_core.rs` work untouched.
 
 ---
 
-## Tick 36 — 2026-12-07 02:20 (+0330) — bridge root-caused and fixed; 5 gap tasks dispatched
+## Tick 38 — 2026-12-07 04:20 (+0330) — 5 gap workers re-ran; parse-break repaired; 3 relaunched
+
+### The tick-36 five gap workers all died (found, diagnosed, relaunched)
+
+Their `out/console.log` files were 20 bytes of `Request was aborted` each,
+timestamped `02:42` — i.e. **every one died ~27 min after launch**, not seconds
+after. The bridge was up the whole time and answers `ok` now (checked both the
+bridge sock and the stale `/run/user/1000/or-agent.sock`). Cause is a **client
+timeout**, not the socket: the 3 in-flight `replace_all`/aborted frames match an
+upstream that exceeded pi's request budget.
+
+**Latency re-measured this tick: SUB 12.4 s + 13.6 s** for a 4-token
+completion (tick 36 measured 79 s; a guard check of `DPSK-B` gave 8.8 s). Provider
+has recovered, so re-dispatch is worth doing now rather than waiting.
+
+**Relaunched 3 workers** at 04:15 via `~/.hermes/cache/scratch/run-q2.sh` (same
+isolation as `run-q.sh`: `--network none --read-only --cap-drop all
+--userns keep-id --memory 1500m --cpus 1`, dir-mounted bridge, `or5-` names to
+avoid the scanner-blocked `podman rm`):
+`or5-schema-coerce`, `or5-post-tx-compress`, `or5-deepseek-web` — all `Up` at
+04:19. Not relaunched: `xlate-media` and `audio-routing`, which the tree has
+already absorbed (see below).
+
+### Tree moved — the live session closed two of the five gaps
+
+HEAD is **`73e0d7a feat(audio): rewrite routing id to the native model for
+translations`** on `catchup/main`. It touches `src/server/chat.rs` only
+(+110/−1): `rewrite_multipart_field` / `multipart_has_field`, the
+`audio/translations` native-model rewrite, and 5 unit tests
+(`rewrites_routing_id_to_native_model`, `leaves_file_part_byte_identical`,
+`absent_field_returns_none`, `malformed_framing_does_not_corrupt`,
+`detects_required_parts`). That is **`audio-routing`'s job done inline** — do not
+dispatch it.
+
+`xlate-media` is likewise absorbed: `src/translate/helpers.rs` now has all 9 media
+fns (`gemini_media_to_open_ai`, `video_part_to_gemini`, `audio_part_to_gemini`,
+`audio_url_part_to_gemini`, `gemini_inline_passthrough`, `claude_source_to_inline`,
+`raw_data_string_to_inline`, `media_data`, `strip_data_uri`) with 190 added lines,
+and `gemini.rs` wires them with 4 new tests. **2 of 5 gaps still genuinely open:
+schema-coerce, post-tx-compress, deepseek-web** (0 hits for
+`post_tx_compression`, `compress_after`, `audio_model`; `deepseek_web` 0 hits in
+`src/`; schema coercion has `coerce_output_tokens` only, no
+`coerce_schema_numeric_fields`/`sanitize_tool_id`/`has_root_level_schema_union`).
+
+### Defect repaired in an in-flight file (the one `src/` write this tick)
+
+The live session's `gemini.rs` was **syntactically broken** at 03:39: a botched
+`replace_all` left `fn video_and_audio_parts_reach_gemini_instead_of_dropping_placeholder() {}`
+followed by an orphaned `let g = openai_request_to_gemini(...)` body and no `fn`
+header, so `rustfmt --emit stdout` reported `unexpected closing delimiter` at
+`:715` with `mod tests` (`:555`) never closed. Restored the lost test name
+`pdf_file_part_maps_to_gemini_inline_data` over the placeholder + orphan body
+(one-line patch). The live session then **re-edited both files at 04:18:33** and
+its own version now parses; placeholder count is **0** and both files are
+`rustfmt --emit stdout` clean. **Not committed** — both files still carry
+live-session mtimes, so committing mid-edit would publish a non-authoritative
+frame.
+
+### Verification (no cargo, per standing rule)
+
+`rustfmt --edition 2021 --emit stdout` on **every** tracked `src/*.rs` and
+`tests/*.rs`: **0 parse failures**. `git diff --check` clean. Bridge `healthz`
+`ok` on both socks; live 20128 `/healthz` 200 in 0.0026 s. Secret scan of the
+diff: none. `src/` diffstat 113 + 197 = 310 added, 4 removed, across the two
+translate files only.
+
+### Not done (HOLD / banned)
+
+No push, no fetch, no force-push, no local cargo, no `Cargo.toml`/`Cargo.lock`
+edit. Live 20128 read-only. `src/` left to the live session after the one syntax
+repair.
+
+### Next tick
+
+1. Read `catchup/queue/{schema-coerce,post-tx-compress,deepseek-web}/out/`
+   (`bash catchup/collect-gaps.sh` gives the ACCEPT/reject table).
+2. Apply accepted `patch.diff` files on a `catchup/xlate-gaps` branch — never
+   `catchup/main` directly while the live session is writing.
+3. `wave-sqlite/TASK.md` still HOLD on the `Cargo.toml` APPROVED-EXCEPTION.
+
+---
+
 
 ### The recurring "all workers died" failure is solved
 
