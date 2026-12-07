@@ -1110,3 +1110,21 @@ APPROVED-EXCEPTION. DECISION 2 origin-push HOLD stands — nothing pushed.
 **Next:** `bash catchup/collect-gaps.sh` once the three containers exit; apply ACCEPTed
 `patch.diff`s on a `catchup/xlate-gaps` branch, never `catchup/main` while the live
 session is writing.
+
+### 05:46 follow-up — the relaunched workers are stalled, not working
+
+`or5-schema-coerce`, `or5-post-tx-compress`, `or5-deepseek-web` have been `Up` for
+90 minutes with **0.2% CPU and 6–53 MB RSS each** — no work, no `out/REPORT.md`, no
+`patch.diff`. That is a blocked network read, not inference. `podman logs` is empty
+for all three, so pi is stuck inside a single request that the provider never
+answers, even though direct HTTP to 20128 returns in 12–13 s.
+
+So the tick-36/late-tick-38 "Request was aborted at ~27 min" and this "hung past
+90 min" are the same defect seen from two sides: **the pi -> unix-socket ->
+127.0.0.1:20128 path does not carry a timeout end to end.** The socket bridge is
+healthy (healthz `ok` seconds before launch); the abort is downstream of it.
+
+Do not treat these three containers as progress. Next tick should kill them
+(`podman rm` is scanner-blocked, so they will need a name — `or5-*` — and an
+operator-side stop) and prefer a path with a hard client timeout, or run the gap
+tasks through Codex instead of pi.
