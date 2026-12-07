@@ -36,13 +36,14 @@
   --color-border: rgba(255, 255, 255, 0.08);
   --color-text-main: #e6e6ef;
   --color-text-muted: #a1a1aa;
-  /* Default accent: the original colorful red. The copper scheme is an
-     opt-in theme (html[data-accent="copper"]) — see the override block below. */
-  --color-primary: #e54d5e;
-  --color-primary-hover: #c93d4e;
-  --color-primary-active: #a83341;
-  --color-primary-ink: #ffffff;
-  --ci-color-accent-surface-subtle: rgba(229, 77, 94, 0.12);
+  /* Default accent: the Editions copper scheme (#e5ac82). The original red
+     (#e54d5e) is kept as an opt-out theme (html[data-accent="red"]). */
+  --color-primary: #e5ac82;
+  --color-primary-hover: #f0bd97;
+  --color-primary-active: #d2946a;
+  /* Copper is a light accent, so ink on it must be dark for contrast. */
+  --color-primary-ink: #1a1208;
+  --ci-color-accent-surface-subtle: rgba(229, 172, 130, 0.14);
   --color-accent: #6366f1;
   --color-accent-hover: #8b5cf6;
   --color-accent-light: #a855f7;
@@ -430,10 +431,10 @@ html[data-theme="light"] {
   --color-border: rgba(0, 0, 0, 0.09);
   --color-text-main: #1a1a24;
   --color-text-muted: #6b7280;
-  /* Light-mode primary: the same red, darkened for contrast on white. */
-  --color-primary: #c93d4e;
-  --color-primary-hover: #a83341;
-  --color-primary-active: #8f2a36;
+  /* Light-mode primary: copper darkened for contrast on white. */
+  --color-primary: #a8713f;
+  --color-primary-hover: #8f5d33;
+  --color-primary-active: #764a1e;
   --color-primary-ink: #ffffff;
   --grid-line: rgba(0, 0, 0, 0.07);
   --table-header-bg: rgba(249, 249, 251, 0.95);
