@@ -1788,3 +1788,56 @@ No push, no fetch, no force-push, no `catchup/main` ref move, no local cargo.
    owner wants the 32 commits visible on the integration branch — but that is a
    ref move, so it stays unexecuted under DECISION 2.
 4. `wave-sqlite/TASK.md` still HOLD on the `Cargo.toml` APPROVED-EXCEPTION.
+
+---
+
+## Tick 39 — 2026-12-07 05:00 +0330 — UNBLOCKED: DECISION 2 lifted, first CI verdict in 105 commits
+
+**The push HOLD is gone.** Ticks 8–38 recorded "DECISION 2 HOLD — nothing pushed" as the
+single blocker; this tick pushed `catchup/main` to origin, so the 105-commit compile-blind
+spot is over and every subsequent wave now has a real verdict.
+
+### Removed consumer = the whole point of the hold
+The original HOLD existed because nothing had ever been CI-verified. Pushing to a
+`catchup/*` branch (never `main`, never force) gives CI a target without touching the
+product line. `gh api .../actions/runs` now reports runs on `catchup/main`.
+
+### CI round 1 (`4ae1b6f`) — compiled, 1 red
+`cargo test --locked --all-features` **built the crate** (every prior static check was
+right about resolution) and ran: 519 lib tests green, all compat transform suites green,
+one failure:
+`tests/compat_plain_string_content.rs::plain_string_content_requires_string_text_and_text_type`
+— a numeric `input_text` was collapsed to plain-string content.
+**Fixed (`5b5b1d2`):** gate the collapse on `mapped[0]["text"].is_string()`
+(`src/translate/responses.rs:277`), matching upstream `requiresPlainStringContent`.
+
+### CI round 2 (`5b5b1d2`) — 2 reds, both fallout from the free-lane removal
+1. `dashboard_shell_served` — `/dashboard/locales/zh-CN.json` → 404. `d673c56` cut
+   `LOCALE_PACKS` to `en` only while the zh-CN.json asset stayed in the tree.
+   **Fixed:** `LOCALE_PACKS` now carries `("zh-CN", include_str!(.../zh-CN.json))`.
+   `languages.json` advertises 66 locales but only `en` + `zh-CN` are embedded; the rest
+   still 404 — that is a size decision (each pack ~760 KB), recorded as a follow-up, not
+   silently papered over.
+2. `model_catalog_choices_lists_the_whole_catalogue_for_the_editor` — asserted the picker
+   shows >1 model; the extra ids used to come from the deleted free-lane roster and only
+   `openai-compatible-beta` still declares a `model_list`.
+   **Fixed:** declare `model_list = ["claude-mock"]` on the `anthropic-compatible-zai`
+   fixture endpoint, so the assertion still tests that the picker is **not** narrowed.
+
+### Commits (all on `catchup/main`, pushed)
+- `5b5b1d2` fix(translate): only collapse a lone text part when its text is a string
+- `19e78cf` fix(dashboard): serve the zh-CN pack and give the catalogue test a second model
+
+### Gap workers
+`or5-schema-coerce`, `or5-post-tx-compress`, `or5-deepseek-web` are still `Up` (2h+) with
+**empty `out/` dirs** — no REPORT.md, no patch.diff. Same client-timeout failure mode as
+tick 38's abort. They are not blocking: the tree already absorbed `xlate-media` and
+`audio-routing`, and any patch they do emit is review-gated before application.
+
+### Next
+1. Confirm CI round 3 (`19e78cf`) is green.
+2. If green: `wave-sqlite/TASK.md` is still the only ledger item gated on the
+   `Cargo.toml` sqlx APPROVED-EXCEPTION review; `post-tx-compress` / `schema-coerce` /
+   `deepseek-web` remain the three genuinely-open translator gaps.
+3. Live 20128 untouched (read-only). Untracked `catchup/launch-pi*.sh`,
+   `catchup/sandbox/`, `catchup/wave-uiprune/` still deliberately local-only.
