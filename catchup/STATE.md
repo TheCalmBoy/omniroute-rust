@@ -1841,3 +1841,66 @@ tick 38's abort. They are not blocking: the tree already absorbed `xlate-media` 
    `deepseek-web` remain the three genuinely-open translator gaps.
 3. Live 20128 untouched (read-only). Untracked `catchup/launch-pi*.sh`,
    `catchup/sandbox/`, `catchup/wave-uiprune/` still deliberately local-only.
+2026-12-07 15:20Z — 0 harvested (all queue reports pre-land or no-op), 0 agents done/5 (all containers exited, none running), commits: daae3bd + 10 earlier today (7702aba, 77043b4, 7847a66, 5a2b578, 40420b8, fbe59cd, 19e78cf, 5b5b1d2, 73e0d7a, fb9eaf6, 8a552f7, a49cbcc, 40420b8)
+
+## Tick 40 (2026-12-07 15:20 +0330) — queue is green; committed compression baseline
+
+**Sweep: no live agents.** `podman ps -a` shows every `or3-*` container Exited (0–23 h
+ago), none Up. The watchdog script prints nothing (it reads a state JSON that is
+stale) — podman is the truth: 0 live. Nothing to recover, nothing to relaunch.
+
+**Harvest: 0 new implementations to apply.** Every gap task's work landed and was
+committed earlier today; no REPORT.md describes pending code:
+- `73e0d7a` audio — `/v1/audio/translations` now rewrites the multipart `model` part
+  to the native id in place (`src/server/chat.rs:451-471`, `rewrite_multipart_field`
+  at `:214`), keeps the boundary byte-identical, adds the `file` part check and
+  upstream's `model is required` text. This *is* `pi-audio`'s whole spec, Option A
+  (no new crate — `axum` has no `multipart` feature in this tree, so the rebuild
+  option was never available).
+- `pi-maxtokens` (37 KB spec, 22 KiB over the 40 KB cap) — 22 of 22 fixtures already
+  in `36cc20b`/`40420b8`: `helpers.rs` carries `adjust_max_tokens` (:67),
+  `fit_thinking_to_max_tokens` (:91), `coerce_output_tokens` (:133), `requested_output_tokens`
+  (:54). Defaulting/floor/negatives/zero all covered by tests.
+- `pi-schema` (17.9 KB) — `40420b8` ported `schemaCoercion`; `schema_guard.rs:423`
+  `coerce_tool_schemas`, `:545` `normalize_claude_tool_input_schema`,
+  `:631` `normalize_claude_request_tool_schemas_in_place`. `schema-coerce/out/patch.diff`
+  is **superseded and should not be applied** — `coerce_tool_schema` is already a
+  public fn there and the patch appends a duplicate definition.
+- `post-tx-compress` — BLOCKED by design, correctly. `applyPostTranslationCompression`
+  delegates to an injected `runPostTranslationCompression` that upstream never defines;
+  the fork has no OmniGlyph transform. Its REPORT.md declines to emit an uncompilable
+  wiring line. The safe half (`select_post_translation_compression_body`) is in
+  `helpers.rs:175-185`. Real port needs the transform defined first — a spec, not a task.
+- `deepseek-web` — `5a2b578` removed the module again, deliberately: the binding gates
+  on any model name containing `deepseek` while upstream binds only inside the
+  `deepseek-web` executor this fork does not have. Parked in `catchup/parked/` with the
+  prerequisite stated. Re-dispatching would reintroduce a compile break (E0583 at `try_candidate`).
+- `xlate-media` — `956f14a`, CI green.
+- `settings-patch-ui` — `fb9eaf6`, `settings::patch_settings` wired at `src/server/mod.rs:110`.
+- `or-model-failures` — `4e84a17` keeps an OpenRouter capability 404 from cooling the
+  provider/model. No task card for it, no code to add.
+- `opencode-forensics` / `restore-lost-tests` — `a49cbcc` restored both integration tests
+  lost in `a68673d`.
+
+**New work: `tests/compression_baseline.rs` (9,283 B).** Goal #10 asked for the fork's
+compression modes to be *measured* against a real corpus. 226 lines, no new deps, no
+`Cargo.toml` change: deterministic corpus (long system prompt + tool catalogue + fenced
+code + 40-turn tail), a 7-mode invariant test (no mode grows the token count, messages
+non-empty, model untouched, `off` an exact no-op) and a mode-ordering test (lite <
+aggressive < ultra by savings). `--nocapture` prints tokens/saved/savings/wire bytes/delta
+per mode so a body-grower is visible. Invariants only — pinning numbers would fail on
+legitimate engine improvements. `cargo check --all-targets` clean.
+
+**Commits this tick:** `daae3bd` test(compression): add measured mode-baseline harness.
+
+**CI:** 31 runs on origin, 31 commits on catchup/main; last 4 (7702aba, 77043b4,
+7847a66, 5a2b578) all `success`. `40420b8` failed before `5a2b578` removed the module.
+
+**Untracked, left alone (deliberate):** `catchup/launch-pi*.sh`, `catchup/sandbox/`,
+`catchup/parked/`, `catchup/wave-uiprune/` — host paths and the Pi image tag must not
+enter the public repo. `catchup/run-codex-gap.sh` appeared this run; also left untracked.
+
+**Next:** the only translator gap with no implementation and no honest blocker is
+`post-tx-compress`, and it is blocked on a transform that does not exist in upstream
+either — that is a spec gap to raise, not a code task. Everything else in the queue
+is closed and CI-verified.
