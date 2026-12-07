@@ -189,6 +189,203 @@ pub fn is_positive_cap(v: &Value) -> bool {
     is_truthy_number(v) && v.as_f64().is_some_and(|n| n > 0.0)
 }
 
+// ---------- media parts (parity: helpers/mediaContentParts.ts) ----------
+
+/// `inlineData` ?? `inline_data`; `raw` = inline ?? `fileData` ?? `file_data`.
+/// `??` semantics: an explicit null falls through to the next carrier.
+pub fn media_data(part: &Value) -> (Option<&Value>, Option<&Value>) {
+    let inline = part
+        .get("inlineData")
+        .filter(|v| !v.is_null())
+        .or_else(|| part.get("inline_data").filter(|v| !v.is_null()));
+    let raw = inline
+        .or_else(|| part.get("fileData").filter(|v| !v.is_null()))
+        .or_else(|| part.get("file_data").filter(|v| !v.is_null()));
+    (inline, raw)
+}
+
+fn strip_data_uri(s: &str) -> &str {
+    match s.find(',') {
+        Some(i) if s.starts_with("data:") => &s[i + 1..],
+        _ => s,
+    }
+}
+
+/// Gemini part -> OpenAI content block. Inline media becomes a data URI; file
+/// media keeps its URI. Dispatch is on the mime prefix, so video and audio stay
+/// first-class instead of being coerced to `image_url`.
+pub fn gemini_media_to_open_ai(part: &Value) -> Option<Value> {
+    let (inline, raw) = media_data(part);
+    let raw = raw?.as_object()?;
+    let mime = raw
+        .get("mimeType")
+        .or_else(|| raw.get("mime_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream")
+        .to_ascii_lowercase();
+
+    let reference = if inline.is_some() {
+        let data = raw.get("data").and_then(Value::as_str)?;
+        format!("data:{mime};base64,{data}")
+    } else {
+        raw.get("fileUri")
+            .or_else(|| raw.get("file_uri"))
+            .and_then(Value::as_str)?
+            .to_string()
+    };
+
+    if mime.starts_with("image/") {
+        return Some(json!({"type": "image_url", "image_url": {"url": reference}}));
+    }
+    if mime.starts_with("video/") {
+        return Some(json!({"type": "video_url", "video_url": {"url": reference}}));
+    }
+    if mime.starts_with("audio/") {
+        if inline.is_some() {
+            let data = raw.get("data").and_then(Value::as_str)?;
+            let format = if mime == "audio/mpeg" {
+                "mp3"
+            } else {
+                mime.strip_prefix("audio/").unwrap_or("")
+            };
+            return Some(json!({"type": "input_audio",
+                "input_audio": {"data": data, "format": format}}));
+        }
+        return Some(json!({"type": "audio_url", "audio_url": {"url": reference}}));
+    }
+    let filename = if mime == "application/pdf" {
+        "attachment.pdf"
+    } else {
+        "attachment"
+    };
+    Some(json!({"type": "file", "file": {"filename": filename, "file_data": reference}}))
+}
+
+/// OpenAI `video_url` / `input_video` part -> Gemini part. Data URIs become
+/// inlineData; anything else becomes fileData, webm if the suffix says so.
+pub fn video_part_to_gemini(part: &Value) -> Option<Value> {
+    match part.get("type").and_then(Value::as_str) {
+        Some("video_url") | Some("input_video") => {}
+        _ => return None,
+    }
+    let raw = part
+        .get("video_url")
+        .or_else(|| part.get("url"))
+        .or_else(|| part.get("input_video"))?;
+    let url = match raw {
+        Value::String(s) => s.as_str(),
+        v => v.get("url")?.as_str()?,
+    };
+    if let Some(rest) = url.strip_prefix("data:") {
+        // Only `video/*` payloads are inlineable; anything else falls through.
+        if rest.starts_with("video/") {
+            if let Some(sep) = rest.find(";base64,") {
+                return Some(json!({"inlineData": {
+                    "mimeType": &rest[..sep],
+                    "data": &rest[sep + ";base64,".len()..]
+                }}));
+            }
+        }
+    }
+    let lower = url.to_ascii_lowercase();
+    let is_webm = lower.match_indices(".webm").any(|(i, m)| {
+        matches!(
+            lower[i + m.len()..].chars().next(),
+            None | Some('?') | Some('#')
+        )
+    });
+    let mime = if is_webm { "video/webm" } else { "video/mp4" };
+    Some(json!({"fileData": {"mimeType": mime, "fileUri": url}}))
+}
+
+/// OpenAI `input_audio` / `audio` part -> Gemini inlineData.
+pub fn audio_part_to_gemini(part: &Value) -> Option<Value> {
+    match part.get("type").and_then(Value::as_str) {
+        Some("input_audio") | Some("audio") => {}
+        _ => return None,
+    }
+    let audio = part
+        .get("input_audio")
+        .or_else(|| part.get("audio"))
+        .filter(|v| v.is_object())?;
+    let data = audio.get("data").and_then(Value::as_str)?;
+    if data.is_empty() {
+        return None;
+    }
+    let format = audio
+        .get("format")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("wav")
+        .to_ascii_lowercase();
+    let mime = if format == "mp3" {
+        "audio/mpeg".to_string()
+    } else {
+        format!("audio/{format}")
+    };
+    Some(json!({"inlineData": {"mimeType": mime, "data": strip_data_uri(data)}}))
+}
+
+/// `audio_url` part -> Gemini inlineData. Only data URIs are inlineable.
+pub fn audio_url_part_to_gemini(part: &Value) -> Option<Value> {
+    if part.get("type").and_then(Value::as_str) != Some("audio_url") {
+        return None;
+    }
+    let url = part
+        .get("audio_url")
+        .and_then(|a| a.get("url").or_else(|| a.as_str().map(|_| a)))
+        .and_then(Value::as_str)?;
+    let rest = url.strip_prefix("data:")?;
+    let sep = rest.find(";base64,")?;
+    let mime = &rest[..sep];
+    let mime = if mime.contains('/') {
+        mime
+    } else {
+        "audio/wav"
+    };
+    Some(json!({"inlineData": {"mimeType": mime, "data": &rest[sep + ";base64,".len()..]}}))
+}
+
+/// Gemini-native record (`inline_data`/`inlineData` on a non-part carrier) ->
+/// Gemini part. Last-resort passthrough in the request fallback chain.
+pub fn gemini_inline_passthrough(part: &Value) -> Option<Value> {
+    let inline = part
+        .get("inline_data")
+        .or_else(|| part.get("inlineData"))
+        .filter(|v| !v.is_null())?;
+    let data = inline.get("data").and_then(Value::as_str)?;
+    let mime = inline
+        .get("mime_type")
+        .or_else(|| inline.get("mimeType"))
+        .and_then(Value::as_str)
+        .unwrap_or("application/pdf");
+    Some(json!({"inlineData": {"mimeType": mime, "data": strip_data_uri(data)}}))
+}
+
+/// Claude `{source: {type:"base64", media_type, data}}` -> Gemini inlineData.
+pub fn claude_source_to_inline(part: &Value) -> Option<Value> {
+    let src = part.get("source")?;
+    if src.get("type").and_then(Value::as_str) != Some("base64") {
+        return None;
+    }
+    let data = src.get("data").and_then(Value::as_str)?;
+    let mime = src
+        .get("media_type")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream");
+    Some(json!({"inlineData": {"mimeType": mime, "data": strip_data_uri(data)}}))
+}
+
+/// Raw base64 data string carrier -> Gemini inlineData under `mime`.
+pub fn raw_data_string_to_inline(part: &Value, mime: &str) -> Option<Value> {
+    let data = part.get("data").and_then(Value::as_str)?;
+    if data.is_empty() {
+        return None;
+    }
+    Some(json!({"inlineData": {"mimeType": mime, "data": strip_data_uri(data)}}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

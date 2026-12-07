@@ -102,7 +102,9 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
             match role {
                 "system" | "developer" => {
-                    system_text.push(crate::translate::openai_claude::flatten_content(&msg["content"]));
+                    system_text.push(crate::translate::openai_claude::flatten_content(
+                        &msg["content"],
+                    ));
                 }
                 "assistant" => {
                     let mut parts: Vec<Value> = Vec::new();
@@ -162,7 +164,35 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
                                             parts.push(part);
                                         }
                                     }
-                                    _ => {}
+                                    // video/audio are first-class Gemini inlineData;
+                                    // without these arms they were silently dropped.
+                                    "video_url" | "input_video" => {
+                                        if let Some(part) = crate::translate::helpers::video_part_to_gemini(p) {
+                                            parts.push(part);
+                                        }
+                                    }
+                                    "input_audio" | "audio" => {
+                                        if let Some(part) = crate::translate::helpers::audio_part_to_gemini(p) {
+                                            parts.push(part);
+                                        }
+                                    }
+                                    "audio_url" => {
+                                        if let Some(part) = crate::translate::helpers::audio_url_part_to_gemini(p) {
+                                            parts.push(part);
+                                        }
+                                    }
+                                    // Parity with convertOpenAIContentToParts: unknown
+                                    // carriers still get one chance — Gemini-native
+                                    // inline_data, a Claude base64 source, or a raw
+                                    // data string — instead of being dropped.
+                                    _ => {
+                                        if let Some(part) = crate::translate::helpers::gemini_inline_passthrough(p)
+                                            .or_else(|| crate::translate::helpers::claude_source_to_inline(p))
+                                            .or_else(|| crate::translate::helpers::raw_data_string_to_inline(p, "application/pdf"))
+                                        {
+                                            parts.push(part);
+                                        }
+                                    }
                                 }
                             }
                             contents.push(json!({"role": "user", "parts": parts}));
@@ -286,11 +316,17 @@ pub fn gemini_response_to_openai(g: &Value, model: &str) -> Value {
         .unwrap_or(json!({}));
     let mut text = String::new();
     let mut tool_calls: Vec<Value> = Vec::new();
+    let mut media_parts: Vec<Value> = Vec::new();
     let mut tc_idx = 0usize;
     if let Some(parts) = cand.pointer("/content/parts").and_then(|p| p.as_array()) {
         for p in parts {
             if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
                 text.push_str(t);
+            }
+            // inlineData/fileData were dropped on the way back; media that the
+            // model emitted must survive the response lane too.
+            if let Some(media) = crate::translate::helpers::gemini_media_to_open_ai(p) {
+                media_parts.push(media);
             }
             if let Some(fc) = p.get("functionCall") {
                 tc_idx += 1;
@@ -306,8 +342,20 @@ pub fn gemini_response_to_openai(g: &Value, model: &str) -> Value {
         }
     }
     let mut message = json!({"role": "assistant"});
-    if !text.is_empty() {
-        message["content"] = Value::String(text);
+    if media_parts.is_empty() {
+        // No media: keep the legacy plain-string content exactly as before.
+        if !text.is_empty() {
+            message["content"] = Value::String(text);
+        }
+    } else {
+        // Mixed/media-only content must become an OpenAI content array;
+        // text before the media blocks preserves the source ordering.
+        let mut blocks: Vec<Value> = Vec::new();
+        if !text.is_empty() {
+            blocks.push(json!({"type": "text", "text": text}));
+        }
+        blocks.extend(media_parts);
+        message["content"] = Value::Array(blocks);
     }
     if !tool_calls.is_empty() {
         message["tool_calls"] = Value::Array(tool_calls);
@@ -568,6 +616,63 @@ mod tests {
         assert_eq!(parts[1]["inlineData"]["mimeType"], "image/jpeg");
         assert_eq!(parts[1]["inlineData"]["data"], "SEk=");
         assert_eq!(parts[2]["fileData"]["fileUri"], "https://cdn.example/i.png");
+    }
+
+    #[test]
+    fn video_and_audio_parts_reach_gemini_instead_of_dropping() {
+        let g = openai_request_to_gemini(&json!({
+            "model": "gemini-2.5-flash",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "watch"},
+                {"type": "video_url", "video_url": {"url": "https://cdn.example/clip.mp4"}},
+                {"type": "input_audio", "input_audio": {"data": "AUQ=", "format": "mp3"}},
+                {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,V0FY"}}
+            ]}]
+        }));
+        let parts = g["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 4, "no media part may be dropped: {parts:?}");
+        assert_eq!(
+            parts[1]["fileData"]["fileUri"],
+            "https://cdn.example/clip.mp4"
+        );
+        assert_eq!(parts[1]["fileData"]["mimeType"], "video/mp4");
+        assert_eq!(parts[2]["inlineData"]["mimeType"], "audio/mpeg");
+        assert_eq!(parts[2]["inlineData"]["data"], "AUQ=");
+        assert_eq!(parts[3]["inlineData"]["mimeType"], "audio/wav");
+        assert_eq!(parts[3]["inlineData"]["data"], "V0FY");
+    }
+
+    #[test]
+    fn unknown_carrier_falls_back_to_claude_source_or_inline_data() {
+        let g = openai_request_to_gemini(&json!({
+            "model": "gemini-2.5-pro",
+            "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
+                {"type": "weird", "inline_data": {"mime_type": "image/png", "data": "data:image/png;base64,UE5H"}}
+            ]}]
+        }));
+        let parts = g["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2, "fallback chain lost a part: {parts:?}");
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "application/pdf");
+        assert_eq!(parts[0]["inlineData"]["data"], "JVBERi0=");
+        assert_eq!(parts[1]["inlineData"]["data"], "UE5H");
+    }
+
+    #[test]
+    fn gemini_inline_parts_translate_back_to_openai_media() {
+        let g = json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"text": "made this"},
+                {"inlineData": {"mimeType": "image/png", "data": "UE5H"}}
+            ]}, "finishReason": "STOP"}]
+        });
+        let o = gemini_response_to_openai(&g, "gemini-2.5-flash");
+        let content = o["choices"][0]["message"]["content"].as_array().unwrap();
+        let media = content
+            .iter()
+            .find(|p| p["type"] == "image_url")
+            .expect("image part");
+        assert_eq!(media["image_url"]["url"], "data:image/png;base64,UE5H");
     }
 
     #[test]
