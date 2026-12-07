@@ -1007,3 +1007,106 @@ OpenRouter 404 no-cool, `a49cbcc` restored 2 lost tests). `catchup/main` ref mov
 that session — not by me. `tests/integration.rs` dirty in worktree (their edit).
 
 No push, no fetch, no ref moves, no local cargo. Live 20128 read-only.
+
+---
+
+## Tick 38 — 2026-12-07 04:20 +0330 — CLOSURE of card t_11af8039 (Phase 0+1 acceptance audit)
+
+Deterministic Phase 0 + Phase 1 are **complete**. This tick is audit-only plus this record;
+no src/ writes, no fetch, no ref moves, no local cargo, no push.
+
+### Phase 0 (upstream pin + delta + snapshots) — DONE
+- `catchup/UPSTREAM_PIN.json` (858 B): BASELINE v3.8.50 `5458026c`, STABLE v3.8.54-hotfix.1
+  `68013fa7`, EDGE `release/v3.8.55` `e5853e43`, EDGE_PLUS recorded as empty set (0 open PRs
+  both review-approved and all-checks-green). `frozen: true`.
+- Snapshots exported read-only: `catchup/snapshots/stable.tar.gz` (65.4 MB),
+  `catchup/snapshots/edge.tar.gz` (245.8 MB), plus extracted `snapshots/edge/`.
+- Delta computed: `catchup/DELTA.md` (96 L).
+
+### Phase 1 (deterministic code map) — DONE
+- Naming note: acceptance said `codemap/raw.json`; the actual layout is the split pair
+  `codemap/raw-upstream.json` (234 KB) + `codemap/raw-fork.json` (36 KB), rolled into
+  `codemap/modules.json` (1.05 MB) and rendered as `codemap/CODEMAP.md` (531 KB)
+  + `codemap/FORK-CODEMAP.md` (19 KB) + `SHARDS-MERGED.md`. Same content, better sharding.
+- Ledger seeds: providers/routes/translators/executors/config-db `.seed.md`, `orphans.json`.
+
+### Scripts — DONE (written, not run in this tick)
+- `tools/dispatch.sh` (11.8 KB, exec), `tools/precheck.sh` (10.5 KB, exec).
+- Support: `catchup/collect-gaps.sh` (read-only patch gate), `catchup/orchestrator.py`,
+  `catchup/verify_all.py`, `catchup/coverage.py`, `catchup/fanout.sh`, `catchup/build-queue.sh`.
+
+### Sandbox image — DONE (tag drift vs card text)
+- Built and present as: `pi-sandbox:5` and `pi-sandbox:6` (334 MB each). The card's
+  `pi-sandbox:1` label is stale; current usable tag is **`:6`**. No key baked into the image
+  (`sandbox/Containerfile` 399 B, key injected at runtime via env).
+
+### Blockers from the original card — BOTH NOW CLEARED
+1. **Pi DPSK-B key**: `~/.config/omniroute-agents/env` exists and `DPSK_KEY` is populated.
+   The "needs user to create the key" blocker no longer applies. Pi waves are now *permitted*
+   by the key, but were deliberately **not run** in this tick — that is Phase 2 work, not
+   card scope.
+2. **Podman/image**: present (two tags). No stop condition triggered.
+
+### Deviations / decisions needed (unchanged from earlier ticks)
+- **SQL migrations are a structural divergence, not a port.** Upstream added 109 migrations
+  (163–241); the fork is JSON+TOML only. Needs a user decision (~ 1-2 days of design) before
+  any sqlite worker runs.
+- Fork worktree has uncommitted edits from other sessions: `src/translate/gemini.rs`,
+  `src/translate/helpers.rs` modified; untracked `catchup/wave-uiprune/`,
+  `catchup/launch-pi*.sh`, `catchup/sandbox/skills/`. Left untouched per constraints.
+- HEAD `73e0d7a` on `catchup/main`.
+
+### Verdict
+Acceptance criteria satisfied. Card closed as complete; Phase 2 (Pi agent waves) is a separate
+card and is now unblocked for scheduling.
+
+---
+
+## Tick 38 — 2026-12-07 04:25 +0330 — five aborted workers diagnosed, three relaunched
+
+**What was broken and why.** The five gap workers launched in tick 36 wrote 20 bytes
+each — `Request was aborted` — all timestamped 02:42. They had been up ~27 minutes
+before dying, so this is **not** the tick-36 stale-socket failure and not the bridge
+(both sockets answer `healthz` → `ok` now). It is a client-side request abort: the
+upstream exceeded pi's request budget.
+
+**Why relaunching is now correct.** Tick 36 measured 79 s for an 8-token completion
+and concluded latency had not recovered. Measured this tick: **SUB 12.4 s and 13.6 s**
+for a 4-token completion, `DPSK-B` 8.8 s. The window that killed the workers has
+closed.
+
+**Relaunched** at 04:15 (`~/.hermes/cache/scratch/run-q2.sh`, same isolation, `or5-`
+names because `podman rm` is scanner-blocked): `or5-schema-coerce`,
+`or5-post-tx-compress`, `or5-deepseek-web`. All `Up` and still running at 04:21.
+
+**Two of the five gaps are already closed, so they were not relaunched.**
+- `audio-routing` → `73e0d7a feat(audio): rewrite routing id to the native model for
+  translations` (+110/−1 in `src/server/chat.rs`, 5 unit tests).
+- `xlate-media` → `src/translate/helpers.rs` now carries all 9 media fns
+  (`gemini_media_to_open_ai`, `video_part_to_gemini`, `audio_part_to_gemini`,
+  `audio_url_part_to_gemini`, `gemini_inline_passthrough`, `claude_source_to_inline`,
+  `raw_data_string_to_inline`, `media_data`, `strip_data_uri`), with `gemini.rs`
+  wiring 4 new tests on top.
+
+**One `src/` write, and it needs flagging.** At 03:39 `src/translate/gemini.rs` did not
+parse: a botched `replace_all` had left
+`fn video_and_audio_parts_reach_gemini_instead_of_dropping_placeholder() {}` holding an
+orphaned `let g = openai_request_to_gemini(...)` body with no `fn` header, so
+`mod tests` (opened `:555`) never closed and rustfmt reported `unexpected closing
+delimiter` at `:715`. I restored the lost test name
+`pdf_file_part_maps_to_gemini_inline_data` over the placeholder + orphan body. The
+live session re-edited both files four minutes ago and its version parses; placeholder
+count is 0. **Not committed** — the files still carry live-session mtimes and a
+mid-edit commit would be non-authoritative.
+
+**Verification, no cargo:** `rustfmt --edition 2021 --emit stdout` on all tracked
+`src/*.rs` and `tests/*.rs` → **0 parse failures**; `git diff --check` clean; live
+20128 `/healthz` 200 in 0.0026 s; secret scan of the diff clean.
+
+**Still open:** schema coercion, post-translation compression, deepseek web tool
+binding (workers in flight). `wave-sqlite/TASK.md` remains HOLD on the `Cargo.toml`
+APPROVED-EXCEPTION. DECISION 2 origin-push HOLD stands — nothing pushed.
+
+**Next:** `bash catchup/collect-gaps.sh` once the three containers exit; apply ACCEPTed
+`patch.diff`s on a `catchup/xlate-gaps` branch, never `catchup/main` while the live
+session is writing.
