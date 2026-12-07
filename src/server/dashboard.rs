@@ -17,8 +17,9 @@ const ICON_SVG: &str = include_str!("dashboard_assets/icon.svg");
 /// Self-hosted Material Symbols Outlined (parity: `@import "material-symbols/outlined.css"`)
 const MATERIAL_SYMBOLS_CSS: &str = include_str!("dashboard_assets/fonts/outlined.css");
 const MATERIAL_SYMBOLS_WOFF2: &[u8] = include_bytes!("dashboard_assets/fonts/material-symbols-outlined.woff2");
-static LOCALE_PACKS: [(&str, &str); 1] = [
+static LOCALE_PACKS: [(&str, &str); 2] = [
     ("en", include_str!("dashboard_assets/locales/en.json")),
+    ("zh-CN", include_str!("dashboard_assets/locales/zh-CN.json")),
 ];
 
 const LANGUAGES_JSON: &str = include_str!("dashboard_assets/languages.json");

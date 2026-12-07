@@ -1655,7 +1655,15 @@ async fn model_catalog_choices_lists_the_whole_catalogue_for_the_editor() {
     let dir = tempfile::tempdir().unwrap();
     unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str()); }
     unsafe { std::env::remove_var("OMNIROUTE_ADMIN_PASSWORD"); }
-    let state = Arc::new(AppState::build(test_config_for(dir.path(), &mock_base)));
+    let mut cfg = test_config_for(dir.path(), &mock_base);
+    // The picker must show more than the caller's own scope; that is only
+    // observable with a second model in the catalogue. Declare one on the
+    // third endpoint (the free lane used to supply the extra ids).
+    cfg.credentials
+        .get_mut("anthropic-compatible-zai")
+        .expect("zai credential in the test fixture")
+        .model_list = vec!["claude-mock".into()];
+    let state = Arc::new(AppState::build(cfg));
     // A restricted key that may see exactly one model, used as the editor.
     let narrow = state.api_keys.create(
         "narrow",
