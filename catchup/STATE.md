@@ -1670,9 +1670,11 @@ header, so `rustfmt --emit stdout` reported `unexpected closing delimiter` at
 `pdf_file_part_maps_to_gemini_inline_data` over the placeholder + orphan body
 (one-line patch). The live session then **re-edited both files at 04:18:33** and
 its own version now parses; placeholder count is **0** and both files are
-`rustfmt --emit stdout` clean. **Not committed** — both files still carry
-live-session mtimes, so committing mid-edit would publish a non-authoritative
-frame.
+`rustfmt --emit stdout` clean. **Not committed by me** — the live session landed the
+finished port itself as **`956f14a catchup(xlate-media): carry video/audio media
+parts both ways through the gemini translator`** at 04:25, so the repair is now in
+history under the right authorship. Post-commit re-check: all tracked `src/*.rs` and
+`tests/*.rs` still parse clean (0 failures).
 
 ### Verification (no cargo, per standing rule)
 
