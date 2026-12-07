@@ -294,17 +294,53 @@ let HOME_TIMER = null;
 function stopHomePolling() {
   if (HOME_TIMER) { clearInterval(HOME_TIMER); HOME_TIMER = null; }
 }
-function navItemFor(pageId) {
-  for (const sec of NAV) for (const it of sec.items) if (it.p === pageId) return it;
-  return null;
+function navItemFor(pageId, preferId) {
+  // Several sidebar entries can share one page (three 'logs' items: traffic
+  // inspector, activity, logs). Prefer the entry whose own id matches the hash
+  // that was navigated to, so the title/sub match what the user clicked.
+  let firstMatch = null;
+  for (const sec of NAV) {
+    for (const it of sec.items) {
+      if (it.p !== pageId) continue;
+      if (preferId && it.id === preferId) return it;
+      if (!firstMatch) firstMatch = it;
+    }
+  }
+  return firstMatch;
 }
-function setPage(id) {
+// ── page URL sync ────────────────────────────────────────────────────────
+// Pages are client-side views of one document, so the URL must carry the
+// current page or a refresh/deep-link always boots to 'home'. Log pages and
+// the like are reached by opening the sidebar link, so the hash is the
+// natural target: /dashboard#logs, /dashboard#traffic-inspector.
+function pageFromHash() {
+  const h = decodeURIComponent((location.hash || '').replace(/^#/, '')).trim();
+  if (!h) return null;
+  // Accept either the section id or the page id ('#traffic-inspector' -> 'logs').
+  for (const sec of NAV) {
+    for (const it of sec.items) {
+      if (it.id === h || it.p === h) return it.p;
+    }
+  }
+  return PAGES[h] ? h : null;
+}
+function syncHash(id) {
+  const want = '#' + id;
+  if (location.hash !== want) {
+    history.replaceState(history.state, '', want); // replace, not push: no history bloat
+  }
+}
+
+function setPage(id, { sync = true } = {}) {
   const p = PAGES[id];
   if (!p) return;
   stopHomePolling();
   CURRENT_PAGE = id;
+  // Sync the hash first so the nav-item lookup below matches the entry the
+  // user actually came to (several items share a page, e.g. three 'logs').
+  if (sync) syncHash(id);
   document.body.classList.remove('page-wide');
-  const it = navItemFor(id);
+  const it = navItemFor(id, decodeURIComponent((location.hash || '').replace(/^#/, '')));
   $('page-title').textContent = it ? label(it.k, it.label) : p.title;
   $('page-sub').textContent = it ? (subLabel(it.k, it.sub) || it.sub || '') : '';
   $('page-icon').textContent = (it && it.icon) || 'widgets';
@@ -324,6 +360,7 @@ function setPage(id) {
     el.addEventListener('click', () => setPage(el.dataset.goto));
   });
   if (p.after) p.after();
+  if (sync) syncHash(id);
   window.scrollTo(0, 0);
 }
 
@@ -3544,14 +3581,23 @@ PAGES.settings = {
     ].map(([k, val]) => `<tr><td>${esc(k)}</td><td>${esc(val ?? '-')}</td></tr>`).join('');
 
     const num = (id) => { const n = parseInt($(id).value, 10); return Number.isFinite(n) ? n : undefined; };
+    // Read the raw input strings once so the patch can omit untouched fields
+    // instead of sending empty strings / nulls that the server rejects with 400.
+    const defaultStrategy = $('st-strategy').value.trim();
+    const stickyEl = $('st-sticky').value.trim();
+    const sizeEl = $('st-pagesize').value.trim();
+    const maxAgeEl = $('st-age').value.trim();
+    const entriesEl = $('st-entries').value.trim();
     $('st-save').addEventListener('click', async () => {
+      // provider_defaults are all required numerics: an empty input must not
+      // be sent as null into a non-Option u64 (serde rejects that with 400).
+      // Only send the group when every timeout field has a value.
+      const req = num('st-req'), con = num('st-con'), idle = num('st-idle'), hb = num('st-hb');
+      const timeoutGroupOk = [req, con, idle, hb].every((n) => n !== undefined);
       const body = {
-        provider_defaults: {
-          request_timeout_ms: num('st-req'),
-          connect_timeout_ms: num('st-con'),
-          stream_idle_timeout_ms: num('st-idle'),
-          heartbeat_ms: num('st-hb'),
-        },
+        ...(timeoutGroupOk
+          ? { provider_defaults: { request_timeout_ms: req, connect_timeout_ms: con, stream_idle_timeout_ms: idle, heartbeat_ms: hb } }
+          : {}),
         prompt_cache: {
           strip_historical_reasoning: $('st-strip').checked,
           preserve_system_prompt: $('st-preserve').checked,
@@ -3561,17 +3607,29 @@ PAGES.settings = {
         proxy_defaults: {
           default_strategy: $('st-strategy').value.trim(),
           sticky_session_window_seconds: num('st-sticky') ?? 0,
+          // Omit empty values rather than sending them: an empty string for
+          // default_strategy or null for a u32 makes the server reject the
+          // whole PATCH with 400 (validate() rejects "" as an unknown
+          // strategy, and serde rejects null into a non-Option u32). Fields
+          // the user did not touch must stay untouched.
+          ...(defaultStrategy ? { default_strategy: defaultStrategy } : {}),
+          ...(stickyEl !== '' ? { sticky_session_window_seconds: Number(stickyEl) } : {}),
           // omit when untouched so the masked placeholder never overwrites the
           // stored credential; send null on an explicit clear.
           ...($('st-egress').value.trim() === egressLoaded
             ? {}
             : { egress_proxy_url: $('st-egress').value.trim() || null }),
         },
-        log_retention: { max_age_days: num('st-age'), max_entries: num('st-entries') },
+        // log_retention needs both fields: its bounds are 1..365 days and
+        // 100..1,000,000 entries, and a half-filled pair would 400 on the
+        // missing side. Omit the group entirely until both are set.
+        ...(maxAgeEl !== '' && entriesEl !== ''
+          ? { log_retention: { max_age_days: Number(maxAgeEl), max_entries: Number(entriesEl) } }
+          : {}),
         ui: {
           theme: $('st-theme').value,
           locale: $('st-locale').value,
-          log_page_size: num('st-pagesize'),
+          ...(sizeEl !== '' ? { log_page_size: Number(sizeEl) } : {}),
           show_token_breakdown: $('st-tokens').checked,
         },
       };
@@ -4669,13 +4727,24 @@ async function bootAuth() {
     }
     return 'en';
   };
+  const target = pageFromHash() || 'home';
+  // Resolve the page before the language re-render: setLang() ends by calling
+  // setPage(CURRENT_PAGE || 'home'), which would otherwise force a boot to 'home'
+  // and overwrite the deep-linked hash. Seed CURRENT_PAGE so the re-render keeps it.
+  CURRENT_PAGE = target;
   await setLang(detectLocale());
   const first = $('sidebar-nav').querySelector('a[data-page]');
   if (first) first.classList.add('active');
   const authed = await bootAuth();
   pollHealth();
   setInterval(pollHealth, 5000);
-  if (authed) setPage('home');
+  if (authed) setPage(CURRENT_PAGE);
+  // Back/forward and manual hash edits re-resolve the page. Use replaceState
+  // inside setPage so navigation never pollutes history with one entry per click.
+  window.addEventListener('hashchange', () => {
+    const target = pageFromHash();
+    if (target) setPage(target);
+  });
   try { const h = await api('/api/health'); $('sidebar-ver').textContent = 'v' + (h.version || '?'); } catch {}
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/dashboard/sw.js').catch(() => {});
 })();
