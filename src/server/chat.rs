@@ -204,6 +204,34 @@ fn extract_multipart_model(body: &[u8]) -> Option<String> {
     }
 }
 
+/// Replace the value of one multipart field in place, leaving every other byte
+/// (including the file part and the boundary) untouched.
+///
+/// Returns `None` when the field is absent or the framing is not the
+/// `name="x"` / CRLF-CRLF / value / CRLF shape this scan understands, so the
+/// caller can fall back to relaying the original body rather than risk
+/// corrupting it.
+fn rewrite_multipart_field(body: &[u8], field: &str, new_value: &str) -> Option<Vec<u8>> {
+    let marker = format!("name=\"{field}\"");
+    let idx = body
+        .windows(marker.len())
+        .position(|w| w == marker.as_bytes())?;
+    let sep_rel = body[idx..].windows(4).position(|w| w == b"\r\n\r\n")?;
+    let val_start = idx + sep_rel + 4;
+    let val_len = body[val_start..].windows(2).position(|w| w == b"\r\n")?;
+    let mut out = Vec::with_capacity(body.len() + new_value.len());
+    out.extend_from_slice(&body[..val_start]);
+    out.extend_from_slice(new_value.as_bytes());
+    out.extend_from_slice(&body[val_start + val_len..]);
+    Some(out)
+}
+
+/// Whether a multipart body carries a part with this field name.
+fn multipart_has_field(body: &[u8], field: &str) -> bool {
+    let marker = format!("name=\"{field}\"");
+    body.windows(marker.len()).any(|w| w == marker.as_bytes())
+}
+
 fn auth_headers_for(
     state: &AppState,
     entry: &RegistryEntry,
@@ -405,7 +433,7 @@ async fn passthrough_raw(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
-    let (provider, _) = match resolve_passthrough_provider(&state, &headers, &bytes) {
+    let (provider, model) = match resolve_passthrough_provider(&state, &headers, &bytes) {
         Ok(v) => v,
         Err(e) => return e.into(),
     };
@@ -420,6 +448,27 @@ async fn passthrough_raw(
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    // `/audio/translations` is the one raw route that cannot relay the body
+    // verbatim: the client sends a routing id (`openai/whisper-1`) but Whisper
+    // only accepts the native name (`whisper-1`). Parity with
+    // open-sse/handlers/audioTranslation.ts, which rebuilds the form with
+    // `model: modelId` instead of forwarding the request through.
+    let bytes = if sub == "audio/translations" {
+        let Some(model) = model.as_deref() else {
+            return crate::errors::ApiError::new(400, "model is required").into();
+        };
+        if !multipart_has_field(&bytes, "file") {
+            return crate::errors::ApiError::new(400, "file is required").into();
+        }
+        let native = crate::model::parse_model(model).model;
+        match rewrite_multipart_field(&bytes, "model", &native) {
+            Some(rewritten) => Bytes::from(rewritten),
+            // Framing we do not understand: relay unchanged rather than corrupt.
+            None => bytes,
+        }
+    } else {
+        bytes
+    };
     forward_single_provider(state, provider, sub, bytes, ct, method).await
 }
 
@@ -634,5 +683,65 @@ async fn forward_single_provider_owned(
                 .unwrap()
         }
         Err(e) => ApiError::new(502, format!("network error: {e}")).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{multipart_has_field, rewrite_multipart_field};
+
+    /// A realistic Whisper translation form: routing id + file part.
+    fn form(model: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n");
+        b.extend_from_slice(model.as_bytes());
+        b.extend_from_slice(
+            b"\r\n--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp3\"\r\n\
+              Content-Type: audio/mpeg\r\n\r\n\x00\x01\x02\r\n--X--\r\n",
+        );
+        b
+    }
+
+    #[test]
+    fn rewrites_routing_id_to_native_model() {
+        let out = rewrite_multipart_field(&form("openai/whisper-1"), "model", "whisper-1")
+            .expect("field present");
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("name=\"model\"\r\n\r\nwhisper-1\r\n"), "{s}");
+        assert!(!s.contains("openai/whisper-1"), "{s}");
+    }
+
+    #[test]
+    fn leaves_file_part_byte_identical() {
+        let original = form("openai/whisper-1");
+        let out = rewrite_multipart_field(&original, "model", "whisper-1").unwrap();
+        // The audio payload and its terminator must survive untouched.
+        assert!(out.windows(12).any(|w| w == b"\x00\x01\x02\r\n--X--\r\n"));
+        assert_eq!(
+            original.len() - "openai/whisper-1".len() + "whisper-1".len(),
+            out.len()
+        );
+    }
+
+    #[test]
+    fn absent_field_returns_none() {
+        assert!(rewrite_multipart_field(b"--X\r\n\r\nhi\r\n--X--\r\n", "model", "x").is_none());
+        assert!(rewrite_multipart_field(&form("whisper-1"), "prompt", "x").is_none());
+    }
+
+    #[test]
+    fn malformed_framing_does_not_corrupt() {
+        // A part header with no CRLF-CRLF separator: rewriting must bail out.
+        let body = b"--X\r\nContent-Disposition: form-data; name=\"model\"";
+        assert!(rewrite_multipart_field(body, "model", "whisper-1").is_none());
+    }
+
+    #[test]
+    fn detects_required_parts() {
+        let body = form("openai/whisper-1");
+        assert!(multipart_has_field(&body, "model"));
+        assert!(multipart_has_field(&body, "file"));
+        assert!(!multipart_has_field(&body, "language"));
+        assert!(!multipart_has_field(b"--X--\r\n", "file"));
     }
 }
