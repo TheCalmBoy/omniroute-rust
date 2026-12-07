@@ -273,6 +273,7 @@ pub fn responses_request_to_chat_for(body: &Value, plain_string_content: bool) -
                                     .collect();
                                 if mapped.len() == 1
                                     && mapped[0]["type"] == "text"
+                                    && mapped[0]["text"].is_string()
                                     && plain_string_content
                                 {
                                     mapped[0]["text"].clone()
