@@ -1948,3 +1948,14 @@ The tick-41 check used the wrong path. The module is **`src/translate/schema_gua
 No `src/` edit, no `Cargo.toml`/`Cargo.lock` edit, no local cargo, no push, no fetch. `catchup/main` is at `59e991e` == `origin/catchup/main`. No credentials in any file. Live 20128 untouched (read-only `/healthz` not re-probed this tick — nothing was served or changed).
 
 **Next action:** dispatch `wave-combos` (no gate, no `Cargo.toml`) with the three corrections above appended to its body. It is the only ledger item still open with an owner. `wave-sqlite` remains HOLD on the sqlx APPROVED-EXCEPTION review.
+
+**Tick 41 addendum — the queued append is committed, pushed, and CI-green.**
+- `catchup/STATE.md` +177 lines (this block) and `catchup/REPORT.md` +1 line, committed as **`f2761ab`** `docs(catchup): record tick 41 …` (TheCalmBoy; Co-Authored-By line present). Pushed to origin: `f2761ab2` == `refs/heads/catchup/main`.
+- **CI verdict on the doc commit: `success`** (2026-12-07T15:42:03Z, `f2761ab2`). A docs-only commit must stay green or the push rule stops being a habit; it is.
+- Tree after: only `tests/compression_baseline.rs` modified (19 lines, uncommitted, owned by the tick-40 work) + the deliberate untracked trees. The two doc files are clean.
+- Head count: 121 ahead of `origin/main` (`f2761ab`), `origin/catchup/main` tracking ref still stale at `7847a66` — do not quote it without a fetch; `git ls-remote` is the authoritative answer.
+
+**`wave-combos` dispatch text (for Hermes, not yet dispatched — needs a run slot):** the three corrections belong in the body, not the report:
+1. `cb-sort` (`:2094`) already exists with `manual`/`provider`/`name`; `:2819` is wired. §3.2 should read "add the `score` option or confirm 3-method scope" — the page is not missing a select.
+2. `cb-sort-label` is new markup (currently a bare `<span>` at `:2090`); acceptance #2 must permit exactly that one added id.
+3. §3.1's early-return warning is confirmed (`:2290` no combos, `:2302` filter-empty, rows `:2314`); the pager belongs in the `body()` markup next to `<div id="cb-rows">` at `:2101`, toggled on empty states. §3.3's `combos.*` keys are correct (411 existing keys) but the *existing* sort i18n lives under singular `combo.*` — flag it so a worker does not "repair" the wrong object.
