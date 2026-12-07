@@ -1,0 +1,514 @@
+//! Tool-schema sanitisation — parity with
+//! `open-sse/translator/helpers/schemaCoercion.ts` at EDGE `e5853e43`.
+//!
+//! Upstream runs `coerceToolSchemas()` then `sanitizeToolDescriptions()` on
+//! every translated body (`open-sse/translator/index.ts:830-833` and `:853-855`)
+//! before the request is serialised. Four behaviours carry the actual weight,
+//! because each one turns a whole-request 400 into a served request:
+//!
+//! 1. numeric schema constraints arrive as *strings* (`minItems: "1"`) from
+//!    IDE/SDK tool generators and are rejected by strict-mode upstreams;
+//! 2. `minContains`/`maxContains` arrive as strings the same way;
+//! 3. `pattern` values using lookaround or `\p{…}` are rejected outright by
+//!    the OpenAI/Codex Responses validator ("regex lookaround is not
+//!    supported");
+//! 4. `default` causes upstream models to eagerly inject fields the caller
+//!    meant to omit.
+//!
+//! `keepOpaqueObjectSchemasOpen` additionally keeps `{"type":"object"}` schemas
+//! legal by giving them an explicit open shape.
+//!
+//! Deliberately **not** ported: the singleton `anyOf`/`oneOf` collapse and the
+//! `required`-name repair some of the earlier gap drafts invented — neither
+//! exists upstream, and both can discard caller constraints.
+//!
+//! Pure functions only. No `AppState`, no logging, no I/O.
+
+use serde_json::{Map, Value};
+
+/// `schemaCoercion.ts:19-25` — integer-count fields that must stay inside
+/// JavaScript's safe-integer range when a string is coerced to a number.
+const SIZE_LIMIT_FIELDS: [&str; 6] = [
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "minProperties",
+    "maxProperties",
+];
+
+/// `schemaCoercion.ts:27-34`.
+const NUMERIC_FIELDS: [&str; 9] = [
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "multipleOf",
+];
+
+/// `schemaValueShapes.ts` — string counts under `contains`.
+const CONTAINS_COUNT_FIELDS: [&str; 2] = ["minContains", "maxContains"];
+
+/// `Number.MAX_SAFE_INTEGER`.
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// Object-map keywords whose *values* are themselves schemas.
+const OBJECT_MAP_FIELDS: [&str; 5] = [
+    "properties",
+    "patternProperties",
+    "definitions",
+    "$defs",
+    "dependentSchemas",
+];
+
+/// Single-slot keywords holding a schema.
+const SINGLE_SCHEMA_FIELDS: [&str; 12] = [
+    "items",
+    "contains",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "propertyNames",
+    "not",
+    "if",
+    "then",
+    "else",
+    "additionalItems",
+    "contentSchema",
+    "unevaluatedItems",
+];
+
+/// Array-of-schemas keywords.
+const SCHEMA_ARRAY_FIELDS: [&str; 4] = ["prefixItems", "anyOf", "oneOf", "allOf"];
+
+fn is_plain_object(value: &Value) -> bool {
+    value.is_object()
+}
+
+/// `coerceNumericString` — `"5"` → `5`, `"10.5"` → `10.5`, `"abc"` → unchanged.
+///
+/// Mirrors JavaScript `Number(trimmed)` for the forms a JSON Schema numeric
+/// keyword can plausibly carry (decimal with optional fraction/exponent). Hex
+/// and `Infinity` literals are intentionally not accepted: they are not schema
+/// values, and parsing them would rewrite caller data.
+fn coerce_numeric_string(field: &str, value: &Value) -> Value {
+    let Some(text) = value.as_str() else {
+        return value.clone();
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return value.clone();
+    }
+    if !is_decimal_number(trimmed) {
+        return value.clone();
+    }
+    let Ok(parsed) = trimmed.parse::<f64>() else {
+        return value.clone();
+    };
+    if !parsed.is_finite() {
+        return value.clone();
+    }
+    if SIZE_LIMIT_FIELDS.contains(&field) && parsed.abs() > MAX_SAFE_INTEGER {
+        return value.clone();
+    }
+    number_value(parsed)
+}
+
+/// `^[+-]?(digits[.digits?] | .digits)([eE][+-]?digits)?$`
+fn is_decimal_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut int_digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        int_digits += 1;
+    }
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            frac_digits += 1;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return false;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let mut exp_digits = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            exp_digits += 1;
+        }
+        if exp_digits == 0 {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+/// Build the narrowest JSON number for a parsed value: integral values stay
+/// integers so `json!` comparisons and upstream validators see `5`, not `5.0`.
+fn number_value(parsed: f64) -> Value {
+    if parsed.fract() == 0.0 && parsed.abs() <= MAX_SAFE_INTEGER {
+        Value::Number(serde_json::Number::from(parsed as i64))
+    } else {
+        serde_json::Number::from_f64(parsed).map_or(Value::Null, Value::Number)
+    }
+}
+
+/// `coerceContainsCount` — `" 0 "` → `0`, `"-1"`/`"1.5"`/`""` unchanged.
+fn coerce_contains_count(value: &Value) -> Value {
+    let Some(text) = value.as_str() else {
+        return value.clone();
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return value.clone();
+    }
+    match trimmed.parse::<u64>() {
+        Ok(count) if (count as f64) <= MAX_SAFE_INTEGER => Value::Number(count.into()),
+        _ => value.clone(),
+    }
+}
+
+/// `hasUnsupportedRegexSyntax` — lookaround, or an unescaped `\p{`/`\P{`.
+fn has_unsupported_regex_syntax(pattern: &str) -> bool {
+    has_lookaround(pattern) || has_unescaped_unicode_property(pattern)
+}
+
+/// `\(\?<?[=!]` — `(?=`, `(?!`, `(?<=`, `(?<!`.
+fn has_lookaround(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'(' && bytes[i + 1] == b'?' {
+            let mut j = i + 2;
+            if j < bytes.len() && bytes[j] == b'<' {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b'!') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `(?<!\\)(?:\\\\)*\\[pP]\{` — a `\p{…}` whose backslash is not itself
+/// escaped (an odd run of backslashes before it means it is escaped).
+fn has_unescaped_unicode_property(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        // Count the whole backslash run starting here.
+        let start = i;
+        while i < bytes.len() && bytes[i] == b'\\' {
+            i += 1;
+        }
+        let run = i - start;
+        // The final backslash of the run escapes the next byte only when the
+        // run length is odd; in that case the next byte is literal, not a
+        // unicode-property escape.
+        if run % 2 == 1 {
+            if i + 1 < bytes.len() && (bytes[i] == b'p' || bytes[i] == b'P') && bytes[i + 1] == b'{'
+            {
+                return true;
+            }
+            i += 1; // skip the escaped byte
+        }
+    }
+    false
+}
+
+/// `keepOpaqueObjectSchemasOpen` — an object schema with no declared
+/// properties gets `properties: {}` and `additionalProperties: true`, and an
+/// object schema with an empty `properties` map gets `additionalProperties:
+/// true`. An explicit `additionalProperties` is never overridden.
+fn keep_opaque_object_schemas_open(schema: &mut Map<String, Value>) {
+    if schema.contains_key("additionalProperties") {
+        return;
+    }
+    let is_object_schema = schema.get("type").and_then(Value::as_str) == Some("object")
+        || schema.get("properties").is_some_and(is_plain_object);
+    if !is_object_schema {
+        return;
+    }
+    let properties_state = schema.get("properties").map(|properties| match properties {
+        Value::Object(map) => Some(map.is_empty()),
+        _ => None,
+    });
+    match properties_state {
+        // No `properties` at all: declare an empty map and open the object.
+        None => {
+            schema.insert("properties".into(), Value::Object(Map::new()));
+            schema.insert("additionalProperties".into(), Value::Bool(true));
+        }
+        // `properties: {}` — nothing declared, so the object is opaque.
+        Some(Some(true)) => {
+            schema.insert("additionalProperties".into(), Value::Bool(true));
+        }
+        _ => {}
+    }
+}
+
+/// `coerceSchemaNumericFields` — recursive, copy-on-write.
+///
+/// Walks the JSON Schema shape once, stripping `default`, dropping
+/// unsupported regex syntax from `pattern`, coercing numeric constraints and
+/// contains counts, and finally opening opaque object schemas.
+pub fn coerce_schema_numeric_fields(schema: &Value) -> Value {
+    match schema {
+        Value::Array(entries) => {
+            Value::Array(entries.iter().map(coerce_schema_numeric_fields).collect())
+        }
+        Value::Object(object) => {
+            let mut result = object.clone();
+            result.remove("default");
+
+            if result
+                .get("pattern")
+                .and_then(Value::as_str)
+                .is_some_and(has_unsupported_regex_syntax)
+            {
+                result.remove("pattern");
+            }
+
+            for field in NUMERIC_FIELDS {
+                let coerced = result
+                    .get(field)
+                    .map(|value| coerce_numeric_string(field, value));
+                if let Some(coerced) = coerced {
+                    result.insert(field.into(), coerced);
+                }
+            }
+            for field in CONTAINS_COUNT_FIELDS {
+                let coerced = result.get(field).map(coerce_contains_count);
+                if let Some(coerced) = coerced {
+                    result.insert(field.into(), coerced);
+                }
+            }
+
+            for field in OBJECT_MAP_FIELDS {
+                let walked = match result.get(field) {
+                    Some(Value::Object(map)) => Some(
+                        map.iter()
+                            .map(|(key, value)| (key.clone(), coerce_schema_numeric_fields(value)))
+                            .collect::<Map<String, Value>>(),
+                    ),
+                    _ => None,
+                };
+                if let Some(walked) = walked {
+                    result.insert(field.into(), Value::Object(walked));
+                }
+            }
+            for field in SINGLE_SCHEMA_FIELDS {
+                // `additionalProperties`/`unevaluatedProperties` may be a
+                // boolean schema; only recurse into objects, like upstream.
+                let is_open_slot =
+                    matches!(field, "additionalProperties" | "unevaluatedProperties");
+                let recurse = match result.get(field) {
+                    Some(value) if is_open_slot => value.is_object(),
+                    Some(value) => value.is_object() || value.is_array(),
+                    None => false,
+                };
+                if recurse {
+                    let walked = result
+                        .get(field)
+                        .map(coerce_schema_numeric_fields)
+                        .unwrap_or(Value::Null);
+                    result.insert(field.into(), walked);
+                }
+            }
+            for field in SCHEMA_ARRAY_FIELDS {
+                let walked = match result.get(field) {
+                    Some(Value::Array(entries)) => Some(
+                        entries
+                            .iter()
+                            .map(coerce_schema_numeric_fields)
+                            .collect::<Vec<Value>>(),
+                    ),
+                    _ => None,
+                };
+                if let Some(walked) = walked {
+                    result.insert(field.into(), Value::Array(walked));
+                }
+            }
+
+            keep_opaque_object_schemas_open(&mut result);
+            Value::Object(result)
+        }
+        other => other.clone(),
+    }
+}
+
+/// `sanitizeDescriptionValue` — `null` → `""`, non-string → string form.
+fn sanitize_description_value(value: &Value) -> Option<Value> {
+    match value {
+        Value::Null => Some(Value::String(String::new())),
+        Value::String(text) => Some(Value::String(text.clone())),
+        Value::Bool(flag) => Some(Value::String(flag.to_string())),
+        Value::Number(number) => Some(Value::String(number.to_string())),
+        _ => None,
+    }
+}
+
+fn apply_description_sanitizer(target: &mut Map<String, Value>) {
+    if let Some(description) = target.get("description") {
+        if let Some(clean) = sanitize_description_value(description) {
+            target.insert("description".into(), clean);
+        }
+    }
+}
+
+/// `sanitizeToolDescription` — one tool, either wire shape.
+pub fn sanitize_tool_description(tool: &Value) -> Value {
+    let Some(map) = tool.as_object() else {
+        return tool.clone();
+    };
+    let mut result = map.clone();
+    if let Some(Value::Object(function)) = result.get("function") {
+        if function.contains_key("description") {
+            let mut next = function.clone();
+            apply_description_sanitizer(&mut next);
+            result.insert("function".into(), Value::Object(next));
+        }
+    } else {
+        apply_description_sanitizer(&mut result);
+    }
+    if let Some(Value::Array(declarations)) = result.get("functionDeclarations") {
+        let cleaned: Vec<Value> = declarations
+            .iter()
+            .map(|declaration| {
+                let Some(decl_map) = declaration.as_object() else {
+                    return declaration.clone();
+                };
+                let mut next = decl_map.clone();
+                apply_description_sanitizer(&mut next);
+                Value::Object(next)
+            })
+            .collect();
+        result.insert("functionDeclarations".into(), Value::Array(cleaned));
+    }
+    Value::Object(result)
+}
+
+/// `coerceToolSchemas` — applies schema coercion to whichever tool shape the
+/// body carries: Chat Completions (`function.parameters`), Responses
+/// (`parameters` / `input_schema` flat), and Gemini
+/// (`functionDeclarations[].parameters`).
+pub fn coerce_tool_schemas(tools: &Value) -> Value {
+    let Some(entries) = tools.as_array() else {
+        return tools.clone();
+    };
+    let coerced: Vec<Value> = entries
+        .iter()
+        .map(|tool| {
+            let Some(map) = tool.as_object() else {
+                return tool.clone();
+            };
+            let mut result = map.clone();
+
+            // Chat Completions: schema lives under `function.parameters`.
+            let nested_params = match result.get("function") {
+                Some(Value::Object(function)) => function
+                    .get("parameters")
+                    .map(coerce_schema_numeric_fields)
+                    .map(|parameters| (function.clone(), parameters)),
+                _ => None,
+            };
+            if let Some((function, parameters)) = nested_params {
+                let mut next = function;
+                next.insert("parameters".into(), parameters);
+                result.insert("function".into(), Value::Object(next));
+            }
+            // Claude: `input_schema` sits at the tool's top level.
+            let input_schema = result.get("input_schema").map(coerce_schema_numeric_fields);
+            if let Some(input_schema) = input_schema {
+                result.insert("input_schema".into(), input_schema);
+            }
+            // Responses: a flat `parameters` key, but never when the tool is in
+            // the nested `function` shape (that case was handled above).
+            let nested_function = result.get("function").is_some_and(Value::is_object);
+            if !nested_function {
+                let flat_parameters = result.get("parameters").map(coerce_schema_numeric_fields);
+                if let Some(flat_parameters) = flat_parameters {
+                    result.insert("parameters".into(), flat_parameters);
+                }
+            }
+            // Gemini: declarations nest one level deeper.
+            let declarations = match result.get("functionDeclarations") {
+                Some(Value::Array(declarations)) => Some(
+                    declarations
+                        .iter()
+                        .map(|declaration| {
+                            let Some(decl_map) = declaration.as_object() else {
+                                return declaration.clone();
+                            };
+                            let mut next = decl_map.clone();
+                            let parameters =
+                                decl_map.get("parameters").map(coerce_schema_numeric_fields);
+                            if let Some(parameters) = parameters {
+                                next.insert("parameters".into(), parameters);
+                            }
+                            Value::Object(next)
+                        })
+                        .collect::<Vec<Value>>(),
+                ),
+                _ => None,
+            };
+            if let Some(declarations) = declarations {
+                result.insert("functionDeclarations".into(), Value::Array(declarations));
+            }
+            Value::Object(result)
+        })
+        .collect();
+    Value::Array(coerced)
+}
+
+/// Whole-body pass: `coerceToolSchemas` + `sanitizeToolDescriptions`, in the
+/// upstream order.
+///
+/// Returns the body unchanged when it carries no `tools` array, or when the
+/// pass would not change anything — only the `tools` array is ever cloned, so a
+/// request with clean schemas pays one array clone, not a body clone.
+pub fn normalize_request_tool_schemas(body: &Value) -> Value {
+    let mut result = body.clone();
+    normalize_request_tool_schemas_in_place(&mut result);
+    result
+}
+
+/// In-place form of [`normalize_request_tool_schemas`]. Returns `true` when the
+/// body's `tools` were rewritten.
+pub fn normalize_request_tool_schemas_in_place(body: &mut Value) -> bool {
+    let Some(tools) = body.get("tools").cloned() else {
+        return false;
+    };
+    let coerced = coerce_tool_schemas(&tools);
+    let sanitized = match coerced {
+        Value::Array(entries) => {
+            Value::Array(entries.iter().map(sanitize_tool_description).collect())
+        }
+        other => other,
+    };
+    if sanitized == tools {
+        return false;
+    }
+    body["tools"] = sanitized;
+    true
+}

@@ -2797,6 +2797,7 @@ async fn try_candidate(
         upstream_stream,
         wire_entry.requires_plain_string_content,
     );
+    crate::translate::deepseek::bind_deepseek_web_tools(&mut upstream_body, &cand.model, true);
     // Never ask an upstream for more output than it advertises. The client cap
     // is already clamped this way inside the window-fit test, so clamping here
     // keeps the dispatched request consistent with the fit decision.
@@ -2835,6 +2836,13 @@ async fn try_candidate(
     sanitize_opencode_go_request(&mut upstream_body, &cand.provider, wire_format);
     sanitize_non_stream_options(&mut upstream_body, wire_format);
     sanitize_developer_role(&mut upstream_body, &cand.provider, wire_format);
+    // `translator/index.ts:830-833` — the pre-serialisation tool-schema pass:
+    // coerce string-encoded numeric constraints, drop lookaround/`\p{…}`
+    // patterns and `default`, open opaque object schemas, normalise
+    // descriptions. Runs for every provider, before the OpenRouter-only
+    // malformed-pattern strip below (that one targets a different defect:
+    // patterns that do not compile at all).
+    crate::translate::schema_guard::normalize_request_tool_schemas_in_place(&mut upstream_body);
     // OpenRouter-routed upstreams reject the whole request when any function
     // tool carries a `pattern` that cannot be compiled (observed: Cohere). Drop
     // only those constraints, only here after endpoint/provider resolution and
