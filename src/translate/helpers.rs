@@ -531,3 +531,158 @@ mod tests {
         assert_eq!(request_output_tokens(&b), Some(2048));
     }
 }
+
+/// `schemaCoercion.ts:116-192` (`coerceSchemaNumericFields`) and 61-74
+/// (`keepOpaqueObjectSchemasOpen`) — repair schema shapes known to trigger
+/// provider validation errors. The fork-specific `required` repair removes
+/// undeclared names; singleton `anyOf`/`oneOf` are unwrapped and opaque objects
+/// are explicitly open.
+pub fn coerce_tool_schema(schema: &Value) -> Value {
+    let mut result = match schema {
+        Value::Array(entries) => {
+            return Value::Array(entries.iter().map(coerce_tool_schema).collect());
+        }
+        Value::Object(object) => object.clone(),
+        _ => return schema.clone(),
+    };
+
+    for field in [
+        "properties",
+        "patternProperties",
+        "definitions",
+        "$defs",
+        "dependentSchemas",
+    ] {
+        if let Some(map) = result.get_mut(field).and_then(Value::as_object_mut) {
+            for value in map.values_mut() {
+                *value = coerce_tool_schema(value);
+            }
+        }
+    }
+    for field in [
+        "items",
+        "contains",
+        "additionalProperties",
+        "unevaluatedProperties",
+        "propertyNames",
+        "not",
+        "if",
+        "then",
+        "else",
+        "additionalItems",
+        "contentSchema",
+        "unevaluatedItems",
+    ] {
+        if let Some(value) = result.get_mut(field) {
+            *value = coerce_tool_schema(value);
+        }
+    }
+    for field in ["prefixItems", "anyOf", "oneOf", "allOf"] {
+        if let Some(values) = result.get_mut(field).and_then(Value::as_array_mut) {
+            for value in values.iter_mut() {
+                *value = coerce_tool_schema(value);
+            }
+        }
+    }
+
+    let property_names = result
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|properties| {
+            properties
+                .keys()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>()
+        });
+    if let Some(property_names) = property_names {
+        if let Some(required) = result.get_mut("required").and_then(Value::as_array_mut) {
+            required.retain(|name| {
+                name.as_str()
+                    .is_some_and(|name| property_names.contains(name))
+            });
+        }
+    }
+
+    if result.len() == 1 {
+        for keyword in ["anyOf", "oneOf"] {
+            if let Some(branches) = result.get(keyword).and_then(Value::as_array) {
+                if branches.len() == 1 {
+                    return branches[0].clone();
+                }
+            }
+        }
+    }
+
+    let is_object_schema = result.get("type").and_then(Value::as_str) == Some("object")
+        || result.get("properties").is_some_and(Value::is_object);
+    if is_object_schema && !result.contains_key("additionalProperties") {
+        if !result.contains_key("properties") {
+            result.insert("properties".into(), json!({}));
+        }
+        if result
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.is_empty())
+        {
+            result.insert("additionalProperties".into(), Value::Bool(true));
+        }
+    }
+
+    Value::Object(result)
+}
+
+#[cfg(test)]
+mod schema_coercion_tests {
+    use super::coerce_tool_schema;
+    use serde_json::{json, Value};
+
+    struct Fixture {
+        input: Value,
+        expected: Value,
+    }
+
+    fn fixtures() -> Vec<Fixture> {
+        vec![
+            Fixture {
+                input: json!({"type":"object","properties":{"known":{"type":"string"}},"required":["known","missing"]}),
+                expected: json!({"type":"object","properties":{"known":{"type":"string"}},"required":["known"]}),
+            },
+            Fixture {
+                input: json!({"anyOf":[{"type":"string"}]}),
+                expected: json!({"type":"string"}),
+            },
+            Fixture {
+                input: json!({"oneOf":[{"type":"integer"}]}),
+                expected: json!({"type":"integer"}),
+            },
+            Fixture {
+                input: json!({"type":"object"}),
+                expected: json!({"type":"object","properties":{},"additionalProperties":true}),
+            },
+            Fixture {
+                input: json!({"properties":{}}),
+                expected: json!({"properties":{},"additionalProperties":true}),
+            },
+            Fixture {
+                input: json!({"type":"object","properties":{"x":{"anyOf":[{"type":"string"},{"type":"null"}]}}}),
+                expected: json!({"type":"object","properties":{"x":{"anyOf":[{"type":"string"},{"type":"null"}]}}}),
+            },
+            Fixture {
+                input: json!({"type":"object","properties":{"x":{"type":"string"}},"additionalProperties":false,"required":["x"]}),
+                expected: json!({"type":"object","properties":{"x":{"type":"string"}},"additionalProperties":false,"required":["x"]}),
+            },
+        ]
+    }
+
+    #[test]
+    fn coercion_fixtures_match_exact_expected_schemas() {
+        for fixture in fixtures() {
+            assert_eq!(
+                coerce_tool_schema(&fixture.input),
+                fixture.expected,
+                "input: {}",
+                fixture.input
+            );
+        }
+    }
+}

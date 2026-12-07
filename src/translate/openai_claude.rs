@@ -88,7 +88,7 @@ pub fn claude_request_to_openai(body: &Value) -> Value {
                     f["description"] = d.clone();
                 }
                 if let Some(s) = t.get("input_schema") {
-                    f["parameters"] = s.clone();
+                    f["parameters"] = crate::translate::helpers::coerce_tool_schema(s);
                 }
                 Some(json!({"type": "function", "function": f}))
             })
@@ -598,7 +598,7 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                     c["description"] = d.clone();
                 }
                 if let Some(p) = f.get("parameters").or_else(|| f.get("input_schema")) {
-                    c["input_schema"] = p.clone();
+                    c["input_schema"] = crate::translate::helpers::coerce_tool_schema(p);
                 }
                 Some(c)
             })
