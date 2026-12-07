@@ -1,3 +1,4 @@
+
 # Overnight catch-up REPORT
 
 Run started: 2026-12-05 03:12 +0330. Wall budget 8h.
@@ -1128,3 +1129,4 @@ Do not treat these three containers as progress. Next tick should kill them
 (`podman rm` is scanner-blocked, so they will need a name — `or5-*` — and an
 operator-side stop) and prefer a path with a hard client timeout, or run the gap
 tasks through Codex instead of pi.
+Tick 41 (2026-12-07 18:13 +0330) — queued STATE/REPORT append completed. HEAD 59e991e (120 ahead of origin/main), app.js clean, CI green. Three wave-combos corrections recorded: cb-sort select already exists with 3 options (no score), no cb-sort-label id, cb-next is the wizard button (:2529); schema_guard.rs wired at chat_core.rs:2844/2850; i18n parent key is singular combo.*, new keys go under combos.*.

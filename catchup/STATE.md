@@ -1904,3 +1904,47 @@ enter the public repo. `catchup/run-codex-gap.sh` appeared this run; also left u
 `post-tx-compress`, and it is blocked on a transform that does not exist in upstream
 either — that is a spec gap to raise, not a code task. Everything else in the queue
 is closed and CI-verified.
+
+## Tick 41 (2026-12-07 18:13 +0330) — queued append written; `wave-combos` spec over-claimed on three points
+
+**The append that was queued at tick 41 (17:12) is now written** — that was the only outstanding item, and it needed no research, just the file. This block supersedes it.
+
+**New owner commit landed mid-tick: `59e991e` `fix(dashboard): keep the current page on refresh via hash routing`** (+97/−3 on `src/server/dashboard_assets/app.js`, `sw.js` +1/−1), 18:05, author `TheCalmBoy`. It is the 53-minute gap since the previous tick, and it changed one thing this job had recorded as *dirty*: `app.js` is now **clean**. The owner's uncommitted hunks are committed, not lying in the worktree.
+
+### HEAD / CI / branch — all re-measured, tick 40's stale figures corrected
+
+- Branch `catchup/main`, HEAD **`59e991e1`**, and **`git rev-parse HEAD` == `git ls-remote origin refs/heads/catchup/main`** exactly. The tick-40/41 "5 commits ahead of a stale `origin/catchup/main` tracking ref" worry is **resolved**: the ref was stale, the push landed, and the two now agree.
+- **120 commits ahead of `origin/main`** (was 116 at tick 40; `3e31bc5`, `9fb3b2c`, `daae3bd`, `59e991e` are the +4).
+- CI, newest first: `59e991e` **success** 14:36Z, `7702aba` success 11:24Z, `77043b4` success 11:10Z, `7847a66` success 05:01Z, `5a2b578` success 04:14Z. `40420b8` failed 04:03Z and is an **ancestor** of `5a2b578`, so the only red in the whole 120-commit line has been green for ~10 hours. The compile-blind spot that tick 39 opened is fully closed.
+- Tree: `app.js` clean, `Cargo.toml`/`Cargo.lock` untouched. 9 untracked paths, all deliberate: `catchup/launch-pi-sub.sh`, `catchup/launch-pi.sh`, `catchup/parked/`, `catchup/run-codex-gap.sh`, `catchup/sandbox/`, `catchup/wave-combos/`, `catchup/wave-uiprune/`.
+
+### Three corrections to `catchup/wave-combos/TASK.md` (9,295 B — accurate on what matters, wrong on three points)
+
+**1. The sort select already exists — `cb-sort` at `:2094`.** `PAGES.combos.body()` renders `<select id="cb-sort">` with **exactly three options: `manual`, `provider`, `name`**. `let sortMethod = 'manual'` is at `:2122`, the comparator at `:2287-2289` already implements `name` and `provider`, and the handler at `:2819` (`$('cb-sort').addEventListener('change', …)` → `sortMethod = value; draw()`) is wired. So §3.2's "add a sort select" and the comparator requirement are **already done**; the page ships 3 of the 4 upstream sort methods today. The missing method is `score` — and it is missing **in the select**, not merely in the comparator.
+
+**2. There is no `cb-sort-label` id.** The label is a bare `<span class="muted small">${esc(T('combo.sort.label') || 'Sort by')}</span>` at `:2090`. §3.2 requires `id="cb-sort-label"`. That is one attribute and it is genuinely new markup, so acceptance #2 (no id collisions) must allow for it.
+
+**3. Pagination is entirely absent — and the spec's id list is the right one.** Direct grep of the 4,750-line file: `cb-prev` = 0, `cb-page-num` = 0, `cb-page-next` = 0, `cb-sort-label` = 0. `cb-next` appears **exactly once**, at `:2529`, inside the builder wizard's step button (`${idx < stages().length - 1 ? … 'Continue' … : … 'Save' …}`). The spec's §3.1 warning is confirmed and is mandatory.
+
+Three details worth pinning in the task body rather than the report, because they are load-bearing for a worker:
+
+- **The early returns are exactly where the spec says.** `draw()` is `:2281`; `:2290` is `if (!combos.length)`; `:2302` is `if (!list.length)`; rows start `:2314`. The pager therefore **cannot** be rendered inside `draw()` — it must be a sibling of `#cb-rows` in the static `body()` markup (which already ends `<div id="cb-rows"></div>` at `:2101`), toggled via `style.display`. That is a one-line structural decision the worker can make without re-reading the whole file.
+- **i18n parent key is singular `combo`, not `combos`.** en.json holds `combo.sort.label` = "Sort by", `combo.sort.method.{manual,provider,score,name}`, `combo.sort.scoreHint`. §3.3 says the *three new* keys go under `combos.*` — that is correct, and `combos.*` already has 411 keys. But a worker skimming §3.3 may look for the existing sort entries under `combos.sort.*` and "repair" the wrong object. Add one line: existing sort i18n is `combo.*` (singular); new pagination keys go under `combos.*` (plural).
+- **The `score` finding holds and is now also confirmed in the select.** No `providerRank`, no `CANONICAL_PROVIDER_ORDER`, no `free-provider-rankings` anywhere under `src/` (grep → 0). `combo.sort.method.score` is in en.json but the `<select>` never offers it, so it is inert **by construction**. That makes §4(a) the default state rather than an owner choice. If the owner later wants `score`, the work is one `<option>` plus one comparator arm — not a data source. Recommend §4(a) explicitly in the task body so a worker does not spend a run on it.
+
+### `schema_guard` wiring check (the tick-40 open item) — WIRED, not inert
+
+The tick-41 check used the wrong path. The module is **`src/translate/schema_guard.rs`** (there is no `src/schema_guard.rs`): `src/translate/mod.rs:13` `pub mod schema_guard;`, `:17` `mod schema_guard_tests;`, and `src/translate/schema_guard_tests.rs` exists. Two call sites: `src/core/chat_core.rs:2844` `normalize_request_tool_schemas_in_place(&mut upstream_body)` and `:2850` `normalize_claude_request_tool_schemas_in_place`. **Wired and live.** This closes the last "is it inert?" question that had been open since tick 24.
+
+### Other state this tick
+
+- ID scan of `app.js`: 272 `id=` literals; the only duplicates are 6 × the template literal `${k.id}`, not real ids. No collision risk with the pager ids.
+- `docs/research/` and `docs/superpowers/` do not exist in this worktree — nothing to leave alone.
+- `catchup/OVERNIGHT.md` (48 lines, committed at `3e31bc5`) is stale on exactly one field: it says HEAD `9fb3b2c` / 116 ahead; actual is `59e991e` / 120. Different artifact from STATE.md; left to the owner.
+- `wave-combos/TASK.md` is **not rewritten**. It is accurate on every load-bearing claim (the `cb-next` warning, the two early returns, the absent ranking data source, the 40 KB i18n cap, the missing index tiebreak). Rewriting would spend the budget re-deriving points that are already true. The three findings above go here and into the dispatch prompt instead.
+
+### Not done
+
+No `src/` edit, no `Cargo.toml`/`Cargo.lock` edit, no local cargo, no push, no fetch. `catchup/main` is at `59e991e` == `origin/catchup/main`. No credentials in any file. Live 20128 untouched (read-only `/healthz` not re-probed this tick — nothing was served or changed).
+
+**Next action:** dispatch `wave-combos` (no gate, no `Cargo.toml`) with the three corrections above appended to its body. It is the only ledger item still open with an owner. `wave-sqlite` remains HOLD on the sqlx APPROVED-EXCEPTION review.
