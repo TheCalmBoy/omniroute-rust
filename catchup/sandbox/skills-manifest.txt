@@ -1,0 +1,35 @@
+# /skills — read-only skills injected into the Pi sandbox
+#
+# These are plain-markdown SKILL.md skills (Anthropic/Claude-Code compatible
+# format) copied from the host at container build time. The container has NO
+# network, so nothing here is installed at runtime — everything is baked in.
+#
+# Curated for the OmniRoute Rust catch-up work (fork = the product).
+# Executable extensions (npm/pi install) are intentionally excluded.
+
+# Rust fundamentals (the fork is Rust; these keep code idiomatic + correct)
+ownership-not-clone
+idiomatic-rust
+rust-errors
+rust-testing
+async-rust
+type-driven-design
+
+# Porting discipline (we port TS upstream -> Rust; source-grounded only)
+port-from-typescript
+port-to-rust
+rust-port
+
+# Performance (resource gate: idle RSS <= 150MB is a hard cap)
+ownership-not-clone
+rust-performance
+
+# Review discipline (Pi reviewers get these)
+rust-code-review
+rust-review
+rust-api-design
+
+# NOT included (executors, need network, or out of scope):
+#   fast-anything (MCP/exec, Actions-only per plan)
+#   ai-memory-retrieval / ai-memory-handoff (assume trusted backend; we use the
+#     read-only claims-board instead)
