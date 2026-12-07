@@ -2842,6 +2842,15 @@ async fn try_candidate(
     // malformed-pattern strip below (that one targets a different defect:
     // patterns that do not compile at all).
     crate::translate::schema_guard::normalize_request_tool_schemas_in_place(&mut upstream_body);
+    // Anthropic refuses a tool whose `input_schema` root carries `anyOf`/`oneOf`/
+    // `allOf` before inference, so one such tool from an MCP client fails every
+    // request carrying the catalogue and combo failover cannot recover.
+    // `executors/base.ts:1137` rewrites it on the Claude wire only.
+    if wire_format == ProvFormat::Claude {
+        crate::translate::schema_guard::normalize_claude_request_tool_schemas_in_place(
+            &mut upstream_body,
+        );
+    }
     // OpenRouter-routed upstreams reject the whole request when any function
     // tool carries a `pattern` that cannot be compiled (observed: Cohere). Drop
     // only those constraints, only here after endpoint/provider resolution and

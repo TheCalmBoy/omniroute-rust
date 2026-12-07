@@ -7,8 +7,9 @@
 //! `src/translate/mod.rs`.
 
 use super::schema_guard::{
-    coerce_schema_numeric_fields, coerce_tool_schemas, normalize_request_tool_schemas,
-    sanitize_tool_description,
+    coerce_schema_numeric_fields, coerce_tool_schemas,
+    normalize_claude_request_tool_schemas_in_place, normalize_claude_tool_input_schema,
+    normalize_request_tool_schemas, sanitize_tool_description,
 };
 use serde_json::{json, Value};
 
@@ -331,4 +332,87 @@ fn whole_body_pass_chains_both_steps() {
     );
     // Sibling keys outside `tools` survive verbatim.
     assert_eq!(out["model"], json!("x"));
+}
+
+/// `normalizeClaudeToolInputSchema flattens a root anyOf` — Anthropic rejects
+/// `input_schema does not support oneOf, allOf, or anyOf at the top level`.
+#[test]
+fn claude_root_any_of_is_flattened() {
+    let schema = json!({
+        "anyOf": [
+            {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+            {"type": "object", "properties": {"b": {"type": "integer"}}, "required": ["b"]}
+        ]
+    });
+    let out = normalize_claude_tool_input_schema(&schema);
+    assert!(out.get("anyOf").is_none());
+    assert_eq!(out["type"], json!("object"));
+    assert_eq!(out["properties"]["a"], json!({"type": "string"}));
+    assert_eq!(out["properties"]["b"], json!({"type": "integer"}));
+    // anyOf branch requirements are alternatives — promoting them would reject
+    // calls the original schema accepts.
+    assert!(out.get("required").is_none());
+}
+
+/// Only `allOf` contributes `required`, and a caller-declared root `required`
+/// survives the merge.
+#[test]
+fn claude_all_of_merges_required_first_occurrence_wins() {
+    let schema = json!({
+        "allOf": [
+            {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a", "b"]},
+            {"type": "object", "properties": {"a": {"type": "integer"}, "c": {}}, "required": ["b", "c"]}
+        ],
+        "required": ["a"]
+    });
+    let out = normalize_claude_tool_input_schema(&schema);
+    assert_eq!(out["required"], json!(["a", "b", "c"]));
+    // First branch wins a name collision.
+    assert_eq!(out["properties"]["a"], json!({"type": "string"}));
+    assert_eq!(out["properties"]["c"], json!({}));
+}
+
+/// Non-object branches cannot contribute properties; a nested union is left
+/// alone, and a union-free schema is returned untouched.
+#[test]
+fn claude_flatten_skips_non_object_branches_and_nested_unions() {
+    let schema = json!({
+        "oneOf": [
+            {"type": "string"},
+            {"allOf": [{"type": "object", "properties": {"a": {}}}]}
+        ]
+    });
+    let out = normalize_claude_tool_input_schema(&schema);
+    assert!(out.get("oneOf").is_none());
+    // The allOf branch is nested inside a branch, which has no type, so it
+    // contributes its own `properties` map only — it is not flattened further.
+    assert_eq!(out["type"], json!("object"));
+    assert_eq!(out["properties"], json!({}));
+
+    let plain = json!({"type": "object", "properties": {"x": {}}});
+    assert_eq!(normalize_claude_tool_input_schema(&plain), plain);
+}
+
+/// The wire-in only rewrites Claude bodies; a body without tools is a no-op.
+#[test]
+fn claude_wire_in_is_scoped_to_tools() {
+    let mut body = json!({
+        "tools": [{
+            "name": "f",
+            "input_schema": {
+                "anyOf": [{"type": "object", "properties": {"a": {"type": "string"}}}]
+            }
+        }, {"name": "g", "input_schema": {"type": "object"}}]
+    });
+    assert!(normalize_claude_request_tool_schemas_in_place(&mut body));
+    assert_eq!(body["tools"][0]["input_schema"]["type"], json!("object"));
+    assert_eq!(
+        body["tools"][0]["input_schema"]["properties"]["a"],
+        json!({"type": "string"})
+    );
+    // A union-free schema is byte-identical.
+    assert_eq!(body["tools"][1]["input_schema"], json!({"type": "object"}));
+
+    let mut empty = json!({"model": "m", "messages": []});
+    assert!(!normalize_claude_request_tool_schemas_in_place(&mut empty));
 }

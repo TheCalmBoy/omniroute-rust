@@ -18,9 +18,17 @@
 //! `keepOpaqueObjectSchemasOpen` additionally keeps `{"type":"object"}` schemas
 //! legal by giving them an explicit open shape.
 //!
+//! `normalizeClaudeToolInputSchema` covers the fifth: Anthropic refuses a tool
+//! whose `input_schema` *root* carries `anyOf`/`oneOf`/`allOf` outright
+//! (`input_schema does not support oneOf, allOf, or anyOf at the top level`),
+//! and MCP clients emit exactly that. Upstream rewrites it on the Claude wire
+//! only (`open-sse/executors/base.ts:1137` → `sanitizeClaudeToolSchemas`).
+//!
 //! Deliberately **not** ported: the singleton `anyOf`/`oneOf` collapse and the
 //! `required`-name repair some of the earlier gap drafts invented — neither
-//! exists upstream, and both can discard caller constraints.
+//! exists upstream, and both can discard caller constraints. Root-union
+//! flattening is a different operation: it only fires where Anthropic would
+//! otherwise refuse the whole request.
 //!
 //! Pure functions only. No `AppState`, no logging, no I/O.
 
@@ -479,6 +487,157 @@ pub fn coerce_tool_schemas(tools: &Value) -> Value {
         })
         .collect();
     Value::Array(coerced)
+}
+
+/// `schemaCoercion.ts:712` — composition keywords Anthropic refuses at the
+/// *root* of a tool `input_schema`. Nested occurrences are legal and are never
+/// touched.
+const CLAUDE_ROOT_UNION_KEYWORDS: [&str; 3] = ["anyOf", "oneOf", "allOf"];
+
+/// `claudeUnionBranchCanBeObject` — a branch may contribute properties when it
+/// declares no type, or a type that includes `object`.
+fn claude_union_branch_can_be_object(branch: &Map<String, Value>) -> bool {
+    match branch.get("type") {
+        None => true,
+        Some(Value::String(kind)) => kind == "object",
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind.as_str() == Some("object")),
+        Some(_) => false,
+    }
+}
+
+/// `mergeClaudeRequired` — append unseen string names from a branch's
+/// `required` list.
+fn merge_claude_required(target: &mut Vec<Value>, seen: &mut Vec<String>, branch: &Value) {
+    let Some(names) = branch.as_array() else {
+        return;
+    };
+    for name in names {
+        let Some(name) = name.as_str() else { continue };
+        if seen.iter().any(|known| known == name) {
+            continue;
+        }
+        seen.push(name.to_string());
+        target.push(Value::String(name.to_string()));
+    }
+}
+
+/// `hasRootLevelSchemaUnion` — whether Anthropic would reject this root shape.
+pub fn has_root_level_schema_union(schema: &Value) -> bool {
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    CLAUDE_ROOT_UNION_KEYWORDS
+        .iter()
+        .any(|keyword| map.contains_key(*keyword))
+}
+
+/// `normalizeClaudeToolInputSchema` — flatten a root-level `anyOf`/`oneOf`/
+/// `allOf` into a plain object schema.
+///
+/// Anthropic refuses a tool whose `input_schema` root carries a composition
+/// keyword with `input_schema does not support oneOf, allOf, or anyOf at the
+/// top level` — before inference, so combo failover cannot recover. Object-
+/// compatible branches contribute their `properties` (first branch wins a name
+/// collision), the root is pinned to `type: "object"`, and only `allOf` — whose
+/// branches all apply at once — contributes `required`; `anyOf`/`oneOf`
+/// requirements are alternatives, so promoting them would reject calls the
+/// original schema accepts.
+pub fn normalize_claude_tool_input_schema(schema: &Value) -> Value {
+    if !has_root_level_schema_union(schema) {
+        return schema.clone();
+    }
+    let Some(source) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut result = source.clone();
+    let mut properties = match source.get("properties") {
+        Some(Value::Object(map)) => map.clone(),
+        _ => Map::new(),
+    };
+    let mut required: Vec<Value> = Vec::new();
+    let mut required_seen: Vec<String> = Vec::new();
+    if let Some(names) = source.get("required") {
+        merge_claude_required(&mut required, &mut required_seen, names);
+    }
+
+    for keyword in CLAUDE_ROOT_UNION_KEYWORDS {
+        let Some(branches) = result.remove(keyword) else {
+            continue;
+        };
+        let Some(branches) = branches.as_array() else {
+            continue;
+        };
+        for branch in branches {
+            let Some(branch) = branch.as_object() else {
+                continue;
+            };
+            if !claude_union_branch_can_be_object(branch) {
+                continue;
+            }
+            if let Some(Value::Object(branch_properties)) = branch.get("properties") {
+                for (name, property_schema) in branch_properties {
+                    if !properties.contains_key(name) {
+                        properties.insert(name.clone(), property_schema.clone());
+                    }
+                }
+            }
+            if keyword == "allOf" {
+                if let Some(names) = branch.get("required") {
+                    merge_claude_required(&mut required, &mut required_seen, names);
+                }
+            }
+        }
+    }
+
+    result.insert("type".into(), Value::String("object".into()));
+    result.insert("properties".into(), Value::Object(properties));
+    if !required.is_empty() {
+        result.insert("required".into(), Value::Array(required));
+    }
+    Value::Object(result)
+}
+
+/// `sanitizeClaudeToolSchemas` — Anthropic refuses a tool whose `input_schema`
+/// root carries `anyOf`/`oneOf`/`allOf`, which MCP and agent clients routinely
+/// emit. Upstream rewrites those at the executor for the Claude wire
+/// (`open-sse/executors/base.ts:1137`), so a single such tool otherwise fails
+/// every request carrying the catalogue.
+pub fn sanitize_claude_tool_schemas(tools: &Value) -> Value {
+    let Some(entries) = tools.as_array() else {
+        return tools.clone();
+    };
+    let sanitized: Vec<Value> = entries
+        .iter()
+        .map(|tool| {
+            let Some(map) = tool.as_object() else {
+                return tool.clone();
+            };
+            let Some(input_schema) = map.get("input_schema") else {
+                return tool.clone();
+            };
+            let mut next = map.clone();
+            next.insert(
+                "input_schema".into(),
+                normalize_claude_tool_input_schema(input_schema),
+            );
+            Value::Object(next)
+        })
+        .collect();
+    Value::Array(sanitized)
+}
+
+/// Claude-wire variant of [`normalize_request_tool_schemas_in_place`]. Returns
+/// `true` when the body's `tools` were rewritten.
+pub fn normalize_claude_request_tool_schemas_in_place(body: &mut Value) -> bool {
+    let Some(tools) = body.get("tools").cloned() else {
+        return false;
+    };
+    let sanitized = sanitize_claude_tool_schemas(&tools);
+    if sanitized == tools {
+        return false;
+    }
+    body["tools"] = sanitized;
+    true
 }
 
 /// Whole-body pass: `coerceToolSchemas` + `sanitizeToolDescriptions`, in the
