@@ -1,0 +1,496 @@
+//! End-to-end tests for the `/v1/backup` surface.
+//!
+//! Serves the real router over a loopback TCP listener (`connect_info` included,
+//! which `/v1/auth/login` needs) and drives it with `reqwest`. Every write lands
+//! in a `tempfile::TempDir`; the live instance on :20128 is never touched.
+
+use omniroute_rust::config::{ComboConfig, Config, DEFAULT_MAX_BODY_BYTES};
+use omniroute_rust::state::AppState;
+use serde_json::Value;
+
+struct Gateway {
+    base: String,
+    _dir: tempfile::TempDir,
+}
+
+fn test_config(dir: &std::path::Path) -> Config {
+    Config {
+        host: "127.0.0.1".into(),
+        port: 0,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        data_dir: dir.to_path_buf(),
+        api_key: None,
+        request_timeout_ms: 600_000,
+        connect_timeout_ms: 30_000,
+        stream_idle_timeout_ms: 600_000,
+        heartbeat_ms: 15_000,
+        readiness_timeout_ms: 80_000,
+        readiness_max_timeout_ms: 180_000,
+        disconnect_grace_ms: 10_000,
+        rate_rpm: 1_000_000,
+        rate_min_interval_ms: 0,
+        rate_concurrent_requests: 1024,
+        rate_max_wait_ms: 30_000,
+        rate_auto_enable_api_key_providers: true,
+        compression: omniroute_rust::compression::CompressionConfig {
+            enabled: true,
+            default_mode: omniroute_rust::compression::CompressionMode::Off,
+            ..Default::default()
+        },
+        thinking_mode: "passthrough".into(),
+        thinking_budget: None,
+        strip_historical_reasoning: true,
+        model_catalog_auto_update: false,
+        model_catalog_ttl_hours: 24,
+        model_catalog_url: omniroute_rust::model_catalog::CATALOG_URL.to_string(),
+        provider_sync_auto_update: false,
+        provider_sync_ttl_seconds: omniroute_rust::config::DEFAULT_PROVIDER_SYNC_TTL_SECONDS,
+        credentials: std::collections::HashMap::new(),
+        tuning: std::collections::HashMap::new(),
+        combos: vec![ComboConfig {
+            name: "test".into(),
+            strategy: Some("priority".into()),
+            providers: vec![],
+            models: vec![],
+        }],
+        log_level: "info".into(),
+    }
+}
+
+async fn spawn() -> Gateway {
+    let dir = tempfile::tempdir().unwrap();
+    let state = std::sync::Arc::new(AppState::new(test_config(dir.path())));
+    let app = omniroute_rust::server::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    Gateway {
+        base: format!("http://127.0.0.1:{port}"),
+        _dir: dir,
+    }
+}
+
+impl Gateway {
+    fn c(&self) -> reqwest::Client {
+        reqwest::Client::new()
+    }
+
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<String>,
+    ) -> (reqwest::StatusCode, reqwest::header::HeaderMap, String) {
+        let mut r = self.c().request(method, format!("{}{}", self.base, path));
+        if let Some(t) = token {
+            r = r.bearer_auth(t);
+        }
+        if let Some(b) = body {
+            r = r.header("content-type", "application/json").body(b);
+        }
+        let res = r.send().await.expect("request");
+        let status = res.status();
+        let headers = res.headers().clone();
+        let text = res.text().await.unwrap_or_else(|_| "<undecodable>".into());
+        (status, headers, text)
+    }
+
+    async fn get(&self, path: &str, token: Option<&str>) -> (reqwest::StatusCode, String) {
+        let (s, _, b) = self.call(reqwest::Method::GET, path, token, None).await;
+        (s, b)
+    }
+
+    /// Log in with the bootstrap password and return the session token.
+    async fn login(&self) -> String {
+        let (s, _, b) = self
+            .call(
+                reqwest::Method::POST,
+                "/v1/auth/login",
+                None,
+                Some(serde_json::json!({"password": "CHANGEME"}).to_string()),
+            )
+            .await;
+        assert_eq!(s, 200, "login with the bootstrap password failed: {b}");
+        let v: Value = serde_json::from_str(&b).expect("login json");
+        v["token"]
+            .as_str()
+            .or_else(|| v["session_token"].as_str())
+            .or_else(|| v["session"].as_str())
+            .unwrap_or_else(|| panic!("login response carried no token: {v}"))
+            .to_string()
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_login_yields_a_session_that_can_list_and_create() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    let (s, b) = gw.get("/v1/backup", Some(&token)).await;
+    assert_eq!(s, 200, "session should be accepted by list: {b}");
+
+    let (s, _, b) = gw
+        .call(reqwest::Method::PUT, "/v1/backup", Some(&token), None)
+        .await;
+    assert_eq!(s, 201, "session should be accepted by create: {b}");
+}
+
+#[tokio::test]
+async fn unauthenticated_access_is_refused() {
+    let gw = spawn().await;
+
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/backup"),
+        (reqwest::Method::PUT, "/v1/backup"),
+        (reqwest::Method::GET, "/v1/backup/export"),
+        (reqwest::Method::POST, "/v1/backup/inspect"),
+        (reqwest::Method::POST, "/v1/backup/restore"),
+    ] {
+        let (s, _, b) = gw.call(method.clone(), path, None, None).await;
+        assert!(
+            s == 401 || s == 403,
+            "{method} {path} without credentials must be 401/403, got {s}: {b}"
+        );
+    }
+
+    // Anonymous must be 401, not 403: the caller has not authenticated yet.
+        let (s, b) = gw.get("/v1/backup", None).await;
+    assert_eq!(s, 401, "anonymous list must be 401, not 403: {b}");
+}
+
+/// The boundary: a session can do everything; an admin API key can manage
+/// snapshots and read settings, but cannot read or replace the documents.
+#[tokio::test]
+async fn api_key_can_manage_but_cannot_read_or_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.api_key = Some("management-only-key".into());
+    let state = std::sync::Arc::new(AppState::new(cfg));
+    let app = omniroute_rust::server::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let c = reqwest::Client::new();
+    let key = "management-only-key";
+
+    async fn get_status(c: &reqwest::Client, base: &str, path: &str, key: &str) -> (u16, String) {
+        let r = c
+            .get(format!("{base}{path}"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let b = r.text().await.unwrap();
+        (status, b)
+    }
+
+    // Management surface: list + create snapshots is fine for an admin key.
+    let (s, _) = get_status(&c, &base, "/v1/backup", key).await;
+    assert_eq!(s, 200, "an admin key should list snapshots: {s}");
+    let (s, b) = {
+        let r = c
+            .put(format!("{base}/v1/backup"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let b = r.text().await.unwrap();
+        (status, b)
+    };
+    assert_eq!(s, 201, "an admin key should create snapshots: {b}");
+
+    // But the operator-only surface is closed to it.
+    let (s, b) = get_status(&c, &base, "/v1/backup/export", key).await;
+    assert_eq!(s, 403, "an admin key must not export a backup: {b}");
+    let (s, b) = {
+        let r = c
+            .post(format!("{base}/v1/backup/inspect"))
+            .bearer_auth(key)
+            .header("content-type", "application/json")
+            .body(r#"{"format_version":1,"mode":"full","created_at_ms":1,"app_version":"t","files":[]}"#)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let b = r.text().await.unwrap();
+        (status, b)
+    };
+    assert_eq!(s, 403, "an admin key must not inspect a backup: {b}");
+    let (s, b) = {
+        let r = c
+            .post(format!("{base}/v1/backup/restore"))
+            .bearer_auth(key)
+            .header("content-type", "application/json")
+            .body(r#"{"format_version":1,"mode":"full","created_at_ms":1,"app_version":"t","files":[]}"#)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let b = r.text().await.unwrap();
+        (status, b)
+    };
+    assert_eq!(s, 403, "an admin key must not restore a backup: {b}");
+
+    // …while the same key is accepted by the management surface, so the 403 is
+    // about the backup boundary and not a blanket denial.
+    let (s, b) = get_status(&c, &base, "/v1/settings", key).await;
+    assert_eq!(s, 200, "the same key should be management: {b}");
+}
+
+#[tokio::test]
+async fn bogus_token_is_rejected_everywhere() {
+    let gw = spawn().await;
+
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/backup"),
+        (reqwest::Method::PUT, "/v1/backup"),
+        (reqwest::Method::GET, "/v1/backup/export"),
+        (
+            reqwest::Method::DELETE,
+            "/v1/backup/omniroute-backup-fake.json",
+        ),
+    ] {
+        let (s, _, b) = gw.call(method.clone(), path, Some("not-a-real-token"), None).await;
+        assert!(
+            s == 401 || s == 403,
+            "{method} {path} with a bogus token must be 401/403, got {s}: {b}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn create_writes_a_0600_redacted_snapshot() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    let (s, _, b) = gw
+        .call(reqwest::Method::PUT, "/v1/backup", Some(&token), None)
+        .await;
+    assert_eq!(s, 201, "{b}");
+    let created: Value = serde_json::from_str(&b).unwrap();
+    let id = created["id"].as_str().expect("id").to_string();
+    assert!(id.ends_with(".json"), "id should be a file name: {id}");
+    assert_eq!(created["mode"], "redacted", "default export is redacted");
+
+    let dir = gw._dir.path().join("backups");
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(entries[0].path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "snapshot must not be world-readable: {mode:o}");
+
+    // Listing shows it, and totals match the reported size.
+    let (s, b) = gw.get("/v1/backup", Some(&token)).await;
+    assert_eq!(s, 200, "{b}");
+    let list: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(list["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        list["total_bytes"].as_u64().unwrap(),
+        created["bytes"].as_u64().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn inspect_validates_without_writing() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    let valid = serde_json::json!({
+        "format_version": 1,
+        "mode": "full",
+        "created_at_ms": 1,
+        "app_version": "test",
+        "files": []
+    })
+    .to_string();
+    let (s, _, b) = gw
+        .call(reqwest::Method::POST, "/v1/backup/inspect", Some(&token), Some(valid))
+        .await;
+    assert_eq!(s, 200, "{b}");
+
+    assert!(
+        !gw._dir.path().join("backups").exists(),
+        "inspect must not create snapshot files"
+    );
+
+    // A truncated backup is a 400, not a 500.
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/backup/inspect",
+            Some(&token),
+            Some(r#"{"format_version":"#.to_string()),
+        )
+        .await;
+    assert_eq!(s, 400, "{b}");
+}
+
+#[tokio::test]
+async fn restore_refuses_redacted_unless_allowed() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    let payload = serde_json::json!({
+        "format_version": 1,
+        "mode": "redacted",
+        "created_at_ms": 1,
+        "app_version": "test",
+        "files": []
+    })
+    .to_string();
+
+    let (s, _, b) = gw
+        .call(reqwest::Method::POST, "/v1/backup/restore", Some(&token), Some(payload.clone()))
+        .await;
+    assert_eq!(s, 400, "redacted restore must be refused: {b}");
+    assert!(b.contains("redacted"), "refusal should say why: {b}");
+
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/backup/restore?allow_redacted=1",
+            Some(&token),
+            Some(payload),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["restart_required"], true);
+}
+
+#[tokio::test]
+async fn restore_dry_run_touches_nothing() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    std::fs::write(gw._dir.path().join("settings.json"), r#"{"a":1}"#).unwrap();
+
+    let payload = serde_json::json!({
+        "format_version": 1,
+        "mode": "redacted",
+        "created_at_ms": 1,
+        "app_version": "test",
+        "files": [
+            {"name": "settings.json", "present": true, "json": Some(r#"{"b":2}"#)}
+        ]
+    })
+    .to_string();
+
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/backup/restore?dry_run=1&allow_redacted=1",
+            Some(&token),
+            Some(payload),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["dry_run"], true);
+
+    assert_eq!(
+        std::fs::read_to_string(gw._dir.path().join("settings.json")).unwrap(),
+        r#"{"a":1}"#,
+        "dry run must not write"
+    );
+}
+
+#[tokio::test]
+async fn restore_writes_the_document_and_reports_written_files() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    std::fs::write(gw._dir.path().join("settings.json"), r#"{"a":1}"#).unwrap();
+
+    let payload = serde_json::json!({
+        "format_version": 1,
+        "mode": "redacted",
+        "created_at_ms": 1,
+        "app_version": "test",
+        "files": [
+            {"name": "settings.json", "present": true, "json": Some(r#"{"b":2}"#)}
+        ]
+    })
+    .to_string();
+
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/backup/restore?allow_redacted=1",
+            Some(&token),
+            Some(payload),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        std::fs::read_to_string(gw._dir.path().join("settings.json")).unwrap(),
+        r#"{"b":2}"#
+    );
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let written = v["report"]["written"].as_array().unwrap();
+    assert!(
+        written.iter().any(|x| x.as_str() == Some("settings.json")),
+        "written should list settings.json: {v}"
+    );
+}
+
+#[tokio::test]
+async fn delete_removes_the_snapshot_and_rejects_traversal() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    let (s, _, b) = gw
+        .call(reqwest::Method::PUT, "/v1/backup", Some(&token), None)
+        .await;
+    assert_eq!(s, 201, "{b}");
+    let id = serde_json::from_str::<Value>(&b).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/v1/backup/{id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(s, 204, "{b}");
+    assert!(!gw._dir.path().join("backups").join(&id).exists());
+
+    // Traversal is refused before any filesystem access.
+    let (s, _, _) = gw
+        .call(
+            reqwest::Method::DELETE,
+            "/v1/backup/..%2F..%2Fetc%2Fpasswd",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert!(s == 400 || s == 404, "got {s}");
+}

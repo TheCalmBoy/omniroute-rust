@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod auth;
 pub mod backup;
+pub mod backup_admin;
 pub mod body;
 pub mod providers_admin;
 pub mod combos_admin;
@@ -128,6 +129,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/provider-quotas/{provider}", post(dashboard::provider_quotas_upsert))
         .route("/v1/audit", get(dashboard::audit))
         .route("/v1/logs/export", get(dashboard::logs_export))
+        // backup & restore. The module owns its own `Router` (already carrying
+        // `Arc<AppState>`) so the auth split stays next to the handlers.
+        .merge(backup_admin::router())
         .route("/v1/admin/service/restart", post(admin::service_restart))
         .route("/v1/admin/service/stop", post(admin::service_stop))
         // embedded web dashboard + PWA shell
