@@ -29,6 +29,11 @@ const PROVIDER_CATALOG: &str = include_str!("dashboard_assets/providers.json");
 
 /// `GET /dashboard` (+ `/` redirect target).
 pub async fn index() -> impl IntoResponse {
+    dashboard_shell()
+}
+
+/// The single-page shell. Served for `/dashboard` and every client route.
+fn dashboard_shell() -> (StatusCode, [(axum::http::HeaderName, &'static str); 2], &'static str) {
     (
         StatusCode::OK,
         [
@@ -39,7 +44,75 @@ pub async fn index() -> impl IntoResponse {
     )
 }
 
+/// Paths under `/dashboard/` that are real files, not client routes.
+///
+/// A missing asset must stay a 404 — returning the HTML shell for a typo'd
+/// `app.js` would surface as a JS syntax error in the console instead of a
+/// clean miss.
+fn is_asset_path(path: &str) -> bool {
+    path.starts_with("locales/")
+        || path.starts_with("fonts/")
+        || matches!(
+            path.rsplit('/').next().unwrap_or(""),
+            "app.css"
+                | "app.js"
+                | "sw.js"
+                | "icon.svg"
+                | "manifest.webmanifest"
+                | "languages.json"
+                | "providers.json"
+        )
+        || path.contains('.')
+}
+
+/// Top-level dashboard sections that exist upstream, mapped to this fork.
+///
+/// `/dashboard/<section>[/<item>]` returns the shell so the client router can
+/// resolve it; anything outside this set is a genuine 404, matching the real
+/// page routes upstream's Next.js app exposes.
+const DASHBOARD_SECTIONS: &[&str] = &[
+    "home",
+    "endpoint",
+    "endpoints",
+    "api-manager",
+    "providers",
+    "models",
+    "combos",
+    "quota",
+    "costs",
+    "context",
+    "compression",
+    "cli-code",
+    "cli-agents",
+    "tools",
+    "log-export",
+    "analytics",
+    "cache",
+    "provider-stats",
+    "activity",
+    "logs",
+    "audit",
+    "health",
+    "runtime",
+    "resilience",
+    "translator",
+    "playground",
+    "batch",
+    "settings",
+    "changelog",
+];
+
+/// Whether `path` names a client route the dashboard can render.
+fn is_dashboard_route(path: &str) -> bool {
+    let section = path.split('/').next().unwrap_or("");
+    DASHBOARD_SECTIONS.contains(&section)
+}
+
 /// Serve dashboard static assets (`/dashboard/{*path}`).
+///
+/// Unknown sections fall through to the shell so client routes resolve; the
+/// client maps `/dashboard/<section>[/<item>]` to the right page, exactly as
+/// upstream's Next.js file tree does with `page.tsx` files.
 pub async fn asset(Path(path): Path<String>) -> axum::response::Response {
     if let Some((_, pack)) = LOCALE_PACKS.iter().find(|(c, _)| format!("locale:{c}.json") == path || path == format!("locales/{c}.json")) {
         return (
@@ -70,6 +143,18 @@ pub async fn asset(Path(path): Path<String>) -> axum::response::Response {
         "languages.json" => ("application/json", LANGUAGES_JSON),
         "providers.json" => ("application/json", PROVIDER_CATALOG),
         "locales/zh.json" => ("application/json", LOCALE_PACKS.iter().find(|(c, _)| *c == "en").map(|(_, p)| *p).unwrap_or("{}")),
+        _ if is_asset_path(&path) => {
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"error":{"message":"not found","type":"not_found","code":"unknown_route"}}"#,
+            )
+                .into_response()
+        }
+        // Client routes: `/dashboard/<section>[/<item>]` are real paths.
+        // Serve the shell so the JS can resolve the page, same as Next.js
+        // serving `page.tsx`. A section we don't know is a true 404.
+        _ if is_dashboard_route(&path) => return dashboard_shell().into_response(),
         _ => {
             return (
                 StatusCode::NOT_FOUND,
@@ -1945,6 +2030,55 @@ pub async fn quota_share(
 /// `GET /v1/cache/health` — cache/dedup effectiveness (parity: Usage → Cache
 /// Health). The Rust build has no semantic cache; the numbers reported are the
 /// real compression/dedup savings from the request ring.
+
+/// `GET /v1/history?days=N&limit=M` — durable request history from disk.
+///
+/// `/v1/logs` reads the 500-entry ring buffer: it forgets after 500 requests and
+/// loses everything on restart. This reads the append-only JSONL day files
+/// instead, so it survives restarts and covers whole UTC days.
+///
+/// `days` counts back from today (default 1 = today only, max 365);
+/// `limit` caps returned rows, newest first (default 5000). `total` reports how
+/// many rows were on disk for the window before the cap was applied.
+pub async fn history(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+        return e.into();
+    }
+    let days: u64 = params
+        .get("days")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .clamp(1, 365);
+    let limit: usize = params
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5000)
+        .clamp(1, 200_000);
+
+    let mut entries = state.recent_history(days);
+    // Newest first, matching the ring-backed endpoints.
+    entries.reverse();
+    let total = entries.len();
+    entries.truncate(limit);
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({
+            "days": days,
+            "limit": limit,
+            "total": total,
+            "returned": entries.len(),
+            "writer": state.history_stats(),
+            "entries": entries,
+        })),
+    )
+        .into_response()
+}
+
 pub async fn cache_health(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

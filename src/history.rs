@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn day_key_and_rfc3339_agree() {
         // 2026-12-08T14:52:35.471Z
-        let ts = 1_796_136_755_471u128;
+        let ts = 1_796_741_555_471u128; // 2026-12-08T14:52:35.471Z
         assert_eq!(day_key(ts), "2026-12-08");
         assert_eq!(rfc3339_utc(ts), "2026-12-08T14:52:35.471Z");
     }
@@ -637,10 +637,7 @@ mod tests {
 
         let removed = prune(dir.path(), 5).unwrap();
         assert_eq!(removed, 1);
-        assert!(!dir
-            .path()
-            .join(format!("{}.jsonl", day_key(old)))
-            .exists());
+        assert!(!dir.path().join(format!("{}.jsonl", day_key(old))).exists());
         assert!(dir
             .path()
             .join(format!("{}.jsonl", day_key(young)))
@@ -658,7 +655,11 @@ mod tests {
         ))
         .unwrap();
         let text = format!("{good}\n{{\"v\":1,\"seq\":2,\"tru");
-        std::fs::write(dir.path().join(format!("{}.jsonl", day_key(now_ms()))), text).unwrap();
+        std::fs::write(
+            dir.path().join(format!("{}.jsonl", day_key(now_ms()))),
+            text,
+        )
+        .unwrap();
 
         let recs = read_recent(dir.path(), 2);
         assert_eq!(recs.len(), 1, "the intact line survives");

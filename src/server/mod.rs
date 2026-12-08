@@ -123,6 +123,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/embedded-services", get(dashboard::embedded_services))
         .route("/v1/quota-share", get(dashboard::quota_share))
         .route("/v1/cache/health", get(dashboard::cache_health))
+        .route("/v1/history", get(dashboard::history))
         .route("/v1/endpoints", get(dashboard::endpoints_overview))
         .route("/v1/settings/custom-system-prompt", post(dashboard::custom_system_prompt_set))
         .route("/v1/provider-quotas", get(dashboard::provider_quotas))
@@ -137,6 +138,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // embedded web dashboard + PWA shell
         .route("/dashboard", get(dashboard::index))
         .route("/dashboard/{*path}", get(dashboard::asset))
+        // Upstream puts Home at `/home`; keep that path working so the
+        // dashboard's own links and deep links agree.
+        .route("/home", get(dashboard::index))
         .route("/", get(dashboard::root_redirect))
         .route("/v1/combos/test", post(misc::combos_test))
         // per-connection probe + header/timeout sidecar; the module owns its

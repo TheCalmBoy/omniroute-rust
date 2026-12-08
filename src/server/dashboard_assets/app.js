@@ -269,18 +269,19 @@ function buildSidebar(filter) {
       }
       const a = document.createElement('a');
       if (it.href) { a.target = '_blank'; a.href = it.href; }
-      else { a.href = '#' + it.id; a.dataset.page = it.p; }
+      else { a.href = itemPath(it.id); a.dataset.page = it.p; a.dataset.itemId = it.id; }
       const l = label(it.k, it.label);
       const sub = subLabel(it.k, it.sub) || it.sub;
       const icon = it.icon ? `<span class="material-symbols-outlined" style="color:${iconAccent(it.id)}">${esc(it.icon)}</span>` : '';
       a.innerHTML = icon + `<span class="txt"><div>${esc(l)}</div>` + (it.href ? '' : `<span>${esc(sub)}</span>`) + '</span>';
       if (!it.href) {
-        if (it.p === CURRENT_PAGE) a.classList.add('active');
+        if (CURRENT_ITEM ? it.id === CURRENT_ITEM : it.p === CURRENT_PAGE) a.classList.add('active');
         a.addEventListener('click', (e) => {
           e.preventDefault();
           nav.querySelectorAll('a').forEach((x) => x.classList.remove('active'));
           a.classList.add('active');
-          setPage(it.p);
+          CURRENT_ITEM = it.id;
+          setPage(it.p, { itemId: it.id, push: true });
         });
       }
       wrap.appendChild(a);
@@ -289,9 +290,96 @@ function buildSidebar(filter) {
   });
 }
 
+
+// Upstream path for every sidebar entry, matching Next.js's file tree so a URL
+// copied from the original OmniRoute works here. Keyed by nav item id.
+const ITEM_PATH = {
+  home: '/home',
+  endpoints: '/dashboard/endpoint',
+  'api-manager': '/dashboard/api-manager',
+  providers: '/dashboard/providers',
+  'embedded-services': '/dashboard/providers/services',
+  combos: '/dashboard/combos',
+  'combos-live': '/dashboard/combos/live',
+  quota: '/dashboard/quota',
+  'costs-quota-share': '/dashboard/costs/quota-share',
+  'context-settings': '/dashboard/context/settings',
+  'context-combos': '/dashboard/context/combos',
+  'context-caveman': '/dashboard/context/caveman',
+  'context-rtk': '/dashboard/context/rtk',
+  'context-headroom': '/dashboard/context/headroom',
+  'context-session-dedup': '/dashboard/context/session-dedup',
+  'context-ccr': '/dashboard/context/ccr',
+  'context-llmlingua': '/dashboard/context/llmlingua',
+  'context-lite': '/dashboard/context/lite',
+  'context-aggressive': '/dashboard/context/aggressive',
+  'context-ultra': '/dashboard/context/ultra',
+  'context-omniglyph': '/dashboard/context/omniglyph',
+  'compression-studio': '/dashboard/compression/studio',
+  'compression-exclusions': '/dashboard/compression/exclusions',
+  'cli-code': '/dashboard/cli-code',
+  'traffic-inspector': '/dashboard/tools/traffic-inspector',
+  'log-export': '/dashboard/log-export',
+  analytics: '/dashboard/analytics',
+  'analytics-combo-health': '/dashboard/analytics/combo-health',
+  'analytics-utilization': '/dashboard/analytics/utilization',
+  cache: '/dashboard/cache',
+  'analytics-compression': '/dashboard/analytics/compression',
+  'provider-stats': '/dashboard/provider-stats',
+  'costs-free-tiers': '/dashboard/free-tiers',
+  radar: '/dashboard/radar',
+  activity: '/dashboard/activity',
+  logs: '/dashboard/logs',
+  audit: '/dashboard/audit',
+  health: '/dashboard/health',
+  runtime: '/dashboard/runtime',
+  'resilience-connections': '/dashboard/resilience/connections',
+  translator: '/dashboard/translator',
+  playground: '/dashboard/playground',
+  batch: '/dashboard/batch',
+  'batch-files': '/dashboard/batch/files',
+  'settings-general': '/dashboard/settings/general',
+  'settings-storage': '/dashboard/settings/cache',
+  'settings-appearance': '/dashboard/settings/appearance',
+  'settings-resilience': '/dashboard/settings/resilience',
+  'settings-security': '/dashboard/settings/security',
+  'settings-sidebar': '/dashboard/settings/sidebar',
+  'resilience-cooldowns': '/dashboard/resilience/cooldowns',
+  'resilience-connections': '/dashboard/resilience/connections',
+  changelog: '/dashboard/changelog',
+};
+// Path for a nav item, falling back to `/dashboard/<id>`.
+function itemPath(id) {
+  return ITEM_PATH[id] || ('/dashboard/' + id);
+}
+
+// Reverse lookup: which nav item owns this path?
+function itemFromPath(pathname) {
+  const clean = pathname.replace(/\/+$/, '') || '/home';
+  for (const sec of NAV) {
+    for (const it of sec.items) {
+      if (it.href) continue;
+      if (ITEM_PATH[it.id] === clean) return it;
+    }
+  }
+  // Fall back to segment matching so extra trailing segments still resolve.
+  for (const sec of NAV) {
+    for (const it of sec.items) {
+      if (it.href) continue;
+      const p = ITEM_PATH[it.id];
+      if (p && clean.startsWith(p + '/')) return it;
+    }
+  }
+  return null;
+}
+
 // ── page registry ──
 const PAGES = {};
 let CURRENT_PAGE = 'home';
+// The specific sidebar entry the user landed on, when one is known. Needed
+// because several entries share one page (three '#logs' items); highlighting by
+// page id alone lights up all of them.
+let CURRENT_ITEM = null;
 let HOME_TIMER = null;
 function stopHomePolling() {
   if (HOME_TIMER) { clearInterval(HOME_TIMER); HOME_TIMER = null; }
@@ -315,34 +403,57 @@ function navItemFor(pageId, preferId) {
 // current page or a refresh/deep-link always boots to 'home'. Log pages and
 // the like are reached by opening the sidebar link, so the hash is the
 // natural target: /dashboard#logs, /dashboard#traffic-inspector.
-function pageFromHash() {
-  const h = decodeURIComponent((location.hash || '').replace(/^#/, '')).trim();
-  if (!h) return null;
-  // Accept either the section id or the page id ('#traffic-inspector' -> 'logs').
-  for (const sec of NAV) {
-    for (const it of sec.items) {
-      if (it.id === h || it.p === h) return it.p;
-    }
-  }
-  return PAGES[h] ? h : null;
-}
-function syncHash(id) {
-  const want = '#' + id;
-  if (location.hash !== want) {
-    history.replaceState(history.state, '', want); // replace, not push: no history bloat
-  }
+// Real paths instead of fragments: `/dashboard/<section>[/<item>]` mirrors
+// upstream's Next.js file tree (`dashboard/logs/activity/page.tsx`). The path
+// segment IS the sidebar entry, so three 'logs' pages stay distinguishable.
+//
+// NOTE: `setPage` takes the page id, not the item id. The URL is derived from
+// the item the user clicked, then the path is parsed back on refresh/deep link.
+function pageFromPath() {
+  if (location.pathname === '/home' || location.pathname === '/dashboard' || location.pathname === '/dashboard/') return 'home';
+  const it = itemFromPath(location.pathname);
+  if (it) return it.p;
+  // Unknown route: the server already 404s unknown sections, so land on Home
+  // rather than rendering a blank page.
+  return 'home';
 }
 
-function setPage(id, { sync = true } = {}) {
+// Sync the URL to the entry the user is on, replacing it in place (no history
+// bloat from re-renders) and pushing a real entry on actual navigation.
+function syncPath(id, itemId, { push = false } = {}) {
+  let target = itemId;
+  if (!target) {
+    const it = navItemFor(id, null);
+    target = it ? it.id : id;
+  }
+  const want = itemPath(target);
+  if (location.pathname !== want) {
+    if (push) history.pushState(null, '', want);
+    else history.replaceState(history.state, '', want);
+  }
+  return want;
+}
+
+function setPage(id, { sync = true, itemId = null, push = false } = {}) {
   const p = PAGES[id];
   if (!p) return;
+  if (itemId) CURRENT_ITEM = itemId;
+  else if (!itemId && CURRENT_ITEM) {
+    // Clicking a different page should drop the old item highlight; a page
+    // reached by path without a known item keeps whatever was current.
+    const stillThere = NAV.some((s) => s.items.some((i) => i.id === CURRENT_ITEM && i.p === id));
+    if (!stillThere) CURRENT_ITEM = null;
+  }
   stopHomePolling();
   CURRENT_PAGE = id;
-  // Sync the hash first so the nav-item lookup below matches the entry the
-  // user actually came to (several items share a page, e.g. three 'logs').
-  if (sync) syncHash(id);
   document.body.classList.remove('page-wide');
-  const it = navItemFor(id, decodeURIComponent((location.hash || '').replace(/^#/, '')));
+  // Resolve the entry from the item we navigated to, else the URL's path
+  // segment, else any entry for the page.
+  const preferId = itemId || (location.pathname.split('/').filter(Boolean).pop() || '');
+  const it = navItemFor(id, preferId);
+  // The resolved entry is the authority on which sidebar row is current —
+  // history restores and deep links never pass an itemId.
+  if (it && !it.href) CURRENT_ITEM = it.id;
   $('page-title').textContent = it ? label(it.k, it.label) : p.title;
   $('page-sub').textContent = it ? (subLabel(it.k, it.sub, it.subKey) || it.sub || '') : '';
   $('page-icon').textContent = (it && it.icon) || 'widgets';
@@ -352,7 +463,7 @@ function setPage(id, { sync = true } = {}) {
     for (const sec of NAV) for (const it of sec.items) if (it.p === id) return sec;
     return null;
   })();
-  const crumb = `<div class="breadcrumb"><a href="#home">${esc(T('sidebar.home') || 'Home')}</a>
+  const crumb = `<div class="breadcrumb"><a href="/home">${esc(T('sidebar.home') || 'Home')}</a>
     <span class="material-symbols-outlined" style="font-size:14px">chevron_right</span>
     <span>${esc((sectionOf && sectionOf.title) ? label(sectionOf.k, sectionOf.title) : '')}</span>
     <span class="material-symbols-outlined" style="font-size:14px">chevron_right</span>
@@ -362,10 +473,12 @@ function setPage(id, { sync = true } = {}) {
     el.addEventListener('click', () => setPage(el.dataset.goto));
   });
   if (p.after) p.after();
-  if (sync) syncHash(id);
+  // Write the URL from the entry we actually resolved (`it`), not the raw
+  // argument — on a deep link like /dashboard/logs/activity the caller passes
+  // only the page id, and using that would drop the item segment.
+  if (sync) syncPath(id, (it && it.id) || itemId, { push });
   window.scrollTo(0, 0);
 }
-
 function statusBadge(s) { return `<span class="${s < 400 ? 's-ok' : 's-err'}">${s}</span>`; }
 function fmtUptime(s) { return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm' : Math.floor(s / 3600) + 'h'; }
 function fmtKb(kb) { return kb >= 1048576 ? (kb / 1048576).toFixed(1) + ' GB' : Math.round(kb / 1024) + ' MB'; }
@@ -4881,7 +4994,8 @@ async function bootAuth() {
         localStorage.setItem('omniroute_session', v.token);
         $('login-error').textContent = '';
         showLogin(false);
-        setPage('home');
+        // Land on the page the URL asked for, not always Home.
+        setPage(pageFromPath() || 'home', { sync: false });
       } else $('login-error').textContent = r.status === 401 ? 'invalid password' : 'HTTP ' + r.status;
     } catch (e) { $('login-error').textContent = String(e); }
   });
@@ -5033,23 +5147,29 @@ async function bootAuth() {
     }
     return 'en';
   };
-  const target = pageFromHash() || 'home';
+  const target = pageFromPath() || 'home';
+  // Remember the exact entry the path names (/dashboard/logs/activity) so the
+  // sidebar highlights that one, not the page's first entry.
+  CURRENT_ITEM = (() => {
+    const seg = (location.pathname.match(/^\/dashboard\/(.+)$/) || [])[1];
+    const last = seg ? seg.split('/').filter(Boolean).pop() : '';
+    for (const sec of NAV) for (const it of sec.items) if (it.p === target && it.id === last) return it.id;
+    return null;
+  })();
   // Resolve the page before the language re-render: setLang() ends by calling
   // setPage(CURRENT_PAGE || 'home'), which would otherwise force a boot to 'home'
   // and overwrite the deep-linked hash. Seed CURRENT_PAGE so the re-render keeps it.
   CURRENT_PAGE = target;
   await setLang(detectLocale());
-  const first = $('sidebar-nav').querySelector('a[data-page]');
-  if (first) first.classList.add('active');
   const authed = await bootAuth();
   pollHealth();
   setInterval(pollHealth, 5000);
   if (authed) setPage(CURRENT_PAGE);
-  // Back/forward and manual hash edits re-resolve the page. Use replaceState
-  // inside setPage so navigation never pollutes history with one entry per click.
-  window.addEventListener('hashchange', () => {
-    const target = pageFromHash();
-    if (target) setPage(target);
+  // Back/forward re-resolves the page from the path. `/dashboard` itself is a
+  // client route now, so refresh and deep links land exactly where intended.
+  window.addEventListener('popstate', () => {
+    const target = pageFromPath();
+    if (target) setPage(target, { sync: false });
   });
   try { const h = await api('/api/health'); $('sidebar-ver').textContent = 'v' + (h.version || '?'); } catch {}
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/dashboard/sw.js').catch(() => {});
