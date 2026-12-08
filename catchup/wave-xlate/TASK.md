@@ -63,7 +63,7 @@ Fork's `src/translate/schema_guard.rs` (673 lines) mirrors 8 of them.
 
 Plus `helpers.rs:540 coerce_tool_schema` (recursive over `properties`/`patternProperties`/`definitions`/
 `$defs`/`items`/`anyOf`/`oneOf`/`allOf`), wired at `gemini.rs:229` and `openai_claude.rs:91/601`.
-And `is_malformed_regex` (`core/chat_core.rs:315`) — the invalid-syntax half of the regex rows.
+And `is_malformed_regex` (`core/chat_core.rs:311`) — the invalid-syntax half of the regex rows.
 
 Already-green tests that cover them: `schema_guard_tests.rs` (418 L, registered `mod.rs:17`,
 24 `#[test]`s — I checked, it is 24, not 14) + `helpers.rs` (19 `#[test]`s, of which 17 are the
