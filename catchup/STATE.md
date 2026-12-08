@@ -2162,3 +2162,4 @@ No `Cargo.toml`/`Cargo.lock` touch. No source change. No push.
 **State.** HEAD `52f6464`, working tree clean, 136 ahead of origin/main.
 `wave-sqlite/TASK.md` 746 L / 45,571 B; `wave-xlate/TASK.md` 356 L / 25,081 B.
 The 40 KB worker cap is met with ~5.4 KB headroom.
+**Tick 47 follow-up (same tick).** The wave-xlate row-2 edit landed, but a grep of `src/core/chat_core.rs` showed `is_malformed_regex` is at **:311**, not the `:315` the spec had carried from the same draft. Corrected (`fix(catchup): wave-xlate row 2 — :315 -> :311`). This is the *fourth* `:315`-style anchor error found in the same paragraph the prior tick had "verified", which is the reason to re-grep every anchor in a row rather than spot-check the first one.
