@@ -22,9 +22,10 @@ a separate worker run (Pi on DPSK-B, or Codex) gated by Section 6.
 Target branch: `catchup/main` on `omniroute-rust`. Upstream reference: full clone at
 `~/work/upstream` (EDGE commit `e5853e43`).
 
-² **Re-checked 2026-12-06 against a newer head**,
-`3a3e817aa971ae1cd31da1bd128c82badec5d1c9` (`release/v3.8.55`). Migrations
-`001`–`020` are byte-identical; `migrationRunner.ts` gained only a
+² **Re-checked 2026-12-08 20:5x against `3a3e817aa971ae1cd31da1bd128c82badec5d1c9`** — see the
+**tick 47 addendum** at the end of this file for the 001/007/009/018 line-column
+correction and the write-path alias correction. Migrations `001`–`020` are
+byte-identical; `migrationRunner.ts` gained only a
 `case "20261130222148"` guard for the date-named migration outside `001`–`020`,
 so `isSchemaAlreadyApplied` is still `:506` (call site `:1300`→`:1308`) and the
 `003/005/007/009/012/018/020` cases this task relies on are unchanged. An
@@ -46,7 +47,8 @@ still no tag; `001`–`020` were byte-identical, head had 269 files not 268 — 
 The Rust fork has **no SQL persistence**. Durable state lives in JSON files written
 by two atomic persist sites — `fn persist`
   (`src/server/providers_admin.rs:569-574`, connections) and
-  `fn persist_extras` (`:576-586`, the extras sidecar) — and aggregate state
+  `fn persist_extras` (`:576-586`, the extras sidecar, which writes
+  `provider-connection-extras.json`) — and aggregate state
   lives in-memory on `AppState`. Upstream (TypeScript, `better-sqlite3`) has **268 SQL
 migrations** under `~/work/upstream/src/lib/db/migrations/`. `catchup/DELTA.md:18`
 records this as *structural divergence — needs user decision*. `catchup/REPORT.md:53`
@@ -178,9 +180,9 @@ files and diffing them against `001`'s column list.
 
 | Migration | Column(s) it `ADD`s | Already in 001? |
 |-----------|---------------------|-----------------|
-| 007_search_request_type.sql | `call_logs.request_type` | **yes** (`001:125-131`) |
+| 007_search_request_type.sql | `call_logs.request_type` | **yes** (`001:131`) |
 | `009_requested_model.sql` | `call_logs.requested_model` | **yes** (`001:120`) |
-| `018_call_logs_detailed_tokens.sql` | `call_logs.tokens_cache_read`, `.tokens_cache_creation`, `.tokens_reasoning` | **yes** (`001:125-131`) |
+| `018_call_logs_detailed_tokens.sql` | `call_logs.tokens_cache_read`, `.tokens_cache_creation`, `.tokens_reasoning` | **yes** (`001:127-129`) |
 
 That means on a *fresh* database those three emit SQLite error
 `duplicate column name: <col>`.
@@ -200,6 +202,14 @@ case "018": return (hasColumn(db,"call_logs","tokens_cache_read") &&
 and on a true `duplicate column name` it falls back to
 `applyMigrationSkippingExistingColumns` + `assertAddedColumnsPresent`
 (`:1331-1340`). Every applied version is recorded in `_omniroute_migrations`.
+
+**Prerequisite fact (verified 2026-12-08; the earlier "001:120-131" is superseded):**
+`001_initial_schema.sql` declares every column that 007/009/018 add: `tokens_cache_read`
+/`:127`, `tokens_cache_creation`/`:128`, `tokens_reasoning`/`:129`, `cache_source`/`:130`
+and `request_type`/`:131` in the `call_logs` block, and `requested_model`/`:120`. The
+same three token columns also appear on `usage_history` at `:97-99` with `DEFAULT 0`,
+which is why 012 exists at all. So 007/018 collide on `:127-131` and 009 collides on
+`:120` — no overlap between the three migrations' own targets, and `001` carries every one.
 
 **`sqlx::migrate!` has no equivalent.** It is a strict ordered runner: it executes each
 file and aborts the whole boot on the first SQL error. So the Section 9 acceptance line
@@ -247,12 +257,18 @@ so they diverge from upstream.
    so it cannot express "skip exactly 7, 9 and 18".
    **Scope guard:** upstream's `isSchemaAlreadyApplied` switch also lists 003, 005 and 020.
    Those do **not** collide on a fresh DB — verified by reading 001: `provider_nodes`
-   (`001:48-57`) has no `chat_path`/`models_path`, and `combos` (`001:66-72`) has neither
-   the agent fields nor `sort_order`. Filter **only** 7, 9, 18. Removing 5 or 20 would
+   (`001:48-57`, DDL 48-57; the `provider_connections` block ends at 43) has no
+   `chat_path`/`models_path`, and `combos` (`001:66-72`) has neither the agent fields
+   nor `sort_order`. Filter **only** 7, 9, 18. Removing 5 or 20 would
    silently drop real DDL.
+   **Line-range correction (2026-12-08):** the "001:120-131" in the fallback stub comment
+   and in the acceptance criterion is wrong. It mixes 001:120 (`requested_model`, 009's
+   target) into a range for 007/018. 007/018 targets are **001:127-131**;
+   009's is **001:120**. Both the stub and the criterion were corrected inline below.
 2. Fallback — if the filter above does not work on the pinned sqlx version, copy the 14 files
    verbatim into `src/db/migrations/` but ship 007/009/018 as
-   `-- fork-note: superseded by 001; columns already present at 001:120-131` comment-only
+   `-- fork-note: superseded by 001; columns already present at 001:127-131 (007/018)
+   or 001:120 (009) -- comment-only
    stubs, preserving the filename and sequence number. Diverges from upstream file content,
    so it must be called out explicitly in the PR body.
 3. Not acceptable — deleting 007/009/018 from the set. Sequence numbers must stay reserved
@@ -429,9 +445,13 @@ super::migrator().run(&pool).await?;
 > |---|---|
 > | Struct | `src/server/providers_admin.rs:63` `ProviderConnectionStore` |
 > | **Read (boot)** | `:70-80` `ProviderConnectionStore::new` → `std::fs::read_to_string(path)` |
-> | **Write** | `:569-574` `fn persist` → temp file + `rename` (atomic, mode 0600) |
+> | **Write**: `:569-574` `fn persist` → temp file + `rename` (atomic, mode 0600) via the
+  helper at `src/server/providers_admin.rs:697` (the `src/lib.rs:80` citation in this
+  file is the other function with the same contract — `write_secret_file` is at
+  `src/lib.rs:77`, `set_file_mode_600` at `src/lib.rs:57` — and either one satisfies the
+  requirement; `providers_admin` uses its own local `write_private_json`).
 > | Mutators that call `persist` | `:644 upsert`, `:661 remove` |
-> | Secret-write helper (already exists) | `src/lib.rs:80 write_secret_file`, `src/lib.rs:60 set_file_mode_600` |
+> | Secret-write helper (already exists) | `src/lib.rs:77 write_secret_file`, `src/lib.rs:57 set_file_mode_600` |
 
 The first boot after this change finds `$DATA_DIR/provider-connections.json`
 on disk (read today by `ProviderConnectionStore::new`,
@@ -474,12 +494,13 @@ Specifically (all paths verified against this tree at `a1ea7fc`):
   Use a single transaction per persistence call; do not open a fresh connection per write.
 - **Preserve the 0600 contract.** `persist` today writes a temp file at mode
   `0o600` and `rename`s over the target, falling back to
-  `crate::write_secret_file` (`src/lib.rs:80`). Those files hold upstream API
+  `crate::write_secret_file` (`src/lib.rs:77`). Those files hold upstream API
   keys in plaintext. The SQLite replacement must not regress this: create
   `omniroute.db` (and its `-wal`/`-shm` sidecars) so that the data dir does not
   become world-readable. There is an existing regression test —
-  `src/server/providers_admin.rs:197 credentials_are_written_without_world_read`
-  — **keep it green**; it is the guard for this exact requirement.
+  `src/server/providers_admin.rs:1457` (`secret_file_permission_tests`) — **keep it green**; it is
+  the guard for this exact requirement. (`:197` was the location in an earlier draft; the test
+  module moved when `ProviderConnectionStore` was inserted at `:540`.)
 - **No change** to `/v1/api-keys*`, `/v1/combos*`, `/v1/quotas`, `/v1/logs`
   route handlers in this spike. Their tables exist but are not yet authoritative.
 
@@ -497,8 +518,8 @@ Specifically (all paths verified against this tree at `a1ea7fc`):
   `pool.close().await` so WAL checkpoints cleanly. The axum graceful-shutdown
   hook lives in **`src/cli.rs`**, not in `src/server/mod.rs` or `src/main.rs`:
   `cli::serve` awaits `axum::serve(...).with_graceful_shutdown(shutdown_signal())`
-  (`src/cli.rs:104-108`) and `shutdown_signal()` sits right below it
-  (`src/cli.rs:118`). Patch the `cli::serve` body *after* `.await?` returns and
+  (`src/cli.rs:62-70`, `.await?` at `:67`) and `shutdown_signal()` sits right below it
+  (`src/cli.rs:72`). Patch the `cli::serve` body *after* `.await?` returns and
   before the process exits — the state it needs is the `AppState` the handler
   already owns. Do not `std::process::exit` without closing the pool; it leaves
   the `-wal` file in a state that requires recovery.
@@ -551,9 +572,12 @@ If rolled back: revert the `Cargo.toml` change first, then the new `src/db/` mod
 A dispatched worker (Pi on DPSK-B, or Codex) does these steps in order. Do
 not skip the gate check at step 0.
 
-0. **Pre-flight**: confirm `git status` is clean on `catchup/main`, and that the
-   Section 6 baseline is recorded in Section 8 (fill it in now if not). If the
-   baseline is missing, **stop and measure it first** — the gate depends on it.
+0. **Pre-flight**: confirm `git status --porcelain` is empty on `catchup/main`, then check whether a
+   writer owns `src/`. If `git status` is clean AND no live session is mid-edit, proceed. If the
+   tree is dirty, **stop and hand off** — the spike swaps two functions in
+   `providers_admin.rs` and the spec must not be dispatched against a working tree someone else is
+   editing. Then confirm the Section 6 baseline is recorded in Section 8 (fill it in now if not).
+   If the baseline is missing, **stop and measure it first** — the gate depends on it.
 1. **Branch**: `git checkout -b catchup/wave-sqlite` from `catchup/main`.
 2. **Read before writing**: read the 14 in-scope files listed in Section 3 from
    `~/work/upstream/src/lib/db/migrations/` (the 6 N/A ones are recorded as
@@ -671,3 +695,50 @@ This spike is done when **all** of the following are true:
 - Not introducing `chrono`, `time`, or any other date/time crate.
 - Not adding a migration-runner CLI subcommand. `sqlx::migrate!` at boot is
   sufficient; a manual `omniroute db migrate` command is a later decision.
+
+---
+
+## 11. Tick-47 addendum — four anchor corrections, all measured 2026-12-08
+
+Supersedes conflicting numbers above; where a block above still shows an old
+figure, this addendum wins. (Kept here rather than folded into §3.3 because the
+rest of §3.3 is being read before the worker touches code.)
+
+**A. 001 column anchors.** One range does not cover all three migrations:
+
+| Migration target | 001 line | Verified column |
+|---|---|---|
+| 007 `request_type` | **131** | `request_type TEXT,` |
+| 018 `tokens_cache_read` / `.tokens_cache_creation` / `.tokens_reasoning` | **127 / 128 / 129** | those three in order |
+| 009 `requested_model` | **120** | `requested_model TEXT,` |
+
+`001:125` is `tokens_in`, `:126` `tokens_out`. Any "001:120-131" phrasing mixes the
+009 target into the 007/018 range — use the table. (Still holds at
+`3a3e817aa971ae1cd31da1bd128c82badec5d1c9`; migrations 001–020 are byte-identical.)
+
+**B. 001 table positions — verified, not corrected.** `provider_connections` ends 43,
+`idx_pc_priority` 46, `provider_nodes` **48–57**, `key_value` 59–65, `combos`
+**66–72**, `api_keys` 74+. The earlier in-file note that "48 is a header comment" was
+wrong; 48 is the `CREATE TABLE` line.
+
+**C. The 0600 helper.** `ProviderConnectionStore::persist` calls the **file-local**
+`write_private_json` at `src/server/providers_admin.rs:697` (call sites `:570`/`:582`);
+it does **not** call `crate::write_secret_file`. `write_secret_file` is `src/lib.rs:77`,
+`set_file_mode_600` `src/lib.rs:57` (the spec's `:80`/`:60` were off by 3 each). Both
+keep the 0600 contract, so either citation is acceptable, but a worker editing
+`providers_admin.rs` must not assume `write_secret_file` is in scope there. The
+regression test is **`src/server/providers_admin.rs:1457`** in
+`mod secret_file_permission_tests` (`credentials_are_written_without_world_read`) —
+**not** `:197`, which is a header block. That module is the only place the 0600
+invariant is asserted.
+
+**D. Already-correct, now verified — do not "correct" these next tick.** 007 = 4 L/315 B;
+009 = 9 L/532 (10 non-empty lines; `wc -l` gives 9 because of the two-part index
+statement); 018 = 6 L/417 B; 012 = 14 L/670 B, **no trailing newline** (`tail -c1` is
+`3b`), so a byte copy adds nothing; 014 = 15 L/478 B and opens with the mislabelled
+`-- 013_unified_log_artifacts.sql` header (copy verbatim); 001 = 226 L/6420 B.
+
+**Acceptance delta:** the §9 `Cargo.lock` row still says "+48 new entries, 0 removed,
+0 version bumps". That is the *predicted* set, not a threshold. The gate is §4.1 step 5
+(pre-existing `[[package]]` name+version pairs identical; all new names in the sqlx
+family). Do not fail a worker for the count differing.

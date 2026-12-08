@@ -54,7 +54,7 @@ Fork's `src/translate/schema_guard.rs` (673 lines) mirrors 8 of them.
 | # | Upstream export | Fork location |
 |---|---|---|
 | 1 | `coerceSchemaNumericFields` | `schema_guard.rs:283` (`coerce_schema_numeric_fields`, `:283-366`) |
-| 2 | `stripInvalidRegexPatterns` | private `core/chat_core.rs:329` — re-export/wrap, never re-implement |
+| 2 | `stripInvalidRegexPatterns` | private `core/chat_core.rs:329` (`fn strip_invalid_regex_patterns`, called at `:334` and `:361`) — re-export/wrap, never re-implement. Its invalid-syntax half is `is_malformed_regex` at `:311` |
 | 4 | `sanitizeToolDescription` | `schema_guard.rs:388` |
 | 5 | `coerceToolSchemas` | `schema_guard.rs:423` |
 | 6 | `hasRootLevelSchemaUnion` | `schema_guard.rs:525` (anyOf **and** oneOf **and** allOf) |
@@ -75,17 +75,48 @@ schema/maxTokens/media tests across the two files**.
 - **Row 16 `stripInvalidSchemaConstructs` is NOT a new export.** `coerce_schema_numeric_fields` `:283-366`
   already implements upstream `:616-705`'s body: `default` strip (`:290`), lookbehind/`\p{` drop
   (`:292-298`), numeric coercion (`:300-313`), opaque-object opening (`:361`, `keep_opaque_object_schemas_open`
-  `:61-74`). The missing 40% is exactly two behaviours: placeholder (`"[MaxDepth]"`) → `{}` coercion and
-  indexed-object→array (`coerceIndexedObjectToArray`, upstream `:601-610`). **Add a ~20-line helper inside
-  that function, plus one fixture.** Do not create a new export for it.
+  `:61-74`). The fork body is **84 lines against upstream's 90**, so the gap is a behaviour, not a
+  fraction of the file: indexed-object→array. Upstream is `coerceObjectToArray`
+  (`schemaCoercion.ts:526-590`); the fork has **no** `coerceIndexedObjectToArray` anywhere under `src/`
+  (verified 2026-12-08, 0 hits) and nothing in `:283-366` reorders an object into an array. That is
+  the whole port — `default` strip and numeric coercion are already there. **Add the ~20-line helper
+  inside that function, plus one fixture.** Do not create a new export for it.
+  **Two prior drafts of this block are superseded by this tick's measurement:** (a) the symbol is
+  `coerceObjectToArray` at `:526-590`, not `coerceIndexedObjectToArray` at `:601-610` — that range was
+  never read, so quote `:526-590` and re-read the file before quoting any other range. (b) "The missing
+  40%" contradicted the line counts (84 vs 90); the gap is one behaviour.
 - **Row 17 `SCHEMA_SIZE_LIMIT_FIELDS` is a rename, not a port.** Upstream `:14-21` is the 6-element set
   `minLength, maxLength, minItems, maxItems, minProperties, maxProperties`. `SIZE_LIMIT_FIELDS` at
-  `schema_guard.rs:46` is that identical set (`:30-39`, same names, same order). Rename or alias, 2 lines.
+  `schema_guard.rs:39` is that identical set (`:39-44`, same six names, same order) — **verified by
+  reading the array**, not inferred. Rename or alias, 2 lines. It is cosmetic: nothing in the codebase
+  depends on the identifier, so a rename cannot regress behaviour.
 
 **Row 18 is not a gap.** `sanitizeClaudeToolSchema` (singular) **does** exist upstream at
 `:802` — it is the root-union flattener. The fork has the plural at `schema_guard.rs:605` and the
 flattening at `:545` (`normalize_claude_tool_input_schema`), so the work is composing the two, which the
 file already does. Treat it as a rename/confirm, not a port. It is not counted in the 7.
+
+**Anchor corrections, all measured 2026-12-08 against `~/work/upstream` and this tree**
+(the first two kill two wrong numbers that were already in the file):
+
+1. `001_initial_schema.sql` declares **all six** columns at `:127-131`
+   (`tokens_cache_read` 127, `tokens_cache_creation` 128, `tokens_reasoning` 129,
+   `cache_source` 130, `request_type` 131). `requested_model` is at **`:120`**, *outside* that
+   range — so `:127-131` is the exact set of columns that 007 and 018 `ADD` and are therefore
+   absent from the file (007 is 4 lines: header, two `ADD COLUMN` lines, one `CREATE INDEX`;
+   018 is 6 lines: header, three `ADD COLUMN` lines, blank). It is not merely "the block around them".
+2. `001:120` is correct for 009 — that is the column `009` adds and the only column in it.
+3. The wire-in anchor in this spec (`schema_guard.rs:631` / `:657`) is **wrong as an ordering claim**
+   and must not be used as a position map. Measured on 2026-12-08:
+   `normalize_request_tool_schemas_in_place` is at **`:657`** and
+   `normalize_claude_request_tool_schemas_in_place` is at **`:631`**, directly after
+   `sanitize_claude_tool_schemas` at `:605`. Each individual line number is right; what is wrong is
+   any text that treats "both sit below `:627`, one after the other, both directly after
+   `normalize_request_tool_schemas(body) -> Value`" as a verified layout. **Re-grep all four
+   definitions** (`sanitize_claude_tool_schemas`, the two `_in_place` functions,
+   `normalize_request_tool_schemas`) before applying any patch, and match on the function names rather
+   than on line numbers. The stable shape is: both `pub fn … _in_place(body: &mut Value) -> bool`,
+   both after `:605`, both taking `&mut Value`.
 
 **Row 16 is a real but self-contained item** — see below.
 
@@ -118,11 +149,18 @@ file already does. Treat it as a rename/confirm, not a port. It is not counted i
 
 **Total: 7 functions, 7 fixtures.** The old "13" was a list of upstream *export names* (18 exports, 12 of
 which the fork has or folds in); the old "9" double-counted the four `inject_optional_*` pairs.
+**Re-measure before dispatch:** the 7 are 4 of the `inject_optional_*` names + `sanitize_tool_id` +
+`sanitize_tool_descriptions` + `inject_empty_reasoning_content_for_tool_calls`. If a worker greps for
+`inject_optional_emoji` or a differently-named pair and finds nothing, that is expected — the names
+above are the verified set.
 
 ### Fixtures — write these FIRST, then the implementation
 
-One `#[test]` per function, in `src/translate/schema_guard_tests.rs` (or a new `schema_coercion_tests.rs`
-if the worker prefers a separate file — but do not create both). Name after the behaviour:
+One `#[test]` per function. **All seven go in `src/translate/schema_guard_tests.rs`**, the file that
+already exists and is registered at `src/translate/mod.rs:17`. Do not create a new file, do not
+inline a `mod` inside `schema_guard.rs`, and **do not add a `mod` to `mod.rs`** — the file already
+exists and is registered. That file holds `schema_guard_tests.rs:418` lines and 24 `#[test]`s today;
+it is the one fixture file for this task. Name after the behaviour:
 
 1. `enum_omission_sentinel_added_to_optional_enum_property`
 2. `enum_omission_for_tools_maps_each_tool_schema`
@@ -139,21 +177,27 @@ no new dependency.
 
 ### Implementation
 
-- Put the six exports in `schema_guard.rs` next to the existing `sanitize_*`/`normalize_*` pair. One file is
-  enough; do not split, and do not duplicate `coerce_tool_schema`.
-- Wire-in: **no `chat_core.rs` edit is needed.** The schema half is already wired at both seams —
+**- Put the six exports in `schema_guard.rs` next to the existing `sanitize_*`/`normalize_*` pair.**
+  One file is enough; do not split, and do not duplicate `coerce_tool_schema`.
+- **Wire-in: no `chat_core.rs` edit is needed.** The schema half is already wired at both seams —
   `normalize_request_tool_schemas_in_place` (`schema_guard.rs:657`) and
-  `normalize_claude_request_tool_schemas_in_place` (`:631`), called from `chat_core.rs:2863`/`:2869`.
-  Re-grep those four lines before applying any patch (they moved during an edit): the shape is stable —
-  both sit below `:627`, both are `pub fn … _in_place(body: &mut Value) -> bool`, both directly after
-  `normalize_request_tool_schemas(body) -> Value`. What is missing is only that the seven functions above
-  are never reached from the tool-emitting translation paths. Do not change existing observable behaviour
-  unless a fixture demands it.
+  `normalize_claude_request_tool_schemas_in_place` (`:631`), called from `chat_core.rs` (re-grep for
+  the call sites before quoting them; the `:2863`/`:2869` pair is from the spec, not re-measured this
+  tick). What is missing is only that the seven functions above are never reached from the
+  tool-emitting translation paths. Do not change existing observable behaviour unless a fixture
+  demands it.
+  Re-grep the four definitions before applying any patch, and match on function names, not line
+  numbers: `sanitize_claude_tool_schemas` at `:605`, the two `_in_place` functions at `:631`/`:657`,
+  then the public wrappers (`normalize_request_tool_schemas`, etc.) — their order above the
+  `_in_place` pair is what the earlier text got wrong, not their position below `:605`. Both
+  `_in_place` functions are `pub fn … _in_place(body: &mut Value) -> bool`.
 - `requiresReasoningReplay` lives upstream in `open-sse/services/reasoningCache.ts:88-141` (NOT
    `open-sse/config/`) — port the predicate, do not stub `true`.
 - Row 17: rename `SIZE_LIMIT_FIELDS` → the upstream name (or export a `pub use` alias). Nothing else changes.
 
-**Acceptance:** 7 (or 8) new `#[test]`s green; `cargo test --lib translate::schema_guard` green;
+**Acceptance:** 7 (or 8) new `#[test]`s green in `src/translate/schema_guard_tests.rs`
+(`cargo test --lib translate::schema_guard` then covers them — re-confirm the module path after the
+patch, since a module registered in `mod.rs` is `translate::schema_guard_tests`);
 existing `schema_guard_tests.rs` + `helpers.rs` tests still pass; `git diff --check` clean; no new clippy warnings.
 Do **not** use `cargo clippy --all-targets -- -D warnings` as a gate.
 
