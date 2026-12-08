@@ -76,14 +76,18 @@ schema/maxTokens/media tests across the two files**.
   already implements upstream `:616-705`'s body: `default` strip (`:290`), lookbehind/`\p{` drop
   (`:292-298`), numeric coercion (`:300-313`), opaque-object opening (`:361`, `keep_opaque_object_schemas_open`
   `:61-74`). The fork body is **84 lines against upstream's 90**, so the gap is a behaviour, not a
-  fraction of the file: indexed-object→array. Upstream is `coerceObjectToArray`
-  (`schemaCoercion.ts:526-590`); the fork has **no** `coerceIndexedObjectToArray` anywhere under `src/`
-  (verified 2026-12-08, 0 hits) and nothing in `:283-366` reorders an object into an array. That is
-  the whole port — `default` strip and numeric coercion are already there. **Add the ~20-line helper
-  inside that function, plus one fixture.** Do not create a new export for it.
+  fraction of the file: indexed-object→array. Upstream's helper is named **`coerceIndexedObjectToArray`**
+  (`schemaCoercion.ts:601-611`, private `function`, not exported; called at `:635` inside
+  `stripInvalidSchemaConstructs`' `ARRAY_SCHEMA_KEYS` branch) — there is **no**
+  `coerceObjectToArray` anywhere in the upstream tree (grep: 0 hits). The fork has **no**
+  equivalent anywhere under `src/` (verified 2026-12-08, 0 hits) and nothing in `:283-366`
+  reorders an object into an array. That is the whole port — `default` strip and numeric
+  coercion are already there. **Add the ~20-line helper inside that function, plus one fixture.**
+  Do not create a new export for it.
   **Two prior drafts of this block are superseded by this tick's measurement:** (a) the symbol is
-  `coerceObjectToArray` at `:526-590`, not `coerceIndexedObjectToArray` at `:601-610` — that range was
-  never read, so quote `:526-590` and re-read the file before quoting any other range. (b) "The missing
+  `coerceIndexedObjectToArray` at `:601-611` — the earlier text said `coerceObjectToArray` at
+  `:526-590`, which does not exist; the line was never read, so this block is the corrected
+  version. Re-read the file before quoting any other range. (b) "The missing
   40%" contradicted the line counts (84 vs 90); the gap is one behaviour.
 - **Row 17 `SCHEMA_SIZE_LIMIT_FIELDS` is a rename, not a port.** Upstream `:14-21` is the 6-element set
   `minLength, maxLength, minItems, maxItems, minProperties, maxProperties`. `SIZE_LIMIT_FIELDS` at
@@ -102,9 +106,11 @@ file already does. Treat it as a rename/confirm, not a port. It is not counted i
 1. `001_initial_schema.sql` declares **all six** columns at `:127-131`
    (`tokens_cache_read` 127, `tokens_cache_creation` 128, `tokens_reasoning` 129,
    `cache_source` 130, `request_type` 131). `requested_model` is at **`:120`**, *outside* that
-   range — so `:127-131` is the exact set of columns that 007 and 018 `ADD` and are therefore
-   absent from the file (007 is 4 lines: header, two `ADD COLUMN` lines, one `CREATE INDEX`;
-   018 is 6 lines: header, three `ADD COLUMN` lines, blank). It is not merely "the block around them".
+   range. So `:127-131` is the exact set of columns that 007 and 018 re-add — but **001
+   declares them**, so the range is *not* "absent from the file"; it is the set of columns that
+   the three migrations would re-`ADD` on a schema where they already exist. (007 is 4 lines:
+   header, one `ADD COLUMN`, one `CREATE INDEX`; 018 is 6 lines: header, three `ADD COLUMN` lines, blank.)
+   The practical consequence is the §3.3 duplicate-column problem, not a schema gap.
 2. `001:120` is correct for 009 — that is the column `009` adds and the only column in it.
 3. The wire-in anchor in this spec (`schema_guard.rs:631` / `:657`) is **wrong as an ordering claim**
    and must not be used as a position map. Measured on 2026-12-08:
@@ -340,10 +346,15 @@ The fork has no constant file — add both to the maxTokens module if referenced
 - [x] Gap 1 (17 fixtures) — shipped `956f14a`.
 - [x] Gap 2 maxTokens (9 fixtures) — shipped in `helpers.rs:67-188`; 19 `#[test]`s total.
 - [x] Gap 2 schema fixtures 1-5, 10-ish, 11-13 + the whole-body pass — already in `schema_guard_tests.rs`.
-- [ ] **Gap 2 schema — 7 functions + 7 fixtures (§1).** Open. The 9 absent names are the inject_optional_*
-      pair ×2, `sanitize_tool_id`, `sanitize_tool_descriptions`, `inject_empty_reasoning_content_for_tool_calls`.
-      Row 16 is a ~20-line helper inside `coerce_schema_numeric_fields`; row 17 is the `SIZE_LIMIT_FIELDS` rename.
-      **Do not write `strip_invalid_schema_constructs` as a named export.**
+- [ ] Gap 2 schema — 7 functions + 7 fixtures (§1). Open. The working list is the 7
+      `inject_optional_enum_omission_*` / `inject_optional_string_omission_*` names
+      (`*_sentinel` `:449`/`:480`, `*_for_tools` `:466`/`:497`), `sanitize_tool_id`
+      (`:522-526`), `sanitize_tool_descriptions` (`:517-520`) and
+      `inject_empty_reasoning_content_for_tool_calls` (`:528-549`).
+      Row 16 is a ~20-line helper inside `coerce_schema_numeric_fields`; row 17 is the
+      `SIZE_LIMIT_FIELDS` rename. **Do not write `strip_invalid_schema_constructs` as a named
+      export.** (A prior draft said "9 absent names" and then listed 7 — the count was wrong,
+      the list was right.)
 - [ ] Gap 3 (22 fixtures) — BLOCKED on the `deepseek-web` lane (§2).
 - [ ] Gap 4 (8 fixtures) — BLOCKED on a transform that does not exist in upstream either (§3).
 - [ ] `cargo build --release` succeeds; binary ≤ +1 MB vs baseline.
