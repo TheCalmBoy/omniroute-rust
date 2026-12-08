@@ -5,44 +5,54 @@ a separate worker run (Pi on DPSK-B, or Codex) gated by Section 6.
 
 > **APPROVED-EXCEPTION — `Cargo.toml` edit.** This spike is the ONE time a worker may
 > add a dependency without the normal crates.io review: `sqlx` with the `sqlite` +
-> `runtime-tokio-rustls` + `macros` features goes into `[dependencies]` (exact block in
-> §"Append to [dependencies]"). Constraint: `Cargo.toml` and `Cargo.lock` land in the
-> **same commit**, no version outside `sqlx = "0.8"`, no transitive crate name invented by
+> `runtime-tokio` + `tls-rustls` + `migrate` + `macros` features goes into
+> `[dependencies]` (exact block in §4.1). Constraint: `Cargo.toml` and `Cargo.lock` land in the
+> **same commit**, no version outside the `sqlx = "0.9"` block in §4.1, no transitive crate name invented by
 > hand. Any diff that touches `Cargo.toml` for a crate other than `sqlx`, or edits
 > `Cargo.lock` alone, is rejected by the reviewer. This exception does NOT extend to normal
 > waves — for all other tasks the "no new crates" rule stands.
+>
+> **Re-checked against the crates.io API 2026-12-08** (`sqlx`, `sqlx-sqlite`,
+> `sqlx-core`, `sqlx-macros`, `sqlx-macros-core`): newest = `max_version` =
+> **0.9.1** on all five, then `0.9.0` / `0.9.0-alpha.1`. In the 0.8 line only
+> **`0.8.4` is yanked**; `0.8.6` and `0.8.5` are live. So 0.8 is **not**
+> abandoned — the `Migrator` API difference in §4.1 is the only thing forbidding
+> it. `sqlx = "0.9"` is the pin; the measured lock resolves to `0.9.1`.
 
 Target branch: `catchup/main` on `omniroute-rust`. Upstream reference: full clone at
 `~/work/upstream` (EDGE commit `e5853e43`).
 
-² **Re-checked 2026-12-06 00:35 +0330 against a newer head**,
-`3a3e817aa971ae1cd31da1bd128c82badec5d1c9` (`release/v3.8.55` advanced again).
-Migrations `001`–`020` are still byte-identical, and
-`migrationRunner.ts` gained only +8 lines: a new `case "20261130222148"` guard for
-the *date-named* call-log-quota-metadata migration noted in the pin note below —
-i.e. a migration outside `001`–`020`. The `003`/`005`/`007`/`009`/`012`/`018`/`020`
-cases this task relies on are unchanged, and `isSchemaAlreadyApplied` is still at
-`:506` (call site moved `:1300`→`:1308`). No text below changes. Do not re-pin.
+² **Re-checked 2026-12-06 against a newer head**,
+`3a3e817aa971ae1cd31da1bd128c82badec5d1c9` (`release/v3.8.55`). Migrations
+`001`–`020` are byte-identical; `migrationRunner.ts` gained only a
+`case "20261130222148"` guard for the date-named migration outside `001`–`020`,
+so `isSchemaAlreadyApplied` is still `:506` (call site `:1300`→`:1308`) and the
+`003/005/007/009/012/018/020` cases this task relies on are unchanged. An
+earlier check at `2d2ca257` reached the same conclusion (+202 commits, no change
+to `001`–`020`). Head has 269 migration files vs 268 in this clone. Port from
+`e5853e43` verbatim; **do not re-pin** (`catchup/UPSTREAM_PIN.json` is
+`"frozen": true`). Upstream applies files in timestamp order, so `001`–`241`
+run before date-named ones.
 
 The prior pin check: **re-verified 2026-12-05T19:25+03:30** — upstream default branch
 had moved (`release/v3.8.55` → `2d2ca257f9044b407f9c29e63023498a7dfae50a`, +202
 commits / +734 files); `release/v3.8.56` was the same commit, still no tag.
-**Migrations `001`–`020` are byte-identical** between `e5853e43` and `2d2ca25`, so the Section 3
-inventory below is unchanged — port from `e5853e43` verbatim, do not re-pin
-(`catchup/UPSTREAM_PIN.json` is `"frozen": true`). The single migration added at
-head is `20261130222148_call_logs_quota_metadata.sql` — date-named, outside
-`001`–`020`; head now has 269 migration files, not 268. Note for any future scope
-expansion: upstream applies files in timestamp order, so `001`–`241` run first,
-then date-named ones like this.
+**Migrations `001`–`020` are byte-identical** between `e5853e43` and `2d2ca25`,
+so the Section 3 inventory below is unchanged — port from `e5853e43` verbatim,
+do not re-pin (`catchup/UPSTREAM_PIN.json` is `"frozen": true`). The single
+migration added at head is `20261130222148_call_logs_quota_metadata.sql` —
+date-named, outside `001`–`020`; head now has 269 migration files, not 268 (see
+² above for the full pin note).
 
 ---
 
 ## 1. Why this task exists
 
 The Rust fork has **no SQL persistence**. Durable state lives in JSON files written
-by one atomic persist site — `fn persist`, `src/server/providers_admin.rs:569-574`
-  (temp file at mode `0o600` + `rename`) — and aggregate state lives in-memory on
-`AppState`. Upstream (TypeScript, `better-sqlite3`) has **268 SQL
+by two atomic persist sites — `fn persist`
+  (`src/server/providers_admin.rs:569-574`, connections) and
+  `fn persist_extras` (`:576-586`, the extras sidecar) — and aggregate state
+  lives in-memory on `AppState`. Upstream (TypeScript, `better-sqlite3`) has **268 SQL
 migrations** under `~/work/upstream/src/lib/db/migrations/`. `catchup/DELTA.md:18`
 records this as *structural divergence — needs user decision*. `catchup/REPORT.md:53`
 records the chosen direction: **port via sqlx + SQLite**, not a JSON re-map.
@@ -121,17 +131,23 @@ fork-specific deviation is needed.
 table as "skipped: route missing", but do **not** run their SQL. The migration
 runner must still reserve their sequence numbers so a later wave can slot them in.
 
+> Header-comment drift (harmless, 2026-12-06): upstream
+> `014_unified_log_artifacts.sql` still opens with the comment
+> `-- 013_unified_log_artifacts.sql`. Copy verbatim — do not "fix" it. It matches
+> the 15 lines / 478 bytes in the table above.
+
 > Audit 2026-12-05T22:35+03:30: this block previously read "In-scope (16)" with the
 > same 14/6 split — 14 is correct, the count was off by two. §7 step 9 and §9's
 > in-scope checkbox carry the same number.
 
 ### 3.1 What 001 actually creates (schema spine)
 
-From the EDGE clone, `001_initial_schema.sql` declares these tables (all
-`CREATE TABLE IF NOT EXISTS`, all timestamps `TEXT`, all booleans `INTEGER DEFAULT`):
+From the EDGE clone, `001_initial_schema.sql` (226 lines / 6420 B) declares these
+tables (all `CREATE TABLE IF NOT EXISTS`, all timestamps `TEXT`, all booleans
+`INTEGER DEFAULT`):
 
-- `provider_connections` — the big one. TEXT PK, `provider`, `auth_type`, OAuth
-  token columns (`access_token`, `refresh_token`, `expires_at`,
+- `provider_connections` — the big one (001 is 226 lines). TEXT PK, `provider`,
+  `auth_type`, OAuth token columns (`access_token`, `refresh_token`, `expires_at`,
   `token_expires_at`, `scope`, `project_id`), health/backoff columns
   (`test_status`, `error_code`, `last_error*`, `backoff_level`,
   `rate_limited_until`, `health_check_interval`, `last_health_check_at`,
@@ -152,7 +168,8 @@ From the EDGE clone, `001_initial_schema.sql` declares these tables (all
 
 ### 3.2 What 008 adds
 
-Three tables: `registered_keys` (auto-provisioned API keys with quota metadata;
+Three tables (`registered_keys` etc. — 008 is 65 lines / 3433 B): `registered_keys`
+(auto-provisioned API keys with quota metadata;
 `key` column stores the **sha256 of the key material**, `key_prefix` is the
 first 8 chars for display), `provider_key_limits`, `account_key_limits`.
 All TEXT PK / TEXT ISO timestamps / `INTEGER NOT NULL DEFAULT` booleans.
@@ -267,7 +284,10 @@ enables FTS5 (`libsqlite3-sys` bundles it by default with FTS5 on; verify with
 
 ### 4.1 Dependency addition — **NEEDS MANUAL APPROVAL**
 
-Append to `[dependencies]` in `Cargo.toml`:
+Runtime = `runtime-tokio`, TLS = `tls-rustls` (the `reqwest` at `Cargo.toml:17` is
+`default-features = false, features = [..., "rustls-tls", ...]` — one TLS impl for
+the whole binary; `native-tls` would add a second). `migrate` is required for the
+`Migrator` runner, `macros` for `migrate!`/`query!`. `sqlite` is the driver.
 
 ```toml
 sqlx = { version = "0.9", default-features = false, features = [
@@ -275,30 +295,22 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 ```
 
-**Pin must be `0.9`, not `0.8`.** `with_migrations` does not exist in 0.8: the 0.8
+**Pin must be `0.9`, not `0.8.** `with_migrations` does not exist in 0.8 — the 0.8
 `Migrator` is constructible only via `Migrator::new` (file source) or `migrate!()`
-(all `pub fns`: `new`/`set_ignore_missing`/`set_locking`/`iter`/`version_exists`/
-`run`/`run_direct`/`undo` — `sqlx-core-0.8.0/src/migrate/migrator.rs:74-211`), so the
-§3.3 filtered-vec recipe would not compile. Both 0.8.0 and 0.9.0 crates are in the
-local registry cache and vendored src; verified by unpacking both. 0.9.0 declares
-`rust-version = "1.94.0"`; repo CI pins `toolchain: stable` (1.100.1 locally), so
-the MSRV is satisfied.
-
-Rationale:
-- `default-features=false` avoids pulling `native-tls`; the fork already pins
-  `reqwest` to `rustls-tls`. Keep the stack on one TLS impl.
-- The `sqlite` feature pulls `libsqlite3-sys`, which bundles and builds
-  libsqlite3 from source (C build step). CI has **no** `libsqlite3-dev`
-  install step today; bundled is the right call so no `ci.yml` change is
-  needed.
+(`sqlx-core-0.8.0/src/migrate/migrator.rs:74-211`), so the §3.3 filtered-vec recipe
+would not compile. Verified by unpacking both crates. 0.9 declares
+`rust-version = "1.94.0"`; CI pins `toolchain: stable` (1.100.1 locally), so MSRV
+holds — check with `grep -m1 '^rust-version' ~/.cargo/registry/src/*/sqlx-core-0.9.1/Cargo.toml`
+against `rustc --version`, never from memory. `default-features=false` keeps the
+binary on one TLS impl (`native-tls` would add a second beside `reqwest`'s
+`rustls-tls`). The `sqlite` feature pulls `libsqlite3-sys`, which bundles and builds
+libsqlite3 from source — CI has no `libsqlite3-dev` step, so bundled is the right
+call and no `ci.yml` change is needed.
 
 **BLOCKING: `Cargo.lock` must be regenerated in the same commit.** `Cargo.lock` is
-tracked, and today it contains **no** `sqlx`, `sqlx-core`, `sqlx-sqlite`, or
-`libsqlite3-sys` entries. CI runs `cargo test --locked --all-features`, and
-`--locked` hard-fails with *"the lock file needs to be updated but --locked was
-passed"* the moment `Cargo.toml` gains sqlx. Adding the dependency without the
-lock change makes the first CI run fail for a reason unrelated to the migration
-code. Required sequence:
+tracked and today has **no** `sqlx*` / `libsqlite3-sys` entries. CI runs
+`cargo test --locked --all-features`, which hard-fails *"the lock file needs to be
+updated"* the moment `Cargo.toml` gains sqlx. Sequence:
 
 1. Add the `Cargo.toml` block.
 2. In the **worker sandbox only** (which has cargo + network), run
@@ -345,17 +357,19 @@ code. Required sequence:
    compare with a `[[package]]`-aware diff (name+version pairs) — a
    name-keyed diff hides the dual-version crates above and will make a
    correct lock look like it "bumped" sha2.
+   **Last correction to the spec's own wording:** "+`48` added, `0` removed,
+   `0` version bumps" must not be used as an acceptance threshold. The acceptance
+   test is *pre-existing `[[package]]` name+version pairs are identical and the
+   new names are all in the sqlx family* — not a raw entry count.
 
 - The `chrono` feature is **omitted** on purpose: upstream timestamps are
   ISO-8601 `TEXT` and the fork already formats them as `String` via
-  `serde_json`. Adding chrono here would pull an extra crate for no gain.
-  If the worker later finds it needs real timestamp parsing, request it as a
-  separate approval.
+  `serde_json`. Adding chrono would pull an extra crate for no gain; request it
+  separately if a real parse is ever needed.
 
-Alternative considered and **rejected for this spike**: `rusqlite` +
-hand-written migrations. Reason: sqlx's compile-time query checking and the
-`migrate!` macro give us the runner for free, and the ~2–4 MB binary cost is
-within the resource gate. Revisit only if Section 6 measurements fail.
+`rusqlite` + hand-written migrations was considered and **rejected**: sqlx's
+compile-time checking and the `migrate!` macro give the runner for free, and the
+~2–4 MB binary cost fits inside the Section 6 gate.
 
 ### 4.2 Module layout (proposed)
 
@@ -370,8 +384,8 @@ src/db/
 
 Naming: keep upstream numeric prefixes (`001_...sql` … `020_...sql`) so the
 `_sqlx_migrations` table stays aligned with upstream's `db_meta` bookkeeping.
-**Do not** rename migration files; only the internal `-- Migration NNN: ...`
-header comment may gain a `# fork-note:` line explaining any deviation.
+**Do not** rename migration files; only the internal
+`-- Migration NNN: ...` header comment may gain a `# fork-note:` line.
 
 ### 4.3 Pool bootstrap
 
@@ -404,9 +418,13 @@ super::migrator().run(&pool).await?;
 
 ### 4.4 JSON → SQLite import
 
-> **Citation correction (driver, tick 22).** Earlier drafts of this spec cited
-> `src/state.rs:748`, `:827`, `:854`, `:947` as the persistence sites. **Those
-> were wrong.** The compat chain rewrote `state.rs` (now 1196 lines) and every
+> **Anchor correction (driver, tick 44).** The `:665` / `:671` figures used in
+> earlier drafts were wrong; measured with `grep -n` on `providers_admin.rs`:
+> upsert `:644` → `persist` `:655`, remove `:661` → `persist` `:669`,
+> `set_extras` `:628` → `persist_extras` `:640`, and `:677` → `persist_extras`.
+> The block below then corrects four earlier drafts of this section, which
+> cited `src/state.rs:748`, `:827`, `:854`, `:947` as persistence sites. **Those
+> were wrong.** The compat chain rewrote `state.rs` and every
 > `provider-connections.json` write inside it (854 / 881 / 974) sits in
 > `#[cfg(test)] mod tests` — test fixtures, not production code. `state.rs`
 > only *owns* the store: `pub provider_connections: ProviderConnectionStore`
@@ -453,11 +471,13 @@ Specifically (all paths verified against this tree at `a1ea7fc`):
   `ProviderConnectionStore::new` (`src/server/providers_admin.rs:71-74`) with a
   `SELECT * FROM provider_connections` on boot. Keep the JSON reader as a
   fallback if the DB has 0 rows and the JSON file exists (Section 4.4 case 2).
-- **Write path**: replace the body of `fn persist`
-  (`src/server/providers_admin.rs:569-574`) with upserts. **There is exactly one
-  write site** — `upsert` (`:644`) and `remove` (`:661`) both funnel through
-  `persist`. Use a single transaction per `persist` call; do not open a fresh
-  connection per write.
+- **Write path**: replace the body of `fn persist` (upserts into
+  `provider_connections`) **and** `fn persist_extras` (upserts into the extras
+  table, or a second JSON sidecar if you keep that one on disk) — there are two
+  write sites, `src/server/providers_admin.rs:569-574` and `:576-586`.
+  `upsert` (`:644`) and `remove` (`:661`) both funnel through `persist`;
+  `set_extras` (`:628`) and `remove` (`:677`) funnel through `persist_extras`.
+  Use a single transaction per persistence call; do not open a fresh connection per write.
 - **Preserve the 0600 contract.** `persist` today writes a temp file at mode
   `0o600` and `rename`s over the target, falling back to
   `crate::write_secret_file` (`src/lib.rs:80`). Those files hold upstream API
@@ -486,10 +506,8 @@ Specifically (all paths verified against this tree at `a1ea7fc`):
   (`src/cli.rs:104-108`) and `shutdown_signal()` sits right below it
   (`src/cli.rs:118`). Patch the `cli::serve` body *after* `.await?` returns and
   before the process exits — the state it needs is the `AppState` the handler
-  already owns. Do not `std::process::exit` without
-  closing the pool; it leaves the `-wal` file in a state that requires recovery.
-  (Verified this tick: `grep -rn with_graceful_shutdown src/` returns only
-  `src/cli.rs:105`; neither `src/server/mod.rs` nor `src/main.rs` references it.)
+  already owns. Do not `std::process::exit` without closing the pool; it leaves
+  the `-wal` file in a state that requires recovery.
 
 ## 6. Resource gate (from `AGENTS.md` + `catchup/RESOURCES.md`)
 
@@ -505,9 +523,9 @@ grep VmRSS /proc/$PID/status
 kill $PID
 ```
 
-Record the baseline `VmRSS` (idle), release-binary size (`stat -c%s
-target/release/omniroute`), and cold-start latency (time to first `/healthz`
-200). Then add sqlx and re-measure. **All three must hold:**
+Record the baseline `VmRSS` (idle), release-binary size, and cold-start latency
+before adding sqlx. Then re-measure. `idle RSS ≤ 150 MB` is the hard cap; the
+table's other rows carry their own limits.
 
 | Metric                    | Baseline | Post-sqlx limit         |
 |---------------------------|----------|-------------------------|
@@ -532,38 +550,40 @@ Rollback triggers (any one is enough):
 - p99 latency regresses >10% vs the pre-sqlx JSON baseline on any of the 5 runs.
 - Any existing test in `cargo test --locked --all-features` regresses.
 
-If rolled back: revert the `Cargo.toml` change first, then the new `src/db/`
-module. Keep the measurement script (`tools/resource-gate.sh`, new file, see
-Section 7) — it is useful even after a rollback.
+If rolled back: revert the `Cargo.toml` change first, then the new `src/db/` module.
 
 ## 7. Worker runbook (when this task is dispatched)
 
 A dispatched worker (Pi on DPSK-B, or Codex) does these steps in order. Do
 not skip the gate check at step 0.
 
-0. **Pre-flight**: confirm `git status` is clean on `catchup/main`. Confirm
-   the baseline measurements from Section 6 are recorded in this file's
-   Section 8 (fill them in now if not). If they are missing, **stop and
-   measure them first** — the whole gate depends on a baseline.
+0. **Pre-flight**: confirm `git status` is clean on `catchup/main`, and that the
+   Section 6 baseline is recorded in Section 8 (fill it in now if not). If the
+   baseline is missing, **stop and measure it first** — the gate depends on it.
 1. **Branch**: `git checkout -b catchup/wave-sqlite` from `catchup/main`.
-2. **Read before writing**: read all 20 upstream files listed in Section 3
-   from `~/work/upstream/src/lib/db/migrations/`. Do not guess at column
-   names. Copy them verbatim into `src/db/migrations/` and only add a
-   `# fork-note:` comment if you deviate.
+2. **Read before writing**: read the 14 in-scope files listed in Section 3 from
+   `~/work/upstream/src/lib/db/migrations/` (the 6 N/A ones are recorded as
+   skipped, not copied). Do not guess at column names. Copy verbatim into
+   `src/db/migrations/` and only add a `# fork-note:` line if you deviate.
 3. **Cargo.toml + Cargo.lock**: add the sqlx block from Section 4.1. Run
    `cargo build --all-features` **without `--locked`** so Cargo.lock picks up the
-   sqlx family — this compiles libsqlite3 from source; expect 2–5 minutes on the
-   first build. Then re-run `cargo build --locked --all-features` to confirm the
+   sqlx family — expect 2–5 min for the first build (libsqlite3 from source). Then re-run `cargo build --locked --all-features` to confirm the
    lock is now self-consistent (this second run should be instant). Commit
    `Cargo.toml` and `Cargo.lock` together — see the BLOCKING note in 4.1.
 4. **`src/db/` module**: `mod.rs`, `pool.rs`, `import.rs`, `tests.rs` per
    Section 4.2–4.5. Wire the pool into `AppState`.
-5. **Swap the write site** (there is exactly one, see §4.5): `fn persist` at
-   `src/server/providers_admin.rs:569-574` (upsert `:644` and remove `:661` both
-   funnel through it). Do **not** touch `src/state.rs` — the line numbers an
-   earlier draft quoted there are `mod tests` fixtures, not production code.
+5. **Swap the write sites** (there are two, see §4.5): `fn persist` at
+   `src/server/providers_admin.rs:569-574` (upsert `:644` → `persist` `:655`;
+   remove `:661` → `persist` `:669`) **and** `fn persist_extras` at `:576-586`
+   (called from `:640` in `set_extras` and `:677` in `remove`). A swap that touches only
+   `persist` leaves the extras sidecar on JSON and can report the read/write
+   path migrated while half of it is untouched. Use a single transaction per
+   persistence call; do not open a fresh connection per write.
+   Do **not** touch `src/state.rs` — the line numbers an earlier draft quoted there
+   are `mod tests` fixtures, not production code.
    Re-grep `provider-connections.json` after your edit to confirm nothing else
-   writes that path.
+   writes that path, **and** re-grep `provider-connections.extras` (or the
+   `extras_path` assignment) to confirm the sidecar is covered.
 6. **Tests**:
    - New: `tests/sqlite_persistence.rs` with `tempfile::TempDir` as
      `$DATA_DIR`. Cover: (a) empty DB boots and migrates, (b) JSON import
@@ -577,10 +597,7 @@ not skip the gate check at step 0.
      Pass the path into the state constructor; never read the env var inside the
      new code path's tests.
    - Existing: `cargo test --locked --all-features` must stay green (CI; not run
-     on the driver host). Pay special attention to the free-lane removal blockers
-     recorded in `catchup/STATE.md` §07:30 (admin.rs test field, orphaned
-     integration helpers, subscription-quota gate) — this spike must not
-     reintroduce that lane and should not depend on it.
+     on the driver host). Do not reintroduce the removed OpenCode free lane (§1).
 7. **Resource gate**: run the Section 6 measurements. Fill in Section 8.
 8. **Commit**: Conventional Commits, English, imperative. Suggested split:
    - `feat(db): add sqlx sqlite spine and migrations 001-020`
@@ -611,9 +628,7 @@ Stop and ask the user (do not guess) if:
 | Idle CPU                   | _not measured_      | _pending_ | pending |
 | `cargo test --locked --all-features` | green     | _pending_ | pending |
 
-The baseline row is **required before implementation starts** (Section 7
-step 0). If it is still "not measured" when this file is dispatched, the
-worker's first action is to measure it.
+The baseline row is **required before implementation starts** (Section 7 step 0).
 
 ## 9. Acceptance criteria
 
@@ -632,21 +647,22 @@ This spike is done when **all** of the following are true:
 - [ ] The 6 N/A migrations (002, 011, 015, 016, 017, 019 — see the Section 3
       table) are documented as skipped in a `fork-note` or a `SKIPPED.md`
       under `src/db/migrations/`.
-- [ ] `provider_connections` round-trips through SQLite; the single write site
-      `fn persist` (`src/server/providers_admin.rs:569-574`) is replaced (or those
-      lines have moved — re-grep). `src/state.rs` is unchanged.
+- [ ] `provider_connections` round-trips through SQLite; **both** write sites
+      `fn persist` (`:569-574`) and `fn persist_extras` (`:576-586`) are
+      replaced (or those lines have moved — re-grep, and re-grep the
+      `extras_path` assignment too). `src/state.rs` is unchanged.
 - [ ] New tests in `tests/sqlite_persistence.rs` pass.
 - [ ] `cargo test --locked --all-features` is green (on CI; not run locally).
-- [ ] `Cargo.lock` updated in the same commit as `Cargo.toml`, gaining exactly
-      the 48 crates listed in §4.1 step 4 (`+48`, `0` removed, `0` bumps; five
-      crates gain a second version alongside the old one — `block-buffer`,
-      `crypto-common`, `digest`, `hashbrown`, `sha2`), `home` absent,
-      `etcetera` + `whoami` present, and no `openssl-sys`/`native-tls`.
+- [ ] `Cargo.lock` updated in the same commit as `Cargo.toml`: the `[[package]]`
+      diff shows `+48` new entries, `0` removed and `0` version bumps (the four
+      "*fifth entry*" crates listed under §4.1 step 4 appear as a second
+      version, not a bump), `home` absent, `etcetera` + `whoami` present, and
+      no `openssl-sys`/`native-tls`. An entry-count match alone is NOT the gate —
+      a name-keyed diff hides the dual-version crates.
 - [ ] Clippy adds **no new** warnings. Do **not** gate on
       `cargo clippy --all-targets -- -D warnings` — the tree has pre-existing
       warnings and `-D warnings` fails on a clean checkout (`AGENTS.md`).
-- [ ] Section 8 gate table is filled in and all four metrics are within
-      limits.
+- [ ] Section 8 gate table is filled in and every row is within its limit.
 - [ ] No `.env`, no `$DATA_DIR` contents, no credentials in the diff. Run
       `git diff --cached` before every `git commit`.
 

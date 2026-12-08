@@ -95,11 +95,14 @@ file already does. Treat it as a rename/confirm, not a port. It is not counted i
 2. `inject_optional_enum_omission_for_tools(tools: &Value) -> Value` — `:466`.
 3. `inject_optional_string_omission_sentinel(schema: &Value) -> Value` — `:480`.
 4. `inject_optional_string_omission_for_tools(tools: &Value) -> Value` — `:497`.
-5. `sanitize_tool_id(id: Option<&str>) -> String` — upstream `:522`:
-   `id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)` falling back to `call_…` when empty.
-   No `sanitize_tool_id` and **no** `/[^a-zA-Z0-9_-]/` character class exists anywhere under `src/`
-   (the `call_` hits at `chat_core.rs:2006/2520/4037` are `format!("call_{index}")` fallbacks for
-   *synthesising* ids, not sanitising incoming ones). 15 lines. Cheapest real win in the gap.
+5. `sanitize_tool_id(id: Option<&str>) -> String` — upstream `:522-526`: an empty/absent id, *or a
+   sanitised id that came out empty*, returns
+   `tool_<uuid4 with dashes→underscores>`; otherwise `id.replace(/[^a-zA-Z0-9_-]/g, "_")`. **There is no
+   `slice(0, 64)` truncation** and there is no `call_` fallback. (The `call_` hits at
+   `chat_core.rs:2006/2520/4037` are `format!("call_{index}")` fallbacks for *synthesising* ids, not
+   sanitising incoming ones — they do not belong to this function.) 5 lines. Cheapest real win in the gap.
+   If uuid4 is not in `Cargo.toml` yet, use any 128-bit random hex with dashes→underscores: only the
+   shape is load-bearing, not the UUID library — but do not invent a determinism.
 6. `sanitize_tool_descriptions(tools: &Value) -> Value` — bulk wrapper over the existing
    `sanitize_tool_description` (`:388`); 1 line plus a 2-line test. Behaviour already covered by
    `whole_body_pass_chains_both_steps` / `bodies_without_tools_are_returned_untouched`.
@@ -125,8 +128,8 @@ if the worker prefers a separate file — but do not create both). Name after th
 2. `enum_omission_for_tools_maps_each_tool_schema`
 3. `string_omission_sentinel_added_to_optional_string_property`
 4. `string_omission_for_tools_maps_each_tool_schema`
-5. `tool_id_replaces_illegal_chars_and_truncates_to_64`
-6. `tool_id_falls_back_to_call_prefix_when_empty`
+5. `tool_id_replaces_illegal_chars_and_keeps_them_all`
+6. `tool_id_falls_back_to_tool_uuid_when_empty`
 7. `empty_reasoning_content_injected_only_when_replay_is_required`
 8. *(optional)* `placeholder_and_indexed_object_converted_to_array` — only if the row-16 helper is written
    as a separate function rather than folded in. **8 at most, still not 13.**
@@ -146,7 +149,8 @@ no new dependency.
   `normalize_request_tool_schemas(body) -> Value`. What is missing is only that the seven functions above
   are never reached from the tool-emitting translation paths. Do not change existing observable behaviour
   unless a fixture demands it.
-- `requiresReasoningReplay` lives upstream in `open-sse/config/` — grep it; port the predicate, do not stub `true`.
+- `requiresReasoningReplay` lives upstream in `open-sse/services/reasoningCache.ts:88-141` (NOT
+   `open-sse/config/`) — port the predicate, do not stub `true`.
 - Row 17: rename `SIZE_LIMIT_FIELDS` → the upstream name (or export a `pub use` alias). Nothing else changes.
 
 **Acceptance:** 7 (or 8) new `#[test]`s green; `cargo test --lib translate::schema_guard` green;
