@@ -480,7 +480,9 @@ queryable, but no fork route reads or writes them yet — they are staged for
 later waves. This keeps the diff reviewable and makes rollback a one-line
 revert of the pool handle.
 
-Specifically (all paths verified against this tree at `a1ea7fc`):
+Specifically (all paths verified against this tree at `a1ea7fc`; re-grep before trusting any
+line number — the two `persist*` anchors and the two `:628`/`:640`/`:655`/`:669`/`:677` call
+sites have moved twice already across ticks 22-47):
 - **Read path**: replace the `std::fs::read_to_string(&path)` in
   `ProviderConnectionStore::new` (`src/server/providers_admin.rs:71-74`) with a
   `SELECT * FROM provider_connections` on boot. Keep the JSON reader as a
@@ -551,12 +553,11 @@ table's other rows carry their own limits.
 | p99 request latency (5 interleaved runs) | measured | no >10% regression vs the JSON baseline |
 | Idle CPU                  | ~0 %     | no measurable increase  |
 
-All three runs of the gate (baseline, loaded, post-sqlx) use the **same**
-`tools/resource-gate.sh` script (new file, see Section 7) so numbers are
-comparable. The "5 interleaved runs" gate is the hard one: 5 back-to-back
-mixed read/write request runs against a warm pool, p99 measured per run, and
-the *worst* run must still satisfy the ≤10% regression bar before sqlx can
-merge.
+All three gate runs (baseline, loaded, post-sqlx) use the **same**
+`tools/resource-gate.sh` script (new file) so numbers are comparable. The
+"5 interleaved runs" gate is the hard one: 5 back-to-back mixed read/write
+runs against a warm pool, p99 per run, and the *worst* run must satisfy the
+≤10% regression bar before sqlx can merge.
 
 Rollback triggers (any one is enough):
 - Idle RSS > 160 MB, or loaded RSS > 150 MB sustained across all 5 runs.
@@ -578,6 +579,11 @@ not skip the gate check at step 0.
    `providers_admin.rs` and the spec must not be dispatched against a working tree someone else is
    editing. Then confirm the Section 6 baseline is recorded in Section 8 (fill it in now if not).
    If the baseline is missing, **stop and measure it first** — the gate depends on it.
+   `git status --porcelain` empty is necessary but not sufficient: it says nobody has *committed* or
+   *staged*; it cannot see a writer holding the index. Check `ls .git/index.lock` (absent) and
+   `git diff --quiet -- src/` (clean) before proceeding, and re-run both immediately before
+   `cargo build` — a second `providers_admin.rs` edit during the 2–5 min sqlx build is the failure
+   mode that costs the most here.
 1. **Branch**: `git checkout -b catchup/wave-sqlite` from `catchup/main`.
 2. **Read before writing**: read the 14 in-scope files listed in Section 3 from
    `~/work/upstream/src/lib/db/migrations/` (the 6 N/A ones are recorded as
@@ -645,6 +651,7 @@ Stop and ask the user (do not guess) if:
 | Cold-start to `/healthz` (ms) | _not measured_   | _pending_ | pending |
 | Idle CPU                   | _not measured_      | _pending_ | pending |
 | `cargo test --locked --all-features` | green     | _pending_ | pending |
+| `wasm32-unknown-unknown` build | n/a     | _pending_ | n/a unless the spike is also meant for the WASM lane — if it is, `sqlx`'s sqlite driver has no wasm target and this row must be answered explicitly before dispatch, not discovered in CI |
 
 The baseline row is **required before implementation starts** (Section 7 step 0).
 
@@ -671,12 +678,14 @@ This spike is done when **all** of the following are true:
       `extras_path` assignment too). `src/state.rs` is unchanged.
 - [ ] New tests in `tests/sqlite_persistence.rs` pass.
 - [ ] `cargo test --locked --all-features` is green (on CI; not run locally).
-- [ ] `Cargo.lock` updated in the same commit as `Cargo.toml`: the `[[package]]`
-      diff shows `+48` new entries, `0` removed and `0` version bumps (the four
-      "*fifth entry*" crates listed under §4.1 step 4 appear as a second
-      version, not a bump), `home` absent, `etcetera` + `whoami` present, and
-      no `openssl-sys`/`native-tls`. An entry-count match alone is NOT the gate —
-      a name-keyed diff hides the dual-version crates.
+- [ ] `Cargo.lock` updated in the same commit as `Cargo.toml`, and the diff
+      satisfies the **pre-existing-pair test**, not an entry count: every
+      `[[package]]` (name+version) already in the old lock is byte-identical in
+      the new one, and every new package name is one of the 48 sqlx-family
+      entries under §4.1 step 4. Expect ~+48 added / 0 removed / 0 bumps as the
+      *prediction*; `home` absent, `etcetera` + `whoami` present, no
+      `openssl-sys`/`native-tls`. A count match alone is NOT the gate — a
+      name-keyed diff hides the dual-version crates.
 - [ ] Clippy adds **no new** warnings. Do **not** gate on
       `cargo clippy --all-targets -- -D warnings` — the tree has pre-existing
       warnings and `-D warnings` fails on a clean checkout (`AGENTS.md`).
@@ -738,7 +747,9 @@ statement); 018 = 6 L/417 B; 012 = 14 L/670 B, **no trailing newline** (`tail -c
 `3b`), so a byte copy adds nothing; 014 = 15 L/478 B and opens with the mislabelled
 `-- 013_unified_log_artifacts.sql` header (copy verbatim); 001 = 226 L/6420 B.
 
-**Acceptance delta:** the §9 `Cargo.lock` row still says "+48 new entries, 0 removed,
-0 version bumps". That is the *predicted* set, not a threshold. The gate is §4.1 step 5
-(pre-existing `[[package]]` name+version pairs identical; all new names in the sqlx
-family). Do not fail a worker for the count differing.
+**Acceptance delta:** the §9 `Cargo.lock` row above no longer carries the raw
+count as a gate — it names the **pre-existing-pair test** (every
+`[[package]]` name+version already in the old lock is byte-identical; every new
+name is in the 48-entry sqlx set) and quotes the +48 figure only as a
+prediction. The §4.1 step-5 wording is unchanged and is the operative gate: do
+not fail a worker for the count differing.
