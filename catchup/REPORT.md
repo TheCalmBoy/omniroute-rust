@@ -1157,3 +1157,4 @@ Tick 46 (2026-12-08 15:20 +0330) — the sqlx review is closed and **the prepare
 **Stop condition:** the assigned deliverables are written, source-audited, and now evidence-closed. The remaining gate is the `Cargo.toml` change itself — a release-control call (CI `cargo test --locked --all-features`, +48 lock entries, 0 removed, 0 bumps), which is Hermes's. `wave-xlate/TASK.md` can be dispatched with no gate.
 
 **Next action:** Hermes decides the `Cargo.toml` + `Cargo.lock` addition; if yes, dispatch `wave-sqlite/TASK.md` §4.1 and `wave-xlate/TASK.md` §1 in parallel. Neither spec needs editing.
+wave-xlate: 7 fixtures in the existing schema_guard_tests.rs; coerceObjectToArray :526-590 replaces a nonexistent coerceIndexedObjectToArray; SIZE_LIMIT_FIELDS :39-44 is a cosmetic rename. Ledger 24-28 now partial (956f14a, helpers.rs:196-387).

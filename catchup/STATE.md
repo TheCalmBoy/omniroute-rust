@@ -2104,3 +2104,61 @@ If the owner has landed the backup commits since 09:06, re-read `git log --oneli
 **Not done:** no TASK.md edit (103 B of headroom, zero measured defects in either spec), no `Cargo.toml`/`Cargo.lock` touch, no commit of docs (nothing new to commit).
 
 **Open, unchanged in substance and now fully evidenced:** the only thing between `wave-sqlite/TASK.md` §4.1 and an executable task is the decision to change `Cargo.toml` and let `Cargo.lock` regenerate (~+48 entries, 0 removed, 0 bumps). The facts are measured and the `sqlite`-vs-`sqlite-bundled` ambiguity is now resolved **in favour of the spec**. `wave-xlate/TASK.md` is dispatch-ready with no gate.
+--- tick 47 — 2026-12-08 (anchor corrections; docs-only) ---
+
+Scope: correct stale file:line anchors and two mis-classified ledger rows in the
+two wave specs so a dispatched worker does not re-derive them. No source changes,
+no cargo, no push (DECISION 2).
+
+**Correction 1.** Tick 45 wrote that `001:131` is `tokens_reasoning`, not
+`request_type`, and justified the `001:125-131` fix on that. Measured against the
+raw 001: `:120 requested_model`, `:127 tokens_cache_read`, `:128
+tokens_cache_creation`, `:129 tokens_reasoning`, `:130 cache_source`, `:131
+request_type`. **`:131` IS `request_type`** — tick 45's reason was wrong even though
+the resulting block range is defensible. The real fact is simpler: `001` declares
+all six columns, which is the entire basis for "007/009/018 are skipped".
+
+**Correction 2.** The spec cited `providers_admin.rs:197` for
+`secret_file_permission_tests`; that line is a header block. The module is at
+**`:1457`** (file is 1,577 L). It also called `write_secret_file` the
+"secret-write helper"; the actual call site is the file-local `write_private_json`
+at **`:697`**. `write_secret_file` is `src/lib.rs:77`, `set_file_mode_600` `:57`
+(spec had `:80`/`:60`, off by 3 each). Both keep the 0600 contract, so the
+requirement holds; only the citation was wrong.
+
+**Confirmed, not corrected.** `provider_nodes` 48-57 and `combos` 66-72 hold (48 is
+the `CREATE TABLE`, not a header comment). 007 = 4 L/315 B, 009 = 9 L/532 B (10
+non-empty lines; `wc -l` gives 9 because of the two-part index statement), 018 =
+6 L/417 B, 012 = 14 L/670 B **no trailing newline** (`tail -c1` = `3b`), 014 =
+15 L/478 B with the mislabelled `013_` header. Recorded as "do not re-correct these
+next tick" so a later tick does not re-derive the same confusion.
+
+**wave-xlate — verified present, not added.** The unconfirmed patch DID land:
+`is_malformed_regex` appears twice and `strip_invalid_regex` once in
+`wave-xlate/TASK.md` (grep counts 2 / 1). Row 2 now carries `is_malformed_regex :311`
+next to `strip_invalid_regex_patterns :329` (called at :334/:361). The rows 16/17
+corrections (`coerceObjectToArray` `schemaCoercion.ts:526-590`, no
+`coerceIndexedObjectToArray`; `SIZE_LIMIT_FIELDS` `:39-44` vs the spec's `:46`
+and `:30-39`; rename is cosmetic) are in place. All 7 fixtures go in the existing
+`src/translate/schema_guard_tests.rs` (418 L, 24 tests, registered at
+`src/translate/mod.rs:17`) — no new file, no new `mod`. Acceptance re-checks the
+module path as `translate::schema_guard_tests`.
+
+**Ledger rows 24-28 — reclassified missing -> partial.** Row 26 maxTokens / schema
+coercion: shipped `helpers.rs:29-188` (19 tests) and `:283-366` schema coercion —
+8 of 18 exports plus row 16's default strip; 7 functions still absent
+(`inject_optional_enum_omission_*`, `inject_optional_string_omission_*`,
+`sanitize_tool_id`, `sanitize_tool_descriptions`,
+`inject_empty_reasoning_content_for_tool_calls`) plus the indexed-object->array gap.
+Row 28 image/video parts: shipped in commit `956f14a` (verified via `git log`),
+`helpers.rs:196-387`, wired at `gemini.rs:170/175/328`. Row 24 deepseek web binding
+stays `missing` — `grep deepseek-web` in `src/registry.rs` is empty, so the "has a
+deepseek provider entry" half of that row is unconfirmed; left as-is rather than
+guessing a different key.
+
+**Not done.** No further wave-xlate content edit (row 2 was already landed).
+No `Cargo.toml`/`Cargo.lock` touch. No source change. No push.
+
+**State.** HEAD `52f6464`, working tree clean, 136 ahead of origin/main.
+`wave-sqlite/TASK.md` 746 L / 45,571 B; `wave-xlate/TASK.md` 356 L / 25,081 B.
+The 40 KB worker cap is met with ~5.4 KB headroom.
