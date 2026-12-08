@@ -236,6 +236,9 @@ pub struct AppState {
     pub request_log_failures: std::sync::atomic::AtomicU64,
     /// dashboard auth (session tokens + password hash + change handler)
     pub auth: crate::server::security::AuthStore,
+    /// Durable daily request history (see `crate::history`). Appends one line per
+    /// completed request; never blocks the request path.
+    pub history: crate::history::HistoryWriter,
     /// dashboard-issued API keys
     pub api_keys: crate::server::security::ApiKeyStore,
     /// managed provider connections (dashboard CRUD, persisted)
@@ -358,6 +361,12 @@ impl AppState {
             std::env::var("OMNIROUTE_ADMIN_PASSWORD").ok(),
         );
         let api_key_store = crate::server::security::ApiKeyStore::new(&config.data_dir);
+        // Durable history. Disabled rather than fatal when the data dir is not
+        // writable: a gateway must start even if history cannot be kept.
+        let history = crate::history::HistoryWriter::start(
+            config.data_dir.clone(),
+            crate::history::DEFAULT_RETENTION_DAYS,
+        );
         let data_dir_for_stores = config.data_dir.clone();
         Self {
             config,
@@ -373,6 +382,7 @@ impl AppState {
             request_log_total: std::sync::atomic::AtomicU64::new(0),
             request_log_failures: std::sync::atomic::AtomicU64::new(0),
             auth: auth_store,
+            history,
             api_keys: api_key_store,
             provider_connections: connection_store,
             combos: crate::server::combos_admin::ComboStore::new(&data_dir_for_stores),
@@ -431,7 +441,12 @@ impl AppState {
             combos,
             log_level: "info".into(),
         };
-        Self::build(config)
+        // Tests produce hundreds of synthetic requests; persisting them would
+        // litter the temp dir and slow every suite. API parity is preserved by
+        // keeping the field present but inert.
+        let mut state = Self::build(config);
+        state.history = crate::history::HistoryWriter::disabled(&state.config.data_dir.clone());
+        state
     }
 
     /// Provider ids usable by the running gateway, including dashboard-managed
@@ -584,6 +599,9 @@ impl AppState {
                 }
             }
         }
+        // Durable copy first: the ring may evict this entry within 500 requests,
+        // and this call is a non-blocking channel push (see `crate::history`).
+        self.history.record(&entry);
         if let Ok(mut q) = self.request_log.lock() {
             q.push_back(entry);
             while q.len() > 500 {
@@ -597,6 +615,19 @@ impl AppState {
             .lock()
             .map(|q| q.iter().rev().take(limit).cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Persisted history for the last `days` UTC days, oldest first.
+    ///
+    /// This reads files, so it is for reporting endpoints rather than the hot
+    /// path. Prefer [`Self::request_log_snapshot`] for "what is happening now".
+    pub fn recent_history(&self, days: u64) -> Vec<crate::history::HistoryRecord> {
+        crate::history::read_recent(&self.history.dir(), days)
+    }
+
+    /// Writer health: lines written, lines dropped, files pruned.
+    pub fn history_stats(&self) -> crate::history::HistoryStats {
+        self.history.stats()
     }
 
     /// Record a management action (login, key/provider change, service action…).
