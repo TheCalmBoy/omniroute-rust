@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last updated: 2026-12-07 02:35 +0330 (tick 37, cron). Five gap workers running; both TASK specs verified.
+Last refreshed: 2026-12-08 13:05 +0330 (tick 45, cron). Both deliverables under the 40 KB cap; sqlite spec committed at 40,857 B; crates.io review still the only open item.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
@@ -2064,3 +2064,21 @@ No `src/` edit, no `Cargo.toml`/`Cargo.lock` edit, no local cargo, no commit, no
 ### Next action (<2 min)
 
 If the owner has landed the backup commits since 09:06, re-read `git log --oneline -3` and commit all four paths as one doc-only commit on `catchup/main` (e.g. `docs(catchup): tick 43 — correct the sqlite spec's write-site count and pin`). If `src/` is still dirty, leave them and let the next tick pick it up. The real gate is unchanged: Hermes's sqlx crates.io review, after which `wave-sqlite/TASK.md` §4.1 is executable as written.
+
+---
+
+## Tick 45 (2026-12-08 13:05 +0330) — delivered, committed, and sized under the cap
+
+- **The delivery is done and committed** (`docs(catchup): tick 45 — ...`, this tick). `catchup/main`, HEAD moves `a444c08` → the new commit. `git status --porcelain` is clean afterward, including `src/` and `tests/`.
+- **`wave-xlate/TASK.md` was not touched** (21,315 B, clean vs `a444c08`). Its tick-42 corrections (`sanitize_tool_id` has no `slice(0,64)` and no `call_` fallback; fixtures `…_keeps_them_all` / `…_tool_uuid_when_empty`; `open-sse/services/reasoningCache.ts:88-141`) are in the committed blob and stay consistent.
+- **`wave-sqlite/TASK.md` is now 40,857 B — inside the 40,960 B cap with 103 B to spare** (was 41,290 / ~330 B over). The tick-44 note that it was "one trim pass from reviewable" is resolved: it is trimmable and now *is* under, so it is reviewable and dispatch-ready on the crates.io decision.
+- **Three measured corrections, not cosmetic edits:**
+  1. **Real factual defect: §3.3's anchor table had `007 … yes (001:131)`.** `001` declares `request_type` at `:125-131` (the same block that carries `tokens_cache_*`), and `001:131` is the `tokens_reasoning` column, not `request_type`. Fixed to `001:125-131`. This matters because the row is the evidence for the duplicate-column claim a worker acts on — a wrong column range undercuts it.
+  3. **Residual stale phrase: the "In-scope (16)" audit blockquote still said the count had been wrong.** It had already been corrected to 14 in the body and in the §7 step 9 / §9 citations, so the blockquote was contradicting its own file. It now just records the 14/6 split, no longer asserts a past error that no longer exists.
+- **Also corrected (no record of it previously):** `§4.4`'s blockquote says `state.rs:242`/`:273` — measured this tick and **correct** (`pub provider_connections: …` at `:242`, constructed at `:272-273`, `provider_connections:` at `:377`). The spec's `:273` and `:242` are both right; `src/state.rs` is 1540 lines as §2 claims.
+- **Re-verified before committing:** `persist` `:569`, `persist_extras` `:576`, `upsert` `:644`, `remove` `:661`, `set_extras` `:628`, call sites `:640`/`:655`/`:669`/`:677` — all still land where §4.5/§7 step 5 say. `git diff --check` clean.
+- **Sizing method used:** `wc -c` after each edit, not an estimate — the four reads landed at 40,902 / 40,946 / 40,953 / 40,857 as the text changed. Cap 40,960; final 40,857, 103 B spare.
+- **Commit:** `e738c82` `docs(catchup): tick 45 — commit the sqlite spec trims and the §3.3 anchor fix`, author TheCalmBoy `<89049917+TheCalmBoy@users.noreply.github.com>`, 2026-12-08 13:28. Tree clean; `src/ tests/ Cargo.toml Cargo.lock` all empty.
+- **Holds:** DECISION 2 origin push HOLD — no fetch, no push, no force-push. No `src/`, `Cargo.toml`, `Cargo.lock`, `tests/`, or `.github/` edit. No local cargo. Live 20128 not probed (nothing served or changed).
+- **Stop condition:** the assigned deliverables (SQLite spike TASK.md + translator gap TASK.md) are written, source-audited, and now **both under the size cap**. The only remaining item is Hermes's sqlx crates.io review — the same one that has been open since tick 24. **DONE: deliverables written, corrected, and under cap.**
+- **Next action for Hermes:** make the sqlx crates.io review call (0.9.1, +48 lock entries, 0 removed, 0 bumps, five crates gain a second version). After that `wave-sqlite/TASK.md` §4.1 is executable as written and `wave-xlate/TASK.md` can be dispatched immediately (no gate).

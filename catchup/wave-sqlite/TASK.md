@@ -34,15 +34,10 @@ to `001`–`020`). Head has 269 migration files vs 268 in this clone. Port from
 `"frozen": true`). Upstream applies files in timestamp order, so `001`–`241`
 run before date-named ones.
 
-The prior pin check: **re-verified 2026-12-05T19:25+03:30** — upstream default branch
-had moved (`release/v3.8.55` → `2d2ca257f9044b407f9c29e63023498a7dfae50a`, +202
-commits / +734 files); `release/v3.8.56` was the same commit, still no tag.
-**Migrations `001`–`020` are byte-identical** between `e5853e43` and `2d2ca25`,
-so the Section 3 inventory below is unchanged — port from `e5853e43` verbatim,
-do not re-pin (`catchup/UPSTREAM_PIN.json` is `"frozen": true`). The single
-migration added at head is `20261130222148_call_logs_quota_metadata.sql` —
-date-named, outside `001`–`020`; head now has 269 migration files, not 268 (see
-² above for the full pin note).
+Prior pin check (2026-12-05T19:25+03:30): `release/v3.8.55` had moved to
+`2d2ca257…` (+202 commits / +734 files), `release/v3.8.56` was that same commit,
+still no tag; `001`–`020` were byte-identical, head had 269 files not 268 — see
+² for the full record.
 
 ---
 
@@ -137,8 +132,7 @@ runner must still reserve their sequence numbers so a later wave can slot them i
 > the 15 lines / 478 bytes in the table above.
 
 > Audit 2026-12-05T22:35+03:30: this block previously read "In-scope (16)" with the
-> same 14/6 split — 14 is correct, the count was off by two. §7 step 9 and §9's
-> in-scope checkbox carry the same number.
+> same 14/6 split — 14 is correct. Other citations say 14 and match the list.
 
 ### 3.1 What 001 actually creates (schema spine)
 
@@ -184,7 +178,7 @@ files and diffing them against `001`'s column list.
 
 | Migration | Column(s) it `ADD`s | Already in 001? |
 |-----------|---------------------|-----------------|
-| `007_search_request_type.sql` | `call_logs.request_type` | **yes** (`001:131`) |
+| 007_search_request_type.sql | `call_logs.request_type` | **yes** (`001:125-131`) |
 | `009_requested_model.sql` | `call_logs.requested_model` | **yes** (`001:120`) |
 | `018_call_logs_detailed_tokens.sql` | `call_logs.tokens_cache_read`, `.tokens_cache_creation`, `.tokens_reasoning` | **yes** (`001:125-131`) |
 
@@ -672,9 +666,8 @@ This spike is done when **all** of the following are true:
 - Not wiring `call_logs`, `usage_history`, `quota_snapshots`,
   `registered_keys`, `model_combo_mappings`, `proxy_registry`,
   `log_artifacts`, or `semantic_cache` to any fork route in this spike.
-- Not replacing `src/config.rs` TOML loading.
-- Not touching the OpenCode Zen free lane.
-- Not changing the dashboard.
+- Not replacing `src/config.rs` TOML loading, touching the OpenCode Zen free
+  lane, or changing the dashboard (already excluded in §1–§2).
 - Not introducing `chrono`, `time`, or any other date/time crate.
 - Not adding a migration-runner CLI subcommand. `sqlx::migrate!` at boot is
   sufficient; a manual `omniroute db migrate` command is a later decision.
