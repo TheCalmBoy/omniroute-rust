@@ -117,6 +117,25 @@ fn translate_request_body(
     stream: bool,
     requires_plain_string_content: bool,
 ) -> Value {
+    // Responses -> Responses is a pass-through, not a round-trip.
+    //
+    // `_omnirouteForceResponsesUpstream` makes an eligible request leave this
+    // function with `from == to == Format::OpenAIResponses` (chat_core.rs
+    // `try_candidate` reassigns both `wire_format` and `wire_entry.format`).
+    // Without this short-circuit the call still ran
+    // `responses_request_to_chat` -> `chat_request_to_responses`, which flattens
+    // every tool to `{type:"function", name}` and drops the `namespace` /
+    // `tool_search*` types that exist only to survive verbatim — the exact
+    // deferred-tool-discovery defect the flag exists to avoid. The response
+    // side already has this identity check (`translate_json_response`), so the
+    // asymmetry here was an oversight. The two keys re-stamped below are the
+    // only mutations; the tool array and every other key move through intact.
+    if from == Format::OpenAIResponses && to == ProvFormat::OpenAIResponses {
+        let mut passthrough = body.clone();
+        passthrough["model"] = json!(model);
+        passthrough["stream"] = json!(stream);
+        return passthrough;
+    }
     let mut openai_shape: Value = match from {
         Format::OpenAI => body.clone(),
         Format::Claude => claude_request_to_openai(body),

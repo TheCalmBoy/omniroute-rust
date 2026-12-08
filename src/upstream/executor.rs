@@ -825,6 +825,17 @@ mod tests {
         unsafe {
             std::env::remove_var("OMNIROUTE_DATA_DIR");
         }
+        // `openai-compatible-acme` is dynamic: the registry only knows the ids
+        // that `static_registry()` lists, so a plain `openai-compatible-*` name
+        // is not registered until someone adds one the way admin does.
+        let mut reg = crate::registry::Registry::new(crate::registry::static_registry());
+        reg.register_dynamic(
+            "openai-compatible-acme".into(),
+            Some("https://acme.test/v1".into()),
+            None,
+            None,
+            vec![],
+        );
         c.credentials.insert(
             "anthropic".into(),
             crate::config::ProviderCredentials {
@@ -1544,6 +1555,56 @@ mod tests {
                 false
             ),
             Some(Format::OpenAIResponses)
+        );
+    }
+
+    #[test]
+    fn force_responses_rewriter_reaches_the_responses_url() {
+        let entry = RegistryEntry {
+            id: "openai-compatible-acme".into(),
+            aliases: vec![],
+            format: Format::OpenAI,
+            base_url: "https://acme.example/v1".into(),
+            auth_header: AuthHeader::Bearer,
+            auth_type: crate::registry::AuthType::ApiKey,
+            is_local: false,
+            force_stream: false,
+            url_suffix: "".into(),
+            extra_headers: Vec::new(),
+            default_models: vec![],
+            chat_path: None,
+            is_cc: false,
+            passthrough_models: false,
+            compatible_api_type: StoredCompatApiType::None,
+            is_compatible: true,
+            requires_plain_string_content: false,
+        };
+        let mut forced = entry.clone();
+        forced.format = Format::OpenAIResponses;
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        reg.register_dynamic(
+            "openai-compatible-acme".into(),
+            Some("https://acme.test/v1".into()),
+            None,
+            None,
+            vec![],
+        );
+        let (url, _) = build_upstream_request(
+            &c,
+            &reg,
+            &forced,
+            "openai-compatible-acme",
+            "acme-1",
+            false,
+            Some("sk-test".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(url, "https://acme.test/v1/responses");
+        assert!(
+            !url.contains("/chat/completions"),
+            "a forced entry must never be sent to /chat/completions"
         );
     }
 

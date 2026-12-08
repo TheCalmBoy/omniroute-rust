@@ -54,7 +54,8 @@ function TO(key) {
   return b && typeof b === 'object' ? b : null;
 }
 const label = (k, fallback) => T('sidebar.' + k) || fallback;
-const subLabel = (k, fallback) => (k ? T('sidebar.' + k + 'Subtitle') || fallback : fallback);
+const subLabel = (k, fallback, keyOverride) =>
+  (keyOverride ? T(keyOverride) : null) || (k ? T('sidebar.' + k + 'Subtitle') || fallback : fallback);
 
 async function api(path, opts = {}) {
   const token = localStorage.getItem('omniroute_session');
@@ -196,7 +197,8 @@ const NAV = [
     { id: 'batch-files', p: 'batchfiles', k: 'batchFiles', icon: 'folder', label: 'Batch files', sub: 'Files API passthrough' },
   ]},
   { title: 'Configuration', k: 'configurationSection', items: [
-    { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'Settings · General', sub: 'Limits & auth' },
+    { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'Settings · General', sub: 'Limits & auth', subKey: 'sidebar.settingsGeneralSubtitle' },
+    { id: 'settings-storage', p: 'storage', k: 'settingsStorage', icon: 'saved_search', label: 'Settings · Storage', sub: 'Backup, import & restore' },
     { id: 'settings-appearance', p: 'appearance', k: 'settingsAppearance', icon: 'palette', label: 'Settings · Appearance', sub: 'Theme & language' },
     { id: 'settings-resilience', p: 'resilience', k: 'settingsResilience', icon: 'health_and_safety', label: 'Settings · Resilience', sub: 'Cooldown profiles' },
     { id: 'settings-security', p: 'security', k: 'settingsSecurity', icon: 'shield', label: 'Settings · Security', sub: 'Password & auth' },
@@ -342,7 +344,7 @@ function setPage(id, { sync = true } = {}) {
   document.body.classList.remove('page-wide');
   const it = navItemFor(id, decodeURIComponent((location.hash || '').replace(/^#/, '')));
   $('page-title').textContent = it ? label(it.k, it.label) : p.title;
-  $('page-sub').textContent = it ? (subLabel(it.k, it.sub) || it.sub || '') : '';
+  $('page-sub').textContent = it ? (subLabel(it.k, it.sub, it.subKey) || it.sub || '') : '';
   $('page-icon').textContent = (it && it.icon) || 'widgets';
   const iconEl = $('page-icon');
   iconEl.style.color = it ? iconAccent(it.id) : 'var(--color-primary)';
@@ -3652,6 +3654,305 @@ PAGES.settings = {
   },
 };
 
+
+// ── Storage: import / export / backup ──
+//
+// Mirrors upstream's Storage tab (export, import with dry-run + confirm, saved
+// snapshots, maintenance) using the /v1/backup surface. Deliberately built here
+// rather than in Settings: the document set (7 JSON files, 0600, $DATA_DIR/
+// backups) is a data-safety concern, and restoring it rewrites live state, so it
+// wants to sit where a change is a visible, scoped action rather than buried
+// among rate limits and theme picks.
+PAGES.storage = {
+  title: 'Settings · Storage',
+  body: () => {
+    const sw = (k, fb) => T('settings.' + k) || fb;
+    const cw = (k, fb) => T('common.' + k) || fb;
+    return `
+    <h1>${esc(T('sidebar.settingsStorage') || sw('storageTitle', 'Settings · Storage'))}</h1>
+    <p class="muted small">${esc(sw('storageIntro', 'Back up every document this server holds, or restore one. Export is redacted by default — set secrets back with an explicit "include secrets".'))}</p>
+
+    <div id="st2-status" class="panel" style="margin-bottom:14px">${esc(sw('storageLoading', 'loading…'))}</div>
+
+    <h2>${esc(sw('exportBackup', 'Export'))}</h2>
+    <div class="panel">
+      <p class="small muted" style="margin:0 0 10px">${esc(sw('exportNote', 'Exports include every document except the model catalog, which is regenerated on boot. Redacted exports keep your shapes but replace credentials with placeholders.'))}</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="save" id="st2-dl-redacted">${esc(sw('exportRedacted', 'Download redacted'))}</button>
+        <button class="save" id="st2-dl-full">${esc(sw('exportFull', 'Download full (includes secrets)'))}</button>
+      </div>
+    </div>
+
+    <h2>${esc(sw('importBackup', 'Restore from file'))}</h2>
+    <div class="panel">
+      <p class="small muted" style="margin:0 0 10px">${esc(sw('importNote', 'Pick a file to inspect it. Nothing is written until you confirm, and a redacted file is refused unless you allow it.'))}</p>
+      <input type="file" id="st2-file" accept=".json,application/json">
+      <div id="st2-summary" class="small" style="margin-top:10px"></div>
+      <div id="st2-actions" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px" hidden>
+        <button class="mini" id="st2-dry">${esc(sw('importDryRun', 'Preview (dry run)'))}</button>
+        <button class="grad-btn" id="st2-apply">${esc(sw('importConfirm', 'Restore now'))}</button>
+        <button class="mini" id="st2-cancel">${esc(cw('cancel', 'Cancel'))}</button>
+      </div>
+      <div id="st2-restart" hidden>
+        <div class="s-err" style="margin-top:10px">${esc(sw('restartRequired', 'Restore applied. Restart the service for running connections to pick up the new configuration.'))}</div>
+      </div>
+    </div>
+
+    <h2>${esc(sw('snapshots', 'Saved snapshots'))}</h2>
+    <p class="small muted" style="margin:0 0 10px">${esc(sw('snapshotsNote', 'Snapshots are full backups kept on disk alongside the documents. They are the safe way to test a restore before touching live state.'))}</p>
+    <div id="st2-snap-list" class="small"></div>
+    <div style="margin-top:10px"><button class="mini" id="st2-snap-refresh">${esc(sw('refresh', 'Refresh'))}</button></div>
+
+    <h2>${esc(sw('maintenance', 'Maintenance'))}</h2>
+    <div class="combo">
+      <label><input type="checkbox" id="st2-allow-redacted"> ${esc(sw('allowRedacted', 'Allow restoring redacted backups'))}</label>
+    </div>
+    <p class="muted small" style="margin:8px 0 0">${esc(sw('maintenanceNote', 'Do not enable this unless the file you are restoring is a full backup. Redacted values are placeholders, not secrets.'))}</p>
+    <div style="margin-top:10px"><button class="mini" id="st2-quit">${esc(sw('stop', 'Stop service'))}</button></div>
+    <div id="st2-msg" class="small" style="margin-top:10px"></div>`;
+  },
+  after: async () => {
+    const sw = (k, fb) => T('settings.' + k) || fb;
+    const cw = (k, fb) => T('common.' + k) || fb;
+    const fmtBytes = (b) => {
+      if (!b) return '0 B';
+      if (b < 1024) return b + ' B';
+      if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+      return (b / 1048576).toFixed(2) + ' MB';
+    };
+    const fmtWhen = (ms) => {
+      const d = new Date(ms);
+      const s = d.toLocaleString();
+      const age = Date.now() - ms;
+      if (age < 60000) return s + ' (just now)';
+      if (age < 86400000) return s + ` (${Math.round(age / 60000)}m ago)`;
+      return s + ` (${Math.round(age / 86400000)}d ago)`;
+    };
+
+    // `allow_redacted` is a UI-only preference for this page: it gates the
+    // restore call, not the endpoint. A redacted restore over live secrets is
+    // the one destructive accident here, so the checkbox must be explicit.
+    let allowRedacted = false;
+    const setAllowRedacted = (v) => {
+      allowRedacted = !!v;
+      $('st2-allow-redacted').checked = allowRedacted;
+    };
+    setAllowRedacted(false);
+    $('st2-allow-redacted').addEventListener('change', () => setAllowRedacted($('st2-allow-redacted').checked));
+
+    const msg = (kind, text) => {
+      const el = $('st2-msg');
+      if (el) el.innerHTML = `<span class="${kind === 'ok' ? 's-ok' : 's-err'}">${esc(text)}</span>`;
+      toast(text, kind === 'ok');
+    };
+
+    const authHeader = () => ({ authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') });
+
+    // ── snapshot list ──
+    const loadSnapshots = async () => {
+      const box = $('st2-snap-list');
+      try {
+        const v = await api('/v1/backup');
+        const rows = (v.snapshots || []).map((s) => `
+          <tr data-snap="${esc(s.id)}" style="cursor:pointer">
+            <td><b>${esc(fmtWhen(s.created_at_ms))}</b></td>
+            <td><span class="badge">${esc(s.mode)}</span>${s.redacted ? ' <span class="muted small">redacted</span>' : ''}</td>
+            <td>${esc(s.documents)} docs</td>
+            <td>${esc(fmtBytes(s.bytes))}</td>
+            <td><span class="muted small">${esc(s.app_version)}</span></td>
+            <td><button class="mini" data-act="restore">${esc(sw('restore', 'Restore'))}</button>
+              <button class="mini" data-act="restore-dry">${esc(sw('dryRun', 'Preview'))}</button>
+              <button class="mini" data-act="download">${esc(sw('download', 'Download'))}</button>
+              <button class="mini" data-act="delete">${esc(cw('delete', 'Delete'))}</button></td>
+          </tr>`);
+        box.innerHTML = `<table><thead><tr><th>${esc(sw('when', 'when'))}</th><th>${esc(sw('mode', 'mode'))}</th>
+          <th>${esc(sw('docs', 'docs'))}</th><th>${esc(sw('size', 'size'))}</th><th>${esc(sw('version', 'version'))}</th><th>${esc(sw('actions', 'actions'))}</th></tr></thead>
+          <tbody>${rows.length ? rows.join('') : `<tr><td colspan="6" class="muted">${esc(sw('noSnapshots', 'no snapshots yet'))}</td></tr>`}</tbody></table>`;
+        box.querySelectorAll('tr[data-snap]').forEach((tr) => {
+          const id = tr.dataset.snap;
+          tr.querySelectorAll('button[data-act]').forEach((b) =>
+            b.addEventListener('click', async (e) => {
+              e.stopPropagation();
+              const act = b.dataset.act;
+              try {
+                if (act === 'delete') {
+                  if (!confirm(`${cw('confirmDeleteSnapshot', 'Delete this snapshot? This cannot be undone.')}`)) return;
+                  const r = await fetch('/v1/backup/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeader() });
+                  if (!r.ok) throw new Error('HTTP ' + r.status);
+                  msg('ok', sw('snapshotDeleted', 'snapshot deleted'));
+                  await loadSnapshots();
+                  return;
+                }
+                const q = act === 'restore-dry' ? '?dry_run=1' : '';
+                if (act === 'restore' && !allowRedacted) {
+                  msg('err', sw('allowRedactedNeeded', 'tick "allow restoring redacted backups" to restore a redacted file'));
+                  return;
+                }
+                if (act === 'download') {
+                  const r = await fetch('/v1/backup/' + encodeURIComponent(id), { headers: authHeader() });
+                  if (!r.ok) throw new Error('HTTP ' + r.status);
+                  const blob = await r.blob();
+                  const a = document.createElement('a');
+                  a.href = URL.createObjectURL(blob);
+                  a.download = id;
+                  a.click();
+                  URL.revokeObjectURL(a.href);
+                  return;
+                }
+                const r = await fetch('/v1/backup/' + encodeURIComponent(id) + '/restore' + q, {
+                  method: 'POST', headers: authHeader(),
+                });
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                const j = await r.json();
+                if (j.restart_required) {
+                  $('st2-restart').hidden = false;
+                  $('st2-restart').innerHTML = `<div class="s-err" style="margin-top:10px">${esc(sw('restartRequired', 'Restore applied. Restart the service for running connections to pick up the new configuration.'))}</div>`;
+                }
+                msg('ok', act === 'restore-dry' ? sw('dryRunOk', 'preview — nothing was written') : sw('restored', 'restored'));
+              } catch (err) {
+                msg('err', String(err.message || err));
+              }
+            })
+          );
+        });
+      } catch (e) {
+        box.innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
+      }
+    };
+
+    // ── status + export ──
+    const loadStatus = async () => {
+      try {
+        const v = await api('/v1/backup');
+        const s = v.snapshots || [];
+        $('st2-status').innerHTML = `
+          <div class="cards">
+            <div class="card"><div class="k">${esc(sw('snapshots', 'Snapshots'))}</div><div class="v">${s.length}</div></div>
+            <div class="card"><div class="k">${esc(sw('stored', 'Stored'))}</div><div class="v">${fmtBytes(v.total_bytes || 0)}</div></div>
+            <div class="card"><div class="k">${esc(sw('dataDir', 'data dir'))}</div><div class="v" style="font-size:11px">${esc(v.data_dir)}</div></div>
+            <div class="card"><div class="k">${esc(sw('formatVersion', 'format'))}</div><div class="v">v${v.format_version}</div></div>
+          </div>`;
+      } catch (e) {
+        $('st2-status').innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
+      }
+    };
+
+    const download = async (url, name) => {
+      const r = await fetch(url, { headers: authHeader() });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const blob = await r.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    };
+
+    $('st2-dl-redacted').addEventListener('click', async () => {
+      try { await download('/v1/backup/export', 'omniroute-backup-redacted.json'); msg('ok', sw('exportDownloaded', 'export downloaded')); }
+      catch (e) { msg('err', String(e.message || e)); }
+    });
+    $('st2-dl-full').addEventListener('click', async () => {
+      if (!confirm(sw('confirmFullExport', 'This file contains every provider credential and the dashboard password. Store it accordingly?'))) return;
+      try { await download('/v1/backup/export?full=1', 'omniroute-backup-full.json'); msg('ok', sw('exportDownloaded', 'export downloaded')); }
+      catch (e) { msg('err', String(e.message || e)); }
+    });
+
+    // ── import / restore ──
+    let pending = null; // { name, text, value }
+    const clearRestore = () => {
+      pending = null;
+      const s = $('st2-summary');
+      const a = $('st2-actions');
+      if (s) s.innerHTML = '';
+      if (a) a.hidden = true;
+    };
+
+    const showSummary = (name, text, value) => {
+      pending = { name, text, value };
+      $('st2-restart').hidden = true;
+      $('st2-actions').hidden = false;
+      try {
+        const j = JSON.parse(text);
+        const docs = j.documents || [];
+        const present = docs.filter((d) => d.present !== false);
+        $('st2-summary').innerHTML = `
+          <div><b>${esc(name)}</b> <span class="muted small">${esc(fmtWhen(j.created_at_ms || 0))} · ${esc(j.format_version ? 'v' + j.format_version : '?')} · ${present.length} ${esc(cw('documents', 'documents'))}</span></div>
+          <div class="small muted" style="margin-top:4px">
+            ${esc(sw('importSummaryMode', 'mode'))}: <b>${esc(j.mode)}</b>${j.mode === 'redacted' ? ' — redacted, will be refused unless allowed' : ''}
+          </div>
+          <ul class="small" style="margin:6px 0 0 16px;padding:0">
+            ${docs.map((d) => `<li>${esc(d.name)} ${d.present ? esc(fmtBytes(d.bytes)) : '— absent'}</li>`).join('')}
+          </ul>`;
+      } catch {
+        $('st2-summary').innerHTML = `<b>${esc(name)}</b>`;
+      }
+      $('st2-summary').querySelectorAll('li').forEach((li) => li.classList.remove('muted'));
+    };
+
+    $('st2-file').addEventListener('change', async () => {
+      const f = $('st2-file').files[0];
+      if (!f) return;
+      const text = await f.text();
+      clearRestore();
+      try {
+        const r = await fetch('/v1/backup/inspect', {
+          method: 'POST', headers: { ...authHeader(), 'content-type': 'application/json' }, body: text,
+        });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const j = await r.json();
+        showSummary(f.name, JSON.stringify(j), text);
+      } catch (e) {
+        $('st2-summary').innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
+        $('st2-actions').hidden = true;
+      }
+    });
+
+    const doRestore = async (dry) => {
+      if (!pending) return;
+      try {
+        const r = await fetch('/v1/backup/restore?dry_run=' + (dry ? '1' : '0') + '&allow_redacted=' + (allowRedacted ? '1' : '0'), {
+          method: 'POST', headers: { ...authHeader(), 'content-type': 'application/json' }, body: pending.value,
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error?.message || ('HTTP ' + r.status));
+        if (dry) { msg('ok', sw('dryRunOk', 'preview — nothing was written')); return; }
+        $('st2-restart').hidden = false;
+        $('st2-actions').hidden = true;
+        clearRestore();
+        msg('ok', sw('restored', 'restored — restart to apply'));
+        await loadSnapshots();
+      } catch (e) {
+        msg('err', String(e.message || e));
+      }
+    };
+    $('st2-dry').addEventListener('click', () => doRestore(true));
+    $('st2-apply').addEventListener('click', () => {
+      if (!allowRedacted && pending && /redacted/i.test(pending.text || '')) {
+        if (!confirm(sw('confirmRedactedRestore', 'This backup is redacted. Restoring it will write placeholders over live credentials. Continue?'))) return;
+      }
+      doRestore(false);
+    });
+    $('st2-cancel').addEventListener('click', clearRestore);
+
+    // ── stop ──
+    $('st2-quit').addEventListener('click', async () => {
+      if (!confirm(sw('confirmStop', 'Stop this gateway? The service will exit.'))) return;
+      try {
+        const r = await api('/v1/admin/service/stop', { method: 'POST' });
+        msg('ok', sw('stopped', 'stopping…'));
+        if (r && r.restart_required) $('st2-restart').hidden = false;
+      } catch (e) {
+        msg('err', String(e.message || e));
+      }
+    });
+
+    $('st2-snap-refresh').addEventListener('click', loadSnapshots);
+    await loadSnapshots();
+    await loadStatus();
+  },
+};
+
 // ── Analytics: combo health ──
 PAGES.combohealth = {
   title: 'Combo Health',
@@ -4596,12 +4897,17 @@ async function bootAuth() {
     const np = $('new-pw').value;
     if (np.length < 8) { $('pw-msg').innerHTML = '<span class="s-err">min 8 chars</span>'; return; }
     const tok = localStorage.getItem('omniroute_session') || '';
+    // The server checks the *current* password before accepting a change
+    // (admin::change_password validates it against the stored hash), so the
+    // form must send what was actually typed. Hardcoding 'CHANGEME' here made
+    // the button untestable by design: it could only ever fail with 401.
+    const cur = ($('cur-pw') && $('cur-pw').value) || '';
     const r = await fetch('/v1/auth/change-password', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tok },
-      body: JSON.stringify({ current_password: 'CHANGEME', new_password: np }),
+      body: JSON.stringify({ current_password: cur, new_password: np }),
     });
-    if (r.ok) { showDefaultBanner(false); toast('admin password changed'); }
+    if (r.ok) { showDefaultBanner(false); toast('admin password changed'); $('new-pw').value = ''; }
     else { $('pw-msg').innerHTML = '<span class="s-err">change failed (HTTP ' + r.status + ')</span>'; }
   });
   // language selector (flag + native name picks, LanguageSelector parity)

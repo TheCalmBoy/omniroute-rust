@@ -40,8 +40,8 @@ then date-named ones like this.
 ## 1. Why this task exists
 
 The Rust fork has **no SQL persistence**. Durable state lives in JSON files written
-by one atomic persist site — `fn persist`, `src/server/providers_admin.rs:82-115`
-(temp file at mode `0o600` + `rename`) — and aggregate state lives in-memory on
+by one atomic persist site — `fn persist`, `src/server/providers_admin.rs:569-574`
+  (temp file at mode `0o600` + `rename`) — and aggregate state lives in-memory on
 `AppState`. Upstream (TypeScript, `better-sqlite3`) has **268 SQL
 migrations** under `~/work/upstream/src/lib/db/migrations/`. `catchup/DELTA.md:18`
 records this as *structural divergence — needs user decision*. `catchup/REPORT.md:53`
@@ -66,8 +66,8 @@ Out of scope for this spike (do not touch):
 - `Cargo.toml` — the only place a new dependency is added. `[dependencies]` block is
   at the top of the file; `[profile.release]` uses `opt-level=2`, `lto=false`,
   `strip=true`.
-- `src/state.rs` (1169 lines) — `AppState` holds `provider_connections` at line ~224
-  (`ProviderConnectionStore`, constructed at `:245`) and gains a `SqlitePool` handle
+- `src/state.rs` (1540 lines) — `AppState` holds `provider_connections` at `:242`
+  (`ProviderConnectionStore`, constructed at `:273`) and gains a `SqlitePool` handle
   here. **No write site lives in this file** — its `provider-connections.json`
   references at `:854/:881/:974` are `mod tests` fixtures.
 - `src/config.rs` (1151 lines) — `Config` loading; NOT modified. SQLite owns durable
@@ -410,15 +410,15 @@ super::migrator().run(&pool).await?;
 > `provider-connections.json` write inside it (854 / 881 / 974) sits in
 > `#[cfg(test)] mod tests` — test fixtures, not production code. `state.rs`
 > only *owns* the store: `pub provider_connections: ProviderConnectionStore`
-> at **`src/state.rs:224`**, constructed at **`:245`**. The real read/write
+> at **`src/state.rs:242`**, constructed at **`:273`**. The real read/write
 > surface is **`src/server/providers_admin.rs`**:
 >
 > | Role | Location |
 > |---|---|
 > | Struct | `src/server/providers_admin.rs:63` `ProviderConnectionStore` |
 > | **Read (boot)** | `:70-80` `ProviderConnectionStore::new` → `std::fs::read_to_string(path)` |
-> | **Write** | `:82-115` `fn persist` → temp file + `rename` (atomic, mode 0600) |
-> | Mutators that call `persist` | `:142 upsert`, `:157 remove` |
+> | **Write** | `:569-574` `fn persist` → temp file + `rename` (atomic, mode 0600) |
+> | Mutators that call `persist` | `:644 upsert`, `:661 remove` |
 > | Secret-write helper (already exists) | `src/lib.rs:80 write_secret_file`, `src/lib.rs:60 set_file_mode_600` |
 
 The first boot after this change finds `$DATA_DIR/provider-connections.json`
@@ -454,8 +454,8 @@ Specifically (all paths verified against this tree at `a1ea7fc`):
   `SELECT * FROM provider_connections` on boot. Keep the JSON reader as a
   fallback if the DB has 0 rows and the JSON file exists (Section 4.4 case 2).
 - **Write path**: replace the body of `fn persist`
-  (`src/server/providers_admin.rs:82-115`) with upserts. **There is exactly one
-  write site** — `upsert` (`:142`) and `remove` (`:157`) both funnel through
+  (`src/server/providers_admin.rs:569-574`) with upserts. **There is exactly one
+  write site** — `upsert` (`:644`) and `remove` (`:661`) both funnel through
   `persist`. Use a single transaction per `persist` call; do not open a fresh
   connection per write.
 - **Preserve the 0600 contract.** `persist` today writes a temp file at mode
@@ -559,7 +559,7 @@ not skip the gate check at step 0.
 4. **`src/db/` module**: `mod.rs`, `pool.rs`, `import.rs`, `tests.rs` per
    Section 4.2–4.5. Wire the pool into `AppState`.
 5. **Swap the write site** (there is exactly one, see §4.5): `fn persist` at
-   `src/server/providers_admin.rs:82-115` (upsert `:142` and remove `:157` both
+   `src/server/providers_admin.rs:569-574` (upsert `:644` and remove `:661` both
    funnel through it). Do **not** touch `src/state.rs` — the line numbers an
    earlier draft quoted there are `mod tests` fixtures, not production code.
    Re-grep `provider-connections.json` after your edit to confirm nothing else
@@ -633,7 +633,7 @@ This spike is done when **all** of the following are true:
       table) are documented as skipped in a `fork-note` or a `SKIPPED.md`
       under `src/db/migrations/`.
 - [ ] `provider_connections` round-trips through SQLite; the single write site
-      `fn persist` (`src/server/providers_admin.rs:82-115`) is replaced (or those
+      `fn persist` (`src/server/providers_admin.rs:569-574`) is replaced (or those
       lines have moved — re-grep). `src/state.rs` is unchanged.
 - [ ] New tests in `tests/sqlite_persistence.rs` pass.
 - [ ] `cargo test --locked --all-features` is green (on CI; not run locally).

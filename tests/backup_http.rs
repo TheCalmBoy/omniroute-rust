@@ -162,7 +162,7 @@ async fn unauthenticated_access_is_refused() {
     }
 
     // Anonymous must be 401, not 403: the caller has not authenticated yet.
-        let (s, b) = gw.get("/v1/backup", None).await;
+    let (s, b) = gw.get("/v1/backup", None).await;
     assert_eq!(s, 401, "anonymous list must be 401, not 403: {b}");
 }
 
@@ -493,4 +493,78 @@ async fn delete_removes_the_snapshot_and_rejects_traversal() {
         )
         .await;
     assert!(s == 400 || s == 404, "got {s}");
+}
+
+/// `GET /v1/backup/{id}` is the snapshot download the Storage page uses for
+/// per-row download. It must return the snapshot body, a filename in
+/// Content-Disposition, and 404/400 — not a redirect and not the list.
+#[tokio::test]
+async fn download_returns_the_snapshot_bytes_with_a_filename() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    let (s, _, b) = gw
+        .call(reqwest::Method::PUT, "/v1/backup", Some(&token), None)
+        .await;
+    assert_eq!(s, 201, "{b}");
+    let body: Value = serde_json::from_str(&b).unwrap();
+    let id = body["id"].as_str().unwrap().to_string();
+    let bytes = body["bytes"].as_u64().unwrap();
+
+    let (s, hdr, raw) = gw
+        .call(
+            reqwest::Method::GET,
+            &format!("/v1/backup/{id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "download must return 200");
+    let got = raw;
+    assert_eq!(got.len() as u64, bytes, "download size must match reported size");
+
+    let cd = hdr
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    // The server names the file with its own stamp, not the snapshot id, so
+    // the contract is "forced download, valid filename" rather than an id match.
+    let fname = cd
+        .split("filename=")
+        .nth(1)
+        .unwrap_or("")
+        .trim_matches('"');
+    assert!(
+        cd.contains("attachment") && fname.ends_with(".json") && !fname.is_empty(),
+        "Content-Disposition must force a .json download: {cd}"
+    );
+    // The body is the snapshot the id referred to: the stored document set,
+    // not the create response (which carries no documents).
+    let body: Value = serde_json::from_str(&got).unwrap();
+    // The on-disk form uses `files` (per-document present flags), not
+    // `documents` (the create response's count). Guarding both, so a rename
+    // in either direction fails loudly instead of silently changing the
+    // Storage page's expectations.
+    assert!(
+        body.get("files").is_some() || body.get("documents").is_some(),
+        "download must return the document set, got keys: {body}"
+    );
+    assert_eq!(body["mode"].as_str(), Some("redacted"));
+    assert_eq!(body["format_version"].as_u64(), Some(1));
+    assert!(
+        body["files"].as_array().map(|a| !a.is_empty()).unwrap_or(false),
+        "download must list the documents it carries: {body}"
+    );
+
+    // The id path must not swallow the /restore sub-route.
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            &format!("/v1/backup/{id}/restore?dry_run=1"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "restore must still resolve: {b}");
 }

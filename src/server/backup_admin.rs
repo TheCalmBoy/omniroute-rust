@@ -437,6 +437,37 @@ pub async fn restore_saved(
     })))
 }
 
+/// `GET /v1/backup/{id}` — download one snapshot, with the filename the UI
+/// needs. Same operator-only gate as export: a snapshot is a full document
+/// set, so it must not be reachable by a scoped API key.
+///
+/// `/v1/backup/{id}/restore` is registered separately above and is not caught
+/// here, so the extra segment keeps the two verbs unambiguous.
+pub async fn get_snapshot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Response, ApiError> {
+    require_operator(&state, &headers)?;
+    let backup = load_snapshot(&state.config.data_dir, &id)?;
+    let text = serde_json::to_string_pretty(&backup)
+        .map_err(|e| ApiError::new(500, format!("serialize backup: {e}")))?;
+    let filename = backup::suggested_filename(&backup);
+    let mut resp = Response::new(axum::body::Body::from(text));
+    let h = resp.headers_mut();
+    h.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    h.insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition)
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
+    Ok(resp)
+}
+
 /// `DELETE /v1/backup/{id}?force=1` — delete a snapshot.
 pub async fn delete_snapshot(
     State(state): State<Arc<AppState>>,
@@ -464,7 +495,7 @@ pub async fn delete_snapshot(
 /// Kept as a function so the test can build a router with a temp data dir and
 /// exercise the whole path without touching the live data directory.
 pub fn router() -> axum::Router<Arc<AppState>> {
-    use axum::routing::{delete, get, post};
+    use axum::routing::{get, post};
 
     axum::Router::new()
         .route("/v1/backup", get(list).put(create))
@@ -472,10 +503,13 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/v1/backup/inspect", post(inspect))
         .route("/v1/backup/restore", post(restore_upload))
         .route("/v1/backup/{id}/restore", post(restore_saved))
-        .route("/v1/backup/{id}", delete(delete_snapshot))
+        .route("/v1/backup/{id}", get(get_snapshot).delete(delete_snapshot))
 }
 
-/// Compile-time check that the routes match what the dashboard expects.
+/// Compile-time check that the routes match what the dashboard expects: both
+/// `/v1/backup/{id}` (GET download, DELETE) and its `/restore` sub-route are
+/// registered. Ids are filenames and never contain `/`, and axum resolves the
+/// longer match first, so the two cannot collide.
 #[allow(dead_code)]
 fn _route_names_are_stable() {
     let _ = [
