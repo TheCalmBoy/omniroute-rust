@@ -568,3 +568,79 @@ async fn download_returns_the_snapshot_bytes_with_a_filename() {
         .await;
     assert_eq!(s, 200, "restore must still resolve: {b}");
 }
+/// Regression: `?full=1` / `?full=0` used to 400 because the query field was a
+/// `bool` and serde rejects both spellings. The dashboard sends `?full=1` for
+/// the full export and `?full=0` for the redacted one, so both had to work.
+#[tokio::test]
+async fn export_and_create_accept_1_and_zero_spellings() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    let cases = [
+        ("full=1", true),
+        ("full=0", false),
+        ("full=true", true),
+        ("full=false", false),
+        ("full=yes", true),
+        ("full=off", false),
+    ];
+    for (query, expect_full) in cases {
+        let (s, _, b) = gw
+            .call(
+                reqwest::Method::GET,
+                &format!("/v1/backup/export?{query}"),
+                Some(token.as_str()),
+                None,
+            )
+            .await;
+        assert_eq!(s, 200, "GET {query} should be accepted, got {s}: {b}");
+        let v: Value = serde_json::from_str(&b).expect("export json");
+        assert_eq!(
+            v["mode"].as_str(),
+            Some(if expect_full { "full" } else { "redacted" }),
+            "GET {query} should select the {expect_full} mode, got {v}"
+        );
+    }
+
+    // A nonsense flag must be a clear 400, not a silent "redacted".
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::GET,
+            "/v1/backup/export?full=maybe",
+            Some(token.as_str()),
+            None,
+        )
+        .await;
+    assert_eq!(
+        s, 400,
+        "full=maybe must be refused rather than treated as false: {b}"
+    );
+
+    // Same truth table on create: ?full=1 snapshots the full mode.
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::PUT,
+            "/v1/backup?full=1",
+            Some(token.as_str()),
+            None,
+        )
+        .await;
+    assert_eq!(s, 201, "PUT ?full=1 should be accepted: {b}");
+    let v: Value = serde_json::from_str(&b).expect("snapshot json");
+    assert_eq!(
+        v["mode"].as_str(),
+        Some("full"),
+        "PUT ?full=1 should store a full snapshot: {v}"
+    );
+
+    let (s, _, b) = gw
+        .call(reqwest::Method::PUT, "/v1/backup", Some(token.as_str()), None)
+        .await;
+    assert_eq!(s, 201, "PUT without flag should default to redacted: {b}");
+    let v: Value = serde_json::from_str(&b).expect("snapshot json");
+    assert_eq!(
+        v["mode"].as_str(),
+        Some("redacted"),
+        "PUT without flag should be redacted by default: {v}"
+    );
+}

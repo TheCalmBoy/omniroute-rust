@@ -72,10 +72,21 @@ pub struct SnapshotList {
 }
 
 /// Query params shared by the create and export verbs.
+///
+/// Declared as strings rather than a `bool` on purpose: `1`/`0` is what the
+/// dashboard and every hand-written `curl` sends, and serde's `bool` would
+/// reject both with a bare 400 that looks like the flag is unsupported. Only
+/// well-formed spellings pass; `full=maybe` is a 400, not a silent `false`.
 #[derive(Deserialize, Default)]
 pub struct FullQuery {
     #[serde(default)]
-    pub full: bool,
+    pub full: String,
+}
+
+impl FullQuery {
+    pub fn full(&self) -> Result<bool, ApiError> {
+        bool_flag(&self.full)
+    }
 }
 
 /// The app-level helpers used by the query-string parsing below.
@@ -325,7 +336,8 @@ pub async fn create(
     Query(q): Query<FullQuery>,
 ) -> Result<(StatusCode, Json<Snapshot>), ApiError> {
     require_auth(&state, &headers)?;
-    let backup = backup::export(&state.config.data_dir, !q.full)
+    let full = q.full()?;
+    let backup = backup::export(&state.config.data_dir, !full)
         .map_err(bad_request)?;
     let snap = write_snapshot(&state.config.data_dir, &backup)?;
     Ok((StatusCode::CREATED, Json(snap)))
@@ -338,7 +350,8 @@ pub async fn export_current(
     Query(q): Query<FullQuery>,
 ) -> Result<Response, ApiError> {
     require_operator(&state, &headers)?;
-    let backup = backup::export(&state.config.data_dir, !q.full)
+    let full = q.full()?;
+    let backup = backup::export(&state.config.data_dir, !full)
         .map_err(bad_request)?;
     let text = serde_json::to_string_pretty(&backup)
         .map_err(|e| ApiError::new(500, format!("serialize backup: {e}")))?;
