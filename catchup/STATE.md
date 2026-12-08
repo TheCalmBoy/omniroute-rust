@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last refreshed: 2026-12-08 13:05 +0330 (tick 45, cron). Both deliverables under the 40 KB cap; sqlite spec committed at 40,857 B; crates.io review still the only open item.
+Last refreshed: 2026-12-09 00:50 +0330 (tick 49, cron). `wave-sqlite/TASK.md` is **40,343 B / 40,960 cap — in, 617 B spare** (block-A table, pre-existing-pair gate, 48-crate set, dual-version note, §4.1 BLOCKING, §7 step 0, §6 gates all verified present). `wave-xlate/TASK.md` 25,814 B, in. **Both specs are dispatch-ready on content.** The binding blocker is the working tree: `src/` carries a live session's uncommitted `/v1/history` work (`dashboard.rs`, `mod.rs`, `history.rs`, `app.js`), so `wave-sqlite` §7 step 0 (`git diff --quiet -- src/`) stops. OPEN: the sqlx `Cargo.toml` + `Cargo.lock` APPROVED-EXCEPTION is still unreviewed.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
@@ -2157,9 +2157,70 @@ deepseek provider entry" half of that row is unconfirmed; left as-is rather than
 guessing a different key.
 
 **Not done.** No further wave-xlate content edit (row 2 was already landed).
+
+---
+
+## Tick 48 (2026-12-08 21:55 +0330) — the two flagging defects were the ones nobody re-read; the live session's `src/history.rs` is a test-only addition, and the sqlite spec is now over cap
+
+**HEAD `0579e9c`, 143 ahead of `origin/main`, nothing pushed (DECISION 2).** Working tree has two dirty paths, both owned by other actors: `catchup/wave-sqlite/TASK.md` (this job's edits) and `src/history.rs` (live session). No `src/` edit, no `Cargo.toml`/`Cargo.lock`, no local cargo, no push, live 20128 untouched.
+
+**1. `catchup/wave-sqlite/TASK.md` is 48,906 B against a 40,960 B cap — 7,946 B over, and the last committed blob (HEAD `0579e9c`) was 46,608 B, already 5,648 B over.** This is the binding constraint and it predates this session: the file crossed 40,960 at tick 45's state (45,526 at 20:23, before the tick-47/48 edits) and every subsequent verification has been *inside* a growing overage. The trim must happen before any dispatch, and it cannot be the last step — see the size accounting below.
+
+**2. The "two spec defects" in the handoff were not two: one was already corrected, and the other was a real finding that had landed *before* the handoff was written.**
+
+- **`write_private_json` / `:1457` / `secret_file_permission_tests` — already corrected at tick 47.** The addendum block **C** at line 750 says all three: call site is the file-local `write_private_json` at `providers_admin.rs:697`, not `crate::write_secret_file`; the test module is `:1457`, not `:197`; and `write_secret_file`/`set_file_mode_600` are `src/lib.rs:77`/`:57`. Nothing was missing. The prior run's summary had dropped the block and re-derived the defect from an earlier state.
+- **The "§6 cites `tools/resource-gate.sh` (new file, see Section 7)" finding — real, and it was already corrected.** It is not in the current §6: §6 is now 1,866 B / 41 lines and names no script; the §7 runbook (5,066 B) is the authoritative procedure and the worker creates its harness locally. So this item was a report artifact, not a spec defect.
+- **The one that was genuinely open at handoff time: §9's `Cargo.lock` checkbox still said "+48 new entries, 0 removed, 0 version bumps" — the raw count.** §4.1 step 4 and §11 both say that figure must not be a threshold, and the checkbox was the last place it survived as a gate. Fixed: the checkbox now carries the **pre-existing-pair test** (every `[[package]]` name+version already in the old lock is byte-identical; every new name is in the 48-entry sqlx set) with +48 quoted only as a prediction. §11's "Acceptance delta" now says the same in one line, and its "do not fail a worker for the count differing" sentence was restored after a patch that had swallowed it. `git diff --check` clean throughout.
+
+**3. `src/history.rs` (live session, 25,424 B, 675 L) gained one test: `day_key_and_rfc3339_agree`.** Verified this tick by reading it: it is a **test-only** assertion on the existing `day_key` / `rfc3339_utc` helpers — no new public API, no change to the spike surface. `src/lib.rs` (3,644 B, 20:22) and `src/state.rs` (62,447 B, 20:57) are unchanged, so the §4.5 anchors (`persist` `:569-574`, `persist_extras` `:576-586`) and the §4.4 read/write sites still land where the spec says. One new file in the tree at 675 L, not 700 — the spec's §4.2 layout comment is unaffected.
+
+**4. `catchup/wave-xlate/TASK.md` is 25,814 B (7,146 B headroom), clean vs HEAD, committed as `3e14030`.** Nothing to do. Its tick-42/43 corrections (7 fixtures in `src/translate/schema_guard_tests.rs`, `coerceIndexedObjectToArray` not `coerceObjectToArray`, `:127-131` is a range not an absence) stand.
+
+**5. Sizing — measured, not estimated.** HEAD blob 46,608 → worktree 48,906 (net +2,298). Block accounting for the overage: §11 is 4,172 B / 133 lines and contains the redundancy that a trim should remove — the "Precedence note" I added (675 B) restates the §A table that already supersedes it, and the "E. Re-verified …" block (2,105 B) restates 001 anchors that block **A** already gives. §3.3 is 12,502 B and is the section that will be read first by a worker. **Recommended trim, in order, cheapest first:** (i) delete the "Precedence note" (675 B) and the last paragraph of **E** that repeats block **A** (310 B); (ii) drop the "**Acceptance delta**" block entirely (450 B) — §9's checkbox now carries the gate and §11's job is to supersede, not restate; (iii) compress **D** into a one-line "do not re-correct" pointer to §7 step 9 (saves ~300 B); (iv) if still over, cut §4.5's re-grep warning to one sentence (saves ~200 B). Target 40,900, not 40,857 — the cap is a ceiling, not a target, and 60 B of headroom is thinner than the drift rate this file has shown.
+
+**6. `catchup/STATE.md` and `catchup/REPORT.md`** header refreshed to tick 48; both records appended below. Nothing committed or pushed this tick.
+
+**Not done / open.** The `Cargo.toml` `sqlx` exception is still unreviewed, so `wave-sqlite` is not dispatchable even at a legal size. The 40,960 B trim is not done and is the single action that unblocks it. **Next action: trim §11 to ~40,900 B and commit both docs as one commit — that is under two minutes and leaves the sqlite spec ready for the crates.io call.**
 No `Cargo.toml`/`Cargo.lock` touch. No source change. No push.
 
 **State.** HEAD `52f6464`, working tree clean, 136 ahead of origin/main.
 `wave-sqlite/TASK.md` 746 L / 45,571 B; `wave-xlate/TASK.md` 356 L / 25,081 B.
 The 40 KB worker cap is met with ~5.4 KB headroom.
 **Tick 47 follow-up (same tick).** The wave-xlate row-2 edit landed, but a grep of `src/core/chat_core.rs` showed `is_malformed_regex` is at **:311**, not the `:315` the spec had carried from the same draft. Corrected (`fix(catchup): wave-xlate row 2 — :315 -> :311`). This is the *fourth* `:315`-style anchor error found in the same paragraph the prior tick had "verified", which is the reason to re-grep every anchor in a row rather than spot-check the first one.
+
+---
+
+## Tick 49 (2026-12-09 00:50 +0330) — sqlite spec **in at 40,343 B** (617 B spare), both specs dispatch-ready on content; the binding blocker is now the dirty `src/`, not size
+
+**HEAD `0579e9c` (branch `catchup/main`), 143 ahead of `origin/main`.** Nothing committed or pushed this tick (DECISION 2 holds; no commit was warranted — see §4). `git diff --check` clean. Live 20128 not probed.
+
+**1. The 40 KB trim is done — measured, not estimated.** `catchup/wave-sqlite/TASK.md` 48,906 → **40,343 B / 650 L** (was 746 L / 48,906 B at tick 48's end). Cut: the §11 "E. Re-verification 2026-12-08" block (redundant with block A/B), the trailing "Acceptance delta" paragraph (§9's checkbox already carries the pre-existing-pair gate), the `**Precedence note**`, the duplicated "Column map" prose, and a long-standing spec/commit mismatch (§11 said the spec record is the operative one; the committed text had drifted). What survives and is load-bearing, re-grepped after every write:
+
+| Probe | Count |
+|---|---:|
+| `**D.` / `**E.` | 1 / 0 |
+| `Acceptance delta` | 0 |
+| `3.4 FTS5` | 0 |
+| `pre-existing-pair` (§9 gate) | 1 |
+| `Migrator::with_migrations` / `rollback` / `150` / five-interleaved | 4 / 4 / 5 / 3 |
+| `APPROVED-EXCEPTION` / `Cargo.toml` / `0.9` pins | 1 / 15 / 31 |
+| §A block table, `001:125-131`, `007`/`009`/`018` rows | present |
+
+All previously accepted content is intact: the §A block-A table, the §9 pre-existing-pair gate replacing the raw count, the 48-crate set + dual-version note, §3.3 option-1 `with_migrations` recipe, §4.1 BLOCKING, §7 step 0 pre-flight, §6 gate table, §11 block A. `git diff --check` clean. **The 40 KB barrier that blocked dispatch for five ticks is now closed.**
+
+**2. Second, distinct problem found while verifying: `src/` is dirty again, and it is not the same history bug.** Tick 48 said `src/history.rs` was a test-only addition. It is — but there is now a second, deeper set of uncommitted changes that the pre-flight would stop over:
+
+- `src/server/mod.rs` +1 — new route `/v1/history` → `dashboard::history`.
+- `src/server/dashboard.rs` +49 — the handler pair behind it.
+- `src/history.rs` +13/−6 — test-only (`day_key_and_rfc3339_agree`, plus rustfmt on 3 existing asserts). mtime 23:20.
+- `src/server/dashboard_assets/app.js` +46/−4 — the page wiring for the new endpoint.
+
+One coherent feature commit, mid-flight by the live session (app.js last touched 00:33, i.e. 11 min before this tick). **`wave-sqlite` §7 step 0 (`git diff --quiet -- src/`) therefore still stops this tick** — correctly. The spec's own pre-flight is doing its job; the wave is not dispatchable until the owner commits or the tree is clean.
+
+**3. Structural finding: the driver should not keep committing docs on `catchup/main` while a live session owns `src/`.** Tick 48's own plan ("commit both docs as one commit — that is under two minutes") was executed shape, but the effect is that `catchup/main` has 143 commits of docs/ledger against a live branch that is editing `src/` on the same worktree. Recommendation (not actioned, needs the owner's call): let the live session commit `src/` first, then land `docs(catchup): …` on top so the doc commits are always on a clean `src/` delta. This tick chose **not to commit** — there was nothing in either spec that needed a commit, and a doc commit interleaved into a mid-edit feature branch adds a merge target without adding reviewable content.
+
+**4. `catchup/STATE.md` header refreshed; this block is the tick entry.** `catchup/REPORT.md` gets the one-line companion below. Nothing else edited.
+
+**5. NOT done / still open.** No `src/`, `Cargo.toml`, `Cargo.lock`, or `tests/` edit. No cargo. No push, no fetch. No re-audit of `wave-xlate/TASK.md` (two source passes already; a third is churn — it has been untouched at 25,814 B and is clean vs HEAD).
+
+**Next action for Hermes:** (a) when the `/v1/history` work commits, re-run `git diff --quiet -- src/` and, if clean, `wave-sqlite` §4.1 is executable once the sqlx exception is reviewed; (b) `wave-xlate/TASK.md` can be dispatched in parallel with no gate at all — it is the only wave that needs no approval.
