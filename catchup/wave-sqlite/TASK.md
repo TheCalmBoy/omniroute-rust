@@ -60,8 +60,8 @@ Out of scope for this spike (do not touch):
 - `Cargo.toml` — the only place a new dependency is added. `[dependencies]` block is
   at the top of the file; `[profile.release]` uses `opt-level=2`, `lto=false`,
   `strip=true`.
-- `src/state.rs` (1540 lines) — `AppState` holds `provider_connections` at `:242`
-  (`ProviderConnectionStore`, constructed at `:273`) and gains a `SqlitePool` handle
+- `src/state.rs` (1571 lines) — `AppState` holds `provider_connections` at `:245`
+  (`ProviderConnectionStore`, constructed at `:276`) and gains a `SqlitePool` handle
   here. **No write site lives in this file** — its `provider-connections.json`
   references at `:854/:881/:974` are `mod tests` fixtures.
 - `src/config.rs` (1151 lines) — `Config` loading; NOT modified. SQLite owns durable
@@ -349,11 +349,12 @@ super::migrator().run(&pool).await?;
 
 ### 4.4 JSON → SQLite import
 
-> **Anchor correction (tick 44 — re-grep before editing).** Earlier drafts cited
+> **Anchor correction (tick 44, re-verified 2026-12-09).** Earlier drafts cited
 > `src/state.rs:748/:827/:854/:947` as persistence sites — **wrong**: every
 > `provider-connections.json` write in `state.rs` (`:854/:881/:974`) is in
 > `#[cfg(test)] mod tests`. `state.rs` only *owns* the store (`pub provider_connections`
-> `:242`, constructed `:273`). The real surface is **`src/server/providers_admin.rs`**:
+> `:245`, constructed `:276` — live at 1571 lines). The real surface is
+> **`src/server/providers_admin.rs`**:
 > struct `:63`; read `:70-80` (`ProviderConnectionStore::new` → `read_to_string`);
 > **write** `:569-574` `fn persist` (temp file + `rename`, mode 0600, via the file-local
 > `write_private_json` at `:697`) and `:576-586` `fn persist_extras`; callers `:644 upsert`
@@ -402,7 +403,7 @@ them from `git log -1 -- src/server/providers_admin.rs` and the diff, not this f
   Use a single transaction per persistence call; do not open a fresh connection per write.
 - **Preserve the 0600 contract.** `persist` today writes a temp file at mode
   `0o600` and `rename`s over the target, falling back to
-  `crate::write_secret_file` (`src/lib.rs:77`). Those files hold upstream API
+  `crate::write_secret_file` (`src/lib.rs:78`). Those files hold upstream API
   keys in plaintext. The SQLite replacement must not regress this: create
   `omniroute.db` (and its `-wal`/`-shm` sidecars) so that the data dir does not
   become world-readable. There is an existing regression test —
@@ -444,7 +445,7 @@ Record baseline `VmRSS` (idle), release-binary size, and cold-start latency befo
 | p99 latency (5 interleaved runs) | measured | no >10% regression vs the JSON baseline |
 | Idle CPU | ~0 % | no measurable increase |
 
-All three gate runs (baseline, loaded, post-sqlx) use the same `tools/resource-gate.sh` (new file) so numbers are comparable. The "5 interleaved runs" gate is the hard one: 5 back-to-back mixed runs against a warm pool, p99 per run, and the *worst* run must satisfy the ≤10% bar before sqlx can merge.
+All three gate runs (baseline, loaded, post-sqlx) use the same `tools/resource-gate.sh` (new file — the worker creates it at that path if it is absent; §7 has it create its harness locally, which is the same file) so numbers are comparable. The "5 interleaved runs" gate is the hard one: 5 back-to-back mixed runs against a warm pool, p99 per run, and the *worst* run must satisfy the ≤10% bar before sqlx can merge.
 
 Rollback triggers (any one): idle RSS > 160 MB, loaded RSS > 150 MB across all 5 runs, binary > +5 MB, cold-start > 500 ms, p99 > 10% regression on any run, or any `cargo test --locked --all-features` regression. If rolled back, revert `Cargo.toml` first, then `src/db/`.
 
@@ -601,8 +602,8 @@ This spike is done when **all** of the following are true:
 
 **B. 001 table positions.** `provider_connections` ends 43, `idx_pc_priority` 46, `provider_nodes` **48–57**, `key_value` 59–65, `combos` 66–72, `api_keys` 74+. An earlier in-file note called 48 a header comment; 48 is the `CREATE TABLE` line.
 
-**C. The 0600 helper.** `ProviderConnectionStore::persist` calls the **file-local** `write_private_json` at `src/server/providers_admin.rs:697` (call sites `:570`/`:582`) — it does **not** call `crate::write_secret_file` (`src/lib.rs:77`). Same contract either way, but do not assume `write_secret_file` is in scope in `providers_admin.rs`. The 0600 regression test is `src/server/providers_admin.rs:1457` (`credentials_are_written_without_world_read`), not `:197`.
+**C. The 0600 helper.** `ProviderConnectionStore::persist` calls the **file-local** `write_private_json` at `src/server/providers_admin.rs:697` (call sites `:570`/`:582`) — it does **not** call `crate::write_secret_file` (`src/lib.rs:78`). Same contract either way, but do not assume `write_secret_file` is in scope in `providers_admin.rs`. The 0600 regression test is `src/server/providers_admin.rs:1457` (`credentials_are_written_without_world_read`), not `:197`.
 
 **D. 2026-12-09 — the filtered set, executed not read.** Each file's upstream SQL was run in order through Python `sqlite3` (no cargo here, so no `sqlx` API). The 11-file set applies **11/11 clean** (17,406 B / 472 L, verbatim) and yields: 24 tables; `call_logs` 34 cols; `combos` 9 cols incl. `system_message`, `tool_filter_regex`, `context_cache_protection`, `sort_order`; `provider_nodes` 10 cols incl. `chat_path`, `models_path`; `key_value` 1 row (`('settings','call_log_pipeline_enabled','0')`); trigger `trg_rdl_ring_buffer` present. Full 001→020 is **17/20** — the only failures are exactly the §3.3 collisions (007 `request_type`, 009 `requested_model`, 018 `tokens_cache_read`), now reproduced rather than asserted. Two side facts: 019 appended clean (creates `context_handoffs`, 14 cols) but has no route; 002 (3,553 B) also applies clean — the §3 N/A list is a routing decision, not a SQL failure.
 
-**E. Blocker.** HEAD `364d843`, 144 ahead of `origin/main`, nothing pushed (DECISION 2). `src/` is still dirty from the live `/v1/history` session, so §7 step 0 fails by design. Land docs first, `src/` second.
+**E. Blocker (2026-12-09).** HEAD `7d5207f`, **147** ahead of `origin/main`, nothing pushed (DECISION 2). The `/v1/history` work is committed (`851c33e`, `7d5207f`), so §7 step 0 no longer fails blanket-fashion on `src/`: the tree's only dirty path is `src/core/chat_core.rs` (+43 lines), another actor's in-flight edit. "Land docs first, `src/` second" is obsolete — no `src/` commit is owed by this wave. Step 0 still stops the worker, but on one path, and it is the correct stop.
