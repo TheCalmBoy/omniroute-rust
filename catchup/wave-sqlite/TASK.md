@@ -434,7 +434,7 @@ Target: idle RSS ≤ **150 MB** (process-tree `VmRSS` sum), low idle CPU. Baseli
 OMNIROUTE_DATA_DIR=$(mktemp -d) ./target/release/omniroute serve --port 20129 &
 PID=$!; sleep 10; grep VmRSS /proc/$PID/status; kill $PID
 ```
-Record baseline `VmRSS` (idle), release-binary size, and cold-start latency before adding sqlx. `idle RSS ≤ 150 MB` is the hard cap; the table's other rows carry their own limits.
+Record baseline `VmRSS` (idle), release-binary size, and cold-start latency before adding sqlx.
 
 | Metric | Baseline | Post-sqlx limit |
 |---|---|---|
@@ -445,7 +445,7 @@ Record baseline `VmRSS` (idle), release-binary size, and cold-start latency befo
 | p99 latency (5 interleaved runs) | measured | no >10% regression vs the JSON baseline |
 | Idle CPU | ~0 % | no measurable increase |
 
-All three gate runs (baseline, loaded, post-sqlx) use the same `tools/resource-gate.sh` (new file — the worker creates it at that path if it is absent; §7 has it create its harness locally, which is the same file) so numbers are comparable. The "5 interleaved runs" gate is the hard one: 5 back-to-back mixed runs against a warm pool, p99 per run, and the *worst* run must satisfy the ≤10% bar before sqlx can merge.
+All three gate runs (baseline, loaded, post-sqlx) use the same `tools/resource-gate.sh` (new file; the worker creates it at that path if absent) so numbers are comparable. The "5 interleaved runs" gate is the hard one: the *worst* of the 5 warm-pool runs must satisfy the ≤10% p99 bar.
 
 Rollback triggers (any one): idle RSS > 160 MB, loaded RSS > 150 MB across all 5 runs, binary > +5 MB, cold-start > 500 ms, p99 > 10% regression on any run, or any `cargo test --locked --all-features` regression. If rolled back, revert `Cargo.toml` first, then `src/db/`.
 
@@ -526,7 +526,7 @@ Stop and ask the user (do not guess) if:
 | Cold-start to `/healthz` (ms) | _not measured_   | _pending_ | pending |
 | Idle CPU                   | _not measured_      | _pending_ | pending |
 | `cargo test --locked --all-features` | green     | _pending_ | pending |
-| Any target other than x86_64-unknown-linux-gnu | n/a     | n/a — `ci.yml` builds and archives x86_64 only; the spike is host-only unless the owner asks for WASM, in which case the answer must be recorded *before* dispatch, because sqlx's sqlite driver has no wasm target |
+| Any target other than x86_64-unknown-linux-gnu | n/a | n/a — `ci.yml` builds x86_64 only; sqlx's sqlite driver has no wasm target |
 
 The baseline row is **required before implementation starts** (Section 7 step 0).
 
@@ -560,8 +560,7 @@ This spike is done when **all** of the following are true:
       first — they have moved twice across ticks 22–47) and the `extras_path` assignment
       is covered too. `src/state.rs` gains only the pool field: one field plus its
       construction in `AppState::new`/`:402` and `for_tests`/`:406`, nothing else.
-      (Tick-52: supersedes the older "`src/state.rs` is unchanged" phrasing, which
-      contradicted §7 step 4's "wire the pool into `AppState`".)
+      (Supersedes the older "`src/state.rs` is unchanged" phrasing.)
 - [ ] New tests in `tests/sqlite_persistence.rs` pass.
 - [ ] `cargo test --locked --all-features` is green (on CI; not run locally).
 - [ ] `Cargo.lock` updated in the same commit as `Cargo.toml`, and the diff
@@ -588,8 +587,7 @@ This spike is done when **all** of the following are true:
 - Not replacing `src/config.rs` TOML loading, touching the OpenCode Zen free
   lane, or changing the dashboard (already excluded in §1–§2).
 - Not introducing `chrono`, `time`, or any other date/time crate.
-- Not adding a migration-runner CLI subcommand. `sqlx::migrate!` at boot is
-  sufficient; a manual `omniroute db migrate` command is a later decision.
+- Not adding a migration-runner CLI subcommand; boot-time `sqlx::migrate!` is enough.
 
 ---
 
@@ -611,4 +609,4 @@ This spike is done when **all** of the following are true:
 
 **D. 2026-12-09 — the filtered set, executed not read.** Each file's upstream SQL was run in order through Python `sqlite3` (no cargo here, so no `sqlx` API). The 11-file set applies **11/11 clean** (17,406 B / 471 L, verbatim — `012` has no final newline: 14 counts, 15 lines) and yields: 24 tables; `call_logs` 34 cols; `combos` 9 cols incl. `system_message`, `tool_filter_regex`, `context_cache_protection`, `sort_order`; `provider_nodes` 10 cols incl. `chat_path`, `models_path`; `key_value` 1 row (`('settings','call_log_pipeline_enabled','0')`); trigger `trg_rdl_ring_buffer` present. Full 001→020 is **17/20** — the only failures are exactly the §3.3 collisions (007 `request_type`, 009 `requested_model`, 018 `tokens_cache_read`), now reproduced rather than asserted. Two side facts: 019 appended clean (creates `context_handoffs`, 14 cols) but has no route; 002 (3,553 B) also applies clean — the §3 N/A list is a routing decision, not a SQL failure.
 
-**E. Re-verified (2026-12-09 08:21).** HEAD `291537c`, **159** ahead of `origin/main`, nothing pushed (DECISION 2); porcelain empty and `git diff --quiet -- src/` clean; `/v1/history` fully committed (`851c33e`, `7d5207f`, `808dfaf`, `ba5211c`), so step 0's `src/` clause passes. **Superseded:** re-patched twice in tick 51 (`6e05763`/157 → `8f7fe0f` → `291537c`) and went stale each time; re-derive at dispatch, don't chase it.
+**E. Re-verified (2026-12-09 08:21).** HEAD `291537c`, **159** ahead of `origin/main`, nothing pushed (DECISION 2); porcelain empty and `git diff --quiet -- src/` clean; `/v1/history` fully committed (`851c33e`, `7d5207f`, `808dfaf`, `ba5211c`), so step 0's `src/` clause passes. Re-derive at dispatch — it went stale through two patches in tick 51; don't chase it.
