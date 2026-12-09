@@ -1,10 +1,10 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last refreshed: 2026-12-09 08:21 +0330 (tick 52, cron). HEAD `291537c` — 159 ahead of `origin/main`, **nothing pushed** (DECISION 2). Two spec/state commits this tick: `1245bfc` re-measured the 11-file set and retired §11 E, `291537c` resolved the §7 state.rs contradiction. `wave-sqlite/TASK.md` **40,947 B / 609 L — 13 B under the 40,960 cap**, effectively no headroom; `wave-xlate/TASK.md` 25,814 B, no gate. Dirty path: none. OPEN: sqlx `Cargo.toml` + `Cargo.lock` **APPROVED-EXCEPTION** (the only thing between §4.1 and a CI run). This tick (52) corrected §11 E's stale HEAD/ahead (it said `6e05763`/157 when HEAD was `291537c`/159) and re-measured the 11-file set. Header rule: this header records the head *before* this tick's commit.
+Last refreshed: 2026-12-09 09:20 +0330 (tick 53, cron). HEAD `aa96f3c` — 163 ahead of `origin/main`, **nothing pushed** (DECISION 2). Three spec commits: `aa96f3c` trimmed `wave-sqlite/TASK.md` 571 B under the 40,960 cap (41,321 → 40,750 B / 210 B spare, after tick 52 had taken it back over as 361 B over). `wave-sqlite/TASK.md` and `wave-xlate/TASK.md` (25,814 B, no gate) are both under their limits and dispatchable; the sqlx APPROVED-EXCEPTION is still the only unreviewed gate (§4.1), and `tools/resource-gate.sh` + `src/db/` are still absent by design. Dirty path: none. OPEN: the sqlx exception; then dispatch both waves. Header rule: this header records the head *before* this tick's commit.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
-- Ticks done: 52.
+- Ticks done: 53.
 
 ## Phase
 Phase 0 (recon, pin, smoke, pilot) — **COMPLETE**. Phase 1 (code map) — **COMPLETE**. Phase 2 (ledger) — **COMPLETE (0 route orphans)**. Phase 4 spine — spec'd (needs Cargo.toml approval). Phase 3 hotspots next.
@@ -2284,3 +2284,19 @@ Two patches went in: §11 E re-verified to HEAD `291537c`/159 (was `6e05763`/157
 **6. Added after tick 51's findings: the state file's own §11 C note was now stale** (`persist` does not call `write_secret_file`). Updated at `:2259` to name the `:721` fallback, and the size figure corrected to 40,856 B / 104 B spare at `:2260`. Both are internal cross-references, not spec claims; the spec itself was already right.
 
 **Next action for Hermes:** (a) review the sqlx exception — that is the only thing between `wave-sqlite` §4.1 and a CI run; (b) dispatch `wave-xlate` now, it has no gate; (c) re-run `git diff --quiet -- src/` once `/v1/history` commits, then `wave-sqlite` step 0 is clean and only (a) remains.
+
+---
+
+## Tick 53 — trim `wave-sqlite/TASK.md` under the cap
+
+**Commit:** `aa96f3c` (docs only, catchup/main, 163 ahead, nothing pushed — DECISION 2).
+
+**Verified by execution:** `wc -c` 41,321 → **40,750 B / 210 B under the 40,960 cap** (was 361 B over). Six compression-only edits — §8 wasm row, §11 E re-patch history, §10 last bullet, §9 state.rs contradiction, §6 448 table restatement, §6 437 duplicate limit clause — each deleting a sentence whose information already lived elsewhere in the file. `git diff --check` clean. No instruction lost: §3.3, §7 step 4, and every §9 acceptance bullet are textually unchanged in substance.
+
+**Why it mattered:** this is the **third crossing** of the 40,960 cap in two nights — 40,343 B (tick 49) → 40,856 B (tick 51) → 41,321 B (tick 52). The cap is now being tripped by spec growth, not by a bad first draft. Any future edit to `wave-sqlite/TASK.md` must re-run `wc -c` before it is dispatchable; a 200 B blockquote edit can push it back over. Trim order for next time: §11 drift blockquote, then §10 non-goals, then §4.1 prose.
+
+**`wave-xlate/TASK.md`** untouched at 25,814 B, no cap, still clean vs HEAD, no SHA drift (`e5853e43` frozen).
+
+**Done:** both assigned deliverables exist, are source-audited, and are within their limits. Nothing is rejected; the only open gate is Hermes's sqlx exception.
+
+**Not done / unchanged:** no `src/` edit, no `Cargo.toml`/`Cargo.lock`, no `tools/resource-gate.sh`, no cargo (Actions only), no push (DECISION 2). `catchup/ledger/translators.seed.md` line 26 still reads `missing` for the schema row — flip to `partial` when `wave-xlate` is dispatched. `target/release/omniroute` stale vs `src/`; disk 7.8 G free; live 20128 untouched (read-only HTTP only).

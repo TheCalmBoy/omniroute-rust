@@ -1170,3 +1170,24 @@ Tick 52 (2026-12-09 08:21 +0330) — `wave-sqlite/TASK.md` 40,947 → 41,321 B (
 **What to do next, in order.** (a) If the sqlx exception is approved, dispatch `wave-sqlite` — but first trim 361 B back out, or the worker will be rejected on length. Safe trims: the cap note at `:437` (1 line, ~60 B), the §10 non-goals verbosity, and the §11 header-comment drift blockquote (already known, ~200 B). (b) `wave-xlate` needs no gate and is dispatchable as-is at 25,814 B. (c) The ledger row for schema coercion still says `missing` in `catchup/ledger/translators.seed.md` even though the 7 functions are verified absent and the 8 upstream exports are already ported — flip it to `partial` when `wave-xlate` is dispatched.
 
 **Not done / open:** no `Cargo.toml`, no `Cargo.lock`, no `src/db/`, no migrations, no local cargo, no push. `target/release/omniroute` remains stale vs `src/` (no local build). Disk 7.8 G free. Live 20128 untouched (read-only HTTP only).
+
+## Tick 53 — wave-sqlite TASK.md under the 40,960 cap
+
+**Commit:** `aa96f3c` (docs only, catchup/main, 163 ahead of `origin/main`, nothing pushed — DECISION 2).
+
+**What changed:** `catchup/wave-sqlite/TASK.md` was 41,321 B, **361 B over** the 40,960 cap the dispatcher enforces, and two patches in tick 51 had already put it back over (third crossing). Six compression-only edits, each removing a sentence that duplicated information already elsewhere in the file:
+
+| # | Location | Before | After |
+|---|---|---|---|
+| 1 | §8 wasm row | 115 B, stated an unreachable "owner asks for WASM" branch | 96 B — one clause |
+| 2 | §11 E | re-patch history `6e05763`/157 → `8f7fe0f` → `291537c` | "Re-derive at dispatch; don't chase it." |
+| 3 | §10 last bullet | two lines, ending negative | one line |
+| 4 | §9 state.rs | two lines explaining a contradiction | "Supersedes the older…" |
+| 5 | §6 448 | restated the table twice over | one sentence, hard gate restated |
+| 6 | §6 437 | re-stated "the table's other rows carry their own limits" | deleted — the table is right there |
+
+**Result: 40,750 B, 210 B under cap.** `git diff --check` clean. All §3.3 / §7 step-4 / §9 acceptance text intact — the spec still says the same thing about 007/009/018, the state.rs pool-field edit, and the 48-name set.
+
+**Why the cap is being tested by edit rather than prose:** the file was 40,343 B at tick 49, 40,856 B at tick 51's verification, and 41,321 B after tick 52's §11 E rewrite. Two patches put it over in one night. The next review pass must re-check `wc -c` after *any* edit, not just at delivery.
+
+**Not done this tick:** no `src/` edit, no `Cargo.toml`/`Cargo.lock`, no `tools/resource-gate.sh`, no cargo (Actions only), no push (DECISION 2). `wave-xlate/TASK.md` untouched at 25,814 B, no cap, dispatchable.
