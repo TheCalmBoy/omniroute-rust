@@ -136,7 +136,7 @@ file already does. Treat it as a rename/confirm, not a port. It is not counted i
    sanitised id that came out empty*, returns
    `tool_<uuid4 with dashes→underscores>`; otherwise `id.replace(/[^a-zA-Z0-9_-]/g, "_")`. **There is no
    `slice(0, 64)` truncation** and there is no `call_` fallback. (The `call_` hits at
-   `chat_core.rs:2006/2520/4037` are `format!("call_{index}")` fallbacks for *synthesising* ids, not
+   `chat_core.rs:2026/2540/4057` are `format!("call_{index}")` fallbacks for *synthesising* ids, not
    sanitising incoming ones — they do not belong to this function.) 5 lines. Cheapest real win in the gap.
    If uuid4 is not in `Cargo.toml` yet, use any 128-bit random hex with dashes→underscores: only the
    shape is load-bearing, not the UUID library — but do not invent a determinism.
@@ -144,8 +144,8 @@ file already does. Treat it as a rename/confirm, not a port. It is not counted i
    `sanitize_tool_description` (`:388`); 1 line plus a 2-line test. Behaviour already covered by
    `whole_body_pass_chains_both_steps` / `bodies_without_tools_are_returned_untouched`.
 7. `inject_empty_reasoning_content_for_tool_calls(messages: &Value, provider: &str, model: &str) -> Value`
-   — `:528`. **Three args are mandatory**, upstream `:528-523`. Port `requiresReasoningReplay`
-   (`open-sse/services/reasoningCache.ts:88-141`) — it is a real predicate, not a heuristic to invent:
+   — `:528-549`. **Three args are mandatory**, upstream `:528-549`. Port `requiresReasoningReplay`
+   (`open-sse/services/reasoningCache.ts:88-126`) — it is a real predicate, not a heuristic to invent:
    interleaved `reasoning_content`→true, `reasoning_details`→false; then
    `K3_REASONING_REPLAY_MODEL_PATTERN`; then moonshot/kimi + native K2 pattern; **then
    `/deepseek-reasoner|/deepseek-r1/` → `false`** (DeepSeek's inverse contract — a blanket replay gate
@@ -264,7 +264,7 @@ fullwidth-pipe regex must be a byte-exact `&'static str` pattern. Wire-in stays 
 ## §3 Gap 4 — post-translation compression (BLOCKED on a missing transform)
 
 Upstream runs OmniGlyph compression AFTER translation so each provider sees its own wire shape. The fork
-compresses pre-dispatch only (`chat_core.rs:625`).
+compresses pre-dispatch only (`chat_core.rs:644`).
 
 **The blocker, measured.** `applyPostTranslationCompression` upstream delegates to an injected
 `runPostTranslationCompression` that upstream itself never defines; the fork has no OmniGlyph transform.
