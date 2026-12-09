@@ -705,6 +705,10 @@ mod tests {
         unsafe {
             std::env::remove_var("ZAI_API_KEY");
         }
+        // Ambient OMNIROUTE_API_KEY would win over the .env file under test.
+        unsafe {
+            std::env::remove_var("OMNIROUTE_API_KEY");
+        }
         unsafe {
             std::env::remove_var("PORT");
         }

@@ -355,6 +355,12 @@ function itemPath(id) {
 // Reverse lookup: which nav item owns this path?
 function itemFromPath(pathname) {
   const clean = pathname.replace(/\/+$/, '') || '/home';
+  // Upstream splits cooldowns into its own page; this fork folds it into the
+  // single Resilience page, so that upstream URL resolves to the Resilience
+  // entry instead of falling through to Home.
+  if (clean === '/dashboard/resilience/cooldowns') {
+    for (const sec of NAV) for (const it of sec.items) if (it.id === 'resilience-connections') return it;
+  }
   for (const sec of NAV) {
     for (const it of sec.items) {
       if (it.href) continue;
@@ -3352,8 +3358,13 @@ PAGES.logs = {
   after: async () => {
     const lw = (k, fb) => T('logs.' + k) || fb;
     const cw = (k, fb) => T('common.' + k) || fb;
-    const logs = await api('/v1/logs?limit=200');
-    const rows = logs.logs || [];
+    const [ring, durable] = await Promise.all([
+      api('/v1/logs?limit=200').catch(() => null),
+      api('/v1/history?limit=500').catch(() => null),
+    ]);
+    const ringRows = (ring && ring.logs) || [];
+    const durRows = ((durable && durable.entries) || []).slice(0, 500); // API returns newest first
+    const rows = [...(durRows.length ? durRows : ringRows)].sort((a, b) => (b.ts_ms || 0) - (a.ts_ms || 0)); // newest first, regardless of source order
     $('log-rows').innerHTML = rows.length ? rows.map((l, i) =>
       `<tr data-row="${i}" style="cursor:pointer"><td>${new Date(l.ts_ms).toLocaleTimeString()}</td><td title="${esc(l.model)}">${esc(l.routed_model || l.model)}</td><td>${esc(l.combo || '-')}</td><td>${esc(l.provider || '-')}</td><td>${esc(l.account || '-')}</td><td>${statusBadge(l.status)}</td><td>${l.latency_ms}</td><td>${l.tokens_saved || 0}</td></tr>`).join('')
       : `<tr><td colspan="8" class="muted small">${esc(T('usage.noDataYet', 'no requests recorded yet'))}</td></tr>`;
@@ -3375,6 +3386,7 @@ PAGES.logs = {
         ${kv('compressed', l.compressed ? (T('common.yes') || 'yes') : (T('common.no') || 'no'))}
         ${kv(T('cache.tokensSaved') || 'tokens saved', l.tokens_saved || 0)}
         ${kv('prompt / completion tokens', (l.prompt_tokens || 0) + ' / ' + (l.completion_tokens || 0))}
+        ${durable ? kv('source', 'durable JSONL (survives restart)') : kv('source', 'in-memory ring (lost on restart)')}
         <div style="margin-top:10px;text-align:right"><button class="mini" id="log-detail-close">${esc(cw('close', 'Close'))}</button></div>`;
       $('modal').style.display = 'flex';
       $('log-detail-close').addEventListener('click', () => { $('modal').style.display = 'none'; });
@@ -5160,6 +5172,12 @@ async function bootAuth() {
     const seg = (location.pathname.match(/^\/dashboard\/(.+)$/) || [])[1];
     const last = seg ? seg.split('/').filter(Boolean).pop() : '';
     for (const sec of NAV) for (const it of sec.items) if (it.p === target && it.id === last) return it.id;
+    // A section path (/dashboard/settings, /dashboard/logs) has no last-segment
+    // item; land on that section's first entry so the sidebar highlights a real
+    // row instead of nothing.
+    if (last) {
+      for (const sec of NAV) for (const it of sec.items) if (it.p === target && it.id !== 'home') return it.id;
+    }
     return null;
   })();
   // Resolve the page before the language re-render: setLang() ends by calling
