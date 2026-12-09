@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last refreshed: 2026-12-09 05:50 +0330 (tick 51, cron). HEAD `ef4e355` — 150 ahead of `origin/main`, **nothing pushed** (DECISION 2). Two commits landed this tick: `4181952` (§11 anchors refreshed to `7d5207f`, `state.rs` 1571 L, `:245`/`:276`, `lib.rs:78`, §11 E rewritten, §6/§7 harness clause) and `ebf9c3d` (**substantive**: §11 block C said persist does not call `crate::write_secret_file`, but file-local `write_private_json` (:697) falls back to it at `:721` — a worker following the old wording could have dropped that fallback). `wave-sqlite/TASK.md` 40,856 B / 609 L, 104 B under the 40,960 cap. Dirty path is one: `src/core/chat_core.rs` (+43, live `/v1/history` session) — `wave-sqlite` §7 step 0 stops on it, correctly. OPEN: sqlx `Cargo.toml` + `Cargo.lock` **APPROVED-EXCEPTION** (the only thing between §4.1 and a CI run). `wave-xlate/TASK.md` 25,814 B, no gate, dispatchable now.
+Last refreshed: 2026-12-09 06:00 +0330 (tick 51, cron). HEAD `e0dbca8` — 152 ahead of `origin/main`, **nothing pushed** (DECISION 2). Three spec/state commits this tick, one substantive: `ebf9c3d` fixes §11 block C, which said persist does not call `crate::write_secret_file` — true at the call site, but the file-local `write_private_json` (:697) **falls back to it at `:721`** on write failure, so a worker following the old wording could have dropped that fallback and left a plaintext-write exception branch. `4181952` refreshed the stale §11 anchors (`state.rs` 1571 L, `provider_connections` `:245`/`:276`, `lib.rs:78`, §11 E HEAD/ahead, §6/§7 harness clause). `wave-sqlite/TASK.md` 40,856 B / 609 L, 104 B under the 40,960 cap. Dirty path is one: `src/core/chat_core.rs` (+43, live `/v1/history` session) — `wave-sqlite` §7 step 0 stops on it, correctly. OPEN: sqlx `Cargo.toml` + `Cargo.lock` **APPROVED-EXCEPTION** (the only thing between §4.1 and a CI run). `wave-xlate/TASK.md` 25,814 B, no gate, dispatchable now.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
@@ -2236,11 +2236,9 @@ The tick-50 entry claimed four items but left one of them unverified. Checked it
 3. **§11 block B's `provider_nodes` 48–57 is asserted, not re-proven here.** Verified in tick 49 against the upstream blob, not contradicted since; re-proving means re-downloading — churn for a settled claim.
 4. **§5's "falling back to `crate::write_secret_file`" was right all along** — `:721` proves it. No change needed there.
 
-Final: spec **40,856 B / 609 L**, 104 B under the 40,960 cap. `git diff --check` clean. HEAD `8f7fe0f`, 150 ahead of `origin/main`, nothing pushed (DECISION 2). Dirty path unchanged: `src/core/chat_core.rs` (+43, live session). `Ticks done: 51`.
+Final: spec **40,856 B / 609 L**, 104 B under the 40,960 cap. `git diff --check` clean. HEAD `e0dbca8`, 152 ahead of `origin/main`, nothing pushed (DECISION 2). Dirty path unchanged: `src/core/chat_core.rs` (+43, live session). `Ticks done: 51`. Commit sequence this tick: `4181952` → `ebf9c3d` (spec §11 C) → `ef4e355` (REPORT companion) → `8f7fe0f` (state note) → `e0dbca8` (this consolidation).
 
 **Next action for Hermes:** (a) review the sqlx exception — that is the only thing between `wave-sqlite` §4.1 and a CI run; (b) dispatch `wave-xlate` now, it has no gate; (c) re-run `git diff --quiet -- src/` once `/v1/history` commits, then `wave-sqlite` step 0 is clean and only (a) remains.
-
-> Tick 50 (2026-12-09 05:35) — `docs(catchup): …refresh §11 anchors…` = `4181952`, 148 ahead of `origin/main`, nothing pushed (DECISION 2). `wave-sqlite/TASK.md` **40,828 B / 609 L** (cap 40,960, 132 B spare) after 9+/8−: `state.rs` 1571 L, `:245`/`:276`, `lib.rs:78`, §11 E rewritten (HEAD/ahead corrected, "docs first" obsolete), §6/§7 harness clause added. Dirty path now `src/core/chat_core.rs` only (+43). OPEN: sqlx APPROVED-EXCEPTION.
 
 ---
 
