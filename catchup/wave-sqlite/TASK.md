@@ -477,8 +477,8 @@ not skip the gate check at step 0.
    `persist` leaves the extras sidecar on JSON and can report the read/write
    path migrated while half of it is untouched. Use a single transaction per
    persistence call; do not open a fresh connection per write.
-   Do **not** touch `src/state.rs` — the line numbers an earlier draft quoted there
-   are `mod tests` fixtures, not production code.
+   `src/state.rs` gets **one** edit — the pool handle on `AppState` (§7 step 4). The
+   `:748/:827/:854/:947` writes an earlier draft called persistence sites are `mod tests`.
    Re-grep `provider-connections.json` after your edit to confirm nothing else
    writes that path, **and** re-grep `provider-connections.extras` (or the
    `extras_path` assignment) to confirm the sidecar is covered.
@@ -556,7 +556,7 @@ This spike is done when **all** of the following are true:
 - [ ] `provider_connections` round-trips through SQLite; **both** write sites
       `fn persist` (`:569-574`) and `fn persist_extras` (`:576-586`) are replaced (re-grep
       first — they have moved twice across ticks 22–47) and the `extras_path` assignment
-      is covered too. `src/state.rs` is unchanged.
+      is covered too. `src/state.rs` gains only the pool field.
 - [ ] New tests in `tests/sqlite_persistence.rs` pass.
 - [ ] `cargo test --locked --all-features` is green (on CI; not run locally).
 - [ ] `Cargo.lock` updated in the same commit as `Cargo.toml`, and the diff
