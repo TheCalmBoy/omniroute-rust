@@ -2227,17 +2227,18 @@ One coherent feature commit, mid-flight by the live session (app.js last touched
 
 ---
 
-## Tick 51 (2026-12-09 05:42 +0330) — §11 block C was half wrong: the `write_secret_file` fallback exists at `:721`. Fixed and committed as `ebf9c3d`.
+## Tick 51 (2026-12-09 05:42–05:55 +0330) — §11 block C was half wrong: the `write_secret_file` fallback exists at `:721`. Fixed and committed as `ebf9c3d` → `8f7fe0f`.
 
 The tick-50 entry claimed four items but left one of them unverified. Checked it directly and it was worse than unverified:
 
-1. **§11 block C said persist "does not call `crate::write_secret_file`".** True at the call site (`:569` → file-local `write_private_json`, `:697`), but that helper is temp-file-at-0600 + `rename` (`:698`–`:719`) **and on write failure falls back to `crate::write_secret_file` at `:721`**. So the old wording was technically correct and operationally misleading: `write_secret_file` *is* reachable from this file one call deep, and a sqlx rewrite that deletes `write_private_json` must keep that fallback or the exception branch writes plaintext. This is the substantive catch of the tick. §11 C is rewritten to point at `:721` / `src/lib.rs:78` and to instruct the worker to keep the fallback; committed as `ebf9c3d`, which supersedes the anchor-only commit `4181952` for spec content.
+1. **§11 block C said persist "does not call `crate::write_secret_file`".** True at the call site (`:569` → file-local `write_private_json`, `:697`), but that helper is temp-file-at-0600 + `rename` (`:698`–`:719`) **and on write failure falls back to `crate::write_secret_file` at `:721`**. So the old wording was technically correct and operationally misleading: `write_secret_file` *is* reachable from this file one call deep, and a sqlx rewrite that deletes `write_private_json` must keep that fallback or the exception branch writes plaintext. This is the substantive catch of the tick. §11 C was rewritten to point at `:721` / `src/lib.rs:78` and to instruct the worker to keep the fallback; committed as `ebf9c3d`.
+2. **Then the state file's own note needed the same fix** — the tick-50 entry at `:2259` repeated the wrong "persist does not call `write_secret_file`" phrasing. Corrected to name the `:721` fallback, and the size figure corrected from the pre-rewrite 40,828 B to the actual 40,856 B / 104 B spare. Committed as `8f7fe0f`.
+3. **§11 block B's `provider_nodes` 48–57 is asserted, not re-proven here.** Verified in tick 49 against the upstream blob, not contradicted since; re-proving means re-downloading — churn for a settled claim.
+4. **§5's "falling back to `crate::write_secret_file`" was right all along** — `:721` proves it. No change needed there.
 
-Then, for completeness (both previously reported as OK, re-confirmed):
-2. **§11 block B's `provider_nodes` 48–57 is asserted, not re-proven here.** Verified in tick 49 against the upstream blob, not contradicted since; re-proving means re-downloading — churn for a settled claim.
-3. **§5's "falling back to `crate::write_secret_file`" was right all along** — `:721` proves it. No change needed there.
+Final: spec **40,856 B / 609 L**, 104 B under the 40,960 cap. `git diff --check` clean. HEAD `8f7fe0f`, 150 ahead of `origin/main`, nothing pushed (DECISION 2). Dirty path unchanged: `src/core/chat_core.rs` (+43, live session). `Ticks done: 51`.
 
-Spec now **40,856 B / 609 L**, 104 B under the 40,960 cap. `git diff --check` clean. HEAD `ebf9c3d`, 149 ahead of `origin/main`, nothing pushed (DECISION 2). Dirty path unchanged: `src/core/chat_core.rs` (+43, live session).
+**Next action for Hermes:** (a) review the sqlx exception — that is the only thing between `wave-sqlite` §4.1 and a CI run; (b) dispatch `wave-xlate` now, it has no gate; (c) re-run `git diff --quiet -- src/` once `/v1/history` commits, then `wave-sqlite` step 0 is clean and only (a) remains.
 
 > Tick 50 (2026-12-09 05:35) — `docs(catchup): …refresh §11 anchors…` = `4181952`, 148 ahead of `origin/main`, nothing pushed (DECISION 2). `wave-sqlite/TASK.md` **40,828 B / 609 L** (cap 40,960, 132 B spare) after 9+/8−: `state.rs` 1571 L, `:245`/`:276`, `lib.rs:78`, §11 E rewritten (HEAD/ahead corrected, "docs first" obsolete), §6/§7 harness clause added. Dirty path now `src/core/chat_core.rs` only (+43). OPEN: sqlx APPROVED-EXCEPTION.
 
