@@ -4,7 +4,7 @@ Last refreshed: 2026-12-09 08:21 +0330 (tick 52, cron). HEAD `291537c` — 159 a
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
-- Ticks done: 50.
+- Ticks done: 52.
 
 ## Phase
 Phase 0 (recon, pin, smoke, pilot) — **COMPLETE**. Phase 1 (code map) — **COMPLETE**. Phase 2 (ledger) — **COMPLETE (0 route orphans)**. Phase 4 spine — spec'd (needs Cargo.toml approval). Phase 3 hotspots next.
@@ -2242,7 +2242,24 @@ Final: spec **40,856 B / 609 L**, 104 B under the 40,960 cap. `git diff --check`
 
 ---
 
-## Tick 50 (2026-12-09 05:35 +0330) — §11 corrections landed and committed; spec now factually current
+## Tick 52 (2026-12-09 08:21 +0330) — `wave-sqlite/TASK.md` 40,947 → 41,321 B (cap 40,960): **361 B over again, and the overage is structural, not a typo.**
+
+Two patches went in: §11 E re-verified to HEAD `291537c`/159 (was `6e05763`/157, stale through two patches in tick 51), and §7 step 4 plus §9's "`src/state.rs` is unchanged" clause unified so both say the only edit is one pool field plus its construction in `AppState::new`/:402 and `for_tests`/:406 — nothing else. The `:748/:827/:854/:947` lines are a `mod tests` fixture, not persistence sites, so the worker must not "fix" them. §9 now carries the narrowed clause in two places, which is why the file grew. Committed as `808d27d`, 160 ahead of `origin/main`, nothing pushed (DECISION 2). HEAD is clean and `git diff --quiet -- src/` passes, so `wave-sqlite` step 0 no longer stops. `catchup/REPORT.md` carries the companion entry (`cbefc9f`).
+
+**Verified this tick (measured, not asserted):**
+- `schema_guard_tests.rs` = 418 L / 24 `#[test]`, registered at `mod.rs:17` — so the xlate spec's "7 fixtures into the existing file" matches the file as it stands; no new test file, no new `mod` in `mod.rs`.
+- The 7 upstream names are **absent from the fork, 0 hits** under `src/` — `inject_optional_enum_omission_sentinel`/`_for_tools`, `inject_optional_string_omission_sentinel`/`_for_tools`, `sanitize_tool_id`, `sanitize_tool_descriptions`, `inject_empty_reasoning_content_for_tool_calls`. Also 0 hits for `coerceIndexedObjectToArray` / `coerceObjectToArray`, confirming row 16's gap is one behaviour (indexed object → array), not a missing function.
+- Upstream `schemaCoercion.ts` = **820 L**, 18 `export`s; the 18th is `stripUnsupportedRegexPatterns` (:224), which the fork does not list — the ledger's "8 of 18" and the spec's "18 exports" are both accurate. `coerceIndexedObjectToArray` is **private** (`function`, not exported) at `:601`; `stripInvalidSchemaConstructs` `:616`, `hasRootLevelSchemaUnion` `:739`, `normalizeClaudeToolInputSchema` `:767`, `sanitizeClaudeToolSchema` (singular) `:802`, `sanitizeClaudeToolSchemas` (plural) `:814`.
+- `requiresReasoningReplay` is **not** the 4-arg shape the spec implies: it takes `provider`, `model`, `thinkingEnabled?`, `supportsReasoning?`, `interleavedField?`, `allowLegacyFallback?` (:88-146). A worker must read `:88-146`, not hand-roll from the spec prose. Order matters: `interleavedField` → K3 → moonshot/kimi + k2.7 → **deepseek-reasoner/deepseek-r1 → false** → `isDeepSeekReasoningModel` → legacy fallback. That `false` before the fallback is the point: a blanket `true` would corrupt the free lane this fork runs.
+- `tools/resource-gate.sh` still **absent**, `src/db/` still **absent**, no `Cargo.toml`/`Cargo.lock` sqlx entry — so §7 step 2 and §8 are unstarted, by design (spec only).
+
+**State:** HEAD `cbefc9f`, 160 ahead of `origin/main`, porcelain clean. Two commits this tick, both docs-only. No `src/` edit, no `Cargo.*`, no push.
+
+**Not done / still open:** sqlx APPROVED-EXCEPTION still unreviewed — the only thing between §4.1 and a CI run. `wave-sqlite/TASK.md` is 361 B **over** the 40,960 cap and needs a trim pass before dispatch (safe order: `:437` cap note ~60 B, §10 non-goals verbosity, §11 drift blockquote ~200 B). `wave-xlate` 25,814 B, no gate, dispatchable. `catchup/ledger/translators.seed.md` line 26 still says the schema row is "missing" even though the 7 functions are verified absent and the 8 upstream exports are ported — flip to `partial` when `wave-xlate` is dispatched. `tools/resource-gate.sh` must be created by the worker per §6/§7. `target/release/omniroute` stale vs `src/` (no local build). Disk 7.8 G free.
+
+**Stop condition:** the two assigned deliverables are written, source-audited, and this tick's defects in them are fixed. Neither spec is rejected — `wave-xlate` is clean, `wave-sqlite` is over-length only. The remaining gate is the `Cargo.toml` decision, which is Hermes's.
+
+**Next action for Hermes:** decide the sqlx exception; if yes, trim `wave-sqlite/TASK.md` by ≥361 B and dispatch it alongside `wave-xlate` (7 fixtures first, then the implementation). If no, dispatch `wave-xlate` alone and leave `wave-sqlite` spec-only.
 
 **1. Committed (the only thing this tick did).** `docs(catchup): wave-sqlite — refresh §11 anchors to HEAD 7d5207f, 1571 lines` = `4181952`, on `catchup/main`, 148 ahead of `origin/main`, still **nothing pushed** (DECISION 2). Diff: 9 insertions / 8 deletions, docs only, zero `src/`, `Cargo.toml` or `Cargo.lock` touch. Verified after the commit: `git diff --check` clean; the only dirty path is still `src/core/chat_core.rs` (+43 lines, live session). HEAD `4181952`, 148 ahead.
 
