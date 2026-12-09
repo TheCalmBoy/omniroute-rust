@@ -1379,6 +1379,11 @@ fn openrouter_body_is_missing_model(body: &str) -> bool {
     lower.contains("no endpoints found for")
         || lower.contains("model not found")
         || lower.contains("not a valid model id")
+        || lower.contains("invalid model id")
+        // Parity: upstream `modelAvailabilityEvidence.ts:25` treats
+        // "The model `x` was not found" as missing-model evidence.
+        || lower.contains("was not found")
+        || lower.contains("does not exist")
 }
 
 /// Should this upstream failure be treated as *request-scoped* for a provider
@@ -6142,8 +6147,10 @@ mod normalize_assistant_tool_calls_for_chat_tests {
 
 #[cfg(test)]
 mod strip_stateful_history_tests {
-    use super::strip_stateful_history;
+    use super::is_openrouter_capability_404;
     use super::is_model_scoped_failure_bypass;
+    use super::openrouter_body_is_missing_model;
+    use super::strip_stateful_history;
     use crate::errors::ApiError;
     use crate::registry::{Format as ProvFormat, Registry, RegistryEntry};
     use serde_json::{json, Value};
