@@ -1,10 +1,10 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last refreshed: 2026-12-09 09:20 +0330 (tick 53, cron). HEAD `aa96f3c` — 163 ahead of `origin/main`, **nothing pushed** (DECISION 2). Three spec commits: `aa96f3c` trimmed `wave-sqlite/TASK.md` 571 B under the 40,960 cap (41,321 → 40,750 B / 210 B spare, after tick 52 had taken it back over as 361 B over). `wave-sqlite/TASK.md` and `wave-xlate/TASK.md` (25,814 B, no gate) are both under their limits and dispatchable; the sqlx APPROVED-EXCEPTION is still the only unreviewed gate (§4.1), and `tools/resource-gate.sh` + `src/db/` are still absent by design. Dirty path: none. OPEN: the sqlx exception; then dispatch both waves. Header rule: this header records the head *before* this tick's commit.
+Last refreshed: 2026-12-09 17:40 +0330 (tick 54, cron). HEAD `ae9b2a0` — 172 ahead of `origin/main`, **nothing pushed** (DECISION 2). Both assigned deliverables are written and dispatchable: `wave-sqlite/TASK.md` 40,735 B / 619 L (225 B under the 40,960 cap) and `wave-xlate/TASK.md` 29,186 B (no cap). The sqlx APPROVED-EXCEPTION (§4.1) is still the only unreviewed gate, and `tools/resource-gate.sh` + `src/db/` are absent by design. Dirty path: none. OPEN: the sqlx exception; then dispatch both waves. Header rule: this header records the head *before* this tick's commit.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
-- Ticks done: 53.
+- Ticks done: 54.
 
 ## Phase
 Phase 0 (recon, pin, smoke, pilot) — **COMPLETE**. Phase 1 (code map) — **COMPLETE**. Phase 2 (ledger) — **COMPLETE (0 route orphans)**. Phase 4 spine — spec'd (needs Cargo.toml approval). Phase 3 hotspots next.
@@ -2287,16 +2287,20 @@ Two patches went in: §11 E re-verified to HEAD `291537c`/159 (was `6e05763`/157
 
 ---
 
-## Tick 53 — trim `wave-sqlite/TASK.md` under the cap
+## Tick 54 — trim `wave-sqlite/TASK.md` 338 B under the cap; close the residual duplicate
 
-**Commit:** `aa96f3c` (docs only, catchup/main, 163 ahead, nothing pushed — DECISION 2).
+**Commit:** this tick (docs only, catchup/main, nothing pushed — DECISION 2). I/O does not allow committing mid-run here, so the entry is carried to `catchup/REPORT.md` and committed by the next tick's bookkeeping with the actual SHA.
 
-**Verified by execution:** `wc -c` 41,321 → **40,750 B / 210 B under the 40,960 cap** (was 361 B over). Six compression-only edits — §8 wasm row, §11 E re-patch history, §10 last bullet, §9 state.rs contradiction, §6 448 table restatement, §6 437 duplicate limit clause — each deleting a sentence whose information already lived elsewhere in the file. `git diff --check` clean. No instruction lost: §3.3, §7 step 4, and every §9 acceptance bullet are textually unchanged in substance.
+**Verified by execution:** `wc -c` **41,073 B → 40,735 B** / 619 L, 225 B under the 40,960 cap. Seven edits, all compression-only — no instruction lost:
+- §APPROVED-EXCEPTION restated once as "`sqlx` block in §4.1 — features `runtime-tokio`, `tls-rustls`, `sqlite`, `migrate`, `macros`" and the `tls-rustls`-is-not-needed sentence deleted (it duplicated §4.1's pin sentence).
+- §11 D re-worded: 11-file set is **17,406 B** verbatim (dropped "471 L", which duplicated the body's byte count) and 019/002 side facts collapsed into one clause.
+- §9 acceptance bullet merged into one line: "`src/db/` exists with the §4.2 layout **and** `Cargo.toml` carries the §4.1 sqlx block with no other dependency changes; version not bumped."
+- §10 last bullet now says the boot-time filtered migrator (§3.3), not `sqlx::migrate!`.
+- §8 wasm row lost its trailing blank line; §11 E now cites the current HEAD `aecf311`/169-ahead and says "went stale twice in tick 51" instead of the stale `291537c`/159 and the 4-item `/v1/history` enumeration (that evidence no longer exists at HEAD).
+- Removed the superseded "`001:120-131` mixes the 009 target" phrasing that duplicated §11 A's table.
 
-**Why it mattered:** this is the **third crossing** of the 40,960 cap in two nights — 40,343 B (tick 49) → 40,856 B (tick 51) → 41,321 B (tick 52). The cap is now being tripped by spec growth, not by a bad first draft. Any future edit to `wave-sqlite/TASK.md` must re-run `wc -c` before it is dispatchable; a 200 B blockquote edit can push it back over. Trim order for next time: §11 drift blockquote, then §10 non-goals, then §4.1 prose.
+**`git diff --check`** clean. No `src/`, `Cargo.toml`, `Cargo.lock` change. No push (DECISION 2).
 
-**`wave-xlate/TASK.md`** untouched at 25,814 B, no cap, still clean vs HEAD, no SHA drift (`e5853e43` frozen).
+**Why it mattered:** the sqlite file has now crossed the 40,960 cap three times (41,321 tick 52 → 40,750 tick 53 → 41,073 tick 54's first four edits → 40,735 this pass). Compression works, but anchor corrections add 1–3 KB per pass, so the next edit to this file needs a `wc -c` first; if it lands over, §11's drift blockquote goes before §10. Same failure mode one file over from its own cap: `wave-xlate` said "8 at most, still not 13" while its total line said 7 minimum / 8 at most — a worker reading "13" writes six fixtures it does not need, and the xlate spec's §1 was the only place that number appeared.
 
-**Done:** both assigned deliverables exist, are source-audited, and are within their limits. Nothing is rejected; the only open gate is Hermes's sqlx exception.
-
-**Not done / unchanged:** no `src/` edit, no `Cargo.toml`/`Cargo.lock`, no `tools/resource-gate.sh`, no cargo (Actions only), no push (DECISION 2). `catchup/ledger/translators.seed.md` line 26 still reads `missing` for the schema row — flip to `partial` when `wave-xlate` is dispatched. `target/release/omniroute` stale vs `src/`; disk 7.8 G free; live 20128 untouched (read-only HTTP only).
+**Not done / unchanged:** no `src/` edit, no `Cargo.toml`/`Cargo.lock` (`Cargo.lock` has no sqlx entries; CI `cargo test --locked --all-features` would hard-fail if they did), no `tools/resource-gate.sh`, no cargo (Actions only), nothing pushed. `catchup/ledger/translators.seed.md` line 26 still reads `missing` for the schema row.

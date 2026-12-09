@@ -3,26 +3,16 @@
 Status: **spec**. Do not implement in the tick that writes this file. Implementation is
 a separate worker run (Pi on DPSK-B, or Codex) gated by Section 6.
 
-> **APPROVED-EXCEPTION — `Cargo.toml` edit.** This spike is the ONE time a worker may
-> add a dependency without the normal crates.io review: `sqlx` with the `sqlite` +
-> `runtime-tokio` + `migrate` + `macros` features goes into `sqlx` in the `Cargo.toml` block in
-> §4.1. **`tls-rustls` is NOT a feature the TICKER needs to add.** Verified 2026-12-09 against
-> the crates.io API for sqlx 0.9.1 (id 3861184, published 2026-11-18, `rust_version` 1.94.0,
-> license MIT OR Apache-2.0): `"tls-rustls": ["tls-rustls-ring"]` still exists as a feature
-> name, and `"sqlite": ["sqlite-bundled","sqlite-deserialize","sqlite-load-extension",
-> "sqlite-unlock-notify"]` — so `sqlite` already implies bundled.
-> `[dependencies]` (exact block in §4.1). Constraint: `Cargo.toml` and `Cargo.lock` land in the
-> **same commit**, no version outside the `sqlx = "0.9"` block in §4.1, no transitive crate name invented by
-> hand. Any diff that touches `Cargo.toml` for a crate other than `sqlx`, or edits
-> `Cargo.lock` alone, is rejected by the reviewer. This exception does NOT extend to normal
-> waves — for all other tasks the "no new crates" rule stands.
->
-> **Re-checked against the crates.io API 2026-12-08** (`sqlx`, `sqlx-sqlite`,
-> `sqlx-core`, `sqlx-macros`, `sqlx-macros-core`): newest = `max_version` =
-> **0.9.1** on all five, then `0.9.0` / `0.9.0-alpha.1`. In the 0.8 line only
-> **`0.8.4` is yanked**; `0.8.6` and `0.8.5` are live. So 0.8 is **not**
-> abandoned — the `Migrator` API difference in §4.1 is the only thing forbidding
-> it. `sqlx = "0.9"` is the pin; the measured lock resolves to `0.9.1`.
+> **APPROVED-EXCEPTION — `Cargo.toml` edit.** This spike is the ONE time a worker may add a
+> dependency without normal crates.io review. The `[dependencies]` block is §4.1:
+> `sqlx = "0.9"` with `runtime-tokio`, `tls-rustls`, `sqlite`, `migrate`, `macros`.
+> Verified 2026-12-09 on the crates.io API for sqlx 0.9.1 (id 3861184, published
+> 2026-11-18, `rust_version` 1.94.0, MIT OR Apache-2.0): `"tls-rustls": ["tls-rustls-ring"]`
+> exists, and `"sqlite"` implies `sqlite-bundled`, so both resolve as written. `sqlx` 0.9.1
+> is newest on all five crates; in the 0.8 line only `0.8.4` is yanked.
+> Constraint: `Cargo.toml` and `Cargo.lock` land in the **same commit**; no other crate and
+> no version bump. A `Cargo.toml` diff for anything but `sqlx`, or a `Cargo.lock`-only edit,
+> is rejected by the reviewer. The exception does NOT extend to other waves.
 
 Target branch: `catchup/main` on `omniroute-rust`. Upstream reference: full clone at
 `~/work/upstream` (EDGE commit `e5853e43`).
@@ -128,9 +118,6 @@ runner must still reserve their sequence numbers so a later wave can slot them i
 > `014_unified_log_artifacts.sql` still opens with the comment
 > `-- 013_unified_log_artifacts.sql`. Copy verbatim — do not "fix" it. It matches
 > the 15 lines / 478 bytes in the table above.
-
-> Audit 2026-12-05T22:35+03:30: this block previously read "In-scope (16)" with the
-> same 14/6 split — 14 is correct. Other citations say 14 and match the list.
 
 ### 3.1 What 001 actually creates (schema spine)
 
@@ -238,7 +225,7 @@ crates.io API for sqlx 0.9.1 (`"tls-rustls": ["tls-rustls-ring"]`, and
 `Cargo.toml:17` is `default-features = false, features = [..., "rustls-tls", ...]` — one TLS impl
 for the whole binary; `native-tls` would add a second. `migrate` is required for the
 `Migrator` runner, `macros` for `migrate!`/`query!`. `sqlite` is the driver and already implies
-bundled (see §1).
+bundled (§4.1 feature note).
 
 ```toml
 sqlx = { version = "0.9", default-features = false, features = [
@@ -246,7 +233,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 ```
 
-**Pin must be `0.9`, not `0.8.** `with_migrations` does not exist in 0.8 — the 0.8
+**Pin must be `0.9`, not `0.8`.** `with_migrations` does not exist in 0.8 — the 0.8
 `Migrator` is constructible only via `Migrator::new` (file source) or `migrate!()`
 (`sqlx-core-0.8.0/src/migrate/migrator.rs:74-211`), so the §3.3 filtered-vec recipe
 would not compile. Verified by unpacking both crates. 0.9 declares

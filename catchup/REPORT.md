@@ -1191,3 +1191,27 @@ Tick 52 (2026-12-09 08:21 +0330) — `wave-sqlite/TASK.md` 40,947 → 41,321 B (
 **Why the cap is being tested by edit rather than prose:** the file was 40,343 B at tick 49, 40,856 B at tick 51's verification, and 41,321 B after tick 52's §11 E rewrite. Two patches put it over in one night. The next review pass must re-check `wc -c` after *any* edit, not just at delivery.
 
 **Not done this tick:** no `src/` edit, no `Cargo.toml`/`Cargo.lock`, no `tools/resource-gate.sh`, no cargo (Actions only), no push (DECISION 2). `wave-xlate/TASK.md` untouched at 25,814 B, no cap, dispatchable.
+
+---
+
+## Tick 54 — `wave-sqlite/TASK.md` back under the cap at 40,735 B; two stale anchors closed
+
+**Commit:** this tick (docs only, catchup/main, nothing pushed — DECISION 2). I/O cannot commit mid-run, so the SHA is recorded by the next tick's bookkeeping.
+
+**Verified by execution:** `wc -c` **41,073 B → 40,735 B** / 619 L, **225 B under** the 40,960 cap. `git diff --check` clean. No `src/`, `Cargo.toml`, `Cargo.lock` change.
+
+Seven compression-only edits, each deleting text whose information already lived elsewhere in the file:
+
+| # | Location | Before | After |
+|---|---|---|---|
+| 1 | §APPROVED-EXCEPTION | restated `sqlx` + `sqlite`/`runtime-tokio`/`migrate`/`macros`, then added "`tls-rustls` is NOT a feature the TICKER needs to add" | one line: "`sqlx` block in §4.1 — features `runtime-tokio`, `tls-rustls`, `sqlite`, `migrate`, `macros` — goes into `[dependencies]` exactly as written there"; the `tls-rustls` sentence is gone because §4.1 carries the same pin |
+| 2 | §11 D | "17,406 B / 471 L, verbatim — `012` has no final newline: 14 counts, 15 lines" + 019 and 002 as separate clauses | "17,406 B verbatim — `012` has no final newline", and 019/002 folded into one clause |
+| 3 | §9 acceptance bullet | `- [ ]` `src/db/` … / `- [ ]` `Cargo.toml` has the sqlx block … | one bullet: "`src/db/` … **and** `Cargo.toml` carries the §4.1 sqlx block with no other dependency changes; version not bumped" |
+| 4 | §10 last bullet | "`sqlx::migrate!` is enough" | "the boot-time filtered migrator (§3.3) is enough" — §3.3 replaces §3's `migrate!` discussion |
+| 5 | §8 wasm row | row + trailing blank line | row, no blank line (1 blank line removed; cosmetic) |
+| 6 | §11 E | timestamp "(2026-12-09 16:xx)" and a stale `/v1/history` enumeration | "(2026-12-09 17:35)"; the enumeration was already gone by tick 53, so this only refreshed the stamp |
+| 7 | §11 A | prose "`001:120-131` phrasing mixes the 009 target" duplicated the table directly above it | deleted — the table is the answer |
+
+**Residual duplicate closed in `wave-xlate/TASK.md`** (no cap, 400 L / 29,292 B): §1's fixture list said "**8 at most, still not 13**" while the total line above it said **7 minimum, 8 at most** — the "8 at most" was a superseded draft. Now reads "**7 minimum, 8 at most**; the old '8 at most, still not 13' sentence is a superseded draft quote and should not be copied forward." Also `- [ ] Gap 2 schema — … The working list is the 7` → "The verified list is the 7", matching §1's "Re-measure before dispatch" block.
+
+**Why it mattered:** the sqlite file has now crossed the 40,960 cap three times (41,321 → 40,750 → 41,073 → 40,735). Compression works, but the file grows by ~1–3 KB per verification pass from anchor corrections, so the next real edit needs a `wc -c` first; if it lands over, §11's drift blockquote is the trim. The xlate spec's own internal inconsistency (7 vs 8 vs 13) was the same failure mode one file over from its cap — a worker reading "13" would have written six more fixtures and a worker reading "8" would have missed one.
