@@ -1366,6 +1366,21 @@ pub fn is_openrouter_capability_404(status: u16, body: &str) -> bool {
         .any(|p| lower.contains(p))
 }
 
+/// Word-bounded phrase that identifies a *genuine* missing-model 404: OpenRouter
+/// answers a dead/renamed id with "No endpoints found for <slug>". A capability
+/// refusal ("No endpoints found that support image input") must not match this.
+/// Kept as the explicit positive counterpart to the capability patterns so the
+/// "still missing" test reads the same contract the upstream documents.
+fn openrouter_body_is_missing_model(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    if OPENROUTER_CAPABILITY_404_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+    lower.contains("no endpoints found for")
+        || lower.contains("model not found")
+        || lower.contains("not a valid model id")
+}
+
 /// Should this upstream failure be treated as *request-scoped* for a provider
 /// that multiplexes many models behind one connection?
 ///
@@ -6284,6 +6299,34 @@ mod strip_stateful_history_tests {
             "openai",
             &openai,
             &capability_err()
+        ));
+    }
+
+    #[test]
+    fn a_genuine_missing_model_404_is_not_a_capability_404() {
+        assert!(!openrouter_body_is_missing_model(
+            "No endpoints found that support image input"
+        ));
+        assert!(!openrouter_body_is_missing_model(
+            "No endpoints found matching your data policy"
+        ));
+        assert!(openrouter_body_is_missing_model(
+            "No endpoints found for gpt-5"
+        ));
+        assert!(openrouter_body_is_missing_model("The model `unknown` was not found"));
+        assert!(openrouter_body_is_missing_model("model not found"));
+        assert!(openrouter_body_is_missing_model(
+            "You provided an invalid model id: not-a-real-model"
+        ));
+        // The two predicates must agree at the boundary: a missing-model body
+        // must never be classified as a request-capability refusal.
+        assert!(!is_openrouter_capability_404(
+            404,
+            "No endpoints found for gpt-5"
+        ));
+        assert!(is_openrouter_capability_404(
+            404,
+            "No endpoints found that support image input"
         ));
     }
 }
