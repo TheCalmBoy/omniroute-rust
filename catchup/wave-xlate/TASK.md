@@ -49,6 +49,38 @@ Do not re-open a shipped/superseded gap because it appears further down.
 Upstream: `open-sse/translator/helpers/schemaCoercion.ts` @ `e5853e43` — **820 lines, 18 `export` items**.
 Fork's `src/translate/schema_guard.rs` (673 lines) mirrors 8 of them.
 
+### Provider contract — the citation a prior worker demanded (read before refusing)
+
+`catchup/queue/schema-coerce/out/REPORT.md` declined regex removal, nullable-omission
+sentinels and placeholder repair on the grounds that "no provider-specific validation
+contract establishes which forms are safe to convert." That reasoning is correct in general
+and does **not** apply to these seven functions. The contract is written in upstream's own
+comments and error strings; every item below is a provider rejection, not a style preference:
+
+| Behaviour | Contract source | The rejection it prevents |
+|---|---|---|
+| drop `pattern` with lookaround `(?=`, `(?!`, `(?<=`, `(?<!` | `schemaCoercion.ts:32-38`, fix 9router#1556 | OpenAI/Codex Responses API: `"Invalid JSON schema: regex lookaround is not supported."` IDE/SDK harnesses emit `^(?=.*@).+$` routinely |
+| drop `pattern` with `\p{…}` / `\P{…}` | `schemaCoercion.ts:40-45`, fix 9router#3922 | Codex backend: `"'^\\p{Cc}$' is not a 'regex'."` |
+| numeric-string → number (`minimum: "5"`) | `:626-633`, comment: "Anthropic rejects the string form" | Anthropic 400 on a valid-to-everyone-else schema |
+| nullable-union sentinel on optional enum / plain string | `:388-403` (#7023), `:426-448`; response-side counterpart `response/openai-responses/pureHelpers.ts:85-116` (`hasOmissionSentinel`, `isDroppableNullEntry`) | Responses strict mode forces every optional property into `required`, so a model that wants to omit must emit a concrete value (e.g. `Agent.isolation:"remote"`). Widening to `null` + dropping it response-side is OpenAI's own documented idiom for this limitation |
+| `stripInvalidSchemaConstructs` placeholder repair (`"[MaxDepth]"` → `{}`), indexed-object→array | `:601-611`, `:612-614`, `:616-705` | `SCHEMA_PLACEHOLDER_PATTERN` `^\[(?:MaxDepth\|Truncated\|Circular\|Object\|Array)\]$` is a serializer's lossy marker; calling it a schema makes the upstream 400. `enum: "[MaxDepth]"` is a string where an array is required |
+| id sanitisation | `:522-526`; consumers `claudeHelper.ts:765/772`, `openai-to-claude.ts:781/806` | Anthropic `tool_use.id` accepts `[a-zA-Z0-9_-]` only |
+| empty `reasoning_content` for tool calls | `:528-549` + `reasoningCache.ts:88-126` | DeepSeek/Kimi reject a replayed assistant tool-call turn with no reasoning field; **`deepseek-reasoner`/`deepseek-r1` are the inverse and must not be injected** |
+
+**Scope gate the fork must reproduce:** upstream applies the two omission-sentinel injections
+only when `targetFormat === FORMATS.OPENAI_RESPONSES` (`translator/index.ts:827-833`), and the
+reasoning injection only when `targetFormat === FORMATS.OPENAI` and
+`!requiresExplicitReasoningReplay` (`:837-843`). These are **not** whole-request passes. A
+port that runs them unconditionally rewrites every provider's body. The fork's target format
+is `ProvFormat` (`crate::registry::Format`, imported `chat_core.rs:10`); gate on
+`ProvFormat::OpenAIResponses` / `ProvFormat::OpenAI` at the same seam where
+`normalize_request_tool_schemas_in_place` is called (`chat_core.rs:2883`).
+
+**This is the answer to the prior refusal, so do not re-derive it:** the contract is a set of
+documented provider rejections with issue numbers and verbatim error text, not a guess about
+what "should" be safe. Port the functions; do not add provider-specific pruning beyond them.
+
+
 ### Already present — do not port, do not write fixtures for
 
 | # | Upstream export | Fork location |
