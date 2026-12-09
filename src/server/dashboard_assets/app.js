@@ -318,7 +318,7 @@ const ITEM_PATH = {
   'compression-studio': '/dashboard/compression/studio',
   'compression-exclusions': '/dashboard/compression/exclusions',
   'cli-code': '/dashboard/cli-code',
-  'traffic-inspector': '/dashboard/tools/traffic-inspector',
+  'traffic-inspector': '/dashboard/logs/traffic-inspector',
   'log-export': '/dashboard/log-export',
   analytics: '/dashboard/analytics',
   'analytics-combo-health': '/dashboard/analytics/combo-health',
@@ -328,7 +328,7 @@ const ITEM_PATH = {
   'provider-stats': '/dashboard/provider-stats',
   'costs-free-tiers': '/dashboard/free-tiers',
   radar: '/dashboard/radar',
-  activity: '/dashboard/activity',
+  activity: '/dashboard/logs/activity',
   logs: '/dashboard/logs',
   audit: '/dashboard/audit',
   health: '/dashboard/health',
@@ -344,7 +344,6 @@ const ITEM_PATH = {
   'settings-resilience': '/dashboard/settings/resilience',
   'settings-security': '/dashboard/settings/security',
   'settings-sidebar': '/dashboard/settings/sidebar',
-  'resilience-cooldowns': '/dashboard/resilience/cooldowns',
   'resilience-connections': '/dashboard/resilience/connections',
   changelog: '/dashboard/changelog',
 };
@@ -427,7 +426,8 @@ function syncPath(id, itemId, { push = false } = {}) {
     target = it ? it.id : id;
   }
   const want = itemPath(target);
-  if (location.pathname !== want) {
+  const current = itemFromPath(location.pathname);
+  if (location.pathname !== want && !(current && current.id === target)) {
     if (push) history.pushState(null, '', want);
     else history.replaceState(history.state, '', want);
   }
@@ -477,6 +477,12 @@ function setPage(id, { sync = true, itemId = null, push = false } = {}) {
   // argument — on a deep link like /dashboard/logs/activity the caller passes
   // only the page id, and using that would drop the item segment.
   if (sync) syncPath(id, (it && it.id) || itemId, { push });
+  // The active row lives in the sidebar DOM; rebuild it whenever the
+  // current item may have changed (Back/Forward, deep links).
+  const nav = document.getElementById('sidebar-nav');
+  if (nav) nav.querySelectorAll('a[data-item-id]').forEach((a) => {
+    a.classList.toggle('active', a.dataset.itemId === CURRENT_ITEM);
+  });
   window.scrollTo(0, 0);
 }
 function statusBadge(s) { return `<span class="${s < 400 ? 's-ok' : 's-err'}">${s}</span>`; }
