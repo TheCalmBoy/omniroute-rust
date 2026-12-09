@@ -5,7 +5,12 @@ a separate worker run (Pi on DPSK-B, or Codex) gated by Section 6.
 
 > **APPROVED-EXCEPTION — `Cargo.toml` edit.** This spike is the ONE time a worker may
 > add a dependency without the normal crates.io review: `sqlx` with the `sqlite` +
-> `runtime-tokio` + `tls-rustls` + `migrate` + `macros` features goes into
+> `runtime-tokio` + `migrate` + `macros` features goes into `sqlx` in the `Cargo.toml` block in
+> §4.1. **`tls-rustls` is NOT a feature the TICKER needs to add.** Verified 2026-12-09 against
+> the crates.io API for sqlx 0.9.1 (id 3861184, published 2026-11-18, `rust_version` 1.94.0,
+> license MIT OR Apache-2.0): `"tls-rustls": ["tls-rustls-ring"]` still exists as a feature
+> name, and `"sqlite": ["sqlite-bundled","sqlite-deserialize","sqlite-load-extension",
+> "sqlite-unlock-notify"]` — so `sqlite` already implies bundled.
 > `[dependencies]` (exact block in §4.1). Constraint: `Cargo.toml` and `Cargo.lock` land in the
 > **same commit**, no version outside the `sqlx = "0.9"` block in §4.1, no transitive crate name invented by
 > hand. Any diff that touches `Cargo.toml` for a crate other than `sqlx`, or edits
@@ -226,10 +231,14 @@ Also note `012_fix_token_input_cache_tokens.sql` is **data-only** (`UPDATE usage
 
 ### 4.1 Dependency addition — **NEEDS MANUAL APPROVAL**
 
-Runtime = `runtime-tokio`, TLS = `tls-rustls` (the `reqwest` at `Cargo.toml:17` is
-`default-features = false, features = [..., "rustls-tls", ...]` — one TLS impl for
-the whole binary; `native-tls` would add a second). `migrate` is required for the
-`Migrator` runner, `macros` for `migrate!`/`query!`. `sqlite` is the driver.
+Runtime = `runtime-tokio`, TLS = `tls-rustls` — feature name verified 2026-12-09 on the
+crates.io API for sqlx 0.9.1 (`"tls-rustls": ["tls-rustls-ring"]`, and
+`"tls-rustls-ring": ["sqlx-core/_tls-rustls-ring"]`), so this block resolves as written
+(the prior tick's open question about a 0.9 feature split is closed). The `reqwest` at
+`Cargo.toml:17` is `default-features = false, features = [..., "rustls-tls", ...]` — one TLS impl
+for the whole binary; `native-tls` would add a second. `migrate` is required for the
+`Migrator` runner, `macros` for `migrate!`/`query!`. `sqlite` is the driver and already implies
+bundled (see §1).
 
 ```toml
 sqlx = { version = "0.9", default-features = false, features = [
