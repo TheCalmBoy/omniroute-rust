@@ -477,8 +477,10 @@ not skip the gate check at step 0.
    `persist` leaves the extras sidecar on JSON and can report the read/write
    path migrated while half of it is untouched. Use a single transaction per
    persistence call; do not open a fresh connection per write.
-   `src/state.rs` gets **one** edit — the pool handle on `AppState` (§7 step 4). The
-   `:748/:827/:854/:947` writes an earlier draft called persistence sites are `mod tests`.
+   src/state.rs gets **one** edit — the pool handle on `AppState` (§7 step 4): one
+         field plus its construction in `AppState::new`/`:402` and `for_tests`/`:406`, and
+         nothing else. The lines an earlier draft quoted (`:748/:827/:854/:947`) are a
+         `mod tests` fixture, not persistence sites — don't "fix" them.
    Re-grep `provider-connections.json` after your edit to confirm nothing else
    writes that path, **and** re-grep `provider-connections.extras` (or the
    `extras_path` assignment) to confirm the sidecar is covered.
@@ -556,7 +558,10 @@ This spike is done when **all** of the following are true:
 - [ ] `provider_connections` round-trips through SQLite; **both** write sites
       `fn persist` (`:569-574`) and `fn persist_extras` (`:576-586`) are replaced (re-grep
       first — they have moved twice across ticks 22–47) and the `extras_path` assignment
-      is covered too. `src/state.rs` gains only the pool field.
+      is covered too. `src/state.rs` gains only the pool field: one field plus its
+      construction in `AppState::new`/`:402` and `for_tests`/`:406`, nothing else.
+      (Tick-52: supersedes the older "`src/state.rs` is unchanged" phrasing, which
+      contradicted §7 step 4's "wire the pool into `AppState`".)
 - [ ] New tests in `tests/sqlite_persistence.rs` pass.
 - [ ] `cargo test --locked --all-features` is green (on CI; not run locally).
 - [ ] `Cargo.lock` updated in the same commit as `Cargo.toml`, and the diff
@@ -606,4 +611,4 @@ This spike is done when **all** of the following are true:
 
 **D. 2026-12-09 — the filtered set, executed not read.** Each file's upstream SQL was run in order through Python `sqlite3` (no cargo here, so no `sqlx` API). The 11-file set applies **11/11 clean** (17,406 B / 471 L, verbatim — `012` has no final newline: 14 counts, 15 lines) and yields: 24 tables; `call_logs` 34 cols; `combos` 9 cols incl. `system_message`, `tool_filter_regex`, `context_cache_protection`, `sort_order`; `provider_nodes` 10 cols incl. `chat_path`, `models_path`; `key_value` 1 row (`('settings','call_log_pipeline_enabled','0')`); trigger `trg_rdl_ring_buffer` present. Full 001→020 is **17/20** — the only failures are exactly the §3.3 collisions (007 `request_type`, 009 `requested_model`, 018 `tokens_cache_read`), now reproduced rather than asserted. Two side facts: 019 appended clean (creates `context_handoffs`, 14 cols) but has no route; 002 (3,553 B) also applies clean — the §3 N/A list is a routing decision, not a SQL failure.
 
-**E. Re-verified (2026-12-09 06:30).** HEAD `6e05763`, **157** ahead of `origin/main`, nothing pushed (DECISION 2); porcelain empty and `git diff --quiet -- src/` clean. `/v1/history` is fully committed (`851c33e`, `7d5207f`, `808dfaf`, `ba5211c`), so step 0's `src/` clause passes and the "+43 dirty `chat_core.rs`" note is gone. Step 0 still stops on any dirty tree — correct: do not run it against another actor's in-flight edit. Re-derive HEAD/ahead at dispatch.
+**E. Re-verified (2026-12-09 08:21).** HEAD `291537c`, **159** ahead of `origin/main`, nothing pushed (DECISION 2); porcelain empty and `git diff --quiet -- src/` clean; `/v1/history` fully committed (`851c33e`, `7d5207f`, `808dfaf`, `ba5211c`), so step 0's `src/` clause passes. **Superseded:** re-patched twice in tick 51 (`6e05763`/157 → `8f7fe0f` → `291537c`) and went stale each time; re-derive at dispatch, don't chase it.
