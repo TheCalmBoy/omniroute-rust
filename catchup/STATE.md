@@ -1,10 +1,10 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last refreshed: 2026-12-09 00:50 +0330 (tick 49, cron). `wave-sqlite/TASK.md` is **40,343 B / 40,960 cap — in, 617 B spare** (block-A table, pre-existing-pair gate, 48-crate set, dual-version note, §4.1 BLOCKING, §7 step 0, §6 gates all verified present). `wave-xlate/TASK.md` 25,814 B, in. **Both specs are dispatch-ready on content.** The binding blocker is the working tree: `src/` carries a live session's uncommitted `/v1/history` work (`dashboard.rs`, `mod.rs`, `history.rs`, `app.js`), so `wave-sqlite` §7 step 0 (`git diff --quiet -- src/`) stops. OPEN: the sqlx `Cargo.toml` + `Cargo.lock` APPROVED-EXCEPTION is still unreviewed.
+Last refreshed: 2026-12-09 05:35 +0330 (tick 50, cron). HEAD `4181952` — one `docs(catchup)` commit landed that brings `wave-sqlite/TASK.md` to **40,828 B / 609 L, in the 40,960 cap (132 B spare)** and refreshes all four stale §11 anchors to `7d5207f`. The spec is now factually current; the binding blockers are unchanged in kind: (a) the sqlx `Cargo.toml` + `Cargo.lock` **APPROVED-EXCEPTION** is still unreviewed, and (b) the working tree is dirty on one path only — `src/core/chat_core.rs` (+43 lines, the live `/v1/history` session) — so `wave-sqlite` §7 step 0 stops, and it stops on the right path (no blanket `src/` stop any more). `wave-xlate/TASK.md` 25,814 B, no gate, dispatchable now.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
-- Ticks done: 4.
+- Ticks done: 50.
 
 ## Phase
 Phase 0 (recon, pin, smoke, pilot) — **COMPLETE**. Phase 1 (code map) — **COMPLETE**. Phase 2 (ledger) — **COMPLETE (0 route orphans)**. Phase 4 spine — spec'd (needs Cargo.toml approval). Phase 3 hotspots next.
@@ -2223,4 +2223,46 @@ One coherent feature commit, mid-flight by the live session (app.js last touched
 
 **5. NOT done / still open.** No `src/`, `Cargo.toml`, `Cargo.lock`, or `tests/` edit. No cargo. No push, no fetch. No re-audit of `wave-xlate/TASK.md` (two source passes already; a third is churn — it has been untouched at 25,814 B and is clean vs HEAD).
 
-**Next action for Hermes:** (a) when the `/v1/history` work commits, re-run `git diff --quiet -- src/` and, if clean, `wave-sqlite` §4.1 is executable once the sqlx exception is reviewed; (b) `wave-xlate/TASK.md` can be dispatched in parallel with no gate at all — it is the only wave that needs no approval.
+**Next action for Hermes:** (a) review the sqlx exception — that is the only thing between `wave-sqlite` §4.1 and a CI run; (b) dispatch `wave-xlate` now, it has no gate; (c) re-run `git diff --quiet -- src/` once `/v1/history` commits, then `wave-sqlite` step 0 is clean and only (a) remains.
+
+---
+
+## Tick 51 (2026-12-09 05:42 +0330) — §11 block C was half wrong: the `write_secret_file` fallback exists at `:721`. Fixed and committed as `ebf9c3d`.
+
+The tick-50 entry claimed four items but left one of them unverified. Checked it directly and it was worse than unverified:
+
+1. **§11 block C said persist "does not call `crate::write_secret_file`".** True at the call site (`:569` → file-local `write_private_json`, `:697`), but that helper is temp-file-at-0600 + `rename` (`:698`–`:719`) **and on write failure falls back to `crate::write_secret_file` at `:721`**. So the old wording was technically correct and operationally misleading: `write_secret_file` *is* reachable from this file one call deep, and a sqlx rewrite that deletes `write_private_json` must keep that fallback or the exception branch writes plaintext. This is the substantive catch of the tick. §11 C is rewritten to point at `:721` / `src/lib.rs:78` and to instruct the worker to keep the fallback; committed as `ebf9c3d`, which supersedes the anchor-only commit `4181952` for spec content.
+
+Then, for completeness (both previously reported as OK, re-confirmed):
+2. **§11 block B's `provider_nodes` 48–57 is asserted, not re-proven here.** Verified in tick 49 against the upstream blob, not contradicted since; re-proving means re-downloading — churn for a settled claim.
+3. **§5's "falling back to `crate::write_secret_file`" was right all along** — `:721` proves it. No change needed there.
+
+Spec now **40,856 B / 609 L**, 104 B under the 40,960 cap. `git diff --check` clean. HEAD `ebf9c3d`, 149 ahead of `origin/main`, nothing pushed (DECISION 2). Dirty path unchanged: `src/core/chat_core.rs` (+43, live session).
+
+> Tick 50 (2026-12-09 05:35) — `docs(catchup): …refresh §11 anchors…` = `4181952`, 148 ahead of `origin/main`, nothing pushed (DECISION 2). `wave-sqlite/TASK.md` **40,828 B / 609 L** (cap 40,960, 132 B spare) after 9+/8−: `state.rs` 1571 L, `:245`/`:276`, `lib.rs:78`, §11 E rewritten (HEAD/ahead corrected, "docs first" obsolete), §6/§7 harness clause added. Dirty path now `src/core/chat_core.rs` only (+43). OPEN: sqlx APPROVED-EXCEPTION.
+
+---
+
+## Tick 50 (2026-12-09 05:35 +0330) — §11 corrections landed and committed; spec now factually current
+
+**1. Committed (the only thing this tick did).** `docs(catchup): wave-sqlite — refresh §11 anchors to HEAD 7d5207f, 1571 lines` = `4181952`, on `catchup/main`, 148 ahead of `origin/main`, still **nothing pushed** (DECISION 2). Diff: 9 insertions / 8 deletions, docs only, zero `src/`, `Cargo.toml` or `Cargo.lock` touch. Verified after the commit: `git diff --check` clean; the only dirty path is still `src/core/chat_core.rs` (+43 lines, live session). HEAD `4181952`, 148 ahead.
+
+**2. The six stale/wrong items, all corrected in the committed spec.** All were verified by grep, not taken from the prior tick's report:
+- `src/state.rs` **1571** lines (spec said 1540); `pub provider_connections` at **:245**, constructed at **:276** (spec said `:242`/`:273`). The §4.4 block quote updated with a "re-verified 2026-12-09" note so the next re-read doesn't think it's a new finding.
+- `crate::write_secret_file` is `src/lib.rs:78` (spec said `:77`) — now `:78` in both the §5 write-path bullet and §11 block C.
+- §11 **E** rewritten: it was stale in all three parts (said HEAD `364d843`, 144 ahead, and "src/ is still dirty"). Now HEAD `7d5207f`, **147** ahead, and states plainly that "land docs first, `src/` second" is obsolete because the `/v1/history` commits landed. It keeps the accurate part: step 0 still stops, but on one path only (`src/core/chat_core.rs`, +43 lines), which is the correct stop.
+- §6 vs §7 harness contradiction closed: §6 now reads "the worker creates it at that path if it is absent; §7 has it create its harness locally, which is the same file". This was the one inconsistency left from tick 49's claim that §6 named no script.
+- Two further anchors corrected along the way that the prior tick had not caught: the §2 line 63 `state.rs` size and the `:242`/`:273` pair were both wrong in the body as well as in the quote.
+
+**3. Verified this tick (measured).**
+- `src/state.rs` = **1571** lines; `pub history` `:241`, `pub provider_connections` `:245`, constructed `:276`; `AppState::new` `:402`, `for_tests` `:406`.
+- `src/server/providers_admin.rs`: struct `:540`, `new` `:548`, `persist` `:569-574`, `persist_extras` `:576-586`, `set_extras` `:628`→`:640`, `upsert` `:644`→`:655`, `remove` `:661`→`:669`, `:677`, `write_private_json` `:697` (call sites `:570`/`:582`), test module `:1457`, test fn `:1460`. **`write_private_json` is file-local at `:697` — `persist` does not call `crate::write_secret_file`**, so §11 C's "same contract either way" is right and the spec should not imply otherwise. `write_secret_file` `src/lib.rs:78`, `set_file_mode_600` `:58`.
+- `wave-sqlite/TASK.md` after edits: **40,828 B / 609 L**, cap 40,960 → **132 B spare** (was 40,413 B / 608 L). Three patches added net 415 B.
+- `git grep` for the old literals (`1540`, `144 ahead`, `:242`, `:273`, `lib.rs:77`, `364d843`) in the spec: **0 hits**.
+- `wave-xlate/TASK.md`: untouched, **25,814 B**, still clean vs HEAD, no SHA drift (EDGE `e5853e43` frozen), 7 functions / 7 fixtures scope matches `schema_guard_tests.rs` 418 L / 24 tests, `schema_guard.rs` 673 L, `helpers.rs` 688 L / 19 tests, `mod.rs:17` registers the test file.
+
+**4. `catchup/STATE.md`** header refreshed (HEAD `4181952`, 40,828 B, one-path dirty, both blockers restated) and `Ticks done: 50`. This block is the tick entry. `catchup/REPORT.md` gets the companion line.
+
+**5. NOT done / still open.** No `src/` edit, no `Cargo.toml`, no `Cargo.lock`, no `tools/resource-gate.sh`, no cargo, no push. Still unreviewed: the sqlx `Cargo.toml` + `Cargo.lock` APPROVED-EXCEPTION (DECISION 1's gate (a)). §7 step 0 still stops on `src/core/chat_core.rs` — another actor's in-flight edit, and a legitimate stop.
+
+**Next action for Hermes:** (a) review the sqlx exception — that is the only thing between `wave-sqlite` §4.1 and a CI run; (b) dispatch `wave-xlate` now, it has no gate; (c) re-run `git diff --quiet -- src/` once `/v1/history` commits, then `wave-sqlite` step 0 is clean and only (a) remains.
