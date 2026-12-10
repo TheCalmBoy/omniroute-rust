@@ -11,6 +11,36 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+/// One structured member of a combo.
+///
+/// Upstream replaced the string spec syntax (`provider/model=weight`) with a
+/// step object carrying per-target metadata — `comboStepMetaSchema` in
+/// `src/shared/validation/schemas/combo.ts@v3.8.55` and `ComboModelStep` in
+/// `src/lib/combos/steps.ts@v3.8.55`. The fork keeps both: `targets` when the
+/// dashboard sends structured members, `providers`/`models` for existing config
+/// and `omniroute.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComboTarget {
+    /// `provider` or `provider/model`
+    pub target: String,
+    /// Strategy weight; `0` means "unset" (upstream default) and falls back to the
+    /// weight parsed out of `target` when it carries an `=n` suffix.
+    #[serde(default)]
+    pub weight: f64,
+    /// Shown on the combo row instead of the raw target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Not advertised through `/v1/models`; still routable when named directly.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Only tried when the previous failure was a quota / rate-limit exhaustion —
+    /// `fallbackOnlyOnQuotaExhaustion`, `steps.ts@v3.8.55`.
+    #[serde(default)]
+    pub fallback_only_on_quota_exhaustion: bool,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
 /// One dashboard-managed combo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedCombo {
@@ -26,6 +56,11 @@ pub struct ManagedCombo {
     pub providers: Vec<String>,
     #[serde(default)]
     pub models: Vec<String>,
+    /// Structured members carrying per-target metadata (v3.8.55 step objects).
+    /// When non-empty this is the authoritative member order; `providers` and
+    /// `models` remain populated for `omniroute.toml` and older clients.
+    #[serde(default)]
+    pub targets: Vec<ComboTarget>,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default)]
@@ -42,6 +77,27 @@ fn yes() -> bool {
 }
 
 impl ManagedCombo {
+    /// Member specs in failover order: structured `targets` when present,
+    /// otherwise the legacy `providers` + `models` strings.
+    pub fn member_specs(&self) -> Vec<String> {
+        if !self.targets.is_empty() {
+            return self
+                .targets
+                .iter()
+                .filter(|t| t.enabled && !t.target.is_empty())
+                .map(|t| t.target.clone())
+                .collect();
+        }
+        let mut specs = self.providers.clone();
+        specs.extend(self.models.iter().cloned());
+        specs
+    }
+
+    /// Metadata attached to one member, matched on its spec string.
+    pub fn target_for(&self, spec: &str) -> Option<&ComboTarget> {
+        self.targets.iter().find(|t| t.target == spec)
+    }
+
     /// Deterministic strategies keep a fixed order; the rest are smart routers.
     pub fn is_deterministic(&self) -> bool {
         matches!(
