@@ -3853,7 +3853,11 @@ PAGES.storage = {
     <h2>${esc(sw('snapshots', 'Saved snapshots'))}</h2>
     <p class="small muted" style="margin:0 0 10px">${esc(sw('snapshotsNote', 'Snapshots are full backups kept on disk alongside the documents. They are the safe way to test a restore before touching live state.'))}</p>
     <div id="st2-snap-list" class="small"></div>
-    <div style="margin-top:10px"><button class="mini" id="st2-snap-refresh">${esc(sw('refresh', 'Refresh'))}</button></div>
+    <div style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap">
+      <button class="grad-btn" id="st2-snap-create">${esc(sw('snapshotNow', 'Snapshot now'))}</button>
+      <button class="mini" id="st2-snap-refresh">${esc(sw('refresh', 'Refresh'))}</button>
+      <span class="muted small" style="align-self:center">${esc(sw('snapshotKeepNote', 'Older snapshots age out once the store is past its keep limit.'))}</span>
+    </div>
 
     <h2>${esc(sw('maintenance', 'Maintenance'))}</h2>
     <div class="combo">
@@ -3908,7 +3912,7 @@ PAGES.storage = {
         const rows = (v.snapshots || []).map((s) => `
           <tr data-snap="${esc(s.id)}" style="cursor:pointer">
             <td><b>${esc(fmtWhen(s.created_at_ms))}</b></td>
-            <td><span class="badge">${esc(s.mode)}</span>${s.redacted ? ' <span class="muted small">redacted</span>' : ''}</td>
+            <td><span class="badge">${esc(s.mode)}</span></td>
             <td>${esc(s.documents)} docs</td>
             <td>${esc(fmtBytes(s.bytes))}</td>
             <td><span class="muted small">${esc(s.app_version)}</span></td>
@@ -4099,6 +4103,23 @@ PAGES.storage = {
       }
     });
 
+    // Creating a snapshot was API-only, so the page could list and restore
+    // snapshots but never make one. Redacted by default, matching the export
+    // section: a redacted restore is refused unless the operator opts in.
+    $('st2-snap-create').addEventListener('click', async () => {
+      const btn = $('st2-snap-create');
+      btn.disabled = true;
+      try {
+        const snap = await api('/v1/backup', { method: 'PUT' });
+        msg('ok', sw('snapshotCreated', 'snapshot created') + (snap && snap.id ? ': ' + snap.id : ''));
+        await loadSnapshots();
+        await loadStatus();
+      } catch (e) {
+        msg('err', String(e.message || e));
+      } finally {
+        btn.disabled = false;
+      }
+    });
     $('st2-snap-refresh').addEventListener('click', loadSnapshots);
     await loadSnapshots();
     await loadStatus();
@@ -4118,7 +4139,7 @@ PAGES.combohealth = {
     const aw = (k, fb) => T('analytics.' + k) || fb;
     return `
     <h1>${esc(T('sidebar.analyticsComboHealth') || aw('comboHealthTitle', 'Combo Health'))}</h1>
-    <p class="muted small">${esc(aw('comboHealthSubtitle', 'Success rate and latency per routing chain, from the request ring'))}</p>
+    <p class="muted small">${esc(aw('comboHealthSubtitle', 'Success rate and latency per routing chain, from the durable request history'))}</p>
     <table><thead><tr><th>${esc(aw('comboHealthCombo', 'combo'))}</th><th>${esc(aw('comboHealthStrategy', 'strategy'))}</th><th>${esc(aw('comboHealthMembers', 'members'))}</th><th>${esc(aw('comboHealthRequests', 'requests'))}</th><th>${esc(aw('comboHealthErrors', 'errors'))}</th><th>${esc(aw('comboHealthSuccess', 'success'))}</th><th>${esc(aw('comboHealthAvgMs', 'avg ms'))}</th></tr></thead><tbody id="ch-rows"></tbody></table>
 
     <div style="margin-top:26px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
