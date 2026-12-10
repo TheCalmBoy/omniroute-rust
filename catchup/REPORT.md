@@ -1495,3 +1495,42 @@ re-encoded. Coverage is complete.
 The failed-combo path (`:1392`) still reports pre-translation savings only, which is correct — nothing
 was served, so there is no post-stage win to count. `git diff --check` clean on the WIP. No `src/`
 write, no cargo, no push.
+
+## Tick 71b (2026-12-10 20:35Z, cron) — a second driver reviews the landed Gap 4 and audits the pin it cites
+
+A peer driver instance took the same WIP, committed it (`1e49c2b`) and wrote its own Tick 71 in
+`catchup/STATE.md` while this instance was reading the diff. This entry records only what that one
+does not cover; nothing was re-implemented and no `src/` file was written.
+
+**Review of `1e49c2b` (static, read-only).** Matches §3 on every load-bearing point:
+`post_translation_gate` keeps the format half (`Claude | OpenAI | OpenAIResponses`, so a Gemini target
+is excluded) and the Claude→Claude identity exclusion; `apply` is total — it returns `Applied`, never a
+`Result` — so fail-open is structural rather than a `catch`; the mode is resolved once inside `apply`,
+which closes tick 69's flag 1; the body is swapped only when `compressed_tokens < original_tokens`;
+`PostTx` carries `#[derive(Default)]`; all five `TryResult::Responded` sites pass it (`:1134`, `:3205`,
+`:3254`, `:3309`, `:3341`); the call site sits before `clamp_output_tokens` (`:2969`), so the clamp
+still sees the final body. No `Cargo.toml`, `.github/`, `build.rs` or `unsafe` in the commit.
+
+**Residual — the integration half, with one correction to Tick 71.** The existing integration tests
+already drive the post stage: `tests/integration.rs:2088` sends `x-omniroute-compression: lite` to
+`openai-compatible-beta/mock-model`, i.e. OpenAI inbound → OpenAI wire, so the gate admits it and
+`apply` runs a second time. Their assertions survive — `starts_with("lite; source=request-header")`
+(`:2102`) and `find_map("tokens=")` (`:2181`) both read the pre-translation segment first — so no
+regression is proven, but the coverage is accidental. The follow-up should assert the two-segment
+header on those existing tests rather than stand up a third harness.
+
+**Provenance correction (new).** `catchup/UPSTREAM_PIN.json` asserted *"NO v3.8.55 tag exists"*.
+Measured in `~/work/upstream`: tag `v3.8.55` = `07315b1` (2026-12-06 02:44 −0300) and it is **not**
+an ancestor of EDGE `e5853e43` (2026-12-04 22:33 UTC); the two refs differ by 7,491 files with 14,257
+commits between them. `wave-xlate` cites the tag while the ledger cites EDGE, so the two bases are not
+interchangeable — except under `src/lib/db/migrations/`, where 001–020 are byte-identical and only
+`20261130222148_call_logs_quota_metadata.sql` differs. `UPSTREAM_PIN.json` now carries a
+`TAG_v3.8.55` block with corrected STABLE/EDGE notes; no SHA was re-pinned, so all ~370 existing
+anchors stay valid.
+
+**`wave-sqlite` §3.3 holds exactly.** `001_initial_schema.sql` already declares `requested_model`
+(`:120`), `request_type` (`:131`) and `tokens_cache_read`/`tokens_cache_creation`/`tokens_reasoning`
+(`:127-129`), while 007/009/018 are bare `ALTER TABLE … ADD COLUMN` — so a strict `sqlx::migrate!`
+aborts on `duplicate column name`. The brief's filtered-migrator resolution is required, not optional.
+
+No push, no `src/` write, no cargo. Working tree left for the peer to commit its own STATE/TASK edits.
