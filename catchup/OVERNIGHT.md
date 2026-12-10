@@ -83,5 +83,8 @@ the mode twice and admitted bodies the pre-translation stage had already measure
   do not hand it to another worker.
 - Local `cargo` is not run by this driver (project rule: build/test on GitHub Actions). This tick did
   change `src/`, so the build claim is explicitly **owed to CI**.
-- `/home` was at 96% (6.7 GB free) with no cached `CARGO_TARGET_DIR`; a cold local build was not worth the
-  disk risk on a machine running the production instance on `:20128`.
+- `/home` was at 96% (6.2 GB free) with no cached `CARGO_TARGET_DIR`, and `/tmp` is tmpfs (5.7 GB, 4 GB
+  RAM available) — a local `cargo check` would compete with the live `:20128` instance for RAM and risk
+  filling `/home`. CI is the only safe verifier; the build claim is owed to `1e49c2b` and `c3e9bd6`.
+- Verified at tick 74: `restore-lost-tests` is genuinely done — both collateral tests are back in
+  `tests/integration.rs:4174` and `:4264`, so that card's `done` is not premature.

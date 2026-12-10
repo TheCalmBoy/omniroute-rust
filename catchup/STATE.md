@@ -2704,3 +2704,4 @@ remain un-typechecked by anything.**
   infrastructure and no person is present to confirm it is mine to restart.
 - No push. `catchup/main` is 10 commits ahead of origin and CI-verifiable only by push — the HOLD
   and the build gate are mutually exclusive until someone picks one.
+2026-12-10 22:15Z — tick 74: idle, 0 harvested, 0 agents live (0/5), 0 commits. Re-verified restore-lost-tests: both collateral tests present (integration.rs:4174, 4264). Local build ruled out on hardware: /tmp is tmpfs (5.7G RAM-backed, 4G avail) and /home 96%/6.2G — a check target dir would compete with the live :20128 instance. CI-owed to 1e49c2b, c3e9bd6.
