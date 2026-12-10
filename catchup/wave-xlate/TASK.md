@@ -12,7 +12,7 @@ Of the original 5 gaps, 2 are shipped, 1 is superseded, 1 is blocked on a missin
 |---|---|---|---|
 | 1 | media parts | **SHIPPED** | `956f14a`; `src/translate/helpers.rs:196-387` (media_data / gemini_media_to_open_ai, 688-line file) |
 | 2 | maxTokens | **SHIPPED** | `helpers.rs:29-191` (`provider_max_tokens`, `adjust_max_tokens`, `fit_thinking_to_max_tokens`), 19 inline `#[test]`s at `:441`+ |
-| 2 | schema | **OPEN — this task** | 7 fns, 7 fixtures absent; `src/translate/schema_guard.rs` (673 L) already exports 9 different-named fns (`coerce_schema_numeric_fields`, `sanitize_tool_description`, `coerce_tool_schemas`, `has_root_level_schema_union`, `normalize_claude_tool_input_schema`, `sanitize_claude_tool_schemas`, `normalize_claude_request_tool_schemas_in_place`, `normalize_request_tool_schemas`, `normalize_request_tool_schemas_in_place`) — lookaround/`\p{…}` dropping and numeric-string coercion are already there; the 7 below are not |
+| 2 | schema | **IN TREE, UNCOMMITTED** | working tree `schema_guard.rs` +464 L defines all 7 (enum/string omission, tool-id, descriptions, reasoning replay) and `schema_guard_tests.rs` +247 L; `chat_core.rs` +20 wires the call site. Not committed, not CI-verified — **do not dispatch a duplicate worker**, commit + CI instead |
 | 3 | deepseek web | **BLOCKED** | no `deepseek-web` lane |
 | 4 | post-tx compression | **BLOCKED** | transform absent (`open-sse/services/compression/*` only; no fork transform) |
 | 5 | audio | **SUPERSEDED** | `73e0d7a`; `src/server/chat.rs:451-471` (`passthrough_audio_translations` rewrites `model` to the native id; passthrough macros at `:483-493`) |
