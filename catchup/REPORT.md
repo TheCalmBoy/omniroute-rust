@@ -1242,3 +1242,18 @@ Three prose fixes, each closing a way the file could mislead a worker: (1) xlate
 **Not done this tick:** no dispatch, no push, no `src/` edit.
 
 **Live-lane collision caught before dispatch.** The working tree changed while this tick ran: `src/translate/schema_guard.rs` gained **+464 L** that define all seven Gap 2 functions by their spec'd names (`inject_optional_enum_omission_sentinel`, `…_for_tools`, `inject_optional_string_omission_sentinel`, `…_for_tools`, `sanitize_tool_id`, `sanitize_tool_descriptions`, `inject_empty_reasoning_content_for_tool_calls`), `schema_guard_tests.rs` **+247 L**, `chat_core.rs` **+20** at the `:2883` call site, plus `history.rs` +27 and two dashboard files. The previous handoff's "dispatch `go gap 2`" would therefore have started a duplicate worker on top of finished code. `catchup/STATE.md` and `wave-xlate/TASK.md` now both read **IN TREE, UNCOMMITTED** and name commit + CI as the next step. That work was **not** committed here: there is no local cargo, so a `src/` commit would carry unverified code, and `AGENTS.md` makes the CI run the authoritative result.
+
+## Tick 57 — 2026-12-10 03:35 +0330 — HEAD 29580d4; both specs verified, no new spec work
+
+**Commit:** `986fcea` (docs only, catchup/main, nothing pushed — DECISION 2).
+
+**Verified by execution:** `git diff --check` rc=0; `wc -c` → `wave-sqlite/TASK.md` 40,699 B / 609 L (261 B under the 40,960 cap), `wave-xlate/TASK.md` 8,805 B (no cap). No `src/` edit, no `Cargo.toml`/`Cargo.lock` change, no cargo, no push.
+
+**Nothing new to build.** Both assigned deliverables were written since tick 5 and reviewed last tick. This tick added one correction and one state change:
+
+- **Gap 2 status corrected from OPEN to IN TREE, UNCOMMITTED.** The schema functions landed in the working tree while the tick ran — `schema_guard.rs` +466 L defines all seven by spec'd names, `schema_guard_tests.rs` +271 L, `chat_core.rs` +20 at the `:2883` call site. Dispatching `go gap 2` now would duplicate finished work. Both the spec table and `STATE.md` say so, and name commit + CI as the next step.
+- **`wave-xlate/TASK.md` trimmed 9,034 → 8,805 B** to absorb that table change; it has no cap, so only the size moved.
+
+**Why the spec was not sent to a worker:** the previous handoff still listed "dispatch `go gap 2`" as OPEN. A worker given that spec would write the same seven functions twice — the first copy is in the tree, unverified, and `AGENTS.md` makes CI the authoritative result. Committing unverified `src/` from this tick is also not possible: there is no local cargo.
+
+**Not done this tick:** no dispatch, no push, no `src/` edit, no `Cargo.toml`/lock change.
