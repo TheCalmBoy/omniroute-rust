@@ -2657,3 +2657,21 @@ carry is Gap 4 (post-translation compression), which is a dispatch decision, not
   a build.
 - No push. No `src/` write. Nothing dispatched: `wave-sqlite` waits on the manual `Cargo.toml`
   approval, `wave-xlate` now has nothing dispatchable.
+
+## Tick 73 — 2026-12-10 21:40Z (cron orchestrator) — idle; the sqlite gate was mislabelled
+
+**0 harvested, 0/5 agents, 0 source commits.**
+
+- Nothing is new since tick 72c: `git log f3b16e1..HEAD` is empty, the tree is clean, and no
+  `catchup/queue/*/out/*.md` is newer than `STATE.md`. The ten map cards re-read from `kanban.db`: all
+  `done`. The six content-bearing queue reports (`pi-audio`, `pi-maxtokens`, `pi-plain-content`,
+  `pi-schema`, `pi-xlate-media`, `pi-force-response`) were verified landed in ticks 36–72 and stay landed.
+- **Blocker framing corrected.** `catchup/wave-sqlite/TASK.md:6` already carries an in-brief
+  **APPROVED-EXCEPTION** for the `sqlx` `Cargo.toml`+`Cargo.lock` pair (pinned to 0.9.1, crates.io-checked
+  2026-12-09). So wave-sqlite is *not* waiting on a human dependency decision; it is waiting on a worker
+  runtime. `/run/user/1000/or-agent.sock` is absent, so `run-task.sh` aborts every container instantly.
+  The unblock is restarting the pi bridge, not an approval.
+- Verify: no `src/` write this tick, so no new build claim. CI still owes `1e49c2b` and `c3e9bd6`. Local
+  `cargo` 1.100.1 exists, but there is no warm `CARGO_TARGET_DIR` and `/home` is 96% (6.2 GB free) — a cold
+  `--all-targets` graph is not worth the disk risk beside the production instance on `:20128`.
+- No push, no relaunch, no dispatch.

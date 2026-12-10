@@ -1,7 +1,12 @@
 # Overnight — OmniRoute Rust catch-up
 
-Updated 2026-12-11 00:40Z (tick 72, cron orchestrator). Branch `catchup/main`, HEAD `b1cd23d`, nothing
+Updated 2026-12-10 21:40Z (tick 73, cron orchestrator). Branch `catchup/main`, HEAD `f3b16e1`, nothing
 pushed (DECISION 2: HOLD). Ten kanban cards: all `done`. No agent is live and none can be dispatched.
+
+Tick 73 changed no source. Its one finding is a correction: wave-sqlite was described in ticks 69–72 as
+"waiting on the manual `Cargo.toml` approval", but `catchup/wave-sqlite/TASK.md:6` already carries that
+approval in-brief. The real gate is the missing worker runtime (`/run/user/1000/or-agent.sock`), so the
+unblock is restarting the pi bridge — not a dependency decision. Details under Blockers.
 
 **Nothing dispatchable remains.** The one open item from ticks 69–71 — the integration test asserting the
 two-segment `x-omniroute-compression` header — landed mid-sweep as `c3e9bd6` (00:35Z): +68 lines in
@@ -50,8 +55,10 @@ the mode twice and admitted bodies the pre-translation stage had already measure
   `join_compression_meta` produces.
 - **Gap 3 (deepseek-web)** stays blocked: catalog entry only (`providers.json:1371`), no executor or
   translator lane. Provider-lane task, not a translator task.
-- **Wave SQLite** needs a human to approve the `Cargo.toml` exception (sqlx + `sqlite` feature, same
-  commit as `Cargo.lock`) before dispatch.
+- **Wave SQLite's gate is the agent runtime, not an approval.** The `sqlx` exception (`Cargo.toml` +
+  `Cargo.lock`, same commit, 0.9.1) is already written into `catchup/wave-sqlite/TASK.md:6`. What stops
+  the wave is that no container can start: `/run/user/1000/or-agent.sock` is absent, so `run-task.sh`
+  aborts instantly. Restart the pi bridge and the wave is dispatchable as-is.
 - **Wave routing** is the interactive session's, not this driver's.
 
 ## Commits
