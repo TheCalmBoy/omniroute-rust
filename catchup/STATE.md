@@ -2369,3 +2369,23 @@ Nothing to do, checked rather than assumed: tree clean at `fbce3ab`, `git status
 **Timezone divergence, recorded rather than hidden:** the fork has no date/time crate at all (`chrono`, `time`, `jiff` all absent) and new crates are banned, so upstream's IANA-name schedules cannot be reproduced. V1 accepts `UTC` or a fixed `±HH:MM` offset and **rejects** an IANA name with a 400 that names the value. The TASK requires that divergence in the module header.
 
 **Dispatch status: cannot run here.** `/run/user/1000/or-agent.sock` is still absent and no `or3-*` container exists, so the wave waits for owner review + a manual dispatch decision — same standing as `wave-sqlite` and `wave-xlate`. No `src/` change, no cargo, no push (HOLD).
+
+## Tick 65 (2026-12-10 13:26Z) — idle sweep, board still green, nothing dispatchable
+
+- **0 harvested.** No `catchup/queue/**/out/*` file has an mtime after 2026-12-10 06:00Z; the four
+  reports that exist (`pi-audio`, `pi-maxtokens`, `pi-plain-content`, `pi-schema`) were all landed
+  in earlier ticks.
+- **0/5 agents live.** Every `or3-*` container has been `Exited` for 3–4 days; the watchdog prints
+  nothing (its own contract: silent means nothing finished, failed, or stalled). The three 20-byte
+  `console.log`s (`restore-lost-tests`, `opencode-forensics`, `xlate-media`) read "Request was
+  aborted" — the five-minute abort, not new work.
+- **Relaunch still impossible.** `/run/user/1000/or-agent.sock` is absent, so `run-task.sh` aborts
+  in seconds; creating the socket lives outside the worktree, which this driver may not touch.
+  No card was relaunched, per the map's own rule (never relaunch a task that already has `out/*.md`).
+- **Tree re-verified, not trusted from card status:** `sanitize_tool_id` (`schema_guard.rs:956`,
+  stream test at `stream.rs:499`), `openai_image_to_gemini_part` (`gemini.rs:10`),
+  `passthrough_models` (`registry.rs:237`, consumed at `chat_core.rs:1401`),
+  `requires_plain_string_content` (declared `chat_core.rs:118`, plumbed `:143`, `:2837`, exposed in
+  `providers_admin.rs:81`). `rustfmt --check src/translate/stream.rs` and `git diff --check` both clean.
+- **Commits:** this tick adds only the ledger. No `src/` change, no cargo (CI must verify), no push.
+
