@@ -19,6 +19,7 @@ fn visible_combo_candidates(state: &AppState, name: &str) -> Vec<crate::router::
         .iter()
         .filter(|candidate| {
             connected.iter().any(|provider| provider == &candidate.provider)
+                && !candidate.hidden
                 && !state.model_is_hidden(&candidate.provider, &candidate.model)
         })
         .cloned()

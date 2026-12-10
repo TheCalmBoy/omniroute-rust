@@ -316,3 +316,37 @@ new crate, say which rule and what you did instead — do not silently drop it.
   lands next.
 - **`deprecationPeek.ts`** (502 L) + `runtimeUnitOutcomes.ts` (195 L) — needs the model catalog's
   deprecation metadata, which the fork does not carry; re-measure before scheduling.
+
+---
+
+## Dispatch precondition — added tick 66 (2026-12-10), re-verified against `edad3ac`
+
+**Do not dispatch this wave while the per-target-metadata work below is uncommitted.** A live
+sibling session is editing this worktree right now: `src/router/combo.rs` (+126/−5),
+`src/core/chat_core.rs` (+24), `src/server/models.rs` (+1). It adds
+`Candidate { label, hidden, quota_only }`, stamps them from `ComboTarget` inside `expand_specs`,
+and consumes `quota_only` at `chat_core.rs:832` (hold-back) and `:1190` (protected-stop). Both
+deliverables here edit `combo.rs` and `combos_admin.rs`; dispatching into the same functions
+guarantees a conflict. Wait for that WIP to be committed or stashed.
+
+Static read of that WIP (no cargo was run): `ComboTarget` at `combos_admin.rs:23` carries `target`,
+`weight: f64`, `label: Option<String>`, `hidden: bool`, `fallback_only_on_quota_exhaustion: bool`,
+`enabled`; every `Candidate` literal in `combo.rs` sets the three new fields; new assertions at
+`combo.rs:1927`/`:1944`. So `E0063: missing field` is not the pending risk — the conflict is.
+
+**Anchor drift, measured.** Every citation in this brief was correct at `edad3ac`:
+`provider_cost` `combo.rs:213`, `candidates_for_combo` `:365`, the hidden exclusion
+`cands.retain(|c| !state.model_is_hidden(..))` `:455`, test `combo_skips_hidden_fallback_models`
+`:1523`, `clamp_output_tokens` body `chat_core.rs:1788` with its dispatch call at `:2873` (the
+brief's `:2851` is the `ceiling` array immediately above it). The sibling WIP shifts `combo.rs` by
++9 before line 213 (365→374) and `chat_core.rs` by +21 after ~800. Locate every symbol with
+`grep -n`, never by the number in this file.
+
+**Better integration point once that WIP lands.** `expand_specs` already resolves per-target
+metadata with `targets.iter().find(|t| t.target == spec_name)` (`combo.rs:566`) and stamps
+`hidden`/`quota_only`/`label` there. Put Deliverable 1's schedule filter in that same block — accept
+or reject by `t.schedule` at stamp time — instead of a second scan inside `candidates_for_combo`.
+A post-filter in `candidates_for_combo` must run before the `retain` at `:455` to preserve the
+"hidden means never dispatched" invariant, and would duplicate the metadata lookup. Add the
+`schedule` field to `ComboTarget` in the same commit as the filter so no test literal is edited
+twice.

@@ -41,6 +41,63 @@ pub struct ComboTarget {
     pub enabled: bool,
 }
 
+/// Step cap for one combo. The dashboard editor grows a row per step, and a
+/// stored chain longer than this is a config mistake, not a routing plan.
+pub const MAX_COMBO_TARGETS: usize = 64;
+
+/// Combo names the built-in router owns: a stored combo may not shadow
+/// `auto` / `auto/*` (`isReservedComboName`, `autoComboNames` @v3.8.55).
+pub fn is_reserved_combo_name(name: &str) -> bool {
+    let bare = name.strip_prefix("combo/").unwrap_or(name).trim();
+    bare == "auto" || bare.starts_with("auto/") || crate::router::combo::AUTO_COMBO_NAMES.contains(&bare)
+}
+
+/// Validate a combo before it is stored.
+///
+/// Mirrors `comboStepMetaSchema` in
+/// `src/shared/validation/schemas/combo.ts@v3.8.55`: a step target is required,
+/// weights are 0..100 (0 = "unset"), labels are short, and a combo owns at
+/// least one member.
+pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
+    let name = combo.name.trim();
+    if name.is_empty() {
+        return Err("missing required field: name".to_string());
+    }
+    if name.chars().count() > 120 {
+        return Err("combo name is longer than 120 characters".to_string());
+    }
+    if is_reserved_combo_name(name) {
+        return Err(format!("'{name}' is reserved by the built-in auto router"));
+    }
+    if combo.targets.is_empty() && combo.providers.is_empty() && combo.models.is_empty() {
+        return Err("a combo needs at least one provider or model".to_string());
+    }
+    if combo.targets.len() > MAX_COMBO_TARGETS {
+        return Err(format!(
+            "a combo accepts at most {MAX_COMBO_TARGETS} steps"
+        ));
+    }
+    for (index, target) in combo.targets.iter().enumerate() {
+        let step = index + 1;
+        let spec = target.target.trim();
+        if spec.is_empty() {
+            return Err(format!("step {step} has no target"));
+        }
+        if spec.chars().count() > 200 {
+            return Err(format!("step {step} target is longer than 200 characters"));
+        }
+        if !target.weight.is_finite() || !(0.0..=100.0).contains(&target.weight) {
+            return Err(format!("step {step} weight must be between 0 and 100"));
+        }
+        if let Some(label) = &target.label {
+            if label.chars().count() > 120 {
+                return Err(format!("step {step} label is longer than 120 characters"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One dashboard-managed combo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedCombo {
@@ -93,6 +150,25 @@ impl ManagedCombo {
         specs
     }
 
+    /// Trim the operator's input and keep the legacy `providers` mirror in
+    /// step order, so config readers and older clients still see the chain.
+    fn normalize(&mut self) {
+        self.name = self.name.trim().to_string();
+        for target in &mut self.targets {
+            target.target = target.target.trim().to_string();
+            if let Some(label) = target.label.as_mut() {
+                *label = label.trim().to_string();
+            }
+            if target.label.as_deref() == Some("") {
+                target.label = None;
+            }
+        }
+        self.targets.retain(|t| !t.target.is_empty());
+        if !self.targets.is_empty() {
+            self.providers = self.member_specs();
+        }
+    }
+
     /// Metadata attached to one member, matched on its spec string.
     pub fn target_for(&self, spec: &str) -> Option<&ComboTarget> {
         self.targets.iter().find(|t| t.target == spec)
@@ -135,6 +211,7 @@ impl ComboStore {
     }
 
     pub fn upsert(&self, mut combo: ManagedCombo) -> ManagedCombo {
+        combo.normalize();
         let mut list = self.list();
         if combo.id.is_empty() {
             combo.id = format!("combo_{}", crate::server::security::random_id(8));
@@ -258,5 +335,80 @@ impl QuotaStore {
             }
             _ => "unknown",
         }
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    fn step(target: &str) -> ComboTarget {
+        ComboTarget {
+            target: target.to_string(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn combo(name: &str, targets: Vec<ComboTarget>) -> ManagedCombo {
+        ManagedCombo {
+            id: String::new(),
+            name: name.to_string(),
+            strategy: Some("priority".to_string()),
+            providers: Vec::new(),
+            models: Vec::new(),
+            targets,
+            enabled: true,
+            default_model: None,
+            tags: Vec::new(),
+            created_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn the_builtin_auto_names_are_reserved() {
+        for name in ["auto", "auto/free", "auto/best-free", "combo/auto/free"] {
+            assert!(is_reserved_combo_name(name), "{name} must be reserved");
+            let err = validate_combo(&combo(name, vec![step("alpha/m")]))
+                .expect_err("a reserved name must be rejected");
+            assert!(err.contains("reserved"), "{err}");
+        }
+        assert!(!is_reserved_combo_name("coding-free"));
+    }
+
+    #[test]
+    fn a_step_list_is_validated_before_it_is_stored() {
+        assert!(validate_combo(&combo("coding", Vec::new())).is_err(), "a combo needs a member");
+        assert!(validate_combo(&combo("coding", vec![step("  ")])).is_err());
+        let heavy = ComboTarget { weight: 101.0, ..step("alpha/m") };
+        assert!(validate_combo(&combo("coding", vec![heavy])).is_err());
+        let long_label = ComboTarget { label: Some("x".repeat(121)), ..step("alpha/m") };
+        assert!(validate_combo(&combo("coding", vec![long_label])).is_err());
+        let mut too_many = Vec::new();
+        for _ in 0..MAX_COMBO_TARGETS + 1 {
+            too_many.push(step("alpha/m"));
+        }
+        assert!(validate_combo(&combo("coding", too_many)).is_err());
+        assert!(validate_combo(&combo("coding", vec![step("alpha/m")])).is_ok());
+    }
+
+    /// The legacy `providers` mirror follows the step order, so config readers
+    /// and older clients keep seeing the chain the operator built.
+    #[test]
+    fn storing_steps_rewrites_the_legacy_provider_mirror() {
+        let mut saved = combo(
+            "  coding  ",
+            vec![
+                ComboTarget { label: Some(" first ".into()), ..step("alpha/m") },
+                ComboTarget { enabled: false, ..step("beta/m") },
+                step("gamma/m"),
+            ],
+        );
+        saved.normalize();
+        assert_eq!(saved.name, "coding");
+        assert_eq!(saved.providers, vec!["alpha/m", "gamma/m"]);
+        assert_eq!(saved.targets[0].label.as_deref(), Some("first"));
+        assert_eq!(saved.member_specs(), vec!["alpha/m", "gamma/m"]);
+        assert!(saved.target_for("gamma/m").is_some());
     }
 }

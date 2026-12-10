@@ -2400,3 +2400,32 @@ Nothing to do, checked rather than assumed: tree clean at `fbce3ab`, `git status
   `combos_admin.rs:23`/`:63`); its `member_specs()` (`:82`) still has **zero callers**, so
   `targets` is shape without behaviour.
 
+## Tick 66 (2026-12-10 13:40Z) — the routing wave has a live collision; anchors re-measured
+
+- **Uncommitted `src/` work that is not this driver's.** At `edad3ac`, `git status` shows
+  `src/router/combo.rs` (+126/−5), `src/core/chat_core.rs` (+24), `src/server/models.rs` (+1) —
+  the live `hermes` session the recovery snapshot names is mid-implementation of v3.8.55 per-target
+  metadata: `Candidate { label, hidden, quota_only }` stamped from `ComboTarget` in `expand_specs`,
+  held back at `chat_core.rs:832`, protected-stop at `:1190`. Left untouched and uncommitted.
+- **Static verification of that WIP (no cargo).** `ComboTarget` (`combos_admin.rs:23`) carries
+  `target`, `weight: f64`, `label`, `hidden`, `fallback_only_on_quota_exhaustion`, `enabled`; all 8
+  `Candidate` literals in `combo.rs` set the three new fields; new assertions at `:1927`/`:1944`.
+  The likely CI failure mode (`E0063` on a missed literal) is not present. `hidden` is still
+  declared-but-not-filtered: the only exclusion is the pre-existing
+  `cands.retain(!state.model_is_hidden(..))` at `:455`, so the new `hidden` flag has no dispatch
+  consumer yet — shape, not behaviour, same as `member_specs()`.
+- **Anchor audit of `wave-routing/TASK.md`.** Correct at HEAD: `provider_cost` `combo.rs:213`,
+  `candidates_for_combo` `:365`, exclusion `:455`, test `combo_skips_hidden_fallback_models`
+  `:1523`, `clamp_output_tokens` body `chat_core.rs:1788` with the call at `:2873` (the brief's
+  `:2851` is the `ceiling` array directly above it). The WIP shifts +9 in `combo.rs` (365→374) and
+  +21 in `chat_core.rs`.
+- **Brief amended, not rewritten** (19.3 KB → 21.7 KB): new *Dispatch precondition* section — do
+  not dispatch until the sibling WIP is committed or stashed (both deliverables edit
+  `combo.rs`/`combos_admin.rs`); locate symbols by `grep -n`; put the schedule filter inside
+  `expand_specs`' existing `targets.iter().find(..)` block (`combo.rs:566`) instead of a second
+  scan in `candidates_for_combo`.
+- **Dispatch still impossible:** `/run/user/1000/or-agent.sock` absent at 13:40Z, no `or3-*`
+  container. Three briefs wait for owner review: `wave-sqlite` 40.7 KB (over the 40 KB ceiling —
+  trim before dispatch), `wave-xlate` 12.3 KB, `wave-routing` 21.7 KB.
+- Docs-only commit. No `src/` write, no cargo, no push (HOLD).
+

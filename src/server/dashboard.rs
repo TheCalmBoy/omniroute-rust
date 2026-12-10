@@ -1541,11 +1541,8 @@ pub async fn combos_upsert(
         Ok(c) => c,
         Err(e) => return crate::errors::ApiError::new(400, format!("invalid combo: {e}")).into(),
     };
-    if combo.name.trim().is_empty() {
-        return crate::errors::ApiError::new(400, "missing required field: name").into();
-    }
-    if combo.providers.is_empty() && combo.models.is_empty() {
-        return crate::errors::ApiError::new(400, "a combo needs at least one provider or model").into();
+    if let Err(message) = crate::server::combos_admin::validate_combo(&combo) {
+        return crate::errors::ApiError::new(400, message).into();
     }
     combo.name = combo.name.trim().to_string();
     let saved = state.combos.upsert(combo);

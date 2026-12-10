@@ -795,6 +795,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let mut lanes: Vec<(String, ApiError)> = Vec::new();
     // Human-readable reasons for candidates that were never dispatched.
     let mut skipped: Vec<String> = Vec::new();
+    // Set once any candidate has failed with a quota / rate-limit exhaustion:
+    // `fallbackOnlyOnQuotaExhaustion` targets stay parked until then.
+    let mut quota_seen = false;
     // Candidates declined only because of a soft gate (provider cooldown /
     // open breaker / rate queue). They stay eligible for the half-open probe
     // pass below, so a transient breaker can no longer hard-fail a combo.
@@ -822,6 +825,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             extra_attempts = 0;
             if attempts >= MAX_GLOBAL_ATTEMPTS || Instant::now() >= deadline {
                 break 'passes;
+            }
+            // `fallbackOnlyOnQuotaExhaustion` (steps.ts@v3.8.55): a protected
+            // target is a reserve, tried only after a sibling ran the quota
+            // out. Half-open probes are not a normal pass, so they skip it too.
+            if cand.quota_only && !quota_seen {
+                skipped.push(format!(
+                    "{}/{} (quota-only fallback held)",
+                    cand.provider, cand.model
+                ));
+                continue;
             }
             let Some(entry) = state.registry.get(&cand.provider) else {
                 last_err = Some(ApiError::new(
@@ -1173,8 +1186,19 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             "candidate failed; falling back"
                         );
                     }
+                    quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
+                    let protected = cand.quota_only;
                     lanes.push((cand.provider.clone(), err.clone()));
                     last_err = Some(err);
+                    // A spent reserve is the end of the chain, not a reason to
+                    // spend the next one (protectedPriorityStopStatus.ts@v3.8.55).
+                    if protected {
+                        tracing::warn!(
+                            provider = %cand.provider, model = %cand.model,
+                            "protected quota-only target failed; stopping the combo"
+                        );
+                        break 'passes;
+                    }
                 }
             }
         }

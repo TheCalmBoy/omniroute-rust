@@ -5,6 +5,7 @@
 //! The strategy decides the candidate ordering; MAX_COMBO_DEPTH bounds how
 //! deep a chain may recurse; MAX_GLOBAL_ATTEMPTS bounds total upstream tries.
 
+use crate::server::combos_admin::ComboTarget;
 use crate::state::AppState;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -100,6 +101,14 @@ pub struct Candidate {
     /// so the enclosing combo's strategy must not rotate/shuffle it — but only
     /// this step is locked, never the whole combo (see `order_candidates`).
     pub order_locked: bool,
+    /// Display label carried by the dashboard step (`label`, steps.ts@v3.8.55).
+    pub label: Option<String>,
+    /// Hidden combo member: dispatched when the chain reaches it, never
+    /// advertised through /v1/models.
+    pub hidden: bool,
+    /// `fallbackOnlyOnQuotaExhaustion` (steps.ts@v3.8.55): a protected target
+    /// that is only tried once an earlier candidate ran out of quota.
+    pub quota_only: bool,
 }
 
 /// Shared round-robin cursor across combos.
@@ -368,6 +377,7 @@ fn candidates_for_combo(
     strategy: Option<&str>,
     providers: &[String],
     models: &[String],
+    targets: &[ComboTarget],
     model_str: &str,
     parsed: &crate::model::ParsedModel,
     fit: Option<RequestFit>,
@@ -443,6 +453,7 @@ fn candidates_for_combo(
     let mut cands = expand_specs(
         state,
         providers,
+        targets,
         &member_model,
         0,
         &mut chain,
@@ -493,6 +504,9 @@ fn free_combo_reference(state: &AppState, name: &str) -> bool {
 /// One combo definition, as the resolver sees it.
 struct ComboRef {
     providers: Vec<String>,
+    /// The nested combo's own step metadata, so a nested expansion keeps its
+    /// weights, labels and quota-only gates.
+    targets: Vec<ComboTarget>,
 }
 
 /// Look up a combo by name: dashboard-managed (enabled) first, then the
@@ -504,6 +518,7 @@ fn combo_reference(state: &AppState, name: &str) -> Option<ComboRef> {
         if combo.name == bare {
             return Some(ComboRef {
                 providers: combo.providers,
+                targets: combo.targets,
             });
         }
     }
@@ -511,6 +526,7 @@ fn combo_reference(state: &AppState, name: &str) -> Option<ComboRef> {
         if combo.name == bare {
             return Some(ComboRef {
                 providers: combo.providers.clone(),
+                targets: Vec::new(),
             });
         }
     }
@@ -531,6 +547,7 @@ fn combo_reference(state: &AppState, name: &str) -> Option<ComboRef> {
 fn expand_specs(
     state: &AppState,
     specs: &[String],
+    targets: &[ComboTarget],
     member_model: &str,
     depth: usize,
     chain: &mut Vec<String>,
@@ -548,6 +565,14 @@ fn expand_specs(
         // A registered provider always wins: `openai-compatible-*` ids can look
         // like anything, and a leaf target must never be reinterpreted.
         let is_provider = state.registry.contains(&provider);
+        // Per-target metadata from the dashboard step (steps.ts@v3.8.55). A
+        // non-zero `weight` on the step wins over the `=n` suffix in the spec,
+        // because the dashboard writes both and the structured field is newer.
+        let meta = targets.iter().find(|t| t.target == spec_name);
+        let weight = match meta {
+            Some(t) if t.weight > 0.0 => t.weight,
+            _ => weight,
+        };
 
         if !is_provider && AUTO_COMBO_NAMES.contains(&spec_name) {
             if depth >= MAX_COMBO_DEPTH {
@@ -562,6 +587,13 @@ fn expand_specs(
                 candidate.weight *= weight;
                 candidate.combo = Some(combo_name.to_string());
                 candidate.order_locked = roster_locked;
+                if let Some(meta) = meta {
+                    candidate.hidden |= meta.hidden;
+                    candidate.quota_only |= meta.fallback_only_on_quota_exhaustion;
+                    if candidate.label.is_none() {
+                        candidate.label = meta.label.clone();
+                    }
+                }
                 out.push(candidate);
             }
             continue;
@@ -581,6 +613,7 @@ fn expand_specs(
                 for mut candidate in expand_specs(
                     state,
                     &nested.providers,
+                    &nested.targets,
                     member_model,
                     depth + 1,
                     chain,
@@ -588,6 +621,13 @@ fn expand_specs(
                     fit,
                 ) {
                     candidate.weight *= weight;
+                    if let Some(meta) = meta {
+                        candidate.hidden |= meta.hidden;
+                        candidate.quota_only |= meta.fallback_only_on_quota_exhaustion;
+                        if candidate.label.is_none() {
+                            candidate.label = meta.label.clone();
+                        }
+                    }
                     out.push(candidate);
                 }
                 chain.pop();
@@ -602,6 +642,9 @@ fn expand_specs(
             position: out.len(),
             weight,
             order_locked: false,
+            label: meta.and_then(|t| t.label.clone()),
+            hidden: meta.is_some_and(|t| t.hidden),
+            quota_only: meta.is_some_and(|t| t.fallback_only_on_quota_exhaustion),
         });
     }
     out
@@ -674,6 +717,9 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
                 position: out.len(),
                 weight: 1.0,
                 order_locked: false,
+                label: None,
+                hidden: false,
+                quota_only: false,
             });
         }
         out
@@ -765,6 +811,9 @@ pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
                 position: candidates.len(),
                 weight: 1.0,
                 order_locked: false,
+                label: None,
+                hidden: false,
+                quota_only: false,
             });
             if candidates.len() >= AUTO_FREE_MAX_CANDIDATES {
                 return candidates;
@@ -844,6 +893,7 @@ pub fn resolve_candidates_with(
                 c.strategy.as_deref(),
                 &c.providers,
                 &c.models,
+                c.targets.as_slice(),
             )
         })
         .chain(state.config.combos.iter().map(|c| {
@@ -852,6 +902,7 @@ pub fn resolve_candidates_with(
                 c.strategy.as_deref(),
                 &c.providers,
                 &c.models,
+                &[] as &[ComboTarget],
             )
         }));
     // Only a combo with at least one provider step can claim the request's
@@ -862,11 +913,11 @@ pub fn resolve_candidates_with(
     // stay in `rest`: they can neither veto the request nor outrank a healthy
     // mirror there.
     let (named, rest): (Vec<_>, Vec<_>) =
-        ordered.partition(|(name, _, providers, _)| is_named(name) && !providers.is_empty());
+        ordered.partition(|(name, _, providers, _, _)| is_named(name) && !providers.is_empty());
     if !named.is_empty() {
-        for (name, strategy, providers, models) in &named {
+        for (name, strategy, providers, models, targets) in &named {
             if let Some(cands) = candidates_for_combo(
-                state, name, *strategy, *providers, *models, model_str, &parsed, fit,
+                state, name, *strategy, *providers, *models, targets, model_str, &parsed, fit,
             ) {
                 return cands;
             }
@@ -881,9 +932,9 @@ pub fn resolve_candidates_with(
         );
         return Vec::new();
     }
-    for (name, strategy, providers, models) in rest {
+    for (name, strategy, providers, models, targets) in rest {
         if let Some(cands) = candidates_for_combo(
-            state, name, strategy, providers, models, model_str, &parsed, fit,
+            state, name, strategy, providers, models, targets, model_str, &parsed, fit,
         ) {
             return cands;
         }
@@ -900,6 +951,9 @@ pub fn resolve_candidates_with(
             position: 0,
             weight: 1.0,
             order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
         });
         // fallback chain: other keyed providers with the same wire format
         //
@@ -930,6 +984,9 @@ pub fn resolve_candidates_with(
                     position: out.len(),
                     weight: 1.0,
                     order_locked: false,
+                    label: None,
+                    hidden: false,
+                    quota_only: false,
                 });
             }
         }
@@ -950,6 +1007,9 @@ pub fn resolve_candidates_with(
                 position: out.len(),
                 weight: 1.0,
                 order_locked: false,
+                label: None,
+                hidden: false,
+                quota_only: false,
             });
         }
     }
@@ -968,6 +1028,9 @@ mod load_order_tests {
             position: 0,
             weight: 1.0,
             order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
         }
     }
 
@@ -1762,6 +1825,9 @@ mod preview_guard_tests {
             position: 0,
             weight: 1.0,
             order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
         }
     }
 
@@ -1820,5 +1886,61 @@ mod preview_guard_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod target_metadata_tests {
+    use super::*;
+
+    fn target(t: &str) -> ComboTarget {
+        ComboTarget {
+            target: t.to_string(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// steps.ts@v3.8.55 — the dashboard step now carries weight, label and the
+    /// quota-only gate, and all three survive expansion into candidates.
+    #[test]
+    fn a_dashboard_step_carries_its_metadata_into_candidates() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let specs = vec!["alpha/m".to_string(), "beta/m=2".to_string()];
+        let targets = vec![
+            ComboTarget {
+                weight: 5.0,
+                label: Some("backup".into()),
+                hidden: true,
+                fallback_only_on_quota_exhaustion: true,
+                ..target("alpha/m")
+            },
+            // No weight on the step: the `=2` suffix still decides.
+            target("beta/m"),
+        ];
+        let mut chain = vec!["c".to_string()];
+        let out = expand_specs(&state, &specs, &targets, "m", 0, &mut chain, "c", None);
+
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].weight, 5.0);
+        assert_eq!(out[0].label.as_deref(), Some("backup"));
+        assert!(out[0].hidden && out[0].quota_only);
+        assert_eq!(out[1].weight, 2.0);
+        assert!(!out[1].hidden && !out[1].quota_only);
+        assert!(out[1].label.is_none());
+    }
+
+    /// Without structured targets every existing combo keeps its spec-only shape.
+    #[test]
+    fn a_legacy_spec_only_combo_carries_no_metadata() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let specs = vec!["alpha/m=3".to_string()];
+        let mut chain = vec!["c".to_string()];
+        let out = expand_specs(&state, &specs, &[], "m", 0, &mut chain, "c", None);
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].weight, 3.0);
+        assert!(out[0].label.is_none());
+        assert!(!out[0].hidden && !out[0].quota_only);
     }
 }

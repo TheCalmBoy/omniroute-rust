@@ -1338,3 +1338,30 @@ per-experiment cargo target dirs under `~/.hermes/cache/targets/` (Dec 5–7, un
 `plain-content`, `force-response`, `dashboard-boot`. Pure derived artifacts — no source, no
 binary the live service uses (`:20128` is `/usr/bin/node`, v16.4.6, untouched). `/home` now
 **95%, 7.2G free**. `~/.hermes/cache/targets/autopilot` (3.8G, 3 days idle) left in place.
+
+## Tick 66 (2026-12-10 13:40Z) — routing brief gated on a live sibling WIP
+
+`catchup/wave-routing/TASK.md` was written for a clean tree, but the tree is not clean: a live
+`hermes` session holds uncommitted `src/` work at `edad3ac` — `combo.rs` (+126/−5),
+`chat_core.rs` (+24), `models.rs` (+1) — implementing v3.8.55 per-target metadata
+(`Candidate { label, hidden, quota_only }` from `ComboTarget`, hold-back at `chat_core.rs:832`,
+protected-stop at `:1190`). Both wave deliverables edit `combo.rs` and `combos_admin.rs`, so the
+brief now opens with a **Dispatch precondition**: wait for that work to be committed or stashed.
+
+Static read of the WIP, no cargo: `ComboTarget` (`combos_admin.rs:23`) has `target`,
+`weight: f64`, `label`, `hidden`, `fallback_only_on_quota_exhaustion`, `enabled`; all 8 `Candidate`
+literals in `combo.rs` set the new fields; assertions at `:1927`/`:1944`. `E0063` risk absent.
+`hidden` is declared but has no dispatch consumer — only the pre-existing
+`cands.retain(!state.model_is_hidden(..))` at `:455` filters anything, so the new flag is shape
+without behaviour, exactly like `member_specs()`.
+
+Anchor audit: `provider_cost` `combo.rs:213`, `candidates_for_combo` `:365`, exclusion `:455`,
+`combo_skips_hidden_fallback_models` `:1523`, `clamp_output_tokens` `chat_core.rs:1788` (call at
+`:2873`; the brief's `:2851` is the `ceiling` array above it) — all correct at HEAD. The WIP shifts
+`combo.rs` +9 and `chat_core.rs` +21, so the brief now tells the worker to locate by `grep -n` and
+to hang the schedule filter on `expand_specs`' existing `targets.iter().find(..)` (`:566`) rather
+than scanning `targets` a second time in `candidates_for_combo`.
+
+No dispatch: `/run/user/1000/or-agent.sock` still absent at 13:40Z, no `or3-*` container. Three
+briefs wait on the owner — `wave-sqlite` (40.7 KB, over the 40 KB ceiling), `wave-xlate` (12.3 KB),
+`wave-routing` (21.7 KB). No `src/` write, no cargo, no push.
