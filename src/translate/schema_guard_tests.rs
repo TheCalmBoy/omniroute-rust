@@ -8,8 +8,11 @@
 
 use super::schema_guard::{
     coerce_schema_numeric_fields, coerce_tool_schemas,
-    normalize_claude_request_tool_schemas_in_place, normalize_claude_tool_input_schema,
-    normalize_request_tool_schemas, sanitize_tool_description,
+    inject_empty_reasoning_content_for_tool_calls, inject_optional_enum_omission_for_tools,
+    inject_optional_enum_omission_sentinel, inject_optional_string_omission_for_tools,
+    inject_optional_string_omission_sentinel, normalize_claude_request_tool_schemas_in_place,
+    normalize_claude_tool_input_schema, normalize_request_for_wire_in_place,
+    normalize_request_tool_schemas, sanitize_tool_description, sanitize_tool_id,
 };
 use serde_json::{json, Value};
 
@@ -415,4 +418,267 @@ fn claude_wire_in_is_scoped_to_tools() {
 
     let mut empty = json!({"model": "m", "messages": []});
     assert!(!normalize_claude_request_tool_schemas_in_place(&mut empty));
+}
+
+// ── Optional-field omission sentinels (#7023) ────────────────────────────
+//
+// Upstream `schemaCoercion.ts:449-520`, fixtures for
+// `tests/unit/schema-coercion.test.ts` at EDGE `e5853e43`.
+
+/// `enum_omission_sentinel_added_to_optional_enum_property` — an optional,
+/// default-less enum property gains `null`, a nullable type and the note;
+/// a required one and a defaulted one are untouched.
+#[test]
+fn enum_omission_sentinel_added_to_optional_enum_property() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "isolation": {"type": "string", "enum": ["local", "remote"], "description": "Where"},
+            "mode": {"type": "string", "enum": ["a", "b"]},
+            "level": {"type": "string", "enum": ["x"], "default": "x"}
+        },
+        "required": ["mode"]
+    });
+    let out = inject_optional_enum_omission_sentinel(&schema);
+    assert_eq!(
+        out["properties"]["isolation"]["enum"],
+        json!(["local", "remote", null])
+    );
+    assert_eq!(
+        out["properties"]["isolation"]["type"],
+        json!(["string", "null"])
+    );
+    assert_eq!(
+        out["properties"]["isolation"]["description"],
+        json!("Where (null = omit this parameter)")
+    );
+    // Required ⇒ no sentinel.
+    assert_eq!(out["properties"]["mode"], schema["properties"]["mode"]);
+    // Declared default ⇒ no sentinel (the model can omit via the default).
+    assert_eq!(out["properties"]["level"], schema["properties"]["level"]);
+
+    // Idempotent: the note is never appended twice and `null` never repeats.
+    let twice = inject_optional_enum_omission_sentinel(&out);
+    assert_eq!(twice, out);
+}
+
+/// `enum_omission_for_tools_maps_each_tool_schema` — every flat Responses
+/// tool's `parameters` is widened; a tool without parameters is untouched.
+#[test]
+fn enum_omission_for_tools_maps_each_tool_schema() {
+    let tools = json!([
+        {
+            "type": "function",
+            "name": "agent",
+            "parameters": {
+                "type": "object",
+                "properties": {"isolation": {"type": "string", "enum": ["local", "remote"]}}
+            }
+        },
+        {
+            "type": "function",
+            "name": "plain",
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+        },
+        {"type": "web_search"}
+    ]);
+    let out = inject_optional_enum_omission_for_tools(&tools);
+    assert_eq!(
+        out[0]["parameters"]["properties"]["isolation"]["enum"],
+        json!(["local", "remote", null])
+    );
+    assert_eq!(out[1], tools[1]);
+    assert_eq!(out[2], tools[2]);
+}
+
+/// `string_omission_sentinel_added_to_optional_string_property` — plain
+/// strings widen the same way; a required string, a non-string, and an
+/// already-nullable type stay byte-identical.
+#[test]
+fn string_omission_sentinel_added_to_optional_string_property() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "sessionID": {"type": "string"},
+            "path": {"type": "string"},
+            "count": {"type": "integer"},
+            "already": {"type": ["string", "null"]}
+        },
+        "required": ["path"]
+    });
+    let out = inject_optional_string_omission_sentinel(&schema);
+    assert_eq!(
+        out["properties"]["sessionID"]["type"],
+        json!(["string", "null"])
+    );
+    assert_eq!(
+        out["properties"]["sessionID"]["description"],
+        json!("null = omit this parameter")
+    );
+    assert_eq!(out["properties"]["path"], schema["properties"]["path"]);
+    assert_eq!(out["properties"]["count"], schema["properties"]["count"]);
+    assert_eq!(
+        out["properties"]["already"],
+        schema["properties"]["already"]
+    );
+
+    let twice = inject_optional_string_omission_sentinel(&out);
+    assert_eq!(twice, out);
+}
+
+/// `string_omission_for_tools_maps_each_tool_schema` — both wire shapes:
+/// Chat Completions `function.parameters` and flat Responses `parameters`.
+#[test]
+fn string_omission_for_tools_maps_each_tool_schema() {
+    let tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "spawn",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"sessionID": {"type": "string"}}
+                }
+            }
+        },
+        {
+            "type": "function",
+            "name": "spawn_flat",
+            "parameters": {
+                "type": "object",
+                "properties": {"sessionID": {"type": "string"}}
+            }
+        }
+    ]);
+    let out = inject_optional_string_omission_for_tools(&tools);
+    assert_eq!(
+        out[0]["function"]["parameters"]["properties"]["sessionID"]["type"],
+        json!(["string", "null"])
+    );
+    assert_eq!(
+        out[1]["parameters"]["properties"]["sessionID"]["type"],
+        json!(["string", "null"])
+    );
+}
+
+/// `tool_id_replaces_illegal_chars_and_keeps_them_all` — one `_` per
+/// illegal character, legal characters preserved in order.
+#[test]
+fn tool_id_replaces_illegal_chars_and_keeps_them_all() {
+    assert_eq!(sanitize_tool_id(Some("call.1:2/x-y_z")), "call_1_2_x-y_z");
+    assert_eq!(sanitize_tool_id(Some("toolu_01ABC")), "toolu_01ABC");
+}
+
+/// `tool_id_falls_back_to_tool_uuid_when_empty` — absent or empty ids get
+/// `tool_<32 hex>`, which is legal on the Anthropic wire.
+#[test]
+fn tool_id_falls_back_to_tool_uuid_when_empty() {
+    for missing in [None, Some("")] {
+        let id = sanitize_tool_id(missing);
+        assert!(id.starts_with("tool_"), "{id}");
+        assert_eq!(id.len(), "tool_".len() + 36, "{id}");
+        assert!(
+            id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "{id}"
+        );
+    }
+}
+
+/// `empty_reasoning_content_injected_only_when_replay_is_required` —
+/// DeepSeek V4 gets the explicit `""`; a non-replay upstream does not, and
+/// the legacy `deepseek-r1` family keeps its inverse (no-replay) contract.
+#[test]
+fn empty_reasoning_content_injected_only_when_replay_is_required() {
+    let messages = json!([
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+    ]);
+
+    let deepseek = inject_empty_reasoning_content_for_tool_calls(
+        &messages,
+        "deepseek",
+        "deepseek-v4.1-flash-free",
+    );
+    assert_eq!(deepseek[1]["reasoning_content"], json!(""));
+    assert_eq!(deepseek[0], messages[0]);
+    assert_eq!(deepseek[2], messages[2]);
+
+    let openai = inject_empty_reasoning_content_for_tool_calls(&messages, "openai", "gpt-5");
+    assert_eq!(openai, messages);
+
+    let legacy_reasoner =
+        inject_empty_reasoning_content_for_tool_calls(&messages, "deepseek", "deepseek-r1");
+    assert_eq!(legacy_reasoner, messages);
+
+    // An assistant turn that already carries the key is untouched, even empty.
+    let mut present = messages.clone();
+    present[1]["reasoning_content"] = json!("thought");
+    let kept = inject_empty_reasoning_content_for_tool_calls(
+        &present,
+        "deepseek",
+        "deepseek-v4.1-flash-free",
+    );
+    assert_eq!(kept[1]["reasoning_content"], json!("thought"));
+}
+
+/// The wire pass gates each half to its upstream format: sentinels only on
+/// the Responses wire, the reasoning injection only on plain OpenAI.
+#[test]
+fn wire_pass_gates_sentinels_and_reasoning_to_their_formats() {
+    let body = json!({
+        "tools": [{
+            "type": "function",
+            "name": "agent",
+            "parameters": {
+                "type": "object",
+                "properties": {"isolation": {"type": "string", "enum": ["local"]}}
+            }
+        }],
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]}
+        ]
+    });
+
+    let mut responses = body.clone();
+    assert!(normalize_request_for_wire_in_place(
+        &mut responses,
+        true,
+        false,
+        "openai",
+        "gpt-5-codex"
+    ));
+    assert_eq!(
+        responses["tools"][0]["parameters"]["properties"]["isolation"]["enum"],
+        json!(["local", null])
+    );
+    // OpenAI Responses is a reasoning-replay upstream in its own right; at any
+    // rate the injection is OpenAI-wire only.
+    assert_eq!(responses["messages"], body["messages"]);
+
+    let mut chat = body.clone();
+    assert!(normalize_request_for_wire_in_place(
+        &mut chat,
+        false,
+        true,
+        "deepseek",
+        "deepseek-v4.1-flash-free"
+    ));
+    assert_eq!(chat["tools"], body["tools"]);
+    assert_eq!(chat["messages"][0]["reasoning_content"], json!(""));
+
+    // A Claude body changes nothing here (its wire is handled separately).
+    let mut claude = body.clone();
+    assert!(!normalize_request_for_wire_in_place(
+        &mut claude,
+        false,
+        false,
+        "anthropic",
+        "claude-sonnet-4-5"
+    ));
+    assert_eq!(claude, body);
 }

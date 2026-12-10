@@ -32,7 +32,10 @@
 //!
 //! Pure functions only. No `AppState`, no logging, no I/O.
 
+use fancy_regex::Regex;
+use once_cell::sync::Lazy;
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 /// `schemaCoercion.ts:19-25` — integer-count fields that must stay inside
 /// JavaScript's safe-integer range when a string is coerced to a number.
@@ -670,4 +673,468 @@ pub fn normalize_request_tool_schemas_in_place(body: &mut Value) -> bool {
     }
     body["tools"] = sanitized;
     true
+}
+
+// ── Optional-field omission sentinels (Responses strict mode) ──────────────
+//
+// #7023: Responses strict mode forces every optional tool property into
+// `required`, so a model that intends to omit an optional enum (or plain
+// string) property has no way to say so. Upstream widens exactly those
+// properties to accept `null` — OpenAI's documented nullable-union idiom for
+// this strict-mode limitation — and drops the key again response-side. Scope is
+// top-level `properties[key]` only: no `items` / `anyOf` / `oneOf` recursion,
+// because no caller-visible case beyond `Agent.isolation` is documented.
+
+/// `schemaCoercion.ts:366` — the sentence appended to a widened property.
+const NULL_OMISSION_NOTE: &str = "null = omit this parameter";
+
+fn schema_type_includes(type_value: Option<&Value>, wanted: &str) -> bool {
+    match type_value {
+        Some(Value::String(tag)) => tag == wanted,
+        Some(Value::Array(tags)) => tags.iter().any(|tag| tag.as_str() == Some(wanted)),
+        _ => false,
+    }
+}
+
+/// `isPlainStringType` — `"string"` or a one-element `["string"]`.
+fn is_plain_string_type(type_value: Option<&Value>) -> bool {
+    match type_value {
+        Some(Value::String(tag)) => tag == "string",
+        Some(Value::Array(tags)) => tags.len() == 1 && tags[0].as_str() == Some("string"),
+        _ => false,
+    }
+}
+
+fn schema_requires(required: Option<&Value>, key: &str) -> bool {
+    required
+        .and_then(Value::as_array)
+        .map(|keys| keys.iter().any(|k| k.as_str() == Some(key)))
+        .unwrap_or(false)
+}
+
+fn append_null_omission_marker(description: Option<&Value>) -> String {
+    match description.and_then(Value::as_str) {
+        Some(text) if !text.is_empty() => {
+            if text.contains(NULL_OMISSION_NOTE) {
+                text.to_string()
+            } else {
+                format!("{text} ({NULL_OMISSION_NOTE})")
+            }
+        }
+        _ => NULL_OMISSION_NOTE.to_string(),
+    }
+}
+
+/// `widenTypeWithNull` — `None` when there is no `type` to widen, so a
+/// property keeps its original shape instead of gaining `"type": null`.
+fn widen_type_with_null(type_value: Option<&Value>) -> Option<Value> {
+    match type_value {
+        Some(Value::String(tag)) => Some(Value::Array(vec![
+            Value::String(tag.clone()),
+            Value::String("null".into()),
+        ])),
+        Some(Value::Array(tags)) => {
+            if tags.iter().any(|tag| tag.as_str() == Some("null")) {
+                return Some(Value::Array(tags.clone()));
+            }
+            let mut next = tags.clone();
+            next.push(Value::String("null".into()));
+            Some(Value::Array(next))
+        }
+        _ => None,
+    }
+}
+
+/// `shouldInjectNullOmission` — optional, default-less, enum-valued.
+fn should_inject_null_omission(key: &str, prop: &Value, required: Option<&Value>) -> bool {
+    let Some(map) = prop.as_object() else {
+        return false;
+    };
+    map.get("enum").map(Value::is_array).unwrap_or(false)
+        && !schema_requires(required, key)
+        && !map.contains_key("default")
+}
+
+/// `shouldInjectStringNullOmission` — optional, default-less, plain string,
+/// and not an enum (enums belong to the helper above).
+fn should_inject_string_null_omission(key: &str, prop: &Value, required: Option<&Value>) -> bool {
+    let Some(map) = prop.as_object() else {
+        return false;
+    };
+    !map.get("enum").map(Value::is_array).unwrap_or(false)
+        && is_plain_string_type(map.get("type"))
+        && !schema_type_includes(map.get("type"), "null")
+        && !schema_requires(required, key)
+        && !map.contains_key("default")
+}
+
+fn widen_property_for_null_omission(prop: &Map<String, Value>) -> Value {
+    let mut widened = prop.clone();
+    if let Some(Value::Array(values)) = prop.get("enum") {
+        let mut next = values.clone();
+        if !next.iter().any(Value::is_null) {
+            next.push(Value::Null);
+        }
+        widened.insert("enum".into(), Value::Array(next));
+    }
+    if let Some(type_value) = widen_type_with_null(prop.get("type")) {
+        widened.insert("type".into(), type_value);
+    }
+    widened.insert(
+        "description".into(),
+        Value::String(append_null_omission_marker(prop.get("description"))),
+    );
+    Value::Object(widened)
+}
+
+fn widen_string_property_for_null_omission(prop: &Map<String, Value>) -> Value {
+    let mut widened = prop.clone();
+    if let Some(type_value) = widen_type_with_null(prop.get("type")) {
+        widened.insert("type".into(), type_value);
+    }
+    widened.insert(
+        "description".into(),
+        Value::String(append_null_omission_marker(prop.get("description"))),
+    );
+    Value::Object(widened)
+}
+
+/// `injectOptionalEnumOmissionSentinel` — widen the optional, default-less,
+/// enum-valued properties of one schema.
+pub fn inject_optional_enum_omission_sentinel(schema: &Value) -> Value {
+    let Some(map) = schema.as_object() else {
+        return schema.clone();
+    };
+    let Some(Value::Object(properties)) = map.get("properties") else {
+        return schema.clone();
+    };
+    let required = map.get("required");
+    let mut next = properties.clone();
+    let mut changed = false;
+    for (key, prop) in properties {
+        if !should_inject_null_omission(key, prop, required) {
+            continue;
+        }
+        let Some(prop_map) = prop.as_object() else {
+            continue;
+        };
+        next.insert(key.clone(), widen_property_for_null_omission(prop_map));
+        changed = true;
+    }
+    if !changed {
+        return schema.clone();
+    }
+    let mut out = map.clone();
+    out.insert("properties".into(), Value::Object(next));
+    Value::Object(out)
+}
+
+/// `injectOptionalEnumOmissionForTools` — the flat Responses tool shape only
+/// (`parameters` on the tool itself), matching upstream.
+pub fn inject_optional_enum_omission_for_tools(tools: &Value) -> Value {
+    let Some(entries) = tools.as_array() else {
+        return tools.clone();
+    };
+    let mut changed = false;
+    let next: Vec<Value> = entries
+        .iter()
+        .map(|tool| {
+            let Some(map) = tool.as_object() else {
+                return tool.clone();
+            };
+            let is_flat = map.contains_key("parameters")
+                && !map.get("function").map(Value::is_object).unwrap_or(false);
+            if !is_flat {
+                return tool.clone();
+            }
+            let Some(parameters) = map.get("parameters") else {
+                return tool.clone();
+            };
+            let widened = inject_optional_enum_omission_sentinel(parameters);
+            if widened == *parameters {
+                return tool.clone();
+            }
+            let mut out = map.clone();
+            out.insert("parameters".into(), widened);
+            changed = true;
+            Value::Object(out)
+        })
+        .collect();
+    if !changed {
+        return tools.clone();
+    }
+    Value::Array(next)
+}
+
+/// `injectOptionalStringOmissionSentinel` — same treatment for optional,
+/// default-less plain string properties (no enum to widen).
+pub fn inject_optional_string_omission_sentinel(schema: &Value) -> Value {
+    let Some(map) = schema.as_object() else {
+        return schema.clone();
+    };
+    let Some(Value::Object(properties)) = map.get("properties") else {
+        return schema.clone();
+    };
+    let required = map.get("required");
+    let mut next = properties.clone();
+    let mut changed = false;
+    for (key, prop) in properties {
+        if !should_inject_string_null_omission(key, prop, required) {
+            continue;
+        }
+        let Some(prop_map) = prop.as_object() else {
+            continue;
+        };
+        next.insert(
+            key.clone(),
+            widen_string_property_for_null_omission(prop_map),
+        );
+        changed = true;
+    }
+    if !changed {
+        return schema.clone();
+    }
+    let mut out = map.clone();
+    out.insert("properties".into(), Value::Object(next));
+    Value::Object(out)
+}
+
+/// `injectOptionalStringOmissionForTools` — both wire shapes: Chat
+/// Completions `function.parameters` and the flat Responses `parameters`.
+pub fn inject_optional_string_omission_for_tools(tools: &Value) -> Value {
+    let Some(entries) = tools.as_array() else {
+        return tools.clone();
+    };
+    let mut changed = false;
+    let next: Vec<Value> = entries
+        .iter()
+        .map(|tool| {
+            let Some(map) = tool.as_object() else {
+                return tool.clone();
+            };
+            let mut out = map.clone();
+            if let Some(Value::Object(function)) = map.get("function") {
+                if let Some(parameters) = function.get("parameters") {
+                    let widened = inject_optional_string_omission_sentinel(parameters);
+                    if widened != *parameters {
+                        let mut function = function.clone();
+                        function.insert("parameters".into(), widened);
+                        out.insert("function".into(), Value::Object(function));
+                        changed = true;
+                    }
+                }
+                return Value::Object(out);
+            }
+            if let Some(parameters) = map.get("parameters") {
+                let widened = inject_optional_string_omission_sentinel(parameters);
+                if widened != *parameters {
+                    out.insert("parameters".into(), widened);
+                    changed = true;
+                }
+            }
+            Value::Object(out)
+        })
+        .collect();
+    if !changed {
+        return tools.clone();
+    }
+    Value::Array(next)
+}
+
+/// `sanitizeToolDescriptions` — the fork's per-tool sanitizer, mapped.
+pub fn sanitize_tool_descriptions(tools: &Value) -> Value {
+    let Some(entries) = tools.as_array() else {
+        return tools.clone();
+    };
+    Value::Array(entries.iter().map(sanitize_tool_description).collect())
+}
+
+/// `sanitizeToolId` — Anthropic accepts `[a-zA-Z0-9_-]` in `tool_use.id` only.
+///
+/// Every other character becomes `_` (one for one, so ids stay distinguishable),
+/// and an absent or empty id gets the `tool_<uuid>` fallback upstream uses.
+pub fn sanitize_tool_id(id: Option<&str>) -> String {
+    let sanitized: String = id
+        .unwrap_or("")
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        return format!("tool_{}", Uuid::new_v4().to_string().replace('-', "_"));
+    }
+    sanitized
+}
+
+// ── Reasoning replay (DeepSeek/Kimi tool-history contract) ────────────────
+
+/// `reasoningCache.ts:32-53` — providers whose upstream rejects a replayed
+/// tool-call turn that carries no `reasoning_content`.
+const REASONING_REPLAY_PROVIDERS: [&str; 12] = [
+    "deepseek",
+    "opencode-go",
+    "siliconflow",
+    "nebius",
+    "deepinfra",
+    "sambanova",
+    "fireworks",
+    "together",
+    "kimi-coding",
+    "kimi-coding-apikey",
+    "xiaomi-mimo",
+    "command-code",
+];
+
+fn reasoning_regex(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("static reasoning-replay pattern compiles")
+}
+
+/// `reasoningCache.ts:72-74` — the explicit contracts.
+static K3_REPLAY: Lazy<Regex> = Lazy::new(|| reasoning_regex(r"(?i)(?:^|/)(?:kimi-)?k3(?:$|[.-])"));
+static NATIVE_K27_REPLAY: Lazy<Regex> =
+    Lazy::new(|| reasoning_regex(r"(?i)(?:^|/)kimi-k2\.7-code(?:$|-)"));
+static DEEPSEEK_LEGACY_INVERSE: Lazy<Regex> =
+    Lazy::new(|| reasoning_regex(r"(?i)deepseek-reasoner|deepseek-r1"));
+static DEEPSEEK_V4_REPLAY: Lazy<Regex> =
+    Lazy::new(|| reasoning_regex(r"(?i)deepseek[-/]v4(?:[-.]\d+)?[-.](?:flash|pro)"));
+
+/// `reasoningCache.ts:55-70` — model aliases that carry the same contract.
+static REASONING_REPLAY_MODELS: Lazy<Vec<Regex>> = Lazy::new(|| {
+    [
+        r"(?i)deepseek-chat",
+        r"(?i)zen/deepseek-v4",
+        r"(?i)kimi[-/]k\d",
+        r"(?i)qwq",
+        r"(?i)qwen.*think",
+        r"(?i)glm.*think",
+        r"(?i)^mimo[-.]?v\d",
+    ]
+    .iter()
+    .map(|pattern| reasoning_regex(pattern))
+    .collect()
+});
+
+/// `requiresReasoningReplay` with `thinkingEnabled: true`.
+///
+/// `allow_legacy_fallback: false` is upstream's `requiresExplicitReasoningReplay`
+/// (the gate for injecting an empty `reasoning_content`): only the explicit
+/// provider/model contracts count, never the alias table.
+fn requires_reasoning_replay(provider: &str, model: &str, allow_legacy_fallback: bool) -> bool {
+    let provider = provider.trim().to_ascii_lowercase();
+    let model = model.trim();
+    let matched = |re: &Regex| re.is_match(model).unwrap_or(false);
+
+    if matched(&K3_REPLAY) {
+        return true;
+    }
+    if (provider == "moonshot" || provider == "kimi") && matched(&NATIVE_K27_REPLAY) {
+        return true;
+    }
+    // The DeepSeek legacy reasoner family has the inverse contract.
+    if matched(&DEEPSEEK_LEGACY_INVERSE) {
+        return false;
+    }
+    if matched(&DEEPSEEK_V4_REPLAY) {
+        return true;
+    }
+    if !allow_legacy_fallback {
+        return false;
+    }
+    if REASONING_REPLAY_PROVIDERS.contains(&provider.as_str()) {
+        return true;
+    }
+    REASONING_REPLAY_MODELS
+        .iter()
+        .any(|re| re.is_match(model).unwrap_or(false))
+}
+
+/// `injectEmptyReasoningContentForToolCalls` — an assistant turn that replays
+/// tool calls with no `reasoning_content` key at all is a 400 on those
+/// upstreams; an explicit empty string satisfies the contract.
+pub fn inject_empty_reasoning_content_for_tool_calls(
+    messages: &Value,
+    provider: &str,
+    model: &str,
+) -> Value {
+    if !requires_reasoning_replay(provider, model, true) {
+        return messages.clone();
+    }
+    let Some(entries) = messages.as_array() else {
+        return messages.clone();
+    };
+    let mut changed = false;
+    let next: Vec<Value> = entries
+        .iter()
+        .map(|message| {
+            let Some(map) = message.as_object() else {
+                return message.clone();
+            };
+            if map.get("role").and_then(Value::as_str) != Some("assistant") {
+                return message.clone();
+            }
+            let Some(calls) = map.get("tool_calls").and_then(Value::as_array) else {
+                return message.clone();
+            };
+            if calls.is_empty() || map.contains_key("reasoning_content") {
+                return message.clone();
+            }
+            let mut out = map.clone();
+            out.insert("reasoning_content".into(), Value::String(String::new()));
+            changed = true;
+            Value::Object(out)
+        })
+        .collect();
+    if !changed {
+        return messages.clone();
+    }
+    Value::Array(next)
+}
+
+/// Format-aware pre-serialisation pass — `translator/index.ts:824-843`.
+///
+/// Upstream fixes the order and the gates: string sentinels run **before**
+/// `coerceToolSchemas`, enum sentinels **after** `sanitizeToolDescriptions`,
+/// and both only when the target is the Responses wire; the empty-reasoning
+/// injection runs only for a plain OpenAI target (the injector itself gates
+/// on the legacy-inclusive replay contract, so a `deepseek-r1` upstream is
+/// left alone). Coercion + description sanitising stay unconditional (every
+/// provider, as before).
+pub fn normalize_request_for_wire_in_place(
+    body: &mut Value,
+    responses_wire: bool,
+    openai_wire: bool,
+    provider: &str,
+    model: &str,
+) -> bool {
+    let mut changed = false;
+    if let Some(tools) = body.get("tools").cloned() {
+        let mut next = tools.clone();
+        if responses_wire {
+            next = inject_optional_string_omission_for_tools(&next);
+        }
+        next = coerce_tool_schemas(&next);
+        next = sanitize_tool_descriptions(&next);
+        if responses_wire {
+            next = inject_optional_enum_omission_for_tools(&next);
+        }
+        if next != tools {
+            body["tools"] = next;
+            changed = true;
+        }
+    }
+    if openai_wire {
+        if let Some(messages) = body.get("messages").cloned() {
+            let next = inject_empty_reasoning_content_for_tool_calls(&messages, provider, model);
+            if next != messages {
+                body["messages"] = next;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
