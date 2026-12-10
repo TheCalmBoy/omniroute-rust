@@ -1365,3 +1365,18 @@ than scanning `targets` a second time in `candidates_for_combo`.
 No dispatch: `/run/user/1000/or-agent.sock` still absent at 13:40Z, no `or3-*` container. Three
 briefs wait on the owner — `wave-sqlite` (40.7 KB, over the 40 KB ceiling), `wave-xlate` (12.3 KB),
 `wave-routing` (21.7 KB). No `src/` write, no cargo, no push.
+
+### Tick 66 addendum — the sibling WIP landed as `ede6e44`, and my docs rode along
+
+While this tick was staging, a sibling session committed `ede6e44` (`catchup(combos): per-target
+weight, label, hidden and quota-only steps plus reserved names`): `combo.rs` +132,
+`combos_admin.rs` +152, `chat_core.rs` +24, `dashboard.rs` +7, `models.rs` +1,
+`tests/router_algo_probe.rs` +6 — and
+the three doc files staged here. Amending a commit another session may have pushed is worse than the
+provenance being untidy, so it stands and is recorded.
+
+That commit is why the wave is dispatchable again and why the brief's numbers were wrong: anchors at
+`ede6e44` are `provider_cost` `combo.rs:222`, `candidates_for_combo` `:374`, hidden exclusion
+`:466`, metadata lookup `:571`, `combo_skips_hidden_fallback_models` `:1586`, and the
+`clamp_output_tokens` call at `chat_core.rs:2882`. `candidate.hidden` still has no reader, so
+hidden-member pruning is shape only — the one thing in that commit that looks finished and is not.

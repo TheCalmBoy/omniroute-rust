@@ -319,34 +319,36 @@ new crate, say which rule and what you did instead — do not silently drop it.
 
 ---
 
-## Dispatch precondition — added tick 66 (2026-12-10), re-verified against `edad3ac`
+## Dispatch precondition — tick 66 (2026-12-10), checked against `ede6e44`
 
-**Do not dispatch this wave while the per-target-metadata work below is uncommitted.** A live
-sibling session is editing this worktree right now: `src/router/combo.rs` (+126/−5),
-`src/core/chat_core.rs` (+24), `src/server/models.rs` (+1). It adds
-`Candidate { label, hidden, quota_only }`, stamps them from `ComboTarget` inside `expand_specs`,
-and consumes `quota_only` at `chat_core.rs:832` (hold-back) and `:1190` (protected-stop). Both
-deliverables here edit `combo.rs` and `combos_admin.rs`; dispatching into the same functions
-guarantees a conflict. Wait for that WIP to be committed or stashed.
+**Status: the collision cleared mid-tick — the sibling work landed as `ede6e44`** ("per-target
+weight, label, hidden and quota-only steps plus reserved names", `+402/−10`: `combo.rs` +132,
+`combos_admin.rs` +152, `chat_core.rs` +24, `dashboard.rs` +7, `models.rs` +1,
+`tests/router_algo_probe.rs` +6). The wave is dispatchable again, but only from a branch cut at
+`ede6e44`, and every line number in this brief moved with that commit.
 
-Static read of that WIP (no cargo was run): `ComboTarget` at `combos_admin.rs:23` carries `target`,
-`weight: f64`, `label: Option<String>`, `hidden: bool`, `fallback_only_on_quota_exhaustion: bool`,
-`enabled`; every `Candidate` literal in `combo.rs` sets the three new fields; new assertions at
-`combo.rs:1927`/`:1944`. So `E0063: missing field` is not the pending risk — the conflict is.
+Anchors at `ede6e44` — re-grep before editing, they will drift again:
 
-**Anchor drift, measured.** Every citation in this brief was correct at `edad3ac`:
-`provider_cost` `combo.rs:213`, `candidates_for_combo` `:365`, the hidden exclusion
-`cands.retain(|c| !state.model_is_hidden(..))` `:455`, test `combo_skips_hidden_fallback_models`
-`:1523`, `clamp_output_tokens` body `chat_core.rs:1788` with its dispatch call at `:2873` (the
-brief's `:2851` is the `ceiling` array immediately above it). The sibling WIP shifts `combo.rs` by
-+9 before line 213 (365→374) and `chat_core.rs` by +21 after ~800. Locate every symbol with
-`grep -n`, never by the number in this file.
+- `provider_cost` `combo.rs:222` (was 213)
+- `candidates_for_combo` `:374` (was 365)
+- hidden exclusion `cands.retain(|c| !state.model_is_hidden(..))` `:466` (was 455)
+- per-target metadata lookup `targets.iter().find(|t| t.target == spec_name)` `:571`
+- `combo_skips_hidden_fallback_models` `:1586` (was 1523)
+- `clamp_output_tokens` body `chat_core.rs:1788`, dispatch call `:2882` (this brief's `:2851` is
+  the `ceiling` array immediately above it)
 
-**Better integration point once that WIP lands.** `expand_specs` already resolves per-target
-metadata with `targets.iter().find(|t| t.target == spec_name)` (`combo.rs:566`) and stamps
-`hidden`/`quota_only`/`label` there. Put Deliverable 1's schedule filter in that same block — accept
-or reject by `t.schedule` at stamp time — instead of a second scan inside `candidates_for_combo`.
-A post-filter in `candidates_for_combo` must run before the `retain` at `:455` to preserve the
-"hidden means never dispatched" invariant, and would duplicate the metadata lookup. Add the
-`schedule` field to `ComboTarget` in the same commit as the filter so no test literal is edited
-twice.
+**`candidate.hidden` is still shape, not behaviour.** `grep -rn 'candidate.hidden' src/` finds only
+the two write sites in `expand_specs` (`combo.rs:591`, `:625`, plus the literal at `:646`); nothing
+reads it at dispatch. The only exclusion is still `state.model_is_hidden(..)` at `:466`. Do not
+report hidden-member pruning as done, and do not wire it in this wave.
+
+**Where the schedule filter belongs now.** `expand_specs` resolves per-target metadata once at
+`:571` and stamps `hidden`/`quota_only`/`label` onto the candidate. Put the schedule accept/reject
+in that same block (keyed on `t.schedule`) instead of scanning `targets` a second time inside
+`candidates_for_combo`; a post-filter there would also have to run before the `:466` retain to keep
+the "hidden means never dispatched" invariant. Add the `schedule` field to `ComboTarget` in the
+same commit as the filter, so no `ComboTarget { .. }` literal in the test tree is edited twice.
+
+**Read `combos_admin.rs` before adding the 400 rule.** It gained `is_reserved_combo_name` (`:50`)
+and 152 lines of upsert validation in `ede6e44`; the bad-schedule rejection must sit alongside that
+validation, not in a second pass that re-parses the same body.

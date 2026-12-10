@@ -2429,3 +2429,19 @@ Nothing to do, checked rather than assumed: tree clean at `fbce3ab`, `git status
   trim before dispatch), `wave-xlate` 12.3 KB, `wave-routing` 21.7 KB.
 - Docs-only commit. No `src/` write, no cargo, no push (HOLD).
 
+### Tick 66 addendum (13:58Z) — the sibling's WIP landed mid-tick and took my docs with it
+
+`ede6e44` appeared while this tick was staging: `combo.rs` +132, `combos_admin.rs` +152,
+`chat_core.rs` +24, `dashboard.rs` +7, `models.rs` +1, `tests/router_algo_probe.rs` +6 — **and my
+three staged doc files**. The sibling committed from this same worktree, so tick 66's docs ride
+inside a `catchup(combos)` commit. Not rewritten: amending a commit another session may already have
+pushed is worse than untidy provenance. Recorded instead.
+
+Re-measured at `ede6e44`: `provider_cost` `combo.rs:222`, `candidates_for_combo` `:374`, hidden
+exclusion `:466`, metadata lookup `:571`, `combo_skips_hidden_fallback_models` `:1586`,
+`clamp_output_tokens` call `chat_core.rs:2882`. `candidate.hidden` still has no reader (two writes
+in `expand_specs`, one literal), so hidden-member pruning remains shape, not behaviour.
+`combos_admin.rs` gained `is_reserved_combo_name` (`:50`) plus 152 lines of upsert validation. The
+precondition section of `wave-routing/TASK.md` was rewritten: dispatchable from `ede6e44`, anchors
+moved, hang the schedule filter on the `:571` lookup.
+
