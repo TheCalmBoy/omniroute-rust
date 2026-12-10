@@ -2348,3 +2348,24 @@ Corrections committed this tick (docs only):
 **2026-12-10 12:37Z — tick 63 (cron driver). DONE — stop condition met.**
 
 Nothing to do, checked rather than assumed: tree clean at `fbce3ab`, `git status --porcelain` empty; no file under `catchup/queue/**` newer than tick 62 (12:06Z); 0 `or3-*` containers; `/run/user/1000/or-agent.sock` still absent; board 23 `done`, 0 in any other status. Both assigned deliverables exist and are reviewed: `catchup/wave-xlate/TASK.md` (§1.1 wired, confirmed at `chat_core.rs:2889` + `openai_claude.rs:535/565` + `stream.rs:142`, tick 62) and `catchup/wave-sqlite/TASK.md` (spec-only by decision; `b40ed24` recommends against sqlx). No `src/` change, so no cargo and no push. The five intervening ticks (15:15–15:55 +0330) failed in the scheduler's own session-DB write (`RuntimeError: Connection error` in `_final_response_from_result`), not in this work — no driver action taken on those. Driver halts here: the assigned deliverables are written and reviewed, and no agent, queue item, or board card is outstanding.
+
+---
+
+**2026-12-10 16:24Z — tick 64 (cron driver). Reopened by new work, not by a stall.** Tick 63 halted because both assigned TASK specs were written and reviewed. Since then the operator gave new direction in the live Hermes session `d8db07c9` ("nvm the ui for now — just focus on porting more of the features from upstream to rust … beware theres a new release 3.8.55 … more control over combos providers and more routing options and stuff"). That is a new deliverable, so this tick measured the release delta and wrote one.
+
+**Measured this tick (all from the clones, not from release notes).**
+- `v3.8.55` **is now a real tag**: `07315b10ac3293c54187b125a8041b097937bd19`, dated 2026-12-06T02:44:37-03:00, 142 commits after `v3.8.54-hotfix.1`. This supersedes the earlier note that 3.8.55 existed only as a branch (`release/v3.8.55` = `e5853e4`).
+- Combo/routing delta, server side only (UI parked by the operator): `open-sse/services/combo/targetSchedule.ts` 86 L, `open-sse/services/autoCombo/decisionStrategy.ts` 159 L, `open-sse/services/decision/comboModelDecider.ts` 180 L, `open-sse/services/openRouterRouting.ts` 138 L + `open-sse/config/openRouterRouting.ts` 38 L, `candidateBudget.ts` 54 L, `jevInstructions.ts` 5 L, `deprecationPeek.ts` 502 L, `runtimeUnitOutcomes.ts` 195 L, plus the reasoning-holdback / stream-checkpoint cluster and 7 new `COMBO_*` feature flags.
+
+**Written: `catchup/wave-routing/TASK.md`** (17,508 B). Two dispatchable deliverables with `path@07315b1` refs, exact fork anchors, tests-first ordering and per-deliverable "Done when" boxes:
+1. per-target schedule → new `src/router/schedule.rs` + `ManagedCombo.target_schedule` (`combos_admin.rs:16`) + filter in `candidates_for_combo` (`combo.rs:365`) + 400 on upsert (`dashboard.rs:1531`);
+2. OpenRouter routing policy (zdr + quantization pinning) → new `src/upstream/openrouter_routing.rs`, applied only for the `openrouter` provider right after `normalize_request_for_wire_in_place` (`chat_core.rs:2889`).
+
+**Three things deliberately not ported, with the evidence that made the call** (kept in the TASK so the next wave does not re-open them):
+- `outputLimitPolicy.ts` (166 L) — the fork clamps per candidate at `chat_core.rs:2851` and never drops a candidate on `max_tokens` (`grep -n max_tokens src/router/combo.rs` → 0). The advisory flag would be a no-op.
+- `hiddenComboMembers.ts` (214 L) — dispatch-side exclusion already exists (`combo.rs:452-455`, test at `:1521`); the 3.8.55 delta is a read-time dashboard mark, i.e. UI.
+- `candidateBudget.ts` (54 L) — needs USD `costPer1MTokens`; the fork only has relative units (`provider_cost`, `combo.rs:213`). Porting it would ship fake prices and a fake 402.
+
+**Timezone divergence, recorded rather than hidden:** the fork has no date/time crate at all (`chrono`, `time`, `jiff` all absent) and new crates are banned, so upstream's IANA-name schedules cannot be reproduced. V1 accepts `UTC` or a fixed `±HH:MM` offset and **rejects** an IANA name with a 400 that names the value. The TASK requires that divergence in the module header.
+
+**Dispatch status: cannot run here.** `/run/user/1000/or-agent.sock` is still absent and no `or3-*` container exists, so the wave waits for owner review + a manual dispatch decision — same standing as `wave-sqlite` and `wave-xlate`. No `src/` change, no cargo, no push (HOLD).

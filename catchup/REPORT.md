@@ -2,7 +2,7 @@
 # Overnight catch-up REPORT
 
 Run started: 2026-12-05 03:12 +0330. Wall budget 8h.
-Last refreshed: 2026-12-08 13:30 +0330 (tick 45, cron) — deliverables final and committed `0eb4b20`; both TASK specs under the 40 KB cap; the crates.io review is still the only open item.
+Last refreshed: 2026-12-10 16:24 +0330 (tick 64, cron) — new workstream opened after the operator's "port more of 3.8.55" note; `catchup/wave-routing/TASK.md` written (17.5 KB, two deliverables, tests-first). Supersedes the tick-45 line below.
 
 ## 1. Summary
 Tick 2 root-caused and fixed 3 stacked bugs in `tools/dispatch.sh`, validated the pipeline end-to-end with a real 20 KB `shard.json`, and launched the full 80-shard code-map wave at concurrency 4 (running now).
