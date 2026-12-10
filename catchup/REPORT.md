@@ -1257,3 +1257,36 @@ Three prose fixes, each closing a way the file could mislead a worker: (1) xlate
 **Why the spec was not sent to a worker:** the previous handoff still listed "dispatch `go gap 2`" as OPEN. A worker given that spec would write the same seven functions twice — the first copy is in the tree, unverified, and `AGENTS.md` makes CI the authoritative result. Committing unverified `src/` from this tick is also not possible: there is no local cargo.
 
 **Not done this tick:** no dispatch, no push, no `src/` edit, no `Cargo.toml`/lock change.
+
+## Tick 59 — 2026-12-10 06:25 +0330 — HEAD 5030f2f; Gap 2 schema found UNWIRED, claim corrected
+
+**Outcome:** the tick-58 record said Gap 2 schema shipped *and was wired at `src/core/chat_core.rs:2883`*. It is not. `76614f1` touched only `schema_guard.rs` and `schema_guard_tests.rs`; line 2883 still holds the original 1-arg `normalize_request_tool_schemas_in_place(&mut upstream_body)`.
+
+**Evidence (all re-run at HEAD 5030f2f):**
+
+| Check | Result |
+|---|---|
+| `git show --stat 76614f1` | 2 files: `schema_guard.rs +467`, `schema_guard_tests.rs +270` |
+| `sed -n 2883p` on `chat_core.rs` | `normalize_request_tool_schemas_in_place(&mut upstream_body);` |
+| callers of `normalize_request_for_wire_in_place` | `schema_guard.rs:1107` (def) + 3 test lines; **0 production** |
+| callers of `sanitize_tool_id` | `schema_guard.rs:956` (def); **0 anywhere** |
+| `openai_claude.rs:346`, `:544` | still `tc.get("id")` verbatim / `toolu_0` fallback |
+
+**Effect at runtime:** the Responses-wire omission sentinels, the OpenAI-wire `reasoning_content: ""` replay injection and the Claude `tool_use.id` sanitising never execute. A DeepSeek/Kimi tool-history replay still 400s. Unit tests are green because they call the functions directly — 32 tests in `schema_guard_tests.rs` prove the functions, not the wiring.
+
+**Fixed (docs only, one commit):**
+1. `catchup/wave-xlate/TASK.md` — status `PARTIAL`, new §1.1 with the 4 exact call sites (this is now the only open work in the file), stale line counts corrected (`schema_guard.rs` 1,140 L, tests 684 L, `mod.rs:17`).
+2. `catchup/ledger/translators.seed.md:26` — no longer says "7 functions absent".
+3. `catchup/OVERNIGHT.md` — tick-58 row corrected.
+4. `catchup/STATE.md` — header + tick 59 entry.
+
+**Verification:** `git diff --check` rc=0. No `src/` edit (the live dashboard lane owns the tree; it committed `c0390af` 05:29 and `5030f2f` 06:15, tree clean at tick start). No `Cargo.toml`/`Cargo.lock`, no cargo, no push.
+
+**Remaining, in priority order:**
+1. Apply §1.1 — 4 edits, ~15 lines, all inputs already in scope in `try_candidate`.
+2. `go sqlite` still gated on the sqlx 0.9 exception review (`b40ed24` records the opposite recommendation: no database).
+3. Nothing else in `wave-xlate` is fork work: deepseek-web and post-translation compression are upstream gaps.
+
+**Push status changed during the tick, not by this driver:** the live dashboard lane pushed `296e881`, `c0390af` and `5030f2f` to `origin/catchup/main`; all three ran Rust CI green (`48452222374`, `48453170000`, `48459135688`, ~1m24s each). DECISION 2 said HOLD, so that is a decision conflict for the owner to settle, not something this tick did. This tick's own commit (`ca36009`) stays local.
+
+**Why CI green did not catch it:** the 32 tests in `schema_guard_tests.rs` call `normalize_request_for_wire_in_place` directly, so the suite passes whether or not a production path exists. The gap is only visible by grepping the symbol outside `*_tests.rs` (0 hits) or by reading `chat_core.rs:2883`.

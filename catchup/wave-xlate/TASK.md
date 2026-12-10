@@ -1,4 +1,4 @@
-# TASK: translator gaps (Phase 4) — CLOSED, spec retained as the record
+# TASK: translator gaps (Phase 4) — 4 of 5 closed, Gap 2 schema landed but UNWIRED
 
 Repo: `omniroute-rust`, branch `catchup/main`. Upstream pin: EDGE
 `e5853e435d2c3f613ef20f7d983e14bf0c318ac8` (`catchup/UPSTREAM_PIN.json`, frozen).
@@ -6,20 +6,20 @@ This is the worker spec — do NOT implement in this tick.
 
 ## Status at 2026-12-10T04:55+0330
 
-All five original gaps are closed. Three shipped: media parts (`956f14a`), maxTokens (`36cc20b`), schema (`76614f1`). One superseded: audio (`73e0d7a`). Two blocked, both upstream gaps rather than fork gaps: deepseek web (no lane in this fork) and post-translation compression (no transform upstream either). Nothing in this file is open work.
+Four of the five original gaps are closed. Three shipped: media parts (`956f14a`), maxTokens (`36cc20b`), audio (`73e0d7a`, superseded). Two blocked upstream, not fork work: deepseek web (no lane in this fork) and post-translation compression (no transform upstream either). The fifth — schema (`76614f1`) — has all 7 functions and 32 tests in the tree but **is not reached by any production path**; the remaining work is §1.1 (4 call sites, ~15 lines).
 
 | # | Gap | Status | Evidence |
 |---|---|---|---|
 | 1 | media parts | **SHIPPED** | `956f14a`; `src/translate/helpers.rs:196-387` (media_data / gemini_media_to_open_ai, 688-line file) |
 | 2 | maxTokens | **SHIPPED** | `helpers.rs:29-191` (`provider_max_tokens`, `adjust_max_tokens`, `fit_thinking_to_max_tokens`), 19 inline `#[test]`s at `:441`+ |
-| 2 | schema | **SHIPPED** | `76614f1` — 7 fns in `src/translate/schema_guard.rs`, 8 fixtures in `schema_guard_tests.rs`, format-aware entry point wired at `src/core/chat_core.rs:2883` (`cargo test --lib`: 577 passed) |
+| 2 | schema | **PARTIAL** | `76614f1` landed the 7 fns in `src/translate/schema_guard.rs` + 8 fixtures (`schema_guard_tests.rs`, 684 L / 32 tests). **Not wired:** `76614f1` touched only those 2 files; `src/core/chat_core.rs:2883` still calls the pre-format `normalize_request_tool_schemas_in_place`, so `normalize_request_for_wire_in_place` has **0 production callers** (tests only: `schema_guard_tests.rs:64x`). `sanitize_tool_id` likewise has **0 callers anywhere** — `openai_claude.rs:346` and `:544` still emit raw `tc.get("id")`. See §1.1. |
 | 3 | deepseek web | **BLOCKED** | no `deepseek-web` lane |
 | 4 | post-tx compression | **BLOCKED** | transform absent (`open-sse/services/compression/*` only; no fork transform) |
 | 5 | audio | **SUPERSEDED** | `73e0d7a`; `src/server/chat.rs:451-471` (`passthrough_audio_translations` rewrites `model` to the native id; passthrough macros at `:483-493`) |
 
-Do not re-open a shipped/superseded gap. `wave-xlate/TASK.md` has no size cap; it is the *closing* spec for Gap 2 schema only, rewritten after correcting the scope gate and the sha of the audio shipping commit.
+Do not re-open a shipped gap. `wave-xlate/TASK.md` has no size cap; it is the closing spec for Gap 2 schema, rewritten after correcting the scope gate and the sha of the audio shipping commit. Schema is the one gap with work left (§1.1).
 
-Note: the 7 fixtures go in `src/translate/schema_guard_tests.rs`, which exists (418 L, `#[cfg(test)] mod schema_guard_tests` at `mod.rs:16`) — the worker appends to it, it does not create it.
+Note: the 7 fixtures go in `src/translate/schema_guard_tests.rs`, which exists (684 L, registered as `mod schema_guard_tests;` at `mod.rs:17`) — the worker appends to it, it does not create it.
 
 ---
 
@@ -43,10 +43,10 @@ Note: the 7 fixtures go in `src/translate/schema_guard_tests.rs`, which exists (
 
 ---
 
-## §1 Gap 2 — schema coercion (THE OPEN WORK)
+## §1 Gap 2 — schema coercion (functions landed, WIRING OPEN)
 
 Upstream: `open-sse/translator/helpers/schemaCoercion.ts` @ `e5853e43` — **820 lines, 18 `export` items**.
-Fork's `src/translate/schema_guard.rs` (673 lines) mirrors 8 of them.
+Fork's `src/translate/schema_guard.rs` (1,140 lines) mirrors 8 of them.
 
 ### Provider contract
 
@@ -60,6 +60,10 @@ Fork's `src/translate/schema_guard.rs` (673 lines) mirrors 8 of them.
 | id sanitisation | `:522-526`; consumers `src/translate/openai_claude.rs:765/772`, `src/translate/openai_claude.rs:781/806` | Anthropic `tool_use.id` accepts `[a-zA-Z0-9_-]` only |
 | empty `reasoning_content` for tool calls | `:528-549` + `src/translate/reasoningCache.ts:88-126` | DeepSeek/Kimi reject replayed tool-call turns with no reasoning field. |
 
+**Status of this section:** everything below was written when the 7 functions were absent. They
+now exist (see §1.1) and their unit tests pass; what is missing is the call site. Read §1.1
+first — it is the only remaining work in this file.
+
 **Scope gate + order (load-bearing):** `open-sse/translator/index.ts:824-843` fixes the
 sequence: string-sentinels run **before** `coerceToolSchemas`, enum-sentinels **after**
 `sanitizeToolDescriptions`, and both only when `targetFormat === OPENAI_RESPONSES`; the
@@ -67,38 +71,42 @@ empty-reasoning injection runs only when `targetFormat === OPENAI` **and**
 `!requiresExplicitReasoningReplay`. The fork invokes
 `schema_guard::normalize_request_tool_schemas_in_place` at `src/core/chat_core.rs:2883`
 (the same pre-serialisation pass), but that function takes no format argument and fuses
-coerce+sanitize. Add a format-aware entry point (or split the in-place fn) and call it from
-`:2883` with `wire_format` (`ProvFormat`) so the three gates and the string→coerce→enum
-order match upstream. `requiresReasoningReplay` is defined in
+coerce+sanitize. The format-aware entry point `normalize_request_for_wire_in_place` now exists
+(`schema_guard.rs:1107`) — it just is not called yet; §1.1 is the one-line fix. `requiresReasoningReplay` is defined in
 `open-sse/services/reasoningCache.ts` (`REASONING_REPLAY_PROVIDERS` +
-`REASONING_REPLAY_MODEL_PATTERNS`); the fork has no equivalent — port that predicate behind
-function #7 instead of guessing providers.
+`REASONING_REPLAY_MODEL_PATTERNS`); the fork ported it as `REASONING_REPLAY_PROVIDERS` at
+`schema_guard.rs:978`.
 
-### The 7 functions to write (verified absent)
+### The 7 functions — LANDED in `76614f1` (do not rewrite)
 
-1. `inject_optional_enum_omission_sentinel(schema: &Value) -> Value` — `:449`.
-2. `inject_optional_enum_omission_for_tools(tools: &Value) -> Value` — `:466`.
-3. `inject_optional_string_omission_sentinel(schema: &Value) -> Value` — `:480`.
-4. `inject_optional_string_omission_for_tools(tools: &Value) -> Value` — `:497`.
-5. `sanitize_tool_id(id: Option<&str>) -> String` — upstream `:522-526`.
-6. `sanitize_tool_descriptions(tools: &Value) -> Value` — map the fork's per-tool `sanitize_tool_description` (`schema_guard.rs:388`) over the array.
-7. `inject_empty_reasoning_content_for_tool_calls(messages: &Value, provider: &str, model: &str) -> Value` — `:528-549`; predicate per `open-sse/services/reasoningCache.ts`.
+All seven exist once each in `src/translate/schema_guard.rs`; the 7 fixtures above exist in
+`schema_guard_tests.rs` (684 L, 32 `#[test]`s). `schema_guard.rs` is now 1,140 L.
 
-### Fixtures — write these FIRST in `src/translate/schema_guard_tests.rs`
+1. `inject_optional_enum_omission_sentinel` — `:804`. 2. `..._enum_omission_for_tools` — `:834`.
+3. `inject_optional_string_omission_sentinel` — `:871`. 4. `..._string_omission_for_tools` — `:904`.
+5. `sanitize_tool_descriptions` — `:945`. 6. `sanitize_tool_id` — `:956`.
+7. `inject_empty_reasoning_content_for_tool_calls` — `:1059`.
+Format-aware entry point: `normalize_request_for_wire_in_place` — `:1107`
+(`body, responses_wire, openai_wire, provider, model`).
 
-1. `enum_omission_sentinel_added_to_optional_enum_property`
-2. `enum_omission_for_tools_maps_each_tool_schema`
-3. `string_omission_sentinel_added_to_optional_string_property`
-4. `string_omission_for_tools_maps_each_tool_schema`
-5. `tool_id_replaces_illegal_chars_and_keeps_them_all`
-6. `tool_id_falls_back_to_tool_uuid_when_empty`
-7. `empty_reasoning_content_injected_only_when_replay_is_required`
+### §1.1 REMAINING: wire the four call sites
 
-### Implementation
-- Put exports in `src/translate/schema_guard.rs`.
-- `sanitize_tool_id`: `uuid` v4 is already a dependency — `format!("tool_{}", Uuid::new_v4().to_string().replace('-', "_"))` matches upstream's fallback shape.
-- `chat_core.rs:2883` is the only call-site change (pass `wire_format`); all logic stays in `schema_guard.rs`.
-- Do not add a second `include_str!` table or a new `mod` beyond `schema_guard_tests`.
+`76614f1` touched only the two translator files, so nothing above runs in production. Fix:
+
+1. `src/core/chat_core.rs:2883` — replace the 1-arg call with:
+   `crate::translate::schema_guard::normalize_request_for_wire_in_place(&mut upstream_body, wire_format == ProvFormat::OpenAIResponses, wire_format == ProvFormat::OpenAI, &cand.provider, &cand.model);`
+   All five inputs are already in scope in `try_candidate` (`wire_format` at `:2782`, `cand` throughout). Keep the shell-style inference: `normalize_request_tool_schemas_in_place` stays as the inner primitive; the new fn calls it.
+2. `src/translate/openai_claude.rs:346` (OpenAI→Claude response) — `tc.get("id")` currently emits raw;
+   wrap with `schema_guard::sanitize_tool_id(tc.get("id").and_then(|v| v.as_str()))`.
+3. `src/translate/openai_claude.rs:544` (request-side tool_use blocks) — same wrap.
+4. Leave `:181`/`:653` (`call_0`) alone: those are OpenAI-wire ids, upstream does not sanitise them.
+
+Verify with `cargo test --lib` (expect 577+ passing, 32 in `schema_guard_tests`), then confirm by
+grep that `normalize_request_for_wire_in_place` has exactly one call site outside `*_tests.rs`.
+
+### Implementation notes (still valid)
+- All logic stays in `schema_guard.rs`; no new module beyond `schema_guard_tests`.
+- Do not add a second `include_str!` table.
 
 ---
 
@@ -120,10 +128,11 @@ Upstream: `open-sse/handlers/chatCore/postTranslationCompression.ts`.
 
 ## Done when
 
-- [ ] 7 fixtures exist in `src/translate/schema_guard_tests.rs` and fail before the impl.
-- [ ] 7 functions are exported from `schema_guard.rs`; `mod.rs` unchanged except the existing `mod schema_guard_tests`.
-- [ ] `chat_core.rs:2883` passes `wire_format`; omission injectors gate on `ProvFormat::OpenAIResponses`, reasoning on `ProvFormat::OpenAI` + the replay predicate.
-- [ ] `Cargo.toml`/`Cargo.lock` untouched; no `unsafe`; no `.github/` edit. CI green is the verification (no local cargo).
+- [x] 7 fixtures exist in `src/translate/schema_guard_tests.rs` (32 tests total) — `76614f1`.
+- [x] 7 functions exported from `schema_guard.rs` — `76614f1`.
+- [ ] **`chat_core.rs:2883` calls `normalize_request_for_wire_in_place` with `wire_format`** (§1.1) — still false at HEAD `5030f2f`.
+- [ ] `sanitize_tool_id` called at `openai_claude.rs:346` and `:544` (§1.1) — 0 callers today.
+- [x] `Cargo.toml`/`Cargo.lock` untouched; no `unsafe`; no `.github/` edit. CI green is the verification (no local cargo).
 
 ## Execution order
 

@@ -6,9 +6,9 @@
 
 | Change | Commit | What landed |
 |---|---|---|
-| Gap 2 schema (wave-xlate) | `76614f1` | The 7 functions the closing spec called for, in `src/translate/schema_guard.rs`: `inject_optional_enum_omission_sentinel` / `_for_tools`, `inject_optional_string_omission_sentinel` / `_for_tools`, `sanitize_tool_descriptions`, `sanitize_tool_id`, `inject_empty_reasoning_content_for_tool_calls`, plus the `requiresReasoningReplay` port and `normalize_request_for_wire_in_place`. Wired at `src/core/chat_core.rs:2883` with `ProvFormat`. 8 new fixtures in `src/translate/schema_guard_tests.rs`. |
+| Gap 2 schema (wave-xlate) | `76614f1` | The 7 functions the closing spec called for, in `src/translate/schema_guard.rs` (`:804`–`:1059`) + `normalize_request_for_wire_in_place` (`:1107`) + `REASONING_REPLAY_PROVIDERS` (`:978`). 8 new fixtures, 32 tests in `schema_guard_tests.rs`. **NOT wired:** the commit touched only those 2 files; `chat_core.rs:2883` still calls the pre-format `normalize_request_tool_schemas_in_place`, and `sanitize_tool_id` has 0 callers. Remaining: 4 call sites, ~15 lines (see `wave-xlate/TASK.md` §1.1). |
 | Durable log reads | `bd4d36d`, `640673c` | `HistoryRecord::to_entry`; `/v1/logs/export` reads `$DATA_DIR/history` when asked (`durable=1`) or when the ring is empty; `/v1/history` applies provider/combo/model/errors before limiting; dashboard log views use `readLogs()` with a ring fallback. |
-| Spec closed | `240bcf0` | `catchup/wave-xlate/TASK.md` now records all five original gaps as closed (3 shipped, 1 superseded, 2 upstream-gap blockers). |
+| Spec reopened | `240bcf0` (corrected this tick) | `240bcf0` had recorded schema as shipped+closed. It shipped the functions but not the call site; `wave-xlate/TASK.md` now carries the real status (PARTIAL) and §1.1. |
 
 Verification, local only: `cargo check --all-targets` clean, `cargo test --lib` 577 passed,
 `rustfmt --check` clean on the touched files, `git diff --check` clean.
