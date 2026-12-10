@@ -2351,7 +2351,7 @@ Nothing to do, checked rather than assumed: tree clean at `fbce3ab`, `git status
 
 ---
 
-**2026-12-10 16:24Z — tick 64 (cron driver). Reopened by new work, not by a stall.** Tick 63 halted because both assigned TASK specs were written and reviewed. Since then the operator gave new direction in the live Hermes session `d8db07c9` ("nvm the ui for now — just focus on porting more of the features from upstream to rust … beware theres a new release 3.8.55 … more control over combos providers and more routing options and stuff"). That is a new deliverable, so this tick measured the release delta and wrote one.
+**2026-12-10 12:54Z (16:24 +0330) — tick 64 (cron driver). Reopened by new work, not by a stall.** Tick 63 halted because both assigned TASK specs were written and reviewed. Since then the operator gave new direction in the live Hermes session `d8db07c9` ("nvm the ui for now — just focus on porting more of the features from upstream to rust … beware theres a new release 3.8.55 … more control over combos providers and more routing options and stuff"). That is a new deliverable, so this tick measured the release delta and wrote one.
 
 **Measured this tick (all from the clones, not from release notes).**
 - `v3.8.55` **is now a real tag**: `07315b10ac3293c54187b125a8041b097937bd19`, dated 2026-12-06T02:44:37-03:00, 142 commits after `v3.8.54-hotfix.1`. This supersedes the earlier note that 3.8.55 existed only as a branch (`release/v3.8.55` = `e5853e4`).
@@ -2369,6 +2369,11 @@ Nothing to do, checked rather than assumed: tree clean at `fbce3ab`, `git status
 **Timezone divergence, recorded rather than hidden:** the fork has no date/time crate at all (`chrono`, `time`, `jiff` all absent) and new crates are banned, so upstream's IANA-name schedules cannot be reproduced. V1 accepts `UTC` or a fixed `±HH:MM` offset and **rejects** an IANA name with a 400 that names the value. The TASK requires that divergence in the module header.
 
 **Dispatch status: cannot run here.** `/run/user/1000/or-agent.sock` is still absent and no `or3-*` container exists, so the wave waits for owner review + a manual dispatch decision — same standing as `wave-sqlite` and `wave-xlate`. No `src/` change, no cargo, no push (HOLD).
+
+**Tick 64 addendum — the brief was rebased mid-write.** The live lane landed `1a10924` at 16:41 +0330 (`ComboTarget` + `ManagedCombo.targets` + `member_specs()` + `catchup/PORT-3855-ROUTING.md`), which changed the shape the brief had to target. Three corrections applied before this commit:
+1. The schedule attaches to **`ComboTarget`** (`combos_admin.rs:23`), not to `ManagedCombo` — upstream's schema is `comboTargetScheduleSchema`, per target. `ManagedCombo` is now at `:46`, `targets` at `:63`.
+2. **`member_specs()` (`combos_admin.rs:82`) has zero callers** — `grep -rn member_specs src/` returns only the definition, so `1a10924` landed shape, not behaviour. The brief therefore filters by matching expanded candidates against `ComboTarget.target` and explicitly forbids wiring `member_specs()` into dispatch in this wave.
+3. `PORT-3855-ROUTING.md` row 5 defers the schedule over "`chrono-tz` is not in the offline registry cache"; the brief's UTC-or-`±HH:MM` V1 removes that blocker. The owner flips the row after review; the worker does not edit the sibling file.
 
 ## Tick 65 (2026-12-10 13:26Z) — idle sweep, board still green, nothing dispatchable
 
@@ -2388,4 +2393,10 @@ Nothing to do, checked rather than assumed: tree clean at `fbce3ab`, `git status
   `requires_plain_string_content` (declared `chat_core.rs:118`, plumbed `:143`, `:2837`, exposed in
   `providers_admin.rs:81`). `rustfmt --check src/translate/stream.rs` and `git diff --check` both clean.
 - **Commits:** this tick adds only the ledger. No `src/` change, no cargo (CI must verify), no push.
+- **Superseded on one point (tick 64, running concurrently):** `catchup/wave-routing/TASK.md` was
+  written at ~13:00Z — it *is* dispatchable work (v3.8.55 per-target schedule + OpenRouter routing
+  policy), awaiting owner review. "Nothing dispatchable" above refers only to the agent queue.
+  Also landed by the live lane at 16:41 +0330: `1a10924` (`ComboTarget` / `ManagedCombo.targets`,
+  `combos_admin.rs:23`/`:63`); its `member_specs()` (`:82`) still has **zero callers**, so
+  `targets` is shape without behaviour.
 

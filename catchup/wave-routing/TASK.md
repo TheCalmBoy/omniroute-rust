@@ -50,6 +50,28 @@ Checked file by file this tick. Recording them here so nobody re-litigates them 
 
 ---
 
+## Reconciliation with `1a10924` (landed by the live lane at 16:41 +0330)
+
+A sibling commit landed while this brief was being written and changes the shape it must target:
+
+- `src/server/combos_admin.rs:23` now has `ComboTarget { target, weight, label, hidden,
+  fallback_only_on_quota_exhaustion, enabled }`, and `ManagedCombo` (`:46`) carries
+  `targets: Vec<ComboTarget>` (`:63`) with `member_specs()` at `:82` falling back to the legacy
+  strings.
+- **`member_specs()` has zero callers** — `grep -rn member_specs src/` returns only its
+  definition, so `targets` is landed *shape*, not wired behaviour. Do **not** wire it into
+  dispatch in this wave; that is its own change with its own regression surface.
+- Consequence for D1: attach the schedule to `ComboTarget` (per target is what upstream means —
+  `comboTargetScheduleSchema`), and filter by matching each expanded candidate's
+  `provider`/`model` against `ComboTarget.target` (`"provider"` or `"provider/model"`). That
+  works against today's dispatch path and stays correct once `member_specs()` is wired.
+- `catchup/PORT-3855-ROUTING.md` (same commit) defers this exact feature as row 5 because
+  "`chrono-tz` is not in the offline registry cache". The UTC-or-`±HH:MM` adaptation below is the
+  way to un-defer it without that crate; the owner flips that row after review — the worker does
+  not edit that file.
+
+---
+
 # DELIVERABLE 1 — per-target schedule (`targetSchedule.ts`)
 
 `upstream_ref: open-sse/services/combo/targetSchedule.ts@07315b1` (86 L)
@@ -119,21 +141,25 @@ corresponds to. Do **not** silently interpret an IANA name as UTC.
 
 ## Wiring, exact anchors
 
-1. `src/server/combos_admin.rs:16` — add to `ManagedCombo`, directly after `models`:
+1. `src/server/combos_admin.rs:23` `ComboTarget` — add, after `enabled`:
    ```rust
+   /// Time windows during which this member may be tried; `None` = always.
+   /// `open-sse/services/combo/targetSchedule.ts@07315b1`.
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub target_schedule: Option<crate::router::schedule::ComboTargetSchedule>,
    ```
-   Existing `combos.json` files load unchanged (`serde(default)`).
+   Existing `combos.json` files load unchanged (`serde(default)`), including combos written before
+   `targets` existed.
 2. `src/server/dashboard.rs:1531` `combos_upsert` — after the existing `providers.is_empty()`
-   guard, `combo.target_schedule.as_ref().map(|s| s.validate())` and return
-   `ApiError::new(400, format!("invalid combo: {e}"))`. `combos_managed` (`dashboard.rs:1463`)
-   needs no change: it serialises `ManagedCombo`.
+   guard, validate **every** `ComboTarget.target_schedule` and return
+   `ApiError::new(400, format!("invalid combo: {e}"))` on the first failure. `combos_managed`
+   (`dashboard.rs:1463`) needs no change: it serialises `ManagedCombo` including `targets`.
 3. `src/router/combo.rs:365` `candidates_for_combo` — after expansion and before ordering,
-   `retain` the candidates whose *owning step* schedule is open. A candidate produced by a combo
-   that carries a schedule at the combo level must not be filtered by a nested step's schedule
-   (the schedule belongs to whoever declared it; the `Candidate.combo` field at `combo.rs:89`
-   already tells you which combo produced it).
+   `retain` only the candidates whose member schedule is open. Build the lookup from the combo's
+   own `targets` (`target` string → optional schedule) and apply it to the candidates that combo
+   expanded; a nested combo filters with *its* `targets`, not the parent's (the `Candidate.combo`
+   field at `combo.rs:89` says which combo produced the candidate). Members absent from `targets`
+   — i.e. legacy `providers`/`models` entries — are always eligible.
 4. Empty pool after filtering: keep the existing "no eligible target" error path — do not invent
    a status code. Add `schedule_closed` as the reason string in the existing log line so an
    operator can tell a schedule miss from a missing provider. Note the guard at `combo.rs:875`
@@ -157,8 +183,9 @@ Write these before the implementation; they must fail for the right reason, then
 - 2-target combo, one target `allow_only` and closed → the request lands on the open target only;
 - both targets closed → the existing no-eligible error, no upstream call;
 - `POST /v1/combos/managed` with a bad window → 400 + `invalid combo:`; a good schedule → 201 and
-  the field round-trips through `GET /v1/combos/managed`;
-- a combo without the field behaves exactly as today (regression guard).
+  it round-trips through `GET /v1/combos/managed` inside `targets[].target_schedule`;
+- a legacy combo with no `targets` and no schedule behaves exactly as today (regression guard),
+  and its members are never filtered.
 
 ## Done when
 
