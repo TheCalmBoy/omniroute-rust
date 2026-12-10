@@ -1534,3 +1534,17 @@ anchors stay valid.
 aborts on `duplicate column name`. The brief's filtered-migrator resolution is required, not optional.
 
 No push, no `src/` write, no cargo. Working tree left for the peer to commit its own STATE/TASK edits.
+
+**`wave-sqlite` mechanic checks, against this tree (tick 71b).** The brief's three riskiest
+mechanical claims all hold: `Cargo.lock` has **0** `sqlx*` and **0** `libsqlite3-sys` entries, so the
+`--locked` hard-fail is real; `.github/workflows/ci.yml:30` is `cargo test --locked --all-features`
+(and `:66` `cargo build --release --locked --all-features`) on `toolchain: stable`, so `Cargo.toml`
+and `Cargo.lock` must land in one commit; `Cargo.toml:17` is indeed `default-features = false` with
+`rustls-tls`, so adding a second TLS stack would be the only regression. One number is stale:
+§4.1 predicts `269 → 317` lock entries, while `grep -c '^\[\[package\]\]' Cargo.lock` measures **240**
+at `48b59ca`. Not load-bearing — §4.1 already declares the count a prediction and makes the
+acceptance test "pre-existing name+version pairs identical" — but a dispatcher should not repeat 269.
+The brief has **21 bytes** of headroom under the 40 KB cap (40,939 / 40,960), so any further
+correction needs a trim first; this note stays in REPORT.md for that reason.
+`src/` was clean when the peer committed and `catchup/` is clean now; nothing was dispatched, because
+Gap 4 landed and the SQLite spike is still gated on the manual `Cargo.toml` approval.
