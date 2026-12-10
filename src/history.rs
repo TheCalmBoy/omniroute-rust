@@ -614,6 +614,34 @@ mod tests {
         assert_eq!(back.tokens_saved, 5);
     }
 
+    /// The export writer and its `provider`/`combo`/`model`/`errors` filters are
+    /// built against `RequestLogEntry`; a durable row has to come back as the
+    /// same shape or those filters silently stop matching disk-backed rows.
+    #[test]
+    fn entry_to_entry_round_trip() {
+        let original = entry(1_765_000_000_000, 200, 10, 20);
+        let record = HistoryRecord::from_entry(&original, 7, 42);
+        let back = record.to_entry();
+        assert_eq!(back.ts_ms, original.ts_ms);
+        assert_eq!(back.model, original.model);
+        assert_eq!(back.combo, original.combo);
+        assert_eq!(back.combo_known, original.combo_known);
+        assert_eq!(back.routed_model, original.routed_model);
+        assert_eq!(back.provider, original.provider);
+        assert_eq!(back.account, original.account);
+        assert_eq!(back.requester, original.requester);
+        assert_eq!(back.endpoint, original.endpoint);
+        assert_eq!(back.reasoning_effort, original.reasoning_effort);
+        assert_eq!(back.client_ip, original.client_ip);
+        assert_eq!(back.status, original.status);
+        assert_eq!(back.latency_ms, original.latency_ms);
+        assert_eq!(back.tokens_saved, original.tokens_saved);
+        assert_eq!(back.compressed, original.compressed);
+        assert_eq!(back.prompt_tokens, original.prompt_tokens);
+        assert_eq!(back.completion_tokens, original.completion_tokens);
+        assert_eq!(back.stream, original.stream);
+    }
+
     #[test]
     fn day_key_and_rfc3339_agree() {
         // 2026-12-08T14:52:35.471Z
