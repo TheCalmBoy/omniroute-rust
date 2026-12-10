@@ -143,6 +143,33 @@ impl HistoryRecord {
         }
     }
 
+    /// Round-trip back to the ring shape. Older exports only ever read the
+    /// in-memory ring; a durable reader needs the same struct so the CSV
+    /// writer and its filters do not fork. `seq`/`boot`/`ts_iso`/`v` are
+    /// dropped: they identify the file, not the request.
+    pub fn to_entry(&self) -> RequestLogEntry {
+        RequestLogEntry {
+            ts_ms: self.ts_ms,
+            model: self.model.clone(),
+            combo: self.combo.clone(),
+            combo_known: self.combo_known,
+            routed_model: self.routed_model.clone(),
+            provider: self.provider.clone(),
+            account: self.account.clone(),
+            requester: self.requester.clone(),
+            endpoint: self.endpoint.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            client_ip: self.client_ip.clone(),
+            status: self.status,
+            latency_ms: self.latency_ms,
+            tokens_saved: self.tokens_saved,
+            compressed: self.compressed,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            stream: self.stream,
+        }
+    }
+
     /// Total tokens billed for this request.
     pub fn total_tokens(&self) -> u64 {
         self.prompt_tokens.saturating_add(self.completion_tokens)
