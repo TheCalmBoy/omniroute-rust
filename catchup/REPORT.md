@@ -1584,3 +1584,18 @@ is in-brief at `TASK.md:6` — its gate is the worker runtime: `/run/user/1000/o
 no `or-agent`/`socat` process live, so launches abort instantly. The bridge was left alone (shared
 host infrastructure, nobody present to sanction a restart). No push; the HOLD and the build gate
 cancel each other out until a human picks one.
+
+**Tick 76 — the missing cargo build, approximated by hand.** With `rust-analyzer` proven a false green
+(tick 73b) and cargo banned, the 274 added Rust lines of `1e49c2b` + `c3e9bd6` were audited line by line
+against the signatures they call, in the six classes that actually bite this tree: numeric type
+(`CompressionStats` fields are `i64`, so the savings arithmetic is sound), lock kind
+(`std::sync::RwLock`, sync `.read()`, same pattern as `chat_core.rs:685`), partial move (`try_candidate`
+holds `&ChatRequest`, so `req.compression_header` is borrowed, not moved), enum-arm completeness (all five
+`Responded(..)` constructions updated), mutability (`upstream_body` already `mut`), and header type
+(`Option<String>` in, `Option<String>` out). **0 defects found** — evidence, not proof: only CI can
+type-check, and it still owes both commits a build. The new integration test's two-stage premise also
+holds structurally: `PlanSource::RequestHeader.as_str()` is `"request-header"` (`compression/mod.rs:672`),
+and the Claude→OpenAI lane is the one shape the pre pass structurally cannot truncate. `wave-xlate/TASK.md`
+re-read: still says "No dispatchable gap remains". Neither brief changed on disk, so no dispatch and no
+push. The stop condition (both `TASK.md` written and reviewed) is met; the only open item is the binary
+choice the last three ticks keep restating — push `catchup/main` for a CI build, or halt the job.
