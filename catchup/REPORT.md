@@ -1290,3 +1290,31 @@ Three prose fixes, each closing a way the file could mislead a worker: (1) xlate
 **Push status changed during the tick, not by this driver:** the live dashboard lane pushed `296e881`, `c0390af` and `5030f2f` to `origin/catchup/main`; all three ran Rust CI green (`48452222374`, `48453170000`, `48459135688`, ~1m24s each). DECISION 2 said HOLD, so that is a decision conflict for the owner to settle, not something this tick did. This tick's own commit (`ca36009`) stays local.
 
 **Why CI green did not catch it:** the 32 tests in `schema_guard_tests.rs` call `normalize_request_for_wire_in_place` directly, so the suite passes whether or not a production path exists. The gap is only visible by grepping the symbol outside `*_tests.rs` (0 hits) or by reading `chat_core.rs:2883`.
+
+## Tick 60 — 2026-12-10 08:05 +0330 — Gap 2 schema WIRED; the spec's call-site list was incomplete
+
+**Commits:** `3097047` (wiring, written by the live lane into the same tree), `6d10509` (pair
+sanitisation + 2 tests). Both pushed; Rust CI **green** on `6d10509` (`48471595252`).
+
+**What was broken:** `76614f1` landed 7 functions and 32 tests but no production caller.
+`normalize_request_for_wire_in_place` had 0 non-test callers and `sanitize_tool_id` had 0
+callers at all, so the Responses-strict null sentinels, the DeepSeek/Kimi
+`reasoning_content: ""` replay and the Claude tool-id sanitiser never executed.
+
+**What the spec got wrong (§1.1 named 2 sites; the contract needs 3):** upstream sanitises the
+*id pair* — `claudeHelper.ts:762-775` rewrites both `tool_use.id` and `tool_result.tool_use_id`.
+Sanitising only the tool_use side rewrites `call.abc:123` to `call_abc_123` while the matching
+result keeps the raw id, and Anthropic answers 400 `unexpected tool_use_id` — the exact failure
+this port exists to prevent, newly *introduced* by a half-applied sanitiser. Both sides now go
+through `claude_wire_tool_id`, which also passes an absent/empty id through instead of minting a
+random one that names no call. The response side keeps the uuid fallback, as upstream does
+(`responseTranslator.ts:938-944`).
+
+**Verified by execution:** `cargo test --offline --release` → **580 lib (+2), 13 backup_http, 46
+integration, 0 failed**, rc 0. `rustfmt --check` clean on `openai_claude.rs`; `chat_core.rs` has 3
+pre-existing diffs, unchanged at HEAD. `git diff --check` clean.
+
+**Not done / still open:** `deepseek-web` tool binding (no such lane in this fork — needs a
+registry lane first) and post-translation compression (upstream has no transform to port; the
+fork's compression engine is request-body only and would corrupt non-chat wires). `wave-sqlite`
+remains spec-only behind the sqlx decision, which `b40ed24` recommends against.
