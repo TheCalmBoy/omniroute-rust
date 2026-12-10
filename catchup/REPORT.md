@@ -1329,3 +1329,12 @@ remains spec-only behind the sqlx decision, which `b40ed24` recommends against.
 
 RSS was sampled at 4 s and again at 10 s after boot (106.3 MB both times) and once after a
 `/dashboard` request (106.5 MB), so the figure is steady-state, not transient.
+
+### Disk housekeeping (tick 60, 08:20 +0330)
+
+`/home` was at **99% (1.8G free)** and would have failed the next build. Removed 7 stale
+per-experiment cargo target dirs under `~/.hermes/cache/targets/` (Dec 5–7, unused for 3+ days,
+~17 GB by `du`): `or-ref-image`, `xlate-media`, `or-model-failures`, `verify-integration`,
+`plain-content`, `force-response`, `dashboard-boot`. Pure derived artifacts — no source, no
+binary the live service uses (`:20128` is `/usr/bin/node`, v16.4.6, untouched). `/home` now
+**95%, 7.2G free**. `~/.hermes/cache/targets/autopilot` (3.8G, 3 days idle) left in place.
