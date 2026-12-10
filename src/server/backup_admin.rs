@@ -197,6 +197,38 @@ fn sanitize_id(id: &str) -> Result<String, ApiError> {
     Ok(id.to_string())
 }
 
+/// How many snapshots to keep. A server that snapshots on a schedule (or an
+/// operator who clicks create a few times) would otherwise fill the disk with
+/// full exports. Ten by default; `OMNIROUTE_BACKUP_KEEP` overrides it, and `0`
+/// disables pruning for an operator who archives snapshots elsewhere.
+fn snapshot_keep() -> usize {
+    std::env::var("OMNIROUTE_BACKUP_KEEP")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(10)
+}
+
+/// Delete every snapshot except the newest `keep`. Returns the ids removed.
+///
+/// Best effort: the new snapshot is already written and valid, so a delete that
+/// fails (permissions, a file already gone) must not turn a successful create
+/// into a 500. Never deletes the newest file, even when `keep` is 0 and this is
+/// somehow reached.
+fn prune_snapshots(data_dir: &Path, keep: usize) -> Vec<String> {
+    let snapshots = list_snapshots(data_dir);
+    let keep = keep.max(1);
+    if snapshots.len() <= keep {
+        return Vec::new();
+    }
+    let mut removed = Vec::new();
+    for snap in snapshots.into_iter().skip(keep) {
+        if std::fs::remove_file(snapshot_path(data_dir, &snap.id)).is_ok() {
+            removed.push(snap.id);
+        }
+    }
+    removed
+}
+
 fn write_snapshot(data_dir: &Path, backup: &Backup) -> Result<Snapshot, ApiError> {
     let dir = snapshot_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| ApiError::new(500, format!("create backups dir: {e}")))?;
@@ -340,6 +372,15 @@ pub async fn create(
     let backup = backup::export(&state.config.data_dir, !full)
         .map_err(bad_request)?;
     let snap = write_snapshot(&state.config.data_dir, &backup)?;
+    // Cap the store once the new file is safely on disk, so a scheduled
+    // snapshotter cannot grow `$DATA_DIR/backups` without bound.
+    let keep = snapshot_keep();
+    if keep > 0 {
+        let removed = prune_snapshots(&state.config.data_dir, keep);
+        if !removed.is_empty() {
+            tracing::info!(target: "backup", pruned = removed.len(), keep, "snapshot store pruned");
+        }
+    }
     Ok((StatusCode::CREATED, Json(snap)))
 }
 
