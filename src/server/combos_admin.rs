@@ -37,6 +37,10 @@ pub struct ComboTarget {
     /// `fallbackOnlyOnQuotaExhaustion`, `steps.ts@v3.8.55`.
     #[serde(default)]
     pub fallback_only_on_quota_exhaustion: bool,
+    /// Active hours: the step is dropped while the local clock in `timezone` is
+    /// outside every window (`targetSchedule.ts@v3.8.55`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<crate::router::schedule::TargetSchedule>,
     #[serde(default = "yes")]
     pub enabled: bool,
 }
@@ -93,6 +97,9 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
             if label.chars().count() > 120 {
                 return Err(format!("step {step} label is longer than 120 characters"));
             }
+        }
+        if let Some(schedule) = &target.schedule {
+            schedule.validate().map_err(|e| format!("step {step}: {e}"))?;
         }
     }
     Ok(())

@@ -555,6 +555,7 @@ fn expand_specs(
     fit: Option<RequestFit>,
 ) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
+    let now = crate::router::schedule::now_unix();
     for spec in specs {
         let (provider, model, weight) = parse_provider_spec(spec);
         let spec_name = spec
@@ -569,6 +570,14 @@ fn expand_specs(
         // non-zero `weight` on the step wins over the `=n` suffix in the spec,
         // because the dashboard writes both and the structured field is newer.
         let meta = targets.iter().find(|t| t.target == spec_name);
+        // Active hours drop the step entirely for this request
+        // (`endpointCapabilities.ts@v3.8.55:164-168`).
+        if let Some(schedule) = meta.and_then(|t| t.schedule.as_ref()) {
+            if !schedule.is_active_at(now) {
+                tracing::debug!(combo = %combo_name, step = %spec, "step is outside its active hours; skipped");
+                continue;
+            }
+        }
         let weight = match meta {
             Some(t) if t.weight > 0.0 => t.weight,
             _ => weight,
@@ -648,6 +657,60 @@ fn expand_specs(
         });
     }
     out
+}
+
+/// `model_str` names a combo where every step is outside its active hours right
+/// now.
+///
+/// Upstream answers 503 `combo_schedule_inactive` in that case
+/// (`endpointCapabilities.ts@v3.8.55:231-236`), which tells the caller the combo
+/// exists and will serve again later — unlike the 404 an unknown model gets.
+pub fn combo_inactive_now(state: &AppState, model_str: &str) -> bool {
+    let requested = model_str.strip_prefix("combo/").unwrap_or(model_str);
+    let managed = state
+        .combos
+        .list()
+        .into_iter()
+        .find(|c| c.enabled && c.name == requested)
+        .map(|c| (c.providers, c.targets));
+    let from_config = state
+        .config
+        .combos
+        .iter()
+        .find(|c| c.name == requested)
+        .map(|c| (c.providers.clone(), Vec::new()));
+    let Some((providers, targets)) = managed.or(from_config) else {
+        return false;
+    };
+    if providers.is_empty() && targets.is_empty() {
+        return false;
+    }
+    let now = crate::router::schedule::now_unix();
+    let mut saw_schedule = false;
+    let steps: Vec<Option<&crate::router::schedule::TargetSchedule>> = if targets.is_empty() {
+        vec![None; providers.len()]
+    } else {
+        targets
+            .iter()
+            .filter(|t| t.enabled && !t.target.is_empty())
+            .map(|t| t.schedule.as_ref())
+            .collect()
+    };
+    if steps.is_empty() {
+        return false;
+    }
+    for schedule in steps {
+        match schedule {
+            None => return false, // a step with no active hours always serves
+            Some(schedule) => {
+                saw_schedule = true;
+                if schedule.is_active_at(now) {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_schedule
 }
 
 /// The candidate pool of one `auto/*` virtual combo.
@@ -1928,6 +1991,51 @@ mod target_metadata_tests {
         assert_eq!(out[1].weight, 2.0);
         assert!(!out[1].hidden && !out[1].quota_only);
         assert!(out[1].label.is_none());
+    }
+
+/// targetSchedule.ts@v3.8.55 — a step outside its active hours is dropped
+    /// for this request while its siblings keep serving.
+    #[test]
+    fn a_step_outside_its_active_hours_is_dropped() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let now = crate::router::schedule::now_unix();
+        let clock = crate::router::schedule::local_clock("UTC", now).expect("UTC must resolve");
+        // A window that contains "now" and one that cannot: they differ by day.
+        let open = crate::router::schedule::TargetSchedule {
+            timezone: "UTC".to_string(),
+            mode: None,
+            windows: vec![crate::router::schedule::ScheduleWindow {
+                days: vec![crate::router::schedule::COMBO_SCHEDULE_DAYS[clock.day].to_string()],
+                start: "00:00".to_string(),
+                end: "24:00".to_string(),
+            }],
+        };
+        let closed = crate::router::schedule::TargetSchedule {
+            timezone: "UTC".to_string(),
+            mode: None,
+            windows: vec![crate::router::schedule::ScheduleWindow {
+                days: vec![crate::router::schedule::COMBO_SCHEDULE_DAYS[(clock.day + 3) % 7].to_string()],
+                start: "00:00".to_string(),
+                end: "24:00".to_string(),
+            }],
+        };
+        assert!(open.is_active_at(now) && !closed.is_active_at(now));
+
+        let specs = vec!["alpha/m".to_string(), "beta/m".to_string()];
+        let targets = vec![
+            ComboTarget {
+                schedule: Some(closed),
+                ..target("alpha/m")
+            },
+            ComboTarget {
+                schedule: Some(open),
+                ..target("beta/m")
+            },
+        ];
+        let mut chain = vec!["c".to_string()];
+        let out = expand_specs(&state, &specs, &targets, "m", 0, &mut chain, "c", None);
+        assert_eq!(out.len(), 1, "only the open step may serve: {out:?}");
+        assert_eq!(out[0].provider, "beta");
     }
 
     /// Without structured targets every existing combo keeps its spec-only shape.

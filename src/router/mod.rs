@@ -3,3 +3,4 @@
 pub mod circuit;
 pub mod combo;
 pub mod rate;
+pub mod schedule;

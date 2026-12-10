@@ -774,6 +774,19 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             });
             return e.into();
         }
+        // A combo whose steps are all outside their active hours is not a
+        // missing model: it will serve again later (upstream 503
+        // `combo_schedule_inactive`, endpointCapabilities.ts@v3.8.55:231-236).
+        if combo::combo_inactive_now(&state, &req.model_str) {
+            let e = ApiError::new(
+                503,
+                format!(
+                    "combo '{}' has no active targets at this time (code=combo_schedule_inactive)",
+                    req.model_str
+                ),
+            );
+            return e.into();
+        }
         let e = ApiError::new(404, format!("model not found: {}", req.model_str));
         return e.into();
     }
