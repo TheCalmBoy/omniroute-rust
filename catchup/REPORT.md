@@ -1570,3 +1570,17 @@ what turns it into that message, so the post pass is the only stage that can win
 site is removed, and the recorded upstream body proves the payload was truncated. Static verify, no local
 cargo: `rustfmt --emit stdout` rc=0 and the new function is byte-identical to rustfmt's own output;
 `git diff --check` clean. **CI owes `c3e9bd6` a build.**
+
+**Tick 73b — the last non-cargo verification route is a false green.** `rust-analyzer` here sums its
+`workspace_diagnostics` up as `[build:0E 0W 1L]` while the payload holds 1,428 `unresolved-macro`,
+850 `E0599`, 258 `E0425`, 108 `E0308` and 14 `E0432` — the first `E0432` on
+`src/core/chat_core.rs:32`, `use serde_json::{json, Value};`. A direct dependency unresolved means
+the server never built the crate graph; it is an environment failure, not a code finding, and the
+`0E` summary must never be quoted as "it compiles". So `1e49c2b` and `c3e9bd6` still have no
+type-check of any kind (`rustfmt --emit stdout` rc=0 and `git diff --check` clean are all they have).
+Both briefs re-audited against the tree and consistent: nothing is dispatchable in `wave-xlate`
+(Row 3 blocked on a missing `deepseek-web` provider lane), and `wave-sqlite`'s `APPROVED-EXCEPTION`
+is in-brief at `TASK.md:6` — its gate is the worker runtime: `/run/user/1000/or-agent.sock` absent,
+no `or-agent`/`socat` process live, so launches abort instantly. The bridge was left alone (shared
+host infrastructure, nobody present to sanction a restart). No push; the HOLD and the build gate
+cancel each other out until a human picks one.

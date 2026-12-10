@@ -2675,3 +2675,32 @@ carry is Gap 4 (post-translation compression), which is a dispatch decision, not
   `cargo` 1.100.1 exists, but there is no warm `CARGO_TARGET_DIR` and `/home` is 96% (6.2 GB free) — a cold
   `--all-targets` graph is not worth the disk risk beside the production instance on `:20128`.
 - No push, no relaunch, no dispatch.
+
+## Tick 73b — 2026-12-10 21:50Z (cron orchestrator) — rust-analyzer reports green and is wrong
+
+**0 source commits. One verification route closed as a dead end, so the two unpushed code commits
+remain un-typechecked by anything.**
+
+- The only non-cargo check available on this host is the `rust-analyzer` MCP. It **misreports**:
+  `workspace_diagnostics` sums up as `[build:0E 0W 1L]`, and the payload behind that summary is
+  **1,428 `unresolved-macro` + 850 `E0599` + 258 `E0425` + 108 `E0308` + 14 `E0432`**, all in
+  `src/core/chat_core.rs`. The first of them is `E0432` on `chat_core.rs:32` —
+  `use serde_json::{json, Value};` — i.e. a *direct* dependency is unresolved. The server never
+  resolved the crate graph (no `json!` macro anywhere), so this is an environment failure and not a
+  finding about the code. **Treat the `0E` summary as noise; never quote it as "compiles".**
+- Consequence, plainly: `1e49c2b` (`src/compression/mod.rs`, `src/core/chat_core.rs`) and `c3e9bd6`
+  (`tests/integration.rs`) have **no type-check of any kind** — not cargo (banned; `/home` 96%,
+  6.2 GB free), not rust-analyzer (above). What they do have: `git diff --check` clean,
+  `rustfmt --emit stdout` rc=0, and anchors re-read by hand. CI owes both a build and there is no
+  local substitute.
+- Briefs re-audited against the tree before dispatch, both consistent: `wave-xlate/TASK.md` rows
+  1/2/5 SHIPPED, 4 LANDED `1e49c2b`, 3 BLOCKED on a named prerequisite (no `deepseek-web` provider
+  or executor exists — `grep -rn '"deepseek-web"' src/ --include=*.rs` → 0), so nothing is
+  dispatchable; `wave-sqlite/TASK.md:6` does carry the in-brief `APPROVED-EXCEPTION` for
+  `sqlx` (tick 73 above is right — the gate is the worker runtime, not an approval).
+- **`/run/user/1000/or-agent.sock` is still absent and no `or-agent`/`socat` process is running**
+  (checked this tick), so every container launch aborts instantly. Restarting that bridge is the
+  single unblock for `wave-sqlite`; it was not started here, because the bridge is shared host
+  infrastructure and no person is present to confirm it is mine to restart.
+- No push. `catchup/main` is 10 commits ahead of origin and CI-verifiable only by push — the HOLD
+  and the build gate are mutually exclusive until someone picks one.
