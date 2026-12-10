@@ -1,7 +1,16 @@
 # Overnight — OmniRoute Rust catch-up
 
-Updated 2026-12-10 21:40Z (tick 73, cron orchestrator). Branch `catchup/main`, HEAD `f3b16e1`, nothing
+Updated 2026-12-10 22:42Z (tick 75, cron orchestrator). Branch `catchup/main`, HEAD `348f86f`, nothing
 pushed (DECISION 2: HOLD). Ten kanban cards: all `done`. No agent is live and none can be dispatched.
+
+Tick 75 changed no source and closed nothing new — it re-derived the tick-72 "all ten done" claim from
+the artefacts instead of the card states, by grepping each spec-only report's proposed identifiers
+against `src/`+`tests/`. Three looked open on the first pass (`rewrite_multipart_model`,
+`normalize_audio_mime_type`, `collapse_messages_to_plain_string`) and all three are false negatives: the
+code landed under different names — `rewrite_multipart_field` (`chat.rs:707`), `gemini_media_to_open_ai`
+(`translate/helpers.rs:217`), `requires_plain_string_content` (`chat_core.rs:164`). `pi-schema` went into
+`translate/helpers.rs` as `schema_coercion_tests` rather than the `schema_coercion.rs` module its spec
+asked for. Nothing to harvest.
 
 Tick 73 changed no source. Its one finding is a correction: wave-sqlite was described in ticks 69–72 as
 "waiting on the manual `Cargo.toml` approval", but `catchup/wave-sqlite/TASK.md:6` already carries that
