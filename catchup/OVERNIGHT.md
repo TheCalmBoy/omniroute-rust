@@ -52,3 +52,31 @@ picking this up should let that session land before touching `dashboard.rs`, `ba
   rejects the replay with `unexpected tool_use_id`. Both sides now share `claude_wire_tool_id`,
   which passes an absent/empty id through instead of minting one that names no call.
 - Local: `cargo test --offline --release` → 580 lib (+2), 13 backup_http, 46 integration, 0 failed.
+
+## Tick 60 — 04:39Z (cron driver) — harvest sweep found nothing left to build
+
+Every one of the 10 map cards is `done`, and this tick checked the tree instead of the board:
+
+| card | state in the tree | evidence |
+|---|---|---|
+| pi-audio | landed | `73e0d7a` (native model rewrite + `file` check + 5 tests) |
+| pi-maxtokens | landed | `helpers.rs` policy/coercion, wired `chat_core.rs:2851/2861`, `openai_claude.rs:31/412`, `gemini.rs:252` |
+| pi-plain-content | landed | `responses_request_to_chat_for`, 4/4 `compat_plain_string_content` |
+| pi-schema | **closed this tick** | `3097047` wires it; `6d10509` (live lane) corrects the id sanitising to the pair |
+| xlate-media | landed under other names | `openai_image_to_gemini_part` / `openai_file_to_gemini_part`, 17/17 `translate::gemini` |
+| or-model-failures | landed | `passthrough_models` + `is_openrouter_capability_404`, tests green |
+| restore-lost-tests | landed | both tests at `tests/integration.rs:4106`/`:4196`, 2/2 pass |
+| wire-egress | landed | `9b5505a` + `8a552f7`, `chat.rs:644` |
+| settings-patch-ui | landed | `fb9eaf6` |
+| opencode-forensics | card done, no `out/plan.md` | the agent aborted; the deletion audit was never written |
+
+## Blockers
+
+- **Agent relaunch is impossible right now, not just unattractive.** `/run/user/1000/or-agent.sock`
+  does not exist and no socat bridge is running, so the `--network none` sandbox has no route to the
+  model. `run-task.sh` would burn a run and abort in seconds — which is exactly what the five
+  `console.log`s containing "Request was aborted" already record. Fix the socket, then one
+  `run-task.sh opencode-forensics opencode-forensics SUB` closes the last card.
+- `opencode-forensics` also needs no code: it is a read-only audit of the four files in
+  `catchup/queue/opencode-forensics/deleted-src/` (321 KB) answering whether anything still needed
+  went out with `a68673d`. `src/` has no `opencode_free*`/`opencode_quota` today.
