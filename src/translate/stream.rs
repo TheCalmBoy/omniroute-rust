@@ -135,7 +135,13 @@ impl OpenaiToClaudeStream {
                                 free
                             };
                             let name = tc.pointer("/function/name").cloned().unwrap_or(json!(""));
-                            let id = tc.get("id").cloned().unwrap_or(json!("toolu_0"));
+                            // Anthropic accepts `[a-zA-Z0-9_-]` in `tool_use.id` only
+                            // (`createToolCallEntry`, response/openai-to-claude.ts:217-219).
+                            // Sanitising also replaces the shared `toolu_0` fallback: two
+                            // id-less calls in one turn used to collide on that value.
+                            let id = json!(crate::translate::schema_guard::sanitize_tool_id(
+                                tc.get("id").and_then(|i| i.as_str())
+                            ));
                             out.push((
                                 "content_block_start".into(),
                                 json!({"type": "content_block_start", "index": idx,
@@ -487,6 +493,44 @@ mod tests {
             .iter()
             .any(|(e, d)| e == "message_delta" && d["delta"]["stop_reason"] == "tool_use"));
         assert!(evs.iter().any(|(e, _)| e == "message_stop"));
+    }
+
+    #[test]
+    fn streamed_tool_ids_are_anthropic_safe_and_never_collide() {
+        let mut t = OpenaiToClaudeStream::new();
+        let _ = t.translate(&chunk(json!({"role": "assistant"}), None), false);
+        let evs = t.translate(
+            &chunk(
+                json!({"tool_calls": [
+                    {"index": 0, "id": "call.abc:123", "type": "function",
+                     "function": {"name": "a", "arguments": ""}},
+                    {"index": 1, "type": "function",
+                     "function": {"name": "b", "arguments": ""}}
+                ]}),
+                None,
+            ),
+            false,
+        );
+        let starts: Vec<&Value> = evs
+            .iter()
+            .filter(|ev| ev.0 == "content_block_start")
+            .map(|ev| &ev.1)
+            .collect();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0]["content_block"]["id"], "call_abc_123");
+        let minted = starts[1]["content_block"]["id"].as_str().unwrap();
+        assert!(
+            minted.starts_with("tool_")
+                && minted
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "an id-less streamed call still needs a unique safe id, got {minted}"
+        );
+        assert_ne!(
+            starts[0]["content_block"]["id"].as_str().unwrap(),
+            minted,
+            "two tool calls in one turn must not share an id"
+        );
     }
 
     #[test]
