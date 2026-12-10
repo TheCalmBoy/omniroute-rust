@@ -1,18 +1,18 @@
-# TASK: close the remaining translator gaps (Phase 4) — SPEC, NOT IMPLEMENTED
+# TASK: translator gaps (Phase 4) — CLOSED, spec retained as the record
 
 Repo: `omniroute-rust`, branch `catchup/main`. Upstream pin: EDGE
 `e5853e435d2c3f613ef20f7d983e14bf0c318ac8` (`catchup/UPSTREAM_PIN.json`, frozen).
 This is the worker spec — do NOT implement in this tick.
 
-## Status at 2026-12-10T01:50+0330
+## Status at 2026-12-10T04:55+0330
 
-Of the original 5 gaps, 2 are shipped, 1 is superseded, 1 is blocked on a missing provider lane, 1 is blocked on a transform that does not exist — and the genuinely open work is **7 functions and 7 fixtures** (Gap 2 schema).
+All five original gaps are closed. Three shipped: media parts (`956f14a`), maxTokens (`36cc20b`), schema (`76614f1`). One superseded: audio (`73e0d7a`). Two blocked, both upstream gaps rather than fork gaps: deepseek web (no lane in this fork) and post-translation compression (no transform upstream either). Nothing in this file is open work.
 
 | # | Gap | Status | Evidence |
 |---|---|---|---|
 | 1 | media parts | **SHIPPED** | `956f14a`; `src/translate/helpers.rs:196-387` (media_data / gemini_media_to_open_ai, 688-line file) |
 | 2 | maxTokens | **SHIPPED** | `helpers.rs:29-191` (`provider_max_tokens`, `adjust_max_tokens`, `fit_thinking_to_max_tokens`), 19 inline `#[test]`s at `:441`+ |
-| 2 | schema | **IN TREE, UNCOMMITTED** | working tree `schema_guard.rs` +464 L defines all 7 (enum/string omission, tool-id, descriptions, reasoning replay) and `schema_guard_tests.rs` +247 L; `chat_core.rs` +20 wires the call site. Not committed, not CI-verified — **do not dispatch a duplicate worker**, commit + CI instead |
+| 2 | schema | **SHIPPED** | `76614f1` — 7 fns in `src/translate/schema_guard.rs`, 8 fixtures in `schema_guard_tests.rs`, format-aware entry point wired at `src/core/chat_core.rs:2883` (`cargo test --lib`: 577 passed) |
 | 3 | deepseek web | **BLOCKED** | no `deepseek-web` lane |
 | 4 | post-tx compression | **BLOCKED** | transform absent (`open-sse/services/compression/*` only; no fork transform) |
 | 5 | audio | **SUPERSEDED** | `73e0d7a`; `src/server/chat.rs:451-471` (`passthrough_audio_translations` rewrites `model` to the native id; passthrough macros at `:483-493`) |
