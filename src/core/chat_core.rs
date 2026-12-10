@@ -95,13 +95,59 @@ fn reasoning_effort_from_body(body: &Value) -> Option<String> {
         })
 }
 
+/// Savings and meta produced by the post-translation compression stage.
+///
+/// Carried back with the response so the dispatcher can *accumulate* them into
+/// the request log and the `x-omniroute-compression` header instead of
+/// replacing what the pre-translation stage already reported.
+#[derive(Debug, Default, Clone)]
+struct PostTx {
+    tokens_saved: i64,
+    header: Option<String>,
+}
+
 /// Result of one candidate attempt.
 enum TryResult {
     /// fully-formed downstream reply, with the usage the upstream reported
     /// (None ⇒ the response is a live SSE stream: the pump logs when it ends)
-    Responded(axum::response::Response, Option<crate::state::TokenUsage>),
+    Responded(
+        axum::response::Response,
+        Option<crate::state::TokenUsage>,
+        PostTx,
+    ),
     /// try the next candidate with this failure
     Next(ApiError),
+}
+
+/// Does the post-translation compression stage run for this pair of formats?
+///
+/// Parity: `applyPostTranslationCompression` runs only when the target wire is
+/// Claude, OpenAI or OpenAI-Responses, and never for the Claude→Claude identity
+/// pair (there the translated body *is* the inbound body, which the
+/// pre-translation stage already measured). A Responses *target* is admitted
+/// here but lands in `compression::apply`'s documented no-op: the engine keys
+/// off `body["messages"]` and a Responses body has no such array.
+fn post_translation_gate(inbound: Format, wire: ProvFormat) -> bool {
+    if inbound == Format::Claude && wire == ProvFormat::Claude {
+        return false;
+    }
+    matches!(
+        wire,
+        ProvFormat::Claude | ProvFormat::OpenAI | ProvFormat::OpenAIResponses
+    )
+}
+
+/// Append the post-translation stage's meta to the pre-translation one.
+///
+/// Upstream keeps both (`compressionResponseMeta` is `; `-joined, never
+/// overwritten) so the dashboard can see that two stages ran. Whichever stage
+/// produced nothing is simply absent.
+fn join_compression_meta(pre: Option<String>, post: Option<String>) -> Option<String> {
+    match (pre, post) {
+        (Some(a), Some(b)) if !b.is_empty() => Some(format!("{a}; {b}")),
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,7 +1131,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             };
             let account_label = account.as_ref().map(|a| a.label());
             match result {
-                TryResult::Responded(resp, usage) => {
+                TryResult::Responded(resp, usage, post) => {
                     state.circuits.record_success(&circuit_key);
                     // A live SSE stream reports its usage only at the end, so the pump
                     // writes that entry itself (usage == None).
@@ -1107,8 +1153,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             client_ip: req.client_ip.clone(),
                             status: 200,
                             latency_ms: started.elapsed().as_millis() as u64,
-                            tokens_saved,
-                            compressed: compressed_flag,
+                            // Both stages count: the pre-translation savings plus the
+                            // second pass over the translated wire body.
+                            tokens_saved: tokens_saved + post.tokens_saved,
+                            compressed: compressed_flag || post.tokens_saved > 0,
                             prompt_tokens: u.prompt,
                             completion_tokens: u.completion,
                             // The field means "the client asked for a stream",
@@ -1119,7 +1167,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             stream: req.stream,
                         });
                     }
-                    return attach_compression_header(resp, compression_header_value.clone());
+                    return attach_compression_header(
+                        resp,
+                        join_compression_meta(compression_header_value.clone(), post.header),
+                    );
                 }
                 TryResult::Next(err) => {
                     let kind = FailureKind::from_status(err.status);
@@ -2873,6 +2924,40 @@ async fn try_candidate(
         upstream_stream,
         wire_entry.requires_plain_string_content,
     );
+    // Post-translation compression (parity: `applyPostTranslationCompression`).
+    // The translated body is the exact wire shape the provider receives, so a
+    // second pass can shrink scaffolding the inbound body never carried
+    // (target-specific wrappers, renamed tool catalogues). Fail-open: a non-win
+    // leaves the body untouched, and an `off` selection is the engine's own
+    // documented no-op (`apply` hands back the body clone with no stats and no
+    // header), so no second `resolve_mode` probe is needed here.
+    let mut post_tx = PostTx::default();
+    if post_translation_gate(req.inbound_format, wire_format) {
+        let post_cfg = state
+            .compression_config
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| state.config.compression.clone());
+        let applied = crate::compression::apply(
+            &upstream_body,
+            &post_cfg,
+            req.compression_header.as_deref(),
+        );
+        // Only a real reduction is swapped in and reported; anything else keeps
+        // the translated body byte-identical, which is what preserves the
+        // provider-side prompt cache.
+        let saved = applied
+            .stats
+            .as_ref()
+            .filter(|s| s.compressed_tokens < s.original_tokens)
+            .map(|s| (s.original_tokens - s.compressed_tokens).max(0))
+            .unwrap_or(0);
+        if saved > 0 {
+            post_tx.tokens_saved = saved;
+            post_tx.header = applied.response_header.clone();
+            upstream_body = applied.body;
+        }
+    }
     // Never ask an upstream for more output than it advertises. The client cap
     // is already clamped this way inside the window-fit test, so clamping here
     // keeps the dispatched request consistent with the fit decision.
@@ -3130,14 +3215,15 @@ async fn try_candidate(
                     account_label.clone(),
                     crate::compression::estimate_body_tokens(&req.body).max(0) as u64,
                     ctx.started,
-                    ctx.tokens_saved,
-                    ctx.compressed,
+                    ctx.tokens_saved + post_tx.tokens_saved,
+                    ctx.compressed || post_tx.tokens_saved > 0,
                     req.endpoint.clone(),
                     req.reasoning_effort.clone(),
                     req.client_ip.clone(),
                     req.requester.clone(),
                 ),
                 None,
+                post_tx.clone(),
             )
         } else {
             // forceStream provider (kimi-style): fold upstream SSE into JSON
@@ -3173,6 +3259,7 @@ async fn try_candidate(
                             &cand.model,
                         )),
                         Some(u),
+                        post_tx.clone(),
                     )
                 }
                 Err(e) => TryResult::Next(e),
@@ -3219,7 +3306,7 @@ async fn try_candidate(
                         "upstream reported no usage; reporting an estimate"
                     );
                 }
-                TryResult::Responded(sse_response(frames), Some(u))
+                TryResult::Responded(sse_response(frames), Some(u), post_tx.clone())
             }
         } else {
             {
@@ -3251,7 +3338,7 @@ async fn try_candidate(
                         );
                     }
                 }
-                TryResult::Responded(json_response(reply), Some(u))
+                TryResult::Responded(json_response(reply), Some(u), post_tx.clone())
             }
         }
     }
@@ -6384,5 +6471,73 @@ mod strip_stateful_history_tests {
             404,
             "No endpoints found that support image input"
         ));
+    }
+}
+
+#[cfg(test)]
+mod post_translation_tests {
+    use super::*;
+
+    #[test]
+    fn post_translation_gate_matches_the_upstream_rule() {
+        // Claude→Claude is the identity pair: the translated body *is* the
+        // inbound body the pre-translation stage already measured.
+        assert!(!post_translation_gate(Format::Claude, ProvFormat::Claude));
+        // Any other Claude/OpenAI/Responses target is eligible.
+        assert!(post_translation_gate(Format::Claude, ProvFormat::OpenAI));
+        assert!(post_translation_gate(Format::OpenAI, ProvFormat::Claude));
+        assert!(post_translation_gate(
+            Format::OpenAI,
+            ProvFormat::OpenAIResponses
+        ));
+        // Gemini is not a target upstream runs the stage for.
+        assert!(!post_translation_gate(Format::OpenAI, ProvFormat::Gemini));
+    }
+
+    #[test]
+    fn compression_meta_accumulates_instead_of_replacing() {
+        assert_eq!(
+            join_compression_meta(Some("lite".into()), Some("standard".into())).as_deref(),
+            Some("lite; standard")
+        );
+        assert_eq!(
+            join_compression_meta(Some("lite".into()), None).as_deref(),
+            Some("lite")
+        );
+        assert_eq!(
+            join_compression_meta(None, Some("standard".into())).as_deref(),
+            Some("standard")
+        );
+        assert_eq!(join_compression_meta(None, None), None);
+        // An empty post stage must not leave a dangling separator.
+        assert_eq!(
+            join_compression_meta(Some("lite".into()), Some(String::new())).as_deref(),
+            Some("lite")
+        );
+    }
+
+    #[test]
+    fn a_post_translation_win_is_only_reported_when_it_shrank_the_body() {
+        // Mirrors the call site's accounting: the stats' difference is what
+        // gets added to `tokens_saved`, and a non-win reports nothing.
+        let cfg = crate::compression::CompressionConfig {
+            enabled: true,
+            default_mode: crate::compression::CompressionMode::Standard,
+            ..Default::default()
+        };
+        let body = serde_json::json!({
+            "model": "claude-sonnet-4",
+            "system": "you are a terse coding assistant",
+            "max_tokens": 512,
+            "messages": [
+                {"role": "user", "content": "thanks, sure, absolutely please go ahead and fix the login bug quickly, the session token expiry breaks the automated nightly tests every single time and it is really quite extremely annoying to deal with today"},
+                {"role": "user", "content": "and now the live instruction that must stay verbatim for the current turn"}
+            ]
+        });
+        let applied = crate::compression::apply(&body, &cfg, Some("standard"));
+        // The Claude `system` field is not a messages entry: no stage touches it.
+        assert_eq!(applied.body["system"], body["system"]);
+        let stats = applied.stats.expect("caveman reports stats");
+        assert!(stats.compressed_tokens < stats.original_tokens);
     }
 }

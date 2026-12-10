@@ -761,6 +761,48 @@ mod tests {
         assert!(applied.response_header.is_none());
     }
 
+    // ---- post-translation stage (chatCore.ts:2650) --------------------------
+    // The engine runs a second time over the *translated* wire body. These
+    // cover the two shapes that call site can hand it.
+
+    #[test]
+    fn claude_wire_body_compresses_and_keeps_system_untouched() {
+        let body = json!({
+            "model": "claude-sonnet-4",
+            "system": "you are a terse coding assistant",
+            "max_tokens": 512,
+            "messages": [
+                {"role": "user", "content": "thanks, sure, absolutely please go ahead and fix the login bug quickly, the session token expiry breaks the automated nightly tests every single time and it is really quite extremely annoying to deal with today"},
+                {"role": "user", "content": "and now the live instruction that must stay verbatim for the current turn"}
+            ]
+        });
+        let applied = apply(&body, &config(), Some("standard"));
+        // `system` sits at the top level on the Claude wire, not in `messages`:
+        // the engine rewrites only the transcript.
+        assert_eq!(applied.body["system"], body["system"]);
+        assert_eq!(applied.body["max_tokens"], body["max_tokens"]);
+        let stats = applied.stats.as_ref().expect("caveman reports stats");
+        assert!(stats.compressed_tokens < stats.original_tokens);
+    }
+
+    #[test]
+    fn responses_wire_body_is_skipped_without_error() {
+        // No `messages` array → documented no-op, not a failure. This is what
+        // keeps the post-translation call site safe on a Responses target.
+        let body = json!({
+            "model": "gpt-5",
+            "input": [{"role": "user", "content": "hello there, this is a prompt"}],
+            "max_output_tokens": 256
+        });
+        let applied = apply(&body, &config(), Some("lite"));
+        assert_eq!(applied.body, body);
+        assert!(applied.stats.is_none());
+        assert_eq!(
+            applied.response_header.as_deref(),
+            Some("lite; source=skipped")
+        );
+    }
+
     // ---- preserve_order: the prompt cache is load-bearing -------------------
     //
     // The upstream prompt cache is keyed on the request prefix byte-for-byte.
