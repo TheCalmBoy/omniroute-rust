@@ -337,10 +337,13 @@ Anchors at `ede6e44` — re-grep before editing, they will drift again:
 - `clamp_output_tokens` body `chat_core.rs:1788`, dispatch call `:2882` (this brief's `:2851` is
   the `ceiling` array immediately above it)
 
-**`candidate.hidden` is still shape, not behaviour.** `grep -rn 'candidate.hidden' src/` finds only
-the two write sites in `expand_specs` (`combo.rs:591`, `:625`, plus the literal at `:646`); nothing
-reads it at dispatch. The only exclusion is still `state.model_is_hidden(..)` at `:466`. Do not
-report hidden-member pruning as done, and do not wire it in this wave.
+**`candidate.hidden` is read in exactly one place, and it is not dispatch.** `grep -rn
+'candidate.hidden' src/` finds three sites: the two writes in `expand_specs` (`combo.rs:591`,
+`:625`, plus the literal at `:646`) and one read — `visible_combo_candidates` (`models.rs:22`, added
+in `ede6e44`) filters hidden members out of the `/models` listing, reached from `models.rs:173` and
+`:271`. Dispatch never looks at the field: `resolve_candidates_with` (`combo.rs:852`, entered from
+`chat_core.rs:674`) still prunes only via `state.model_is_hidden(..)` at `:466`. Do not report
+hidden-member pruning as done, and do not wire it in this wave.
 
 **Where the schedule filter belongs now.** `expand_specs` resolves per-target metadata once at
 `:571` and stamps `hidden`/`quota_only`/`label` onto the candidate. Put the schedule accept/reject
