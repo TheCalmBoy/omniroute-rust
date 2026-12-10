@@ -1548,3 +1548,25 @@ The brief has **21 bytes** of headroom under the 40 KB cap (40,939 / 40,960), so
 correction needs a trim first; this note stays in REPORT.md for that reason.
 `src/` was clean when the peer committed and `catchup/` is clean now; nothing was dispatched, because
 Gap 4 landed and the SQLite spike is still gated on the manual `Cargo.toml` approval.
+
+**Tick 72c — `wave-xlate/TASK.md` was still dispatchable and wrong.** It carried `OPEN — re-scoped` for
+Gap 4 in its status table and "the only dispatchable gap" in its execution order, so a worker handed
+that brief would have added a *second* `compression::apply` call site beside the one `1e49c2b` already
+put in `try_candidate`. Corrected in place: table status `LANDED 1e49c2b`, §3 headed as the record, the
+Gap 4 dispatch checklist marked historical, the execution order struck, and the integration bullet now
+names the new test plus the two residuals that are genuinely open (fail-open on a forced engine error —
+needs a source seam; `tokens_saved` asserted in the request log). Briefs are now consistent with the
+tree: `wave-sqlite` waits on the manual `Cargo.toml` approval, `wave-xlate` has nothing dispatchable.
+
+**The post-tx integration test (`c3e9bd6`, recorded by the tick-72 sweep) needed a lane where the second
+stage is the winner.** On the existing `compression_via_request_header` lane (OpenAI→OpenAI) the gate
+admits the stage, but the pre pass has already truncated the tool result and lite's truncation bails
+when `marked.chars().count() >= content.chars().count()` (`lite.rs:108-110`), so the second pass is
+idempotent and appends nothing — asserting two segments there would have been a false expectation. A
+Claude client puts the tool result inside a `user` message as a `tool_result` block, which the pre pass
+cannot truncate (`lite.rs:96` matches only `role:"tool"` *string* content); `openai_claude.rs:153-163` is
+what turns it into that message, so the post pass is the only stage that can win and
+`matches("lite; source=request-header").count() == 2` is a real assertion — it fails the moment the call
+site is removed, and the recorded upstream body proves the payload was truncated. Static verify, no local
+cargo: `rustfmt --emit stdout` rc=0 and the new function is byte-identical to rustfmt's own output;
+`git diff --check` clean. **CI owes `c3e9bd6` a build.**

@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last refreshed: 2026-12-10 21:15Z (tick 69, driver). HEAD `d23be5c` on `catchup/main`, **not pushed** (HOLD); no CI run owed — docs only. Both worker briefs (`wave-sqlite`, `wave-xlate`) were re-verified line-by-line against this HEAD this tick; see Tick 69 at the end of this file. **Gap 2 schema is WIRED**: `chat_core.rs:2926` (was `:2889` when it landed) calls `normalize_request_for_wire_in_place(&mut upstream_body, wire_format == ProvFormat::OpenAIResponses, wire_format == ProvFormat::OpenAI, &cand.provider, &cand.model)` (wiring in `3097047`, from the live lane), and `openai_claude.rs:363`/`:535`/`:565` sanitise the `tool_use`/`tool_result` id pair. **One defect in §1.1 was fixed while wiring it:** the spec named only the two `tool_use` sites, but upstream sanitises the *pair* (`claudeHelper.ts:762-775` also rewrites `tool_result.tool_use_id`), so sanitising one side turns `call.abc:123` into `call_abc_123` on the tool_use while the tool_result keeps the raw id — Anthropic answers 400 "unexpected tool_use_id". Both sides now go through `claude_wire_tool_id`, which passes an absent or empty id through unchanged instead of minting a random one. Two tests pin it: `replay_keeps_one_sanitised_id_for_the_call_and_its_result` and `response_tool_use_ids_are_anthropic_safe_even_when_absent` (`6d10509`). Remaining translator work: Gap 3 `deepseek-web` is blocked on a provider lane the fork does not have (catalog entry only, `providers.json:1371`); Gap 4 post-translation compression **LANDED** at `1e49c2b` (tick 71) — call site in `try_candidate`, savings accumulated, header `; `-joined; see Tick 71 at the end of this file. Header rule: this header records the head *before* this tick's commit.
+Last refreshed: tick 72c (2026-12-11, cron driver). HEAD `cabdf90` on `catchup/main`, 9 commits ahead of origin, **not pushed** (HOLD); **CI owes `c3e9bd6` a build** — it adds `post_translation_compression_reports_both_stages_in_the_header` (`tests/integration.rs:2113`), the post-translation stage's integration half. Both worker briefs (`wave-sqlite`, `wave-xlate`) were re-verified line-by-line against this HEAD; see Ticks 71–72c at the end of this file. **Gap 2 schema is WIRED**: `chat_core.rs:2926` (was `:2889` when it landed) calls `normalize_request_for_wire_in_place(&mut upstream_body, wire_format == ProvFormat::OpenAIResponses, wire_format == ProvFormat::OpenAI, &cand.provider, &cand.model)` (wiring in `3097047`, from the live lane), and `openai_claude.rs:363`/`:535`/`:565` sanitise the `tool_use`/`tool_result` id pair. **One defect in §1.1 was fixed while wiring it:** the spec named only the two `tool_use` sites, but upstream sanitises the *pair* (`claudeHelper.ts:762-775` also rewrites `tool_result.tool_use_id`), so sanitising one side turns `call.abc:123` into `call_abc_123` on the tool_use while the tool_result keeps the raw id — Anthropic answers 400 "unexpected tool_use_id". Both sides now go through `claude_wire_tool_id`, which passes an absent or empty id through unchanged instead of minting a random one. Two tests pin it: `replay_keeps_one_sanitised_id_for_the_call_and_its_result` and `response_tool_use_ids_are_anthropic_safe_even_when_absent` (`6d10509`). Remaining translator work: Gap 3 `deepseek-web` is blocked on a provider lane the fork does not have (catalog entry only, `providers.json:1371`); Gap 4 post-translation compression **LANDED** at `1e49c2b` (tick 71) — call site in `try_candidate`, savings accumulated, header `; `-joined; see Tick 71 at the end of this file. Header rule: this header records the head *before* this tick's commit.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. The original 8h wall limit passed with deliverables unfinished; the driver now runs per-tick on the 10-min schedule and stops at the DONE condition, not the clock.
@@ -2631,3 +2631,29 @@ carry is Gap 4 (post-translation compression), which is a dispatch decision, not
   `post_translation_compression_reports_both_stages_in_the_header` to `tests/integration.rs` (+68 lines,
   asserts the `; `-joined two-segment `x-omniroute-compression` header through the mock upstream). That was
   the last open spec checkbox; it is now code, and **CI owes it a build**.
+
+## Tick 72c — 2026-12-10 20:58Z (cron orchestrator) — the brief that was still dispatchable
+
+**0 source commits this tick (the test is `c3e9bd6`, recorded above), 1 brief corrected.**
+
+- `catchup/wave-xlate/TASK.md` still said Gap 4 was `OPEN — re-scoped` in its status table, and its
+  execution order called it "the only dispatchable gap". Dispatched as written, a worker would have
+  added a second `compression::apply` call site beside the one `1e49c2b` already put in
+  `try_candidate`. Corrected in place: status `LANDED 1e49c2b`, §3 heading and the Gap 4 dispatch
+  checklist marked historical, the execution order struck, and the integration bullet now names
+  `tests/integration.rs:2113` plus the two residuals that are genuinely open (fail-open on a forced
+  engine error — needs a source seam; a `tokens_saved` assertion in the request log).
+- **Why the new test had to use the Claude→OpenAI lane** (the sweep above records that the test
+  exists, not what it proves): `compression_via_request_header` is OpenAI→OpenAI, which the gate
+  admits, but its pre pass has already truncated the tool result, and lite's truncation bails when
+  `marked.chars().count() >= content.chars().count()` (`lite.rs:108-110`) — so the second pass is
+  idempotent and reports nothing. Asserting two segments there would have been false. A Claude client
+  puts the tool result in a `user` message as a `tool_result` block, which the pre pass cannot touch
+  (it truncates only `role:"tool"` *string* content, `lite.rs:96`); the translation is what creates
+  that message (`openai_claude.rs:153-163`), so the post stage is the only stage that can win and the
+  two-segment count is a real assertion rather than an accident.
+- Verify (no local cargo): `rustfmt --emit stdout` rc=0 and the new function is byte-identical to
+  rustfmt's own output; `git diff --check` clean on `tests/` and `catchup/`. CI still owes `c3e9bd6`
+  a build.
+- No push. No `src/` write. Nothing dispatched: `wave-sqlite` waits on the manual `Cargo.toml`
+  approval, `wave-xlate` now has nothing dispatchable.
