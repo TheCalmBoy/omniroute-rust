@@ -89,24 +89,34 @@ All seven exist once each in `src/translate/schema_guard.rs`; the 7 fixtures abo
 Format-aware entry point: `normalize_request_for_wire_in_place` — `:1107`
 (`body, responses_wire, openai_wire, provider, model`).
 
-### §1.1 WIRED (3097047 + 6d10509) — the four call sites landed
+### §1.1 WIRED (3097047 + 6d10509 + tick 61) — all five call sites landed
 
-`3097047` and `6d10509` closed this section. What shipped differs from the plan in one
-load-bearing way, recorded here so a later pass does not "restore" the bug:
+`3097047`, `6d10509` and the tick-61 streaming fix closed this section. What shipped differs
+from the plan in one load-bearing way, recorded here so a later pass does not "restore" the bug:
 
 - `chat_core.rs:2889` calls `normalize_request_for_wire_in_place(&mut upstream_body,
   wire_format == ProvFormat::OpenAIResponses, wire_format == ProvFormat::OpenAI,
   &cand.provider, &cand.model)`, exactly as item 1 specified.
-- `openai_claude.rs:349` (response) sanitises `tool_use.id` with `sanitize_tool_id`, which mints
+- `openai_claude.rs:363` (response) sanitises `tool_use.id` with `sanitize_tool_id`, which mints
   `tool_<uuid>` for an absent id — upstream does the same (`responseTranslator.ts:938-944`).
-- **The pair, not just the two ids:** `openai_claude.rs:521` (`tool_result.tool_use_id`) and
-  `:550` (`tool_use.id`, request path) both go through one helper, `claude_wire_tool_id`. Upstream
-  rewrites *both* sides (`claudeHelper.ts:762-775`); sanitising only the tool_use side makes
-  `call.abc:123` become `call_abc_123` while its result keeps the raw id, and Anthropic rejects
-  the history with `unexpected tool_use_id`. The helper also passes an absent/empty id through
-  unchanged — minting one there would name a call that never happened.
+- **The pair, not just the two ids:** `openai_claude.rs:535` (`tool_result.tool_use_id`) and
+  `:565` (`tool_use.id`, request path) both go through one helper, `claude_wire_tool_id` (defined
+  `:11`). Upstream rewrites *both* sides (`claudeHelper.ts:762-775`); sanitising only the tool_use
+  side makes `call.abc:123` become `call_abc_123` while its result keeps the raw id, and Anthropic
+  rejects the history with `unexpected tool_use_id`. The helper also passes an absent/empty id
+  through unchanged — minting one there would name a call that never happened.
+- **The fifth site was the streaming path** — `stream.rs:142` (`content_block_start` for a streamed
+  `tool_use`) still emitted the raw chunk id, or the constant `toolu_0` when the id was absent, which
+  also made two id-less calls in one turn collide on one id. It now goes through `sanitize_tool_id`,
+  matching upstream `createToolCallEntry` (`response/openai-to-claude.ts:217-219`).
 - Tests: `replay_keeps_one_sanitised_id_for_the_call_and_its_result`,
-  `response_tool_use_ids_are_anthropic_safe_even_when_absent`.
+  `response_tool_use_ids_are_anthropic_safe_even_when_absent`,
+  `streamed_tool_ids_are_anthropic_safe_and_never_collide`.
+
+Known residual (not a regression, same as upstream's simpler path): a streamed call whose id only
+arrives in a *later* chunk keeps the minted id for that block — upstream's `adoptToolCallIdentity`
+(`:236-246`) replaces it before the block start. The fork emits the block on first sight of the
+index, so adoption would need block-start deferral; separate task.
 
 Original plan, kept for the record:
 
@@ -148,7 +158,8 @@ Upstream: `open-sse/handlers/chatCore/postTranslationCompression.ts`.
 - [x] 7 fixtures exist in `src/translate/schema_guard_tests.rs` (32 tests total) — `76614f1`.
 - [x] 7 functions exported from `schema_guard.rs` — `76614f1`.
 - [x] `chat_core.rs:2889` calls `normalize_request_for_wire_in_place` with `wire_format` — `3097047`, CI green `48471595252`.
-- [x] `sanitize_tool_id` / `claude_wire_tool_id` called at `openai_claude.rs:349`, `:521`, `:550` — `6d10509`, two pairing tests.
+- [x] `sanitize_tool_id` / `claude_wire_tool_id` called at `openai_claude.rs:363`, `:535`, `:565` — `6d10509`, two pairing tests.
+- [x] `stream.rs:142` sanitises the streamed `content_block_start` `tool_use.id` — tick 61, `streamed_tool_ids_are_anthropic_safe_and_never_collide`.
 - [x] Local suite on the committed tree: 580 lib (+2), 13 backup_http, 46 integration, 0 failed.
 - [x] `Cargo.toml`/`Cargo.lock` untouched; no `unsafe`; no `.github/` edit. CI green is the verification (no local cargo).
 
