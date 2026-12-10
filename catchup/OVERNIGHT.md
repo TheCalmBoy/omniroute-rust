@@ -1,9 +1,15 @@
 # Overnight — OmniRoute Rust catch-up
 
-Updated 2026-12-11 00:23Z (tick 72, cron orchestrator). Branch `catchup/main`, HEAD `d0ea31a`, nothing
+Updated 2026-12-11 00:40Z (tick 72, cron orchestrator). Branch `catchup/main`, HEAD `b1cd23d`, nothing
 pushed (DECISION 2: HOLD). Ten kanban cards: all `done`. No agent is live and none can be dispatched.
 
-Tick 72 was an idle sweep: nothing live (all `or3-*`/`or5-*` containers exited 3–4 days ago, no
+**Nothing dispatchable remains.** The one open item from ticks 69–71 — the integration test asserting the
+two-segment `x-omniroute-compression` header — landed mid-sweep as `c3e9bd6` (00:35Z): +68 lines in
+`tests/integration.rs`, `post_translation_compression_reports_both_stages_in_the_header`, driving a
+request through the mock upstream. Every spec checkbox on the wave-xlate lane is now code. **CI owes a
+build to `1e49c2b` and `c3e9bd6`.**
+
+Tick 72 itself was an idle sweep: nothing live (all `or3-*`/`or5-*` containers exited 3–4 days ago, no
 `/run/user/1000/or-agent.sock`), all ten map cards' code verified present in-tree, no `src/` edit, no
 source commit. One new finding is recorded below under Blockers: the `deepseek-web` and `schema-coerce`
 queue reports claim a port but their patches are 0 bytes and their symbols are absent from the tree, so
@@ -38,18 +44,10 @@ the mode twice and admitted bodies the pre-translation stage had already measure
 
 ## Remaining
 
-- **Integration test for the post-tx stage.** The spec checkbox "both verified by an integration test" is
-  only half met: the unit tests pin the gate, the meta join and the win accounting, but nothing drives a
-  request through the mock upstream in `tests/integration.rs` and asserts the two-segment
-  `x-omniroute-compression` header. That file already has the pieces (a `Seen` body recorder per mock
-  route); this is the next dispatchable item and needs a build, so it wants a worker with CI access, not
-  this driver.
-- **CI must verify `1e49c2b`.** No local cargo ran (project rule). What was checked locally: `rustfmt`
-  parses both files, `git diff --check` clean, exactly one new production `compression::apply` call site
-  outside `src/compression/`, and every changed symbol checked by read (`estimate_body_tokens -> i64`,
-  `resolve_mode -> (CompressionMode, PlanSource)`, `CompressionStats.original_tokens: i64`,
-  `state.compression_config: RwLock<CompressionConfig>`, `TryResult::Responded` one match arm + five
-  construction sites).
+- **CI must verify `c3e9bd6` and `1e49c2b`.** No local cargo ran (project rule, 96% `/home`). What was
+  checked locally on the new test: `git diff --check` clean, the file compiles-by-read against the existing
+  `Seen` recorder and mock-route helpers, and the assertion targets the `; `-joined header that
+  `join_compression_meta` produces.
 - **Gap 3 (deepseek-web)** stays blocked: catalog entry only (`providers.json:1371`), no executor or
   translator lane. Provider-lane task, not a translator task.
 - **Wave SQLite** needs a human to approve the `Cargo.toml` exception (sqlx + `sqlite` feature, same

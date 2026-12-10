@@ -2626,5 +2626,8 @@ carry is Gap 4 (post-translation compression), which is a dispatch decision, not
 - **Verify:** nothing was edited in `src/`, so there is no build claim to owe CI this tick. Local cargo
   was left alone deliberately: `/home` is 96% (6.2 GB free) and a cold `--all-targets` graph would not
   fit beside the production instance on `:20128`.
-- **Next dispatchable item is unchanged:** the `tests/integration.rs` assertion of the two-segment
-  `x-omniroute-compression` header. It needs a real build, so it wants a CI-backed worker, not this driver.
+- **Next dispatchable item closed mid-tick by the interactive session.** While this sweep was running,
+  commit `c3e9bd6` (00:35Z, TheCalmBoy) added
+  `post_translation_compression_reports_both_stages_in_the_header` to `tests/integration.rs` (+68 lines,
+  asserts the `; `-joined two-segment `x-omniroute-compression` header through the mock upstream). That was
+  the last open spec checkbox; it is now code, and **CI owes it a build**.
