@@ -2110,6 +2110,74 @@ async fn compression_via_request_header() {
 }
 
 #[tokio::test]
+async fn post_translation_compression_reports_both_stages_in_the_header() {
+    let (mock_base, seen) = spawn_mock().await;
+    let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
+
+    // The two-stage header only proves anything when the *second* stage is the
+    // one that shrank the body. A Claude client is the cheapest way to get
+    // there: on the Claude wire a tool result lives inside a `user` message as
+    // a `tool_result` content block, and the pre-translation pass only
+    // truncates `role:"tool"` string messages, so it has nothing to cut.
+    // Translating to an OpenAI provider splits the block into exactly that
+    // message, and the post-translation pass then truncates it — the
+    // target-specific shape the inbound body never carried.
+    let tool_output = "filler line ".repeat(400); // 4800 chars
+    let resp = reqwest::Client::new()
+        .post(format!("{gw}/v1/messages"))
+        .bearer_auth("test-key")
+        .header("x-omniroute-compression", "lite")
+        .json(&json!({
+            "model": "openai-compatible-beta/mock-model",
+            "max_tokens": 20,
+            "messages": [
+                {"role": "user", "content": "check the build output"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu1", "name": "get", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu1", "content": tool_output}
+                ]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // Each stage contributes one `mode; source=…` segment, `; `-joined. The
+    // pre stage cannot report `tokens=` here (lite returns no stats when it
+    // applies nothing), so a second segment can only come from the post stage
+    // actually shrinking the translated body.
+    let meta = resp
+        .headers()
+        .get("x-omniroute-compression")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(
+        meta.matches("lite; source=request-header").count(),
+        2,
+        "both compression stages must report: {meta}"
+    );
+
+    let last = seen.lock().unwrap().clone().unwrap();
+    let tool = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("tool"))
+        .expect("the translated tool result reached the upstream");
+    let content = tool["content"].as_str().unwrap();
+    assert!(
+        content.contains("...[truncated]"),
+        "the post-translation stage must be the one that shrank it: {}",
+        content.len()
+    );
+    assert!(content.chars().count() < 2200);
+}
+
+#[tokio::test]
 async fn compression_modes_report_real_body_savings() {
     let (mock_base, seen) = spawn_mock().await;
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
