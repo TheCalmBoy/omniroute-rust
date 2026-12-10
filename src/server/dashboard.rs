@@ -1510,6 +1510,8 @@ pub async fn combos_managed(
         out.push(serde_json::json!({
             "id": c.id, "name": c.name, "strategy": strategy,
             "providers": c.providers, "models": c.models, "enabled": c.enabled,
+            // The step list the editor hydrates from (steps.ts@v3.8.55).
+            "targets": c.targets,
             "source": "managed",
             "category": if c.is_deterministic() { "deterministic" } else { "smart" },
             "tags": c.tags, "default_model": c.default_model,

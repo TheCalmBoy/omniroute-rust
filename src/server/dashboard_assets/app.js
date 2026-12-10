@@ -2476,7 +2476,11 @@ PAGES.combos = {
                 <button class="icon-btn" data-act="copy" title="${esc(kw('copyComboName', 'Copy combo name'))}"><span class="material-symbols-outlined" style="font-size:14px">content_copy</span></button>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
-                ${provs.length ? provs.slice(0, 3).map((p, i) => `<code class="muted small" style="background:var(--color-bg-alt);padding:2px 6px;border-radius:4px">${esc(p)}${i < Math.min(3, provs.length) - 1 ? ' →' : ''}</code>`).join('') : `<span class="muted small">${esc(kw('noModels', 'No models'))}</span>`}
+                ${provs.length ? provs.slice(0, 3).map((p, i) => {
+                  const sm = (c.targets || []).find((t) => t.target === p) || {};
+                  const flags = [sm.fallback_only_on_quota_exhaustion ? kw('stepQuota', 'quota-only') : '', sm.hidden ? kw('stepHidden', 'hidden') : '', sm.weight ? 'w' + sm.weight : ''].filter(Boolean).join(' · ');
+                  return `<code class="muted small" style="background:var(--color-bg-alt);padding:2px 6px;border-radius:4px" title="${esc(p + (flags ? ' · ' + flags : ''))}">${esc(sm.label || p)}${flags ? ' · ' + esc(flags) : ''}${i < Math.min(3, provs.length) - 1 ? ' →' : ''}</code>`;
+                }).join('') : `<span class="muted small">${esc(kw('noModels', 'No models'))}</span>`}
                 ${provs.length > 3 ? `<span class="muted small">${esc(kw('more', '+{count} more').replace('{count}', provs.length - 3))}</span>` : ''}
               </div>
               ${m ? `<div style="display:flex;gap:12px;margin-top:6px" class="muted small">
@@ -2626,6 +2630,17 @@ PAGES.combos = {
         strategy: (existing && existing.strategy) || 'priority',
         providers: [...((existing && existing.providers) || [])],
         models: [...((existing && existing.models) || [])],
+        // Per-step metadata, index-aligned with `providers` (the v3.8.55 step
+        // object): weight, label, hidden and the quota-only reserve gate.
+        meta: ((existing && existing.providers) || []).map((spec) => {
+          const t = ((existing && existing.targets) || []).find((x) => x.target === spec) || {};
+          return {
+            weight: t.weight || 0,
+            label: t.label || '',
+            hidden: !!t.hidden,
+            quota: !!t.fallback_only_on_quota_exhaustion,
+          };
+        }),
         tags: [...((existing && existing.tags) || [])],
         enabled: existing ? existing.enabled !== false : true,
       };
@@ -2692,17 +2707,32 @@ PAGES.combos = {
         $('cb-cancel').addEventListener('click', () => { $('modal').style.display = 'none'; });
       };
       const validName = () => /^[a-zA-Z0-9_\-./]+$/.test(st.name.trim());
-      const stepRow = (entry, i) => `
-        <div class="endpoint-row">
+      const freshMeta = () => ({ weight: 0, label: '', hidden: false, quota: false });
+      const stepAdd = (spec) => { st.providers.push(spec); st.meta.push(freshMeta()); };
+      const stepMove = (i, j) => {
+        [st.providers[i], st.providers[j]] = [st.providers[j], st.providers[i]];
+        [st.meta[i], st.meta[j]] = [st.meta[j], st.meta[i]];
+      };
+      const stepRemove = (i) => { st.providers.splice(i, 1); st.meta.splice(i, 1); };
+      const stepRow = (entry, i) => {
+        const meta = st.meta[i] || freshMeta();
+        return `
+        <div class="endpoint-row" style="flex-wrap:wrap">
           <b>${i + 1}</b>
           <code style="flex:1;min-width:0">${esc(entry)}</code>
+          <input type="number" class="step-weight" data-i="${i}" min="0" max="100" step="0.5" value="${Number(meta.weight) || 0}" title="${esc(kw('stepWeightTitle', 'Weight for the weighted strategy (0 = unset)'))}" style="width:66px">
+          <input type="text" class="step-label" data-i="${i}" value="${esc(meta.label || '')}" placeholder="${esc(kw('stepLabelPlaceholder', 'label'))}" title="${esc(kw('stepLabelTitle', 'Shown on the combo row instead of the raw target'))}" style="width:96px">
+          <label class="muted small" title="${esc(kw('stepHiddenTitle', 'Keep this member out of /v1/models; the chain still reaches it'))}"><input type="checkbox" class="step-hidden" data-i="${i}" ${meta.hidden ? 'checked' : ''}> ${esc(kw('stepHidden', 'hidden'))}</label>
+          <label class="muted small" title="${esc(kw('stepQuotaTitle', 'Only try this member after a sibling runs out of quota'))}"><input type="checkbox" class="step-quota" data-i="${i}" ${meta.quota ? 'checked' : ''}> ${esc(kw('stepQuota', 'quota-only'))}</label>
           <button class="icon-btn" data-mv="up" data-i="${i}" title="${esc(kw('moveUp', 'Move up'))}" ${i === 0 ? 'disabled' : ''}><span class="material-symbols-outlined" style="font-size:14px">arrow_upward</span></button>
           <button class="icon-btn" data-mv="down" data-i="${i}" title="${esc(kw('moveDown', 'Move down'))}" ${i === st.providers.length - 1 ? 'disabled' : ''}><span class="material-symbols-outlined" style="font-size:14px">arrow_downward</span></button>
           <button class="icon-btn danger" data-mv="del" data-i="${i}" title="${esc(kw('removeModel', 'Remove'))}"><span class="material-symbols-outlined" style="font-size:14px">close</span></button>
         </div>`;
+      };
       // Redraws only the #cb-steps sequence box, preserving the global-search
       // input and scroll position (never call draw() from within step modes).
       const renderSteps = () => {
+        while (st.meta.length < st.providers.length) st.meta.push(freshMeta());
         const box = $('cb-steps');
         if (box) box.innerHTML = st.providers.length ? st.providers.map(stepRow).join('') : `<div class="na-note">${esc(kw('noModelsYet', 'No models added yet'))}</div>`;
       };
@@ -2829,7 +2859,7 @@ PAGES.combos = {
             if (m && isHiddenModel(p, m)) { toast(kw('hiddenModelUnavailable', 'This model is hidden for the selected provider.'), false); return; }
             const entry = m ? p + '/' + m : p;
             if (st.providers.includes(entry)) { toast(kw('builderDuplicateExact', 'This exact provider/model/account step is already in the combo.'), false); return; }
-            st.providers.push(entry);
+            stepAdd(entry);
             draw();
           });
         } else {
@@ -2849,12 +2879,12 @@ PAGES.combos = {
                   ${st.providers.includes(m) ? `<span class="tag">${esc(kw('builderGlobalAdded', 'Added'))}</span>` : `<button class="mini" data-gadd="${esc(m)}">+ ${esc(kw('builderGlobalAdd', 'Add'))}</button>`}</div>`).join('')
               + (hits.length ? `<div style="text-align:right;margin-top:4px"><button class="mini" data-gaddall>+ ${esc(kw('builderGlobalAddAll', 'Add all'))}</button></div>` : '');
             $('cb-g-results').querySelectorAll('[data-gadd]').forEach((b) => b.addEventListener('click', () => {
-              if (!st.providers.includes(b.dataset.gadd)) st.providers.push(b.dataset.gadd);
+              if (!st.providers.includes(b.dataset.gadd)) stepAdd(b.dataset.gadd);
               render(); renderSteps(); bindStepRows();
             }));
             const all = $('cb-g-results').querySelector('[data-gaddall]');
             if (all) all.addEventListener('click', () => {
-              hits.forEach((m) => { if (!st.providers.includes(m)) st.providers.push(m); });
+              hits.forEach((m) => { if (!st.providers.includes(m)) stepAdd(m); });
               render(); renderSteps(); bindStepRows();
             });
           };
@@ -2899,7 +2929,7 @@ PAGES.combos = {
               + section(kw('builderExistingGroup', 'Existing combos'), namedRows);
             $('cb-c-results').innerHTML = html || `<span class="muted small">${esc(kw('builderComboNoResults', 'No combo matches "{query}".').replace('{query}', $('cb-c-q').value))}</span>`;
             $('cb-c-results').querySelectorAll('[data-cadd]').forEach((b) => b.addEventListener('click', () => {
-              if (!st.providers.includes(b.dataset.cadd)) st.providers.push(b.dataset.cadd);
+              if (!st.providers.includes(b.dataset.cadd)) stepAdd(b.dataset.cadd);
               renderComboPicks(); renderSteps(); bindStepRows();
             }));
           };
@@ -2912,10 +2942,26 @@ PAGES.combos = {
         if (!box) return;
         box.querySelectorAll('[data-mv]').forEach((b) => b.addEventListener('click', () => {
           const i = Number(b.dataset.i);
-          if (b.dataset.mv === 'up' && i > 0) [st.providers[i - 1], st.providers[i]] = [st.providers[i], st.providers[i - 1]];
-          if (b.dataset.mv === 'down' && i < st.providers.length - 1) [st.providers[i + 1], st.providers[i]] = [st.providers[i], st.providers[i + 1]];
-          if (b.dataset.mv === 'del') st.providers.splice(i, 1);
+          if (b.dataset.mv === 'up' && i > 0) stepMove(i, i - 1);
+          if (b.dataset.mv === 'down' && i < st.providers.length - 1) stepMove(i, i + 1);
+          if (b.dataset.mv === 'del') stepRemove(i);
           renderSteps(); bindStepRows();
+        }));
+        box.querySelectorAll('.step-weight').forEach((el) => el.addEventListener('input', () => {
+          const m = st.meta[Number(el.dataset.i)];
+          if (m) m.weight = Math.max(0, Math.min(100, Number(el.value) || 0));
+        }));
+        box.querySelectorAll('.step-label').forEach((el) => el.addEventListener('input', () => {
+          const m = st.meta[Number(el.dataset.i)];
+          if (m) m.label = el.value;
+        }));
+        box.querySelectorAll('.step-hidden').forEach((el) => el.addEventListener('change', () => {
+          const m = st.meta[Number(el.dataset.i)];
+          if (m) m.hidden = el.checked;
+        }));
+        box.querySelectorAll('.step-quota').forEach((el) => el.addEventListener('change', () => {
+          const m = st.meta[Number(el.dataset.i)];
+          if (m) m.quota = el.checked;
         }));
       };
       const doSave = async () => {
@@ -2925,7 +2971,18 @@ PAGES.combos = {
         const btn = $('cb-save');
         btn.disabled = true;
         btn.textContent = kw('saving', 'Saving...');
-        const body = { id: st.id, name: st.name.trim(), strategy: st.strategy, providers: st.providers, models: st.models, tags: st.tags, enabled: st.enabled };
+        // The step object mirrors steps.ts@v3.8.55; `providers` stays for
+        // readers that only understand the flat list.
+        const targets = st.providers.map((target, i) => {
+          const m = st.meta[i] || {};
+          const step = { target };
+          if (Number(m.weight) > 0) step.weight = Number(m.weight);
+          if (m.label && m.label.trim()) step.label = m.label.trim();
+          if (m.hidden) step.hidden = true;
+          if (m.quota) step.fallback_only_on_quota_exhaustion = true;
+          return step;
+        });
+        const body = { id: st.id, name: st.name.trim(), strategy: st.strategy, providers: st.providers, models: st.models, targets, tags: st.tags, enabled: st.enabled };
         try {
           await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
           $('modal').style.display = 'none';
