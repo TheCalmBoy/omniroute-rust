@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last refreshed: 2026-12-10 21:15Z (tick 69, driver). HEAD `d23be5c` on `catchup/main`, **not pushed** (HOLD); no CI run owed — docs only. Both worker briefs (`wave-sqlite`, `wave-xlate`) were re-verified line-by-line against this HEAD this tick; see Tick 69 at the end of this file. **Gap 2 schema is WIRED**: `chat_core.rs:2926` (was `:2889` when it landed) calls `normalize_request_for_wire_in_place(&mut upstream_body, wire_format == ProvFormat::OpenAIResponses, wire_format == ProvFormat::OpenAI, &cand.provider, &cand.model)` (wiring in `3097047`, from the live lane), and `openai_claude.rs:363`/`:535`/`:565` sanitise the `tool_use`/`tool_result` id pair. **One defect in §1.1 was fixed while wiring it:** the spec named only the two `tool_use` sites, but upstream sanitises the *pair* (`claudeHelper.ts:762-775` also rewrites `tool_result.tool_use_id`), so sanitising one side turns `call.abc:123` into `call_abc_123` on the tool_use while the tool_result keeps the raw id — Anthropic answers 400 "unexpected tool_use_id". Both sides now go through `claude_wire_tool_id`, which passes an absent or empty id through unchanged instead of minting a random one. Two tests pin it: `replay_keeps_one_sanitised_id_for_the_call_and_its_result` and `response_tool_use_ids_are_anthropic_safe_even_when_absent` (`6d10509`). Remaining translator work: Gap 3 `deepseek-web` is blocked on a provider lane the fork does not have (catalog entry only, `providers.json:1371`); Gap 4 post-translation compression is OPEN with the engine already in-tree — the brief is dispatchable. Header rule: this header records the head *before* this tick's commit.
+Last refreshed: 2026-12-10 21:15Z (tick 69, driver). HEAD `d23be5c` on `catchup/main`, **not pushed** (HOLD); no CI run owed — docs only. Both worker briefs (`wave-sqlite`, `wave-xlate`) were re-verified line-by-line against this HEAD this tick; see Tick 69 at the end of this file. **Gap 2 schema is WIRED**: `chat_core.rs:2926` (was `:2889` when it landed) calls `normalize_request_for_wire_in_place(&mut upstream_body, wire_format == ProvFormat::OpenAIResponses, wire_format == ProvFormat::OpenAI, &cand.provider, &cand.model)` (wiring in `3097047`, from the live lane), and `openai_claude.rs:363`/`:535`/`:565` sanitise the `tool_use`/`tool_result` id pair. **One defect in §1.1 was fixed while wiring it:** the spec named only the two `tool_use` sites, but upstream sanitises the *pair* (`claudeHelper.ts:762-775` also rewrites `tool_result.tool_use_id`), so sanitising one side turns `call.abc:123` into `call_abc_123` on the tool_use while the tool_result keeps the raw id — Anthropic answers 400 "unexpected tool_use_id". Both sides now go through `claude_wire_tool_id`, which passes an absent or empty id through unchanged instead of minting a random one. Two tests pin it: `replay_keeps_one_sanitised_id_for_the_call_and_its_result` and `response_tool_use_ids_are_anthropic_safe_even_when_absent` (`6d10509`). Remaining translator work: Gap 3 `deepseek-web` is blocked on a provider lane the fork does not have (catalog entry only, `providers.json:1371`); Gap 4 post-translation compression **LANDED** at `1e49c2b` (tick 71) — call site in `try_candidate`, savings accumulated, header `; `-joined; see Tick 71 at the end of this file. Header rule: this header records the head *before* this tick's commit.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. The original 8h wall limit passed with deliverables unfinished; the driver now runs per-tick on the 10-min schedule and stops at the DONE condition, not the clock.
@@ -2572,3 +2572,37 @@ carry is Gap 4 (post-translation compression), which is a dispatch decision, not
   uncommitted.** Same functions, guaranteed collision. Either the session lands it (then the translator
   brief's last open gap closes) or it is dropped and `wave-xlate/TASK.md` goes to a worker.
 - `git diff --check` clean on the WIP and on `catchup/`. No cargo (no `src/` write). No push.
+
+## Tick 71 — 2026-12-10 20:17Z (cron orchestrator)
+
+**1 harvested, 0/5 agents live, commits `1e49c2b` (Gap 4) + this docs tick.**
+
+- **Sweep:** `pi-watchdog.sh` printed nothing and `podman ps` lists no running container; every `or3-*`
+  exited 3–4 days ago. `/run/user/1000/or-agent.sock` is absent, so no relaunch is possible — and none
+  is needed: all ten cards are `done`.
+- **Harvest:** the only unlanded work in the tree was the orphaned Gap 4 WIP (`M src/compression/mod.rs`,
+  `M src/core/chat_core.rs`) left by the session that stopped at 19:54Z. `catchup/queue/post-tx-compress/out/REPORT.md`
+  is a BLOCKED report — the pi worker declined it (no OmniGlyph callback in the fork) and shipped no code,
+  so the WIP was the real artefact.
+- **Implemented + committed (`1e49c2b`):** `post_translation_gate` plus the second `compression::apply`
+  call between `translate_request_body` and `clamp_output_tokens`; `PostTx { tokens_saved, header }` on
+  `TryResult::Responded`; savings added to the pre-translation count in the request log and OR-ed into
+  `compressed:`; `join_compression_meta` `; `-joins the stage header onto `x-omniroute-compression`.
+  **One edit made on harvest:** the WIP probed the mode with its own `resolve_mode(...)` before calling
+  `apply`, which resolved it twice per attempt and admitted bodies the pre-tx stage had already measured.
+  Dropped — `apply` is its own no-op on `off` (body clone, no stats, no header). One resolution, same
+  behaviour, and tick 69's "gate is broader than upstream" flag is now resolved rather than documented.
+- **Verify:** no cargo (project rule: build/test on GitHub Actions). `rustfmt --emit stdout` parses both
+  files; `git diff --check` clean; exactly one new production `compression::apply` call site outside
+  `src/compression/`. Type checks done by read: `estimate_body_tokens -> i64`, `resolve_mode ->
+  (CompressionMode, PlanSource)`, `CompressionStats.original_tokens: i64`, `state.compression_config:
+  RwLock<CompressionConfig>`, `TryResult::Responded` has one match arm and five construction sites, all
+  updated. **CI must verify the build and the five new tests.**
+- **Tests:** 2 in `compression::tests` (Claude wire body keeps top-level `system`; a Responses body is the
+  documented `lite; source=skipped` no-op), 3 in `core::chat_core::post_translation_tests` (gate truth
+  table, meta accumulation, win accounting). The win assertions rest on caveman stripping
+  `thanks/sure/absolutely` from the user role — rules at `caveman.rs:80`, existing fixture at `:584`,
+  `min_message_length` 50 against a ~200-char message.
+- **Left open:** the integration half of the spec checkbox — nothing yet drives a request through the mock
+  upstream in `tests/integration.rs` and asserts the two-segment header. That is the next dispatchable item.
+- No push. `docs/research/` and `docs/superpowers/` untouched.

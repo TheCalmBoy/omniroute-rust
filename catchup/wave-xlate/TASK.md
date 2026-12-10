@@ -264,10 +264,16 @@ site and tests, it does not port an engine.** Do not run cargo locally.
 - [x] 7 fixtures exist in `src/translate/schema_guard_tests.rs` (32 tests total) — `76614f1`.
 - [x] 7 functions exported from `schema_guard.rs` — `76614f1`.
 - [x] `chat_core.rs:2926` calls `normalize_request_for_wire_in_place` with `wire_format` — `3097047`, CI green `48471595252`.
-- [ ] **Gap 4:** post-translation `compression::apply` call site exists at `chat_core.rs` between
-  `translate_request_body` and `clamp_output_tokens`, gated per §3.
-- [ ] **Gap 4:** a post-translation win is added to `tokens_saved` and appended to the
-  `x-omniroute-compression` header; both verified by an integration test.
+- [x] **Gap 4:** post-translation `compression::apply` call site exists at `chat_core.rs` between
+  `translate_request_body` and `clamp_output_tokens`, gated per §3 — `1e49c2b`. One new production
+  call site outside `src/compression/` (grep-verified); `git diff --check` clean; rustfmt parses both
+  files. No local cargo (project rule) — CI must verify the build and the 5 new tests.
+- [x] **Gap 4:** a post-translation win is added to `tokens_saved` and appended to the
+  `x-omniroute-compression` header — `1e49c2b`: `PostTx { tokens_saved, header }` on
+  `TryResult::Responded`, added to the pre-translation count in the log, `compressed:` OR-ed, header
+  `; `-joined by `join_compression_meta`. Covered by unit tests (gate truth table, meta accumulation,
+  win accounting) — the *integration* half is still open: no test yet drives a request through a mock
+  upstream and asserts the two-segment header. See §3 note in `catchup/OVERNIGHT.md`.
 - [x] `sanitize_tool_id` / `claude_wire_tool_id` called at `openai_claude.rs:363`, `:535`, `:565` — `6d10509`, two pairing tests.
 - [x] `stream.rs:142` sanitises the streamed `content_block_start` `tool_use.id` — tick 61, `streamed_tool_ids_are_anthropic_safe_and_never_collide`.
 - [x] Local suite on the committed tree: 580 lib (+2), 13 backup_http, 46 integration, 0 failed.

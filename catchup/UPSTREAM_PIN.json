@@ -10,12 +10,18 @@
   "STABLE": {
     "ref": "v3.8.54-hotfix.1",
     "sha": "68013fa76eb4cc610b635fbc5cbc8d13b4c50b4a",
-    "note": "latest real tag; NO v3.8.55 tag exists"
+    "note": "last tag BEFORE v3.8.55. Corrected 2026-12-10: v3.8.55 IS tagged (see TAG_v3.8.55); the earlier 'NO v3.8.55 tag exists' line was a fetch-time artefact of a pin taken 2026-12-05T03:12, before that tag was published."
+  },
+  "TAG_v3.8.55": {
+    "ref": "v3.8.55",
+    "sha": "07315b10ac3293c54187b125a8041b097937bd19",
+    "tagged_at": "2026-12-06 02:44:37 -0300",
+    "note": "Cited by catchup/wave-xlate. NOT an ancestor of EDGE; measured 2026-12-10 the two refs differ by 7491 files. Migrations 001-020 are byte-identical across both refs, so wave-sqlite may cite either."
   },
   "EDGE": {
     "ref": "release/v3.8.55",
     "sha": "e5853e435d2c3f613ef20f7d983e14bf0c318ac8",
-    "note": "head of default branch, merged-not-tagged"
+    "note": "head of default branch at fetch time (2026-12-05); 'merged-not-tagged' is stale — v3.8.55 was tagged one day later on a divergent lineage (see TAG_v3.8.55). Kept as the citation base because ~370 catchup anchors already point here and it is a frozen SHA."
   },
   "EDGE_PLUS": {
     "status": "filled",

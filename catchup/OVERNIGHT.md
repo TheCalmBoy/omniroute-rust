@@ -1,63 +1,71 @@
 # Overnight — OmniRoute Rust catch-up
 
-Updated 2026-12-10 21:15Z (tick 69, cron driver). Branch `catchup/main`, HEAD `d23be5c`, nothing
-pushed (DECISION 2: HOLD).
+Updated 2026-12-10 20:17Z (tick 71, cron driver). Branch `catchup/main`, HEAD `1e49c2b`, nothing
+pushed (DECISION 2: HOLD). Ten kanban cards: all `done`. No agent is live and none can be dispatched.
 
 ## Done
 
-The two assigned deliverables are **written and reviewed**, which is the stop condition. This tick was
-the review, and it found real drift:
+**Gap 4 — post-translation compression: LANDED** (`1e49c2b`). The last dispatchable translator gap is
+closed in production code, not just spec'd.
 
-- `catchup/wave-sqlite/TASK.md` — **40,939 B** (cap 40,960; 21 B headroom). Re-verified against the
-  upstream clone at `e5853e43`: 268 `.sql` under `src/lib/db/migrations/`, §3's row sizes match
-  byte-for-byte (001 226 L/6,420 B; 008 65/3,433; 020 16/369), zero PostgreSQL markers in 001–020.
-  Added §11-E: `isSchemaAlreadyApplied` (`migrationRunner.ts:506`, called `:1300`) guards **six**
-  versions (003, 005, 007, 009, 012, 018 — not the three that collide), and `sqlx` 0.9.1 is confirmed
-  on crates.io as `max_version` with `rust_version = 1.94.0` resolving against CI's `stable` pin.
-- `catchup/wave-xlate/TASK.md` — **20.2 KB**. Seven line anchors re-derived at `d23be5c` after the
-  combos schedule commit shifted `chat_core.rs` +13 (`2913→2926`, `2889→2926`, `2855→2868`,
-  `2882→2895`, `1594→1607`, `mod.rs:375→476`, token paths `→ 769/1033/1110/1317`). Corrected the
-  `deepseek-web` claim: the catalog entry exists (`providers.json:1371`, `web-cookie`, `risk: true`),
-  the Rust executor does not. `postTranslationCompression.ts` is 136 L / 5,589 B (not 118 L); gate
-  quoted verbatim from `chatCore.ts:1893-1906`.
+- Call site: a second `crate::compression::apply` between `translate_request_body` and
+  `clamp_output_tokens` in `try_candidate` (`chat_core.rs:2941`), so the clamp still sees the final body.
+- Gate (`post_translation_gate(inbound, wire)`): target ∈ {Claude, OpenAI, OpenAIResponses} and not the
+  Claude→Claude identity pair. A Responses target is admitted deliberately — it lands in `apply`'s
+  documented "no `messages` array" no-op (`lite; source=skipped`).
+- Divergence, recorded in the commit body: upstream's `omniglyphSelected` half of the gate has no fork
+  analogue (modes are `off/lite/standard/aggressive/ultra/rtk/lrc`; `mod.rs:3-5` puts omniglyph and
+  stacked pipelines out of scope). The **mechanism** is ported instead, gated on the fork's own
+  `resolve_mode` — which `apply` performs internally, so the mode is resolved once per attempt.
+- Accounting: `PostTx { tokens_saved, header }` rides on `TryResult::Responded`; savings are **added** to
+  the pre-translation count in the request log, OR-ed into `compressed:`, and the stage header is
+  `; `-joined (never replaced) onto `x-omniroute-compression` by `join_compression_meta`.
+- A win is swapped in only when `compressed_tokens < original_tokens`; anything else leaves the
+  translated body byte-identical, which is what keeps the provider-side prompt cache warm.
+- Tests: 2 in `compression::tests`, 3 in a new `core::chat_core::post_translation_tests`.
+  `catchup/wave-xlate/TASK.md` §Gap 4 checkboxes are now `[x]` with the evidence inline.
+
+Also this tick: the orphaned `src/` WIP from the session that stopped at 19:54Z was reviewed and landed.
+Its own `resolve_mode(...)` probe was dropped — `apply` is its own no-op on `off`, so the probe resolved
+the mode twice and admitted bodies the pre-translation stage had already measured. That resolves tick 69's
+"gate is broader than upstream" flag instead of documenting it.
 
 ## Remaining
 
-- **Gap 4 (post-translation compression)** is the only dispatchable translator gap, but the premise
-  needed correcting this tick: the fork's engine is **not** OmniGlyph (`mod.rs:3-5` marks *"stacked
-  pipelines and omniglyph"* out of scope; modes are `off/lite/standard/aggressive/ultra/rtk/lrc`).
-  `apply()` is `mod.rs:460`, wired pre-translation at `chat_core.rs:644`. The brief now ports the
-  **mechanism** — a second `apply()` between `translate_request_body` (`:2868`) and
-  `clamp_output_tokens` (`:2895`), gated on the fork's own `resolve_mode(...) != CompressionMode::Off`
-  (`:395`, already `pub`) plus the format half of the upstream gate — and says to record the divergence
-  rather than invent an `OmniGlyph` variant the build cannot compress with.
-- **Gap 3 (deepseek-web)** stays blocked: catalog entry only, no executor or translator lane.
-  It is a provider-lane task, not a translator task.
-- **Wave SQLite** needs the `Cargo.toml` exception reviewed by a human before dispatch (sqlx +
-  `sqlite` feature, same commit as `Cargo.lock`).
-- `catchup/wave-routing/TASK.md` is being implemented by the interactive session, not by this driver.
+- **Integration test for the post-tx stage.** The spec checkbox "both verified by an integration test" is
+  only half met: the unit tests pin the gate, the meta join and the win accounting, but nothing drives a
+  request through the mock upstream in `tests/integration.rs` and asserts the two-segment
+  `x-omniroute-compression` header. That file already has the pieces (a `Seen` body recorder per mock
+  route); this is the next dispatchable item and needs a build, so it wants a worker with CI access, not
+  this driver.
+- **CI must verify `1e49c2b`.** No local cargo ran (project rule). What was checked locally: `rustfmt`
+  parses both files, `git diff --check` clean, exactly one new production `compression::apply` call site
+  outside `src/compression/`, and every changed symbol checked by read (`estimate_body_tokens -> i64`,
+  `resolve_mode -> (CompressionMode, PlanSource)`, `CompressionStats.original_tokens: i64`,
+  `state.compression_config: RwLock<CompressionConfig>`, `TryResult::Responded` one match arm + five
+  construction sites).
+- **Gap 3 (deepseek-web)** stays blocked: catalog entry only (`providers.json:1371`), no executor or
+  translator lane. Provider-lane task, not a translator task.
+- **Wave SQLite** needs a human to approve the `Cargo.toml` exception (sqlx + `sqlite` feature, same
+  commit as `Cargo.lock`) before dispatch.
+- **Wave routing** is the interactive session's, not this driver's.
 
 ## Commits
 
-- this tick: docs-only (`catchup/STATE.md`, `catchup/REPORT.md`, `catchup/OVERNIGHT.md`, both
-  `TASK.md` files) — see `git log -1`
-- `d23be5c` catchup(combos): per-step active hours from the system TZif database (targetSchedule.ts,
-  endpointCapabilities.ts@v3.8.55)
-- `a4b0dfc` docs(catchup): tick 68 — idle sweep, all ten cards re-verified by read
+- `1e49c2b` catchup(xlate): post-translation compression stage (Gap 4, chatCore.ts:2650)
+- this tick: docs-only (`catchup/STATE.md`, `catchup/OVERNIGHT.md`, `catchup/wave-xlate/TASK.md`)
+- `7b0adf7` docs(catchup): tick 70 — static review of the live Gap 4 WIP, no src/ touched
+- `d23be5c` catchup(combos): per-step active hours from the system TZif database
 
 ## Blockers
 
 - **No agent can be dispatched.** `/run/user/1000/or-agent.sock` does not exist and every `or3-*`
-  container is long exited.
-- Local `cargo` is not run by this driver (project rule: build/test on GitHub Actions). This tick
-  changed markdown only, so no build claim is owed.
-- `src/` was clean when this tick started (`git status --porcelain -- src/ tests/ Cargo.toml` empty at
-  `d23be5c`). **It did not stay clean:** the interactive session began implementing Gap 4 while this
-  tick ran (`M src/core/chat_core.rs`, +101/−9: a `post_translation_gate(inbound, wire)` predicate, a
-  `PostTx { tokens_saved, header }` carried on `TryResult::Responded`, and a `join_compression_meta`
-  that `; `-joins stage headers). That work is that session's to commit — this driver touched no
-  `src/` file. Consequence: **do not dispatch a Gap 4 worker until that WIP lands or is dropped**, or
-  the two will collide in the same functions. The WIP also shifted `chat_core.rs` again
-  (`compression::apply` pre-tx is at `:690` in the working tree, `:644` at HEAD) — another reason the
-  briefs say re-grep the symbol. By the final check the WIP had spread to `src/compression/mod.rs` as
-  well — so the live session is actively closing Gap 4 in both files the brief points at.
+  container is long exited (3–4 days). No relaunch is possible, and none is needed: no card has work left
+  and no queue task has a usable unharvested report.
+- `catchup/queue/post-tx-compress/out/REPORT.md` is a **BLOCKED** report with no code — the pi worker
+  declined the task because the fork has no OmniGlyph callback to inject. It is superseded by `1e49c2b`;
+  do not hand it to another worker.
+- Local `cargo` is not run by this driver (project rule: build/test on GitHub Actions). This tick did
+  change `src/`, so the build claim is explicitly **owed to CI**.
+- `/home` was at 96% (6.7 GB free) with no cached `CARGO_TARGET_DIR`; a cold local build was not worth the
+  disk risk on a machine running the production instance on `:20128`.
