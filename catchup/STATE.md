@@ -1,6 +1,6 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last refreshed: 2026-12-10 08:05 +0330 (tick 60, driver). HEAD `6d10509`, **pushed**, Rust CI **green** (`48471595252` on `6d10509`). **Gap 2 schema is WIRED**: `chat_core.rs:2889` now calls `normalize_request_for_wire_in_place(&mut upstream_body, wire_format == ProvFormat::OpenAIResponses, wire_format == ProvFormat::OpenAI, &cand.provider, &cand.model)` (wiring in `3097047`, from the live lane), and `openai_claude.rs:349`/`:550` sanitise `tool_use.id`. **One defect in §1.1 was fixed while wiring it:** the spec named only the two `tool_use` sites, but upstream sanitises the *pair* (`claudeHelper.ts:762-775` also rewrites `tool_result.tool_use_id`), so sanitising one side turns `call.abc:123` into `call_abc_123` on the tool_use while the tool_result keeps the raw id — Anthropic answers 400 "unexpected tool_use_id". Both sides now go through `claude_wire_tool_id`, which passes an absent or empty id through unchanged instead of minting a random one. Two tests pin it: `replay_keeps_one_sanitised_id_for_the_call_and_its_result` and `response_tool_use_ids_are_anthropic_safe_even_when_absent` (`6d10509`). Local suite **580 lib (+2), 13 backup_http, 46 integration, 0 failed**; `rustfmt --check` clean on the touched translator file and no new drift in `chat_core` (3 pre-existing diffs at HEAD). Remaining translator work is not fork work: `deepseek-web` binding needs a registry lane this fork does not have, and post-translation compression has no upstream transform to port. Header rule: this header records the head *before* this tick's commit.
+Last refreshed: 2026-12-10 21:15Z (tick 69, driver). HEAD `d23be5c` on `catchup/main`, **not pushed** (HOLD); no CI run owed — docs only. Both worker briefs (`wave-sqlite`, `wave-xlate`) were re-verified line-by-line against this HEAD this tick; see Tick 69 at the end of this file. **Gap 2 schema is WIRED**: `chat_core.rs:2926` (was `:2889` when it landed) calls `normalize_request_for_wire_in_place(&mut upstream_body, wire_format == ProvFormat::OpenAIResponses, wire_format == ProvFormat::OpenAI, &cand.provider, &cand.model)` (wiring in `3097047`, from the live lane), and `openai_claude.rs:363`/`:535`/`:565` sanitise the `tool_use`/`tool_result` id pair. **One defect in §1.1 was fixed while wiring it:** the spec named only the two `tool_use` sites, but upstream sanitises the *pair* (`claudeHelper.ts:762-775` also rewrites `tool_result.tool_use_id`), so sanitising one side turns `call.abc:123` into `call_abc_123` on the tool_use while the tool_result keeps the raw id — Anthropic answers 400 "unexpected tool_use_id". Both sides now go through `claude_wire_tool_id`, which passes an absent or empty id through unchanged instead of minting a random one. Two tests pin it: `replay_keeps_one_sanitised_id_for_the_call_and_its_result` and `response_tool_use_ids_are_anthropic_safe_even_when_absent` (`6d10509`). Remaining translator work: Gap 3 `deepseek-web` is blocked on a provider lane the fork does not have (catalog entry only, `providers.json:1371`); Gap 4 post-translation compression is OPEN with the engine already in-tree — the brief is dispatchable. Header rule: this header records the head *before* this tick's commit.
 
 ## Run budget
 - Start: 2026-12-05 03:12 +0330. The original 8h wall limit passed with deliverables unfinished; the driver now runs per-tick on the 10-min schedule and stops at the DONE condition, not the clock.
@@ -2489,3 +2489,55 @@ moved, hang the schedule filter on the `:571` lookup.
   `catchup/` docs. Stops are confirmed — mtime flat over a 45s re-stat.
 - No `src/` write this tick, hence no cargo (project rule: build/test on GitHub Actions).
   `git diff --check` clean. No push (HOLD).
+
+### Tick 69 (21:15Z) — review gate closed on both briefs; every anchor re-derived at `d23be5c`
+
+- **HEAD `d23be5c`** (`catchup/main`), `git status --porcelain -- src/ tests/ Cargo.toml` empty.
+  The combos schedule commit (`d23be5c`) shifted `src/core/chat_core.rs` by ~13 lines, which
+  invalidated seven line anchors in `wave-xlate/TASK.md`. Fixed:
+  `normalize_request_for_wire_in_place` call `2913/2889 → 2926`; `translate_request_body`
+  `2855 → 2868`; `clamp_output_tokens` `2882 → 2895`; `attach_compression_header`
+  `1594 → 1607` (call sites `:1122`, `:1341`); `tokens_saved` thread paths
+  `:769/:1020/:1097/:1304/:1328 → :769/:1033/:1110/:1317`; `compression/mod.rs:375 → :476` for the
+  `messages`-key gate (`:477` is the early return). The file now carries a banner: symbol names are
+  authoritative, re-grep before editing.
+- **Factual correction in `wave-xlate`:** the table said `deepseek-web` had zero hits in `src/`.
+  It has one — `src/server/dashboard_assets/providers.json:1371` (`web-cookie`, `risk: true`). There
+  is still no Rust executor or translator lane, and `dashboard.rs:771` states the Rust build has no
+  web-cookie executors, so the gap stays BLOCKED; the brief now says so precisely instead of
+  claiming the provider is absent.
+- **Upstream sizes corrected at `07315b1`:** `postTranslationCompression.ts` is **136 L / 5,589 B**
+  (draft said 118 L); the gate is `chatCore.ts:1893-1906` (`omniglyphSelected` at `:1893`, the
+  conjunction at `:1901`), the call at `:2650`, the stage invocation at `:2659`. The `omniglyphSelected`
+  expression is now quoted verbatim so a worker cannot invent a different gate.
+- **`wave-sqlite` re-checks:** 268 `.sql` under `~/work/upstream/src/lib/db/migrations/`; row sizes in
+  §3 match byte-for-byte (001 226 L/6,420 B; 008 65/3,433; 020 16/369; 007 315 B; 009 532 B; 018
+  417 B); **zero** `RETURNING|ON CONFLICT|::text|JSONB` hits in 001–020. `isSchemaAlreadyApplied`
+  (`migrationRunner.ts:506`, called `:1300`) guards **six** versions — 003, 005, 007, 009, 012, 018 —
+  not the three that collide, so §11-E now lists all six. `sqlx` 0.9.1 confirmed on crates.io as
+  `max_version` with `rust_version = 1.94.0`; CI pins `toolchain: stable`, `Cargo.toml` has no
+  `rust-version`, so the dependency resolves — recorded, with an instruction not to add one.
+- **Cap:** adding the §11-E block took `wave-sqlite/TASK.md` to 41,885 B (over 40,960); trimmed to
+  **40,939 B (21 B headroom)** by removing superseded re-verification prose, not evidence. Prose edits
+  only from here — the file has no room for another block.
+- **Gap 4's premise was overstated and is now fixed.** `src/compression/mod.rs:3-5` says outright that
+  *"the original's stacked pipelines and omniglyph are out of scope"*; `CompressionMode` (`:30`) is
+  `Off | Lite | Standard | Aggressive | Ultra | Rtk | Lrc`, and `CompressionConfig` (`:75`) has
+  `enabled`/`default_mode`/`auto_trigger_tokens`/`auto_trigger_mode` — no `mode` string, no
+  `stackedPipeline` list. So `omniglyphSelected` has **no** fork analogue, and the brief no longer
+  pretends it does: the stage gates on the fork's own `resolve_mode(...)  != CompressionMode::Off`
+  (already `pub`, `:395`), keeps only the format half of the upstream gate, and records the divergence
+  in the commit body. The engine that exists is a different engine — same mechanism, different modes.
+- `git diff --check -- catchup/` clean. No `src/` write, hence no cargo. No push (HOLD).
+- **Late finding, after the commit was staged:** the interactive session started implementing Gap 4
+  *during* this tick — `M src/core/chat_core.rs`, +101/−9, adding `post_translation_gate(inbound, wire)`,
+  `PostTx { tokens_saved, header }` on `TryResult::Responded`, and `join_compression_meta` that `; `-joins
+  the two stages' headers. That is that session's work to commit; this driver wrote no `src/` file.
+  Two consequences: **Gap 4 should not be dispatched to a worker until that WIP lands or is dropped**
+  (same functions, guaranteed collision), and the WIP already moved `compression::apply` pre-tx from
+  `:644` to `:690` in the working tree — which is the argument for the symbol-not-line rule the brief
+  now carries.
+
+**DONE: both assigned deliverables — `wave-sqlite/TASK.md` and `wave-xlate/TASK.md` — are written,
+re-verified line-by-line against `d23be5c`, and inside the size cap.** The only remaining gap they
+carry is Gap 4 (post-translation compression), which is a dispatch decision, not spec work.

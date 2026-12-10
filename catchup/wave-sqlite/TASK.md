@@ -77,11 +77,7 @@ below were measured from the EDGE clone. All 20 are already **SQLite dialect** �
 upstream header of `001` reads *"Initial schema for OmniRoute SQLite database"*, and
 upstream runs them through `better-sqlite3` (`src/lib/db/better-sqlite3.stub.js`). The
 only PostgreSQL markers in the whole 268-file set (`RETURNING`, `ON CONFLICT`, `::text`,
-`JSONB`) live in migrations **056** and **078**, which are out of scope. Re-verified
-2026-12-08 21:3x against head `3a3e817a` (`001`–`020` byte-identical; head has 269
-files, the extra being the date-named `20261130222148_call_logs_quota_metadata.sql`
-outside `001`–`020`) — the classification is unchanged, so no `# fork-note:` edits
-are needed. So "port to
+`JSONB`) live in migrations **056** and **078**, which are out of scope. So "port to
 SQLite dialect" here means *port into sqlx + bundled libsqlite3*, not *rewrite SQL*:
 the worker copies the files verbatim and only adds `# fork-note:` comments where a
 fork-specific deviation is needed.
@@ -117,8 +113,7 @@ Ledger `upstream_ref` for every row above: `src/lib/db/migrations/<File>` @ `e58
 
 > Header-comment drift (harmless, 2026-12-06): upstream
 > `014_unified_log_artifacts.sql` still opens with the comment
-> `-- 013_unified_log_artifacts.sql`. Copy verbatim — do not "fix" it. It matches
-> the 15 lines / 478 bytes in the table above.
+> `-- 013_unified_log_artifacts.sql`. Copy verbatim — do not "fix" it.
 
 ### 3.1 What 001 actually creates (schema spine)
 
@@ -604,6 +599,17 @@ This spike is done when **all** of the following are true:
 
 **C. The 0600 helper.** `ProviderConnectionStore::persist` calls the **file-local** `write_private_json` at `src/server/providers_admin.rs:697` (call sites `:570`/`:582`). That helper is temp-file-at-0600 + `rename` (`:698`–`:719`) and on write failure falls back to `crate::write_secret_file` (`:721`, `src/lib.rs:78`); keep that fallback when rewriting the write path. The 0600 regression test is `src/server/providers_admin.rs:1457` (`secret_file_permission_tests`, fn `:1460`), not `:197`.
 
-**D. 2026-12-09 — the filtered set, executed not read.** Each file's upstream SQL was run in order through Python `sqlite3` (no cargo here, so no `sqlx` API). The 11-file set applies **11/11 clean** (17,406 B / 471 L, verbatim — `012` has no final newline: 14 counts, 15 lines) and yields: 24 tables; `call_logs` 34 cols; `combos` 9 cols incl. `system_message`, `tool_filter_regex`, `context_cache_protection`, `sort_order`; `provider_nodes` 10 cols incl. `chat_path`, `models_path`; `key_value` 1 row (`('settings','call_log_pipeline_enabled','0')`); trigger `trg_rdl_ring_buffer` present. Full 001→020 is **17/20** — the only failures are exactly the §3.3 collisions (007 `request_type`, 009 `requested_model`, 018 `tokens_cache_read`), now reproduced rather than asserted. Two side facts: 019 appended clean (creates `context_handoffs`, 14 cols) but has no route; 002 (3,553 B) also applies clean — the §3 N/A list is a routing decision, not a SQL failure.
+**D. 2026-12-09 — the filtered set, executed not read.** Each file's upstream SQL was run in order through Python `sqlite3` (no cargo here). The 11-file set applies **11/11 clean** (17,406 B / 471 L, verbatim — `012` has no final newline: 14 counts, 15 lines) and yields: 24 tables; `call_logs` 34 cols; `combos` 9 cols incl. `system_message`, `tool_filter_regex`, `context_cache_protection`, `sort_order`; `provider_nodes` 10 cols incl. `chat_path`, `models_path`; `key_value` 1 row (`('settings','call_log_pipeline_enabled','0')`); trigger `trg_rdl_ring_buffer` present. Full 001→020 is **17/20** — the only failures are exactly the §3.3 collisions (007 `request_type`, 009 `requested_model`, 018 `tokens_cache_read`), reproduced rather than asserted. 019 and 002 also apply clean — their absence from the spike is a routing decision, not a SQL failure.
 
-**E. Re-verified (2026-12-09 08:21).** HEAD `291537c`, **159** ahead of `origin/main`, nothing pushed (DECISION 2); porcelain empty and `git diff --quiet -- src/` clean; `/v1/history` fully committed (`851c33e`, `7d5207f`, `808dfaf`, `ba5211c`), so step 0's `src/` clause passes. Re-derive at dispatch — it went stale through two patches in tick 51; don't chase it.
+**E. Re-verified 2026-12-10; upstream re-read at `e5853e43`.**
+- HEAD `d23be5c` on `catchup/main`, nothing pushed (DECISION 2); `git status --porcelain -- src/
+  tests/ Cargo.toml` empty, so step 0's `src/` clause passes. Re-derive at dispatch.
+- `isSchemaAlreadyApplied` (`migrationRunner.ts:506`, called `:1300`) guards **six** versions, not
+  the three that collide: `003` (`provider_nodes.chat_path`), `005` (`combos.system_message` +
+  `.tool_filter_regex` + `.context_cache_protection` + `idx_combos_cache_protection`), `007`, `009`,
+  `012` (data-only: `SELECT 1 FROM _omniroute_migrations WHERE CAST(version AS INTEGER) > 12`),
+  `018`, plus `095` (later wave). Only 007/009/018 fail on a fresh DB (§11-D); carry all six —
+  `012` double-counts `tokens_input` on replay.
+- `sqlx` 0.9.1 declares `rust_version = 1.94.0` (crates.io, re-checked 2026-12-10; still
+  `max_version`). CI pins `toolchain: stable`, `Cargo.toml` has no `rust-version`, so this resolves
+  — **do not add a `rust-version` field here**; note the floor in the PR body.

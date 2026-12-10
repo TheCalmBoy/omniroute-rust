@@ -2,7 +2,7 @@
 # Overnight catch-up REPORT
 
 Run started: 2026-12-05 03:12 +0330. Wall budget 8h.
-Last refreshed: 2026-12-10 16:24 +0330 (tick 64, cron) — new workstream opened after the operator's "port more of 3.8.55" note; `catchup/wave-routing/TASK.md` written (17.5 KB, two deliverables, tests-first). Supersedes the tick-45 line below.
+Last refreshed: 2026-12-10 21:15Z (tick 69, cron) — review gate closed: both worker briefs (`wave-sqlite`, `wave-xlate`) re-verified line-by-line at `d23be5c`; seven stale `chat_core.rs` anchors fixed, a wrong `deepseek-web` claim corrected, upstream sizes re-measured, and `wave-sqlite` trimmed back under the 40,960 B cap. Supersedes the tick-64 line below.
 
 ## 1. Summary
 Tick 2 root-caused and fixed 3 stacked bugs in `tools/dispatch.sh`, validated the pipeline end-to-end with a real 20 KB `shard.json`, and launched the full 80-shard code-map wave at concurrency 4 (running now).
@@ -1380,3 +1380,71 @@ That commit is why the wave is dispatchable again and why the brief's numbers we
 `:466`, metadata lookup `:571`, `combo_skips_hidden_fallback_models` `:1586`, and the
 `clamp_output_tokens` call at `chat_core.rs:2882`. `candidate.hidden` still has no reader, so
 hidden-member pruning is shape only — the one thing in that commit that looks finished and is not.
+
+## Tick 69 (2026-12-10 21:15Z, cron) — review gate closed on both briefs; anchors re-derived at `d23be5c`
+
+No `src/` work. Both assigned deliverables already existed; this tick was the **review** they were
+waiting on, and the review found real drift.
+
+**Anchor drift (all from `d23be5c`, the combos schedule commit, which shifted `chat_core.rs` +13):**
+
+| in `wave-xlate/TASK.md` | said | now |
+|---|---|---|
+| `normalize_request_for_wire_in_place` call | `2913` / `2889` | `2926` |
+| `translate_request_body` call | `2855` | `2868` |
+| `clamp_output_tokens` call | `2882` | `2895` |
+| `attach_compression_header` | `1594` | `1607` (calls `1122`, `1341`) |
+| `tokens_saved` thread paths | `769/1020/1097/1304/1328` | `769/1033/1110/1317` |
+| `messages`-key gate in `compression/mod.rs` | `375` | `476` (early return `477`) |
+
+The file now opens with a banner saying symbol names are authoritative and to re-grep — the exact
+failure mode this tick hit is a worker trusting a number that a sibling commit invalidated.
+
+**Factual correction:** `deepseek-web` was reported as having zero hits in `src/`. It has one —
+`src/server/dashboard_assets/providers.json:1371`, category `web-cookie`, `risk: true`. The gap is
+still BLOCKED (no Rust executor; `dashboard.rs:771` says the Rust build has no web-cookie executors),
+but the brief now states that precisely rather than claiming the provider does not exist.
+
+**Upstream re-read at `07315b1`:** `postTranslationCompression.ts` is **136 L / 5,589 B** (the draft
+said 118 L); gate at `chatCore.ts:1893-1906` with `omniglyphSelected` at `:1893` and the conjunction
+at `:1901`; call at `:2650`; stage invocation at `:2659`. The gate expression is now quoted verbatim.
+
+**`wave-sqlite` re-checks:** 268 `.sql` files under `~/work/upstream/src/lib/db/migrations/`; the §3
+row sizes match byte-for-byte (001 226 L/6,420 B, 008 65/3,433, 020 16/369, 007 315 B, 009 532 B, 018
+417 B); **zero** PostgreSQL markers in 001–020. `isSchemaAlreadyApplied` (`migrationRunner.ts:506`,
+called `:1300`) guards **six** versions — 003, 005, 007, 009, 012, 018 — not just the three that
+collide, so §11-E lists all six. `sqlx` 0.9.1 confirmed as crates.io `max_version` with
+`rust_version = 1.94.0`; CI pins `toolchain: stable` and `Cargo.toml` has no `rust-version`, so the
+approved dependency resolves — with an explicit instruction not to add a `rust-version` field.
+
+**Cap:** the new §11-E block took `wave-sqlite/TASK.md` to 41,885 B (over 40,960). Trimmed to
+**40,939 B (21 B headroom)** by deleting superseded re-verification prose, not evidence. From here the
+file takes prose edits only.
+
+**Gap 4's premise was overstated, and that is the tick's most useful find.** The earlier "the transform
+exists" correction was half right: `src/compression/` carries a 6,676-line engine, but `mod.rs:3-5`
+says the original's *"stacked pipelines and omniglyph are out of scope"*, and `CompressionMode` is
+`Off | Lite | Standard | Aggressive | Ultra | Rtk | Lrc`. So `omniglyphSelected` — both the `mode ===
+"omniglyph"` branch and the `stacked` branch — can never be true in this build. The brief now ports the
+**mechanism** (a second `apply()` after translation) and gates it on the fork's own
+`resolve_mode(&runtime_cfg, None, tokens).0 != CompressionMode::Off` (`resolve_mode` is already `pub`,
+`mod.rs:395`), keeps only the format half of the upstream gate, and tells the worker to record the
+divergence instead of inventing an `OmniGlyph` variant that could never compress anything.
+
+`git diff --check -- catchup/` clean. No `src/` write, no cargo, no push (HOLD).
+
+**Late finding — the premise of "dispatchable" changed mid-tick.** When this tick started, `src/` was
+clean. By the time the docs commit was staged, the interactive session had begun implementing Gap 4
+itself: `M src/core/chat_core.rs`, +101/−9, adding `post_translation_gate(inbound, wire)` (Claude→Claude
+excluded, target restricted to Claude/OpenAI/OpenAI-Responses), a `PostTx { tokens_saved, header }`
+carried on `TryResult::Responded`, and `join_compression_meta` to `; `-join the pre- and post-stage
+headers rather than overwrite the first. None of it is committed; all of it is that session's to land.
+So the practical conclusion is: **Gap 4 is spec-complete but should not be dispatched blind** — either
+that WIP lands and the task closes, or it is dropped and the brief is handed to a worker. The WIP also
+moved the pre-translation `compression::apply` from `:644` to `:690` in the working tree, which is
+exactly the drift the symbol-not-line rule exists to absorb.
+
+**DONE: both assigned deliverables are written, re-verified against `d23be5c`, and inside the size
+cap.** What remains for the operator is a dispatch decision — Gap 4 (post-translation compression) is
+the only dispatchable translator gap, and the SQLite spike still needs the `Cargo.toml` exception
+reviewed by a human.
