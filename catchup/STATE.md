@@ -2541,3 +2541,34 @@ moved, hang the schedule filter on the `:571` lookup.
 **DONE: both assigned deliverables — `wave-sqlite/TASK.md` and `wave-xlate/TASK.md` — are written,
 re-verified line-by-line against `d23be5c`, and inside the size cap.** The only remaining gap they
 carry is Gap 4 (post-translation compression), which is a dispatch decision, not spec work.
+
+## Tick 70 (2026-12-10 19:40Z) — Gap 4 stopped being a spec: the live WIP is now 211 lines with tests, and this tick read it instead of dispatching it
+
+- **HEAD `ec531e6`** (`catchup/main`), **ahead 1** of `origin/catchup/main`. No push (HOLD).
+- **Tree is dirty, by the interactive session, not by this driver:** `M src/core/chat_core.rs`
+  (+178/−9), `M src/compression/mod.rs` (+42). Mtimes 22:54:43 and 22:55:48 +0330; nothing written for
+  the following ~13 minutes, so the session went idle or is still compiling. This driver wrote no
+  `src/` file and committed no `src/` file.
+- **What the WIP now is:** `PostTx { tokens_saved, header }` as a third field on `TryResult::Responded`,
+  `post_translation_gate(inbound, wire)` (Claude→Claude excluded, target restricted to
+  Claude/OpenAI/OpenAI-Responses), `join_compression_meta` to `; `-join the two stages' headers, the
+  second `compression::apply` inside `try_candidate` after `translate_request_body`, and tests in both
+  files (`post_translation_tests`, plus two cases in `compression::tests`).
+- **Static review verdict: no compile blocker found.** `ProvFormat` is `crate::registry::Format`
+  aliased at `chat_core.rs:10` (not an invented type); `resolve_mode` returns a 2-tuple so `.0 != Off`
+  is valid; `apply`'s signature matches; `CompressionConfig` carries a manual `impl Default` (`:115`)
+  so `..Default::default()` in the test compiles; the asserted `"lite; source=skipped"` header matches
+  the production literal at `:484`; and all five `TryResult::Responded` sites (`:1134, :3210, :3259,
+  :3314, :3346`) were updated — no stale 2-arg construction.
+- **Entrypoint audit:** wired at every translated path (`server/chat.rs:132` + `server/messages.rs:50`
+  → `handle_chat` → the single `try_candidate` site at `:1072`). Only the raw byte passthroughs
+  (`chat.rs:404/477/496+`) lack it, correctly — they relay bytes and must not re-encode.
+- **Two non-blocking flags** for the landing commit: `resolve_mode` is evaluated twice per attempt
+  (`Applied.mode` already carries it), and the gate is broader than upstream's because it re-resolves
+  against the translated body's token estimate — an inbound body under `auto_trigger_tokens` can
+  compress post-translation only. That fork-only case should sit in the commit body next to the
+  `omniglyphSelected` divergence.
+- **Dispatch rule, unchanged and now firmer:** **do not hand Gap 4 to a worker while this WIP is
+  uncommitted.** Same functions, guaranteed collision. Either the session lands it (then the translator
+  brief's last open gap closes) or it is dropped and `wave-xlate/TASK.md` goes to a worker.
+- `git diff --check` clean on the WIP and on `catchup/`. No cargo (no `src/` write). No push.

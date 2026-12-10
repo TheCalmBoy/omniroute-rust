@@ -1448,3 +1448,50 @@ exactly the drift the symbol-not-line rule exists to absorb.
 cap.** What remains for the operator is a dispatch decision — Gap 4 (post-translation compression) is
 the only dispatchable translator gap, and the SQLite spike still needs the `Cargo.toml` exception
 reviewed by a human.
+
+## Tick 70 (2026-12-10 19:40Z, cron) — the live Gap 4 WIP doubled and now has tests; static review finds no compile blocker, two flags
+
+HEAD `ec531e6`, `catchup/main` **ahead 1** of `origin/catchup/main` (no push, HOLD). The tree is **not**
+clean and this driver did not touch it: `M src/core/chat_core.rs` (+178/−9) and
+`M src/compression/mod.rs` (+42), the interactive session's work, untouched for 13 minutes at tick
+start (mtimes 22:54:43 / 22:55:48 +0330). It grew from last tick's +101/−9 and now carries tests in
+both files (`mod post_translation_tests` in `chat_core`, two cases appended to `compression::tests`),
+so it is past the sketch stage.
+
+**Static review (read-only; no cargo, per project rule) — nothing that blocks compilation:**
+
+- `ProvFormat` is an alias, not an invented type: `use crate::registry::{Format as ProvFormat, …}`
+  (`chat_core.rs:10`) and `OpenAIResponses` is a real variant. `resolve_mode(config, Option<&str>, i64)
+  -> (CompressionMode, PlanSource)` (`mod.rs:395`) makes the `.0 != Off` gate type-correct.
+- `apply(&Value, &CompressionConfig, Option<&str>) -> Applied` (`mod.rs:460`) matches the call; the
+  `(original - compressed).max(0)` arithmetic is copied verbatim from the pre-translation site (`:693`).
+- `CompressionConfig` has a **manual** `impl Default` (`:115`) behind `#[serde(default)]`, so the new
+  test's `..Default::default()` compiles; the `config()` helper it reuses already exists (`:685`).
+- The new skipped-body assertion is not an invented shape: `"lite; source=skipped"` matches the
+  production literal `format!("{}; source=skipped", mode.as_str())` (`:484`).
+- All five `TryResult::Responded` sites carry the third field (`:1134, :3210, :3259, :3314, :3346`) —
+  no arity mismatch was left behind.
+- `post_tx` is cloned at every use, and `applied.response_header.clone()` precedes the `applied.body`
+  move, so there is no partial-move error.
+
+**Entrypoint audit (the half-wired-feature pitfall):** the stage is wired at the single translated
+dispatch path — `server/chat.rs:132` (`/v1/chat/completions`, `/v1/completions`, `/v1/responses` via
+`run`) and `server/messages.rs:50` (`/v1/messages`) both call `handle_chat`, whose only
+`try_candidate` call site is `:1072`. The paths that skip it are the raw byte passthroughs
+(`chat.rs:404/477/496+`: batches, audio, files), which relay client bytes verbatim and must not be
+re-encoded. Coverage is complete.
+
+**Two flags for whoever lands it (neither is a bug):**
+
+1. `resolve_mode` runs twice per attempt — once for the gate, once inside `apply`. `Applied.mode`
+   already holds the answer, so gating on `applied.mode != Off` drops one body-token estimate per
+   attempt. Cosmetic.
+2. The gate is broader than upstream's by construction: `resolve_mode` re-resolves against the
+   *translated* body's estimate, so an inbound body under `auto_trigger_tokens` (pre-translation Off)
+   whose translation crosses the threshold now compresses post-translation. `compressed_flag ||
+   post.tokens_saved > 0` keeps the request log honest, but that fork-only case belongs in the commit
+   body beside the already-recorded `omniglyphSelected` divergence.
+
+The failed-combo path (`:1392`) still reports pre-translation savings only, which is correct — nothing
+was served, so there is no post-stage win to count. `git diff --check` clean on the WIP. No `src/`
+write, no cargo, no push.
