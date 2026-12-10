@@ -2445,3 +2445,23 @@ in `expand_specs`, one literal), so hidden-member pruning remains shape, not beh
 precondition section of `wave-routing/TASK.md` was rewritten: dispatchable from `ede6e44`, anchors
 moved, hang the schedule filter on the `:571` lookup.
 
+### Tick 67 (14:16Z) — idle sweep; one false claim in the brief corrected
+
+- **0 harvested.** No card has work left: board has no task outside `done` (no `todo`/`ready`/
+  `review`/`running`/`blocked`), and all ten mapped cards re-verified by grep at `ede6e44`
+  (`openai_image_to_gemini_part`, `sanitize_tool_id`, `requires_plain_string_content`,
+  `passthrough_models`, `is_openrouter_capability_404`, `clamp_output_tokens` all present).
+- **0/5 live agents.** `podman ps -a` shows every `or3-*` container exited 3–4 days ago, and
+  `/run/user/1000/or-agent.sock` is still absent, so `run-task.sh` cannot dispatch. No relaunch
+  attempted — nothing queued needs one.
+- **Correction to the tick 66 claim above:** `candidate.hidden` *does* have a reader —
+  `visible_combo_candidates` (`models.rs:22`, added in `ede6e44`) drops hidden members from the
+  `/models` listing (callers `:173`, `:271`). It is still never read at dispatch:
+  `resolve_candidates_with` (`combo.rs:852`, from `chat_core.rs:674`) prunes only via
+  `state.model_is_hidden(..)` at `:466`. The "do not report hidden pruning as done" conclusion
+  stands; the evidence citation did not. Both files corrected in `c94a856`.
+- **A live interactive session is editing this worktree** (last write 14:12Z):
+  `src/server/dashboard.rs` +2, `dashboard_assets/app.js` +79/−12, `sw.js` — the UI/UX port. Left
+  uncommitted and untouched; this tick staged only `catchup/` docs.
+- Docs-only commit `c94a856`. No `src/` write, no cargo, no push (HOLD).
+

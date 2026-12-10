@@ -1,44 +1,53 @@
 # Overnight — OmniRoute Rust catch-up
 
-Updated 2026-12-10 13:26Z (tick 65, cron driver). Branch `catchup/main`; tree clean at `e64233d`
-plus this ledger commit. Local only — nothing pushed.
+Updated 2026-12-10 14:16Z (tick 67, cron driver). Branch `catchup/main`.
+
+**Caveat for this tick:** an interactive Hermes session has been editing this worktree for the last
+~2h. At 14:12Z it had uncommitted WIP in `src/server/dashboard.rs` (+2),
+`src/server/dashboard_assets/app.js` (+79/−12) and `sw.js` (the UI/UX port). It is live, so this
+driver touched only `catchup/` docs and committed nothing under `src/`.
 
 ## Done
 
-All 10 cards in the map are `done` on the board and re-verified by grep in the tree this tick:
+All 10 cards in the map are `done` on the board, and every implementation was re-verified by grep in
+the tree at `ede6e44` this tick:
 
 | card | evidence in the tree |
 |---|---|
 | pi-audio | `73e0d7a` — native model rewrite, `file` Blob check, 5 tests |
 | pi-maxtokens | `helpers.rs` policy/coercion, wired `chat_core.rs:2851/2861`, `openai_claude.rs:31/412`, `gemini.rs:252` |
-| pi-plain-content | `requires_plain_string_content` on `RegistryEntry` (`chat_core.rs:118`, plumbed `:143`/`:2837`, exposed `providers_admin.rs:81`) |
-| pi-schema | `schema_guard::sanitize_tool_id` (`schema_guard.rs:956`), used on stream path (`stream.rs:499` test) and both Claude id sides |
-| xlate-media | `openai_image_to_gemini_part` (`gemini.rs:10`), 17/17 `translate::gemini` |
-| or-model-failures | `passthrough_models` (`registry.rs:237`, `chat_core.rs:1401`) + `is_openrouter_capability_404` (`chat_core.rs:1359`) |
+| pi-plain-content | `requires_plain_string_content` — 10 files incl. `chat_core.rs`, `registry.rs`, `executor.rs`, `tests/compat_plain_string_content.rs` |
+| pi-schema | `sanitize_tool_id` in `schema_guard.rs`, used from `stream.rs`, `openai_claude.rs`, `schema_guard_tests.rs` |
+| xlate-media | `openai_image_to_gemini_part` in `translate/gemini.rs` |
+| or-model-failures | `passthrough_models` (`registry.rs`, `chat_core.rs`, `executor.rs`) + `is_openrouter_capability_404` |
 | restore-lost-tests | both tests at `tests/integration.rs:4106`/`:4196` |
-| wire-egress | `9b5505a` + `8a552f7`, `chat.rs:644` |
+| wire-egress | `9b5505a` + `8a552f7` |
 | settings-patch-ui | `fb9eaf6` |
-| opencode-forensics | read-only audit card, closed; no code owed (`a68673d` is the deletion audit reference) |
+| opencode-forensics | read-only audit card, closed; no code owed |
 
 ## Remaining
 
-- Nothing in the map. Board is 23/23 `done`, no task in any other status.
-- `catchup/wave-routing/TASK.md` (v3.8.55 per-target schedule + OpenRouter routing policy) is written
-  and pinned to upstream `07315b1`, but it is an owner-review worker brief — not implemented, not
-  dispatched.
-- `wave-sqlite` and `wave-xlate` task briefs likewise wait on dispatch.
-- Blocked upstream, not buildable in this fork: `deepseek-web` tool binding, post-translation compression,
+- Nothing in the card map; the board has no task in `todo`/`ready`/`review`/`running`/`blocked`.
+- `catchup/wave-routing/TASK.md` (v3.8.55 per-target schedule + OpenRouter routing policy) is
+  dispatchable **from `ede6e44`** but is an owner-review brief — not implemented, not dispatched.
+- Live UI/UX port to upstream OmegaRoute layout: in progress in the interactive session, uncommitted.
+- `wave-sqlite`, `wave-xlate` briefs wait on dispatch.
+- Blocked upstream, not buildable here: `deepseek-web` tool binding, post-translation compression,
   `candidateBudget.ts` (needs a real USD pricing table).
 
 ## Commits
 
-- `e64233d` docs(catchup): tick 64 — map the v3.8.55 combo/routing delta, write wave-routing brief
-- `1a10924` catchup(combos): structured per-target members and the v3.8.55 port ledger
-- this tick: ledger only (`STATE.md`, `OVERNIGHT.md`)
+- `c94a856` docs(catchup): tick 67 — correct the `candidate.hidden` reader claim in the wave-routing brief
+- `7e44f63` docs(catchup): tick 66 — re-anchor wave-routing on `ede6e44`
+- `ede6e44` catchup(combos): per-target weight, label, hidden and quota-only steps plus reserved names
 
 ## Blockers
 
-- **No agent can be dispatched.** `/run/user/1000/or-agent.sock` does not exist and no socat bridge is
-  running, so `run-task.sh` aborts in seconds ("Request was aborted" in every recent `console.log`).
-  Fix the socket before any further fan-out; nothing queued needs an agent anyway.
+- **No agent can be dispatched.** `/run/user/1000/or-agent.sock` still does not exist, so
+  `run-task.sh` aborts in seconds. No relaunch was attempted; nothing queued needs an agent anyway.
 - Local `cargo` is not run by this driver (project rule: build/test on GitHub Actions) — **CI must verify**.
+  This tick changed markdown only, so no build claim is owed.
+- Correction to the tick 66 ledger line: `candidate.hidden` **does** have a reader —
+  `visible_combo_candidates` at `models.rs:22` (added in `ede6e44`) filters hidden members out of the
+  `/models` listing. It is still never read at dispatch; `resolve_candidates_with` prunes only via
+  `state.model_is_hidden(..)` at `combo.rs:466`. The brief's conclusion stands, its evidence did not.
