@@ -4105,6 +4105,12 @@ PAGES.storage = {
   },
 };
 
+// The nav entry for this page is `{ id: 'settings-storage', p: 'backup' }` and its
+// path is /dashboard/backup, but the page object above is registered as `storage`.
+// Without this alias setPage('backup') finds no PAGES entry and returns before
+// rendering, so the sidebar row and the deep link both land on a blank page.
+PAGES.backup = Object.assign({}, PAGES.storage, { title: 'Settings · Backup & Restore' });
+
 // ── Analytics: combo health ──
 PAGES.combohealth = {
   title: 'Combo Health',
