@@ -1318,3 +1318,14 @@ pre-existing diffs, unchanged at HEAD. `git diff --check` clean.
 registry lane first) and post-translation compression (upstream has no transform to port; the
 fork's compression engine is request-body only and would corrupt non-chat wires). `wave-sqlite`
 remains spec-only behind the sqlx decision, which `b40ed24` recommends against.
+
+## Tick 60 resources (measured, not estimated)
+
+| Measure | Value | Budget |
+|---|---|---|
+| idle RSS (release binary, fresh `DATA_DIR`, after `/dashboard`) | **106.5 MB** | ≤150 MB — OK |
+| binary size | 19,620,448 B (18.7 MiB) | — |
+| disk `/home` | 137G of 140G used, **1.8G free (99%)** | tight — flag to the owner |
+
+RSS was sampled at 4 s and again at 10 s after boot (106.3 MB both times) and once after a
+`/dashboard` request (106.5 MB), so the figure is steady-state, not transient.
