@@ -1,6 +1,6 @@
 # Overnight — OmniRoute Rust catch-up
 
-Updated 2026-12-10 05:19Z (tick 61, cron driver). Branch `catchup/main`; code commit `827a691`, this ledger update sits on top of it. Local only — this driver did not push.
+Updated 2026-12-10 12:06Z (tick 62, cron driver). Branch `catchup/main`; code commit `43c678c`, tree clean, this ledger update sits on top of it. Local only — this driver did not push.
 
 ## Done
 
@@ -26,11 +26,16 @@ All 10 cards in the map are `done` on the board and re-verified in the tree, not
 
 ## Remaining
 
-- **`catchup/wave-xlate/TASK.md` is modified and uncommitted** by the live dashboard lane, not by this driver. Finished §1.1 items are in `827a691`; the file itself was left untouched.
-- Push of `827a691` is not done here (local commits only). `git ls-remote` at 06:22 earlier showed the live lane had pushed up to `5030f2f` with green CI; anything after that is local.
-- 6 `ready` cards on the board belong to the dashboard lane: `t_03db55ff` (durable history), `t_38a74f8e` (snapshot retention), `t_df6692d4` / `t_aa9a8d4a` (Backup & Restore), `t_bae5da33` (`docs/sqlite-decision.md`), `t_74dd193f` (dead `href="#"`).
-- `t_458bcfc0` (push) stays un-actioned: local commits only.
+- Nothing in the map. All 10 cards `done` **and** re-verified in the tree; the §1.1 wiring gap that tick 58 opened is now closed (see below).
+- Push is not done here (local commits only). `git ls-remote` at 06:22 showed the live dashboard lane had pushed up to `5030f2f` with green CI; anything after that is local.
+- The six `ready` cards tick 61 listed as dashboard-lane work (`t_03db55ff`, `t_38a74f8e`, `t_df6692d4`, `t_aa9a8d4a`, `t_bae5da33`, `t_74dd193f`) are **closed**: the board is 23/23 `done`, zero tasks in any other status.
 - Blocked upstream, not buildable in this fork: `deepseek-web` tool binding, post-translation compression.
+
+### Tick 62 (12:06Z) — idle sweep, §1.1 closed
+
+- 0 harvested: no `catchup/queue/**/out/*` file has a mtime after tick 61 (05:19Z).
+- §1.1 verified by grep, not by card status: `normalize_request_for_wire_in_place` has exactly one non-test call site, `src/core/chat_core.rs:2889`, in the 5-arg wire-aware form (`is_responses`, `is_openai`, provider, model). The Claude id pair is sanitised on **both** sides — `openai_claude.rs:535` (`tool_result.tool_use_id`) and `:565` (`tool_use.id`), both via `claude_wire_tool_id` — with `stream.rs:142` and `openai_claude.rs:363` on `sanitize_tool_id`.
+- That kills the tick-58 warning that "CI green does not validate §1.1": the symbol grep returned 0 then, it returns 1 now. No local cargo needed — nothing in `src/` changed this tick.
 
 ## Blockers
 
