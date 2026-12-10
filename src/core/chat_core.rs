@@ -2938,11 +2938,8 @@ async fn try_candidate(
             .read()
             .map(|c| c.clone())
             .unwrap_or_else(|_| state.config.compression.clone());
-        let applied = crate::compression::apply(
-            &upstream_body,
-            &post_cfg,
-            req.compression_header.as_deref(),
-        );
+        let applied =
+            crate::compression::apply(&upstream_body, &post_cfg, req.compression_header.as_deref());
         // Only a real reduction is swapped in and reported; anything else keeps
         // the translated body byte-identical, which is what preserves the
         // provider-side prompt cache.
