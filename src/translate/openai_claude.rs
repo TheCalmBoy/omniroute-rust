@@ -793,6 +793,55 @@ mod tests {
     }
 
     #[test]
+    fn replay_keeps_one_sanitised_id_for_the_call_and_its_result() {
+        let oai = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call.abc:123", "type": "function", "function": {"name": "add", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call.abc:123", "content": "2"}
+            ]
+        });
+        let cl = openai_request_to_claude(&oai);
+        let msgs = cl["messages"].as_array().unwrap();
+        let use_id = msgs[1]["content"][0]["id"].as_str().unwrap();
+        let result_id = msgs[2]["content"][0]["tool_use_id"].as_str().unwrap();
+        assert_eq!(use_id, "call_abc_123");
+        assert_eq!(
+            result_id, use_id,
+            "a tool_result must name the same id as its tool_use, or Anthropic 400s"
+        );
+    }
+
+    #[test]
+    fn response_tool_use_ids_are_anthropic_safe_even_when_absent() {
+        let oai = json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call.abc:123", "type": "function", "function": {"name": "add", "arguments": "{}"}},
+                    {"type": "function", "function": {"name": "sub", "arguments": "{}"}}
+                ]
+            }}]
+        });
+        let cl = openai_response_to_claude(&oai, "claude-3");
+        let blocks = cl["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["id"], "call_abc_123");
+        let minted = blocks[1]["id"].as_str().unwrap();
+        assert!(
+            minted.starts_with("tool_")
+                && minted
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "an id-less call still gets an Anthropic-safe id, got {minted}"
+        );
+    }
+
+    #[test]
     fn openai_reasoning_fields_map_to_claude_thinking() {
         let cl = openai_request_to_claude(&json!({
             "model": "claude-sonnet-4-5",
