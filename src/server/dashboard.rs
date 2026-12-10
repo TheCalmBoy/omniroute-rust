@@ -99,6 +99,9 @@ const DASHBOARD_SECTIONS: &[&str] = &[
     "playground",
     "batch",
     "settings",
+    // /dashboard/backup: the Backup & Restore page (PAGES.storage in app.js).
+    // Without this the client route 404s even though a complete page exists.
+    "backup",
     "changelog",
 ];
 
@@ -359,7 +362,21 @@ pub async fn logs_export(
     }
     let q = Query::from_uri(&uri);
     let limit = q.parse("limit").unwrap_or(1000).min(10_000);
-    let rows = filter_logs(&state.request_log_snapshot(1000), &q, limit);
+    let mut source = state.request_log_snapshot(1000);
+    // Durable first when asked, and automatically when the ring is empty: after
+    // a restart the ring holds nothing, so the export came out as a header row
+    // even though the JSONL day files were full. `durable=1`/`source=durable`
+    // makes the choice explicit for a caller that wants disk regardless.
+    let wants_durable = q.has("durable") || q.get("source") == Some("durable") || source.is_empty();
+    if wants_durable {
+        let days: u64 = q.parse("days").unwrap_or(1).clamp(1, 365);
+        let mut durable: Vec<_> = state.recent_history(days).iter().map(|r| r.to_entry()).collect();
+        durable.reverse();
+        if !durable.is_empty() {
+            source = durable;
+        }
+    }
+    let rows = filter_logs(&source, &q, limit);
     let format = q.get("format").unwrap_or("json");
     if format == "csv" {
         let mut out = String::from("ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream\n");
@@ -2061,6 +2078,21 @@ pub async fn history(
         .clamp(1, 200_000);
 
     let mut entries = state.recent_history(days);
+    // Same filters as /v1/logs, so a page can ask for one combo or one provider
+    // instead of pulling the whole day and narrowing in the browser. Applied
+    // before the limit, so filtering cannot truncate the caller's window.
+    let f_provider = params.get("provider").map(String::as_str).filter(|v| !v.is_empty());
+    let f_combo = params.get("combo").map(String::as_str).filter(|v| !v.is_empty());
+    let f_model = params.get("model").map(|v| v.to_lowercase()).filter(|v| !v.is_empty());
+    let f_errors = params.get("errors").map(|v| v == "true" || v == "1").unwrap_or(false);
+    if f_provider.is_some() || f_combo.is_some() || f_model.is_some() || f_errors {
+        entries.retain(|e| {
+            f_provider.map_or(true, |p| e.provider.as_deref() == Some(p))
+                && f_combo.map_or(true, |c| e.combo.as_deref() == Some(c))
+                && f_model.as_deref().map_or(true, |m| e.model.to_lowercase().contains(m))
+                && (!f_errors || e.status >= 400)
+        });
+    }
     // Newest first, matching the ring-backed endpoints.
     entries.reverse();
     let total = entries.len();

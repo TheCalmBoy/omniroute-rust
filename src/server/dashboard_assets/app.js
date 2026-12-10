@@ -57,6 +57,24 @@ const label = (k, fallback) => T('sidebar.' + k) || fallback;
 const subLabel = (k, fallback, keyOverride) =>
   (keyOverride ? T(keyOverride) : null) || (k ? T('sidebar.' + k + 'Subtitle') || fallback : fallback);
 
+// ── durable history first ──
+// Every request is appended to $DATA_DIR/history/YYYY-MM-DD.jsonl; /v1/history
+// reads those files and survives a restart, while /v1/logs is a 500-entry ring
+// that forgets everything on boot. Anything that shows request rows goes
+// through here, so a restart no longer empties KPIs, combo detail or export.
+// An empty history is not proof of an idle gateway (the writer flushes on an
+// interval), so fall back to the ring rather than showing a blank page.
+async function readLogs({ limit = 200, days = 1, qs = '' } = {}) {
+  const extra = qs ? '&' + qs : '';
+  try {
+    const h = await api('/v1/history?limit=' + limit + '&days=' + days + extra);
+    const rows = h.entries || [];
+    if (rows.length) return { logs: rows, source: 'durable', total: h.total ?? rows.length };
+  } catch { /* fall through to the ring */ }
+  const r = await api('/v1/logs?limit=' + limit + extra);
+  return { logs: r.logs || [], source: 'ring', total: (r.logs || []).length };
+}
+
 async function api(path, opts = {}) {
   const token = localStorage.getItem('omniroute_session');
   const headers = Object.assign({}, opts.headers || {});
@@ -198,7 +216,7 @@ const NAV = [
   ]},
   { title: 'Configuration', k: 'configurationSection', items: [
     { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'Settings · General', sub: 'Limits & auth', subKey: 'sidebar.settingsGeneralSubtitle' },
-    { id: 'settings-storage', p: 'storage', k: 'settingsStorage', icon: 'saved_search', label: 'Settings · Storage', sub: 'Backup, import & restore' },
+    { id: 'settings-storage', p: 'backup', k: 'settingsBackup', icon: 'backup', label: 'Settings · Backup & Restore', sub: 'Snapshots, export & restore' },
     { id: 'settings-appearance', p: 'appearance', k: 'settingsAppearance', icon: 'palette', label: 'Settings · Appearance', sub: 'Theme & language' },
     { id: 'settings-resilience', p: 'resilience', k: 'settingsResilience', icon: 'health_and_safety', label: 'Settings · Resilience', sub: 'Cooldown profiles' },
     { id: 'settings-security', p: 'security', k: 'settingsSecurity', icon: 'shield', label: 'Settings · Security', sub: 'Password & auth' },
@@ -339,7 +357,8 @@ const ITEM_PATH = {
   batch: '/dashboard/batch',
   'batch-files': '/dashboard/batch/files',
   'settings-general': '/dashboard/settings/general',
-  'settings-storage': '/dashboard/settings/cache',
+  'settings-storage': '/dashboard/backup',
+  backup: '/dashboard/backup',
   'settings-appearance': '/dashboard/settings/appearance',
   'settings-resilience': '/dashboard/settings/resilience',
   'settings-security': '/dashboard/settings/security',
@@ -379,6 +398,8 @@ function itemFromPath(pathname) {
 }
 
 // ── page registry ──
+// The Backup & Restore page shipped as PAGES.storage; /dashboard/backup is the
+// route this fork's nav exposes for it, so alias rather than duplicate ~290 lines.
 const PAGES = {};
 let CURRENT_PAGE = 'home';
 // The specific sidebar entry the user landed on, when one is known. Needed
@@ -559,7 +580,7 @@ PAGES.home = {
     const refresh = async () => {
       const [providers, logs] = await Promise.all([
         api('/v1/providers').catch(() => null),
-        api('/v1/logs?limit=60').catch(() => null),
+        readLogs({ limit: 60 }).catch(() => null),
       ]);
       if (CURRENT_PAGE !== 'home') return;
       drawHomeProviders(providers, cw);
@@ -4188,7 +4209,7 @@ PAGES.combohealth = {
         // and filtering in the browser let unrelated traffic push this combo's
         // rows out of the window, so a combo with traffic read "no requests
         // recorded yet" while its own KPIs counted them.
-        const logs = (await api('/v1/logs?limit=200&combo=' + encodeURIComponent(name))).logs || [];
+        const logs = (await readLogs({ limit: 200, qs: 'combo=' + encodeURIComponent(name) })).logs;
         recent = logs.filter((l) => l.combo === name);
       } catch { recent = []; }
       if (mine !== renderGen) return; // a newer selection superseded this one
@@ -4243,7 +4264,7 @@ PAGES.compressionstats = {
   },
   after: async () => {
     const aw = (k, fb) => T('analytics.' + k) || fb;
-    const logs = (await api('/v1/logs?limit=500')).logs || [];
+    const logs = (await readLogs({ limit: 500 })).logs;
     const compressed = logs.filter((l) => l.compressed);
     const saved = logs.reduce((a, l) => a + (l.tokens_saved || 0), 0);
     const cfg = await api('/v1/compression').catch(() => null);
@@ -4402,14 +4423,14 @@ PAGES.logexport = {
       return p.join('&');
     };
     const preview = async () => {
-      const v = await api('/v1/logs?limit=50' + (qs() ? '&' + qs() : ''));
+      const v = await readLogs({ limit: 50, qs: qs() });
       $('ex-count').textContent = ew('rowsPreview', '{n} rows (limit 50 preview)').replace('{n}', v.logs.length);
       $('ex-rows').innerHTML = v.logs.map((l) => `<tr><td>${new Date(l.ts_ms).toLocaleTimeString()}</td><td>${esc(l.model)}</td>
         <td>${esc(l.provider || '-')}</td><td>${statusBadge(l.status)}</td><td class="muted small">${l.prompt_tokens} / ${l.completion_tokens}</td></tr>`).join('');
     };
     ['ex-provider', 'ex-model', 'ex-errors'].forEach((id) => $(id).addEventListener('change', preview));
     $('ex-download').addEventListener('click', async () => {
-      const url = '/v1/logs/export?limit=1000&format=' + $('ex-format').value + (qs() ? '&' + qs() : '');
+      const url = '/v1/logs/export?limit=1000&format=' + $('ex-format').value + (qs() ? '&' + qs() : '') + '&durable=1';
       const r = await fetch(url, { headers: { authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') } });
       if (!r.ok) { toast(ew('exportFailed', 'export failed: HTTP {status}').replace('{status}', r.status), false); return; }
       const blob = await r.blob();
