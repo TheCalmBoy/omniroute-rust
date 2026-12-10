@@ -369,7 +369,10 @@ pub async fn logs_export(
     // makes the choice explicit for a caller that wants disk regardless.
     let wants_durable = q.has("durable") || q.get("source") == Some("durable") || source.is_empty();
     if wants_durable {
-        let days: u64 = q.parse("days").unwrap_or(1).clamp(1, 365);
+        // 30 days = the history retention window, so "export everything" means
+        // everything still on disk. A 1-day default silently produced an empty
+        // file on the first restart of a new UTC day.
+        let days: u64 = q.parse("days").unwrap_or(30).clamp(1, 365);
         let mut durable: Vec<_> = state.recent_history(days).iter().map(|r| r.to_entry()).collect();
         durable.reverse();
         if !durable.is_empty() {
