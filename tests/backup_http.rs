@@ -571,6 +571,40 @@ async fn download_returns_the_snapshot_bytes_with_a_filename() {
 /// Regression: `?full=1` / `?full=0` used to 400 because the query field was a
 /// `bool` and serde rejects both spellings. The dashboard sends `?full=1` for
 /// the full export and `?full=0` for the redacted one, so both had to work.
+/// A store that only ever grows fills the disk. Past the default keep of 10,
+/// the create handler deletes the oldest files and leaves the newest alone.
+#[tokio::test]
+async fn create_prunes_snapshots_past_the_default_keep() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    for i in 0..13 {
+        let (s, _, b) = gw
+            .call(reqwest::Method::PUT, "/v1/backup?full=1", Some(token.as_str()), None)
+            .await;
+        assert_eq!(s, 201, "create #{i} should succeed, got {s}: {b}");
+        // created_at_ms is the sort key and only has millisecond resolution.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+
+    let on_disk = std::fs::read_dir(gw._dir.path().join("backups"))
+        .expect("backups dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().map_or(false, |x| x == "json"))
+        .count();
+    assert_eq!(on_disk, 10, "the store should hold the default keep of 10 files");
+
+    let (s, b) = gw.get("/v1/backup", Some(token.as_str())).await;
+    assert_eq!(s, 200);
+    let v: Value = serde_json::from_str(&b).expect("list json");
+    let snaps = v["snapshots"].as_array().expect("snapshots");
+    assert_eq!(snaps.len(), 10, "the listing must agree with the directory");
+    assert!(
+        snaps[0]["created_at_ms"].as_u64().unwrap() >= snaps[9]["created_at_ms"].as_u64().unwrap(),
+        "the listing is newest-first; the newest snapshot must survive pruning"
+    );
+}
+
 #[tokio::test]
 async fn export_and_create_accept_1_and_zero_spellings() {
     let gw = spawn().await;
