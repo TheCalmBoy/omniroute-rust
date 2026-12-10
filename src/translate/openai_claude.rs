@@ -3,6 +3,20 @@
 
 use serde_json::{json, Value};
 
+/// `claudeHelper.ts:762-775` — the Claude wire accepts only `[a-zA-Z0-9_-]` in
+/// `tool_use.id` and `tool_result.tool_use_id`, so both sides of a replayed tool
+/// call go through the same sanitiser and keep the same value. An absent or
+/// empty id is passed through unchanged: minting one here would produce a
+/// `tool_result` naming a call that never happened.
+fn claude_wire_tool_id(raw: Option<&str>) -> Value {
+    match raw {
+        Some(id) if !id.is_empty() => {
+            Value::String(crate::translate::schema_guard::sanitize_tool_id(Some(id)))
+        }
+        other => json!(other.unwrap_or("")),
+    }
+}
+
 pub fn reasoning_budget_for_effort(effort: &str) -> i64 {
     match effort.to_ascii_lowercase().as_str() {
         "minimal" | "low" => 1_024,
@@ -343,7 +357,12 @@ pub fn openai_response_to_claude(oai: &Value, model: &str) -> Value {
                 .unwrap_or(json!({}));
             blocks.push(json!({
                 "type": "tool_use",
-                "id": tc.get("id").cloned().unwrap_or(json!("toolu_0")),
+                // Anthropic accepts `[a-zA-Z0-9_-]` in `tool_use.id` only
+                // (`sanitizeToolId`, schemaCoercion.ts:522-526); OpenAI-style
+                // ids such as `call.abc:123` are rejected by strict validators.
+                "id": crate::translate::schema_guard::sanitize_tool_id(
+                    tc.get("id").and_then(|i| i.as_str())
+                ),
                 "name": f.get("name").cloned().unwrap_or(json!("")),
                 "input": input,
             }));
@@ -513,7 +532,7 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                     let inner = msg.get("content").cloned().unwrap_or(json!(""));
                     messages.push(json!({
                         "role": "user",
-                        "content": [{"type": "tool_result", "tool_use_id": msg.get("tool_call_id").cloned().unwrap_or(json!("")), "content": inner}],
+                        "content": [{"type": "tool_result", "tool_use_id": claude_wire_tool_id(msg.get("tool_call_id").and_then(|v| v.as_str())), "content": inner}],
                     }));
                 }
                 "assistant" => {
@@ -541,7 +560,9 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                                 .unwrap_or(json!({}));
                             blocks.push(json!({
                                 "type": "tool_use",
-                                "id": tc.get("id").cloned().unwrap_or(json!("toolu_0")),
+                                // Same sanitiser as the tool_result below, so a
+                                // replayed call and its result keep one id.
+                                "id": claude_wire_tool_id(tc.get("id").and_then(|i| i.as_str())),
                                 "name": f.get("name").cloned().unwrap_or(json!("")),
                                 "input": input,
                             }));

@@ -2880,7 +2880,19 @@ async fn try_candidate(
     // descriptions. Runs for every provider, before the OpenRouter-only
     // malformed-pattern strip below (that one targets a different defect:
     // patterns that do not compile at all).
-    crate::translate::schema_guard::normalize_request_tool_schemas_in_place(&mut upstream_body);
+    //
+    // The wire-aware form also carries the two Responses-strict null sentinels
+    // (only when the target *is* the Responses wire) and the DeepSeek/Kimi
+    // `reasoning_content: ""` tool-history replay (only on a plain OpenAI
+    // wire). Calling the 1-arg pre-format variant here left both unreachable,
+    // so the guards existed but never ran on a real request.
+    crate::translate::schema_guard::normalize_request_for_wire_in_place(
+        &mut upstream_body,
+        wire_format == ProvFormat::OpenAIResponses,
+        wire_format == ProvFormat::OpenAI,
+        &cand.provider,
+        &cand.model,
+    );
     // Anthropic refuses a tool whose `input_schema` root carries `anyOf`/`oneOf`/
     // `allOf` before inference, so one such tool from an MCP client fails every
     // request carrying the catalogue and combo failover cannot recover.
