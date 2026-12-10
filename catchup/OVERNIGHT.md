@@ -1,7 +1,13 @@
 # Overnight — OmniRoute Rust catch-up
 
-Updated 2026-12-10 20:17Z (tick 71, cron driver). Branch `catchup/main`, HEAD `1e49c2b`, nothing
+Updated 2026-12-11 00:23Z (tick 72, cron orchestrator). Branch `catchup/main`, HEAD `d0ea31a`, nothing
 pushed (DECISION 2: HOLD). Ten kanban cards: all `done`. No agent is live and none can be dispatched.
+
+Tick 72 was an idle sweep: nothing live (all `or3-*`/`or5-*` containers exited 3–4 days ago, no
+`/run/user/1000/or-agent.sock`), all ten map cards' code verified present in-tree, no `src/` edit, no
+source commit. One new finding is recorded below under Blockers: the `deepseek-web` and `schema-coerce`
+queue reports claim a port but their patches are 0 bytes and their symbols are absent from the tree, so
+that code is lost rather than harvestable.
 
 ## Done
 
@@ -62,6 +68,11 @@ the mode twice and admitted bodies the pre-translation stage had already measure
 - **No agent can be dispatched.** `/run/user/1000/or-agent.sock` does not exist and every `or3-*`
   container is long exited (3–4 days). No relaunch is possible, and none is needed: no card has work left
   and no queue task has a usable unharvested report.
+- **Two out-of-map reports claim a port that no longer exists.** `catchup/queue/deepseek-web/out/REPORT.md`
+  and `catchup/queue/schema-coerce/out/REPORT.md` both open with "## Ported", but each `out/result.patch`
+  is 0 bytes and `grep -rn bind_deepseek_web_tools src tests` returns nothing. The code lived only in the
+  worker container. Re-doing either means reimplementing from a 2 KB summary — a fresh worker task, not a
+  harvest. Parked (tick 72).
 - `catchup/queue/post-tx-compress/out/REPORT.md` is a **BLOCKED** report with no code — the pi worker
   declined the task because the fork has no OmniGlyph callback to inject. It is superseded by `1e49c2b`;
   do not hand it to another worker.

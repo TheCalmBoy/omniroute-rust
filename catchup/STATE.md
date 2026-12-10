@@ -2606,3 +2606,25 @@ carry is Gap 4 (post-translation compression), which is a dispatch decision, not
 - **Left open:** the integration half of the spec checkbox — nothing yet drives a request through the mock
   upstream in `tests/integration.rs` and asserts the two-segment header. That is the next dispatchable item.
 - No push. `docs/research/` and `docs/superpowers/` untouched.
+
+**2026-12-11 00:23Z — tick 72 (cron orchestrator).** 0 harvested, 0/5 agents, no source commits.
+
+- **Sweep:** `pi-watchdog.sh` prints nothing; `podman ps -a` shows every `or3-*`/`or5-*` container
+  `Exited` 3–4 days ago and `/run/user/1000/or-agent.sock` is absent. Nothing live, so no RECOVER action
+  and no relaunch (the launcher has no agent endpoint to reach).
+- **Harvest re-check (all ten map cards):** every spec-only report now has its code in-tree —
+  `73e0d7a` (audio native-model rewrite), `requires_plain_string_content` + `tests/compat_plain_string_content.rs`,
+  `force_responses`, `sanitize_tool_id` (`827a691`), `clamp_output_tokens`, media parts (`956f14a`),
+  post-tx stage (`1e49c2b`). Nothing unharvested.
+- **New finding, out-of-map queue dirs:** `catchup/queue/deepseek-web/out/REPORT.md` and
+  `schema-coerce/out/REPORT.md` both open with "## Ported", but each `out/result.patch` is 0 bytes and
+  `grep -rn bind_deepseek_web_tools src tests` returns **nothing**. The worker's code died with its
+  container; only a 2 KB prose summary survives. That is not harvestable without inventing the
+  implementation, so both stay parked. `post-tx-compress/out/REPORT.md` is still a BLOCKED report,
+  superseded by `1e49c2b`.
+- **Board:** unchanged from tick 71 — all ten cards `done`. No card changed this run.
+- **Verify:** nothing was edited in `src/`, so there is no build claim to owe CI this tick. Local cargo
+  was left alone deliberately: `/home` is 96% (6.2 GB free) and a cold `--all-targets` graph would not
+  fit beside the production instance on `:20128`.
+- **Next dispatchable item is unchanged:** the `tests/integration.rs` assertion of the two-segment
+  `x-omniroute-compression` header. It needs a real build, so it wants a CI-backed worker, not this driver.
