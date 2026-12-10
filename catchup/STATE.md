@@ -2465,3 +2465,27 @@ moved, hang the schedule filter on the `:571` lookup.
   uncommitted and untouched; this tick staged only `catchup/` docs.
 - Docs-only commit `c94a856`. No `src/` write, no cargo, no push (HOLD).
 
+
+### Tick 68 (15:44Z) — idle sweep, all ten re-verified
+
+- **0 harvested.** No `catchup/queue/**/out/*` file is newer than tick 67's 14:16Z; the four
+  reports present (pi-audio, pi-maxtokens, pi-plain-content, pi-schema) are all long since in the
+  tree and committed. Re-verified this tick by read, not by status:
+  `chat.rs:456-465` (translations: `model is required` / `file is required` / native rewrite),
+  `translate/helpers.rs` (`adjust_max_tokens`, `coerce_output_tokens`, `provider_max_tokens`,
+  `endpoint_max_output_cap`) wired at `chat_core.rs:1776/2885` + `openai_claude.rs:45/431` +
+  `gemini.rs:252`, `requires_plain_string_content` across 15 sites with the gate at
+  `responses.rs:277`, `schema_guard::sanitize_tool_id` used from `stream.rs:142`.
+- **Board: 23 `done`, 0 in any other status** (sqlite read of `kanban.db`; the six mapped tasks
+  with no `out/` — restore-lost-tests, or-model-failures, opencode-forensics, wire-egress,
+  settings-patch-ui, xlate-media — are all `done` with their code in-tree:
+  `is_openrouter_capability_404`+`passthrough_models`, `openai_image_to_gemini_part`,
+  `tests/integration.rs:4106/:4196`).
+- **0/5 live agents.** Every `or3-*` container exited 3–4 days ago; `/run/user/1000/or-agent.sock`
+  still absent, so `run-task.sh` cannot dispatch. No relaunch attempted (nothing needs one).
+- **Live interactive session still editing this worktree**: at 15:42Z it wrote
+  `src/router/schedule.rs` (new, 421 lines), `src/router/mod.rs` (+`pub mod schedule;`),
+  `src/server/combos_admin.rs` (+7). Left uncommitted and untouched; this tick stages only
+  `catchup/` docs. Stops are confirmed — mtime flat over a 45s re-stat.
+- No `src/` write this tick, hence no cargo (project rule: build/test on GitHub Actions).
+  `git diff --check` clean. No push (HOLD).
