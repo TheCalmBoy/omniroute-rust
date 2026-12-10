@@ -1,48 +1,42 @@
 # Overnight — OmniRoute Rust catch-up
 
-2026-12-07, tick 40. Branch `catchup/main`, HEAD `9fb3b2c`.
+2026-12-10, tick 58 (cron). Branch `catchup/main`, HEAD `240bcf0`.
 
-## Done
+## Done this tick
 
-All five live gap workers are closed and CI-verified; the queue has no open implementation work.
-
-| Task | Card | Landed by |
+| Change | Commit | What landed |
 |---|---|---|
-| pi-audio | `t_c0609d74` | `73e0d7a` — `/v1/audio/translations` rewrites the multipart `model` part to the native id (`src/server/chat.rs:451-471`), keeps the boundary byte-identical, adds the `file` check |
-| pi-maxtokens | `t_c4822b8b` | `36cc20b` + `40420b8` — `adjust_max_tokens` (:67), `fit_thinking_to_max_tokens` (:91), `coerce_output_tokens` (:133) in `src/translate/helpers.rs` |
-| pi-schema | `t_1ff52838` | `40420b8` — `schemaCoercion` in `schema_guard.rs:423/545/631` |
-| pi-plain-content | `t_c5fb5f8a` | in-tree `requiresPlainStringContent` gate at `src/translate/responses.rs:277` |
-| pi-xlate-media | `t_d6193ae1` | `956f14a` — media parts both directions in the gemini translator |
-| or-model-failures | `t_a9e1803d` | `4e84a17` — OpenRouter capability 404 no longer cools provider/model |
-| restore-lost-tests | `t_1696f43f` | `a49cbcc` — restores two integration tests lost in `a68673d` |
-| wire-egress | `t_5700e65a` | `8a552f7` — passthrough dispatches through the egress pool |
-| settings-patch-ui | `t_c2a2bb6d` | `fb9eaf6` — `settings::patch_settings` wired at `src/server/mod.rs:110` |
-| opencode-forensics | `t_fb2e0f72` | `a68673d` — free lane removal (−3,074 lines), `bun.rs` dropped in `03987d9` |
+| Gap 2 schema (wave-xlate) | `76614f1` | The 7 functions the closing spec called for, in `src/translate/schema_guard.rs`: `inject_optional_enum_omission_sentinel` / `_for_tools`, `inject_optional_string_omission_sentinel` / `_for_tools`, `sanitize_tool_descriptions`, `sanitize_tool_id`, `inject_empty_reasoning_content_for_tool_calls`, plus the `requiresReasoningReplay` port and `normalize_request_for_wire_in_place`. Wired at `src/core/chat_core.rs:2883` with `ProvFormat`. 8 new fixtures in `src/translate/schema_guard_tests.rs`. |
+| Durable log reads | `bd4d36d`, `640673c` | `HistoryRecord::to_entry`; `/v1/logs/export` reads `$DATA_DIR/history` when asked (`durable=1`) or when the ring is empty; `/v1/history` applies provider/combo/model/errors before limiting; dashboard log views use `readLogs()` with a ring fallback. |
+| Spec closed | `240bcf0` | `catchup/wave-xlate/TASK.md` now records all five original gaps as closed (3 shipped, 1 superseded, 2 upstream-gap blockers). |
 
-**New this tick:** `tests/compression_baseline.rs` (`daae3bd`) — goal #10's measured
-compression modes against a deterministic corpus. Invariants only: no mode may grow the
-token count, messages must survive, model untouched, `off` an exact no-op, and the
-documented mode ordering (lite < aggressive < ultra) must hold. `--nocapture` prints
-tokens / saved / savings / wire bytes / delta per mode. `cargo check --all-targets` clean.
+Verification, local only: `cargo check --all-targets` clean, `cargo test --lib` 577 passed,
+`rustfmt --check` clean on the touched files, `git diff --check` clean.
 
-## Blocked / not actionable
+## Reverted (deliberate)
 
-- **post-tx-compress** — `applyPostTranslationCompression` delegates to an injected
-  `runPostTranslationCompression` that upstream itself never defines. There is no OmniGlyph
-  transform to port. The safe half (`select_post_translation_compression_body`) is in
-  `helpers.rs:175-185`; the rest is a spec gap, not a code gap.
-- **deepseek-web** — deliberately withdrawn by `5a2b578`: upstream binds only inside the
-  `deepseek-web` executor, which this fork does not have. Parked in `catchup/parked/`.
-  Re-dispatching would reintroduce E0583.
+- `src/server/dashboard_assets/app.js` + `sw.js` + `dashboard.rs` — a repoint of the
+  Settings · Storage row to `/dashboard/backup`. Upstream keeps that row at
+  `/dashboard/settings/cache` (`src/shared/constants/sidebarVisibility/sections.ts:792`,
+  id `settings-cache`); there is no `/dashboard/backup` page in upstream's app tree, and the
+  fork's `ITEM_PATH` already matched upstream. Dropped rather than committed under a made-up URL.
+- `src/server/backup_admin.rs` snapshot-prune helpers, in their first uncommitted form: two
+  private functions with no call site. The card `t_38a74f8e` now has them wired into
+  `create()` in the live lane's working tree, which is where they are being finished.
 
-## Not done (deliberate)
+## Remaining
 
-- No push beyond what tick 39 already did; DECISION 2 (origin push) was lifted at tick 39
-  and catchup/main is at `9fb3b2c` with 116 commits ahead of the stale `origin/main`.
-- No local cargo beyond a single `cargo check` (target dir
-  `/home/pedi/.hermes/cache/targets/autopilot`). No build, no test run, no release.
-- Live OmniRoute on 20128 untouched — read-only probes only.
-- `catchup/launch-pi*.sh`, `catchup/sandbox/`, `catchup/parked/`, `catchup/wave-uiprune/`,
-  `catchup/run-codex-gap.sh` stay untracked: host paths, Pi image tag and
-  `models.json` key plumbing must not enter the public repo.
-- `docs/research/` and `docs/superpowers/` untouched.
+- 6 `ready` cards on the board, all built on stores this tick touched but still owned by the
+  live dashboard lane: `t_03db55ff` (durable history in every view), `t_38a74f8e` (snapshot
+  retention), `t_df6692d4` / `t_aa9a8d4a` (Backup & Restore page), `t_bae5da33`
+  (`docs/sqlite-decision.md`, written, uncommitted), `t_74dd193f` (dead `href="#"`).
+- `t_458bcfc0` (push) stays un-actioned: local commits only, no remote.
+- Blocked upstream, not buildable here: `deepseek-web` tool binding (no such lane in this fork)
+  and post-translation compression (no transform defined upstream either).
+
+## State of the tree
+
+A second Hermes session is live in this worktree (`src/history.rs` rewritten at 05:05 local),
+working the three cards listed above. Its files were left untouched and uncommitted. Anyone
+picking this up should let that session land before touching `dashboard.rs`, `backup_admin.rs`,
+`history.rs` or `docs/sqlite-decision.md`.
