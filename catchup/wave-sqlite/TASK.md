@@ -113,6 +113,7 @@ fork-specific deviation is needed.
 **N/A this spike (6):** 002, 011, 015, 016, 017, 019 — record them in the mapping
 table as "skipped: route missing", but do **not** run their SQL. The migration
 runner must still reserve their sequence numbers so a later wave can slot them in.
+Ledger `upstream_ref` for every row above: `src/lib/db/migrations/<File>` @ `e5853e43`.
 
 > Header-comment drift (harmless, 2026-12-06): upstream
 > `014_unified_log_artifacts.sql` still opens with the comment

@@ -4,20 +4,22 @@ Repo: `omniroute-rust`, branch `catchup/main`. Upstream pin: EDGE
 `e5853e435d2c3f613ef20f7d983e14bf0c318ac8` (`catchup/UPSTREAM_PIN.json`, frozen).
 This is the worker spec — do NOT implement in this tick.
 
-## Status at 2026-12-10T00:41+0330
+## Status at 2026-12-10T01:50+0330
 
 Of the original 5 gaps, 2 are shipped, 1 is superseded, 1 is blocked on a missing provider lane, 1 is blocked on a transform that does not exist — and the genuinely open work is **7 functions and 7 fixtures** (Gap 2 schema).
 
 | # | Gap | Status | Evidence |
 |---|---|---|---|
-| 1 | media parts | **SHIPPED** | `956f14a`; `src/translate/helpers.rs:196-387` |
-| 2 | maxTokens | **SHIPPED** | `helpers.rs:54-188`, 19 `#[test]`s in `helpers.rs` |
-| 2 | schema | **OPEN — this task** | 7 fns, 7 fixtures absent | see §1 |
-| 3 | deepseek web | **BLOCKED** | no `deepseek-web` lane | see §2 |
-| 4 | post-tx compression | **BLOCKED** | transform absent | see §3 |
-| 5 | audio | **SUPERSEDED** | `73e0d7a` (`src/server/chat.rs:451-471`) |
+| 1 | media parts | **SHIPPED** | `956f14a`; `src/translate/helpers.rs:196-387` (media_data / gemini_media_to_open_ai, 688-line file) |
+| 2 | maxTokens | **SHIPPED** | `helpers.rs:29-191` (`provider_max_tokens`, `adjust_max_tokens`, `fit_thinking_to_max_tokens`), 19 inline `#[test]`s at `:441`+ |
+| 2 | schema | **OPEN — this task** | 7 fns, 7 fixtures absent; `src/translate/schema_guard.rs` (673 L) already exports 9 different-named fns (`coerce_schema_numeric_fields`, `sanitize_tool_description`, `coerce_tool_schemas`, `has_root_level_schema_union`, `normalize_claude_tool_input_schema`, `sanitize_claude_tool_schemas`, `normalize_claude_request_tool_schemas_in_place`, `normalize_request_tool_schemas`, `normalize_request_tool_schemas_in_place`) — lookaround/`\p{…}` dropping and numeric-string coercion are already there; the 7 below are not |
+| 3 | deepseek web | **BLOCKED** | no `deepseek-web` lane |
+| 4 | post-tx compression | **BLOCKED** | transform absent (`open-sse/services/compression/*` only; no fork transform) |
+| 5 | audio | **SUPERSEDED** | `73e0d7a`; `src/server/chat.rs:451-471` (`passthrough_audio_translations` rewrites `model` to the native id; passthrough macros at `:483-493`) |
 
-Do not re-open a shipped/superseded gap.
+Do not re-open a shipped/superseded gap. `wave-xlate/TASK.md` has no size cap; it is the *closing* spec for Gap 2 schema only, rewritten after correcting the scope gate and the sha of the audio shipping commit.
+
+Note: the 7 fixtures go in `src/translate/schema_guard_tests.rs`, which exists (418 L, `#[cfg(test)] mod schema_guard_tests` at `mod.rs:16`) — the worker appends to it, it does not create it.
 
 ---
 
@@ -28,8 +30,13 @@ Do not re-open a shipped/superseded gap.
 - `serde_json` is the only JSON library; `fancy-regex` is available.
 - Upstream reads: `~/work/upstream/open-sse/translator/**` at EDGE `e5853e43` (read-only).
 - Reference shard: `catchup/shards2/xlate-codex/out/shard.json` (94 entries).
-- Each gap = one new private module under `src/translate/`, registered in `src/translate/mod.rs`.
-- **Tests go in separate `*_tests.rs` files, not inline.** `#[cfg(test)] mod x;` must be registered in `mod.rs`.
+- Schema gap (this task) extends the **existing** `schema_guard` module — it is already
+  registered in `src/translate/mod.rs`; it adds no new module. A later gap (compression)
+  would add a new private module + `#[cfg(test)] mod x_tests;` in `mod.rs`.
+- **Tests go in separate `*_tests.rs` files, not inline.** `#[cfg(test)] mod x;` must be
+  registered in `mod.rs`. For this task the target file is the existing
+  `src/translate/schema_guard_tests.rs` (already registered at `mod.rs:16`) — append, do
+  not duplicate the mod.
 - `pub(crate)` if only `chat_core` consumes it; `pub` otherwise.
 - **Do NOT run cargo/clippy locally.**
 - **Do NOT gate on `cargo clippy --all-targets -- -D warnings`** (pre-existing warnings exist).
@@ -89,7 +96,7 @@ function #7 instead of guessing providers.
 
 ### Implementation
 - Put exports in `src/translate/schema_guard.rs`.
-- `sanitize_tool_id`: `uuid` v4 is already a dependency — `format!("tool_{}", Uuid::new_v4().simple()).replace('-', "_")` matches upstream's fallback shape.
+- `sanitize_tool_id`: `uuid` v4 is already a dependency — `format!("tool_{}", Uuid::new_v4().to_string().replace('-', "_"))` matches upstream's fallback shape.
 - `chat_core.rs:2883` is the only call-site change (pass `wire_format`); all logic stays in `schema_guard.rs`.
 - Do not add a second `include_str!` table or a new `mod` beyond `schema_guard_tests`.
 
@@ -110,6 +117,13 @@ Upstream: `open-sse/handlers/chatCore/postTranslationCompression.ts`.
 **Prerequisite:** Define the OmniGlyph transform spec first.
 
 ---
+
+## Done when
+
+- [ ] 7 fixtures exist in `src/translate/schema_guard_tests.rs` and fail before the impl.
+- [ ] 7 functions are exported from `schema_guard.rs`; `mod.rs` unchanged except the existing `mod schema_guard_tests`.
+- [ ] `chat_core.rs:2883` passes `wire_format`; omission injectors gate on `ProvFormat::OpenAIResponses`, reasoning on `ProvFormat::OpenAI` + the replay predicate.
+- [ ] `Cargo.toml`/`Cargo.lock` untouched; no `unsafe`; no `.github/` edit. CI green is the verification (no local cargo).
 
 ## Execution order
 

@@ -1,10 +1,10 @@
 # Catch-up STATE — OmniRoute Rust
 
-Last refreshed: 2026-12-09 17:40 +0330 (tick 54, cron). HEAD `ae9b2a0` — 172 ahead of `origin/main`, **nothing pushed** (DECISION 2). Both assigned deliverables are written and dispatchable: `wave-sqlite/TASK.md` 40,735 B / 619 L (225 B under the 40,960 cap) and `wave-xlate/TASK.md` 29,186 B (no cap). The sqlx APPROVED-EXCEPTION (§4.1) is still the only unreviewed gate, and `tools/resource-gate.sh` + `src/db/` are absent by design. Dirty path: none. OPEN: the sqlx exception; then dispatch both waves. Header rule: this header records the head *before* this tick's commit.
+Last refreshed: 2026-12-10 03:30 +0330 (tick 56, cron). HEAD `5cea526` — nothing pushed (DECISION 2). Both deliverables are written and **reviewed**: `wave-sqlite/TASK.md` 40,699 B / 609 L (261 B under the 40,960 cap) and `wave-xlate/TASK.md` 9,034 B / 132 L (Gap 2 schema only — 7 fns, 7 fixtures; the other four original gaps are shipped/superseded/blocked, not open). Every anchor was re-verified against the tree this tick, not just cited. OPEN: dispatch — `go gap 2` (no gate) or `go sqlite` (needs the sqlx 0.9 exception acknowledged). Unrelated dirty: four `src/server/*` files from the dashboard lane — left untouched, not committed here. Header rule: this header records the head *before* this tick's commit.
 
 ## Run budget
-- Start: 2026-12-05 03:12 +0330. Wall limit 8h (ends ~11:12 +0330).
-- Ticks done: 54.
+- Start: 2026-12-05 03:12 +0330. The original 8h wall limit passed with deliverables unfinished; the driver now runs per-tick on the 10-min schedule and stops at the DONE condition, not the clock.
+- Ticks done: 56.
 
 ## Phase
 Phase 0 (recon, pin, smoke, pilot) — **COMPLETE**. Phase 1 (code map) — **COMPLETE**. Phase 2 (ledger) — **COMPLETE (0 route orphans)**. Phase 4 spine — spec'd (needs Cargo.toml approval). Phase 3 hotspots next.

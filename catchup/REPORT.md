@@ -1215,3 +1215,28 @@ Seven compression-only edits, each deleting text whose information already lived
 **Residual duplicate closed in `wave-xlate/TASK.md`** (no cap, 400 L / 29,292 B): §1's fixture list said "**8 at most, still not 13**" while the total line above it said **7 minimum, 8 at most** — the "8 at most" was a superseded draft. Now reads "**7 minimum, 8 at most**; the old '8 at most, still not 13' sentence is a superseded draft quote and should not be copied forward." Also `- [ ] Gap 2 schema — … The working list is the 7` → "The verified list is the 7", matching §1's "Re-measure before dispatch" block.
 
 **Why it mattered:** the sqlite file has now crossed the 40,960 cap three times (41,321 → 40,750 → 41,073 → 40,735). Compression works, but the file grows by ~1–3 KB per verification pass from anchor corrections, so the next real edit needs a `wc -c` first; if it lands over, §11's drift blockquote is the trim. The xlate spec's own internal inconsistency (7 vs 8 vs 13) was the same failure mode one file over from its cap — a worker reading "13" would have written six more fixtures and a worker reading "8" would have missed one.
+
+---
+
+## Tick 56 — review gate closed: both specs checked against the tree, four anchors corrected
+
+**Commit:** this tick (docs only, catchup/main, nothing pushed — DECISION 2).
+
+**Verified by execution:** `wc -c` → `wave-sqlite/TASK.md` **40,699 B / 609 L** (261 B under the 40,960 cap, measured after the edit), `wave-xlate/TASK.md` **9,034 B / 132 L**. `git diff --check` clean. No `src/`, no `Cargo.toml`/`Cargo.lock`, no cargo, no push.
+
+Every load-bearing anchor was re-measured instead of trusted:
+
+| Spec claim | Measured in the tree |
+|---|---|
+| `schema_guard.rs` 673 L, exports the 8 near-miss fns | 673 L ✓ |
+| `schema_guard_tests.rs` exists, already registered | 418 L / 14,870 B ✓ (spec's 14,558 B is one append stale) |
+| `#[cfg(test)] mod schema_guard_tests` at `mod.rs:17` | actually **`mod.rs:16`** → corrected at both sites |
+| `chat_core.rs:2883` is the only call-site change | `:2883` is `schema_guard::normalize_request_tool_schemas_in_place(&mut upstream_body)` ✓ |
+| upstream `schemaCoercion.ts` 820 L, 18 exports | 820 L ✓ |
+| migrations 001–020 exist with the listed names/sizes | 268 files under `src/lib/db/migrations/`, 001–020 match row by row ✓ |
+
+Three prose fixes, each closing a way the file could mislead a worker: (1) xlate's self-declared size was stale by 1.5 KB and is now gone, so it cannot drift again; (2) the sqlite spec gained the one literal-format line the ledger needs — `upstream_ref` = `src/lib/db/migrations/<File>` @ `e5853e43` — previously implied by the table but never written; (3) that line first landed *inside* a wrapped sentence and was moved below it.
+
+**Verdict:** both dispatchable. `wave-xlate` scopes to **Gap 2 schema only** (7 functions, 7 fixtures) because media parts (`956f14a`) and maxTokens already shipped, audio was superseded by `73e0d7a`, and deepseek-web binding + post-translation compression have no lane and no transform to port — reopening those two would be inventing work, not catching up.
+
+**Not done this tick:** no dispatch (waits on `go gap 2` / `go sqlite`), no push, no `src/` edit. The working tree also carries four unrelated `src/server/*` modifications from the dashboard lane (`backup_admin.rs`, `dashboard.rs`, `app.js`, `sw.js`) — deliberately excluded from this commit.
