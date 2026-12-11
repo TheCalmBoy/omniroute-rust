@@ -1033,6 +1033,499 @@ pub fn rewrite_for_worker(worker_origin: &str, url: &str) -> Result<(String, Str
     Ok((rewritten.to_string(), origin))
 }
 
+/// Header the Cloudflare relay reads its shared secret from. Same name the
+/// reference relay uses (`open-sse/utils/proxyDispatcher.ts:423@v3.8.55`), so an
+/// existing relay deployment needs no header change.
+pub const RELAY_AUTH_HEADER: &str = "x-relay-auth";
+
+/// Which tier supplied the request's own proxy (parity:
+/// `src/lib/db/proxies/rotation.ts:928@v3.8.55` `resolveProxyForConnectionFromRegistry`
+/// — account, then the connection's provider, then global).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressSource {
+    /// The account's own `proxy_url`.
+    Account,
+    /// The provider-level assignment.
+    Provider,
+    /// Only the gateway-wide upstream chain applies.
+    Upstream,
+    /// Nothing is configured: the ordinary direct dial.
+    Direct,
+}
+
+impl EgressSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::Provider => "provider",
+            Self::Upstream => "upstream",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+/// One configured hop in an [`EgressPlan`].
+///
+/// `Debug` is manual because a relay hop carries its token and a tunnel hop its
+/// userinfo; neither may reach a log line.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Hop {
+    /// A CONNECT / SOCKS5 tunnel. This is the only hop that becomes a
+    /// `reqwest::Proxy`.
+    Tunnel {
+        egress: Egress,
+        masked: String,
+        proxy_id: Option<String>,
+    },
+    /// A Cloudflare relay: the request URL is rewritten to
+    /// `<origin>/<scheme>/<host>/<path>` and nothing about the socket changes.
+    Relay {
+        origin: String,
+        token: Option<String>,
+        masked: String,
+        proxy_id: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for Hop {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tunnel { masked, proxy_id, .. } => write!(
+                formatter,
+                "Hop::Tunnel({masked}, id={})",
+                proxy_id.as_deref().unwrap_or("-")
+            ),
+            Self::Relay {
+                masked,
+                token,
+                proxy_id,
+                ..
+            } => write!(
+                formatter,
+                "Hop::Relay({masked}, auth={}, id={})",
+                if token.is_some() { "set" } else { "none" },
+                proxy_id.as_deref().unwrap_or("-")
+            ),
+        }
+    }
+}
+
+impl Hop {
+    /// A tunnel hop from a raw account `proxy_url`.
+    ///
+    /// The account tier stores a URL rather than a store id (that field predates
+    /// the store), so it is validated here and fails closed if it does not
+    /// parse — a configured proxy never degrades to a direct dial.
+    pub fn from_url(url: &str) -> Result<Self, String> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Err("empty proxy URL".to_string());
+        }
+        validate_proxy_url(trimmed).map_err(|e| format!("proxy_url: {e}"))?;
+        let egress = Egress::from_proxy_url(Some(trimmed));
+        if egress.is_direct() {
+            return Err("proxy_url did not resolve to a tunnel".to_string());
+        }
+        Ok(Self::Tunnel {
+            egress,
+            masked: mask_proxy_url(trimmed),
+            proxy_id: None,
+        })
+    }
+
+    /// A hop from a stored registry record. The record's declared kind must
+    /// agree with its URL scheme; a hand-edited store that disagrees fails
+    /// closed instead of dialling the other transport.
+    pub fn from_record(record: &crate::server::proxies_admin::Proxy) -> Result<Self, String> {
+        use crate::server::proxies_admin::ProxyKind as Stored;
+        let url = record.dial_url()?;
+        match record.kind {
+            Stored::CfRelay => Ok(Self::Relay {
+                origin: url.trim_end_matches('/').to_string(),
+                token: record.relay_token.clone(),
+                masked: mask_proxy_url(&url),
+                proxy_id: Some(record.id.clone()),
+            }),
+            Stored::Http | Stored::Socks5 => {
+                validate_proxy_url(&url).map_err(|e| format!("proxy '{}': {e}", record.id))?;
+                let scheme = reqwest::Url::parse(&url)
+                    .map_err(|e| format!("proxy '{}': invalid URL: {e}", record.id))?
+                    .scheme()
+                    .to_ascii_lowercase();
+                let matches_kind = match record.kind {
+                    Stored::Http => matches!(scheme.as_str(), "http" | "https"),
+                    Stored::Socks5 => matches!(scheme.as_str(), "socks5" | "socks5h"),
+                    Stored::CfRelay => false,
+                };
+                if !matches_kind {
+                    return Err(format!(
+                        "proxy '{}' is stored as {} but its URL scheme is '{scheme}'",
+                        record.id,
+                        record.kind.as_str()
+                    ));
+                }
+                Ok(Self::Tunnel {
+                    egress: Egress::from_proxy_url(Some(&url)),
+                    masked: mask_proxy_url(&url),
+                    proxy_id: Some(record.id.clone()),
+                })
+            }
+        }
+    }
+
+    pub fn is_tunnel(&self) -> bool {
+        matches!(self, Self::Tunnel { .. })
+    }
+
+    /// The tunnel URL, if this hop is a tunnel.
+    pub fn tunnel_url(&self) -> Option<&str> {
+        match self {
+            Self::Tunnel { egress, .. } => match egress {
+                Egress::Direct => None,
+                Egress::HttpConnect { url } | Egress::Socks5 { url } | Egress::Socks5h { url } => {
+                    Some(url.as_str())
+                }
+            },
+            Self::Relay { .. } => None,
+        }
+    }
+
+    pub fn masked(&self) -> &str {
+        match self {
+            Self::Tunnel { masked, .. } | Self::Relay { masked, .. } => masked,
+        }
+    }
+
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Tunnel { .. } => "tunnel",
+            Self::Relay { .. } => "cf_relay",
+        }
+    }
+}
+
+/// The resolved way out for one request.
+///
+/// It answers three questions separately, because the transports differ:
+/// * [`EgressPlan::proxy_url`] — the one `reqwest::Proxy` to install, if any.
+/// * [`EgressPlan::relay_url_for`] — the URL-prefix rewrite, if a CF relay is
+///   configured.
+/// * [`EgressPlan::headers`] — the relay auth header, if the relay has a token.
+///
+/// Splitting them is what makes "upstream chain + second layer" expressible:
+/// a proxy and a relay rewrite compose, two proxies do not.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EgressPlan {
+    /// Which tier supplied the request's own hop.
+    pub source: EgressSource,
+    /// The gateway-wide chain hop every request goes through first.
+    pub upstream: Option<Hop>,
+    /// The account/provider hop that rides on top of the chain.
+    pub layer: Option<Hop>,
+    /// What this plan had to refuse, stated rather than silently dropped.
+    pub notes: Vec<String>,
+}
+
+impl Default for EgressSource {
+    fn default() -> Self {
+        Self::Direct
+    }
+}
+
+impl EgressPlan {
+    pub fn is_direct(&self) -> bool {
+        self.upstream.is_none() && self.layer.is_none()
+    }
+
+    /// The `reqwest::Proxy` this plan installs. Exactly one hop can be a
+    /// tunnel, so the chain hop wins when both are somehow present.
+    pub fn proxy_url(&self) -> Option<&str> {
+        self.upstream
+            .as_ref()
+            .and_then(Hop::tunnel_url)
+            .or_else(|| self.layer.as_ref().and_then(Hop::tunnel_url))
+    }
+
+    /// `(origin, token)` of the relay hop, if any.
+    pub fn relay(&self) -> Option<(&str, Option<&str>)> {
+        for hop in [self.upstream.as_ref(), self.layer.as_ref()].into_iter().flatten() {
+            if let Hop::Relay { origin, token, .. } = hop {
+                return Some((origin.as_str(), token.as_deref()));
+            }
+        }
+        None
+    }
+
+    /// Rewrite `target` for the relay hop, or return it unchanged.
+    pub fn relay_url_for(&self, target: &str) -> Result<String, String> {
+        match self.relay() {
+            Some((origin, _)) => rewrite_for_relay(origin, target),
+            None => Ok(target.to_string()),
+        }
+    }
+
+    /// Headers the relay needs. Never contains the tunnel's userinfo.
+    pub fn headers(&self) -> Vec<(String, String)> {
+        match self.relay() {
+            Some((_, Some(token))) => vec![(RELAY_AUTH_HEADER.to_string(), token.to_string())],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Identity of the exit for logs, throttling and the admin view.
+    pub fn egress_key(&self) -> String {
+        self.upstream
+            .as_ref()
+            .or(self.layer.as_ref())
+            .map(|hop| hop.masked().to_string())
+            .unwrap_or_else(|| "direct".to_string())
+    }
+
+    /// Cache key for the plan's `Client`: only the tunnel URL changes the
+    /// client, since the relay is a URL rewrite.
+    pub fn client_cache_key(&self) -> String {
+        self.proxy_url()
+            .map(|url| url.to_string())
+            .unwrap_or_else(|| "direct".to_string())
+    }
+
+    /// Refuse the combinations one HTTP client cannot express, and record the
+    /// ones it can only express approximately.
+    pub fn compose(&mut self) -> Result<(), String> {
+        let tunnels = [self.upstream.as_ref(), self.layer.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|hop| hop.is_tunnel())
+            .count();
+        let relays = [self.upstream.as_ref(), self.layer.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|hop| !hop.is_tunnel())
+            .count();
+        if tunnels > 1 {
+            return Err(
+                "cannot chain two tunnels: the HTTP client applies exactly one proxy per request, \
+                 so the second-layer tunnel would be silently ignored. Use a Cloudflare relay as \
+                 one of the two hops, or clear one of them."
+                    .to_string(),
+            );
+        }
+        if relays > 1 {
+            return Err(
+                "cannot nest two Cloudflare relays: the URL-prefix rewrite has a single hop"
+                    .to_string(),
+            );
+        }
+        if tunnels == 1 && relays == 1 {
+            self.notes.push(
+                "the relay rewrite and the tunnel compose: the request is addressed to the relay \
+                 origin and dialled through the tunnel"
+                    .to_string(),
+            );
+        }
+        if let Some(hop) = self.upstream.as_ref() {
+            if hop.is_tunnel() && self.layer.is_none() {
+                self.notes.push(
+                    "the chain is the only hop: a second-layer http/socks5 tunnel on top of it \
+                     cannot be expressed by the HTTP client"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Build the `Client` this plan needs. Fails closed: a configured exit that
+    /// cannot be built is an error, never a silent direct dial.
+    pub fn build_client(
+        &self,
+        connect_timeout_ms: u64,
+        request_timeout_ms: u64,
+    ) -> Result<Client, String> {
+        let mut plan = self.clone();
+        plan.compose()?;
+        let mut builder = Client::builder()
+            .connect_timeout(Duration::from_millis(connect_timeout_ms))
+            .timeout(Duration::from_millis(request_timeout_ms));
+        if let Some(url) = plan.proxy_url() {
+            let proxy = reqwest::Proxy::all(url).map_err(|error| {
+                let hint = if url.starts_with("socks") {
+                    " (this build has no reqwest 'socks' feature, so socks5 exits are refused)"
+                } else {
+                    ""
+                };
+                format!("proxy {} unusable: {error}{hint}", mask_proxy_url(url))
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        builder.build().map_err(|e| e.to_string())
+    }
+
+    /// JSON form for the admin surface and the request log.
+    pub fn describe(&self) -> serde_json::Value {
+        serde_json::json!({
+            "source": self.source.as_str(),
+            "direct": self.is_direct(),
+            "egress_key": self.egress_key(),
+            "upstream": self.upstream.as_ref().map(describe_hop),
+            "layer": self.layer.as_ref().map(describe_hop),
+            "notes": self.notes,
+        })
+    }
+
+    /// Resolve a plan against a store alone, for callers that hold it directly
+    /// (the executor's egress tier) and for tests. [`Egress::resolve`] is the
+    /// `AppState` entry point a request builder uses.
+    pub fn resolve_parts(
+        store: &crate::server::proxies_admin::ProxyStore,
+        provider: &str,
+        account_proxy_url: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut plan = Self::default();
+        match account_proxy_url.map(str::trim).filter(|url| !url.is_empty()) {
+            Some(url) => {
+                plan.layer = Some(Hop::from_url(url)?);
+                plan.source = EgressSource::Account;
+            }
+            None => {
+                if let Some(proxy_id) = store.provider_proxy(provider) {
+                    let record = store.get(&proxy_id).ok_or_else(|| {
+                        format!(
+                            "provider '{provider}' is assigned proxy '{proxy_id}', which is no \
+                             longer in the store"
+                        )
+                    })?;
+                    if !record.enabled {
+                        return Err(format!(
+                            "provider '{provider}' is assigned proxy '{proxy_id}', which is disabled"
+                        ));
+                    }
+                    plan.layer = Some(Hop::from_record(&record)?);
+                    plan.source = EgressSource::Provider;
+                }
+            }
+        }
+        let chain = store.upstream();
+        if chain.enabled {
+            let proxy_id = chain.proxy_id.as_deref().ok_or_else(|| {
+                "the upstream chain is enabled but names no proxy".to_string()
+            })?;
+            let record = store.get(proxy_id).ok_or_else(|| {
+                format!("the upstream chain names proxy '{proxy_id}', which is no longer in the store")
+            })?;
+            if !record.enabled {
+                return Err(format!(
+                    "the upstream chain names proxy '{proxy_id}', which is disabled"
+                ));
+            }
+            plan.upstream = Some(Hop::from_record(&record)?);
+            if plan.layer.is_none() {
+                plan.source = EgressSource::Upstream;
+            }
+        }
+        plan.compose()?;
+        Ok(plan)
+    }
+
+    /// The plan for probing one stored record: the record is the layer, and the
+    /// gateway-wide chain still applies underneath it (unless the record *is*
+    /// the chain, in which case it moves into the chain slot).
+    pub fn plan_for_record(
+        store: &crate::server::proxies_admin::ProxyStore,
+        record: &crate::server::proxies_admin::Proxy,
+    ) -> Result<Self, String> {
+        let mut plan = Self {
+            source: EgressSource::Provider,
+            upstream: None,
+            layer: Some(Hop::from_record(record)?),
+            notes: Vec::new(),
+        };
+        let chain = store.upstream();
+        if chain.enabled {
+            match chain.proxy_id.as_deref() {
+                Some(id) if id == record.id => {
+                    plan.upstream = plan.layer.take();
+                    plan.source = EgressSource::Upstream;
+                }
+                Some(id) => {
+                    let head = store.get(id).ok_or_else(|| {
+                        format!("the upstream chain names proxy '{id}', which is no longer in the store")
+                    })?;
+                    plan.upstream = Some(Hop::from_record(&head)?);
+                }
+                None => return Err("the upstream chain is enabled but names no proxy".to_string()),
+            }
+        }
+        plan.compose()?;
+        Ok(plan)
+    }
+}
+
+fn describe_hop(hop: &Hop) -> serde_json::Value {
+    match hop {
+        Hop::Tunnel { egress, masked, proxy_id } => serde_json::json!({
+            "kind": "tunnel",
+            "mode": egress.as_str(),
+            "masked": masked,
+            "proxy_id": proxy_id,
+        }),
+        Hop::Relay { masked, token, proxy_id, .. } => serde_json::json!({
+            "kind": "cf_relay",
+            "masked": masked,
+            "proxy_id": proxy_id,
+            "relay_auth": token.is_some(),
+        }),
+    }
+}
+
+/// Rewrite `url` into the relay's path-prefix form:
+/// `https://relay.example/https/api.openai.com/v1/chat/completions`.
+///
+/// The relay is an HTTP hop, not a CONNECT tunnel, so the target scheme and
+/// authority have to ride in the path: the relay cannot see them otherwise.
+pub fn rewrite_for_relay(origin: &str, url: &str) -> Result<String, String> {
+    let origin = origin.trim().trim_end_matches('/');
+    if origin.is_empty() {
+        return Err("relay origin is empty".to_string());
+    }
+    let target = reqwest::Url::parse(url).map_err(|e| format!("bad upstream url: {e}"))?;
+    let host = target
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| "upstream url has no host".to_string())?;
+    let authority = match target.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let path = target.path();
+    let path = if path.is_empty() { "/" } else { path };
+    let query = target
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    Ok(format!(
+        "{origin}/{}/{authority}{path}{query}",
+        target.scheme()
+    ))
+}
+
+impl Egress {
+    /// Resolve the exit for one dispatch, applying the documented precedence:
+    /// account `proxy_url` > provider assignment > global upstream chain >
+    /// direct (parity: `src/lib/db/proxies/rotation.ts:928@v3.8.55`).
+    ///
+    /// This is the entry point a request builder uses. Every configured tier
+    /// that cannot be built is an `Err`: the caller must fail the request with
+    /// [`EGRESS_ERROR_CODE`], never dial from the host address instead.
+    pub fn resolve(
+        state: &crate::state::AppState,
+        provider: &str,
+        account: &crate::state::AccountCredential,
+    ) -> Result<EgressPlan, String> {
+        EgressPlan::resolve_parts(&state.proxies, provider, account.proxy_url.as_deref())
+    }
+}
+
 #[cfg(test)]
 mod pool_tests {
     use super::*;
@@ -1499,6 +1992,201 @@ impl ProxyUrl {
         } else {
             format!("{}:{}", self.host, self.port)
         }
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use crate::server::proxies_admin::{Proxy, ProxyKind as StoredKind, ProxyStore, UpstreamChain};
+
+    fn record(id: &str, kind: StoredKind, url: &str) -> Proxy {
+        Proxy {
+            id: id.to_string(),
+            name: id.to_string(),
+            kind,
+            url: url.to_string(),
+            username: None,
+            password: None,
+            relay_token: None,
+            enabled: true,
+            last_ok_ms: None,
+            last_error: None,
+            latency_ms: None,
+        }
+    }
+
+    fn store() -> (tempfile::TempDir, ProxyStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProxyStore::new(dir.path());
+        (dir, store)
+    }
+
+    #[test]
+    fn precedence_is_account_then_provider_then_upstream() {
+        let (_dir, store) = store();
+        store
+            .upsert(record("proxy-provider", StoredKind::Http, "http://10.0.0.2:3128"))
+            .unwrap();
+
+        // Tier 4: nothing configured, nothing borrowed.
+        let direct = EgressPlan::resolve_parts(&store, "openai", None).unwrap();
+        assert!(direct.is_direct());
+        assert_eq!(direct.source, EgressSource::Direct);
+
+        // Tier 2: the provider assignment.
+        store
+            .set_provider_proxy("openai", Some("proxy-provider"))
+            .unwrap();
+        let provider = EgressPlan::resolve_parts(&store, "openai", None).unwrap();
+        assert_eq!(provider.source, EgressSource::Provider);
+        assert_eq!(provider.proxy_url(), Some("http://10.0.0.2:3128/"));
+
+        // Tier 1: the account's own URL beats the provider assignment.
+        let account =
+            EgressPlan::resolve_parts(&store, "openai", Some("socks5h://127.0.0.1:1080")).unwrap();
+        assert_eq!(account.source, EgressSource::Account);
+        assert_eq!(account.proxy_url(), Some("socks5h://127.0.0.1:1080"));
+
+        // Tier 3: a provider with no assignment falls to the chain.
+        store
+            .upsert(record("proxy-chain", StoredKind::Http, "http://10.0.0.3:3128"))
+            .unwrap();
+        store
+            .set_upstream(UpstreamChain {
+                enabled: true,
+                proxy_id: Some("proxy-chain".to_string()),
+            })
+            .unwrap();
+        let chain = EgressPlan::resolve_parts(&store, "anthropic", None).unwrap();
+        assert_eq!(chain.source, EgressSource::Upstream);
+        assert_eq!(chain.proxy_url(), Some("http://10.0.0.3:3128/"));
+
+        // Account still wins over the chain when the two can compose; here both
+        // are tunnels, so the plan refuses rather than dropping one silently.
+        assert!(EgressPlan::resolve_parts(&store, "openai", Some("http://127.0.0.1:7890")).is_err());
+    }
+
+    #[test]
+    fn the_upstream_chain_and_a_relay_compose_into_one_request() {
+        let (_dir, store) = store();
+        store
+            .upsert(record("proxy-chain", StoredKind::Http, "http://10.0.0.9:3128"))
+            .unwrap();
+        let mut relay = record("proxy-relay", StoredKind::CfRelay, "https://relay.example");
+        relay.relay_token = Some("s3cret".to_string());
+        store.upsert(relay).unwrap();
+        store
+            .set_upstream(UpstreamChain {
+                enabled: true,
+                proxy_id: Some("proxy-chain".to_string()),
+            })
+            .unwrap();
+        store
+            .set_provider_proxy("openai", Some("proxy-relay"))
+            .unwrap();
+
+        let plan = EgressPlan::resolve_parts(&store, "openai", None).unwrap();
+        // Both halves are present: the chain is the reqwest proxy, the relay is
+        // the URL-prefix rewrite the request is addressed to.
+        assert_eq!(plan.source, EgressSource::Provider);
+        assert_eq!(plan.proxy_url(), Some("http://10.0.0.9:3128/"));
+        assert_eq!(
+            plan.relay_url_for("https://api.openai.com/v1/chat/completions?stream=true").unwrap(),
+            "https://relay.example/https/api.openai.com/v1/chat/completions?stream=true"
+        );
+        assert_eq!(
+            plan.headers(),
+            vec![(RELAY_AUTH_HEADER.to_string(), "s3cret".to_string())]
+        );
+        // A plan that names a proxy must build one, not silently go direct.
+        assert!(plan.build_client(1_000, 5_000).is_ok());
+        // The token is a secret even in a Debug line.
+        assert!(!format!("{plan:?}").contains("s3cret"));
+        assert!(!plan.describe().to_string().contains("s3cret"));
+    }
+
+    #[test]
+    fn two_tunnels_are_refused_instead_of_silently_collapsed() {
+        let (_dir, store) = store();
+        store
+            .upsert(record("proxy-chain", StoredKind::Http, "http://10.0.0.3:3128"))
+            .unwrap();
+        store
+            .upsert(record("proxy-provider", StoredKind::Http, "http://10.0.0.2:3128"))
+            .unwrap();
+        store
+            .set_upstream(UpstreamChain {
+                enabled: true,
+                proxy_id: Some("proxy-chain".to_string()),
+            })
+            .unwrap();
+        store
+            .set_provider_proxy("openai", Some("proxy-provider"))
+            .unwrap();
+        let error = EgressPlan::resolve_parts(&store, "openai", None).unwrap_err();
+        assert!(error.contains("one proxy per request"), "{error}");
+    }
+
+    #[test]
+    fn a_configured_proxy_that_cannot_be_built_fails_closed() {
+        let (dir, store) = store();
+        // Tier 1: an unparsable account URL is an error, not a direct dial.
+        let error =
+            EgressPlan::resolve_parts(&store, "openai", Some("ftp://127.0.0.1:21")).unwrap_err();
+        assert!(error.contains("proxy_url"), "{error}");
+
+        // A store hand-edited into an unusable state must fail too: the record is
+        // only re-validated at resolve time for exactly this reason.
+        store
+            .upsert(record("proxy-p", StoredKind::Http, "http://10.0.0.2:3128"))
+            .unwrap();
+        store
+            .set_provider_proxy("openai", Some("proxy-p"))
+            .unwrap();
+        let path = dir.path().join(crate::server::proxies_admin::PROXY_STORE_FILE);
+        let mut document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        document["proxies"][0]["url"] = serde_json::json!("ftp://127.0.0.1:21");
+        std::fs::write(&path, document.to_string()).unwrap();
+        let reloaded = ProxyStore::new(dir.path());
+        let error = EgressPlan::resolve_parts(&reloaded, "openai", None).unwrap_err();
+        assert!(error.contains("proxy-p") || error.contains("scheme"), "{error}");
+
+        // An enabled chain that names no proxy is a configuration error, never
+        // "the chain is off".
+        let mut document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        document["upstream"] = serde_json::json!({"enabled": true});
+        std::fs::write(&path, document.to_string()).unwrap();
+        let reloaded = ProxyStore::new(dir.path());
+        let error = EgressPlan::resolve_parts(&reloaded, "anthropic", None).unwrap_err();
+        assert!(error.contains("names no proxy"), "{error}");
+    }
+
+    #[test]
+    fn a_disabled_assignment_fails_closed_instead_of_going_around_it() {
+        let (_dir, store) = store();
+        let mut proxy = record("proxy-off", StoredKind::Http, "http://10.0.0.2:3128");
+        proxy.enabled = false;
+        store.upsert(proxy).unwrap();
+        store.set_provider_proxy("openai", Some("proxy-off")).unwrap();
+        let error = EgressPlan::resolve_parts(&store, "openai", None).unwrap_err();
+        assert!(error.contains("disabled"), "{error}");
+    }
+
+    #[test]
+    fn the_relay_rewrite_keeps_scheme_authority_path_and_query() {
+        assert_eq!(
+            rewrite_for_relay("https://relay.example/", "https://api.openai.com/v1/models").unwrap(),
+            "https://relay.example/https/api.openai.com/v1/models"
+        );
+        assert_eq!(
+            rewrite_for_relay("https://relay.example", "http://127.0.0.1:8080/a?b=c").unwrap(),
+            "https://relay.example/http/127.0.0.1:8080/a?b=c"
+        );
+        assert!(rewrite_for_relay("", "https://api.openai.com").is_err());
+        assert!(rewrite_for_relay("https://relay.example", "not a url").is_err());
     }
 }
 

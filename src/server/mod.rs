@@ -6,6 +6,7 @@ pub mod backup;
 pub mod backup_admin;
 pub mod body;
 pub mod providers_admin;
+pub mod proxies_admin;
 pub mod combos_admin;
 pub mod discovery_admin;
 pub mod security;
@@ -146,6 +147,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // per-connection probe + header/timeout sidecar; the module owns its
         // own `Router` so the routes stay next to the handlers.
         .merge(providers_admin::router())
+        // proxy registry, per-provider assignment and the global upstream
+        // chain; the module owns its own `Router` so the routes sit next to
+        // the handlers that enforce `require_management`.
+        .merge(proxies_admin::router())
         .fallback(misc::not_found)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::Extension(body::MaxBodyBytes(max_body_bytes)))

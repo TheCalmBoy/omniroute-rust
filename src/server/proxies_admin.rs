@@ -1,0 +1,1222 @@
+//! Proxy registry: stored egresses, CRUD, reachability probe, per-provider
+//! assignment and the global upstream chain.
+//!
+//! Parity source (upstream OmniRoute v3.8.55):
+//! * `src/lib/db/proxies.ts:292` `listProxies`, `:347` `createProxy`,
+//!   `:433` `updateProxy`, `:800` `deleteProxyById` — the CRUD shape.
+//! * `src/lib/db/proxies.ts:314` `getProxyById({includeSecrets})` and
+//!   `:39` `redactProxySecrets` — a read is masked unless the caller explicitly
+//!   asks for secrets; this store never has a "reveal" path at all.
+//! * `src/lib/db/proxies.ts:1148` `resolveProxyForProvider` — provider-level
+//!   assignment, then global.
+//! * `src/lib/db/proxies/rotation.ts:928` `resolveProxyForConnectionFromRegistry`
+//!   — account → provider → global precedence.
+//! * `src/lib/db/proxies.ts:1` — a relay entry carries `{relayAuth}` next to the
+//!   URL; here that is [`Proxy::relay_token`].
+//!
+//! Deliberately **not** ported (operator exclusion): the Vercel and Deno Deploy
+//! relays, and the freepool/subscription system. Only the Cloudflare relay plus
+//! plain `http`/`socks5` tunnels are stored here.
+//!
+//! Everything is a JSON file — `$DATA_DIR/proxies.json`, written with the same
+//! 0600 + tmp + rename discipline as the provider-connection store. This file
+//! holds proxy passwords and relay tokens, so it is secret-bearing.
+
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
+
+use crate::upstream::egress::mask_proxy_url;
+
+/// File name inside `$DATA_DIR`.
+pub const PROXY_STORE_FILE: &str = "proxies.json";
+
+/// Probe ceiling: a proxy that cannot answer in this window is "not working".
+pub const PROBE_TIMEOUT_MS: u64 = 5_000;
+
+/// Probe target. A 204 endpoint keeps the check cheap and status-only.
+pub const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// The chain can only do what one HTTP client can do. Stated in the
+/// `/v1/proxies/upstream` response instead of being implied.
+pub const UPSTREAM_CHAIN_LIMITS: [&str; 3] = [
+    "the chain is one hop: the HTTP client applies exactly one proxy per request, so a second-layer \
+     http/socks5 tunnel cannot be nested on top of it",
+    "a Cloudflare relay in the chain composes with a second-layer relay rewrite only when the chain \
+     itself is an http tunnel, because then the relay URL is what the tunnel dials",
+    "socks5 exits need a build with the reqwest 'socks' feature; without it a socks5 record fails \
+     closed at dial time instead of degrading to a direct connect",
+];
+
+/// Stored exit kind. `CfRelay` is a URL-prefix relay (`<origin>/<scheme>/<host>…`),
+/// not a tunnel, so it composes with a real proxy differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProxyKind {
+    #[serde(rename = "http", alias = "http_connect", alias = "https")]
+    Http,
+    #[serde(rename = "socks5", alias = "socks5h")]
+    Socks5,
+    #[serde(
+        rename = "cf_relay",
+        alias = "cfrelay",
+        alias = "cloudflare",
+        alias = "cf_worker"
+    )]
+    CfRelay,
+}
+
+impl ProxyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Socks5 => "socks5",
+            Self::CfRelay => "cf_relay",
+        }
+    }
+
+    fn is_tunnel(self) -> bool {
+        matches!(self, Self::Http | Self::Socks5)
+    }
+}
+
+/// One stored exit (parity: a `proxy_registry` row).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proxy {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub kind: ProxyKind,
+    /// Tunnel URL (`http://host:port`, `socks5h://host:1080`) or, for
+    /// `CfRelay`, the relay origin (`https://relay.example`). May carry a
+    /// userinfo; the structured [`Proxy::username`]/[`Proxy::password`] fields
+    /// take precedence over it when both are present.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_token: Option<String>,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// Epoch ms of the last successful probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_ms: Option<u64>,
+    /// Last probe/dial error, masked (never carries the credential).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Round-trip of the last successful probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+impl Proxy {
+    /// The URL this record actually dials: the stored `url` with the structured
+    /// credentials spliced in when they were given separately.
+    ///
+    /// Fails closed on an unparsable URL rather than returning the raw string,
+    /// so a hand-edited store entry cannot reach a client builder.
+    pub fn dial_url(&self) -> Result<String, String> {
+        let raw = self.url.trim();
+        if raw.is_empty() {
+            return Err("proxy URL is empty".to_string());
+        }
+        if self.kind == ProxyKind::CfRelay {
+            let parsed = reqwest::Url::parse(raw).map_err(|e| format!("invalid relay URL: {e}"))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(format!(
+                    "relay origin must be http(s), got '{}'",
+                    parsed.scheme()
+                ));
+            }
+            if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
+                return Err("relay origin has no host".to_string());
+            }
+            return Ok(raw.trim_end_matches('/').to_string());
+        }
+        let mut parsed = reqwest::Url::parse(raw).map_err(|e| format!("invalid proxy URL: {e}"))?;
+        if let Some(user) = self.username.as_deref().filter(|u| !u.is_empty()) {
+            parsed
+                .set_username(user)
+                .map_err(|_| "proxy username cannot be encoded in the URL".to_string())?;
+            if let Some(password) = self.password.as_deref() {
+                parsed
+                    .set_password(Some(password))
+                    .map_err(|_| "proxy password cannot be encoded in the URL".to_string())?;
+            }
+        }
+        Ok(parsed.to_string())
+    }
+
+    /// Operator-facing view: credentials replaced by booleans, URL masked with
+    /// [`mask_proxy_url`]. This is the only shape a `GET` may return.
+    pub fn masked(&self) -> serde_json::Value {
+        let masked_url = self
+            .dial_url()
+            .map(|url| mask_proxy_url(&url))
+            .unwrap_or_else(|_| mask_proxy_url(&self.url));
+        serde_json::json!({
+            "id": self.id,
+            "name": self.name,
+            "kind": self.kind.as_str(),
+            "url": masked_url,
+            "enabled": self.enabled,
+            "last_ok_ms": self.last_ok_ms,
+            "last_error": self.last_error,
+            "latency_ms": self.latency_ms,
+            "has_username": self.username.as_deref().is_some_and(|u| !u.is_empty()),
+            "has_password": self.password.is_some(),
+            "has_relay_token": self.relay_token.is_some(),
+        })
+    }
+
+    /// Reject a record that cannot be dialled, and normalize the fields that
+    /// have an obvious canonical form (trimmed URL, generated id).
+    pub fn normalize(&mut self) -> Result<(), String> {
+        if self.id.trim().is_empty() {
+            self.id = format!("proxy-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        } else {
+            self.id = self.id.trim().to_string();
+        }
+        if self.name.trim().is_empty() {
+            self.name = self.id.clone();
+        } else {
+            self.name = self.name.trim().to_string();
+        }
+        for (label, value) in [
+            ("name", Some(self.name.as_str())),
+            ("username", self.username.as_deref()),
+            ("relay_token", self.relay_token.as_deref()),
+            ("url", Some(self.url.as_str())),
+        ] {
+            if let Some(value) = value {
+                reject_controls(label, value)?;
+            }
+        }
+        if let Some(password) = self.password.as_deref() {
+            // A password may contain anything printable; it still may not be a
+            // header/file injection.
+            if password.contains(['\r', '\n', '\0']) {
+                return Err("password must not contain CR/LF/NUL".to_string());
+            }
+        }
+        self.url = self.url.trim().to_string();
+        self.username = self.username.take().map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+        self.relay_token = self
+            .relay_token
+            .take()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self.password = self.password.take().filter(|p| !p.is_empty());
+
+        match self.kind {
+            ProxyKind::Http | ProxyKind::Socks5 => {
+                if self.relay_token.is_some() {
+                    return Err("relay_token only applies to a cf_relay proxy".to_string());
+                }
+                if self.password.is_some() && self.username.is_none() {
+                    return Err("password given without a username".to_string());
+                }
+                if let Some(user) = self.username.as_deref() {
+                    if user.contains([':', '@', '/']) {
+                        return Err("username must not contain ':', '@' or '/'".to_string());
+                    }
+                }
+                let normalized = validate_proxy_url_of(Some(&self.url))?
+                    .ok_or_else(|| "proxy URL is empty".to_string())?;
+                // A declared kind that contradicts the scheme would silently
+                // dial the other transport; refuse it here.
+                let scheme = reqwest::Url::parse(&normalized)
+                    .map_err(|e| format!("invalid proxy URL: {e}"))?
+                    .scheme()
+                    .to_ascii_lowercase();
+                let scheme_matches = match self.kind {
+                    ProxyKind::Http => matches!(scheme.as_str(), "http" | "https"),
+                    ProxyKind::Socks5 => matches!(scheme.as_str(), "socks5" | "socks5h"),
+                    ProxyKind::CfRelay => false,
+                };
+                if !scheme_matches {
+                    return Err(format!(
+                        "kind '{}' does not match the URL scheme '{scheme}'",
+                        self.kind.as_str()
+                    ));
+                }
+                self.url = normalized;
+            }
+            ProxyKind::CfRelay => {
+                if self.username.is_some() || self.password.is_some() {
+                    return Err("a cf_relay proxy authenticates with relay_token, not user:pass".to_string());
+                }
+                // Reuse the tunnel validator's control-char guard, then apply
+                // the relay's own rule: an http(s) origin.
+                validate_proxy_url_of(Some(&self.url))?;
+                let parsed =
+                    reqwest::Url::parse(&self.url).map_err(|e| format!("invalid relay URL: {e}"))?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    return Err("relay origin must be http(s)".to_string());
+                }
+                if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
+                    return Err("relay origin has no host".to_string());
+                }
+                if parsed.query().is_some() {
+                    return Err("relay origin must not carry a query string".to_string());
+                }
+                self.url = self.url.trim_end_matches('/').to_string();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn reject_controls(label: &str, value: &str) -> Result<(), String> {
+    for ch in value.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => return Err(format!("{label} must not contain CR/LF/NUL")),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                return Err(format!("{label} must not contain control char U+{:04X}", c as u32))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Control-char guard shared with the per-account proxy field
+/// (`providers_admin::validate_proxy_url_of`), so a URL typed into either
+/// surface follows the same rules.
+fn validate_proxy_url_of(url: Option<&str>) -> Result<Option<String>, String> {
+    crate::server::providers_admin::validate_proxy_url_of(url)
+}
+
+/// The global/upstream chain: one stored proxy every request tunnels through
+/// first (parity shape: the per-provider `enabled` flag + stored config of
+/// `src/app/api/upstream-proxy/[providerId]/route.ts:28-35`, widened to a single
+/// gateway-wide hop).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamChain {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_id: Option<String>,
+}
+
+/// The on-disk document.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoreFile {
+    #[serde(default)]
+    proxies: Vec<Proxy>,
+    /// provider id → proxy id, the provider-level tier.
+    #[serde(default)]
+    provider_proxies: BTreeMap<String, String>,
+    #[serde(default)]
+    upstream: UpstreamChain,
+}
+
+impl StoreFile {
+    fn upsert(&mut self, proxy: Proxy) -> Option<Proxy> {
+        match self.proxies.iter().position(|p| p.id == proxy.id) {
+            Some(pos) => Some(std::mem::replace(&mut self.proxies[pos], proxy)),
+            None => {
+                self.proxies.push(proxy);
+                None
+            }
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<&Proxy> {
+        self.proxies.iter().find(|p| p.id == id)
+    }
+}
+
+/// `$DATA_DIR/proxies.json` plus the cached clients built from it.
+///
+/// The cache exists because reqwest bakes a proxy into the `Client`: rebuilding
+/// one per request for the "tunnel everything" chain would drop connection
+/// reuse on every call. Any mutation clears it.
+pub struct ProxyStore {
+    inner: RwLock<StoreFile>,
+    path: std::path::PathBuf,
+    clients: RwLock<HashMap<String, reqwest::Client>>,
+}
+
+impl std::fmt::Debug for ProxyStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .proxies
+            .len();
+        write!(formatter, "ProxyStore({count} proxies)")
+    }
+}
+
+impl ProxyStore {
+    pub fn new(data_dir: &std::path::Path) -> Self {
+        let path = data_dir.join(PROXY_STORE_FILE);
+        let file = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| match serde_json::from_str::<StoreFile>(&text) {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "ignoring unreadable proxy store");
+                    None
+                }
+            })
+            .unwrap_or_default();
+        Self {
+            inner: RwLock::new(file),
+            path,
+            clients: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn snapshot(&self) -> StoreFile {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Atomic, 0600 write. Credentials live in this file, so a rename is the
+    /// only acceptable update path: a half-written store would lose them.
+    fn persist(&self, file: &StoreFile) {
+        let payload = serde_json::to_string_pretty(file).unwrap_or_default();
+        crate::server::providers_admin::write_private_json(&self.path, &payload);
+        self.clients
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Every record, unmasked. Only the egress layer may use this: it needs the
+    /// credentials to dial.
+    pub fn all_unmasked(&self) -> Vec<Proxy> {
+        self.snapshot().proxies
+    }
+
+    /// Every record as the masked JSON a `GET` may return.
+    pub fn list_masked(&self) -> Vec<serde_json::Value> {
+        self.snapshot()
+            .proxies
+            .iter()
+            .map(Proxy::masked)
+            .collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<Proxy> {
+        self.snapshot().get(id).cloned()
+    }
+
+    /// Insert or replace. The record is normalized (id generated when absent,
+    /// URL validated) before it is stored; a rejected record leaves the store
+    /// untouched.
+    pub fn upsert(&self, mut proxy: Proxy) -> Result<Proxy, String> {
+        proxy.normalize()?;
+        let mut file = self.snapshot();
+        file.upsert(proxy.clone());
+        self.persist(&file);
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
+        Ok(proxy)
+    }
+
+    /// Partial update. Absent keys are left alone; `null` on `password` /
+    /// `username` / `relay_token` clears that credential, which is the only way
+    /// to remove one without deleting the record.
+    pub fn patch(&self, id: &str, body: &serde_json::Value) -> Result<Proxy, String> {
+        let mut proxy = self
+            .get(id)
+            .ok_or_else(|| format!("proxy '{id}' not found"))?;
+        apply_string(body, "name", &mut proxy.name);
+        apply_string(body, "url", &mut proxy.url);
+        apply_opt_string(body, "username", &mut proxy.username);
+        apply_opt_string(body, "password", &mut proxy.password);
+        apply_opt_string(body, "relay_token", &mut proxy.relay_token);
+        if let Some(kind) = body.get("kind") {
+            proxy.kind = serde_json::from_value(kind.clone())
+                .map_err(|e| format!("invalid kind: {e}"))?;
+        }
+        if let Some(enabled) = body.get("enabled") {
+            proxy.enabled = enabled
+                .as_bool()
+                .ok_or_else(|| "enabled must be a boolean".to_string())?;
+        }
+        proxy.id = id.to_string();
+        self.upsert(proxy)
+    }
+
+    /// Remove a record and every reference to it: a provider assignment that
+    /// outlived its proxy would fail every request for that provider closed.
+    /// Returns the providers that were unassigned and whether the global chain
+    /// was disabled.
+    pub fn remove(&self, id: &str) -> (bool, Vec<String>, bool) {
+        let mut file = self.snapshot();
+        let before = file.proxies.len();
+        file.proxies.retain(|p| p.id != id);
+        let removed = file.proxies.len() != before;
+        if !removed {
+            return (false, Vec::new(), false);
+        }
+        let unassigned: Vec<String> = file
+            .provider_proxies
+            .iter()
+            .filter(|(_, proxy_id)| proxy_id.as_str() == id)
+            .map(|(provider, _)| provider.clone())
+            .collect();
+        for provider in &unassigned {
+            file.provider_proxies.remove(provider);
+        }
+        let mut chain_disabled = false;
+        if file.upstream.proxy_id.as_deref() == Some(id) {
+            file.upstream = UpstreamChain::default();
+            chain_disabled = true;
+        }
+        self.persist(&file);
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
+        (true, unassigned, chain_disabled)
+    }
+
+    pub fn provider_proxy(&self, provider: &str) -> Option<String> {
+        self.snapshot().provider_proxies.get(provider).cloned()
+    }
+
+    pub fn provider_assignments(&self) -> BTreeMap<String, String> {
+        self.snapshot().provider_proxies
+    }
+
+    /// Assign (or, with `None`, clear) a provider's proxy. The proxy must exist,
+    /// so an assignment can never be born dangling.
+    pub fn set_provider_proxy(&self, provider: &str, proxy_id: Option<&str>) -> Result<(), String> {
+        let provider = provider.trim();
+        if provider.is_empty() {
+            return Err("provider is required".to_string());
+        }
+        reject_controls("provider", provider)?;
+        let mut file = self.snapshot();
+        match proxy_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                if file.get(id).is_none() {
+                    return Err(format!("proxy '{id}' not found"));
+                }
+                file.provider_proxies.insert(provider.to_string(), id.to_string());
+            }
+            None => {
+                file.provider_proxies.remove(provider);
+            }
+        }
+        self.persist(&file);
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
+        Ok(())
+    }
+
+    pub fn upstream(&self) -> UpstreamChain {
+        self.snapshot().upstream
+    }
+
+    /// Enable/disable the global chain. Enabling without a proxy id, or with an
+    /// id that does not exist, is refused: an enabled chain that resolves to
+    /// nothing would fail every request closed with a confusing message.
+    pub fn set_upstream(&self, chain: UpstreamChain) -> Result<UpstreamChain, String> {
+        let mut file = self.snapshot();
+        if chain.enabled {
+            let id = chain
+                .proxy_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "an enabled upstream chain needs a proxy_id".to_string())?;
+            if file.get(id).is_none() {
+                return Err(format!("proxy '{id}' not found"));
+            }
+            file.upstream = UpstreamChain {
+                enabled: true,
+                proxy_id: Some(id.to_string()),
+            };
+        } else {
+            file.upstream = UpstreamChain {
+                enabled: false,
+                proxy_id: chain.proxy_id.filter(|id| !id.trim().is_empty()),
+            };
+        }
+        self.persist(&file);
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
+        Ok(self.upstream())
+    }
+
+    /// Record a probe outcome on the stored row.
+    pub fn record_probe(&self, id: &str, outcome: Result<u64, String>) -> Option<Proxy> {
+        let mut file = self.snapshot();
+        let position = file.proxies.iter().position(|p| p.id == id)?;
+        let now_ms = now_ms();
+        {
+            let proxy = &mut file.proxies[position];
+            match outcome {
+                Ok(latency_ms) => {
+                    proxy.last_ok_ms = Some(now_ms);
+                    proxy.latency_ms = Some(latency_ms);
+                    proxy.last_error = None;
+                }
+                Err(error) => {
+                    proxy.last_error = Some(error);
+                    proxy.latency_ms = None;
+                }
+            }
+        }
+        self.persist(&file);
+        let updated = file.proxies[position].clone();
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
+        Some(updated)
+    }
+
+    /// Probe one stored proxy through the plan real traffic would use (global
+    /// chain included) and persist the verdict.
+    pub async fn probe(
+        &self,
+        id: &str,
+        probe_url: &str,
+        connect_timeout_ms: u64,
+        request_timeout_ms: u64,
+    ) -> Result<ProbeOutcome, String> {
+        let proxy = self
+            .get(id)
+            .ok_or_else(|| format!("proxy '{id}' not found"))?;
+        let plan = crate::upstream::egress::EgressPlan::plan_for_record(self, &proxy)?;
+        let client = self.client_for(
+            &plan,
+            connect_timeout_ms.min(PROBE_TIMEOUT_MS),
+            request_timeout_ms.min(PROBE_TIMEOUT_MS),
+        )?;
+        let target = plan
+            .relay_url_for(probe_url)
+            .unwrap_or_else(|_| probe_url.to_string());
+        let started = std::time::Instant::now();
+        let result = async {
+            let mut request = client.get(&target);
+            for (name, value) in plan.headers() {
+                request = request.header(name, value);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| format!("probe failed: {}", mask_proxy_url_error(&e)))?;
+            let status = response.status().as_u16();
+            if response.status().is_success() || response.status().is_redirection() {
+                Ok(status)
+            } else {
+                Err(format!("probe got HTTP {status}"))
+            }
+        }
+        .await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let outcome = match result {
+            Ok(status) => {
+                self.record_probe(id, Ok(latency_ms));
+                ProbeOutcome {
+                    id: id.to_string(),
+                    ok: true,
+                    latency_ms,
+                    status: Some(status),
+                    error: None,
+                }
+            }
+            Err(error) => {
+                self.record_probe(id, Err(error.clone()));
+                ProbeOutcome {
+                    id: id.to_string(),
+                    ok: false,
+                    latency_ms,
+                    status: None,
+                    error: Some(error),
+                }
+            }
+        };
+        Ok(outcome)
+    }
+
+    /// The `Client` for a plan, built once and reused.
+    pub fn client_for(
+        &self,
+        plan: &crate::upstream::egress::EgressPlan,
+        connect_timeout_ms: u64,
+        request_timeout_ms: u64,
+    ) -> Result<reqwest::Client, String> {
+        let key = plan.client_cache_key();
+        if let Some(client) = self
+            .clients
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(client.clone());
+        }
+        let client = plan.build_client(connect_timeout_ms, request_timeout_ms)?;
+        self.clients
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, client.clone());
+        Ok(client)
+    }
+}
+
+/// Result of one probe, as `POST /v1/proxies/{id}/test` returns it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeOutcome {
+    pub id: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn apply_string(body: &serde_json::Value, key: &str, target: &mut String) {
+    if let Some(value) = body.get(key).and_then(|v| v.as_str()) {
+        *target = value.to_string();
+    }
+}
+
+fn apply_opt_string(body: &serde_json::Value, key: &str, target: &mut Option<String>) {
+    match body.get(key) {
+        None => {}
+        Some(serde_json::Value::Null) => *target = None,
+        Some(value) => *target = value.as_str().map(|text| text.to_string()),
+    }
+}
+
+/// Redact any userinfo a transport error picked up from the URL it was
+/// dialling. reqwest's `Display` embeds the URL, and the proxy URL carries the
+/// password, so the raw message must never be persisted in `last_error`.
+fn mask_proxy_url_error(error: &reqwest::Error) -> String {
+    let raw = error.to_string();
+    let mut masked = raw.clone();
+    for token in raw.split_whitespace() {
+        if !token.contains("://") || !token.contains('@') {
+            continue;
+        }
+        let candidate = token.trim_end_matches([';', ',', ')']);
+        if let Ok(url) = reqwest::Url::parse(candidate) {
+            if !url.username().is_empty() {
+                masked = masked.replace(token, &mask_proxy_url(candidate));
+            }
+        }
+    }
+    if error.is_timeout() {
+        format!("{masked} (timeout)")
+    } else {
+        masked
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// ── HTTP surface ──────────────────────────────────────────────────────────────
+
+/// Routes this module owns. Merged with
+/// `.merge(crate::server::proxies_admin::router())` in the server builder, and
+/// every handler is behind [`crate::server::auth::require_management`] exactly
+/// like `/v1/providers`.
+pub fn router() -> axum::Router<Arc<crate::server::AppState>> {
+    use axum::routing::{get, patch, post, put};
+    axum::Router::new()
+        .route("/v1/proxies", get(proxies_list).post(proxies_create))
+        .route(
+            "/v1/proxies/upstream",
+            get(upstream_get).put(upstream_put),
+        )
+        .route(
+            "/v1/proxies/{id}",
+            patch(proxies_patch).delete(proxies_delete),
+        )
+        .route("/v1/proxies/{id}/test", post(proxies_test))
+        .route(
+            "/v1/providers/{provider}/proxy",
+            get(provider_proxy_get).put(provider_proxy_put),
+        )
+}
+
+/// The upstream-chain view: what is stored, what it resolves to (masked), and
+/// the limits of a one-hop chain stated in the body rather than implied.
+fn upstream_json(store: &ProxyStore) -> serde_json::Value {
+    let chain = store.upstream();
+    let proxy = chain
+        .proxy_id
+        .as_deref()
+        .and_then(|id| store.get(id))
+        .map(|record| record.masked());
+    serde_json::json!({
+        "enabled": chain.enabled,
+        "proxy_id": chain.proxy_id,
+        "proxy": proxy,
+        "limits": UPSTREAM_CHAIN_LIMITS,
+    })
+}
+
+fn require_management_or_reply(
+    state: &Arc<crate::server::AppState>,
+    headers: &axum::http::HeaderMap,
+) -> Option<Response> {
+    match crate::server::auth::require_management(state, headers) {
+        Ok(()) => None,
+        Err(error) => Some(error.into()),
+    }
+}
+
+fn bad_request(message: impl Into<String>) -> Response {
+    crate::errors::ApiError::new(400, message).into()
+}
+
+fn not_found(message: impl Into<String>) -> Response {
+    crate::errors::ApiError::new(404, message).into()
+}
+
+/// `GET /v1/proxies` — the registry (masked), plus the assignment map so the
+/// dashboard renders the precedence in one round trip.
+pub async fn proxies_list(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let store = &state.proxies;
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({
+            "proxies": store.list_masked(),
+            "provider_assignments": store.provider_assignments(),
+            "upstream": upstream_json(store),
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /v1/proxies` — create. The response is the masked view; the password
+/// and relay token go in and never come back out.
+pub async fn proxies_create(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let proxy: Proxy = match serde_json::from_slice(&body) {
+        Ok(proxy) => proxy,
+        Err(error) => return bad_request(format!("invalid proxy: {error}")),
+    };
+    match state.proxies.upsert(proxy) {
+        Ok(proxy) => (axum::http::StatusCode::CREATED, Json(proxy.masked())).into_response(),
+        Err(error) => bad_request(error),
+    }
+}
+
+/// `PATCH /v1/proxies/{id}` — partial update. An absent key is unchanged; an
+/// explicit `null` clears a credential.
+pub async fn proxies_patch(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    if state.proxies.get(&id).is_none() {
+        return not_found(format!("proxy '{id}' not found"));
+    }
+    let patch: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(patch) => patch,
+        Err(error) => return bad_request(format!("invalid body: {error}")),
+    };
+    match state.proxies.patch(&id, &patch) {
+        Ok(proxy) => (axum::http::StatusCode::OK, Json(proxy.masked())).into_response(),
+        Err(error) => bad_request(error),
+    }
+}
+
+/// `DELETE /v1/proxies/{id}` — remove, and drop every reference to it so no
+/// assignment is left pointing at a record that cannot be dialled.
+pub async fn proxies_delete(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let (deleted, unassigned_providers, upstream_disabled) = state.proxies.remove(&id);
+    if !deleted {
+        return not_found(format!("proxy '{id}' not found"));
+    }
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({
+            "deleted": true,
+            "unassigned_providers": unassigned_providers,
+            "upstream_disabled": upstream_disabled,
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /v1/proxies/{id}/test` — GET a probe URL through the proxy, 5 s
+/// ceiling, and persist what happened (latency on success, error on failure).
+///
+/// Body (optional): `{"url": "https://…"}` to override the default probe.
+pub async fn proxies_test(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    if state.proxies.get(&id).is_none() {
+        return not_found(format!("proxy '{id}' not found"));
+    }
+    let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let probe_url = request
+        .get("url")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(DEFAULT_PROBE_URL)
+        .to_string();
+    match reqwest::Url::parse(&probe_url) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => {}
+        _ => return bad_request("probe url must be http(s)"),
+    }
+    match state
+        .proxies
+        .probe(
+            &id,
+            &probe_url,
+            state.config.connect_timeout_ms,
+            state.config.request_timeout_ms,
+        )
+        .await
+    {
+        Ok(outcome) => (axum::http::StatusCode::OK, Json(outcome)).into_response(),
+        Err(error) => bad_request(error),
+    }
+}
+
+/// `GET /v1/proxies/upstream` — the gateway-wide chain.
+pub async fn upstream_get(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    (
+        axum::http::StatusCode::OK,
+        Json(upstream_json(&state.proxies)),
+    )
+        .into_response()
+}
+
+/// `PUT /v1/proxies/upstream` — `{enabled, proxy_id}`. Enabling without a
+/// proxy that exists is refused: an enabled chain that resolves to nothing
+/// would fail every request closed.
+pub async fn upstream_put(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let chain: UpstreamChain = match serde_json::from_slice(&body) {
+        Ok(chain) => chain,
+        Err(error) => return bad_request(format!("invalid upstream chain: {error}")),
+    };
+    match state.proxies.set_upstream(chain) {
+        Ok(_) => (
+            axum::http::StatusCode::OK,
+            Json(upstream_json(&state.proxies)),
+        )
+            .into_response(),
+        Err(error) => bad_request(error),
+    }
+}
+
+/// `GET /v1/providers/{provider}/proxy` — the provider-level assignment
+/// (precedence tier 2, between the account's own URL and the global chain).
+pub async fn provider_proxy_get(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(provider): Path<String>,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let proxy_id = state.proxies.provider_proxy(&provider);
+    let proxy = proxy_id
+        .as_deref()
+        .and_then(|id| state.proxies.get(id))
+        .map(|record| record.masked());
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({
+            "provider": provider,
+            "proxy_id": proxy_id,
+            "proxy": proxy,
+        })),
+    )
+        .into_response()
+}
+
+/// `PUT /v1/providers/{provider}/proxy` — `{proxy_id: "proxy-…" | null}`.
+pub async fn provider_proxy_put(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(provider): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let body: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(body) => body,
+        Err(error) => return bad_request(format!("invalid body: {error}")),
+    };
+    let proxy_id = match body.get("proxy_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match value.as_str().map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => Some(id.to_string()),
+            None => return bad_request("proxy_id must be a string or null"),
+        },
+    };
+    match state
+        .proxies
+        .set_provider_proxy(&provider, proxy_id.as_deref())
+    {
+        Ok(()) => provider_proxy_get(State(state), headers, Path(provider)).await,
+        Err(error) => bad_request(error),
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    fn temp_store() -> (tempfile::TempDir, ProxyStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProxyStore::new(dir.path());
+        (dir, store)
+    }
+
+    fn record(id: &str, kind: ProxyKind, url: &str) -> Proxy {
+        Proxy {
+            id: id.to_string(),
+            name: String::new(),
+            kind,
+            url: url.to_string(),
+            username: None,
+            password: None,
+            relay_token: None,
+            enabled: true,
+            last_ok_ms: None,
+            last_error: None,
+            latency_ms: None,
+        }
+    }
+
+    /// A throwaway origin that answers any request with 204 and closes. Enough
+    /// to prove a probe went through the proxy without touching the network.
+    fn spawn_http_proxy_stub() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming().take(4) {
+                let Ok(mut stream) = stream else { continue };
+                let mut buffer = [0u8; 2048];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn the_store_round_trips_and_writes_atomically() {
+        let (dir, store) = temp_store();
+        let first = record("proxy-a", ProxyKind::Http, "http://user:pw@127.0.0.1:3128");
+        store.upsert(first.clone()).unwrap();
+        store
+            .upsert(record("proxy-b", ProxyKind::Socks5, "socks5h://127.0.0.1:1080"))
+            .unwrap();
+        store
+            .set_provider_proxy("openai", Some("proxy-a"))
+            .unwrap();
+        store
+            .set_upstream(UpstreamChain {
+                enabled: true,
+                proxy_id: Some("proxy-b".to_string()),
+            })
+            .unwrap();
+
+        // No temp file survives a write: the rename is the commit point.
+        assert!(!dir.path().join("proxies.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(PROXY_STORE_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "the store holds proxy passwords");
+        }
+
+        let reopened = ProxyStore::new(dir.path());
+        assert_eq!(reopened.all_unmasked().len(), 2);
+        // The store gives an unnamed proxy its id as the display name, so the
+        // dashboard never renders a blank row. That is the contract; compare
+        // against it rather than against the empty name the caller passed.
+        let mut expected = first.clone();
+        expected.name = "proxy-a".to_string();
+        assert_eq!(reopened.get("proxy-a").unwrap(), expected);
+        assert_eq!(reopened.provider_proxy("openai").as_deref(), Some("proxy-a"));
+        assert_eq!(reopened.upstream().proxy_id.as_deref(), Some("proxy-b"));
+        assert!(reopened.upstream().enabled);
+
+        // A second write replaces the document rather than appending to it.
+        assert!(reopened.remove("proxy-b").0);
+        let again = ProxyStore::new(dir.path());
+        assert_eq!(again.all_unmasked().len(), 1);
+        assert!(!again.upstream().enabled, "the deleted chain proxy disables the chain");
+    }
+
+    #[test]
+    fn credentials_never_echo_in_a_masked_view() {
+        let (_dir, store) = temp_store();
+        let mut proxy = record("proxy-secret", ProxyKind::Http, "http://relay.example:3128");
+        proxy.username = Some("alice".to_string());
+        proxy.password = Some("hunter2".to_string());
+        store.upsert(proxy).unwrap();
+        let mut relay = record("proxy-relay", ProxyKind::CfRelay, "https://relay.example");
+        relay.relay_token = Some("relay-s3cret".to_string());
+        store.upsert(relay).unwrap();
+
+        let rendered = serde_json::to_string(&store.list_masked()).unwrap();
+        for secret in ["hunter2", "relay-s3cret", "alice"] {
+            assert!(!rendered.contains(secret), "GET leaked {secret}: {rendered}");
+        }
+        assert!(rendered.contains("\"has_password\":true"));
+        assert!(rendered.contains("\"has_relay_token\":true"));
+        // The stored record still has them: only the view is masked.
+        assert_eq!(store.get("proxy-secret").unwrap().password.as_deref(), Some("hunter2"));
+    }
+
+    #[test]
+    fn patch_keeps_credentials_unless_told_to_clear_them() {
+        let (_dir, store) = temp_store();
+        let mut proxy = record("proxy-p", ProxyKind::Http, "http://127.0.0.1:3128");
+        proxy.username = Some("alice".to_string());
+        proxy.password = Some("hunter2".to_string());
+        store.upsert(proxy).unwrap();
+
+        let patched = store
+            .patch("proxy-p", &serde_json::json!({"name": "office"}))
+            .unwrap();
+        assert_eq!(patched.name, "office");
+        assert_eq!(patched.password.as_deref(), Some("hunter2"));
+
+        let cleared = store
+            .patch("proxy-p", &serde_json::json!({"password": null}))
+            .unwrap();
+        assert!(cleared.password.is_none());
+        assert_eq!(cleared.username.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn a_record_whose_kind_contradicts_its_url_is_refused() {
+        let (_dir, store) = temp_store();
+        let error = store
+            .upsert(record("proxy-x", ProxyKind::Http, "socks5h://127.0.0.1:1080"))
+            .unwrap_err();
+        assert!(error.contains("does not match"), "{error}");
+        let error = store
+            .upsert(record("proxy-y", ProxyKind::CfRelay, "ftp://relay.example"))
+            .unwrap_err();
+        assert!(error.contains("http(s)") || error.contains("scheme"), "{error}");
+        assert!(store.all_unmasked().is_empty(), "a refused record is not stored");
+    }
+
+    #[test]
+    fn an_assignment_and_a_chain_need_a_proxy_that_exists() {
+        let (_dir, store) = temp_store();
+        assert!(store
+            .set_provider_proxy("openai", Some("proxy-missing"))
+            .is_err());
+        assert!(store
+            .set_upstream(UpstreamChain {
+                enabled: true,
+                proxy_id: None,
+            })
+            .is_err());
+        assert!(store
+            .set_upstream(UpstreamChain {
+                enabled: true,
+                proxy_id: Some("proxy-missing".to_string()),
+            })
+            .is_err());
+        assert!(store.provider_assignments().is_empty());
+        assert!(!store.upstream().enabled);
+    }
+
+    #[tokio::test]
+    async fn the_probe_records_latency_on_success_and_the_error_on_failure() {
+        let (_dir, store) = temp_store();
+        let port = spawn_http_proxy_stub();
+        store
+            .upsert(record("proxy-ok", ProxyKind::Http, &format!("http://127.0.0.1:{port}")))
+            .unwrap();
+        let outcome = store
+            .probe("proxy-ok", "http://probe.invalid/health", PROBE_TIMEOUT_MS, PROBE_TIMEOUT_MS)
+            .await
+            .unwrap();
+        assert!(outcome.ok, "probe failed: {outcome:?}");
+        assert_eq!(outcome.status, Some(204));
+        let row = store.get("proxy-ok").unwrap();
+        assert!(row.latency_ms.is_some());
+        assert!(row.last_ok_ms.is_some());
+        assert!(row.last_error.is_none());
+
+        // Nothing listens on port 1, so this dial is refused immediately.
+        store
+            .upsert(record("proxy-dead", ProxyKind::Http, "http://127.0.0.1:1"))
+            .unwrap();
+        let outcome = store
+            .probe("proxy-dead", "http://probe.invalid/health", 1_000, 1_000)
+            .await
+            .unwrap();
+        assert!(!outcome.ok);
+        let row = store.get("proxy-dead").unwrap();
+        assert!(row.last_error.is_some());
+        assert!(row.last_ok_ms.is_none());
+        assert!(row.latency_ms.is_none());
+        // The stored error must not carry the proxy credential.
+        let error = row.last_error.unwrap();
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+}
+

@@ -9,6 +9,7 @@ use crate::errors::{has_terminal_quota_code, has_terminal_quota_text, ApiError, 
 use crate::format::Format;
 use crate::registry::{Format as ProvFormat, RegistryEntry};
 use crate::router::combo::{self, MAX_GLOBAL_ATTEMPTS};
+use crate::router::quota::{Permit, Verdict};
 use crate::sse::{frame_data, frame_event, frame_keepalive, SseEvent, SseParser, DONE_MARKER};
 use crate::state::AppState;
 use crate::translate::gemini::{
@@ -840,7 +841,20 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let started = Instant::now();
     let deadline =
         started + Duration::from_millis(crate::router::combo::COMBO_LOOP_SAFETY_TIMEOUT_MS);
+    // How long one request may queue for a busy account before it is refused.
+    // Operator-set in `quota-limits.json` (default 5s in `QuotaLimits`); read
+    // once per request so a dashboard edit cannot change it mid-flight.
+    let queue_wait_ms = state.quota.limits().queue_wait_ms;
     let mut attempts = 0usize;
+    // Set once a candidate actually reached the upstream. A candidate that the
+    // quota gate skipped without dispatching must not be reported as a
+    // dispatched failure (that is what decides 429 vs 503 below).
+    let mut dispatched_any = false;
+    // Earliest reset across every quota refusal seen in this request. Present
+    // only when something was refused for quota reasons, which is what turns a
+    // "nothing could run" answer into a 429 with Retry-After instead of a bare
+    // 503 (`comboAttemptLoop.ts:803-819@v3.8.55`).
+    let mut quota_gate = QuotaDenial::default();
     // Upstream requests issued beyond the candidate count (sibling retries of
     // one candidate after a credential-scoped quota refusal). Folded into
     // `attempts` both at the top of each candidate and once more when the pass
@@ -1046,8 +1060,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             }
             // Draw the account that serves this attempt. The circuit key is
             // the account's own, so one exhausted key cannot park its
-            // siblings.
-            let mut account = state.pick_account_for_model(&cand.provider, Some(&cand.model));
+            // siblings. The draw goes through the quota gate
+            // ([`admit_account`]), so an account whose budget is spent is
+            // skipped without spending a request, and one that is merely busy
+            // only queues after its siblings refused.
+            //
             // Bounded by the account count: the retry exists to reach a
             // sibling key, not to spin. A counter is used instead of the
             // circuit keys alone because `circuit_key` collapses to the
@@ -1059,7 +1076,30 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // The candidate itself was already counted by `attempts += 1`
             // above; only the sibling retries are extra upstream calls.
             let mut first_try = true;
-            let (account, result) = loop {
+            // The last upstream result, kept so a "no sibling left to draw"
+            // exit reports it instead of pretending nothing was dispatched.
+            let mut last_try: Option<(Option<crate::state::AccountCredential>, TryResult)> = None;
+            let outcome = loop {
+                let (account, mut permit) = match admit_account(
+                    &state,
+                    &cand.provider,
+                    Some(&cand.model),
+                    &mut tried_keys,
+                    queue_wait_ms,
+                )
+                .await
+                {
+                    Admit::Ready(account, permit) => (account, permit),
+                    Admit::NoAccount => {
+                        break match last_try.take() {
+                            Some((account, result)) => AttemptOutcome::Dispatched(account, result),
+                            // The first draw is never excluded, so this is the
+                            // "nothing to try here" case.
+                            None => AttemptOutcome::Undispatchable,
+                        };
+                    }
+                    Admit::Denied(denial) => break AttemptOutcome::QuotaGated(denial),
+                };
                 let circuit_key = match &account {
                     Some(a) => a.circuit_key(&cand.provider),
                     None => cand.provider.clone(),
@@ -1082,6 +1122,20 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         },
                     )
                     .await;
+                    // Settle the quota permit with what this attempt measured.
+                    // A live stream reports usage only when its pump ends, so
+                    // it settles with zero tokens here — but the in-flight slot
+                    // comes back either way, or the account would look busy for
+                    // the rest of the process
+                    // (`quotaShareInflight.ts:31-40@v3.8.55`: every increment
+                    // has a matching release).
+                    match &out {
+                        TryResult::Responded(_, Some(usage), _) => {
+                            permit.release(usage.prompt, usage.completion)
+                        }
+                        _ => permit.release(0, 0),
+                    }
+                    dispatched_any = true;
                     // Each sibling retry is a real upstream request, so it
                     // must draw from the same global attempt budget the
                     // candidate loop is bounded by; otherwise one candidate
@@ -1100,10 +1154,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 // account has refused, fall through to the next candidate
                 // so the chain keeps moving.
                 let Some(err) = quota_refusal(&result) else {
-                    break (account, result);
+                    break AttemptOutcome::Dispatched(account, result);
                 };
                 if !is_account_quota_refusal(cand, err) {
-                    break (account, result);
+                    break AttemptOutcome::Dispatched(account, result);
                 }
                 state.circuits.record_account_model_failure(
                     &cand.provider,
@@ -1118,12 +1172,51 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 );
                 accounts_left = accounts_left.saturating_sub(1);
                 if accounts_left == 0 {
-                    break (account, result);
+                    break AttemptOutcome::Dispatched(account, result);
                 }
-                match state.pick_account_excluding(&cand.provider, Some(&cand.model), &tried_keys) {
-                    Some(next) => account = Some(next),
-                    None => break (account, result),
+                // The next iteration draws the sibling through
+                // `pick_account_excluding`, which already excludes
+                // `tried_keys`; no separate draw is needed here.
+                last_try = Some((account, result));
+            };
+            let (account, result) = match outcome {
+                // A candidate whose every account is out of quota is skipped,
+                // never failed: the chain keeps walking, and only when nothing
+                // can serve does the request become a 429 carrying the earliest
+                // reset (`comboAttemptLoop.ts:803-819@v3.8.55`).
+                AttemptOutcome::QuotaGated(denial) => {
+                    tracing::debug!(
+                        provider = %cand.provider, model = %cand.model,
+                        reason = %denial.reason(), "candidate skipped: quota gate"
+                    );
+                    skipped.push(format!(
+                        "{}/{} (quota gated: {})",
+                        cand.provider,
+                        cand.model,
+                        denial.reason()
+                    ));
+                    quota_gate.merge(&denial);
+                    // A sibling retry may already have run upstream before the
+                    // remaining accounts turned out to be gated. Report that
+                    // upstream verdict (the normal failure path below) instead
+                    // of pretending this candidate never dispatched.
+                    match last_try.take() {
+                        Some((account, result)) => (account, result),
+                        None => continue,
+                    }
                 }
+                AttemptOutcome::Undispatchable => {
+                    tracing::debug!(
+                        provider = %cand.provider, model = %cand.model,
+                        "candidate skipped: no account left to draw"
+                    );
+                    skipped.push(format!(
+                        "{}/{} (no account left to draw)",
+                        cand.provider, cand.model
+                    ));
+                    continue;
+                }
+                AttemptOutcome::Dispatched(account, result) => (account, result),
             };
             let circuit_key = match &account {
                 Some(a) => a.circuit_key(&cand.provider),
@@ -1275,12 +1368,25 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // otherwise be missing from `attempts`.
     attempts = attempts.saturating_add(extra_attempts);
     let terminal = terminal_error_for_lanes(&lanes, last_err);
-    let dispatched_anything = attempts > 0;
-    // Nothing could even be dispatched: the honest upstream status is
+    // `attempts` counts candidates that reached the draw, so it cannot tell a
+    // quota-skipped candidate from a dispatched one; `dispatched_any` can.
+    // When nothing could even be dispatched, the honest upstream status is
     // "temporarily unavailable", not a bare bad gateway, and callers get a
     // Retry-After so they can wait for the cooldown instead of giving up.
-    let status = terminal.as_ref().map(|e| e.status).unwrap_or(502);
-    let status = if dispatched_anything { status } else { 503 };
+    //
+    // A quota gate is the exception: when every account sat behind a spent
+    // budget, the earliest reset is known, so the answer is a 429 that names
+    // the budget (upstream: ALL_TARGETS_SKIPPED answers 429 whenever an
+    // earliest retry instant exists, 503 only when it does not —
+    // `comboAttemptLoop.ts:805-819@v3.8.55`).
+    let quota_gated = !dispatched_any && quota_gate.any();
+    let status = if dispatched_any {
+        terminal.as_ref().map(|e| e.status).unwrap_or(502)
+    } else if quota_gated {
+        429
+    } else {
+        503
+    };
     let mut message = format!(
         "All providers failed for model '{}' (combo '{}', attempts: {attempts}).",
         req.model_str,
@@ -1290,6 +1396,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             &combo_name
         }
     );
+    if quota_gated {
+        // Name the budget: a 429 that says only "quota" leaves the operator
+        // guessing which window to raise.
+        message.push_str(&format!(" Quota gate: {}.", quota_gate.reason()));
+    }
     if let Some(e) = &terminal {
         message.push_str(&format!(
             " Last error: [{} {}] {}",
@@ -1303,8 +1414,13 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             skipped.join("; ")
         ));
     }
-    let retry_after_ms = if dispatched_anything {
+    let retry_after_ms = if dispatched_any {
         0
+    } else if quota_gated {
+        // Earliest reset across the budgets that refused this request; the
+        // response rounds it up to whole seconds below. The gate reports u64,
+        // the other two arms carry the circuit store's i64.
+        quota_gate.retry_after_ms() as i64
     } else {
         let cooldown = candidates
             .iter()
@@ -1374,12 +1490,18 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         completion_tokens: 0,
         stream: req.stream,
     });
-    let mut resp: axum::response::Response = ApiError {
+    let mut error = ApiError {
         status,
         message,
         ..ApiError::new(status, "")
+    };
+    if quota_gated {
+        // Same code upstream's quota classification uses, so clients that
+        // already branch on `quota_exhausted` treat this as a wait, not a bug.
+        error.code = "quota_exhausted".to_string();
+        error.etype = "rate_limit_error".to_string();
     }
-    .into();
+    let mut resp: axum::response::Response = error.into();
     if retry_after_ms > 0 {
         // Seconds-remaining hint so clients wait out a cooldown/open breaker
         // instead of treating the combo failure as permanent.
@@ -1906,6 +2028,234 @@ fn is_account_quota_refusal(cand: &combo::Candidate, err: &ApiError) -> bool {
 /// zero-cost models, which keep serving while the paid window is spent.
 fn subscription_gated(provider: &str, model: &str) -> bool {
     provider == "opencode-go" && !crate::router::combo::is_free_model(provider, model)
+}
+
+// ---------------------------------------------------------------------------
+// Pre-dispatch quota gate
+// ---------------------------------------------------------------------------
+
+/// Longest single sleep while waiting for a busy account. The wait re-checks
+/// the tracker every slice, so a slot freed early is taken immediately instead
+/// of at the end of the queue window.
+const QUOTA_QUEUE_SLICE_MS: u64 = 50;
+
+/// What the quota gate refused, kept for the skip reason and the terminal 429.
+///
+/// Exhaustion and "busy in flight" are recorded apart: only exhaustion names a
+/// budget, and naming the budget is the whole point of the refusal body — an
+/// operator reading `429 (rpm limit)` can raise the right window, while a bare
+/// "quota" leaves them guessing.
+#[derive(Clone, Copy, Debug, Default)]
+struct QuotaDenial {
+    /// `(retry_after_ms, limit)` of the soonest-resetting spent budget seen.
+    exhausted: Option<(u64, &'static str)>,
+    /// Soonest a busy account is expected to free an in-flight slot.
+    busy_ms: Option<u64>,
+}
+
+impl QuotaDenial {
+    fn note_exhausted(&mut self, retry_after_ms: u64, limit: &'static str) {
+        // The earliest reset wins: that is the soonest this provider can serve
+        // again, so it is what the caller is told to wait for.
+        if self.exhausted.map_or(true, |(known, _)| retry_after_ms < known) {
+            self.exhausted = Some((retry_after_ms, limit));
+        }
+    }
+
+    fn note_busy(&mut self, retry_after_ms: u64) {
+        self.busy_ms = Some(
+            self.busy_ms
+                .map_or(retry_after_ms, |known| known.min(retry_after_ms)),
+        );
+    }
+
+    /// Fold one candidate's refusal into the request-wide accumulator.
+    fn merge(&mut self, other: &QuotaDenial) {
+        if let Some((retry_after_ms, limit)) = other.exhausted {
+            self.note_exhausted(retry_after_ms, limit);
+        }
+        if let Some(retry_after_ms) = other.busy_ms {
+            self.note_busy(retry_after_ms);
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.exhausted.is_some() || self.busy_ms.is_some()
+    }
+
+    /// Milliseconds until the provider may serve again (0 = unknown).
+    fn retry_after_ms(&self) -> u64 {
+        match (self.exhausted, self.busy_ms) {
+            (Some((retry_after_ms, _)), _) => retry_after_ms,
+            (None, Some(retry_after_ms)) => retry_after_ms,
+            (None, None) => 0,
+        }
+    }
+
+    /// Operator-facing reason. Quota window names match the tracker's limit
+    /// names (`rpm`, `tpm`, …), so a skip row and a `quota-limits.json` entry
+    /// are the same word (`quotaSkipDiagnostics.ts:44-48@v3.8.55`).
+    fn reason(&self) -> String {
+        match self.exhausted {
+            Some((retry_after_ms, limit)) => format!(
+                "quota exhausted ({limit} limit, earliest reset in {retry_after_ms}ms)"
+            ),
+            None => format!(
+                "every account busy in flight (retry in {}ms)",
+                self.busy_ms.unwrap_or(0)
+            ),
+        }
+    }
+}
+
+/// Outcome of asking the quota tracker for one dispatchable account.
+enum Admit<'a> {
+    /// A charged [`Permit`] and the account that holds it (`None` = the
+    /// config/env credential). Release the permit with the attempt's usage.
+    Ready(Option<crate::state::AccountCredential>, Permit<'a>),
+    /// No account is left to draw: every one was tried already or is cooling
+    /// this model. No quota verdict is implied.
+    NoAccount,
+    /// Every account is out of quota, or stayed busy past the queue window.
+    Denied(QuotaDenial),
+}
+
+/// How one candidate's attempt loop ended.
+enum AttemptOutcome {
+    /// An upstream attempt produced a result (success or failure).
+    Dispatched(Option<crate::state::AccountCredential>, TryResult),
+    /// No attempt ran: every account of this candidate is out of quota, so the
+    /// chain walks on instead of failing the request
+    /// (`executeTargetGates.ts:111-119@v3.8.55`: a pre-dispatch gate skips one
+    /// target and the loop continues).
+    QuotaGated(QuotaDenial),
+    /// Nothing was dispatched and no quota verdict exists (no account left to
+    /// draw). Skips the candidate without claiming a quota refusal.
+    Undispatchable,
+}
+
+/// Next queue slice to sleep, or `None` once the queue window is spent.
+fn quota_slice_after(waited_ms: u64, queue_wait_ms: u64) -> Option<u64> {
+    if waited_ms >= queue_wait_ms {
+        return None;
+    }
+    Some((queue_wait_ms - waited_ms).min(QUOTA_QUEUE_SLICE_MS).max(1))
+}
+
+/// Admit one account of `provider` for dispatch, honouring the quota tracker.
+///
+/// Ordering rule: a free account with quota always wins over waiting. An
+/// exhausted or busy account is set aside and the next sibling is drawn
+/// (`pick_account_excluding`), which is what keeps a combo moving when one
+/// connection's budget is spent. Only when every sibling is busy does the
+/// caller wait — bounded by `queue_wait_ms` in [`QUOTA_QUEUE_SLICE_MS`] slices,
+/// re-checking each slice — before the request is refused; that is the local
+/// equivalent of upstream's bounded wait ahead of an ALL_TARGETS_SKIPPED answer
+/// (`comboAttemptLoop.ts:679-683@v3.8.55`).
+///
+/// The returned [`Permit`] borrows the tracker, so it must stay on this
+/// request's stack: it is not `'static` and cannot be moved into a spawned
+/// task. Dropping it unsettles (slot returned, zero tokens); the caller settles
+/// it explicitly with the attempt's measured usage.
+async fn admit_account<'a>(
+    state: &'a AppState,
+    provider: &str,
+    model: Option<&str>,
+    tried: &mut Vec<String>,
+    queue_wait_ms: u64,
+) -> Admit<'a> {
+    let tracker = &state.quota;
+    let mut waited_ms = 0u64;
+    let mut denial = QuotaDenial::default();
+    // No managed accounts: the config/env credential is the whole pool. Its
+    // key is the provider id, exactly what `circuit_key` gives an unmanaged
+    // credential, so config/env and managed counters never mix.
+    if state.accounts_for(provider).is_empty() {
+        let key = provider.to_string();
+        if tried.iter().any(|tried| tried == &key) {
+            return Admit::NoAccount;
+        }
+        loop {
+            let now = crate::router::quota::now_ms();
+            // Atomic check+charge: a concurrent request cannot take the last
+            // slot between the decision and the charge, so a hard RPS/TPS
+            // in-flight cap is never exceeded by this path.
+            match tracker.try_acquire(provider, &key, now) {
+                Ok(permit) => return Admit::Ready(None, permit),
+                Err(Verdict::Exhausted {
+                    retry_after_ms,
+                    limit,
+                }) => {
+                    denial.note_exhausted(retry_after_ms, limit);
+                    return Admit::Denied(denial);
+                }
+                Err(Verdict::Busy { retry_after_ms }) => {
+                    denial.note_busy(retry_after_ms);
+                    // Sleep first, then acquire: no permit is held while
+                    // waiting, so the slot it is waiting for stays free.
+                    let Some(slice) = quota_slice_after(waited_ms, queue_wait_ms) else {
+                        return Admit::Denied(denial);
+                    };
+                    tokio::time::sleep(Duration::from_millis(slice)).await;
+                    waited_ms = waited_ms.saturating_add(slice);
+                }
+                // `try_acquire` never refuses with `Allowed`; refusing here is
+                // the conservative answer if the enum ever grows one.
+                Err(Verdict::Allowed) => return Admit::Denied(denial),
+            }
+        }
+    }
+    let mut exhausted: Vec<String> = Vec::new();
+    loop {
+        let mut saw_busy = false;
+        let mut busy_here: Vec<String> = Vec::new();
+        loop {
+            let mut exclude = tried.clone();
+            exclude.extend(exhausted.iter().cloned());
+            exclude.extend(busy_here.iter().cloned());
+            let drawn = if exclude.is_empty() {
+                state.pick_account_for_model(provider, model)
+            } else {
+                state.pick_account_excluding(provider, model, &exclude)
+            };
+            let Some(account) = drawn else { break };
+            let key = account.circuit_key(provider);
+            let now = crate::router::quota::now_ms();
+            // Atomic check+charge (see `QuotaTracker::try_acquire`): the
+            // in-flight cap is a hard wall, so the decision and the charge must
+            // not be separable by a concurrent request.
+            match tracker.try_acquire(provider, &key, now) {
+                Ok(permit) => return Admit::Ready(Some(account), permit),
+                Err(Verdict::Exhausted {
+                    retry_after_ms,
+                    limit,
+                }) => {
+                    denial.note_exhausted(retry_after_ms, limit);
+                    exhausted.push(key);
+                }
+                Err(Verdict::Busy { retry_after_ms }) => {
+                    denial.note_busy(retry_after_ms);
+                    saw_busy = true;
+                    busy_here.push(key);
+                }
+                // Unreachable in the `Err` position; see the single-account arm.
+                Err(Verdict::Allowed) => exhausted.push(key),
+            }
+        }
+        if !saw_busy {
+            break;
+        }
+        let Some(slice) = quota_slice_after(waited_ms, queue_wait_ms) else {
+            break;
+        };
+        tokio::time::sleep(Duration::from_millis(slice)).await;
+        waited_ms = waited_ms.saturating_add(slice);
+    }
+    if denial.any() {
+        Admit::Denied(denial)
+    } else {
+        Admit::NoAccount
+    }
 }
 
 /// Execute one candidate end-to-end: translate → upstream → translate back.
@@ -6536,5 +6886,450 @@ mod post_translation_tests {
         assert_eq!(applied.body["system"], body["system"]);
         let stats = applied.stats.expect("caveman reports stats");
         assert!(stats.compressed_tokens < stats.original_tokens);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quota gate, end to end
+// ---------------------------------------------------------------------------
+
+/// These drive `handle_chat` against a local mock upstream, so "the exhausted
+/// account was skipped", "the busy one lost to its sibling" and "the 429
+/// carries the earliest reset" are proven by the real dispatch path.
+#[cfg(test)]
+mod quota_dispatch_tests {
+    use super::*;
+    use crate::config::{ComboConfig, Config, ProviderCredentials};
+    use crate::router::quota::{LimitSet, QuotaLimits};
+    use axum::response::IntoResponse;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    const ALPHA: &str = "openai-compatible-alpha";
+    const BETA: &str = "openai-compatible-beta";
+
+    /// Per-test hit counters, so parallel tests cannot see each other.
+    #[derive(Default)]
+    struct Lanes {
+        a: AtomicU64,
+        b: AtomicU64,
+        fail: AtomicU64,
+    }
+
+    fn ok_body() -> Value {
+        json!({
+            "id": "chatcmpl-q", "object": "chat.completion", "created": 1, "model": "m1",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+        })
+    }
+
+    async fn lane_a(axum::extract::State(lanes): axum::extract::State<Arc<Lanes>>) -> axum::response::Response {
+        lanes.a.fetch_add(1, Ordering::SeqCst);
+        axum::Json(ok_body()).into_response()
+    }
+
+    async fn lane_b(axum::extract::State(lanes): axum::extract::State<Arc<Lanes>>) -> axum::response::Response {
+        lanes.b.fetch_add(1, Ordering::SeqCst);
+        axum::Json(ok_body()).into_response()
+    }
+
+    async fn lane_fail(axum::extract::State(lanes): axum::extract::State<Arc<Lanes>>) -> axum::response::Response {
+        lanes.fail.fetch_add(1, Ordering::SeqCst);
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error": {"message": "mock upstream exploded"}})),
+        )
+            .into_response()
+    }
+
+    /// One mock upstream with three lanes: `/a` and `/b` answer a valid chat
+    /// completion, `/fail` answers 500.
+    async fn spawn_lanes() -> (String, Arc<Lanes>) {
+        let lanes = Arc::new(Lanes::default());
+        let app = axum::Router::new()
+            .route("/a/v1/chat/completions", axum::routing::post(lane_a))
+            .route("/b/v1/chat/completions", axum::routing::post(lane_b))
+            .route("/fail/v1/chat/completions", axum::routing::post(lane_fail))
+            .with_state(lanes.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://127.0.0.1:{port}"), lanes)
+    }
+
+    /// `beta`: include the second provider. A provider-wide-exhaustion test
+    /// must NOT include it: the resolver expands a bare `alpha/m1` into the
+    /// whole `openai-compatible-*` family, so a second provider would answer
+    /// 200 and the 429 this suite is about could never appear.
+    fn quota_cfg(dir: &std::path::Path, base: &str, combos: Vec<ComboConfig>, beta: bool) -> Config {
+        use crate::config::*;
+        let mut credentials = HashMap::new();
+        let lanes: &[(&str, &str)] = if beta {
+            &[(ALPHA, "a"), (BETA, "b")]
+        } else {
+            &[(ALPHA, "a")]
+        };
+        for (id, lane) in lanes.iter().copied() {
+            credentials.insert(
+                id.to_string(),
+                ProviderCredentials {
+                    api_key: Some("k".into()),
+                    base_url: Some(format!("{base}/{lane}/v1")),
+                    model_list: vec!["m1".into()],
+                    ..Default::default()
+                },
+            );
+        }
+        Config {
+            host: "127.0.0.1".into(),
+            port: 0,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            data_dir: dir.to_path_buf(),
+            api_key: None,
+            request_timeout_ms: REQUEST_TIMEOUT_MS,
+            connect_timeout_ms: CONNECT_TIMEOUT_MS,
+            stream_idle_timeout_ms: STREAM_IDLE_TIMEOUT_MS,
+            heartbeat_ms: SSE_HEARTBEAT_INTERVAL_MS,
+            readiness_timeout_ms: STREAM_READINESS_TIMEOUT_MS,
+            readiness_max_timeout_ms: STREAM_READINESS_MAX_TIMEOUT_MS,
+            disconnect_grace_ms: DISCONNECT_GRACE_MS,
+            rate_rpm: 1_000_000,
+            rate_min_interval_ms: 0,
+            rate_concurrent_requests: 64,
+            rate_max_wait_ms: 1_000,
+            rate_auto_enable_api_key_providers: true,
+            compression: crate::compression::CompressionConfig::default(),
+            thinking_mode: "passthrough".into(),
+            thinking_budget: None,
+            strip_historical_reasoning: true,
+            model_catalog_auto_update: false,
+            model_catalog_ttl_hours: 24,
+            model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
+            provider_sync_auto_update: false,
+            provider_sync_ttl_seconds: DEFAULT_PROVIDER_SYNC_TTL_SECONDS,
+            credentials,
+            tuning: HashMap::new(),
+            combos,
+            log_level: "warn".into(),
+        }
+    }
+
+    async fn state_for(cfg: Config) -> Arc<AppState> {
+        let mut state = AppState::build(cfg);
+        // These tests must not persist request history into the temp dir.
+        state.history =
+            crate::history::HistoryWriter::disabled(state.config.data_dir.as_path());
+        Arc::new(state)
+    }
+
+    /// A managed connection pointing at one mock lane.
+    fn account(conn: &str, base: &str, lane: &str) -> crate::state::AccountCredential {
+        crate::state::AccountCredential {
+            connection_id: conn.into(),
+            name: conn.into(),
+            api_key: Some("k".into()),
+            base_url: Some(format!("{base}/{lane}/v1")),
+            api_type: None,
+            force_responses_upstream: None,
+            chat_path: None,
+            proxy_url: None,
+        }
+    }
+
+    fn set_limits(state: &AppState, provider: &str, set: LimitSet, queue_wait_ms: u64) {
+        let mut limits = QuotaLimits::default();
+        limits.provider_defaults.insert(provider.to_string(), set);
+        limits.queue_wait_ms = queue_wait_ms;
+        state.quota.set_limits(limits);
+    }
+
+    fn req(model: &str) -> ChatRequest {
+        ChatRequest {
+            inbound_format: Format::OpenAI,
+            body: json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
+            model_str: model.to_string(),
+            stream: false,
+            endpoint: "/v1/chat/completions".into(),
+            client_ip: None,
+            reasoning_effort: None,
+            requester: None,
+            api_key: None,
+            compression_header: None,
+        }
+    }
+
+    async fn body_text(resp: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn key_of(conn: &str) -> String {
+        format!("{ALPHA}#{conn}")
+    }
+
+    /// A combo never fails because one target is out of quota: the spent
+    /// account is skipped without an upstream request and the next candidate
+    /// serves.
+    #[tokio::test]
+    async fn exhausted_account_is_skipped_and_the_next_candidate_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let combo = ComboConfig {
+            name: "qc".into(),
+            strategy: Some("priority".into()),
+            providers: vec![format!("{ALPHA}/m1"), format!("{BETA}/m2")],
+            models: vec![],
+        };
+        let state = state_for(quota_cfg(dir.path(), &base, vec![combo], true)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "a")]);
+        let mut set = LimitSet::default();
+        set.rpm = Some(1);
+        set_limits(&state, ALPHA, set, 0);
+        // Spend alpha's whole request budget.
+        drop(state.quota.acquire(ALPHA, &key_of("conn-a"), crate::router::quota::now_ms()));
+
+        let resp = handle_chat(state.clone(), req("qc")).await;
+        assert_eq!(resp.status(), 200, "the healthy candidate must serve");
+        assert_eq!(
+            lanes.a.load(Ordering::SeqCst),
+            0,
+            "an exhausted account must not be dispatched"
+        );
+        assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "beta served the request");
+    }
+
+    /// A direct call whose only provider is spent answers 429 with the earliest
+    /// reset, and the body names the budget that ran out.
+    #[tokio::test]
+    async fn provider_wide_exhaustion_is_a_429_naming_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], false)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "a")]);
+        let mut set = LimitSet::default();
+        set.rpm = Some(1);
+        set_limits(&state, ALPHA, set, 0);
+        // Spend alpha's whole request budget.
+        drop(state.quota.acquire(ALPHA, &key_of("conn-a"), crate::router::quota::now_ms()));
+        // The fixture must actually be spent before the request: assert the
+        // pre-state so a tracker accounting bug cannot masquerade as a
+        // dispatch bug.
+        assert!(
+            matches!(
+                state
+                    .quota
+                    .check(ALPHA, &key_of("conn-a"), crate::router::quota::now_ms()),
+                Verdict::Exhausted { .. }
+            ),
+            "the fixture must have spent alpha's rpm budget: {:?}",
+            state
+                .quota
+                .check(ALPHA, &key_of("conn-a"), crate::router::quota::now_ms())
+        );
+
+        let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
+        // Guard the fixture itself: if the managed pool is not visible to the
+        // dispatcher, the request is served by the config credential and the
+        // quota gate is never consulted — which looks exactly like a wiring bug.
+        assert_eq!(
+            state.accounts_for(ALPHA).len(),
+            1,
+            "the managed account must be in the pool the dispatcher reads"
+        );
+        assert_eq!(resp.status(), 429, "a spent provider is a rate-limit answer");
+        let retry_after = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .expect("the earliest reset must be advertised")
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(retry_after > 0, "retry_after must be positive");
+        let body = body_text(resp).await;
+        assert!(body.contains("rpm"), "the body names the limit: {body}");
+        assert!(body.contains("quota"), "the body names the refusal: {body}");
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 0, "nothing was dispatched");
+        assert_eq!(
+            state.quota.in_flight(ALPHA, &key_of("conn-a")),
+            0,
+            "a refused request must not leak the in-flight slot"
+        );
+    }
+
+    /// Busy is a concurrency wall, not a reason to fail: the free sibling wins.
+    #[tokio::test]
+    async fn busy_account_routes_to_a_free_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        state.account_pools.write().unwrap().insert(
+            ALPHA.into(),
+            vec![
+                account("conn-a", &base, "a"),
+                account("conn-b", &base, "b"),
+            ],
+        );
+        let mut set = LimitSet::default();
+        set.rps = Some(1_000); // a per-second budget is what arms the in-flight cap
+        set_limits(&state, ALPHA, set, 0);
+        let key_a = key_of("conn-a");
+        let held = state.quota.acquire(ALPHA, &key_a, crate::router::quota::now_ms());
+        assert!(matches!(
+            state
+                .quota
+                .check(ALPHA, &key_a, crate::router::quota::now_ms()),
+            Verdict::Busy { .. }
+        ));
+
+        let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
+        assert_eq!(resp.status(), 200, "the free sibling serves");
+        assert_eq!(
+            lanes.a.load(Ordering::SeqCst),
+            0,
+            "a busy account must not be dispatched"
+        );
+        assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "conn-b served");
+        assert_eq!(
+            state.quota.in_flight(ALPHA, &key_a),
+            1,
+            "the neighbour's slot is untouched"
+        );
+        drop(held);
+        assert_eq!(state.quota.in_flight(ALPHA, &key_a), 0);
+    }
+
+    /// A failed attempt must give its in-flight slot back, and still be charged
+    /// for the request it did send.
+    #[tokio::test]
+    async fn a_failed_attempt_returns_its_in_flight_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], false)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "fail")]);
+        let mut set = LimitSet::default();
+        set.rps = Some(1_000);
+        set_limits(&state, ALPHA, set, 0);
+
+        let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
+        assert_eq!(resp.status(), 500, "the upstream failure is reported as-is");
+        assert_eq!(lanes.fail.load(Ordering::SeqCst), 1);
+        let key = key_of("conn-a");
+        assert_eq!(
+            state.quota.in_flight(ALPHA, &key),
+            0,
+            "the in-flight slot must come back on the error path"
+        );
+        assert_eq!(
+            state.quota.used(ALPHA, &key, "rps", crate::router::quota::now_ms()),
+            Some(1),
+            "the request that was sent is still charged"
+        );
+    }
+
+    /// No limits configured = the feature is inert: every account is Allowed
+    /// and nothing is counted.
+    #[tokio::test]
+    async fn an_unconfigured_provider_is_always_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], false)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "a")]);
+        let key = key_of("conn-a");
+        assert_eq!(
+            state.quota.check(ALPHA, &key, crate::router::quota::now_ms()),
+            Verdict::Allowed
+        );
+        for _ in 0..3 {
+            let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
+            assert_eq!(resp.status(), 200, "an unlimited account always serves");
+        }
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 3);
+        assert_eq!(state.quota.in_flight(ALPHA, &key), 0);
+    }
+
+    /// Busy with no sibling is queued — never dispatched over the cap — and is
+    /// served as soon as the slot frees inside the queue window.
+    #[tokio::test]
+    async fn a_busy_account_with_no_sibling_is_queued_then_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], false)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "a")]);
+        let mut set = LimitSet::default();
+        set.rps = Some(1_000);
+        set_limits(&state, ALPHA, set, 600);
+        let key = key_of("conn-a");
+
+        // Hold the only slot for 80ms, then give it back.
+        let holder = state.clone();
+        let holder_key = key.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let permit =
+                holder
+                    .quota
+                    .acquire(ALPHA, &holder_key, crate::router::quota::now_ms());
+            let _ = tx.send(());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(permit);
+        });
+        rx.await.unwrap();
+
+        let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
+        assert_eq!(resp.status(), 200, "the queued request is served");
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 1);
+        assert_eq!(state.quota.in_flight(ALPHA, &key), 0);
+    }
+
+    /// ...and refused with 429 once the queue window is spent.
+    #[tokio::test]
+    async fn a_busy_account_past_the_queue_window_is_a_429() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], false)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "a")]);
+        let mut set = LimitSet::default();
+        set.rps = Some(1_000);
+        set_limits(&state, ALPHA, set, 120);
+        let key = key_of("conn-a");
+        let held = state.quota.acquire(ALPHA, &key, crate::router::quota::now_ms());
+
+        let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
+        assert_eq!(resp.status(), 429, "an unservable busy account is a 429");
+        let body = body_text(resp).await;
+        assert!(body.contains("busy"), "the body explains the wait: {body}");
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 0);
+        drop(held);
     }
 }

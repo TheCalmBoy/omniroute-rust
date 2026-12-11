@@ -243,6 +243,11 @@ pub struct AppState {
     pub api_keys: crate::server::security::ApiKeyStore,
     /// managed provider connections (dashboard CRUD, persisted)
     pub provider_connections: crate::server::providers_admin::ProviderConnectionStore,
+    /// proxy registry (`$DATA_DIR/proxies.json`): stored exits, the
+    /// per-provider assignment and the gateway-wide upstream chain. Reads are
+    /// masked; only [`crate::upstream::egress::EgressPlan`] sees the
+    /// credentials, because it is the layer that dials.
+    pub proxies: crate::server::proxies_admin::ProxyStore,
     /// dashboard-managed combos (merged over config combos)
     pub combos: crate::server::combos_admin::ComboStore,
     /// per-provider quota overrides for the quota page
@@ -268,6 +273,11 @@ pub struct AppState {
     /// Per-egress throttle for free lanes: the bucket key is the exit address,
     /// not the credential (parity: `opencodeEgressThrottle.ts`).
     pub egress_throttles: std::sync::RwLock<EgressThrottles>,
+    /// Operator-configured per-account budgets (requests/tokens over rolling or
+    /// fixed windows). Boot source: `$DATA_DIR/quota-limits.json`; a missing
+    /// file means no limits, which makes every account `Allowed` and leaves the
+    /// dispatch path unchanged.
+    pub quota: crate::router::quota::QuotaTracker,
 }
 
 impl AppState {
@@ -368,6 +378,10 @@ impl AppState {
             crate::history::DEFAULT_RETENTION_DAYS,
         );
         let data_dir_for_stores = config.data_dir.clone();
+        // Quota limits are read once at boot; the file is the only source, so an
+        // installation without one keeps the tracker inert (every check returns
+        // `Allowed`).
+        let quota = crate::router::quota::QuotaTracker::load(&data_dir_for_stores);
         Self {
             config,
             registry,
@@ -385,6 +399,7 @@ impl AppState {
             history,
             api_keys: api_key_store,
             provider_connections: connection_store,
+            proxies: crate::server::proxies_admin::ProxyStore::new(&data_dir_for_stores),
             combos: crate::server::combos_admin::ComboStore::new(&data_dir_for_stores),
             quota_overrides: crate::server::combos_admin::QuotaStore::new(
                 &data_dir_for_stores.clone(),
@@ -395,6 +410,7 @@ impl AppState {
             account_cursor: std::sync::atomic::AtomicU64::new(0),
             proxy_pool: std::sync::RwLock::new(proxy_pool),
             egress_throttles: std::sync::RwLock::new(egress_throttles),
+            quota,
         }
     }
 
@@ -974,6 +990,44 @@ impl AppState {
             },
             None => None,
         };
+
+        // Tier 2/3: the provider-level assignment, then the gateway-wide
+        // upstream chain. Both live in the proxy store and neither is a pool
+        // membership question. A tier that is configured but cannot be built
+        // fails the request closed — it never degrades to a direct dial.
+        if pinned_id.is_none() {
+            match crate::upstream::egress::EgressPlan::resolve_parts(&self.proxies, provider, None) {
+                Ok(plan) if !plan.is_direct() => {
+                    let client = self
+                        .proxies
+                        .client_for(
+                            &plan,
+                            self.config.connect_timeout_ms,
+                            self.config.request_timeout_ms,
+                        )
+                        .map_err(|e| egress_unavailable(&e))?;
+                    let relayed = plan
+                        .relay_url_for(target_url)
+                        .map_err(|e| egress_unavailable(&e))?;
+                    headers.extend(plan.headers());
+                    let url_override = if relayed == target_url {
+                        None
+                    } else {
+                        Some(relayed)
+                    };
+                    return Ok((
+                        Exit::Pinned {
+                            client,
+                            url_override,
+                            egress_key: plan.egress_key(),
+                        },
+                        headers,
+                    ));
+                }
+                Ok(_) => {}
+                Err(reason) => return Err(egress_unavailable(&reason)),
+            }
+        }
 
         let resolved = match pool.resolve(
             provider,

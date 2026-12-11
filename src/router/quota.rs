@@ -423,6 +423,77 @@ impl QuotaTracker {
         }
     }
 
+    /// Check and charge in one step.
+    ///
+    /// [`QuotaTracker::check`] followed by [`QuotaTracker::acquire`] reads the
+    /// counters under one lock and charges under another, so between the two a
+    /// concurrent request can take the last slot: the account then runs one over
+    /// its budget, and for the RPS/TPS in-flight cap — a hard concurrency wall,
+    /// not a soft budget — that is the wrong direction to fail in. This method
+    /// keeps the whole decision and the charge under the same `state` guard and
+    /// returns the refusal instead of a permit.
+    ///
+    /// Lock order is unchanged (`limits` read, then `state`), and no guard
+    /// escapes: the returned [`Permit`] owns no lock.
+    pub fn try_acquire<'a>(
+        &'a self,
+        provider: &str,
+        account_key: &str,
+        now_ms: u64,
+    ) -> Result<Permit<'a>, Verdict> {
+        let limits = self.limits.read().unwrap_or_else(|e| e.into_inner());
+        let Some(set) = limits.resolve(provider, account_key) else {
+            return Ok(Permit::untracked(self));
+        };
+        let limiters = limiters_of(set);
+        if limiters.is_empty() {
+            return Ok(Permit::untracked(self));
+        }
+        let capped = is_capped(&limiters);
+        let key = state_key(provider, account_key);
+        let mut state = self.lock_state();
+        let entry = state.entry(key.clone()).or_default();
+        entry.prune_to(&limiters);
+        if capped && entry.in_flight >= IN_FLIGHT_CAP {
+            return Err(Verdict::Busy {
+                retry_after_ms: next_second_boundary(now_ms),
+            });
+        }
+        for limiter in &limiters {
+            let index = entry.ensure(limiter);
+            let counter = &entry.counters[index].1;
+            if counter.used(now_ms) >= limiter.limit {
+                return Err(Verdict::Exhausted {
+                    retry_after_ms: counter.retry_after(limiter, now_ms),
+                    limit: limiter.name,
+                });
+            }
+        }
+        // Charged with the same guard that decided: no other request can slip
+        // into the slot this call just admitted to.
+        for limiter in &limiters {
+            if limiter.metric == Metric::Requests {
+                let index = entry.ensure(limiter);
+                let counter = &mut entry.counters[index].1;
+                let bucket = counter.key(now_ms);
+                counter.ring.add(bucket, 1);
+            }
+        }
+        if capped {
+            entry.in_flight = entry.in_flight.saturating_add(1);
+        }
+        Ok(Permit {
+            tracker: self,
+            key: Some(key),
+            token_limits: limiters
+                .into_iter()
+                .filter(|l| l.metric == Metric::Tokens)
+                .collect(),
+            counted: capped,
+            released: false,
+        })
+    }
+
     /// Requests currently in flight for an account (0 when untracked).
     pub fn in_flight(&self, provider: &str, account_key: &str) -> u64 {
         self.lock_state()
@@ -1228,5 +1299,51 @@ mod tests {
             month_key(ts(2025, 12, 31, 23, 59, 59), None),
             2026 * 12 - 1
         );
+    }
+
+    /// `try_acquire` is the atomic form of `check` + `acquire`: it charges on
+    /// success and charges nothing on a refusal, so a concurrent request can
+    /// never take the slot the decision just saw free.
+    #[test]
+    fn try_acquire_refuses_without_charging() {
+        let mut set = LimitSet::default();
+        set.rps = Some(10);
+        let tracker = tracker_for(set);
+        let t = ts(2026, 6, 15, 12, 0, 30);
+        let held = tracker
+            .try_acquire(P, "acct", t)
+            .expect("the first request is admitted");
+        assert_eq!(tracker.in_flight(P, "acct"), 1);
+        // The in-flight cap is a hard wall: the second call is refused before
+        // it can charge the counter.
+        assert!(matches!(
+            tracker.try_acquire(P, "acct", t),
+            Err(Verdict::Busy { .. })
+        ));
+        assert_eq!(
+            tracker.used(P, "acct", "rps", t),
+            Some(1),
+            "a refused call must not spend budget"
+        );
+        drop(held);
+        assert_eq!(tracker.in_flight(P, "acct"), 0);
+
+        // An exhausted request budget is reported as exhaustion, with the
+        // earliest reset, and likewise charges nothing.
+        let mut rpm = LimitSet::default();
+        rpm.rpm = Some(1);
+        let tracker = tracker_for(rpm);
+        drop(tracker.try_acquire(P, "acct", t).expect("first request"));
+        match tracker.try_acquire(P, "acct", t) {
+            Err(Verdict::Exhausted {
+                retry_after_ms,
+                limit,
+            }) => {
+                assert_eq!(limit, "rpm");
+                assert!(retry_after_ms > 0);
+            }
+            _ => panic!("the spent minute budget must refuse the second request"),
+        }
+        assert_eq!(tracker.used(P, "acct", "rpm", t), Some(1));
     }
 }

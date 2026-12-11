@@ -694,7 +694,7 @@ impl ProviderConnectionStore {
 /// must not be world-readable — the default umask created them 0644, which on a
 /// shared host is every credential on the box. Temp file at 0600 + rename also
 /// makes the update atomic.
-fn write_private_json(path: &std::path::Path, payload: &str) {
+pub(crate) fn write_private_json(path: &std::path::Path, payload: &str) {
     let tmp = path.with_extension("tmp");
     let written = {
         use std::io::Write;
