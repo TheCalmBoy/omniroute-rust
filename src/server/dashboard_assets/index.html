@@ -8,6 +8,7 @@
 <link rel="manifest" href="/dashboard/manifest.webmanifest">
 <link rel="icon" href="/dashboard/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/dashboard/app.css">
+<link rel="stylesheet" href="/dashboard/ui/ui.css">
 </head>
 <body>
 <div id="app" style="display:none">
@@ -83,5 +84,13 @@
 <div id="modal" style="display:none"><div id="modal-card" class="card"></div></div>
 <div id="toast"></div>
 <script src="/dashboard/app.js"></script>
+<!-- UI overhaul page lanes: each file assigns PAGES.<id>, so app.js needs no
+     edit per lane. ui/boot.js re-dispatches the boot page afterwards. -->
+<script src="/dashboard/pages/providers.js"></script>
+<script src="/dashboard/pages/combos.js"></script>
+<script src="/dashboard/pages/keys.js"></script>
+<script src="/dashboard/pages/observability.js"></script>
+<script src="/dashboard/pages/shell.js"></script>
+<script src="/dashboard/ui/boot.js"></script>
 </body>
 </html>

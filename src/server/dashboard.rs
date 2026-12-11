@@ -12,6 +12,19 @@ const INDEX_HTML: &str = include_str!("dashboard_assets/index.html");
 const APP_CSS: &str = include_str!("dashboard_assets/app.css");
 const APP_JS: &str = include_str!("dashboard_assets/app.js");
 const MANIFEST: &str = include_str!("dashboard_assets/manifest.webmanifest");
+
+// ── UI overhaul scaffolding (see catchup/UI-PLAN.md) ────────────────────────
+// One shared primitives sheet plus one script per page lane. The file list is
+// fixed here on purpose: a lane owns its own `pages/<lane>.js` and never has to
+// touch this module to ship, and a missing file is a compile error rather than
+// a silent 404 in the browser.
+const UI_CSS: &str = include_str!("dashboard_assets/ui/ui.css");
+const UI_BOOT_JS: &str = include_str!("dashboard_assets/ui/boot.js");
+const PAGE_PROVIDERS_JS: &str = include_str!("dashboard_assets/pages/providers.js");
+const PAGE_COMBOS_JS: &str = include_str!("dashboard_assets/pages/combos.js");
+const PAGE_KEYS_JS: &str = include_str!("dashboard_assets/pages/keys.js");
+const PAGE_OBSERVABILITY_JS: &str = include_str!("dashboard_assets/pages/observability.js");
+const PAGE_SHELL_JS: &str = include_str!("dashboard_assets/pages/shell.js");
 const SW_JS: &str = include_str!("dashboard_assets/sw.js");
 const ICON_SVG: &str = include_str!("dashboard_assets/icon.svg");
 /// Self-hosted Material Symbols Outlined (parity: `@import "material-symbols/outlined.css"`)
@@ -140,6 +153,13 @@ pub async fn asset(Path(path): Path<String>) -> axum::response::Response {
     let (ctype, body): (&str, &str) = match path.as_str() {
         "app.css" => ("text/css; charset=utf-8", APP_CSS),
         "app.js" => ("application/javascript; charset=utf-8", APP_JS),
+        "ui/ui.css" => ("text/css; charset=utf-8", UI_CSS),
+        "ui/boot.js" => ("application/javascript; charset=utf-8", UI_BOOT_JS),
+        "pages/providers.js" => ("application/javascript; charset=utf-8", PAGE_PROVIDERS_JS),
+        "pages/combos.js" => ("application/javascript; charset=utf-8", PAGE_COMBOS_JS),
+        "pages/keys.js" => ("application/javascript; charset=utf-8", PAGE_KEYS_JS),
+        "pages/observability.js" => ("application/javascript; charset=utf-8", PAGE_OBSERVABILITY_JS),
+        "pages/shell.js" => ("application/javascript; charset=utf-8", PAGE_SHELL_JS),
         "fonts/outlined.css" => ("text/css; charset=utf-8", MATERIAL_SYMBOLS_CSS),
         "manifest.webmanifest" => ("application/manifest+json", MANIFEST),
         "sw.js" => ("application/javascript; charset=utf-8", SW_JS),
