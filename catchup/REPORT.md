@@ -1599,3 +1599,25 @@ and the Claude→OpenAI lane is the one shape the pre pass structurally cannot t
 re-read: still says "No dispatchable gap remains". Neither brief changed on disk, so no dispatch and no
 push. The stop condition (both `TASK.md` written and reviewed) is met; the only open item is the binary
 choice the last three ticks keep restating — push `catchup/main` for a CI build, or halt the job.
+
+### tick 83 (2026-12-11 00:55Z) — sqlite brief audited against the clone; one wrong claim fixed
+
+Both briefs were already written, so this tick audited one instead of restating it.
+`catchup/wave-sqlite/TASK.md` §3 was checked against `~/work/upstream` at `e5853e43`:
+
+- 268 migration files confirmed; all 20 byte sizes claimed for 001–020 are exact.
+- 001–020 are byte-identical between `v3.8.55` (`07315b1`) and EDGE. The only difference in
+  the directory is the timestamp-named `20261130222148_call_logs_quota_metadata.sql`,
+  outside 001–020 — the pin note holds.
+- **Fix:** the section claimed the only PostgreSQL markers live in 056/078. They do not.
+  056 and 078 contain only `ON CONFLICT`, which is SQLite-native upsert, and
+  `RETURNING`/`::text`/`JSONB`/`SERIAL` occur in none of the 268 files. The conclusion
+  (copy 001–020 verbatim) is unchanged, so this was a wording fix, committed as `94c6d41`.
+- The section's load-bearing claim was independently confirmed: `001` already declares
+  `request_type`, `requested_model` and the three `tokens_*` columns, so 007/009/018 `ALTER`s
+  fail with a duplicate column on a fresh database. `sqlx::migrate!` needs the special case
+  or the spike cannot boot.
+
+Brief is exactly 40,960 B after trimming redundancy to stay inside the 40 KB cap. The other
+runner committed twice mid-tick (`ce1a659`, `056af8a`), so the two-writer hazard is live,
+not historical.
