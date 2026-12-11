@@ -1,7 +1,14 @@
 # Overnight — OmniRoute Rust catch-up
 
-Updated 2026-12-10 23:51Z (tick 77, cron orchestrator). Branch `catchup/main`, HEAD `a70c0be`, nothing
-pushed (DECISION 2: HOLD). Ten kanban cards: all `done`. No agent is live and none can be dispatched.
+Updated 2026-12-11 00:31Z (tick 82, cron orchestrator). Branch `catchup/main`, HEAD `ce1a659`,
+20 unpushed commits, nothing pushed (DECISION 2: HOLD). Ten kanban cards: all `done` — re-read from
+the sqlite DB this tick, not from memory. No agent is live and none can be dispatched: no `or3-*`
+pod, no `/run/user/1000/or-agent.sock`, no socat bridge.
+
+Tick 82 added no source. Board green 10/10 (direct DB query), queue `out/` newest artifact still
+2026-12-07 06:24, tree clean, 19 commits ahead before its docs commit. Status: complete and locally
+committed; the only open item is still the push-vs-halt decision, plus the duplicate cron writer
+(`a244e7bb6802` vs `1719f2ec44e2`) both editing this worktree — pause one.
 
 Tick 77 landed one source commit: `a70c0be`, rustfmt-only. Every earlier tick had skipped `rustfmt
 --check`, so this was the first formatting audit of the 15 unpushed commits. It is not a CI gate — the
