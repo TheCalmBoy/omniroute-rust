@@ -75,10 +75,12 @@ Out of scope for this spike (do not touch):
 Files live at `~/work/upstream/src/lib/db/migrations/`. Sizes and statement counts
 below were measured from the EDGE clone. All 20 are already **SQLite dialect** — the
 upstream header of `001` reads *"Initial schema for OmniRoute SQLite database"*, and
-upstream runs them through `better-sqlite3` (`src/lib/db/better-sqlite3.stub.js`). The
-only PostgreSQL markers in the whole 268-file set (`RETURNING`, `ON CONFLICT`, `::text`,
-`JSONB`) live in migrations **056** and **078**, which are out of scope. So "port to
-SQLite dialect" here means *port into sqlx + bundled libsqlite3*, not *rewrite SQL*:
+upstream runs them through `better-sqlite3` (`src/lib/db/better-sqlite3.stub.js`).
+**Correction (2026-12-11, EDGE clone):** no PG-only marker exists in the 268 files —
+`RETURNING`/`::text`/`JSONB`/`SERIAL` occur nowhere (the lone hit is the English word at
+`023_fix_memory_fts_uuid.sql:6`), and `ON CONFLICT` (056, 078, three others) is
+SQLite-native upsert, not a PG-ism. Earlier claim (056/078) wrong; conclusion unchanged.
+So "port to SQLite dialect" here means *port into sqlx + bundled libsqlite3*, not *rewrite SQL*:
 the worker copies the files verbatim and only adds `# fork-note:` comments where a
 fork-specific deviation is needed.
 
@@ -106,18 +108,16 @@ fork-specific deviation is needed.
 | 020 | `020_combo_sort_order.sql`                |   16 |  369 |   2 | `combos.sort_order` column | **yes** |
 
 **In-scope (14):** 001, 003, 004, 005, 006, 007, 008, 009, 010, 012, 013, 014, 018, 020.
-**N/A this spike (6):** 002, 011, 015, 016, 017, 019 — record them in the mapping
-table as "skipped: route missing", but do **not** run their SQL. The migration
-runner must still reserve their sequence numbers so a later wave can slot them in.
+**N/A this spike (6):** 002, 011, 015, 016, 017, 019 — record them as "skipped: route
+missing" and do **not** run their SQL. The migration runner must still reserve their
+sequence numbers so a later wave can slot them in.
 Ledger `upstream_ref` for every row above: `src/lib/db/migrations/<File>` @ `e5853e43`.
 
-> Header-comment drift (harmless, 2026-12-06): upstream
-> `014_unified_log_artifacts.sql` still opens with the comment
-> `-- 013_unified_log_artifacts.sql`. Copy verbatim — do not "fix" it.
+> `014_unified_log_artifacts.sql` still opens with `-- 013_unified_log_artifacts.sql`. Copy verbatim.
 
 ### 3.1 What 001 actually creates (schema spine)
 
-`001` (226 L / 6420 B) creates, all `CREATE TABLE IF NOT EXISTS`, timestamps `TEXT`,
+`001` creates, all `CREATE TABLE IF NOT EXISTS`, timestamps `TEXT`,
 booleans `INTEGER DEFAULT`: **`provider_connections`** (the big one; OAuth token,
 health/backoff and `consecutive_use_count`/`rate_limit_protection` columns; indexes
 `idx_pc_provider`, `idx_pc_active`, `idx_pc_provider_priority`), **`provider_nodes`**,
@@ -127,7 +127,7 @@ health/backoff and `consecutive_use_count`/`rate_limit_protection` columns; inde
 
 ### 3.2 What 008 adds
 
-Three tables (`registered_keys` etc. — 008 is 65 lines / 3433 B): `registered_keys`
+Three tables (`registered_keys` etc.): `registered_keys`
 (auto-provisioned API keys with quota metadata;
 `key` column stores the **sha256 of the key material**, `key_prefix` is the
 first 8 chars for display), `provider_key_limits`, `account_key_limits`.
