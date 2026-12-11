@@ -1621,3 +1621,39 @@ Both briefs were already written, so this tick audited one instead of restating 
 Brief is exactly 40,960 B after trimming redundancy to stay inside the 40 KB cap. The other
 runner committed twice mid-tick (`ce1a659`, `056af8a`), so the two-writer hazard is live,
 not historical.
+
+### tick 84 (2026-12-11 01:20Z) — translator brief audited by grep; one wrong location fixed
+
+The last unchecked deliverable was the claim in `catchup/wave-xlate/TASK.md` that
+"No dispatchable gap remains". That had been re-read before, never measured. This tick
+grepped every status row at `84c7682`:
+
+| Gap | Claim | Measured |
+|---|---|---|
+| 1 media | SHIPPED | `helpers.rs:196` `media_data`, `:217` `gemini_media_to_open_ai` — present |
+| 2 maxTokens | SHIPPED | `helpers.rs:29/67/91` all three fns present |
+| 2 schema | SHIPPED + WIRED | one non-test call site `chat_core.rs:3008`; `claude_wire_tool_id` at `:11/535/565`; `stream.rs:142` sanitises |
+| 3 deepseek web | BLOCKED | `grep -rn '"deepseek-web"' src/` → 0 hits — blocker is real, not stale |
+| 4 post-tx compression | LANDED `1e49c2b` | commit exists (+206/−9); `compression::apply` occurs exactly twice, `:690` pre and `:2942` post |
+| 5 audio | SUPERSEDED | rewrite at `chat.rs:456-471`, but in `passthrough_raw`, **not** inside the `raw_passthrough_handler!` macro (`:475`) |
+
+Two corrections, both location-level: the macro attribution in row 5, and six anchors
+that drifted ~82 lines after the schedule/board commits (`2926→3008` ×5, `644→690` ×2,
+`2868→2919`, `1607/1122/1341→1658/1170/1392`). A note at the top now records the
+re-measure SHA and the one-call-site / two-call-site counts, so the next pass checks
+structure instead of trusting numbers.
+
+Pin cross-check: the four upstream files the brief cites (`deepseekWebTools.ts`,
+`deepseekWebToolBinding.ts`, `schemaCoercion.ts`, `postTranslationCompression.ts`) are
+byte-identical between `TAG_v3.8.55` (`07315b1`) and EDGE (`e5853e43`) — empty diff — so
+citing either ref is safe. `postTranslationCompression.ts` is exactly 136 lines /
+5,589 B, and `schemaCoercion.ts` 820 lines, matching the brief.
+
+The duplicate-writer question closed itself: this job is `enabled=false`,
+`paused_at 04:30:46` (17 s into this dispatch), while `a244e7bb6802` stays scheduled and
+was mid-run during this tick with 71 uncommitted dashboard/locale files. Those files are
+not this job's work and were left untouched; the commit below is path-scoped to the
+three docs.
+
+Both briefs are now verified against code, so the stop condition is genuinely met
+rather than merely asserted. 24 ahead of `origin/catchup/main`; nothing pushed (HOLD).

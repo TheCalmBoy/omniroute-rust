@@ -6,20 +6,28 @@ This is the worker spec — do NOT implement in this tick.
 
 ## Status at 2026-12-10T21:25Z (line anchors re-measured at `d23be5c`)
 
+> Call-site anchors below were re-measured again at `84c7682` (2026-12-11), because the schedule and
+> board commits shifted `chat_core.rs` by ~82 lines, and every gap status was re-verified by grep at
+> that SHA: `normalize_request_for_wire_in_place` has exactly one non-test call site (`:3008`),
+> `compression::apply` has exactly two (`:690` pre-translation, `:2942` post), `deepseek-web` has
+> zero hits under `src/`, and the media / maxTokens / audio symbols are all present. The four
+> upstream files this brief cites are byte-identical between `TAG_v3.8.55` (`07315b1`) and EDGE
+> (`e5853e43`), so either ref resolves the citations.
+>
 > Line numbers below were re-derived at `d23be5c` after the combos schedule commit shifted
 > `chat_core.rs` by ~13 lines. Symbol names are authoritative — re-grep before editing; do not
 > trust a number this file carries if the tree has moved again.
 
-Four of the five original gaps are closed and in production paths. Three shipped: media parts (`956f14a`), maxTokens (`36cc20b`), audio (`73e0d7a`, superseded). The fifth — schema (`76614f1`) — landed its 7 functions and 32 tests, and **is now wired** (`3097047` + `6d10509` + tick 61): `chat_core.rs:2926` calls `normalize_request_for_wire_in_place`, and the `tool_use`/`tool_result` id pair goes through `claude_wire_tool_id` at `openai_claude.rs:535`/`:565` with the streamed id at `stream.rs:142`. The remaining real work is **Gap 4**, which this brief previously mis-scoped as "blocked upstream" — see §3.
+Four of the five original gaps are closed and in production paths. Three shipped: media parts (`956f14a`), maxTokens (`36cc20b`), audio (`73e0d7a`, superseded). The fifth — schema (`76614f1`) — landed its 7 functions and 32 tests, and **is now wired** (`3097047` + `6d10509` + tick 61): `chat_core.rs:3008` calls `normalize_request_for_wire_in_place`, and the `tool_use`/`tool_result` id pair goes through `claude_wire_tool_id` at `openai_claude.rs:535`/`:565` with the streamed id at `stream.rs:142`. The remaining real work is **Gap 4**, which this brief previously mis-scoped as "blocked upstream" — see §3.
 
 | # | Gap | Status | Evidence |
 |---|---|---|---|
 | 1 | media parts | **SHIPPED** | `956f14a`; `src/translate/helpers.rs:196-387` (media_data / gemini_media_to_open_ai, 688-line file) |
 | 2 | maxTokens | **SHIPPED** | `helpers.rs:29-191` (`provider_max_tokens`, `adjust_max_tokens`, `fit_thinking_to_max_tokens`), 19 inline `#[test]`s at `:441`+ |
-| 2 | schema | **SHIPPED + WIRED** | `76614f1` (7 fns, `src/translate/schema_guard.rs` — 17 `pub fn`, 32 tests in `schema_guard_tests.rs` 684 L), wired by `3097047`/`6d10509`/tick 61: call site `chat_core.rs:2926`, ids `openai_claude.rs:363`/`:535`/`:565` via `claude_wire_tool_id` (`:11`), stream `stream.rs:142`. |
+| 2 | schema | **SHIPPED + WIRED** | `76614f1` (7 fns, `src/translate/schema_guard.rs` — 17 `pub fn`, 32 tests in `schema_guard_tests.rs` 684 L), wired by `3097047`/`6d10509`/tick 61: call site `chat_core.rs:3008`, ids `openai_claude.rs:363`/`:535`/`:565` via `claude_wire_tool_id` (`:11`), stream `stream.rs:142`. |
 | 3 | deepseek web | **BLOCKED** | catalog entry only (`providers.json:1371`, `web-cookie`, `risk: true`); no Rust executor or translator lane (`grep -rn '"deepseek-web"' src/ --include=*.rs` → 0) |
-| 4 | post-tx compression | **LANDED** `1e49c2b` | Landed while this brief sat in review; §3 is kept as the record and has nothing left to dispatch. The fork carries a compression engine but **not** OmniGlyph: `src/compression/` (6,676 L) implements `off/lite/standard/aggressive/ultra/rtk/lrc`, and `mod.rs:3-5` marks *"stacked pipelines and omniglyph"* out of scope. `apply()` is `mod.rs:460`, called pre-translation at `chat_core.rs:644`. What *was* missing is the **post-translation call site** (now in `try_candidate`, `1e49c2b`) and the savings accumulation, not an engine. |
-| 5 | audio | **SUPERSEDED** | `73e0d7a`; `src/server/chat.rs:453-471` rewrites the multipart `model` field to the native id inside `raw_passthrough_handler` (`:487-489` registers `audio/translations`) |
+| 4 | post-tx compression | **LANDED** `1e49c2b` | Landed while this brief sat in review; §3 is kept as the record and has nothing left to dispatch. The fork carries a compression engine but **not** OmniGlyph: `src/compression/` (6,676 L) implements `off/lite/standard/aggressive/ultra/rtk/lrc`, and `mod.rs:3-5` marks *"stacked pipelines and omniglyph"* out of scope. `apply()` is `mod.rs:460`, called pre-translation at `chat_core.rs:690`. What *was* missing is the **post-translation call site** (now in `try_candidate`, `1e49c2b`) and the savings accumulation, not an engine. |
+| 5 | audio | **SUPERSEDED** | `73e0d7a`; `src/server/chat.rs:456-471` rewrites the multipart `model` field to the native id inside `passthrough_raw` (the shared body — `raw_passthrough_handler!` at `:475` only generates thin handlers that call it; `:488` registers `audio/translations`) |
 
 Do not re-open a shipped gap. `wave-xlate/TASK.md` has no size cap. **No dispatchable gap remains**:
 Gap 4 landed at `1e49c2b` with its integration half at tick 72, so §1 and §3 are kept as the record of
@@ -78,7 +86,7 @@ sequence: string-sentinels run **before** `coerceToolSchemas`, enum-sentinels **
 `sanitizeToolDescriptions`, and both only when `targetFormat === OPENAI_RESPONSES`; the
 empty-reasoning injection runs only when `targetFormat === OPENAI` **and**
 `!requiresExplicitReasoningReplay`. The fork invokes the wire-aware
-`normalize_request_for_wire_in_place` at `src/core/chat_core.rs:2926` (the bare pass it replaced
+`normalize_request_for_wire_in_place` at `src/core/chat_core.rs:3008` (the bare pass it replaced
 took no format argument and fused coerce+sanitize), so the format flags the upstream order needs
 now reach it. `requiresReasoningReplay` is defined in
 `open-sse/services/reasoningCache.ts` (`REASONING_REPLAY_PROVIDERS` +
@@ -102,7 +110,7 @@ Format-aware entry point: `normalize_request_for_wire_in_place` — `:1107`
 `3097047`, `6d10509` and the tick-61 streaming fix closed this section. What shipped differs
 from the plan in one load-bearing way, recorded here so a later pass does not "restore" the bug:
 
-- `chat_core.rs:2926` calls `normalize_request_for_wire_in_place(&mut upstream_body,
+- `chat_core.rs:3008` calls `normalize_request_for_wire_in_place(&mut upstream_body,
   wire_format == ProvFormat::OpenAIResponses, wire_format == ProvFormat::OpenAI,
   &cand.provider, &cand.model)`, exactly as item 1 specified.
 - `openai_claude.rs:363` (response) sanitises `tool_use.id` with `sanitize_tool_id`, which mints
@@ -160,12 +168,12 @@ was half right.** The fork carries *a* compression engine — `src/compression/`
 `lite.rs`, `caveman.rs`, `aggressive.rs`, `preserve.rs`, `rtk.rs`, `estimate.rs`, `lrc/`), with
 `apply(body, config, header) -> Applied` at `mod.rs:460` — but not the OmniGlyph engine upstream gates
 this stage on (`mod.rs:3-5` declares omniglyph and stacked pipelines out of scope). It runs **once,
-pre-translation**, on the inbound body at `chat_core.rs:644` (`crate::compression::apply(&req.body, …)`),
+pre-translation**, on the inbound body at `chat_core.rs:690` (`crate::compression::apply(&req.body, …)`),
 and its result is echoed through the `x-omniroute-compression` header (`attach_compression_header`,
-defined `chat_core.rs:1607`, attached at `:1122` and `:1341`).
+defined `chat_core.rs:1658`, attached at `:1170` and `:1392`).
 
 What is missing is the **second stage upstream runs**: after `translate_request_body`
-(`chat_core.rs:2868`) produces the provider wire body, upstream applies the same engine again to
+(`chat_core.rs:2919`) produces the provider wire body, upstream applies the same engine again to
 that translated body (`chatCore.ts:2650` → `applyPostTranslationCompression`,
 `upstream_ref: open-sse/handlers/chatCore/postTranslationCompression.ts@07315b1`, **136 L / 5,589 B**
 — not the 118 L an earlier draft claimed). The reason is stated in its own header comment: the
@@ -271,7 +279,7 @@ site and tests, it does not port an engine.** Do not run cargo locally.
 
 - [x] 7 fixtures exist in `src/translate/schema_guard_tests.rs` (32 tests total) — `76614f1`.
 - [x] 7 functions exported from `schema_guard.rs` — `76614f1`.
-- [x] `chat_core.rs:2926` calls `normalize_request_for_wire_in_place` with `wire_format` — `3097047`, CI green `48471595252`.
+- [x] `chat_core.rs:3008` calls `normalize_request_for_wire_in_place` with `wire_format` — `3097047`, CI green `48471595252`.
 - [x] **Gap 4:** post-translation `compression::apply` call site exists at `chat_core.rs` between
   `translate_request_body` and `clamp_output_tokens`, gated per §3 — `1e49c2b`. One new production
   call site outside `src/compression/` (grep-verified); `git diff --check` clean; rustfmt parses both
