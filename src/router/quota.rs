@@ -17,10 +17,12 @@
 //!   unconfigured and therefore always allowed, which is the fail-open
 //!   behaviour of `src/lib/quota/quotaScheduler.ts:50-54@v3.8.55`.
 //! * [`LimitWindows`] picks a [`WindowMode`] per limit: `Rolling` (last N
-//!   seconds) or `Fixed { anchor_minute }` (a calendar bucket offset by the
-//!   anchor, the same "grid keyed by window start" model as
+//!   seconds) or `Fixed { anchor_minute, anchor_weekday }` (a calendar bucket
+//!   offset by the anchor, the same "grid keyed by window start" model as
 //!   `src/lib/quota/providerQuotaState.ts:11-12@v3.8.55`, computed the way
-//!   `:64-66@v3.8.55` does).
+//!   `:64-66@v3.8.55` does). `anchor_weekday` pins the weekly grid to a real
+//!   weekday ("resets Monday 09:00"); absent keeps the epoch-anchored grid, so
+//!   documents written before it existed bucket exactly as they did.
 //! * [`QuotaLimits`] holds provider defaults plus per-account overrides and is
 //!   persisted atomically to `$DATA_DIR/quota-limits.json`.
 //! * [`QuotaTracker`] keeps *bounded* counters per account: no event log, no
@@ -99,6 +101,15 @@ pub enum WindowMode {
     Fixed {
         #[serde(alias = "anchor_minute")]
         anchor_minute: u32,
+        /// Weekday a **weekly** bucket starts on (0 = Sunday, 6 = Saturday).
+        ///
+        /// Without it the 7-day grid is anchored at the epoch, which was a
+        /// Thursday: "resets Monday 09:00" was not expressible. Absent keeps
+        /// that epoch grid, so every document written before this field
+        /// existed parses and buckets exactly as it did. Ignored by every
+        /// window size other than [`Window::Week`].
+        #[serde(default, alias = "anchor_weekday")]
+        anchor_weekday: Option<u8>,
     },
 }
 
@@ -502,6 +513,31 @@ impl QuotaTracker {
             .unwrap_or(0)
     }
 
+    /// Drop recorded usage without touching the configuration.
+    ///
+    /// The operator escape hatch behind `POST /v1/quota/reset`: an account
+    /// stuck behind a spent budget (or a counter that outlived a bug) can be
+    /// zeroed without editing the limits file or restarting the gateway. Every
+    /// counter the account had is discarded, so the next check starts from an
+    /// empty budget. Returns how many accounts were cleared.
+    pub fn reset(&self, provider: Option<&str>, account_key: Option<&str>) -> usize {
+        let mut state = self.lock_state();
+        let before = state.len();
+        match provider {
+            None => state.clear(),
+            Some(provider) => match account_key {
+                Some(account_key) => {
+                    state.remove(&state_key(provider, account_key));
+                }
+                None => {
+                    let prefix = format!("{provider}\u{1f}");
+                    state.retain(|key, _| !key.starts_with(&prefix));
+                }
+            },
+        }
+        before - state.len()
+    }
+
     /// Usage recorded against one limit right now, or `None` when that limit
     /// is not configured for the account. Observability and tests only.
     pub fn used(
@@ -618,10 +654,27 @@ fn limiters_of(set: &LimitSet) -> Vec<Limiter> {
         let Some(limit) = value else { return };
         let (fixed, basis_ms, anchor_ms, span, month_anchor_day) = match (window, mode) {
             (Window::Month, WindowMode::Rolling) => (false, 0, 0, 1, None),
-            (Window::Month, WindowMode::Fixed { anchor_minute }) => {
+            (Window::Month, WindowMode::Fixed { anchor_minute, .. }) => {
                 (true, 0, 0, 1, Some(anchor_minute.clamp(1, 28)))
             }
-            (window, WindowMode::Fixed { anchor_minute }) => (
+            // The weekly window is the only size that carries a weekday: the
+            // grid starts on the chosen weekday at the chosen time, so
+            // "resets Monday 09:00" lands on Monday 09:00 and not on whatever
+            // weekday the epoch happened to be.
+            (
+                Window::Week,
+                WindowMode::Fixed {
+                    anchor_minute,
+                    anchor_weekday: Some(weekday),
+                },
+            ) => (
+                true,
+                window.width_ms(),
+                weekday_anchor_ms(weekday % 7, u64::from(anchor_minute % 1_440) * 60_000),
+                1,
+                None,
+            ),
+            (window, WindowMode::Fixed { anchor_minute, .. }) => (
                 true,
                 window.width_ms(),
                 u64::from(anchor_minute % 1_440) * 60_000,
@@ -880,6 +933,17 @@ fn bucket_key(now_ms: u64, width_ms: u64, anchor_ms: u64) -> i64 {
     (elapsed.div_euclid(width_ms as i128)) as i64
 }
 
+/// Epoch millis of the first instant with `weekday` (0 = Sunday) at
+/// `time_of_day_ms`: the origin a weekday-anchored weekly grid counts from.
+///
+/// 1970-01-01 was a Thursday (weekday 4), so the grid starts up to six days
+/// after the epoch instead of at it. `time_of_day_ms` stays inside the day, so
+/// an instant one hour before "Monday 09:00" is in the previous week's bucket.
+fn weekday_anchor_ms(weekday: u8, time_of_day_ms: u64) -> u64 {
+    let shift_days = (i64::from(weekday % 7) - 4).rem_euclid(7) as u64;
+    shift_days * 86_400_000 + time_of_day_ms
+}
+
 fn bucket_end(key: i64, width_ms: u64, anchor_ms: u64) -> u64 {
     let end = anchor_ms as i128 + (key as i128 + 1) * width_ms as i128;
     end.clamp(0, u64::MAX as i128) as u64
@@ -1023,7 +1087,10 @@ mod tests {
     fn anchored_daily_set() -> LimitSet {
         let mut set = LimitSet::default();
         set.rpd = Some(3);
-        set.windows.rpd = WindowMode::Fixed { anchor_minute: 540 };
+        set.windows.rpd = WindowMode::Fixed {
+            anchor_minute: 540,
+            anchor_weekday: None,
+        };
         set
     }
 
@@ -1075,6 +1142,82 @@ mod tests {
         );
     }
 
+    /// "Weekly, resets Monday 09:00": two instants a week apart with the same
+    /// weekday and time share a bucket, and the hour before the anchor is still
+    /// the previous week. Without the weekday the grid stays epoch-anchored
+    /// (Thursday), which is the mismatch this field exists to remove.
+    #[test]
+    fn weekly_fixed_window_honours_the_weekday_anchor() {
+        let mut set = LimitSet::default();
+        set.rpw = Some(2);
+        set.windows.rpw = WindowMode::Fixed {
+            anchor_minute: 540,
+            anchor_weekday: Some(1),
+        };
+        let tracker = tracker_for(set);
+        // 2026-06-15 is a Monday.
+        let monday_ten = ts(2026, 6, 15, 10, 0, 0);
+        tracker.acquire(P, "acct", monday_ten);
+        tracker.acquire(P, "acct", monday_ten);
+        assert!(matches!(
+            tracker.check(P, "acct", monday_ten),
+            Verdict::Exhausted { limit: "rpw", .. }
+        ));
+        // The reset lands on Monday 09:00 and not on the epoch's Thursday:
+        // from 10:00 the remaining wait is 6d23h, not a whole week.
+        assert_eq!(
+            tracker.check(P, "acct", monday_ten),
+            Verdict::Exhausted {
+                retry_after_ms: 604_800_000 - 3_600_000,
+                limit: "rpw"
+            }
+        );
+        // Anywhere later inside the same week is the same bucket.
+        assert!(matches!(
+            tracker.check(P, "acct", ts(2026, 6, 17, 12, 0, 0)),
+            Verdict::Exhausted { limit: "rpw", .. }
+        ));
+        // Eight hours into the next Monday is still the old week...
+        assert!(matches!(
+            tracker.check(P, "acct", ts(2026, 6, 22, 8, 0, 0)),
+            Verdict::Exhausted { limit: "rpw", .. }
+        ));
+        // ...and the anchor itself opens a fresh budget.
+        assert_eq!(
+            tracker.check(P, "acct", ts(2026, 6, 22, 10, 0, 0)),
+            Verdict::Allowed
+        );
+    }
+
+    #[test]
+    fn reset_clears_counters_without_touching_the_limits() {
+        let mut set = LimitSet::default();
+        set.rpm = Some(1);
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+        tracker.acquire(P, "acct-a", now);
+        tracker.acquire(P, "acct-b", now);
+        assert!(matches!(
+            tracker.check(P, "acct-a", now),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+
+        assert_eq!(tracker.reset(Some(P), Some("acct-a")), 1);
+        assert_eq!(tracker.check(P, "acct-a", now), Verdict::Allowed);
+        // The sibling account keeps its budget; only the named key was cleared.
+        assert!(matches!(
+            tracker.check(P, "acct-b", now),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+        // Two keys are live at this point: the earlier `check` calls re-created
+        // acct-a's entry. `reset` reports the entries it dropped, not the
+        // accounts that ever held usage.
+        assert_eq!(tracker.reset(None, None), 2);
+        assert_eq!(tracker.check(P, "acct-b", now), Verdict::Allowed);
+        // The configuration is untouched by a reset.
+        assert_eq!(tracker.limits().provider_defaults[P].rpm, Some(1));
+    }
+
     #[test]
     fn monthly_counter_is_a_utc_calendar_month() {
         let mut set = LimitSet::default();
@@ -1101,7 +1244,10 @@ mod tests {
     fn monthly_counter_can_anchor_on_a_day_of_month() {
         let mut set = LimitSet::default();
         set.rp_month = Some(1);
-        set.windows.rp_month = WindowMode::Fixed { anchor_minute: 15 };
+        set.windows.rp_month = WindowMode::Fixed {
+            anchor_minute: 15,
+            anchor_weekday: None,
+        };
         let tracker = tracker_for(set);
         tracker.acquire(P, "acct", ts(2026, 1, 20, 12, 0, 0));
 
@@ -1248,7 +1394,10 @@ mod tests {
         let mut account = LimitSet::default();
         account.tpm = Some(90_000);
         account.rpw = Some(3);
-        account.windows.rpw = WindowMode::Fixed { anchor_minute: 540 };
+        account.windows.rpw = WindowMode::Fixed {
+            anchor_minute: 540,
+            anchor_weekday: Some(1),
+        };
         limits.accounts.insert("conn-1".to_string(), account);
 
         limits.save(dir.path()).unwrap();
@@ -1258,7 +1407,10 @@ mod tests {
         assert_eq!(back.accounts["conn-1"].rpw, Some(3));
         assert_eq!(
             back.accounts["conn-1"].windows.rpw,
-            WindowMode::Fixed { anchor_minute: 540 }
+            WindowMode::Fixed {
+                anchor_minute: 540,
+                anchor_weekday: Some(1)
+            }
         );
         assert_eq!(back.queue_wait_ms, 5_000);
 
@@ -1284,7 +1436,7 @@ mod tests {
         let limits: QuotaLimits = serde_json::from_str(json).unwrap();
         let set = &limits.provider_defaults["p"];
         assert_eq!(set.rpm, Some(60));
-        assert_eq!(set.windows.rpm, WindowMode::Fixed { anchor_minute: 540 });
+        assert_eq!(set.windows.rpm, WindowMode::Fixed { anchor_minute: 540, anchor_weekday: None });
         assert_eq!(limits.queue_wait_ms, 250);
     }
 

@@ -9,6 +9,7 @@ pub mod providers_admin;
 pub mod proxies_admin;
 pub mod combos_admin;
 pub mod discovery_admin;
+pub mod quota_admin;
 pub mod security;
 pub mod chat;
 pub mod dashboard;
@@ -151,6 +152,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // chain; the module owns its own `Router` so the routes sit next to
         // the handlers that enforce `require_management`.
         .merge(proxies_admin::router())
+        // quota emulator control plane (limits document, live usage, counter
+        // reset); own `Router` for the same `require_management` reason.
+        .merge(quota_admin::router())
         .fallback(misc::not_found)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::Extension(body::MaxBodyBytes(max_body_bytes)))

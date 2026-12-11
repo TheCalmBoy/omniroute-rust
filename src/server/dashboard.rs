@@ -79,6 +79,7 @@ const DASHBOARD_SECTIONS: &[&str] = &[
     "models",
     "combos",
     "quota",
+    "limits",
     "costs",
     "context",
     "compression",

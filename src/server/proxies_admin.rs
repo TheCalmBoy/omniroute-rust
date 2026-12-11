@@ -727,7 +727,7 @@ fn now_ms() -> u64 {
 /// every handler is behind [`crate::server::auth::require_management`] exactly
 /// like `/v1/providers`.
 pub fn router() -> axum::Router<Arc<crate::server::AppState>> {
-    use axum::routing::{get, patch, post, put};
+    use axum::routing::{get, patch, post};
     axum::Router::new()
         .route("/v1/proxies", get(proxies_list).post(proxies_create))
         .route(
