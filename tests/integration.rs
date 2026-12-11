@@ -2861,7 +2861,13 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     }
     assert!(presets["templates"].as_array().unwrap().iter().any(|t| t["id"] == "auto/best-coding" && t["prompt"].is_string()),
             "best-coding carries its prompt hint");
-    assert!(presets["presets"][0]["primary"].is_string(), "kimi preset described");
+    // No sponsored preset rides along any more: the endpoint advertises the
+    // auto-router templates only (the Kimi Coding preset and its banner were
+    // removed deliberately, so its absence is the contract now).
+    assert!(
+        presets.get("presets").is_none(),
+        "no sponsored preset is advertised: {presets}"
+    );
 
     let r = client.get(format!("{gw}/v1/provider-quotas")).send().await.unwrap();
     assert_eq!(r.status(), 401, "quotas unauthenticated");
