@@ -848,7 +848,7 @@
   "alias": "cheaperinference",
   "icon": "savings",
   "color": "#31f889",
-  "website": "https://cheaperinference.com/?utm_source=omniroute",
+  "website": "https://cheaperinference.com/",
   "category": "apikey",
   "serviceKinds": [
    "llm"
@@ -2756,7 +2756,7 @@
   "alias": "moonshot",
   "icon": "rocket_launch",
   "color": "#1E40AF",
-  "website": "https://platform.kimi.ai?aff=omniroute",
+  "website": "https://platform.kimi.ai",
   "category": "apikey",
   "serviceKinds": [
    "llm"
@@ -2772,7 +2772,7 @@
   "alias": "kimi",
   "icon": "psychology",
   "color": "#1E3A8A",
-  "website": "https://platform.kimi.ai?aff=omniroute",
+  "website": "https://platform.kimi.ai",
   "category": "apikey",
   "serviceKinds": [
    "llm"
@@ -2788,7 +2788,7 @@
   "alias": "kmca",
   "icon": "psychology",
   "color": "#1E40AF",
-  "website": "https://www.kimi.com/code?aff=omniroute",
+  "website": "https://www.kimi.com/code",
   "category": "apikey",
   "serviceKinds": [
    "llm"
@@ -2805,7 +2805,7 @@
   "alias": "kmc",
   "icon": "psychology",
   "color": "#1E40AF",
-  "website": "https://www.kimi.com/code?aff=omniroute",
+  "website": "https://www.kimi.com/code",
   "category": "oauth",
   "serviceKinds": [
    "llm"

@@ -1606,8 +1606,8 @@ pub async fn combos_delete(
     }
 }
 
-/// `GET /v1/combo-presets` — the auto-router catalogue plus the Kimi Coding preset
-/// (parity: the Combos page's 自动路由目录 and preset banner).
+/// `GET /v1/combo-presets` — the auto-router catalogue
+/// (parity: the Combos page's 自动路由目录).
 pub async fn combo_presets(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1675,20 +1675,11 @@ pub async fn combo_presets(
             })
         })
         .collect();
-    let kimi_ready = connected.iter().any(|c| c.contains("kimi"));
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({
             "templates": templates,
             "total": templates.len(),
-            "presets": [{
-                "id": "kimi-coding",
-                "name": "Kimi Coding preset",
-                "primary": "kimi/moonshot-v1-8k",
-                "fallbacks": ["kimi-coding", "kimi-web"],
-                "ready": kimi_ready,
-                "description": "Kimi K3 as the primary model (Moonshot API), falling back to your Kimi Code connections (kimi-coding, kimi-web) once configured.",
-            }],
         })),
     )
         .into_response()

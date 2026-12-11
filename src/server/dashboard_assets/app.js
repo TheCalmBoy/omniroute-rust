@@ -2150,7 +2150,7 @@ PAGES.providers = {
    },
 };
 
-// ── Combos (parity: /dashboard/combos — list, auto catalog, Kimi preset,
+// ── Combos (parity: /dashboard/combos — list, auto catalog,
 // usage guide, builder wizard, test dry-run and a control-center detail view).
 // All copy comes from the combos/comboControl namespaces of the original
 // message packs. Capabilities the Rust gateway does not persist (per-target
@@ -2172,8 +2172,6 @@ PAGES.combos = {
         <button class="grad-btn" id="cb-new">+ ${esc(kw('createCombo', 'Create Combo'))}</button>
       </div>
     </div>
-
-    <div class="preset-banner" id="cb-preset" style="display:none"></div>
 
     <div class="section-card">
       <button class="disclosure" id="cb-auto-toggle">
@@ -2287,7 +2285,7 @@ PAGES.combos = {
     const seen = () => localStorage.getItem('omniroute_combo_guide') === 'hidden';
 
     const load = async () => {
-      const [c, presets, health, cat, models, managed] = await Promise.all([
+      const [c, presetData, health, cat, models, managed] = await Promise.all([
         api('/v1/combos/managed').catch(() => ({ combos: [] })),
         api('/v1/combo-presets').catch(() => null),
         api('/v1/combo-health').catch(() => null),
@@ -2359,33 +2357,8 @@ PAGES.combos = {
         ...catalogModels,
         ...managedModels,
       ])];
-      drawPresets(presets);
-      drawAuto(presets);
+      drawAuto(presetData);
       draw();
-    };
-
-    // ── Kimi preset banner (parity: KimiComboPresetCard) ──
-    const drawPresets = (presets) => {
-      const box = $('cb-preset');
-      if (!presets || !(presets.presets || []).length) { box.style.display = 'none'; return; }
-      const p = presets.presets[0];
-      const already = combos.some((c) => c.name === 'kimi-coding');
-      box.style.display = 'flex';
-      box.innerHTML = `
-        <span class="material-symbols-outlined" style="color:#f472b6">bolt</span>
-        <div><b>${esc(kw('kimiPresetTitle', 'Kimi Coding preset'))}</b>
-          <div class="muted small">${esc(kw('kimiPresetDescription', 'Kimi K3 as the primary model (Moonshot API), with automatic fallback to your Kimi Code connections.'))}</div>
-          <div class="muted small">${esc(p.primary)} → ${esc((p.fallbacks || []).join(', '))} ${p.ready ? '' : `· <span class="s-err">${esc(kw('kimiConnectFirst', 'connect a Kimi account first'))}</span>`}</div>
-        </div>
-        <button class="grad-btn" id="cb-add-preset" ${already || p.ready ? '' : 'disabled'}>${already ? '✓' : '+ ' + esc(kw('kimiPresetCta', 'Add preset'))}</button>`;
-      if (!already) $('cb-add-preset').addEventListener('click', async () => {
-        await api('/v1/combos/managed', {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ name: 'kimi-coding', strategy: 'priority', providers: [p.primary, ...(p.fallbacks || [])], models: ['kimi-coding'], enabled: true }),
-        });
-        toast(kw('comboCreated', 'Combo created successfully'));
-        load();
-      });
     };
 
     // ── auto-routing catalog (parity: AutoComboCatalog) ──
@@ -2717,16 +2690,28 @@ PAGES.combos = {
       const stepRow = (entry, i) => {
         const meta = st.meta[i] || freshMeta();
         return `
-        <div class="endpoint-row" style="flex-wrap:wrap">
-          <b>${i + 1}</b>
-          <code style="flex:1;min-width:0">${esc(entry)}</code>
-          <input type="number" class="step-weight" data-i="${i}" min="0" max="100" step="0.5" value="${Number(meta.weight) || 0}" title="${esc(kw('stepWeightTitle', 'Weight for the weighted strategy (0 = unset)'))}" style="width:66px">
-          <input type="text" class="step-label" data-i="${i}" value="${esc(meta.label || '')}" placeholder="${esc(kw('stepLabelPlaceholder', 'label'))}" title="${esc(kw('stepLabelTitle', 'Shown on the combo row instead of the raw target'))}" style="width:96px">
-          <label class="muted small" title="${esc(kw('stepHiddenTitle', 'Keep this member out of /v1/models; the chain still reaches it'))}"><input type="checkbox" class="step-hidden" data-i="${i}" ${meta.hidden ? 'checked' : ''}> ${esc(kw('stepHidden', 'hidden'))}</label>
-          <label class="muted small" title="${esc(kw('stepQuotaTitle', 'Only try this member after a sibling runs out of quota'))}"><input type="checkbox" class="step-quota" data-i="${i}" ${meta.quota ? 'checked' : ''}> ${esc(kw('stepQuota', 'quota-only'))}</label>
-          <button class="icon-btn" data-mv="up" data-i="${i}" title="${esc(kw('moveUp', 'Move up'))}" ${i === 0 ? 'disabled' : ''}><span class="material-symbols-outlined" style="font-size:14px">arrow_upward</span></button>
-          <button class="icon-btn" data-mv="down" data-i="${i}" title="${esc(kw('moveDown', 'Move down'))}" ${i === st.providers.length - 1 ? 'disabled' : ''}><span class="material-symbols-outlined" style="font-size:14px">arrow_downward</span></button>
-          <button class="icon-btn danger" data-mv="del" data-i="${i}" title="${esc(kw('removeModel', 'Remove'))}"><span class="material-symbols-outlined" style="font-size:14px">close</span></button>
+        <div class="combo-step-card">
+          <div class="combo-step-head">
+            <span class="combo-step-num">${i + 1}</span>
+            <code class="combo-step-target" title="${esc(entry)}">${esc(entry)}</code>
+          </div>
+          <div class="combo-step-fields">
+            <label class="combo-step-field">
+              <span>${esc(kw('stepWeight', 'Weight'))}</span>
+              <input type="number" class="step-weight" data-i="${i}" min="0" max="100" step="0.5" value="${Number(meta.weight) || 0}" title="${esc(kw('stepWeightTitle', 'Weight for the weighted strategy (0 = unset)'))}">
+            </label>
+            <label class="combo-step-field">
+              <span>${esc(kw('stepLabel', 'Label'))}</span>
+              <input type="text" class="step-label" data-i="${i}" value="${esc(meta.label || '')}" placeholder="${esc(kw('stepLabelPlaceholder', 'label'))}" title="${esc(kw('stepLabelTitle', 'Shown on the combo row instead of the raw target'))}">
+            </label>
+            <label class="combo-step-check" title="${esc(kw('stepHiddenTitle', 'Keep this member out of /v1/models; the chain still reaches it'))}"><input type="checkbox" class="step-hidden" data-i="${i}" ${meta.hidden ? 'checked' : ''}> ${esc(kw('stepHidden', 'hidden'))}</label>
+            <label class="combo-step-check" title="${esc(kw('stepQuotaTitle', 'Only try this member after a sibling runs out of quota'))}"><input type="checkbox" class="step-quota" data-i="${i}" ${meta.quota ? 'checked' : ''}> ${esc(kw('stepQuota', 'quota-only'))}</label>
+            <div class="combo-step-actions">
+              <button class="icon-btn" data-mv="up" data-i="${i}" title="${esc(kw('moveUp', 'Move up'))}" ${i === 0 ? 'disabled' : ''}><span class="material-symbols-outlined" style="font-size:14px">arrow_upward</span></button>
+              <button class="icon-btn" data-mv="down" data-i="${i}" title="${esc(kw('moveDown', 'Move down'))}" ${i === st.providers.length - 1 ? 'disabled' : ''}><span class="material-symbols-outlined" style="font-size:14px">arrow_downward</span></button>
+              <button class="icon-btn danger" data-mv="del" data-i="${i}" title="${esc(kw('removeModel', 'Remove'))}"><span class="material-symbols-outlined" style="font-size:14px">close</span></button>
+            </div>
+          </div>
         </div>`;
       };
       // Redraws only the #cb-steps sequence box, preserving the global-search
@@ -2759,6 +2744,7 @@ PAGES.combos = {
             </div>
             <div id="cb-step-mode"></div>
             <div style="margin-top:10px"><b class="muted small">${esc(kw('models', 'Models'))} · ${esc(kw('reviewSequence', 'Model Sequence'))}</b></div>
+            <div class="combo-step-hint muted small">${esc(kw('stepFieldsHint', 'Weight — share in weighted routing (0 = unset). Label — shown instead of the raw target. Hidden — keeps the step out of /v1/models. Quota-only — tried only after a sibling runs out of quota.'))}</div>
             <div id="cb-steps"></div>`;
           renderSteps();
           body.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => {
