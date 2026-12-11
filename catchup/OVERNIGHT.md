@@ -1,7 +1,16 @@
 # Overnight — OmniRoute Rust catch-up
 
-Updated 2026-12-10 22:42Z (tick 75, cron orchestrator). Branch `catchup/main`, HEAD `348f86f`, nothing
+Updated 2026-12-10 23:51Z (tick 77, cron orchestrator). Branch `catchup/main`, HEAD `a70c0be`, nothing
 pushed (DECISION 2: HOLD). Ten kanban cards: all `done`. No agent is live and none can be dispatched.
+
+Tick 77 landed one source commit: `a70c0be`, rustfmt-only. Every earlier tick had skipped `rustfmt
+--check`, so this was the first formatting audit of the 15 unpushed commits. It is not a CI gate — the
+baseline `@{u}` is itself unformatted (`tests/integration.rs` 230 diffs, `compression/mod.rs` 17,
+`chat_core.rs` 3) — but one of my lines was the one deviation above baseline: the post-translation
+`crate::compression::apply` call at `chat_core.rs:2938`, hand-wrapped across four lines. Collapsed to
+rustfmt's two-line form; `chat_core.rs` is back to the baseline's 3 pre-existing diffs, and
+`tests/integration.rs` stayed 230→230 and `mod.rs` 17→17, so no other added line needs touching.
+`git diff --check` clean. Still idles: no `or-agent.sock`, so no agent can start.
 
 Tick 75 changed no source and closed nothing new — it re-derived the tick-72 "all ten done" claim from
 the artefacts instead of the card states, by grepping each spec-only report's proposed identifiers
