@@ -1004,3 +1004,45 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
 .usage-bar i { display: block; height: 100%; background: var(--ok); }
 .usage-bar.is-warn i { background: var(--warn); }
 .usage-bar.is-crit i { background: var(--err); }
+
+/* ── Limits page: provider defaults + per-account overrides ──────────────
+   Twelve numeric budgets per row, each with its own rolling|fixed switch, so
+   the row is a grid of cells rather than a 12-column table (a table would push
+   the fixed-mode start time into a second, unlabelled header). */
+.lm-row {
+  background: var(--color-card); border: 1px solid var(--color-border);
+  border-radius: var(--radius); padding: 12px 14px; margin-bottom: 12px;
+}
+.lm-row-head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.lm-row-head .row-actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+.lm-grid {
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px 10px; margin-top: 11px;
+}
+@media (max-width: 1250px) { .lm-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (max-width: 860px) { .lm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.lm-cell {
+  background: var(--color-bg-alt); border: 1px solid var(--color-border);
+  border-radius: var(--radius-control); padding: 7px 8px;
+}
+.lm-cell.is-fixed { border-color: var(--color-primary); }
+.lm-cell-head { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
+.lm-k { font-size: 10.5px; letter-spacing: .04em; font-weight: 600; color: var(--color-text-muted); }
+.lm-mode {
+  margin-left: auto; font: inherit; font-size: 10px; line-height: 1;
+  padding: 3px 7px; border-radius: 999px; cursor: pointer;
+  background: var(--color-surface); border: 1px solid var(--color-border); color: var(--color-text-muted);
+}
+.lm-mode:hover { color: var(--color-text-main); }
+.lm-mode[data-mode="fixed"] { background: var(--color-primary); border-color: var(--color-primary); color: var(--color-primary-ink); }
+/* `input[type="number"] { width: 280px }` is one specificity step above a bare
+   class, so these selectors carry the element name too. */
+.lm-cell input.lm-num { width: 100%; padding: 5px 7px; font-size: 12.5px; }
+.lm-fixed { display: flex; gap: 5px; margin-top: 5px; flex-wrap: wrap; }
+.lm-cell input.lm-time,
+.lm-cell input.lm-day,
+.lm-cell select.lm-wd { width: 100%; padding: 4px 6px; font-size: 11.5px; }
+.lm-edit-row > td { background: var(--color-bg-alt); padding: 12px 14px; }
+.lm-edit-head { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+.lm-edit-head .row-actions { margin-left: auto; display: flex; gap: 8px; }
+.lm-table td:first-child, .lm-table th:first-child { padding-left: 4px; }
