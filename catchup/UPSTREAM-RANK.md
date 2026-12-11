@@ -332,3 +332,22 @@ route table alone. Costs are the soft number: ±50% on the behavioural modules (
 **dirty** — a live session is editing `src/router/mod.rs`, `src/server/dashboard.rs` and
 the dashboard assets — so anchors in those two files can shift; re-grep the symbol name
 before trusting a line number there.
+
+
+---
+
+## 8. Landed since this census was authored (`669bbf6` -> `3aaadcf`)
+
+Two rows of the ranking above were closed the same session this document was
+written, so re-read them before planning work:
+
+| Row | What landed | Commit | Evidence |
+|---|---|---|---|
+| 1 — limits emulation | `src/router/quota.rs` (1232 lines): ten contracted limits + RPD/TPD, each rolling or fixed-with-anchor, provider defaults with per-account overrides, bounded bucket counters, in-flight cap when RPS/TPS is set, RAII `Permit` settled with measured tokens | `8639bf8` | 14 module tests; 32 under the whole `quota` filter |
+| 1 — enforcement | `admit_account()` in `src/core/chat_core.rs`: atomic `try_acquire` before dispatch, sibling walk on `Exhausted`, bounded queue slices when every sibling is `Busy`, 429 with the earliest reset and the budget named | `3aaadcf` | 7 dispatch tests (`quota_dispatch_tests`) |
+| 3 — proxies | `src/server/proxies_admin.rs`: JSON store (atomic, 0600), http/socks5/cf-relay kinds, masked reads, per-provider assignment, global upstream chain, `/v1/proxies` CRUD + test + `/v1/proxies/upstream` behind `require_management`; `Egress::resolve` applies account > provider > upstream and fails closed | `3aaadcf` | full suite: lib 629/629, integration 47/47; CI run 48772177599 green |
+
+Still open from the top of the ranking: quota pools/plans/preview (row 2),
+client presets (row 4, blocked on a missing `cursor` provider id), and the
+decision router (row 5). Proxies now has a backend but **no dashboard page** —
+that is the `proxy-ui` card, not a gap in this list.
