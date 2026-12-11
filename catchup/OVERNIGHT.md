@@ -1,14 +1,20 @@
 # Overnight — OmniRoute Rust catch-up
 
-Updated 2026-12-11 00:31Z (tick 82, cron orchestrator). Branch `catchup/main`, HEAD `ce1a659`,
-20 unpushed commits, nothing pushed (DECISION 2: HOLD). Ten kanban cards: all `done` — re-read from
-the sqlite DB this tick, not from memory. No agent is live and none can be dispatched: no `or3-*`
-pod, no `/run/user/1000/or-agent.sock`, no socat bridge.
+Updated 2026-12-11 01:11Z (tick 84, cron orchestrator). Branch `catchup/main`, HEAD `84c7682`,
+23 unpushed commits, nothing pushed (DECISION 2: HOLD). Board: the ten mapped cards are all `done`,
+and there are 0 running / 0 blocked / 0 review rows. No agent is live and none can be launched: every
+`or3-*` pod exited 4 days ago, `/run/user/1000/or-agent.sock` is absent, no socat.
 
-Tick 82 added no source. Board green 10/10 (direct DB query), queue `out/` newest artifact still
-2026-12-07 06:24, tree clean, 19 commits ahead before its docs commit. Status: complete and locally
-committed; the only open item is still the push-vs-halt decision, plus the duplicate cron writer
-(`a244e7bb6802` vs `1719f2ec44e2`) both editing this worktree — pause one.
+**New this tick:** the second cron writer (`a244e7bb6802`) queued a fresh wave at 04:22–04:27 local —
+4 `ready` cards (`t_6bddd0a1` quota-core, `t_32d2d68e` ui-cleanup, `t_fb57ae8f` proxy-core,
+`t_33264dfd` upstream-rank), each with a `todo` child (quota-enforce, quota-ui, proxy-ui,
+upstream-next). Every body is a "GOAL (50 turns)" brief, so these are goal-mode agent jobs, not
+one-tick edits. None is dispatchable yet: `run-task.sh` needs `$SOCK=/run/user/1000/or-agent.sock`
+and that socket does not exist, so the wave is blocked on the pi bridge, not on spec gaps.
+
+Tick 84 added no source. Queue `out/` newest artifact is still 2026-12-07 06:22, tree clean, 23 ahead.
+Open items: push-vs-halt (HOLD), the duplicate cron writer (`a244e7bb6802` vs `1719f2ec44e2`, both
+editing this worktree — pause one), and the missing agent bridge.
 
 Tick 77 landed one source commit: `a70c0be`, rustfmt-only. Every earlier tick had skipped `rustfmt
 --check`, so this was the first formatting audit of the 15 unpushed commits. It is not a CI gate — the
