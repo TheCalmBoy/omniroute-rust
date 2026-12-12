@@ -1,0 +1,208 @@
+/* Option B screens a — owner: agent a.
+   Dashboard (stat tiles + traffic panel + recent requests) and the providers
+   list (dense table, row sparkline, right-hand drawer).
+   Tokens only: every colour comes from tokens.css / theme.css. */
+
+/* The preview server does not ship the icon font the binary embeds, so a
+   ligature icon paints its own name as a word ("filter_alt"). Hide it wherever
+   a label already says what the control does; the screens below draw their own
+   16 px SVGs (<Ico>) where the icon is load-bearing. */
+.snav .material-symbols-outlined,.btn>.material-symbols-outlined,
+.search>.material-symbols-outlined,.empty>.material-symbols-outlined{display:none}
+.ico{display:block;flex:0 0 auto}
+.btn .ico{width:14px;height:14px}
+.search{position:relative}
+.search::before{content:"";flex:0 0 auto;width:13px;height:13px;opacity:.7;
+  background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2398a1ab' stroke-width='1.6' stroke-linecap='round'%3E%3Ccircle cx='6.9' cy='6.9' r='4.1'/%3E%3Cpath d='M10.1 10.1 14 14'/%3E%3C/svg%3E") center/13px no-repeat}
+
+/* ── header controls ─────────────────────────────────────────────────────── */
+.phead{flex-wrap:wrap}
+.phead .acts{flex-wrap:wrap;justify-content:flex-end}
+.st-sw .seg{background:transparent;border-style:dashed;opacity:.9}
+.st-sw .seg button{font-size:9.5px;letter-spacing:.06em;text-transform:uppercase;padding:2px 7px}
+.st-sw:hover .seg{opacity:1}
+
+/* ── stat tiles ──────────────────────────────────────────────────────────── */
+.tiles{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
+.tile{padding:8px 10px 7px;display:flex;flex-direction:column;gap:1px;min-width:0;
+  overflow:hidden;position:relative}
+.tile .k{font-size:9.5px;letter-spacing:.07em}
+.tile .v{font-size:22px;line-height:1.15;margin-top:2px;letter-spacing:-.02em}
+.tile .d{font-size:10.5px;line-height:1.3;margin-top:0;display:flex;align-items:center;gap:3px;
+  font-variant-numeric:tabular-nums}
+.tile .d .ar{font-size:7px;line-height:1;transform:translateY(-.5px)}
+.tile .d.good{color:var(--ok)}
+.tile .d.bad{color:color-mix(in srgb,var(--danger) 62%,var(--ink))}
+.tsp{display:block;height:20px;margin:7px -4px 0}
+.tv-skel{height:22px;width:68%;margin:6px 0 0}
+.sp-skel{height:20px;margin-top:8px}
+
+/* ── chart ───────────────────────────────────────────────────────────────── */
+.chart{display:grid;grid-template-columns:44px minmax(0,1fr);grid-template-rows:176px auto;
+  padding-top:2px}
+.chart .cy{grid-column:1;grid-row:1;display:flex;flex-direction:column;
+  justify-content:space-between;align-items:flex-end;padding-right:8px;
+  font-size:9.5px;line-height:1;color:var(--ink-dim);font-variant-numeric:tabular-nums}
+.chart .cplot{grid-column:2;grid-row:1;min-width:0;position:relative}
+.chart .csvg{display:block;width:100%;height:176px;overflow:visible}
+.chart .cx{grid-column:2;grid-row:2;display:flex;justify-content:space-between;
+  padding-top:6px;font-size:9.5px;color:var(--ink-dim);font-variant-numeric:tabular-nums}
+.gl{stroke:var(--line);stroke-dasharray:2 3}
+.cline{fill:none;stroke:var(--sc);stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round}
+.carea{fill:var(--sc);stroke:none;opacity:.10}
+
+.s-acc{--sc:var(--accent)}
+.s-err{--sc:var(--danger)}
+.s-warn{--sc:var(--warn)}
+.s-mut{--sc:var(--ink-dim)}
+
+.legend{display:flex;gap:12px;align-items:center}
+.legend span{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;color:var(--ink-muted)}
+.legend .lg{width:9px;height:2px;border-radius:2px;background:var(--sc);display:block}
+
+/* sparkline */
+.spark{display:block;width:100%;height:100%;overflow:visible}
+.spark-l{fill:none;stroke:var(--sc);stroke-width:1.25;stroke-linejoin:round;stroke-linecap:round}
+.spark-a{fill:var(--sc);stroke:none;opacity:.13}
+
+/* ── top providers mini table ────────────────────────────────────────────── */
+.mini .card-b{padding:0}
+.mini .tbl{min-width:0}
+.mini .tbl td{padding:0 10px;height:32px}
+.mini .tbl th{padding:4px 10px;font-size:10px}
+.mini .tbl td:first-child{max-width:0;width:46%}
+.tp-nm{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.bar{display:block;width:100%;height:4px;border-radius:99px;background:var(--line-soft);
+  overflow:hidden;min-width:36px}
+.bar i{display:block;height:100%;background:var(--accent);border-radius:99px}
+.bar.sm{height:3px;min-width:26px;width:26px;flex:0 0 auto}
+.bar.sm i{background:var(--ink-dim)}
+.bar.sm.warn i{background:var(--warn)}
+.bar.sm.err i{background:var(--danger)}
+
+/* ── tables scroll inside their card, never the page ─────────────────────── */
+.tbl-wrap{overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch}
+.tbl-wrap .tbl{min-width:760px}
+.tbl-wrap.wide .tbl{min-width:980px}
+.nowrap{white-space:nowrap}
+.pad{padding:12px}
+.lat{display:inline-flex;align-items:center;gap:6px;justify-content:flex-end;width:100%}
+.lat .num{font-size:12px}
+
+/* ── toolbar bits ────────────────────────────────────────────────────────── */
+.pop-anchor{position:relative;display:inline-flex}
+.pop-anchor .popover{left:0;top:100%;margin-top:4px}
+.pop-t{font-size:9.5px;letter-spacing:.07em;text-transform:uppercase;color:var(--ink-dim);
+  margin:-2px 0 4px}
+.popover label.off{opacity:.45;cursor:not-allowed}
+.popover label:has(input:checked){color:var(--ink)}
+
+.live{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;
+  border-radius:999px;border:1px solid var(--line);background:var(--bg-alt);
+  color:var(--ink-muted);font-size:11px;cursor:pointer;
+  transition:background var(--t-fast),color var(--t-fast),border-color var(--t-fast)}
+.live:hover{color:var(--ink);border-color:rgba(255,255,255,.16)}
+.live .lp{width:6px;height:6px;border-radius:99px;background:var(--ink-dim)}
+.live.on{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 32%,transparent)}
+.live.on .lp{background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft);
+  animation:lpulse 2.2s ease-out infinite}
+@keyframes lpulse{0%,100%{box-shadow:0 0 0 2px var(--ok-soft)}50%{box-shadow:0 0 0 4px var(--ok-soft)}}
+.dense-sw .seg button{font-size:10.5px;padding:2px 8px;font-variant-numeric:tabular-nums}
+
+/* ── providers table ─────────────────────────────────────────────────────── */
+.ptbl .c-nm{width:236px;max-width:236px}
+.ptbl .c-kind{width:92px}
+.ptbl .c-mod{width:66px}
+.ptbl .c-req{width:86px}
+.ptbl .c-err{width:70px}
+.ptbl .c-p95{width:68px}
+.ptbl .c-spk{width:78px}
+.ptbl .c-act{width:72px}
+.ptbl .c-last{max-width:220px}
+.ptbl .nm{display:flex;align-items:center;gap:7px;min-width:0}
+.ptbl .fam{font-size:10px;flex:0 0 auto;opacity:.85}
+.ptbl .lnk{background:none;border:0;padding:0;margin:0;font:inherit;font-weight:550;
+  color:var(--ink);cursor:pointer;text-align:left;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;min-width:0}
+.ptbl .lnk:hover{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
+.ptbl .lnk:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:3px}
+.prow{cursor:pointer}
+.ptbl.cozy td{height:40px}
+.ptbl td{font-variant-numeric:tabular-nums}
+.ptbl .rsp{display:inline-block;width:60px;height:16px}
+.sd{width:7px;height:7px;border-radius:99px;flex:0 0 auto;background:var(--ink-dim)}
+.sd.ok{background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
+.sd.warn{background:var(--warn);box-shadow:0 0 0 3px var(--warn-soft)}
+.sd.off{background:var(--ink-dim);opacity:.45;box-shadow:none}
+.errtxt{display:inline-block;max-width:100%;font-size:11.5px;
+  color:color-mix(in srgb,var(--danger) 55%,var(--ink));
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
+.bad-num{color:color-mix(in srgb,var(--danger) 55%,var(--ink))}
+.ptbl .row-acts{opacity:.35}
+.ptbl .prow:hover .row-acts,.ptbl .prow:focus-within .row-acts{opacity:1}
+.legrow{display:flex;align-items:center;gap:14px;font-size:11px;color:var(--ink-muted)}
+.legrow span{display:inline-flex;align-items:center;gap:6px}
+.legrow .sd{width:6px;height:6px;box-shadow:none}
+.legrow .sd.ok{background:var(--ok)}
+.legrow .sd.warn{background:var(--warn)}
+.legrow .sd.off{background:var(--ink-dim);opacity:.5}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
+  clip:rect(0 0 0 0);white-space:nowrap;border:0}
+
+/* ── right-hand drawer ───────────────────────────────────────────────────── */
+.dscrim{place-items:stretch;justify-items:end;padding:0}
+.dpanel{width:min(392px,100vw);height:100%;background:var(--surface);
+  border-left:1px solid var(--line);display:flex;flex-direction:column;
+  box-shadow:-28px 0 70px rgba(0,0,0,.5);animation:dpin var(--t-base) both;outline:none}
+@keyframes dpin{from{transform:translateX(28px);opacity:.5}to{transform:none;opacity:1}}
+.d-h{display:flex;align-items:center;gap:7px;padding:10px 12px;
+  border-bottom:1px solid var(--line);min-height:44px}
+.d-h h2{margin:0;font-size:14px;font-weight:650;letter-spacing:-.01em;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.d-b{padding:12px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;flex:1;min-height:0}
+.d-f{padding:8px 12px;border-top:1px solid var(--line);display:flex;gap:8px;justify-content:flex-end}
+.d-sec{display:flex;align-items:center;gap:8px}
+.kv{display:grid;grid-template-columns:84px minmax(0,1fr);margin:0;gap:0;
+  border-top:1px solid var(--line-soft)}
+.kv dt{margin:0;padding:7px 0;border-bottom:1px solid var(--line-soft);font-size:9.5px;
+  letter-spacing:.07em;text-transform:uppercase;color:var(--ink-dim)}
+.kv dd{margin:0;padding:7px 0;border-bottom:1px solid var(--line-soft);font-size:12px;
+  min-width:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.d-tbl .tbl th{position:static;font-size:10px;padding:4px 8px}
+.d-tbl .tbl td{height:30px;padding:0 8px;font-size:11.5px}
+.d-tbl{border:1px solid var(--line-soft);border-radius:var(--r-1);overflow:hidden}
+
+/* ── responsive ──────────────────────────────────────────────────────────── */
+@media (max-width:1180px){
+  .tiles{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media (max-width:980px){
+  .panels{grid-template-columns:minmax(0,1fr)}
+  .ptbl .c-kind,.ptbl .c-mod{display:none}
+}
+@media (max-width:680px){
+  .tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .tile .v{font-size:20px}
+  .phead .acts{width:100%;justify-content:flex-start}
+  .st-sw .seg button{padding:2px 6px}
+  .dense-sw{display:none}
+  .chart{grid-template-columns:34px minmax(0,1fr);grid-template-rows:150px auto}
+  .chart .csvg{height:150px}
+  /* the shared sheet hides search below 560px; the dense list needs it */
+  .card .toolbar{overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+  .card .toolbar::-webkit-scrollbar{display:none}
+  .card .toolbar .search{display:flex;flex:0 0 138px;min-width:138px}
+  .card .toolbar .search input{min-width:0}
+  .pop-anchor .btn .lbl{display:none}
+  .pop-anchor .btn{padding:0 6px}
+  .mini .tbl td:first-child{width:42%}
+  .mini .tbl td,.mini .tbl th{padding:0 8px}
+  .dpanel{width:100vw;border-left:0}
+  .kv{grid-template-columns:76px minmax(0,1fr)}
+}
+@media (max-width:420px){
+  .legend{gap:8px}
+  .legend span{font-size:9.5px}
+  .tile{padding:7px 8px 6px}
+  .tile .v{font-size:19px}
+}
