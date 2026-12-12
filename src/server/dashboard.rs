@@ -22,6 +22,7 @@ const UI_CSS: &str = include_str!("dashboard_assets/ui/ui.css");
 const UI_KIT_JS: &str = include_str!("dashboard_assets/ui/kit.js");
 const UI_BOOT_JS: &str = include_str!("dashboard_assets/ui/boot.js");
 const PAGE_PROVIDERS_JS: &str = include_str!("dashboard_assets/pages/providers.js");
+const PAGE_PROXIES_JS: &str = include_str!("dashboard_assets/pages/proxies.js");
 const PAGE_COMBOS_JS: &str = include_str!("dashboard_assets/pages/combos.js");
 const PAGE_KEYS_JS: &str = include_str!("dashboard_assets/pages/keys.js");
 const PAGE_OBSERVABILITY_JS: &str = include_str!("dashboard_assets/pages/observability.js");
@@ -99,6 +100,8 @@ const DASHBOARD_SECTIONS: &[&str] = &[
     "endpoints",
     "api-manager",
     "providers",
+    // Proxy pool: /dashboard/proxies renders PAGES.proxies from pages/proxies.js.
+    "proxies",
     "models",
     "combos",
     "quota",
@@ -167,6 +170,7 @@ pub async fn asset(Path(path): Path<String>) -> axum::response::Response {
         "ui/kit.js" => ("application/javascript; charset=utf-8", UI_KIT_JS),
         "ui/boot.js" => ("application/javascript; charset=utf-8", UI_BOOT_JS),
         "pages/providers.js" => ("application/javascript; charset=utf-8", PAGE_PROVIDERS_JS),
+        "pages/proxies.js" => ("application/javascript; charset=utf-8", PAGE_PROXIES_JS),
         "pages/combos.js" => ("application/javascript; charset=utf-8", PAGE_COMBOS_JS),
         "pages/keys.js" => ("application/javascript; charset=utf-8", PAGE_KEYS_JS),
         "pages/observability.js" => ("application/javascript; charset=utf-8", PAGE_OBSERVABILITY_JS),
