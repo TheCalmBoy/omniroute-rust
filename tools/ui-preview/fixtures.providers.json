@@ -740,62 +740,68 @@
  "/v1/provider-quotas": {
   "accounts": [
    {
+    "provider": "openai",
+    "format": "openai",
+    "hasKey": true,
+    "active": true,
+    "windowHits": 940,
+    "concurrent": 3,
+    "cooldownMs": 0,
+    "severity": "critical",
+    "tier": "paid",
+    "authKind": "apikey",
+    "balance": 12.5,
+    "currency": "USD",
+    "cutoff": 1000,
+    "note": "team workspace",
+    "updatedAtMs": 1765580000000
+   },
+   {
     "provider": "anthropic",
     "format": "anthropic",
     "hasKey": true,
     "active": true,
-    "windowHits": 1841,
+    "windowHits": 210,
     "concurrent": 1,
     "cooldownMs": 0,
-    "severity": "healthy",
+    "severity": "warning",
     "tier": "paid",
     "authKind": "apikey",
-    "balance": 42.5,
-    "currency": "USD",
-    "cutoff": null,
-    "note": null,
-    "updatedAtMs": 1797030033103
+    "cutoff": 400,
+    "updatedAtMs": 1765570000000
+   },
+   {
+    "provider": "groq",
+    "format": "openai",
+    "hasKey": true,
+    "active": true,
+    "windowHits": 12,
+    "concurrent": 0,
+    "cooldownMs": 0,
+    "severity": "healthy",
+    "tier": "free",
+    "authKind": "apikey",
+    "updatedAtMs": 1765560000000
    },
    {
     "provider": "openrouter",
     "format": "openai",
     "hasKey": true,
     "active": false,
-    "windowHits": 512,
+    "windowHits": 331,
     "concurrent": 0,
     "cooldownMs": 47000,
-    "severity": "warning",
-    "tier": "free",
-    "authKind": "apikey",
-    "balance": 0.0,
-    "currency": "USD",
-    "cutoff": 25,
-    "note": "free lane throttled",
-    "updatedAtMs": 1797033033103
-   },
-   {
-    "provider": "gemini",
-    "format": "gemini",
-    "hasKey": true,
-    "active": true,
-    "windowHits": 96,
-    "concurrent": 0,
-    "cooldownMs": 0,
-    "severity": "healthy",
-    "tier": "free",
-    "authKind": "apikey",
-    "balance": null,
-    "currency": null,
-    "cutoff": null,
-    "note": null,
-    "updatedAtMs": 1797033513103
+    "severity": "unknown",
+    "tier": "unknown",
+    "authKind": "oauth",
+    "updatedAtMs": 0
    }
   ],
-  "summary": {
-   "total": 3,
-   "critical": 0,
+  "totals": {
+   "total": 4,
+   "critical": 1,
    "warning": 1,
-   "healthy": 2
+   "healthy": 1
   }
  },
  "/v1/providers": [

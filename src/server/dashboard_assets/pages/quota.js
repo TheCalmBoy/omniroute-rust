@@ -1,0 +1,455 @@
+// pages/quota.js — Provider quota (limits) page.
+//
+// Replaces the legacy PAGES.quota renderer in app.js. Same conventions as
+// pages/proxies.js: IIFE, page stylesheet through uiStyle, api() for fetches,
+// esc() for interpolation, one toolbar row, four states (loading / empty /
+// error with retry / populated).
+//
+// Backend (src/server/dashboard.rs):
+//   GET  /v1/provider-quotas              {accounts:[…], totals:{total,critical,warning,healthy}}
+//   POST /v1/provider-quotas/{provider}   {cutoff?, balance?, currency?, tier?, auth_kind?, note?}
+//
+// One row is one connected provider (or one override whose provider has no live
+// registration). `windowHits` is the rate-window hit count; `cutoff` is the
+// operator's threshold for this provider. severity is computed server-side
+// from the two, so this page never invents its own colour rules.
+(function () {
+  'use strict';
+
+  const CSS = `
+#pq-page { padding: 0 0 var(--sp-6); max-width: none; }
+#pq-toolbar { position: relative; overflow: visible; border-bottom: 0; flex-wrap: nowrap; }
+.pq-search { flex: 1 1 220px; max-width: 340px; min-width: 0; }
+.pq-name { display: block; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pq-col-num { width: 92px; text-align: right; }
+.pq-col-sev { width: 118px; }
+.pq-col-acts { width: 96px; }
+.pq-acts { display: flex; justify-content: flex-end; gap: 2px; opacity: .5; }
+.ui-tbl tbody tr:hover .pq-acts, .ui-tbl tbody tr:focus-within .pq-acts { opacity: 1; }
+.pq-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-bottom: var(--sp-3); }
+.pq-kpi { border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-surface); padding: 10px 12px; }
+.pq-kpi dt { font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-muted); margin: 0; }
+.pq-kpi dd { margin: 2px 0 0; font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.pq-kpi.critical dd { color: var(--ui-err); }
+.pq-kpi.warning dd { color: var(--ui-warn); }
+.pq-kpi.healthy dd { color: var(--ui-ok); }
+.pq-bar { width: 74px; height: 5px; border-radius: 3px; background: var(--color-bg-alt); overflow: hidden; margin-left: auto; }
+.pq-bar > span { display: block; height: 100%; background: var(--color-primary); }
+.pq-bar.critical > span { background: var(--ui-err); }
+.pq-bar.warning > span { background: var(--ui-warn); }
+.pq-empty-actions { display: flex; gap: var(--sp-2); justify-content: center; margin-top: var(--sp-1); }
+.pq-check { display: flex; align-items: center; gap: 6px; font-size: var(--fs-3); color: var(--color-text-main); }
+.pq-check input[type="checkbox"] { accent-color: var(--color-primary); }
+
+@media (max-width: 860px) {
+  #pq-toolbar { flex-wrap: wrap; }
+  .pq-search { flex: 1 1 100%; max-width: none; }
+  .pq-hide-sm { display: none !important; }
+  .pq-col-acts { width: auto; }
+  .pq-name { max-width: 44vw; }
+}
+`;
+
+  function injectCss() {
+    if (typeof window.uiStyle === 'function') { window.uiStyle('quota', CSS); return; }
+    if (document.getElementById('pq-style')) return;
+    const el = document.createElement('style');
+    el.id = 'pq-style';
+    el.textContent = CSS;
+    document.head.appendChild(el);
+  }
+
+  // ── state ────────────────────────────────────────────────────────────────
+  const state = {
+    loading: true,
+    error: null,
+    accounts: [],
+    totals: { total: 0, critical: 0, warning: 0, healthy: 0 },
+    q: '',
+    severity: '',
+    tier: '',
+  };
+
+  const SEVERITIES = [['', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['healthy', 'Healthy'], ['unknown', 'Unknown']];
+  const TIERS = [['', 'All tiers'], ['free', 'Free'], ['paid', 'Paid'], ['unknown', 'Unknown']];
+  const SEV_CLS = { critical: 'err', warning: 'warn', healthy: 'ok', unknown: '' };
+  const icon = (name) => `<span class="material-symbols-outlined">${name}</span>`;
+
+  function relTime(ms) {
+    const n = Number(ms) || 0;
+    if (!n) return 'never';
+    const d = Math.max(0, Date.now() - n);
+    if (d < 60e3) return Math.round(d / 1000) + 's ago';
+    if (d < 3600e3) return Math.round(d / 60e3) + 'm ago';
+    if (d < 86400e3) return Math.round(d / 3600e3) + 'h ago';
+    return Math.round(d / 86400e3) + 'd ago';
+  }
+
+  function pctOf(a) {
+    const hits = Number(a.windowHits) || 0;
+    const cut = Number(a.cutoff) || 0;
+    if (!cut) return null;
+    return Math.max(0, Math.min(100, Math.round((hits / cut) * 100)));
+  }
+
+  function visible() {
+    const q = state.q.trim().toLowerCase();
+    return state.accounts.filter((a) => {
+      if (state.severity && (a.severity || 'unknown') !== state.severity) return false;
+      if (state.tier && (a.tier || 'unknown') !== state.tier) return false;
+      if (!q) return true;
+      return [a.provider, a.format, a.tier, a.authKind, a.note]
+        .filter(Boolean).join(' ').toLowerCase().indexOf(q) >= 0;
+    });
+  }
+
+  // ── cells ────────────────────────────────────────────────────────────────
+  function sevChip(s) {
+    const cls = SEV_CLS[s] || '';
+    return `<span class="ui-chip ${cls}"><span class="ui-dot ${cls}"></span>${esc(s || 'unknown')}</span>`;
+  }
+
+  function usageCell(a) {
+    const hits = Number(a.windowHits) || 0;
+    const pct = pctOf(a);
+    if (pct === null) return `<span class="num">${hits}</span>`;
+    return `<span class="num" title="${hits} of ${Number(a.cutoff)}">${hits}</span>
+      <span class="pq-bar ${SEV_CLS[a.severity] || ''}"><span style="width:${pct}%"></span></span>`;
+  }
+
+  function rowHtml(a) {
+    const note = a.note ? ` title="${esc(a.note)}"` : '';
+    return `<tr data-p="${esc(a.provider)}">
+      <td><span class="pq-name"${note}>${esc(a.provider)}</span>
+        <div class="ui-small ui-muted">${esc(a.format || '—')}${a.hasKey ? '' : ' · no key'}</div></td>
+      <td class="pq-hide-sm">${esc(a.authKind || 'apikey')}</td>
+      <td class="pq-hide-sm">${esc(a.tier || 'unknown')}</td>
+      <td class="num pq-col-num">${usageCell(a)}</td>
+      <td class="num pq-col-num pq-hide-sm">${Number(a.concurrent) || 0}</td>
+      <td class="num pq-col-num pq-hide-sm">${Number(a.cooldownMs) > 0 ? Math.round(Number(a.cooldownMs) / 1000) + 's' : '—'}</td>
+      <td class="pq-col-sev">${sevChip(a.severity)}</td>
+      <td class="pq-col-acts"><div class="pq-acts">
+        <button class="ui-iconbtn" data-act="edit" data-p="${esc(a.provider)}" title="Edit quota override">${icon('edit')}</button>
+      </div></td>
+    </tr>`;
+  }
+
+  function kpiHtml() {
+    const t = state.totals || {};
+    const cell = (label, val, cls) => `<dl class="pq-kpi ${cls || ''}"><dt>${esc(label)}</dt><dd class="num">${Number(val) || 0}</dd></dl>`;
+    return `<div class="pq-kpis">
+      ${cell('Accounts', t.total)}
+      ${cell('Critical', t.critical, 'critical')}
+      ${cell('Warning', t.warning, 'warning')}
+      ${cell('Healthy', t.healthy, 'healthy')}
+    </div>`;
+  }
+
+  function skeleton() {
+    return `<div class="ui-card"><div class="ui-card-body">
+      ${[1, 2, 3, 4, 5].map(() => '<div class="ui-skel" style="height:34px;margin-bottom:8px"></div>').join('')}
+    </div></div>`;
+  }
+
+  function errorState() {
+    return `<div class="ui-card"><div class="ui-card-body">
+      <div class="ui-error" role="alert">${esc(state.error || 'Could not read provider quotas')}</div>
+      <div class="pq-empty-actions"><button class="ui-btn" data-act="retry">${icon('refresh')}Retry</button></div>
+    </div></div>`;
+  }
+
+  function emptyState() {
+    const filtered = state.accounts.length > 0;
+    return `<div class="ui-card"><div class="ui-card-body">
+      <div class="ui-empty">
+        <span class="material-symbols-outlined">${filtered ? 'filter_alt_off' : 'tune'}</span>
+        <p>${filtered ? 'No account matches these filters.' : 'No connected providers yet — add a provider connection first.'}</p>
+      </div>
+      ${filtered ? '<div class="pq-empty-actions"><button class="ui-btn" data-act="clear-filters">Clear filters</button></div>' : ''}
+    </div></div>`;
+  }
+
+  function listHtml() {
+    if (state.loading) return skeleton();
+    if (state.error) return errorState();
+    const rows = visible();
+    if (!rows.length) return emptyState();
+    return `<div class="ui-card">
+      <table class="ui-tbl">
+        <thead><tr>
+          <th>Provider</th>
+          <th class="pq-hide-sm">Auth</th>
+          <th class="pq-hide-sm">Tier</th>
+          <th class="num pq-col-num">Window hits</th>
+          <th class="num pq-col-num pq-hide-sm">In flight</th>
+          <th class="num pq-col-num pq-hide-sm">Cooldown</th>
+          <th class="pq-col-sev">Severity</th>
+          <th class="pq-col-acts"><span class="sr-only">Actions</span></th>
+        </tr></thead>
+        <tbody>${rows.map(rowHtml).join('')}</tbody>
+      </table>
+      <div class="ui-card-foot"><span class="ui-small ui-muted">${rows.length} of ${state.accounts.length} accounts · severity is computed from window hits against the cutoff</span></div>
+    </div>`;
+  }
+
+  function subLine() {
+    if (state.loading) return 'Reading quota state…';
+    if (state.error) return 'Quota unavailable';
+    const t = state.totals || {};
+    const parts = [state.accounts.length + (state.accounts.length === 1 ? ' account' : ' accounts')];
+    if (t.critical) parts.push(t.critical + ' critical');
+    if (t.warning) parts.push(t.warning + ' warning');
+    return parts.join(' · ');
+  }
+
+  function say(msg, ok) {
+    if (typeof window.toast === 'function') { window.toast(msg, ok !== false); return; }
+    const el = document.getElementById('pq-sub');
+    if (el) el.textContent = msg;
+  }
+
+  // innerHTML is safe here by construction: every interpolated value above goes
+  // through esc(), and the templates are string literals owned by this module.
+  function paint() {
+    const sub = document.getElementById('pq-sub');
+    if (sub) sub.textContent = subLine();
+    const kpis = document.getElementById('pq-kpis');
+    if (kpis) kpis.innerHTML = state.loading || state.error ? '' : kpiHtml();
+    const list = document.getElementById('pq-list');
+    if (list) { list.innerHTML = listHtml(); bind(list); }
+    const tb = document.getElementById('pq-toolbar');
+    if (tb) {
+      tb.querySelectorAll('[data-sev]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.sev === state.severity ? 'true' : 'false'));
+      tb.querySelectorAll('[data-tier]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.tier === state.tier ? 'true' : 'false'));
+    }
+  }
+
+  // ── data ─────────────────────────────────────────────────────────────────
+  async function load() {
+    try {
+      const res = await api('/v1/provider-quotas');
+      state.accounts = (res && res.accounts) || [];
+      state.totals = (res && res.totals) || { total: state.accounts.length };
+      state.error = null;
+    } catch (e) {
+      state.error = (e && e.message) || 'Could not read provider quotas';
+      state.accounts = [];
+    } finally {
+      state.loading = false;
+      paint();
+    }
+  }
+
+  async function refresh() {
+    state.loading = true;
+    paint();
+    await load();
+  }
+
+  // ── drawer ───────────────────────────────────────────────────────────────
+  let lastFocus = null;
+
+  function closeDrawer() {
+    const scrim = document.getElementById('pq-scrim');
+    if (scrim && scrim.parentNode) scrim.parentNode.removeChild(scrim);
+    if (lastFocus && lastFocus.focus) { try { lastFocus.focus(); } catch (e) { /* gone */ } }
+    lastFocus = null;
+  }
+
+  function openDrawer(opts) {
+    closeDrawer();
+    lastFocus = document.activeElement;
+    const scrim = document.createElement('div');
+    scrim.className = 'ui-scrim';
+    scrim.id = 'pq-scrim';
+    scrim.innerHTML = `<div class="ui-drawer" role="dialog" aria-modal="true" aria-label="${esc(opts.title)}">
+      <div class="ui-drawer-head"><h2>${esc(opts.title)}</h2>
+        <button class="ui-iconbtn" data-act="close" title="Close" style="margin-left:auto">${icon('close')}</button>
+      </div>
+      <div class="ui-drawer-body">${opts.body || ''}</div>
+      ${opts.foot ? `<div class="ui-drawer-foot">${opts.foot}</div>` : ''}
+    </div>`;
+    document.body.appendChild(scrim);
+    scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) closeDrawer(); });
+    scrim.addEventListener('click', (e) => {
+      const el = e.target.closest && e.target.closest('[data-act]');
+      if (!el || !scrim.contains(el)) return;
+      const fn = drawerActs[el.dataset.act];
+      if (fn) { e.preventDefault(); fn(el, scrim); }
+    });
+    const first = scrim.querySelector('.ui-drawer-body input, .ui-drawer-body select');
+    if (first) setTimeout(() => { try { first.focus(); } catch (e) { /* noop */ } }, 30);
+    return scrim;
+  }
+
+  function openQuotaDrawer(a) {
+    const body = `
+      <div class="ui-eyebrow">Identity</div>
+      <div class="ui-field"><label>Provider</label>
+        <input class="ui-input" value="${esc(a.provider)}" disabled></div>
+
+      <div class="ui-eyebrow">Classification</div>
+      <div class="ui-field"><label for="pq-d-tier">Tier</label>
+        <select class="ui-select" id="pq-d-tier">
+          ${TIERS.map(([id, label]) => `<option value="${esc(id || 'unknown')}"${(a.tier || 'unknown') === (id || 'unknown') ? ' selected' : ''}>${esc(label)}</option>`).join('')}
+        </select></div>
+      <div class="ui-field"><label for="pq-d-auth">Auth kind</label>
+        <select class="ui-select" id="pq-d-auth">
+          ${[['apikey', 'API key'], ['oauth', 'OAuth']].map(([id, label]) => `<option value="${id}"${(a.authKind || 'apikey') === id ? ' selected' : ''}>${label}</option>`).join('')}
+        </select></div>
+
+      <div class="ui-eyebrow">Limits</div>
+      <div class="ui-field"><label for="pq-d-cutoff">Cutoff (window hits)</label>
+        <input class="ui-input" id="pq-d-cutoff" type="number" min="0" step="1" value="${a.cutoff == null ? '' : Number(a.cutoff)}" placeholder="empty = no threshold">
+        <div class="ui-help">Severity turns warning, then critical, as window hits approach this number. Empty clears the override.</div></div>
+      <div class="ui-field"><label for="pq-d-balance">Balance</label>
+        <input class="ui-input" id="pq-d-balance" type="number" step="0.01" value="${a.balance == null ? '' : Number(a.balance)}" placeholder="optional"></div>
+      <div class="ui-field"><label for="pq-d-currency">Currency</label>
+        <input class="ui-input" id="pq-d-currency" value="${esc(a.currency || '')}" placeholder="USD" spellcheck="false"></div>
+
+      <div class="ui-eyebrow">Note</div>
+      <div class="ui-field"><label for="pq-d-note">Operator note</label>
+        <input class="ui-input" id="pq-d-note" value="${esc(a.note || '')}" placeholder="e.g. workspace limit resets on the 1st" spellcheck="false"></div>
+      <div class="ui-small ui-muted">Last override change ${esc(relTime(a.updatedAtMs))}</div>`;
+    const foot = `<button class="ui-btn ghost" data-act="close">Cancel</button>
+      <button class="ui-btn primary" data-act="quota-save">Save override</button>`;
+    const scrim = openDrawer({ title: 'Quota — ' + a.provider, body, foot });
+    if (scrim) scrim.dataset.provider = a.provider;
+    return scrim;
+  }
+
+  function readVal(root, id) {
+    const el = root.querySelector('#' + id);
+    return el ? String(el.value || '') : '';
+  }
+
+  async function saveQuota(el, root) {
+    const provider = root.dataset.provider;
+    if (!provider) return;
+    el.disabled = true;
+    const numOrNull = (v) => (v.trim() === '' ? null : Number(v));
+    const body = {
+      tier: readVal(root, 'pq-d-tier') || 'unknown',
+      auth_kind: readVal(root, 'pq-d-auth') || 'apikey',
+      cutoff: numOrNull(readVal(root, 'pq-d-cutoff')),
+      balance: numOrNull(readVal(root, 'pq-d-balance')),
+      currency: readVal(root, 'pq-d-currency').trim() || null,
+      note: readVal(root, 'pq-d-note').trim() || null,
+    };
+    try {
+      await api('/v1/provider-quotas/' + encodeURIComponent(provider), {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      say('Quota override saved');
+      closeDrawer();
+      await refresh();
+    } catch (e) {
+      say((e && e.message) || 'Save failed', false);
+    } finally {
+      el.disabled = false;
+    }
+  }
+
+  const drawerActs = {
+    close: () => closeDrawer(),
+    'quota-save': (el, root) => saveQuota(el, root),
+  };
+
+  // ── interactions ─────────────────────────────────────────────────────────
+  const acts = {
+    retry: () => refresh(),
+    clear: () => refresh(),
+    'clear-filters': () => {
+      state.q = '';
+      state.severity = '';
+      state.tier = '';
+      const q = document.getElementById('pq-q');
+      if (q) q.value = '';
+      paint();
+    },
+    sev: (el) => { state.severity = el.dataset.sev || ''; paint(); },
+    tier: (el) => { state.tier = el.dataset.tier || ''; paint(); },
+    edit: (el) => {
+      const a = state.accounts.find((x) => x.provider === el.dataset.p);
+      if (a) openQuotaDrawer(a);
+    },
+  };
+
+  function bind(root) {
+    if (!root || root.dataset.bound === '1') return;
+    root.dataset.bound = '1';
+    root.addEventListener('click', (e) => {
+      const el = e.target.closest && e.target.closest('[data-act]');
+      if (!el || !root.contains(el)) return;
+      const fn = acts[el.dataset.act];
+      if (!fn) return;
+      e.preventDefault();
+      fn(el, e);
+    });
+    root.addEventListener('input', (e) => {
+      if (e.target && e.target.id === 'pq-q') { state.q = e.target.value; paint(); }
+    });
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!document.getElementById('pq-page')) return;
+    if (document.getElementById('pq-scrim')) closeDrawer();
+  });
+
+  // ── page module ───────────────────────────────────────────────────────────
+  const page = {
+    title: 'Provider quota',
+    body() {
+      injectCss();
+      closeDrawer();
+      const sevBtn = (id, label) =>
+        `<button data-act="sev" data-sev="${esc(id)}" aria-pressed="${state.severity === id ? 'true' : 'false'}">${esc(label)}</button>`;
+      const tierBtn = (id, label) =>
+        `<button data-act="tier" data-tier="${esc(id)}" aria-pressed="${state.tier === id ? 'true' : 'false'}">${esc(label)}</button>`;
+      return `<div class="ui-page" id="pq-page">
+        <div class="ui-phead">
+          <div class="ui-phead-main">
+            <h1>Provider quota</h1>
+            <div class="ui-phead-sub" id="pq-sub">${esc(subLine())}</div>
+          </div>
+        </div>
+        <div class="ui-card ui-toolbar" id="pq-toolbar">
+          <label class="ui-search pq-search" for="pq-q">
+            <span class="material-symbols-outlined">search</span>
+            <input id="pq-q" type="search" placeholder="Search provider, tier, note" value="${esc(state.q)}" autocomplete="off" spellcheck="false">
+          </label>
+          <div class="ui-seg" role="group" aria-label="Severity">
+            ${SEVERITIES.map(([id, label]) => sevBtn(id, label)).join('')}
+          </div>
+          <div class="ui-seg" role="group" aria-label="Tier">
+            ${TIERS.map(([id, label]) => tierBtn(id, label)).join('')}
+          </div>
+          <span class="ui-spacer"></span>
+          <button class="ui-btn ghost" data-act="clear-filters">${icon('filter_alt_off')}Clear</button>
+          <button class="ui-btn primary" data-act="clear">${icon('refresh')}Refresh</button>
+        </div>
+        <div id="pq-kpis">${state.loading || state.error ? '' : kpiHtml()}</div>
+        <div id="pq-list">${listHtml()}</div>
+      </div>`;
+    },
+    async after() {
+      const root = document.getElementById('pq-page');
+      if (!root) return;
+      bind(root);
+      if (state.loading || state.error || !state.accounts.length) {
+        state.loading = true;
+        paint();
+        await load();
+      } else {
+        paint();
+      }
+    },
+  };
+
+  if (typeof window.registerPage === 'function') {
+    window.registerPage('quota', page);
+  } else if (typeof PAGES !== 'undefined') {
+    PAGES.quota = page;
+  }
+})();
