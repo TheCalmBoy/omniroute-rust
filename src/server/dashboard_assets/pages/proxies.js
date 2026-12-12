@@ -32,6 +32,7 @@
 .px-url .ui-mono { font-size: 11.5px; color: var(--color-text-muted); }
 .px-col-kind { width: 104px; }
 .px-col-state { width: 150px; }
+.px-col-used { width: 150px; }
 .px-col-acts { width: 152px; }
 .px-acts { display: flex; justify-content: flex-end; gap: 2px; opacity: .5; }
 .ui-tbl tbody tr:hover .px-acts, .ui-tbl tbody tr:focus-within .px-acts { opacity: 1; }
@@ -204,6 +205,10 @@
     return `<div class="px-state">${chip(st.label, st.cls, !!st.cls)}${probe}</div>`;
   }
 
+  function usedBy(proxyId) {
+    return Object.keys(state.assignments || {}).filter((k) => state.assignments[k] === proxyId);
+  }
+
   function rowHtml(p) {
     const testing = state.testing.has(p.id);
     const creds = [];
@@ -213,10 +218,15 @@
     const credNote = creds.length
       ? `<div class="ui-small ui-muted">${esc(creds.join(' · '))} set</div>`
       : '';
+    const users = usedBy(p.id);
+    const usedCell = users.length
+      ? `<span title="${esc(users.join(', '))}">${esc(users.slice(0, 2).join(', '))}${users.length > 2 ? ' +' + (users.length - 2) : ''}</span>`
+      : '<span class="ui-muted">—</span>';
     return `<tr data-proxy="${esc(p.id)}">
       <td><span class="px-name" title="${esc(p.id)}">${esc(p.name || p.id)}</span></td>
       <td class="px-col-kind">${chip(KIND_LABEL[p.kind] || p.kind || '—')}</td>
       <td class="px-url"><span class="ui-mono" title="${esc(p.url || '')}">${esc(p.url || '—')}</span>${credNote}</td>
+      <td class="px-col-used px-hide-sm">${usedCell}</td>
       <td class="px-col-state">${stateCell(p)}</td>
       <td class="px-col-acts"><div class="px-acts">
         <button class="ui-iconbtn" data-act="test" data-id="${esc(p.id)}" title="Probe this proxy" ${testing ? 'disabled' : ''}>${icon(testing ? 'hourglass_empty' : 'play_arrow')}</button>
@@ -235,6 +245,7 @@
           <th>Name</th>
           <th class="px-col-kind">Kind</th>
           <th>URL</th>
+          <th class="px-col-used px-hide-sm">Used by</th>
           <th class="px-col-state">State</th>
           <th class="px-col-acts"><span class="sr-only">Actions</span></th>
         </tr></thead>
@@ -605,10 +616,33 @@
     }
   }
 
+  // One probe pass over the visible rows, then a single refresh: calling
+  // testProxy per row would reload the whole pool once per proxy.
+  async function testAll() {
+    const rows = visibleProxies();
+    if (!rows.length) { say('Nothing to test', false); return; }
+    let ok = 0, fail = 0;
+    for (const p of rows) {
+      state.testing.add(p.id);
+      paint();
+      try {
+        const v = await api('/v1/proxies/' + encodeURIComponent(p.id) + '/test', { method: 'POST' });
+        if (v && v.ok) ok += 1; else fail += 1;
+      } catch (e) {
+        fail += 1;
+      }
+      state.testing.delete(p.id);
+    }
+    paint();
+    say(ok + ' reachable' + (fail ? ' · ' + fail + ' failed' : ''), fail === 0);
+    await refresh();
+  }
+
   const acts = {
     retry: () => { state.loading = true; paint(); refresh(); },
     add: () => openProxyDrawer(null),
     batch: () => openBatchDrawer(),
+    'test-all': () => testAll(),
     'clear-filters': () => {
       state.q = '';
       state.kind = '';
@@ -695,6 +729,7 @@
             ${kindBtn('', 'All')}${kindBtn('http', 'HTTP')}${kindBtn('socks5', 'SOCKS5')}${kindBtn('cf_relay', 'CF relay')}
           </div>
           <span class="ui-spacer"></span>
+          <button class="ui-btn ghost" data-act="test-all">${icon('play_arrow')}Test all</button>
           <button class="ui-btn ghost" data-act="batch">${icon('playlist_add')}Batch add</button>
           <button class="ui-btn primary" data-act="add">${icon('add')}Add proxy</button>
         </div>
