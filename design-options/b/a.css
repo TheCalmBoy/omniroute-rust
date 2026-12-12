@@ -18,6 +18,8 @@
 /* ── header controls ─────────────────────────────────────────────────────── */
 .phead{flex-wrap:wrap}
 .phead .acts{flex-wrap:wrap;justify-content:flex-end}
+.st-sw{display:inline-flex;align-items:center;gap:6px}
+.st-lbl{font-size:9.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-dim)}
 .st-sw .seg{background:transparent;border-style:dashed;opacity:.9}
 .st-sw .seg button{font-size:9.5px;letter-spacing:.06em;text-transform:uppercase;padding:2px 7px}
 .st-sw:hover .seg{opacity:1}
@@ -37,18 +39,28 @@
 .tv-skel{height:22px;width:68%;margin:6px 0 0}
 .sp-skel{height:20px;margin-top:8px}
 
+/* ── two-panel grid ──────────────────────────────────────────────────────── */
+.panels{display:grid;grid-template-columns:minmax(0,1.72fr) minmax(0,1fr);gap:8px}
+/* one panel height across populated, loading and empty */
+.panels .card-b{min-height:216px}
+
 /* ── chart ───────────────────────────────────────────────────────────────── */
-.chart{display:grid;grid-template-columns:44px minmax(0,1fr);grid-template-rows:176px auto;
+.chart{display:grid;grid-template-columns:44px minmax(0,1fr) 40px;grid-template-rows:176px auto;
   padding-top:2px}
 .chart .cy{grid-column:1;grid-row:1;display:flex;flex-direction:column;
   justify-content:space-between;align-items:flex-end;padding-right:8px;
   font-size:9.5px;line-height:1;color:var(--ink-dim);font-variant-numeric:tabular-nums}
 .chart .cplot{grid-column:2;grid-row:1;min-width:0;position:relative}
+.chart .cyr{grid-column:3;grid-row:1;display:flex;flex-direction:column;
+  justify-content:space-between;align-items:flex-start;padding-left:8px;font-size:9.5px;
+  line-height:1;font-variant-numeric:tabular-nums;
+  color:color-mix(in srgb,var(--danger) 45%,var(--ink-dim))}
 .chart .csvg{display:block;width:100%;height:176px;overflow:visible}
-.chart .cx{grid-column:2;grid-row:2;display:flex;justify-content:space-between;
+.chart .cx{grid-column:2 / 4;grid-row:2;display:flex;justify-content:space-between;
   padding-top:6px;font-size:9.5px;color:var(--ink-dim);font-variant-numeric:tabular-nums}
 .gl{stroke:var(--line);stroke-dasharray:2 3}
 .cline{fill:none;stroke:var(--sc);stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round}
+.cline.thin{stroke-width:1.15;stroke-dasharray:2.5 2.5;opacity:.9}
 .carea{fill:var(--sc);stroke:none;opacity:.10}
 
 .s-acc{--sc:var(--accent)}
@@ -86,12 +98,17 @@
 .tbl-wrap.wide .tbl{min-width:980px}
 .nowrap{white-space:nowrap}
 .pad{padding:12px}
-.lat{display:inline-flex;align-items:center;gap:6px;justify-content:flex-end;width:100%}
-.lat .num{font-size:12px}
+.latcell{display:block;margin:0 -6px;padding:0 6px;height:18px;line-height:18px;
+  text-align:right;border-radius:3px;background-repeat:no-repeat;
+  background-image:linear-gradient(90deg,color-mix(in srgb,var(--accent) 16%,transparent) 0 var(--bar),transparent var(--bar))}
+.latcell.mid{background-image:linear-gradient(90deg,color-mix(in srgb,var(--warn) 18%,transparent) 0 var(--bar),transparent var(--bar))}
+.latcell.slow{background-image:linear-gradient(90deg,color-mix(in srgb,var(--danger) 20%,transparent) 0 var(--bar),transparent var(--bar));
+  color:color-mix(in srgb,var(--danger) 55%,var(--ink))}
 
 /* ── toolbar bits ────────────────────────────────────────────────────────── */
 .pop-anchor{position:relative;display:inline-flex}
-.pop-anchor .popover{left:0;top:100%;margin-top:4px}
+.pop-fixed{position:fixed;width:0;height:0;z-index:32}
+.pop-fixed .popover{left:0;top:0;margin-top:0}
 .pop-t{font-size:9.5px;letter-spacing:.07em;text-transform:uppercase;color:var(--ink-dim);
   margin:-2px 0 4px}
 .popover label.off{opacity:.45;cursor:not-allowed}
@@ -186,7 +203,7 @@
   .phead .acts{width:100%;justify-content:flex-start}
   .st-sw .seg button{padding:2px 6px}
   .dense-sw{display:none}
-  .chart{grid-template-columns:34px minmax(0,1fr);grid-template-rows:150px auto}
+  .chart{grid-template-columns:32px minmax(0,1fr) 32px;grid-template-rows:150px auto}
   .chart .csvg{height:150px}
   /* the shared sheet hides search below 560px; the dense list needs it */
   .card .toolbar{overflow-x:auto;overflow-y:hidden;scrollbar-width:none}

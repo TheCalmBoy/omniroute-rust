@@ -25,6 +25,26 @@ const Ico = ({ name, size = 16 }) => html`
     <path d=${ICONS[name]} fill=${name === 'play' ? 'currentColor' : 'none'} />
   </svg>`;
 
+/* The toolbar clips its overflow, so an anchored popover would be cut off.
+   Open it in a fixed layer under the button instead. */
+const FilterButton = ({ count = 0, children }) => {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState({ top: 0, left: 0 });
+  const toggle = (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    setPos({ top: Math.round(r.bottom + 6), left: Math.round(Math.min(r.left, innerWidth - 276)) });
+    setOpen((v) => !v);
+  };
+  return html`
+    <span class="pop-anchor" onMouseDown=${(e) => e.stopPropagation()}>
+      <${Button} variant="ghost" onClick=${toggle}>
+        <${Ico} name="filter" /><span class="lbl">Filters${count ? ` (${count})` : ''}</span><//>
+      ${open ? html`<span class="pop-fixed" style=${`top:${pos.top}px;left:${pos.left}px`}>
+        <${Popover} open=${true} onClose=${() => setOpen(false)}>${children}<//>
+      </span>` : null}
+    </span>`;
+};
+
 /* ══ mock data ═════════════════════════════════════════════════════════════ */
 
 const mulberry32 = (seed) => () => {
@@ -146,6 +166,13 @@ const TRAFFIC = Object.fromEntries(
   }]));
 
 const sum = (a) => a.reduce((x, y) => x + y, 0);
+/** Round an axis top to 1/2/2.5/5 x 10^n so the gridline labels stay readable. */
+const niceMax = (v) => {
+  if (!(v > 0)) return 1;
+  const p = 10 ** Math.floor(Math.log10(v));
+  const n = v / p;
+  return p * (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10);
+};
 const pct = (part, all) => (all ? (part / all) * 100 : 0);
 
 const fmtMs = (ms) => (ms >= 1000 ? (ms / 1000).toFixed(2) + 's' : Math.round(ms) + 'ms');
@@ -196,9 +223,18 @@ const Panel = ({ p, onClose }) => {
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
     addEventListener('keydown', onKey);
-    const t = setTimeout(() => { if (box.current) box.current.focus(); }, 20);
-    return () => { removeEventListener('keydown', onKey); clearTimeout(t); };
+    return () => removeEventListener('keydown', onKey);
   }, [p]);
+
+  // land focus on the close control as the sheet appears
+  const grab = (el) => {
+    if (!el || box.current === el) return;
+    box.current = el;
+    setTimeout(() => {
+      const b = el.querySelector('button');
+      if (b) b.focus();
+    }, 10);
+  };
 
   const row = (k, v) => html`<dt>${k}</dt><dd>${v}</dd>`;
   const keys = [
@@ -209,7 +245,7 @@ const Panel = ({ p, onClose }) => {
   return html`
     <div class="scrim dscrim" onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <aside class="dpanel" role="dialog" aria-modal="true" aria-labelledby="dp-title"
-        tabindex="-1" ref=${box}>
+        tabindex="-1" ref=${grab}>
         <header class="d-h">
           <i class=${'sd ' + (p.active ? (p.last_error ? 'warn' : 'ok') : 'off')}></i>
           <h2 id="dp-title">${p.name}</h2>
@@ -259,14 +295,16 @@ const Panel = ({ p, onClose }) => {
 const SERIES = [
   { key: 'req', label: 'Requests', tone: 'acc', fill: true },
   { key: 'cache', label: 'Cached', tone: 'mut', fill: false },
-  { key: 'err', label: 'Errors', tone: 'err', fill: false },
+  { key: 'err', label: 'Errors', tone: 'err', axis: 'right' },
 ];
 
 const TrafficChart = ({ range }) => {
   const t = TRAFFIC[range];
   const cfg = RANGE_CFG[range];
-  const top = Math.max(...t.req, ...t.cache) * 1.12;
+  const top = niceMax(Math.max(...t.req, ...t.cache) * 1.06);
+  const topErr = niceMax(Math.max(...t.err) * 1.15);
   const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => top * (1 - f));
+  const gridErr = [0, 0.5, 1].map((f) => topErr * (1 - f));
 
   return html`
     <div class="chart">
@@ -279,13 +317,16 @@ const TrafficChart = ({ range }) => {
           ${grid.map((_, i) => html`
             <line class="gl" x1="0" x2="100" y1=${i * 25} y2=${i * 25}
               vector-effect="non-scaling-stroke" />`)}
-          ${SERIES.filter((s) => s.fill).map((s) => html`
-            <path class=${'carea s-' + s.tone}
-              d=${pathOf(t[s.key], { max: top, pad: 4 }) + 'L100 100 L0 100Z'} />`)}
+          <path class="carea s-acc"
+            d=${pathOf(t.req, { max: top, pad: 4 }) + 'L100 100 L0 100Z'} />
           ${SERIES.map((s) => html`
-            <path class=${'cline s-' + s.tone} d=${pathOf(t[s.key], { max: top, pad: 4 })}
+            <path class=${'cline s-' + s.tone + (s.axis ? ' thin' : '')}
+              d=${pathOf(t[s.key], { max: s.axis === 'right' ? topErr : top, pad: 4 })}
               vector-effect="non-scaling-stroke" />`)}
         </svg>
+      </div>
+      <div class="cyr" aria-hidden="true">
+        ${gridErr.map((v) => html`<span>${compact(Math.round(v))}</span>`)}
       </div>
       <div class="cx" aria-hidden="true">
         ${cfg.xlab.map((l) => html`<span>${l}</span>`)}
@@ -304,6 +345,7 @@ const STATES = [
 
 const StateSwitch = ({ value, onChange }) => html`
   <span class="st-sw" title="Preview a data state">
+    <span class="st-lbl">state</span>
     <${Segmented} value=${value} onChange=${onChange} options=${STATES} />
   </span>`;
 
@@ -312,7 +354,6 @@ function Dashboard() {
   const [state, setState] = useState('populated');
   const [q, setQ] = useState('');
   const [status, setStatus] = useState('all');
-  const [pop, setPop] = useState(false);
   const [fErr, setFErr] = useState(false);
   const [fSlow, setFSlow] = useState(false);
   const [live, setLive] = useState(true);
@@ -363,6 +404,7 @@ function Dashboard() {
     ...p,
     share: pct(p.requests, topTotal),
     ofAll: pct(p.requests, allTotal),
+    bar: pct(p.requests, topP[0].requests),
   }));
 
   const topCols = [
@@ -397,7 +439,7 @@ function Dashboard() {
       <${Card} title="Traffic" flush
         chip=${html`<span class="small dim">${cfg.note} · ${range}</span>`}
         actions=${html`<div class="legend">
-          ${SERIES.map((s) => html`<span><i class=${'lg s-' + s.tone}></i>${s.label}</span>`)}
+          ${SERIES.map((s) => html`<span><i class=${'lg s-' + s.tone}></i>${s.label}${s.axis ? ' (right)' : ''}</span>`)}
         </div>`}>
         <div class="card-b">${trafficBody}</div>
       <//>
@@ -414,7 +456,7 @@ function Dashboard() {
                 : html`<${DataTable} cols=${topCols} rows=${topRows} rowKey=${(r) => r.id}
                     render=${(r, c) => {
                       if (c.key === 'name') return html`<span class="tp-nm">${r.name}</span>`;
-                      if (c.key === 'bar') return html`<span class="bar"><i style=${'width:' + r.share.toFixed(1) + '%'}></i></span>`;
+                      if (c.key === 'bar') return html`<span class="bar"><i style=${'width:' + r.bar.toFixed(1) + '%'}></i></span>`;
                       if (c.key === 'share') return html`<span class="num">${r.share.toFixed(1)}</span>`;
                       return html`<span class="num">${compact(r.requests)}</span>`;
                     }} />`}
@@ -432,16 +474,12 @@ function Dashboard() {
             { value: '4xx', label: '4xx', count: counts['4xx'] },
             { value: '5xx', label: '5xx', count: counts['5xx'] },
           ]} />
-        <span class="pop-anchor">
-          <${Button} variant="ghost" onClick=${() => setPop((v) => !v)}>
-            <${Ico} name="filter" /><span class="lbl">Filters${nFilters ? ' (' + nFilters + ')' : ''}</span><//>
-          <${Popover} open=${pop} onClose=${() => setPop(false)}>
-            <div class="pop-t">Refine rows</div>
-            <label><input type="checkbox" checked=${fErr} onChange=${(e) => setFErr(e.currentTarget.checked)} /> Failures only</label>
-            <label><input type="checkbox" checked=${fSlow} onChange=${(e) => setFSlow(e.currentTarget.checked)} /> Slower than 1s</label>
-            <label class="off"><input type="checkbox" disabled /> Streamed only</label>
-          <//>
-        </span>
+        <${FilterButton} count=${nFilters}>
+          <div class="pop-t">Refine rows</div>
+          <label><input type="checkbox" checked=${fErr} onChange=${(e) => setFErr(e.currentTarget.checked)} /> Failures only</label>
+          <label><input type="checkbox" checked=${fSlow} onChange=${(e) => setFSlow(e.currentTarget.checked)} /> Slower than 1s</label>
+          <label class="off"><input type="checkbox" disabled /> Streamed only</label>
+        <//>
         <${Spacer} />
         <span class="small dim hide-sm">${rows.length}/${REQUESTS.length} rows</span>
         <button type="button" class=${'live' + (live && state === 'populated' ? ' on' : '')}
@@ -465,11 +503,10 @@ function Dashboard() {
                       if (c.key === 'status') return html`<${Chip} tone=${r.status === 200 ? 'ok' : r.status < 500 ? 'warn' : 'err'}>${r.status}<//>`;
                       if (c.key === 'provider') return html`<span class="nowrap">${r.provider}</span>`;
                       if (c.key === 'model') return html`<span class="mono dim">${r.model}</span>`;
-                      if (c.key === 'latency_ms') return html`<span class="lat">
-                        <span class="num">${fmtMs(r.latency_ms)}</span>
-                        <span class=${'bar sm ' + (r.latency_ms > 2000 ? 'err' : r.latency_ms > 1000 ? 'warn' : '')}>
-                          <i style=${'width:' + Math.min(100, r.latency_ms / 40) + '%'}></i></span>
-                      </span>`;
+                      if (c.key === 'latency_ms') return html`<span
+                        class=${'latcell' + (r.latency_ms > 2000 ? ' slow' : r.latency_ms > 1000 ? ' mid' : '')}
+                        style=${'--bar:' + Math.min(100, Math.round(r.latency_ms / 40)) + '%'}>
+                        ${fmtMs(r.latency_ms)}</span>`;
                       if (c.key === 'tokens') return html`<span class="num dim">${compact(r.prompt_tokens)}→${compact(r.completion_tokens)}</span>`;
                       return html`<${Chip}>${r.combo}<//>`;
                     }} />
@@ -491,7 +528,6 @@ function Providers() {
   const [q, setQ] = useState('');
   const [kind, setKind] = useState('all');
   const [dense, setDense] = useState('compact');
-  const [pop, setPop] = useState(false);
   const [fActive, setFActive] = useState(false);
   const [fErr, setFErr] = useState(false);
   const [open, setOpen] = useState(null);
@@ -590,16 +626,12 @@ function Providers() {
       <${Toolbar}>
         <${Search} value=${q} onInput=${setQ} placeholder="Search providers…" />
         <${Segmented} value=${kind} onChange=${setKind} options=${KINDS} />
-        <span class="pop-anchor">
-          <${Button} variant="ghost" onClick=${() => setPop((v) => !v)}>
-            <${Ico} name="filter" /><span class="lbl">Filters${nFilters ? ' (' + nFilters + ')' : ''}</span><//>
-          <${Popover} open=${pop} onClose=${() => setPop(false)}>
-            <div class="pop-t">Refine providers</div>
-            <label><input type="checkbox" checked=${fActive} onChange=${(e) => setFActive(e.currentTarget.checked)} /> Active only</label>
-            <label><input type="checkbox" checked=${fErr} onChange=${(e) => setFErr(e.currentTarget.checked)} /> Has errors</label>
-            <label class="off"><input type="checkbox" disabled /> Over quota</label>
-          <//>
-        </span>
+        <${FilterButton} count=${nFilters}>
+          <div class="pop-t">Refine providers</div>
+          <label><input type="checkbox" checked=${fActive} onChange=${(e) => setFActive(e.currentTarget.checked)} /> Active only</label>
+          <label><input type="checkbox" checked=${fErr} onChange=${(e) => setFErr(e.currentTarget.checked)} /> Has errors</label>
+          <label class="off"><input type="checkbox" disabled /> Over quota</label>
+        <//>
         <${Spacer} />
         <span class="small dim hide-sm">${rows.length}/${list.length}</span>
         <span class="dense-sw" title="Row height">
