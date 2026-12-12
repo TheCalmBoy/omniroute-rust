@@ -1494,10 +1494,21 @@ PAGES.providers = {
             <input id="pv-d-name" placeholder="${esc(pw('accountName', 'Name'))}" style="flex:1;min-width:120px" value="${esc(entry.name)}">
             <input id="pv-d-key" placeholder="${esc(T('providers.apiKeyField') || 'API key')}" style="flex:2;min-width:160px" autocomplete="off">
           </div>
-          <div class="filter-row" style="margin-top:8px">
-            <input id="pv-d-base" placeholder="${esc(T('providers.baseUrlOptional') || 'Base URL (optional)')}" style="flex:2;min-width:160px">
-            <input id="pv-d-models" placeholder="${esc(T('providers.modelsOptional') || 'models (comma separated, optional)')}" style="flex:2;min-width:160px">
-          </div>
+          <details class="disclose" id="pv-d-adv" style="margin-top:10px" ${localStorage.getItem('provider.adv.open') === '1' ? 'open' : ''}>
+            <summary>
+              <span class="material-symbols-outlined chev" style="font-size:16px">chevron_right</span>
+              ${esc(aw('advanced', 'Advanced'))}
+              <span class="hint" style="margin-left:auto">${esc(aw('advancedHint', 'endpoint, model list — usually not needed'))}</span>
+            </summary>
+            <div class="body">
+              <div class="filter-row">
+                <input id="pv-d-base" placeholder="${esc(T('providers.baseUrlOptional') || 'Base URL (optional)')}" style="flex:2;min-width:160px">
+              </div>
+              <div class="filter-row">
+                <input id="pv-d-models" placeholder="${esc(T('providers.modelsOptional') || 'models (comma separated, optional)')}" style="flex:2;min-width:160px">
+              </div>
+            </div>
+          </details>
           <div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-end">
             <button class="mini" id="pv-detail-close">${esc(cw('close', 'Close'))}</button>
             <button class="grad-btn" id="pv-detail-add">+ ${esc(pw('addProvider', 'Add provider'))}</button>

@@ -110,6 +110,12 @@ class Handler(SimpleHTTPRequestHandler):
     def do_DELETE(self):
         self.do_POST()
 
+    def end_headers(self):
+        # No-store on every response: the browser's heuristic caching of
+        # dashboard_assets made a fixed bug look unfixed for an hour.
+        self.send_header("Cache-Control", "no-store, must-revalidate")
+        super().end_headers()
+
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (self.command, self.path))
 
