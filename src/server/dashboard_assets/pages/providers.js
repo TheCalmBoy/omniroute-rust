@@ -513,6 +513,10 @@
     const tint = tintFor(g.id, idx);
     const lastErr = (g.conns.find((c) => c.last_error && rowStatus(c, g.p).k === 'err') || {}).last_error || '';
     const kind = kindLabel(g.p);
+    const cd = num(g.p.cooldownMs);
+    const synced = g.conns.map((c) => num(c.syncedAtMs)).filter(Boolean);
+    const lastSync = synced.length ? relTime(Math.max.apply(null, synced)) : 'never';
+    const host = String(g.p.baseUrl || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
     return `<article class="pv-tile" data-tile="${esc(g.id)}" tabindex="0" role="link"
         style="--tint:${tint}"
         aria-label="${esc(g.p.name || g.id)} — ${esc(statusLabel)}">
@@ -520,17 +524,21 @@
         <span class="pv-logo pv-logo-tile">${icon(esc(g.p.icon || 'dns'))}</span>
         <div class="pv-tile-id">
           <h3 title="${esc(g.id)}">${esc(g.p.name || g.id)}</h3>
-          <span class="pv-kind" style="color:${tint}">${esc(kind)}</span>
+          <span class="pv-kind">${esc(kind)}${host ? ' · ' + esc(host) : ''}</span>
         </div>
         <span class="pv-status ${dotCls}"><span class="ui-dot ${dotCls}"></span>${esc(statusLabel)}</span>
       </div>
-      <div class="pv-tile-metrics">
-        <span class="pv-metric"><b class="num">${count}</b> acct</span>
-        <span class="pv-metric"><b class="num">${models || '—'}</b> models</span>
-        <span class="pv-metric"><b class="num ${st.err ? 'bad' : ''}">${st.err || 0}</b> err</span>
+      <dl class="pv-tile-metrics">
+        <div><dt>Accounts</dt><dd class="num">${count}</dd></div>
+        <div><dt>Models</dt><dd class="num">${models || '—'}</dd></div>
+        <div><dt>Errors</dt><dd class="num ${st.err ? 'bad' : ''}">${st.err || 0}</dd></div>
+        <div><dt>${cd > 0 ? 'Cooldown' : 'Last sync'}</dt><dd class="num">${cd > 0 ? esc(fmtDur(cd)) : esc(lastSync)}</dd></div>
+      </dl>
+      ${lastErr ? `<div class="pv-tile-err" title="${esc(lastErr)}">${esc(lastErr)}</div>` : ''}
+      <div class="pv-tile-foot">
+        <span class="ui-small ui-muted">${esc(g.p.free ? 'free tier' : 'paid')}</span>
         <button class="pv-test" data-act="testall" data-mode="provider" data-provider="${esc(g.id)}">Test</button>
       </div>
-      ${lastErr ? `<div class="pv-tile-err" title="${esc(lastErr)}">${esc(lastErr)}</div>` : ''}
     </article>`;
   }
 
