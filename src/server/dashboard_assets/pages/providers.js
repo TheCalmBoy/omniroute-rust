@@ -478,6 +478,19 @@
   // 4-up grid of provider tiles, and one stacked-card page per provider.
   // Colour comes from this fork's copper tokens, not upstream's lime.
 
+  // Stable per-provider hue: same id always gets the same colour, so the grid
+  // is scannable without shipping a logo pack. Saturation is kept moderate so
+  // eleven of these side by side don't turn into confetti.
+  const TINTS = ['#e5ac82', '#8fb8a3', '#9aa8d8', '#d79a9a', '#c9a86a', '#8fc0c6', '#b79ad4', '#a8c47a', '#d4a0c0', '#84a9c9'];
+  function tintFor(id, offset) {
+    let h = 0;
+    const s = String(id || '');
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 9973;
+    // offset by position so two providers that hash to the same hue never sit
+    // side by side and read as a rendering bug
+    return TINTS[(h + (offset || 0)) % TINTS.length];
+  }
+
   function kindLabel(p) {
     const kinds = (p.serviceKinds || []).map((k) => String(k).toLowerCase());
     if (kinds.includes('llm') || kinds.some((k) => /chat|completion/.test(k))) return 'Chat';
@@ -489,7 +502,7 @@
     return 'Chat';
   }
 
-  function tileHtml(g) {
+  function tileHtml(g, idx) {
     const st = g.st || {};
     const count = (g.conns || []).length;
     const statusLabel = st.err ? (st.err === 1 ? 'error' : st.err + ' errors')
@@ -497,19 +510,27 @@
       : st.off ? 'Disabled' : 'Not tested';
     const dotCls = st.err ? 'err' : st.ok ? 'ok' : st.off ? 'off' : 'warn';
     const models = (g.p.models || []).length;
+    const tint = tintFor(g.id, idx);
+    const lastErr = (g.conns.find((c) => c.last_error && rowStatus(c, g.p).k === 'err') || {}).last_error || '';
+    const kind = kindLabel(g.p);
     return `<article class="pv-tile" data-tile="${esc(g.id)}" tabindex="0" role="link"
+        style="--tint:${tint}"
         aria-label="${esc(g.p.name || g.id)} — ${esc(statusLabel)}">
       <div class="pv-tile-top">
-        <span class="pv-logo pv-logo-tile" style="--tint:${esc(g.p.color || 'currentColor')}">${icon(esc(g.p.icon || 'dns'))}</span>
+        <span class="pv-logo pv-logo-tile">${icon(esc(g.p.icon || 'dns'))}</span>
         <div class="pv-tile-id">
           <h3 title="${esc(g.id)}">${esc(g.p.name || g.id)}</h3>
-          <span class="ui-chip">${esc(kindLabel(g.p))}</span>
+          <span class="pv-kind" style="color:${tint}">${esc(kind)}</span>
         </div>
-      </div>
-      <div class="pv-tile-foot">
         <span class="pv-status ${dotCls}"><span class="ui-dot ${dotCls}"></span>${esc(statusLabel)}</span>
+      </div>
+      <div class="pv-tile-metrics">
+        <span class="pv-metric"><b class="num">${count}</b> acct</span>
+        <span class="pv-metric"><b class="num">${models || '—'}</b> models</span>
+        <span class="pv-metric"><b class="num ${st.err ? 'bad' : ''}">${st.err || 0}</b> err</span>
         <button class="pv-test" data-act="testall" data-mode="provider" data-provider="${esc(g.id)}">Test</button>
       </div>
+      ${lastErr ? `<div class="pv-tile-err" title="${esc(lastErr)}">${esc(lastErr)}</div>` : ''}
     </article>`;
   }
 
