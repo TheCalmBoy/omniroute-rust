@@ -684,13 +684,15 @@
 
         <details class="disclose pv-util" id="pv-proxies">
           <summary><span class="material-symbols-outlined chev" style="font-size:16px">chevron_right</span>
-            Distribute proxies <span class="hint">one URL per line, applied to every account</span></summary>
+            Distribute proxies <span class="hint">random pick from the pool, one per account</span></summary>
           <div class="body">
-            <textarea class="ui-input pv-ta" id="pv-proxy-list" rows="3" spellcheck="false"
+            <label class="pv-check"><input type="checkbox" id="pv-proxy-pool" checked>Use the proxy pool</label>
+            <div class="ui-small ui-muted" id="pv-proxy-poolinfo">Reading the pool…</div>
+            <textarea class="ui-input pv-ta" id="pv-proxy-list" rows="3" spellcheck="false" hidden
               placeholder="socks5://host:1080&#10;http://user:pass@host:8080"></textarea>
             <div class="pv-util-row">
-              <label class="pv-check"><input type="checkbox" id="pv-proxy-rotate" checked>Round-robin across accounts (otherwise the first proxy goes to all)</label>
-              <button class="ui-btn" data-act="pv-apply-proxies" data-provider="${esc(g.id)}">Apply</button>
+              <label class="pv-check"><input type="checkbox" id="pv-proxy-rotate" checked>One proxy per account (otherwise the same proxy for all)</label>
+              <button class="ui-btn" data-act="pv-apply-proxies" data-provider="${esc(g.id)}">Distribute</button>
             </div>
             <div class="ui-small ui-muted" id="pv-proxy-out" role="status"></div>
           </div>
@@ -852,25 +854,60 @@
     }
   }
 
+  // Pull the pool (GET /v1/proxies) and keep only what can be attached to a
+  // single connection: enabled tunnels. CfRelay entries are URL prefixes, not
+  // tunnels, so they are assigned per provider instead.
+  async function poolProxies() {
+    try {
+      const res = await api('/v1/proxies');
+      const list = (res && res.proxies) || [];
+      return list.filter((p) => p && p.url && p.enabled !== false
+        && String(p.kind || '').toLowerCase() !== 'cf_relay');
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function shuffle(list) {
+    const out = list.slice();
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const t = out[i]; out[i] = out[j]; out[j] = t;
+    }
+    return out;
+  }
+
   async function distributeProxies(g, root) {
     const out = root.querySelector('#pv-proxy-out');
-    const list = String((root.querySelector('#pv-proxy-list') || {}).value || '')
-      .split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+    const usePool = !!(root.querySelector('#pv-proxy-pool') || {}).checked;
     const rotate = !!(root.querySelector('#pv-proxy-rotate') || {}).checked;
     if (!g || !g.conns.length) { if (out) out.textContent = 'No accounts on this provider.'; return; }
-    if (!list.length) { if (out) out.textContent = 'Paste at least one proxy URL.'; return; }
+    let urls = [];
+    if (usePool) {
+      const pool = await poolProxies();
+      if (!pool.length) {
+        if (out) out.textContent = 'Proxy pool is empty — add proxies on the Proxies page, or untick "Use the proxy pool" and paste URLs.';
+        return;
+      }
+      urls = shuffle(pool.map((p) => p.url));
+    } else {
+      urls = String((root.querySelector('#pv-proxy-list') || {}).value || '')
+        .split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+      if (!urls.length) { if (out) out.textContent = 'Paste at least one proxy URL.'; return; }
+    }
     const btn = root.querySelector('[data-act="pv-apply-proxies"]');
     if (btn) btn.disabled = true;
     let ok = 0, fail = 0;
     try {
       for (let i = 0; i < g.conns.length; i++) {
-        const url = rotate ? list[i % list.length] : list[0];
+        const url = rotate ? urls[i % urls.length] : urls[0];
         try { await patchConn(g.conns[i].id, { proxy_url: url }); ok += 1; } catch (e) { fail += 1; }
         if (out) out.textContent = 'Applying… ' + (i + 1) + '/' + g.conns.length;
       }
       if (out) {
         out.textContent = ok + ' account' + (ok === 1 ? '' : 's') + ' updated'
-          + (fail ? ' · ' + fail + ' failed' : '');
+          + (fail ? ' · ' + fail + ' failed' : '')
+          + (usePool ? ' · picked at random from ' + (rotate ? g.conns.length : 1) + ' of ' + urls.length + ' pool entries' : '');
       }
       refresh();
     } finally {
@@ -915,7 +952,22 @@
     const b1 = root.querySelector('[data-act="pv-open-batch"]');
     if (b1) b1.addEventListener('click', () => openPanel('#pv-batch'));
     const b2 = root.querySelector('[data-act="pv-open-proxies"]');
-    if (b2) b2.addEventListener('click', () => openPanel('#pv-proxies'));
+    const poolChk = root.querySelector('#pv-proxy-pool');
+    const poolTa = root.querySelector('#pv-proxy-list');
+    const poolInfo = root.querySelector('#pv-proxy-poolinfo');
+    const syncPoolUi = async () => {
+      const usingPool = !!(poolChk && poolChk.checked);
+      if (poolTa) poolTa.hidden = usingPool;
+      if (!poolInfo) return;
+      if (!usingPool) { poolInfo.textContent = 'Manual list — paste one URL per line.'; return; }
+      poolInfo.textContent = 'Reading the pool…';
+      const pool = await poolProxies();
+      poolInfo.textContent = pool.length
+        ? pool.length + ' usable prox' + (pool.length === 1 ? 'y' : 'ies') + ' in the pool — picked at random, one per account.'
+        : 'Pool is empty — add proxies on the Proxies page, or untick "Use the proxy pool".';
+    };
+    if (poolChk) poolChk.addEventListener('change', syncPoolUi);
+    if (b2) b2.addEventListener('click', () => { openPanel('#pv-proxies'); syncPoolUi(); });
     const b3 = root.querySelector('[data-act="pv-batch-add"]');
     if (b3) b3.addEventListener('click', () => batchAddAccounts(detailGroup(root), root));
     const b4 = root.querySelector('[data-act="pv-apply-proxies"]');

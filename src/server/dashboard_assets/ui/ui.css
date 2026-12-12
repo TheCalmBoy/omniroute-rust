@@ -646,6 +646,10 @@
   .pv-connfilter { flex-wrap: wrap; }
 }
 
+/* The UA rule for [hidden] loses to any author rule that sets display, so the
+   index toolbar stayed visible on a provider page even with hidden=true. */
+[hidden] { display: none !important; }
+
 .ui-rule { height: 1px; background: var(--table-cell-border); border: 0; margin: 0; }
 .sr-only {
   position: absolute;

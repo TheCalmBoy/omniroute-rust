@@ -1,0 +1,1320 @@
+{
+ "/v1/provider-catalog": {
+  "providers": [
+   {
+    "id": "anthropic",
+    "name": "Anthropic",
+    "alias": "anthropic",
+    "icon": "smart_toy",
+    "color": "#D97757",
+    "website": "https://platform.claude.com",
+    "category": "apikey",
+    "serviceKinds": [
+     "llm",
+     "imageToText"
+    ],
+    "auth": "apikey",
+    "freeTier": false,
+    "ide": false,
+    "risk": false,
+    "connected": true,
+    "hasKey": true,
+    "cooldownMs": 0,
+    "inFlight": 1,
+    "connectionId": "conn-anthropic-main",
+    "connectionIds": [
+     "conn-anthropic-main",
+     "conn-anthropic-backup"
+    ],
+    "enabled": true,
+    "models": [
+     "claude-opus-4-1",
+     "claude-sonnet-4-5",
+     "claude-haiku-4"
+    ],
+    "stats": {
+     "total": 2,
+     "connected": 2,
+     "error": 0,
+     "warning": 0,
+     "warningMaxFailures": 0,
+     "warningLastFailureRelative": null,
+     "errorCode": null,
+     "errorTime": null,
+     "allDisabled": false,
+     "expiryStatus": null,
+     "codexServiceTier": null
+    }
+   },
+   {
+    "id": "openai",
+    "name": "OpenAI",
+    "alias": "openai",
+    "icon": "auto_awesome",
+    "color": "#10A37F",
+    "website": "https://platform.openai.com",
+    "category": "apikey",
+    "serviceKinds": [
+     "llm",
+     "imageToText"
+    ],
+    "auth": "apikey",
+    "freeTier": false,
+    "ide": false,
+    "risk": false,
+    "connected": true,
+    "hasKey": true,
+    "cooldownMs": 0,
+    "inFlight": 0,
+    "connectionId": "conn-openai-a",
+    "connectionIds": [
+     "conn-openai-a",
+     "conn-openai-b"
+    ],
+    "enabled": true,
+    "models": [
+     "gpt-5.1",
+     "gpt-5.1-mini",
+     "gpt-4.1",
+     "o4-mini"
+    ],
+    "stats": {
+     "total": 2,
+     "connected": 1,
+     "error": 1,
+     "warning": 0,
+     "warningMaxFailures": 0,
+     "warningLastFailureRelative": null,
+     "errorCode": null,
+     "errorTime": null,
+     "allDisabled": false,
+     "expiryStatus": null,
+     "codexServiceTier": null
+    }
+   },
+   {
+    "id": "gemini",
+    "name": "Gemini (Google AI Studio)",
+    "alias": "gemini",
+    "icon": "diamond",
+    "color": "#4285F4",
+    "website": "https://aistudio.google.com",
+    "category": "apikey",
+    "serviceKinds": [
+     "llm",
+     "imageToText"
+    ],
+    "auth": "apikey",
+    "freeTier": true,
+    "ide": false,
+    "risk": true,
+    "freeNote": "Free tier available through Google AI Studio; current per-model quotas and regional limits apply",
+    "connected": true,
+    "hasKey": true,
+    "cooldownMs": 0,
+    "inFlight": 0,
+    "connectionId": "conn-gemini",
+    "connectionIds": [
+     "conn-gemini"
+    ],
+    "enabled": true,
+    "models": [
+     "gemini-3-pro",
+     "gemini-2.5-flash"
+    ],
+    "stats": {
+     "total": 1,
+     "connected": 1,
+     "error": 0,
+     "warning": 0,
+     "warningMaxFailures": 0,
+     "warningLastFailureRelative": null,
+     "errorCode": null,
+     "errorTime": null,
+     "allDisabled": false,
+     "expiryStatus": null,
+     "codexServiceTier": null
+    }
+   },
+   {
+    "id": "groq",
+    "name": "Groq",
+    "alias": "groq",
+    "icon": "speed",
+    "color": "#F55036",
+    "website": "https://groq.com",
+    "category": "apikey",
+    "serviceKinds": [
+     "llm",
+     "imageToText"
+    ],
+    "auth": "apikey",
+    "freeTier": true,
+    "ide": false,
+    "risk": true,
+    "freeNote": "Free plan: per-model caps (200K tokens/day per chat model; see console.groq.com/docs/rate-limits for RPM/RPD) \u2014 no payment method on file.",
+    "connected": true,
+    "hasKey": true,
+    "cooldownMs": 0,
+    "inFlight": 2,
+    "connectionId": "conn-groq",
+    "connectionIds": [
+     "conn-groq"
+    ],
+    "enabled": true,
+    "models": [
+     "llama-3.3-70b-versatile",
+     "mixtral-8x7b-32768"
+    ],
+    "stats": {
+     "total": 1,
+     "connected": 1,
+     "error": 0,
+     "warning": 0,
+     "warningMaxFailures": 0,
+     "warningLastFailureRelative": null,
+     "errorCode": null,
+     "errorTime": null,
+     "allDisabled": false,
+     "expiryStatus": null,
+     "codexServiceTier": null
+    }
+   },
+   {
+    "id": "deepseek",
+    "name": "DeepSeek",
+    "alias": "deepseek",
+    "icon": "bolt",
+    "color": "#4D6BFE",
+    "website": "https://platform.deepseek.com",
+    "category": "apikey",
+    "serviceKinds": [
+     "llm"
+    ],
+    "auth": "apikey",
+    "freeTier": true,
+    "ide": false,
+    "risk": false,
+    "freeNote": "5M free tokens on signup - no credit card required",
+    "connected": true,
+    "hasKey": true,
+    "cooldownMs": 0,
+    "inFlight": 0,
+    "connectionId": "conn-deepseek",
+    "connectionIds": [
+     "conn-deepseek"
+    ],
+    "enabled": true,
+    "models": [
+     "deepseek-chat",
+     "deepseek-reasoner"
+    ],
+    "stats": {
+     "total": 1,
+     "connected": 1,
+     "error": 0,
+     "warning": 0,
+     "warningMaxFailures": 0,
+     "warningLastFailureRelative": null,
+     "errorCode": null,
+     "errorTime": null,
+     "allDisabled": false,
+     "expiryStatus": null,
+     "codexServiceTier": null
+    }
+   },
+   {
+    "id": "openrouter",
+    "name": "OpenRouter",
+    "alias": "openrouter",
+    "icon": "router",
+    "color": "#F97316",
+    "website": "https://openrouter.ai",
+    "category": "aggregator",
+    "serviceKinds": [
+     "llm",
+     "imageToText"
+    ],
+    "auth": "apikey",
+    "freeTier": true,
+    "ide": false,
+    "risk": false,
+    "freeNote": "Free models at $0/token with :free suffix - 20 RPM / 200 RPD",
+    "aggregator": true,
+    "connected": true,
+    "hasKey": true,
+    "cooldownMs": 47000,
+    "inFlight": 0,
+    "connectionId": "conn-openrouter",
+    "connectionIds": [
+     "conn-openrouter"
+    ],
+    "enabled": true,
+    "models": [
+     "anthropic/claude-sonnet-4.5",
+     "openai/gpt-5.1",
+     "google/gemini-3-pro"
+    ],
+    "stats": {
+     "total": 1,
+     "connected": 1,
+     "error": 0,
+     "warning": 0,
+     "warningMaxFailures": 0,
+     "warningLastFailureRelative": null,
+     "errorCode": null,
+     "errorTime": null,
+     "allDisabled": false,
+     "expiryStatus": null,
+     "codexServiceTier": null
+    }
+   },
+   {
+    "id": "xai",
+    "name": "xAI (Grok)",
+    "alias": "xai",
+    "icon": "auto_awesome",
+    "color": "#1DA1F2",
+    "website": "https://x.ai",
+    "category": "apikey",
+    "serviceKinds": [
+     "llm",
+     "imageToText"
+    ],
+    "auth": "apikey",
+    "freeTier": false,
+    "ide": false,
+    "risk": true,
+    "connected": true,
+    "hasKey": false,
+    "cooldownMs": 0,
+    "inFlight": 0,
+    "connectionId": "conn-xai",
+    "connectionIds": [
+     "conn-xai"
+    ],
+    "enabled": true,
+    "models": [
+     "grok-4",
+     "grok-4-fast"
+    ],
+    "stats": {
+     "total": 1,
+     "connected": 1,
+     "error": 0,
+     "warning": 0,
+     "warningMaxFailures": 0,
+     "warningLastFailureRelative": null,
+     "errorCode": null,
+     "errorTime": null,
+     "allDisabled": false,
+     "expiryStatus": null,
+     "codexServiceTier": null
+    }
+   },
+   {
+    "id": "mistral",
+    "name": "Mistral",
+    "alias": "mistral",
+    "icon": "air",
+    "color": "#FF7000",
+    "website": "https://mistral.ai",
+    "category": "apikey",
+    "serviceKinds": [
+     "llm",
+     "imageToText"
+    ],
+    "auth": "apikey",
+    "freeTier": true,
+    "ide": false,
+    "risk": false,
+    "freeNote": "Free Experiment tier: rate-limited access to all models, no credit card required",
+    "connected": false,
+    "hasKey": false,
+    "cooldownMs": 0,
+    "inFlight": 0,
+    "connectionId": "conn-mistral",
+    "connectionIds": [
+     "conn-mistral"
+    ],
+    "enabled": true,
+    "models": [
+     "mistral-large-latest",
+     "codestral-latest"
+    ],
+    "stats": {
+     "total": 1,
+     "connected": 0,
+     "error": 1,
+     "warning": 0,
+     "warningMaxFailures": 0,
+     "warningLastFailureRelative": null,
+     "errorCode": null,
+     "errorTime": null,
+     "allDisabled": false,
+     "expiryStatus": null,
+     "codexServiceTier": null
+    }
+   },
+   {
+    "id": "cerebras",
+    "name": "Cerebras",
+    "alias": "cerebras",
+    "icon": "memory",
+    "color": "#FF4F00",
+    "website": "https://inference.cerebras.ai",
+    "category": "apikey",
+    "serviceKinds": [
+     "llm"
+    ],
+    "auth": "apikey",
+    "freeTier": true,
+    "ide": false,
+    "risk": false,
+    "freeNote": "One-time $5 signup credit (30-day validity); a payment method is required. Not a recurring free tier.",
+    "connected": false,
+    "hasKey": true,
+    "cooldownMs": 0,
+    "inFlight": 0,
+    "connectionId": "conn-cerebras",
+    "connectionIds": [
+     "conn-cerebras"
+    ],
+    "enabled": false,
+    "models": [
+     "llama-3.3-70b"
+    ],
+    "stats": {
+     "total": 1,
+     "connected": 0,
+     "error": 0,
+     "warning": 0,
+     "warningMaxFailures": 0,
+     "warningLastFailureRelative": null,
+     "errorCode": null,
+     "errorTime": null,
+     "allDisabled": true,
+     "expiryStatus": null,
+     "codexServiceTier": null
+    }
+   },
+   {
+    "id": "ollama-local",
+    "name": "Ollama",
+    "alias": "ollama",
+    "icon": "pets",
+    "color": "#58A6FF",
+    "website": "https://ollama.com",
+    "category": "local",
+    "serviceKinds": [
+     "llm"
+    ],
+    "auth": "apikey",
+    "freeTier": false,
+    "ide": false,
+    "risk": false,
+    "connected": true,
+    "hasKey": false,
+    "cooldownMs": 0,
+    "inFlight": 0,
+    "connectionId": "conn-ollama",
+    "connectionIds": [
+     "conn-ollama"
+    ],
+    "enabled": true,
+    "models": [
+     "qwen3-coder:30b",
+     "llama3.3:70b"
+    ],
+    "stats": {
+     "total": 1,
+     "connected": 1,
+     "error": 0,
+     "warning": 0,
+     "warningMaxFailures": 0,
+     "warningLastFailureRelative": null,
+     "errorCode": null,
+     "errorTime": null,
+     "allDisabled": false,
+     "expiryStatus": null,
+     "codexServiceTier": null
+    }
+   }
+  ],
+  "total": 10,
+  "compatibleNodes": [
+   {
+    "id": "openai-compatible-my-gateway",
+    "connectionId": "conn-compat-mygw",
+    "name": "my-gateway",
+    "kind": "openai",
+    "apiType": null,
+    "enabled": true,
+    "hasKey": true,
+    "models": [
+     "gpt-5.1",
+     "qwen3-235b"
+    ],
+    "stats": {
+     "total": 1,
+     "connected": 1,
+     "error": 0,
+     "warning": 0,
+     "allDisabled": false,
+     "expiryStatus": null
+    }
+   }
+  ],
+  "expirations": {
+   "summary": {
+    "expired": 0,
+    "expiringSoon": 0
+   },
+   "list": []
+  },
+  "blockedProviders": [],
+  "openRouterStats": []
+ },
+ "/v1/provider-connections": {
+  "connections": [
+   {
+    "id": "conn-anthropic-main",
+    "provider": "anthropic",
+    "name": "main",
+    "api_key": "sk-ant-a\u2026f3a1",
+    "baseUrl": null,
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": null,
+    "models": [],
+    "enabled": true,
+    "syncedModels": [
+     "claude-opus-4-1",
+     "claude-sonnet-4-5",
+     "claude-haiku-4"
+    ],
+    "syncedAtMs": 1797033273103,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1795219233103
+   },
+   {
+    "id": "conn-anthropic-backup",
+    "provider": "anthropic",
+    "name": "backup (EU)",
+    "api_key": "sk-ant-b\u2026c902",
+    "baseUrl": null,
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": "socks5://10.0.0.4:1080",
+    "models": [
+     "claude-sonnet-4-5"
+    ],
+    "enabled": true,
+    "syncedModels": [],
+    "syncedAtMs": 0,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1796256033103
+   },
+   {
+    "id": "conn-openai-a",
+    "provider": "openai",
+    "name": "team-a",
+    "api_key": "sk-proj-\u20264b19",
+    "baseUrl": null,
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": null,
+    "models": [],
+    "enabled": true,
+    "syncedModels": [
+     "gpt-5.1",
+     "gpt-5.1-mini",
+     "gpt-4.1",
+     "o4-mini"
+    ],
+    "syncedAtMs": 1797022833103,
+    "modelMetadata": {},
+    "hiddenModels": [
+     "o4-mini"
+    ],
+    "created_at_ms": 1794441633103
+   },
+   {
+    "id": "conn-openai-b",
+    "provider": "openai",
+    "name": "team-b (paused)",
+    "api_key": "sk-proj-\u2026dd42",
+    "baseUrl": null,
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": null,
+    "models": [
+     "gpt-4.1"
+    ],
+    "enabled": false,
+    "syncedModels": [],
+    "syncedAtMs": 1796688033103,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1795996833103
+   },
+   {
+    "id": "conn-gemini",
+    "provider": "gemini",
+    "name": "studio",
+    "api_key": "AIza\u20269f7c",
+    "baseUrl": null,
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": null,
+    "models": [],
+    "enabled": true,
+    "syncedModels": [
+     "gemini-3-pro",
+     "gemini-2.5-flash"
+    ],
+    "syncedAtMs": 1797030333103,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1795478433103
+   },
+   {
+    "id": "conn-groq",
+    "provider": "groq",
+    "name": "free tier",
+    "api_key": "gsk_\u2026a710",
+    "baseUrl": null,
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": null,
+    "models": [],
+    "enabled": true,
+    "syncedModels": [
+     "llama-3.3-70b-versatile",
+     "mixtral-8x7b-32768"
+    ],
+    "syncedAtMs": 1797032913103,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1795737633103
+   },
+   {
+    "id": "conn-deepseek",
+    "provider": "deepseek",
+    "name": "main",
+    "api_key": "sk-\u20260c3b",
+    "baseUrl": null,
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": null,
+    "models": [],
+    "enabled": true,
+    "syncedModels": [
+     "deepseek-chat",
+     "deepseek-reasoner"
+    ],
+    "syncedAtMs": 1797026433103,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1794873633103
+   },
+   {
+    "id": "conn-openrouter",
+    "provider": "openrouter",
+    "name": "gateway",
+    "api_key": "sk-or-v1-\u2026e8d0",
+    "baseUrl": null,
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": "socks5://10.0.0.9:1080",
+    "models": [],
+    "enabled": true,
+    "syncedModels": [
+     "anthropic/claude-sonnet-4.5",
+     "openai/gpt-5.1",
+     "google/gemini-3-pro"
+    ],
+    "syncedAtMs": 1797031233103,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1796515233103
+   },
+   {
+    "id": "conn-xai",
+    "provider": "xai",
+    "name": "self-hosted mirror",
+    "api_key": null,
+    "baseUrl": "https://xai.internal.example/v1",
+    "apiType": "responses",
+    "chatPath": null,
+    "proxyUrl": null,
+    "models": [
+     "grok-4",
+     "grok-4-fast"
+    ],
+    "enabled": true,
+    "syncedModels": [],
+    "syncedAtMs": 0,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1796774433103
+   },
+   {
+    "id": "conn-mistral",
+    "provider": "mistral",
+    "name": "unconfigured",
+    "api_key": null,
+    "baseUrl": null,
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": null,
+    "models": [],
+    "enabled": true,
+    "syncedModels": [],
+    "syncedAtMs": 0,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1796860833103
+   },
+   {
+    "id": "conn-cerebras",
+    "provider": "cerebras",
+    "name": "trial",
+    "api_key": "csk-\u202612ab",
+    "baseUrl": null,
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": null,
+    "models": [],
+    "enabled": false,
+    "syncedModels": [],
+    "syncedAtMs": 1796428833103,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1796428833103
+   },
+   {
+    "id": "conn-ollama",
+    "provider": "ollama-local",
+    "name": "workstation",
+    "api_key": null,
+    "baseUrl": "http://127.0.0.1:11434/v1",
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": null,
+    "models": [
+     "qwen3-coder:30b",
+     "llama3.3:70b"
+    ],
+    "enabled": true,
+    "syncedModels": [],
+    "syncedAtMs": 1797033153103,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1793577633103
+   },
+   {
+    "id": "conn-compat-mygw",
+    "provider": "openai-compatible-my-gateway",
+    "name": "my-gateway",
+    "api_key": "gw-\u20267711",
+    "baseUrl": "https://gw.example.com/v1",
+    "apiType": null,
+    "chatPath": null,
+    "proxyUrl": null,
+    "models": [
+     "gpt-5.1",
+     "qwen3-235b"
+    ],
+    "enabled": true,
+    "syncedModels": [],
+    "syncedAtMs": 1797032073103,
+    "modelMetadata": {},
+    "hiddenModels": [],
+    "created_at_ms": 1796601633103
+   }
+  ]
+ },
+ "/v1/provider-quotas": {
+  "accounts": [
+   {
+    "provider": "anthropic",
+    "format": "anthropic",
+    "hasKey": true,
+    "active": true,
+    "windowHits": 1841,
+    "concurrent": 1,
+    "cooldownMs": 0,
+    "severity": "healthy",
+    "tier": "paid",
+    "authKind": "apikey",
+    "balance": 42.5,
+    "currency": "USD",
+    "cutoff": null,
+    "note": null,
+    "updatedAtMs": 1797030033103
+   },
+   {
+    "provider": "openrouter",
+    "format": "openai",
+    "hasKey": true,
+    "active": false,
+    "windowHits": 512,
+    "concurrent": 0,
+    "cooldownMs": 47000,
+    "severity": "warning",
+    "tier": "free",
+    "authKind": "apikey",
+    "balance": 0.0,
+    "currency": "USD",
+    "cutoff": 25,
+    "note": "free lane throttled",
+    "updatedAtMs": 1797033033103
+   },
+   {
+    "provider": "gemini",
+    "format": "gemini",
+    "hasKey": true,
+    "active": true,
+    "windowHits": 96,
+    "concurrent": 0,
+    "cooldownMs": 0,
+    "severity": "healthy",
+    "tier": "free",
+    "authKind": "apikey",
+    "balance": null,
+    "currency": null,
+    "cutoff": null,
+    "note": null,
+    "updatedAtMs": 1797033513103
+   }
+  ],
+  "summary": {
+   "total": 3,
+   "critical": 0,
+   "warning": 1,
+   "healthy": 2
+  }
+ },
+ "/v1/providers": [
+  {
+   "id": "anthropic",
+   "format": "anthropic",
+   "baseUrl": "https://api.anthropic.com",
+   "authType": "api_key",
+   "isLocal": false,
+   "hasKey": true,
+   "connected": true,
+   "inFlight": 1,
+   "cooldownMs": 0
+  },
+  {
+   "id": "openai",
+   "format": "openai",
+   "baseUrl": "https://api.openai.com/v1",
+   "authType": "api_key",
+   "isLocal": false,
+   "hasKey": true,
+   "connected": true,
+   "inFlight": 0,
+   "cooldownMs": 0
+  },
+  {
+   "id": "gemini",
+   "format": "gemini",
+   "baseUrl": "https://generativelanguage.googleapis.com",
+   "authType": "api_key",
+   "isLocal": false,
+   "hasKey": true,
+   "connected": true,
+   "inFlight": 0,
+   "cooldownMs": 0
+  },
+  {
+   "id": "openrouter",
+   "format": "openai",
+   "baseUrl": "https://openrouter.ai/api/v1",
+   "authType": "api_key",
+   "isLocal": false,
+   "hasKey": true,
+   "connected": true,
+   "inFlight": 0,
+   "cooldownMs": 47000
+  },
+  {
+   "id": "ollama-local",
+   "format": "openai",
+   "baseUrl": "http://127.0.0.1:11434/v1",
+   "authType": "none",
+   "isLocal": true,
+   "hasKey": false,
+   "connected": true,
+   "inFlight": 0,
+   "cooldownMs": 0
+  }
+ ],
+ "/v1/models": {
+  "object": "list",
+  "data": [
+   {
+    "id": "anthropic/claude-opus-4-1",
+    "object": "model",
+    "provider": "anthropic",
+    "name": "claude-opus-4-1",
+    "contextLength": 200000
+   },
+   {
+    "id": "anthropic/claude-sonnet-4-5",
+    "object": "model",
+    "provider": "anthropic",
+    "name": "claude-sonnet-4-5",
+    "contextLength": 200000
+   },
+   {
+    "id": "anthropic/claude-haiku-4",
+    "object": "model",
+    "provider": "anthropic",
+    "name": "claude-haiku-4",
+    "contextLength": 200000
+   },
+   {
+    "id": "openai/gpt-5.1",
+    "object": "model",
+    "provider": "openai",
+    "name": "gpt-5.1",
+    "contextLength": 200000
+   },
+   {
+    "id": "openai/gpt-5.1-mini",
+    "object": "model",
+    "provider": "openai",
+    "name": "gpt-5.1-mini",
+    "contextLength": 200000
+   },
+   {
+    "id": "openai/gpt-4.1",
+    "object": "model",
+    "provider": "openai",
+    "name": "gpt-4.1",
+    "contextLength": 200000
+   },
+   {
+    "id": "openai/o4-mini",
+    "object": "model",
+    "provider": "openai",
+    "name": "o4-mini",
+    "contextLength": 200000
+   },
+   {
+    "id": "gemini/gemini-3-pro",
+    "object": "model",
+    "provider": "gemini",
+    "name": "gemini-3-pro",
+    "contextLength": 200000
+   },
+   {
+    "id": "gemini/gemini-2.5-flash",
+    "object": "model",
+    "provider": "gemini",
+    "name": "gemini-2.5-flash",
+    "contextLength": 200000
+   },
+   {
+    "id": "groq/llama-3.3-70b-versatile",
+    "object": "model",
+    "provider": "groq",
+    "name": "llama-3.3-70b-versatile",
+    "contextLength": 200000
+   },
+   {
+    "id": "groq/mixtral-8x7b-32768",
+    "object": "model",
+    "provider": "groq",
+    "name": "mixtral-8x7b-32768",
+    "contextLength": 200000
+   },
+   {
+    "id": "deepseek/deepseek-chat",
+    "object": "model",
+    "provider": "deepseek",
+    "name": "deepseek-chat",
+    "contextLength": 200000
+   },
+   {
+    "id": "deepseek/deepseek-reasoner",
+    "object": "model",
+    "provider": "deepseek",
+    "name": "deepseek-reasoner",
+    "contextLength": 200000
+   },
+   {
+    "id": "openrouter/anthropic/claude-sonnet-4.5",
+    "object": "model",
+    "provider": "openrouter",
+    "name": "anthropic/claude-sonnet-4.5",
+    "contextLength": 200000
+   },
+   {
+    "id": "openrouter/openai/gpt-5.1",
+    "object": "model",
+    "provider": "openrouter",
+    "name": "openai/gpt-5.1",
+    "contextLength": 200000
+   },
+   {
+    "id": "openrouter/google/gemini-3-pro",
+    "object": "model",
+    "provider": "openrouter",
+    "name": "google/gemini-3-pro",
+    "contextLength": 200000
+   },
+   {
+    "id": "xai/grok-4",
+    "object": "model",
+    "provider": "xai",
+    "name": "grok-4",
+    "contextLength": 200000
+   },
+   {
+    "id": "xai/grok-4-fast",
+    "object": "model",
+    "provider": "xai",
+    "name": "grok-4-fast",
+    "contextLength": 200000
+   },
+   {
+    "id": "mistral/mistral-large-latest",
+    "object": "model",
+    "provider": "mistral",
+    "name": "mistral-large-latest",
+    "contextLength": 200000
+   },
+   {
+    "id": "mistral/codestral-latest",
+    "object": "model",
+    "provider": "mistral",
+    "name": "codestral-latest",
+    "contextLength": 200000
+   },
+   {
+    "id": "cerebras/llama-3.3-70b",
+    "object": "model",
+    "provider": "cerebras",
+    "name": "llama-3.3-70b",
+    "contextLength": 200000
+   },
+   {
+    "id": "ollama-local/qwen3-coder:30b",
+    "object": "model",
+    "provider": "ollama-local",
+    "name": "qwen3-coder:30b",
+    "contextLength": 200000
+   },
+   {
+    "id": "ollama-local/llama3.3:70b",
+    "object": "model",
+    "provider": "ollama-local",
+    "name": "llama3.3:70b",
+    "contextLength": 200000
+   }
+  ]
+ },
+ "/v1/provider-connections/conn-anthropic-main/models": {
+  "id": "conn-anthropic-main",
+  "provider": "anthropic",
+  "manual": [],
+  "synced": [
+   "claude-opus-4-1",
+   "claude-sonnet-4-5",
+   "claude-haiku-4"
+  ],
+  "modelMetadata": {},
+  "syncedAtMs": 1797033273103,
+  "registry": [],
+  "hidden": [],
+  "effective": [
+   "claude-sonnet-4-5",
+   "claude-opus-4-1",
+   "claude-sonnet-4-5-20260101"
+  ],
+  "capabilities": {},
+  "cards": [
+   {
+    "model": "claude-sonnet-4-5",
+    "source": "synced",
+    "hidden": false,
+    "capabilities": {
+     "contextWindow": 200000,
+     "maxOutputTokens": 8192,
+     "input": [
+      "text",
+      "image"
+     ],
+     "supportsVision": true,
+     "supportsPdf": false,
+     "supportsReasoning": true,
+     "reasoningEfforts": [
+      "low",
+      "medium",
+      "high"
+     ]
+    }
+   },
+   {
+    "model": "claude-opus-4-1",
+    "source": "synced",
+    "hidden": false,
+    "capabilities": {
+     "contextWindow": 200000,
+     "maxOutputTokens": 8192,
+     "input": [
+      "text",
+      "image"
+     ],
+     "supportsVision": true,
+     "supportsPdf": false,
+     "supportsReasoning": true,
+     "reasoningEfforts": [
+      "low",
+      "medium",
+      "high"
+     ]
+    }
+   },
+   {
+    "model": "claude-haiku-4",
+    "source": "synced",
+    "hidden": true,
+    "capabilities": {
+     "contextWindow": 200000,
+     "maxOutputTokens": 8192,
+     "input": [
+      "text",
+      "image"
+     ],
+     "supportsVision": true,
+     "supportsPdf": false,
+     "supportsReasoning": true,
+     "reasoningEfforts": [
+      "low",
+      "medium",
+      "high"
+     ]
+    }
+   },
+   {
+    "model": "claude-sonnet-4-5-20260101",
+    "source": "manual",
+    "hidden": false,
+    "capabilities": {
+     "contextWindow": 200000,
+     "maxOutputTokens": 8192,
+     "input": [
+      "text",
+      "image"
+     ],
+     "supportsVision": true,
+     "supportsPdf": false,
+     "supportsReasoning": true,
+     "reasoningEfforts": [
+      "low",
+      "medium",
+      "high"
+     ]
+    }
+   }
+  ]
+ },
+ "/v1/provider-connections/conn-openai-a/models": {
+  "id": "conn-openai-a",
+  "provider": "openai",
+  "manual": [],
+  "synced": [
+   "gpt-5.1",
+   "gpt-5.1-mini",
+   "gpt-4.1",
+   "o4-mini"
+  ],
+  "modelMetadata": {},
+  "syncedAtMs": 1797022833103,
+  "registry": [],
+  "hidden": [
+   "o4-mini"
+  ],
+  "effective": [
+   "gpt-5.1",
+   "gpt-4.1",
+   "gpt-5.1-chat-latest"
+  ],
+  "capabilities": {},
+  "cards": [
+   {
+    "model": "gpt-5.1",
+    "source": "synced",
+    "hidden": false,
+    "capabilities": {
+     "contextWindow": 200000,
+     "maxOutputTokens": 8192,
+     "input": [
+      "text",
+      "image"
+     ],
+     "supportsVision": true,
+     "supportsPdf": false,
+     "supportsReasoning": true,
+     "reasoningEfforts": [
+      "low",
+      "medium",
+      "high"
+     ]
+    }
+   },
+   {
+    "model": "gpt-4.1",
+    "source": "synced",
+    "hidden": false,
+    "capabilities": {
+     "contextWindow": 200000,
+     "maxOutputTokens": 8192,
+     "input": [
+      "text",
+      "image"
+     ],
+     "supportsVision": true,
+     "supportsPdf": false,
+     "supportsReasoning": true,
+     "reasoningEfforts": [
+      "low",
+      "medium",
+      "high"
+     ]
+    }
+   },
+   {
+    "model": "o4-mini",
+    "source": "synced",
+    "hidden": true,
+    "capabilities": {
+     "contextWindow": 200000,
+     "maxOutputTokens": 8192,
+     "input": [
+      "text",
+      "image"
+     ],
+     "supportsVision": true,
+     "supportsPdf": false,
+     "supportsReasoning": true,
+     "reasoningEfforts": [
+      "low",
+      "medium",
+      "high"
+     ]
+    }
+   },
+   {
+    "model": "gpt-5.1-chat-latest",
+    "source": "manual",
+    "hidden": false,
+    "capabilities": {
+     "contextWindow": 200000,
+     "maxOutputTokens": 8192,
+     "input": [
+      "text",
+      "image"
+     ],
+     "supportsVision": true,
+     "supportsPdf": false,
+     "supportsReasoning": true,
+     "reasoningEfforts": [
+      "low",
+      "medium",
+      "high"
+     ]
+    }
+   }
+  ]
+ },
+ "/v1/providers/test-batch": {
+  "mode": "all",
+  "summary": {
+   "total": 9,
+   "passed": 8,
+   "failed": 1
+  },
+  "testedAt": 1797033633103,
+  "results": [
+   {
+    "connectionName": "main",
+    "provider": "anthropic",
+    "valid": true,
+    "latencyMs": 412,
+    "error": null,
+    "diagnosis": null
+   },
+   {
+    "connectionName": "backup (EU)",
+    "provider": "anthropic",
+    "valid": true,
+    "latencyMs": 688,
+    "error": null,
+    "diagnosis": null
+   },
+   {
+    "connectionName": "team-a",
+    "provider": "openai",
+    "valid": true,
+    "latencyMs": 531,
+    "error": null,
+    "diagnosis": null
+   },
+   {
+    "connectionName": "team-b (paused)",
+    "provider": "openai",
+    "valid": false,
+    "latencyMs": 1203,
+    "error": "401 invalid_api_key: the key was revoked upstream",
+    "diagnosis": {
+     "type": "auth_failed"
+    }
+   }
+  ]
+ },
+ "/v1/proxies": {
+  "proxies": [
+   {
+    "id": "px-1",
+    "name": "CF relay 1",
+    "kind": "cf_relay",
+    "url": "https://relay1.example",
+    "enabled": true
+   },
+   {
+    "id": "px-2",
+    "name": "SOCKS5 EU",
+    "kind": "socks5",
+    "url": "socks5h://10.0.0.5:1080",
+    "enabled": true
+   },
+   {
+    "id": "px-3",
+    "name": "HTTP US",
+    "kind": "http",
+    "url": "http://10.0.0.6:8080",
+    "enabled": true
+   },
+   {
+    "id": "px-4",
+    "name": "HTTP off",
+    "kind": "http",
+    "url": "http://10.0.0.7:8080",
+    "enabled": false
+   }
+  ],
+  "provider_assignments": {
+   "openrouter": "px-1"
+  },
+  "upstream": {}
+ }
+}
