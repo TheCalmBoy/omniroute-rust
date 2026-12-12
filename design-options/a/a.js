@@ -2,9 +2,9 @@
 // Consumes ../shared/kit.js only; every override lives in ./a.css.
 // Class prefix `ax-` keeps these rules off b.js (settings/gallery) selectors.
 import {
-  html, useState, useEffect,
+  html, useState,
   PageHeader, Card, Toolbar, Search, Segmented, Spacer, Button, IconButton,
-  Chip, DataTable, Empty, ErrorBox, Skeleton, Icon, Field, Popover, Drawer, compact,
+  Chip, DataTable, Empty, Icon, Field, Popover, Drawer, compact,
 } from '../shared/kit.js';
 
 const cx = (...p) => p.filter(Boolean).join(' ');
@@ -223,7 +223,7 @@ export function Dashboard() {
     </div>
 
     <${Card} title="Recent requests" flush
-      chip=${html`<${Chip}>${state === 'empty' ? 0 : rows.length} shown<//>`}>
+      chip=${html`<${Chip}>${state === 'loading' ? 'loading…' : state === 'error' ? 'failed' : `${rows.length} shown`}<//>`}>
       <${Toolbar}>
         <${Search} value=${q} onInput=${(v) => { setQ(v); }} placeholder="Provider or model…" />
         <${Segmented} value=${tab} onChange=${onTab} options=${[
@@ -242,7 +242,7 @@ export function Dashboard() {
           error=${state === 'error' ? 'GET /v1/logs failed — 503 Service Unavailable' : null}
           onRetry=${() => { setState('loading'); setTimeout(() => setState('populated'), 700); }}
           empty=${html`<${Empty} icon="bolt" text="No requests match these filters."
-            action=${html`<${Button} variant="ghost" onClick=${() => { setQ(''); setTab('all'); clearFilters(); }}>Reset filters<//>`} />`} />
+            action=${html`<${Button} variant="ghost" onClick=${() => { setQ(''); setTab('all'); clearFilters(); setState('populated'); }}>Reset filters<//>`} />`} />
       </div>
     <//>
 
@@ -310,7 +310,9 @@ export function Providers() {
   const [f, setF] = useState({ errors: false, disabled: false, oauth: false });
   const [selId, setSelId] = useState(null);
   const [draft, setDraft] = useState(null);
+  const [isNew, setIsNew] = useState(false);
   const [savedAt, setSavedAt] = useState(null);
+  const [tested, setTested] = useState({});
 
   const sel = list.find((p) => p.id === selId) || null;
 
@@ -333,19 +335,51 @@ export function Providers() {
     if (!p) return;
     setDraft({ ...p });
     setSavedAt(null);
+    setIsNew(false);
     setSelId(id);
   };
-  const closeP = () => { setSelId(null); setDraft(null); setSavedAt(null); };
+  const addNew = () => {
+    setDraft({
+      id: '', name: '', provider: 'OpenAI', auth_kind: 'api_key', active: true,
+      models_count: 0, requests: 0, last_error: null, base: 'https://', weight: 50,
+    });
+    setSelId(null);
+    setSavedAt(null);
+    setIsNew(true);
+  };
+  const closeP = () => { setSelId(null); setDraft(null); setSavedAt(null); setIsNew(false); };
   const set = (k, v) => setDraft((d) => ({ ...d, [k]: v }));
-  const dirty = !!(sel && draft && ['name', 'base', 'weight', 'auth_kind', 'active']
-    .some((k) => draft[k] !== sel[k]));
+  const dirty = !!(draft && (isNew
+    ? !!(draft.name.trim() && draft.base.trim())
+    : sel && ['name', 'base', 'weight', 'auth_kind', 'active'].some((k) => draft[k] !== sel[k])));
 
   const save = () => {
     if (!draft) return;
-    setList((ls) => ls.map((p) => (p.id === draft.id ? { ...draft } : p)));
+    if (isNew) {
+      const id = 'p-' + Date.now().toString(36);
+      setList((ls) => [...ls, { ...draft, id, last_error: null }]);
+      setIsNew(false);
+      setSelId(id);
+      setDraft({ ...draft, id, last_error: null });
+    } else {
+      setList((ls) => ls.map((p) => (p.id === draft.id ? { ...draft } : p)));
+    }
     setSavedAt(new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
   };
-  const discard = () => { if (sel) setDraft({ ...sel }); };
+  const discard = () => {
+    if (isNew) setDraft((d) => ({ ...d, name: '', base: 'https://' }));
+    else if (sel) setDraft({ ...sel });
+  };
+
+  const runTest = (id) => {
+    const ms = 180 + ((id.length * 97) % 480);
+    setTested((t) => ({ ...t, [id]: ms }));
+    openP(id);
+  };
+  const removeP = (id) => {
+    setList((ls) => ls.filter((p) => p.id !== id));
+    if (selId === id) closeP();
+  };
 
   const exportJson = () => {
     const blob = new Blob([JSON.stringify(list, null, 2)], { type: 'application/json' });
@@ -358,8 +392,9 @@ export function Providers() {
 
   const onTableClick = (e) => {
     if (e.target.closest('.row-acts')) return;
-    const cell = e.target.closest('[data-pid]');
-    if (cell) openP(cell.dataset.pid);
+    const tr = e.target.closest('tbody tr');
+    const hit = tr && tr.querySelector('[data-pid]');
+    if (hit) openP(hit.dataset.pid);
   };
 
   const render = (p, c) => {
@@ -385,9 +420,12 @@ export function Providers() {
       </span>`;
     if (c.key === 'acts') return html`
       <span class="row-acts">
-        <${IconButton} icon="bolt" title=${`Test ${p.name}`} onClick=${(e) => { e.stopPropagation(); }} />
-        <${IconButton} icon="edit" title=${`Edit ${p.name}`} onClick=${(e) => { e.stopPropagation(); openP(p.id); }} />
-        <${IconButton} icon="delete" title=${`Delete ${p.name}`} onClick=${(e) => { e.stopPropagation(); }} />
+        <${IconButton} icon="bolt" title=${`Test ${p.name}`}
+          onClick=${(e) => { e.stopPropagation(); runTest(p.id); }} />
+        <${IconButton} icon="edit" title=${`Edit ${p.name}`}
+          onClick=${(e) => { e.stopPropagation(); openP(p.id); }} />
+        <${IconButton} icon="delete" title=${`Delete ${p.name}`}
+          onClick=${(e) => { e.stopPropagation(); removeP(p.id); }} />
       </span>`;
     return p[c.key];
   };
@@ -396,14 +434,13 @@ export function Providers() {
     <div class="ax-head">
       <${PageHeader} title="Providers"
         sub="Upstream accounts in rotation, their credentials and failure state."
-        actions=${html`<${StateSwitch} value=${state} onChange=${setState} />`} />
-      <div class="ax-head-cta">
-        <${Button} variant="primary" icon="add">Add provider<//>
-      </div>
+        actions=${html`
+          <${StateSwitch} value=${state} onChange=${setState} />
+          <${Button} variant="primary" icon="add" onClick=${addNew}>Add provider<//>`} />
     </div>
 
     <${Card} flush
-      chip=${null}>
+      footer=${`${rows.length} of ${list.length} providers shown · ${list.filter((p) => p.active).length} in rotation`}>
       <${Toolbar}>
         <${Search} value=${q} onInput=${setQ} placeholder="Name, provider or base URL…" />
         <${Segmented} value=${tab} onChange=${setTab} options=${[
@@ -424,39 +461,43 @@ export function Providers() {
           error=${state === 'error' ? 'GET /v1/providers failed — connection refused on 127.0.0.1:8080' : null}
           onRetry=${() => { setState('loading'); setTimeout(() => setState('populated'), 700); }}
           empty=${html`<${Empty} icon="dns" text="No providers connected yet."
-            action=${html`<${Button} variant="ghost" icon="add">Add provider<//>`} />`} />
+            action=${html`<${Button} variant="ghost" icon="add" onClick=${addNew}>Add provider<//>`} />`} />
       </div>
     <//>
 
-    <${Drawer} open=${!!sel} title=${sel ? sel.name : ''} onClose=${closeP}
-      footer=${sel ? html`
+    <${Drawer} open=${!!draft} title=${isNew ? 'New provider' : sel ? sel.name : ''} onClose=${closeP}
+      footer=${draft ? html`
         <div class="ax-savebar">
           <span class=${cx('ax-sb-note', dirty && 'is-dirty')}>
             <span class="ax-dot acc" aria-hidden="true"></span>
-            ${dirty ? 'Unsaved changes' : savedAt ? `Saved ${savedAt}` : 'No changes'}
+            ${dirty ? (isNew ? 'Not saved yet' : 'Unsaved changes') : savedAt ? `Saved ${savedAt}` : 'No changes'}
           </span>
           <${Spacer} />
           <button type="button" class="btn ghost" onClick=${discard} disabled=${!dirty}>Discard</button>
-          <button type="button" class="btn primary" onClick=${save} disabled=${!dirty}>Save provider</button>
+          <button type="button" class="btn primary" onClick=${save} disabled=${!dirty}>
+            ${isNew ? 'Create provider' : 'Save provider'}
+          </button>
         </div>` : null}>
 
-      ${sel && draft ? html`
+      ${draft ? html`
         <div class="ax-drawer-head">
           <span class="ax-pico lg" aria-hidden="true"><${Icon} name="dns" size=${17} /></span>
           <div class="ax-2line">
-            <span class="ax-strong">${sel.provider}</span>
-            <span class="small dim mono">${sel.id}</span>
+            <span class="ax-strong">${isNew ? draft.provider : sel.provider}</span>
+            <span class="small dim mono">${isNew ? 'new connection' : sel.id}</span>
           </div>
           <span class="spacer"></span>
-          <${Chip} tone=${!sel.active ? 'err' : sel.last_error ? 'warn' : 'ok'}>
-            ${!sel.active ? 'disabled' : sel.last_error ? 'degraded' : 'active'}
-          <//>
+          ${isNew
+            ? html`<${Chip} tone="acc">draft<//>`
+            : html`<${Chip} tone=${!sel.active ? 'err' : sel.last_error ? 'warn' : 'ok'}>
+                ${!sel.active ? 'disabled' : sel.last_error ? 'degraded' : 'active'}
+              <//>`}
         </div>
 
         <div class="ax-drawer-form">
           <${Field} label="Display name" help="Shown in logs and combo rules.">
             <input class="input" type="text" value=${draft.name} aria-label="Display name"
-              onInput=${(e) => set('name', e.currentTarget.value)} />
+              placeholder="anthropic-eu" onInput=${(e) => set('name', e.currentTarget.value)} />
           <//>
           <${Field} label="Base URL" help="Requests are rewritten to this origin before sending.">
             <input class="input mono" type="text" value=${draft.base} aria-label="Base URL"
@@ -485,12 +526,24 @@ export function Providers() {
           <//>
         </div>
 
-        <div class="ax-meta">
-          <div class="ax-meta-row"><span class="eyebrow">Models</span><span class="num">${sel.models_count}</span></div>
-          <div class="ax-meta-row"><span class="eyebrow">Requests</span><span class="num">${num(sel.requests)}</span></div>
-          <div class="ax-meta-row"><span class="eyebrow">Last error</span>
-            <span class=${cx('small', sel.last_error ? 'muted' : 'dim')}>${sel.last_error || 'none in 24h'}</span></div>
-        </div>` : null}
+        ${isNew ? html`
+          <div class="ax-meta">
+            <div class="ax-meta-row"><span class="eyebrow">Status</span>
+              <span class="small dim">Not connected until the key is verified</span></div>
+            <div class="ax-meta-row"><span class="eyebrow">Rotation</span>
+              <span class="small dim">Joins the pool after the first 200 response</span></div>
+          </div>`
+        : html`
+          <div class="ax-meta">
+            <div class="ax-meta-row"><span class="eyebrow">Models</span><span class="num">${sel.models_count}</span></div>
+            <div class="ax-meta-row"><span class="eyebrow">Requests</span><span class="num">${num(sel.requests)}</span></div>
+            <div class="ax-meta-row"><span class="eyebrow">Weight</span><span class="num">${sel.weight}</span></div>
+            <div class="ax-meta-row"><span class="eyebrow">Last error</span>
+              <span class=${cx('small ax-trunc', sel.last_error ? 'muted' : 'dim')}>${sel.last_error || 'none in 24h'}</span></div>
+            ${tested[sel.id] ? html`
+              <div class="ax-meta-row"><span class="eyebrow">Last test</span>
+                <span class="ax-testok"><span class="ax-dot ok" aria-hidden="true"></span>200 · ${tested[sel.id]} ms</span></div>` : null}
+          </div>`}` : null}
     <//>`;
 }
 

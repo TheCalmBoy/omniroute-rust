@@ -16,14 +16,18 @@
   font-variation-settings:"FILL" 0,"wght" 380,"GRAD" 0,"opsz" 24}
 .btn .material-symbols-outlined,.icon-btn .material-symbols-outlined{font-size:17px}
 .badge .material-symbols-outlined{font-size:14px}
+/* Until the symbol font resolves, a ligature renders as its word ("filter_alt").
+   Cap the box so that transient fallback can never push a row wider than its cell. */
+.btn .material-symbols-outlined,.icon-btn .material-symbols-outlined,
+.search .material-symbols-outlined,.ax-pico .material-symbols-outlined{
+  flex:0 0 auto;max-width:26px;overflow:hidden;white-space:nowrap}
+.ax-pico .material-symbols-outlined{max-width:18px}
 
 /* ── page head: title, state switch, actions ─────────────────────────────── */
 
 .ax-head{display:flex;flex-direction:column;gap:var(--sp-2)}
 .ax-head .phead{flex-wrap:wrap;gap:var(--sp-3);align-items:flex-start}
 .ax-head .phead .acts{margin-left:auto;flex-wrap:wrap;justify-content:flex-end}
-.ax-head-cta{display:flex;gap:var(--sp-2)}
-.ax-head-cta .btn{height:32px}
 @media (max-width:720px){
   .ax-head .phead .acts{margin-left:0;width:100%;justify-content:flex-start}
   .ax-head .phead .acts .btn{flex:1;justify-content:center}
@@ -95,7 +99,14 @@
 .ax-pop-clear{height:26px;font-size:var(--fs-2)}
 .ax-pop-wrap input[type="checkbox"]{width:14px;height:14px;accent-color:var(--accent);margin:0}
 .ax-hide-sm{white-space:nowrap}
-@media (max-width:820px){.ax-hide-sm{display:none}}
+@media (max-width:900px){
+  .ax-hide-sm{display:none}
+  .content .toolbar .search{min-width:0;flex:0 1 190px}
+}
+
+/* focus inside the scroll container must not be clipped by it */
+.ax-scroll :focus-visible{outline-offset:-2px}
+.ax-plink:focus-visible{outline-offset:1px;border-radius:var(--r-1)}
 
 /* tables scroll inside the card instead of widening the page */
 .ax-scroll{overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin}
@@ -130,13 +141,15 @@
 .ax-health-err{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ax-hc{white-space:nowrap;font-variant-numeric:tabular-nums}
 @media (max-width:860px){
-  .ax-health-row{grid-template-columns:minmax(0,1fr) 96px 76px;gap:var(--sp-2)}
-  .ax-health-err{display:none}
+  .ax-health-row{grid-template-columns:minmax(0,1fr) auto;gap:2px var(--sp-2);
+    padding:9px var(--sp-3)}
+  .ax-health-name{grid-area:1/1}
+  .ax-health-row > .badge{grid-area:1/2}
+  .ax-hc{grid-area:2/1}
+  .ax-health-err{grid-area:3/1/4/3;white-space:nowrap}
 }
 @media (max-width:520px){
-  .ax-health-row{grid-template-columns:minmax(0,1fr) auto;row-gap:2px;
-    padding:10px var(--sp-3)}
-  .ax-hc{display:none}
+  .ax-health-row{padding:10px var(--sp-3)}
   .ax-hide-xs{display:none}
 }
 
@@ -160,19 +173,28 @@
 .ax-auth{letter-spacing:.02em}
 .ax-lasterr{max-width:230px}
 .ax-t-providers .tbl tbody tr{cursor:pointer}
+@media (max-width:1100px){
+  .ax-lasterr{max-width:170px}
+  .ax-t-providers th:nth-child(2){width:96px}
+}
+/* below 1000px the model count is the column that can go: the error text is the
+   one a reader actually needs at that width */
+@media (max-width:1000px){
+  .ax-t-providers th:nth-child(3),.ax-t-providers td:nth-child(3){display:none}
+}
 @media (max-width:860px){
-  .ax-t-providers th:nth-child(5),.ax-t-providers td:nth-child(5){display:none}
+  .ax-t-providers th:nth-child(4),.ax-t-providers td:nth-child(4){display:none}
   .ax-lasterr{max-width:180px}
 }
 @media (max-width:640px){
-  .ax-t-providers th:nth-child(4),.ax-t-providers td:nth-child(4){display:none}
+  .ax-lasterr{max-width:140px}
 }
 @media (max-width:480px){
   .ax-t-providers .tbl td,.ax-t-providers .tbl th{padding-left:8px;padding-right:8px}
   .ax-t-providers .icon-btn{width:22px;height:22px}
   .ax-t-providers .row-acts{gap:0;opacity:1}
   .ax-t-providers th:nth-child(2),.ax-t-providers td:nth-child(2){width:auto}
-  .ax-t-providers th:nth-child(3),.ax-t-providers td:nth-child(3){display:none}
+  .ax-t-providers th:nth-child(5),.ax-t-providers td:nth-child(5){display:none}
 }
 
 /* ── drawer: the kit ships a centred modal; re-anchor it to the right edge ──
@@ -217,6 +239,9 @@
 .ax-meta-row:last-child{border-bottom:0}
 .ax-meta-row .eyebrow{white-space:nowrap}
 .ax-meta-row .num{font-variant-numeric:tabular-nums}
+.ax-meta-row .ax-trunc{max-width:230px;text-align:right}
+.ax-testok{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-2);color:var(--ok);
+  font-variant-numeric:tabular-nums}
 
 /* sticky save bar */
 .ax-savebar{display:flex;align-items:center;gap:var(--sp-2);width:100%;font-size:var(--fs-2)}
