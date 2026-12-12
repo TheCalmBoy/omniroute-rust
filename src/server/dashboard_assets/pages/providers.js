@@ -478,6 +478,17 @@
   // 4-up grid of provider tiles, and one stacked-card page per provider.
   // Colour comes from this fork's copper tokens, not upstream's lime.
 
+  function kindLabel(p) {
+    const kinds = (p.serviceKinds || []).map((k) => String(k).toLowerCase());
+    if (kinds.includes('llm') || kinds.some((k) => /chat|completion/.test(k))) return 'Chat';
+    if (kinds.some((k) => /embed/.test(k))) return 'Embed';
+    if (kinds.some((k) => /audio|speech|music/.test(k))) return 'Audio';
+    if (kinds.some((k) => /fetch|search|cookie/.test(k))) return 'Web';
+    if (kinds.some((k) => /image|vision/.test(k))) return 'Vision';
+    if (kinds.some((k) => /oauth/.test(k))) return 'OAuth';
+    return 'Chat';
+  }
+
   function tileHtml(g) {
     const st = g.st || {};
     const count = (g.conns || []).length;
@@ -492,14 +503,12 @@
         <span class="pv-logo pv-logo-tile" style="--tint:${esc(g.p.color || 'currentColor')}">${icon(esc(g.p.icon || 'dns'))}</span>
         <div class="pv-tile-id">
           <h3 title="${esc(g.id)}">${esc(g.p.name || g.id)}</h3>
-          <span class="pv-tile-kind">${esc((g.p.serviceKinds || [])[0] || 'llm')}</span>
+          <span class="ui-chip">${esc(kindLabel(g.p))}</span>
         </div>
-        <button class="ui-iconbtn" data-act="testall" data-mode="provider" data-provider="${esc(g.id)}"
-          title="${'Test every account of ' + esc(g.p.name || g.id)}">${icon('play_arrow')}</button>
       </div>
       <div class="pv-tile-foot">
         <span class="pv-status ${dotCls}"><span class="ui-dot ${dotCls}"></span>${esc(statusLabel)}</span>
-        ${models ? `<span class="pv-tile-count"><b class="num">${models}</b> models</span>` : ''}
+        <button class="pv-test" data-act="testall" data-mode="provider" data-provider="${esc(g.id)}">Test</button>
       </div>
     </article>`;
   }
@@ -543,13 +552,22 @@
     const connected = v.groups.length;
     const acc = state.conns.length;
     const bad = state.conns.filter((c) => rowStatus(c, meta(c.provider)).k === 'err').length;
-    const free = (state.providers || []).filter((p) => p.free).length;
-    const cell = (label, val, cls) => `<span class="pv-leg"><b class="num ${cls || ''}">${val}</b>${esc(label)}</span>`;
+    const all = state.providers || [];
+    const has = (p, re) => (p.serviceKinds || []).some((k) => re.test(k));
+    const oauth = all.filter((p) => has(p, /oauth/i)).length;
+    const key = Math.max(0, total - oauth);
+    const free = all.filter((p) => p.free).length;
+    const models = new Set();
+    v.groups.forEach((g) => (g.p.models || []).forEach((m) => models.add(g.id + '/' + m)));
+    const cell = (label, val, cls) => `<span class="pv-leg ${cls || ''}"><b class="num">${val}</b>${esc(label)}</span>`;
     return `<div class="pv-legend">
-      ${cell('providers', connected + ' / ' + total)}
-      ${cell('accounts', acc)}
-      ${cell('errors', bad, bad ? 'bad' : '')}
-      ${cell('free tier', free)}
+      ${cell('Total', connected + ' / ' + total)}
+      ${cell('API Key', key + ' / ' + total)}
+      ${cell('OAuth', oauth + ' / ' + total)}
+      ${cell('Free tier', free + ' / ' + total)}
+      ${cell('Accounts', acc)}
+      ${cell('Models', models.size)}
+      ${cell('Errors', bad, bad ? 'bad' : '')}
     </div>`;
   }
 
@@ -636,6 +654,26 @@
     </div>`;
   }
 
+  // Upstream exposes two clickable filter rows under the stats strip: provider
+  // category (OAuth/IDE/Free tier/...) and media capability. Both map onto
+  // state.f.cat / state.f.media, which the list already honours.
+  function filterRowsHtml() {
+    const cat = CATS.filter(([id]) => id).map(([id, label]) =>
+      `<button class="pv-fchip" data-fcat="${esc(id)}" aria-pressed="${state.f.cat === id}">${esc(label)}</button>`).join('');
+    const med = MEDIA.filter(([id]) => id).map(([id, label]) =>
+      `<button class="pv-fchip" data-fmedia="${esc(id)}" aria-pressed="${state.f.media === id}">${esc(label)}</button>`).join('');
+    return `<div class="pv-frows">
+      <div class="pv-frow" role="group" aria-label="Filter by provider category">
+        <span class="pv-flabel">Type</span>
+        <button class="pv-fchip" data-fcat="" aria-pressed="${!state.f.cat}">All</button>${cat}
+      </div>
+      <div class="pv-frow" role="group" aria-label="Filter by media capability">
+        <span class="pv-flabel">Media</span>
+        <button class="pv-fchip" data-fmedia="" aria-pressed="${!state.f.media}">Any</button>${med}
+      </div>
+    </div>`;
+  }
+
   function listHtml() {
     if (state.loading) return skeleton();
     if (state.error) return errorState();
@@ -654,6 +692,7 @@
     const oauth = v.groups.filter((g) => (g.p.serviceKinds || []).some((k) => /oauth/i.test(k)));
     return [
       legendHtml(v),
+      filterRowsHtml(),
       sectionHtml('API Key Compatible Providers', keyed.length + ' / ' + providerTotal(v),
         'Providers you reach with a key you paste in. Same request shape as OpenAI or Anthropic.',
         keyed.map(tileHtml)),
@@ -724,6 +763,18 @@
     });
     const back = root.querySelector('[data-nav="back"]');
     if (back) back.addEventListener('click', () => { state.detail = null; paint(); });
+    root.querySelectorAll('[data-fcat]').forEach((el) => {
+      el.addEventListener('click', () => {
+        state.f.cat = el.dataset.fcat || '';
+        paint(); syncUrl();
+      });
+    });
+    root.querySelectorAll('[data-fmedia]').forEach((el) => {
+      el.addEventListener('click', () => {
+        state.f.media = el.dataset.fmedia || '';
+        paint(); syncUrl();
+      });
+    });
   }
 
   function openProvider(id) {
