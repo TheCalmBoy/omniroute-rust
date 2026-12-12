@@ -19,12 +19,22 @@ const MANIFEST: &str = include_str!("dashboard_assets/manifest.webmanifest");
 // touch this module to ship, and a missing file is a compile error rather than
 // a silent 404 in the browser.
 const UI_CSS: &str = include_str!("dashboard_assets/ui/ui.css");
+const UI_KIT_JS: &str = include_str!("dashboard_assets/ui/kit.js");
 const UI_BOOT_JS: &str = include_str!("dashboard_assets/ui/boot.js");
 const PAGE_PROVIDERS_JS: &str = include_str!("dashboard_assets/pages/providers.js");
 const PAGE_COMBOS_JS: &str = include_str!("dashboard_assets/pages/combos.js");
 const PAGE_KEYS_JS: &str = include_str!("dashboard_assets/pages/keys.js");
 const PAGE_OBSERVABILITY_JS: &str = include_str!("dashboard_assets/pages/observability.js");
 const PAGE_SHELL_JS: &str = include_str!("dashboard_assets/pages/shell.js");
+
+// Vendored, unmodified ESM builds: Preact 11.3.0 (MIT), preact/hooks, htm 3.1.1
+// (Apache-2.0). 12.1 + 3.5 + 1.2 KB raw, ~7.2 KB gzipped together. They are
+// served as files and resolved by the import map in index.html, so `cargo
+// build` remains the only build step.
+const VENDOR_PREACT: &str = include_str!("dashboard_assets/vendor/preact.mjs");
+const VENDOR_HOOKS: &str = include_str!("dashboard_assets/vendor/hooks.mjs");
+const VENDOR_HTM: &str = include_str!("dashboard_assets/vendor/htm.mjs");
+const VENDOR_HTM_PREACT: &str = include_str!("dashboard_assets/vendor/preact-htm.js");
 const SW_JS: &str = include_str!("dashboard_assets/sw.js");
 const ICON_SVG: &str = include_str!("dashboard_assets/icon.svg");
 /// Self-hosted Material Symbols Outlined (parity: `@import "material-symbols/outlined.css"`)
@@ -154,12 +164,17 @@ pub async fn asset(Path(path): Path<String>) -> axum::response::Response {
         "app.css" => ("text/css; charset=utf-8", APP_CSS),
         "app.js" => ("application/javascript; charset=utf-8", APP_JS),
         "ui/ui.css" => ("text/css; charset=utf-8", UI_CSS),
+        "ui/kit.js" => ("application/javascript; charset=utf-8", UI_KIT_JS),
         "ui/boot.js" => ("application/javascript; charset=utf-8", UI_BOOT_JS),
         "pages/providers.js" => ("application/javascript; charset=utf-8", PAGE_PROVIDERS_JS),
         "pages/combos.js" => ("application/javascript; charset=utf-8", PAGE_COMBOS_JS),
         "pages/keys.js" => ("application/javascript; charset=utf-8", PAGE_KEYS_JS),
         "pages/observability.js" => ("application/javascript; charset=utf-8", PAGE_OBSERVABILITY_JS),
         "pages/shell.js" => ("application/javascript; charset=utf-8", PAGE_SHELL_JS),
+        "vendor/preact.mjs" => ("application/javascript; charset=utf-8", VENDOR_PREACT),
+        "vendor/hooks.mjs" => ("application/javascript; charset=utf-8", VENDOR_HOOKS),
+        "vendor/htm.mjs" => ("application/javascript; charset=utf-8", VENDOR_HTM),
+        "vendor/preact-htm.js" => ("application/javascript; charset=utf-8", VENDOR_HTM_PREACT),
         "fonts/outlined.css" => ("text/css; charset=utf-8", MATERIAL_SYMBOLS_CSS),
         "manifest.webmanifest" => ("application/manifest+json", MANIFEST),
         "sw.js" => ("application/javascript; charset=utf-8", SW_JS),

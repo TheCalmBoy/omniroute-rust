@@ -57,11 +57,21 @@ class Handler(SimpleHTTPRequestHandler):
     # ---- routes --------------------------------------------------------
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path in ("/healthz", "/api/health", "/v1/health"):
+            return self._json({"ok": True, "status": "ok"})
         if path in ("/", "/dashboard", "/dashboard/"):
             self.path = "/index.html"
             return super().do_GET()
         if path.startswith("/dashboard/"):
-            self.path = path[len("/dashboard"):] or "/index.html"
+            rel = path[len("/dashboard/"):]
+            # A real asset serves from disk; anything else is a client route, and
+            # the real server answers deep links with the shell so the JS router
+            # can resolve them. Without this a deep link 404s and every audit
+            # has to click through the sidebar instead of navigating.
+            if (ASSETS / rel).is_file():
+                self.path = "/" + rel
+            else:
+                self.path = "/index.html"
             return super().do_GET()
         if path.startswith("/v1/") or path.startswith("/api/"):
             if path == "/v1/auth/me":
@@ -111,7 +121,20 @@ def main():
     args = ap.parse_args()
 
     fx = Path(args.fixtures)
-    Handler.fixtures = json.loads(fx.read_text()) if fx.exists() else {}
+    merged = {}
+    # One fixtures file per lane keeps parallel workers from editing the same
+    # file; merge them here so a single preview instance renders every page with
+    # data. An explicit --fixtures path wins over the merge.
+    for path in sorted(fx.parent.glob("fixtures*.json")):
+        if path == fx and fx.exists():
+            continue
+        try:
+            merged.update(json.loads(path.read_text()))
+        except json.JSONDecodeError as exc:
+            print(f"skipping {path.name}: {exc}")
+    if fx.exists():
+        merged.update(json.loads(fx.read_text()))
+    Handler.fixtures = merged
     MISSING_LOG.write_text("")
 
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)

@@ -1212,39 +1212,39 @@ PAGES.providers = {
     // local → search → embedding → image → audio → video).
     const SECTIONS = [
       ['compatible', '#f97316', pw('compatibleProviders', 'Compatible providers'), pw('compatibleProvidersDesc', 'OpenAI / Anthropic compatible endpoints you added yourself.')],
-      ['oauth', '#3b82f6', pw('oauthProviders', 'OAuth providers'), pw('oauthProvidersDesc', 'Providers authenticated over OAuth — sign in once and OmniRoute handles token rotation.')],
+      ['oauth', '#60a5fa', pw('oauthProviders', 'OAuth providers'), pw('oauthProvidersDesc', 'Providers authenticated over OAuth — sign in once and OmniRoute handles token rotation.')],
       ['ide', '#06b6d4', pw('ideProviders', 'IDE Providers'), pw('ideProvidersDesc', "Editors with built-in AI subscription. Use the provider page to import credentials directly from the IDE's keychain.")],
-      ['webcookie', '#a855f7', pw('webCookieProviders', 'Web / Cookie providers'), pw('webCookieProvidersDesc', 'These providers use browser web sessions, cookies, or web tokens instead of API keys. Open a provider to add the required session credential.')],
+      ['webcookie', '#c084fc', pw('webCookieProviders', 'Web / Cookie providers'), pw('webCookieProvidersDesc', 'These providers use browser web sessions, cookies, or web tokens instead of API keys. Open a provider to add the required session credential.')],
       ['free', '#22c55e', pw('freeTierProviders', 'Free tier providers'), pw('freeAggregated', 'Providers with a free tier, aggregated across every section.')],
       ['apikey', '#f59e0b', pw('apiKeyProviders', 'API key providers'), pw('apiKeyProvidersDesc', 'Standard API-key providers. Add a key and OmniRoute routes, retries and rate-limits for you.')],
-      ['no-auth', '#78716c', pw('noAuthProviders', 'No-auth providers'), pw('noAuthProvidersDesc', 'Providers that need no credentials.')],
-      ['upstream-proxy', '#6366f1', pw('upstreamProxyProviders', 'Upstream proxy providers'), pw('upstreamProxyProvidersDesc', 'Requests tunnelled through an upstream proxy.')],
+      ['no-auth', '#a8a29e', pw('noAuthProviders', 'No-auth providers'), pw('noAuthProvidersDesc', 'Providers that need no credentials.')],
+      ['upstream-proxy', '#818cf8', pw('upstreamProxyProviders', 'Upstream proxy providers'), pw('upstreamProxyProvidersDesc', 'Requests tunnelled through an upstream proxy.')],
       ['webfetch', '#f97316', pw('webFetchProvidersHeading', 'Web fetch providers'), pw('webFetchProvidersDesc', 'Providers that can fetch web content.')],
       ['aggregators', '#f59e0b', pw('aggregatorsGateways', 'Aggregators & gateways'), pw('aggregatorsGatewaysDesc', 'Multi-provider aggregators and AI gateways that expose dozens of underlying models behind one unified API.')],
       ['enterprise', '#f59e0b', pw('enterpriseCloud', 'Enterprise & cloud'), pw('enterpriseCloudDesc', 'Enterprise clouds (Azure, Bedrock, Vertex, …).')],
-      ['cloudagent', '#8b5cf6', pw('cloudAgentProviders', 'Cloud agent providers'), pw('cloudAgentProvidersDesc', 'Hosted agent runtimes.')],
+      ['cloudagent', '#c4b5fd', pw('cloudAgentProviders', 'Cloud agent providers'), pw('cloudAgentProvidersDesc', 'Hosted agent runtimes.')],
       ['local', '#10b981', pw('localProviders', 'Local / self-hosted providers'), pw('localProvidersDesc', 'Models served from your own machine.')],
       ['search', '#14b8a6', pw('searchProvidersHeading', 'Search providers'), pw('searchProvidersDesc', 'Web search and fetch providers.')],
       ['embedding', '#f59e0b', pw('embeddingRerankProviders', 'Embeddings & rerank'), pw('embeddingRerankProvidersDesc', 'Embedding and rerank providers.')],
       ['image', '#f59e0b', pw('imageProviders', 'Image providers'), pw('imageProvidersDesc', 'Image generation providers.')],
-      ['audio', '#f43f5e', pw('audioProvidersHeading', 'Audio providers'), pw('audioProvidersDesc', 'Speech-to-text and text-to-speech providers.')],
+      ['audio', '#fb7185', pw('audioProvidersHeading', 'Audio providers'), pw('audioProvidersDesc', 'Speech-to-text and text-to-speech providers.')],
       ['video', '#f59e0b', pw('videoProviders', 'Video providers'), pw('videoProvidersDesc', 'Video generation providers.')],
     ];
     const CATS = [
       [null, null, pw('providerSummaryAll', 'All')],
-      ['oauth', '#3b82f6', pw('oauthLabel', 'OAuth')],
+      ['oauth', '#60a5fa', pw('oauthLabel', 'OAuth')],
       ['ide', '#06b6d4', pw('categoryIde', 'IDE')],
       ['free', '#22c55e', pw('freeTier', 'Free Tier')],
-      ['no-auth', '#78716c', pw('noAuthLabel', 'No Auth')],
-      ['upstream-proxy', '#6366f1', pw('upstreamProxyLabel', 'Upstream proxy')],
+      ['no-auth', '#a8a29e', pw('noAuthLabel', 'No Auth')],
+      ['upstream-proxy', '#818cf8', pw('upstreamProxyLabel', 'Upstream proxy')],
       ['apikey', '#f59e0b', pw('apiKeyLabel', 'API key')],
       ['compatible', '#f97316', pw('compatibleLabel', 'Compatible')],
-      ['webcookie', '#a855f7', pw('categoryWebCookie', 'Web Cookie')],
+      ['webcookie', '#c084fc', pw('categoryWebCookie', 'Web Cookie')],
       ['search', '#14b8a6', pw('categorySearch', 'Search')],
       ['webfetch', '#f97316', pw('webFetch', 'Web fetch')],
-      ['audio', '#f43f5e', pw('categoryAudio', 'Audio')],
+      ['audio', '#fb7185', pw('categoryAudio', 'Audio')],
       ['local', '#10b981', pw('categoryLocal', 'Local')],
-      ['cloudagent', '#8b5cf6', pw('categoryCloudAgent', 'Cloud Agent')],
+      ['cloudagent', '#c4b5fd', pw('categoryCloudAgent', 'Cloud Agent')],
     ];
     const MEDIA_CHIPS = [
       ['image', 'image', pw('serviceKindImage', 'Image')],
@@ -1319,7 +1319,7 @@ PAGES.providers = {
     // dot) / capabilities (service-kind chips + compatible badges) / footer
     // (connection status + toggle + test). The whole card opens the detail
     // view (parity: /dashboard/providers/[id]).
-    const DOT_OF = { compatible: '#f97316', oauth: '#3b82f6', apikey: '#f59e0b', 'no-auth': '#78716c', 'web-cookie': '#a855f7', search: '#14b8a6', audio: '#f43f5e', local: '#10b981', 'upstream-proxy': '#6366f1', 'cloud-agent': '#8b5cf6' };
+    const DOT_OF = { compatible: '#f97316', oauth: '#60a5fa', apikey: '#f59e0b', 'no-auth': '#a8a29e', 'web-cookie': '#c084fc', search: '#14b8a6', audio: '#fb7185', local: '#10b981', 'upstream-proxy': '#818cf8', 'cloud-agent': '#c4b5fd' };
     const card = (p, authType) => {
       const st = p.stats || { total: 0, connected: 0, error: 0 };
       const total = Number(st.total || 0);
@@ -1661,7 +1661,7 @@ PAGES.providers = {
             </div>`;
           }).join('')}
           <div class="mcard-grid" id="pv-m-grid"></div>`;
-        const colorOf = () => '#8b5cf6';
+        const colorOf = () => '#c4b5fd';
         const drawCards = () => {
           const q = mQuery.toLowerCase().trim();
           const list = cards.filter((c) =>

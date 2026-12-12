@@ -83,6 +83,14 @@
 </div>
 <div id="modal" style="display:none"><div id="modal-card" class="card"></div></div>
 <div id="toast"></div>
+<script type="importmap">
+{"imports":{
+  "preact":"/dashboard/vendor/preact.mjs",
+  "preact/hooks":"/dashboard/vendor/hooks.mjs",
+  "htm":"/dashboard/vendor/htm.mjs",
+  "htm/preact":"/dashboard/vendor/preact-htm.js"
+}}
+</script>
 <script src="/dashboard/app.js"></script>
 <!-- UI overhaul page lanes: each file assigns PAGES.<id>, so app.js needs no
      edit per lane. ui/boot.js re-dispatches the boot page afterwards. -->
@@ -92,5 +100,7 @@
 <script src="/dashboard/pages/observability.js"></script>
 <script src="/dashboard/pages/shell.js"></script>
 <script src="/dashboard/ui/boot.js"></script>
+<!-- Preact pages (ES modules, resolved by the import map above) -->
+<script type="module" src="/dashboard/pages/home.js"></script>
 </body>
 </html>

@@ -44,9 +44,9 @@
   /* Copper is a light accent, so ink on it must be dark for contrast. */
   --color-primary-ink: #1a1208;
   --ci-color-accent-surface-subtle: rgba(229, 172, 130, 0.14);
-  --color-accent: #6366f1;
-  --color-accent-hover: #8b5cf6;
-  --color-accent-light: #a855f7;
+  --color-accent: #e5ac82;
+  --color-accent-hover: #f0bd97;
+  --color-accent-light: #d9b08c;
   --grid-line: rgba(255, 255, 255, 0.06);
   --grid-size: 32px;
   --surface-2: #f5f5fa;
@@ -188,7 +188,7 @@ a { color: var(--color-accent); text-decoration: none; }
   z-index: 10;
 }
 /* every page fills the content width like the original (no 1120px cap) */
-main#page { padding: 22px 26px 40px; width: 100%; max-width: none; }
+main#page { padding: 22px 26px 40px; width: 100%; max-width: none; min-width: 0; overflow-x: auto; }
 h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; margin: 4px 0 2px; }
 h2 {
   font-size: 11px;

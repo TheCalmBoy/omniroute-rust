@@ -18,6 +18,22 @@
     el.textContent = css;
   };
 
+  // Preact pages are ES modules: a module has its own scope, so it cannot see
+  // the classic script's top-level `PAGES` binding. Export the two things a
+  // module needs, and let a module register through one call that re-renders if
+  // its page is already on screen.
+  window.PAGES = PAGES;
+  window.registerPage = function (id, page) {
+    PAGES[id] = page;
+    try {
+      if (typeof CURRENT_PAGE === 'string' && CURRENT_PAGE === id && typeof setPage === 'function') {
+        setPage(id, { sync: false });
+      }
+    } catch (e) {
+      console.error('registerPage re-render failed for', id, e);
+    }
+  };
+
   function redispatch() {
     try {
       if (typeof setPage === 'function' && typeof CURRENT_PAGE === 'string') {
