@@ -649,6 +649,13 @@
             <option value="">Auto</option><option value="1000">1 s</option>
             <option value="2000">2 s</option><option value="5000">5 s</option>
           </select></div>
+        <div class="pvd-row"><div><b>Egress proxy</b>
+            <div class="ui-small ui-muted">Requests for this provider leave through this pool entry, or directly. Manage the pool on the Proxies page.</div></div>
+          <select class="ui-select" id="pvd-proxy" data-provider="${esc(g.id)}" aria-label="Egress proxy for ${esc(g.id)}">
+            <option value="">None — direct</option>
+          </select></div>
+        <div class="pvd-row" style="border-bottom:0;padding-top:0">
+          <span class="ui-small ui-muted" id="pvd-proxy-out" role="status">Reading the pool…</span></div>
       </section>
 
       <section class="ui-card pv-block">
@@ -915,6 +922,43 @@
     }
   }
 
+  // Provider-level egress: one pool entry per provider (the per-key override is
+  // the connection's proxy_url, set from Distribute proxies).
+  async function hydrateProviderProxy(sel, root) {
+    const provider = sel.dataset.provider;
+    const out = root.querySelector('#pvd-proxy-out');
+    try {
+      const [pool, cur] = await Promise.all([
+        api('/v1/proxies'),
+        api('/v1/providers/' + encodeURIComponent(provider) + '/proxy'),
+      ]);
+      const list = (pool && pool.proxies) || [];
+      sel.innerHTML = ['<option value="">None — direct</option>'].concat(list.map((p) =>
+        `<option value="${esc(p.id)}"${p.enabled === false ? ' disabled' : ''}>${esc(p.name || p.id)} · ${esc(p.kind)}${p.enabled === false ? ' (disabled)' : ''}</option>`)).join('');
+      sel.value = (cur && cur.proxy_id) || '';
+      if (out) out.textContent = sel.value ? '' : 'No proxy assigned — requests go direct.';
+      sel.addEventListener('change', async () => {
+        sel.disabled = true;
+        if (out) out.textContent = 'Saving…';
+        try {
+          await api('/v1/providers/' + encodeURIComponent(provider) + '/proxy', {
+            method: 'PUT', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ proxy_id: sel.value || null }),
+          });
+          if (out) out.textContent = sel.value ? 'Saved.' : 'Proxy cleared — requests go direct.';
+          toast(sel.value ? 'Proxy assigned' : 'Proxy cleared');
+        } catch (e) {
+          if (out) out.textContent = (e && e.message) || 'Assignment failed';
+          toast((e && e.message) || 'Assignment failed', false);
+        } finally {
+          sel.disabled = false;
+        }
+      });
+    } catch (e) {
+      if (out) out.textContent = 'Pool unavailable: ' + ((e && e.message) || 'error');
+    }
+  }
+
   // ── index interactions: tile → provider page ─────────────────────────────
   function wireList(root) {
     if (!root) return;
@@ -929,6 +973,8 @@
     });
     const back = root.querySelector('[data-nav="back"]');
     if (back) back.addEventListener('click', () => { state.detail = null; paint(); });
+    const proxySel = root.querySelector('#pvd-proxy');
+    if (proxySel) hydrateProviderProxy(proxySel, root);
     root.querySelectorAll('[data-fcat]').forEach((el) => {
       el.addEventListener('click', () => {
         state.f.cat = el.dataset.fcat || '';

@@ -1322,5 +1322,21 @@
    "openrouter": "px-1"
   },
   "upstream": {}
+ },
+ "/v1/providers/openrouter/proxy": {
+  "provider": "openrouter",
+  "proxy_id": "px-1",
+  "proxy": {
+   "id": "px-1",
+   "name": "CF relay 1",
+   "kind": "cf_relay",
+   "url": "https://relay1.example",
+   "enabled": true
+  }
+ },
+ "/v1/providers/anthropic/proxy": {
+  "provider": "anthropic",
+  "proxy_id": null,
+  "proxy": null
  }
 }
