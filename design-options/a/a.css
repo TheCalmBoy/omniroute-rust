@@ -1,0 +1,231 @@
+@import url("https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap");
+
+/* Option A — "Linear calm": dashboard + providers.
+   Consumes shared/app.css classes and the tokens from theme.css/tokens.css.
+   Every colour below is a token or a colour-mix of a token; no literals.
+   All selectors are `ax-` prefixed so they never reach b.js (settings/gallery). */
+
+/* The shared kit writes ligature icons with no font-family, so they fall back to
+   text. Load the symbol font once here so the whole option A shell renders icons. */
+.material-symbols-outlined{
+  font-family:"Material Symbols Outlined",var(--font-ui);
+  font-weight:400;font-style:normal;font-size:18px;line-height:1;
+  letter-spacing:normal;text-transform:none;display:inline-block;white-space:nowrap;
+  word-wrap:normal;direction:ltr;font-feature-settings:"liga";
+  -webkit-font-smoothing:antialiased;
+  font-variation-settings:"FILL" 0,"wght" 380,"GRAD" 0,"opsz" 24}
+.btn .material-symbols-outlined,.icon-btn .material-symbols-outlined{font-size:17px}
+.badge .material-symbols-outlined{font-size:14px}
+
+/* ── page head: title, state switch, actions ─────────────────────────────── */
+
+.ax-head{display:flex;flex-direction:column;gap:var(--sp-2)}
+.ax-head .phead{flex-wrap:wrap;gap:var(--sp-3);align-items:flex-start}
+.ax-head .phead .acts{margin-left:auto;flex-wrap:wrap;justify-content:flex-end}
+.ax-head-cta{display:flex;gap:var(--sp-2)}
+.ax-head-cta .btn{height:32px}
+@media (max-width:720px){
+  .ax-head .phead .acts{margin-left:0;width:100%;justify-content:flex-start}
+  .ax-head .phead .acts .btn{flex:1;justify-content:center}
+}
+
+/* state switch — compact, sits top-right, deliberately quiet */
+.ax-state{display:inline-flex;align-items:center;gap:var(--sp-2);
+  padding:2px 2px 2px var(--sp-2);border:1px solid var(--line-soft);border-radius:var(--r-1);
+  background:var(--bg-alt)}
+.ax-state .eyebrow{white-space:nowrap}
+.ax-state .seg{background:transparent;border:0;padding:0}
+.ax-state .seg button{font-size:var(--fs-2);padding:3px 8px}
+.ax-state .seg button[aria-pressed="true"]{background:var(--surface-2);color:var(--ink)}
+@media (max-width:720px){
+  .ax-state{order:-1;width:100%;justify-content:space-between}
+  .ax-state .seg{flex:1;justify-content:space-between}
+  .ax-state .seg button{flex:1}
+}
+
+/* ── stat tiles ──────────────────────────────────────────────────────────── */
+
+.ax-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-3)}
+@media (max-width:1000px){.ax-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:400px){.ax-stats{grid-template-columns:1fr}}
+
+.ax-tile{display:flex;flex-direction:column;min-width:0}
+.ax-tile .k{font-size:10px;letter-spacing:.09em;text-transform:uppercase;color:var(--ink-dim)}
+.ax-tile .v{margin-top:4px;line-height:1.15}
+.ax-unit{font-size:var(--fs-2);color:var(--ink-muted);font-weight:500;margin-left:2px;letter-spacing:0}
+.ax-tile-skel{height:22px;width:64%;margin:8px 0 6px}
+.ax-tile-foot{display:flex;align-items:flex-end;justify-content:space-between;gap:var(--sp-2);margin-top:6px;min-width:0}
+.ax-d{font-size:var(--fs-1);line-height:1.3;min-width:0}
+.ax-delta{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap}
+.ax-delta.up{color:var(--accent)}
+.ax-delta.down{color:var(--ok)}
+
+/* sparkline — stroke from currentColor so tone never leaves the token set */
+.ax-spark{flex:0 0 auto;color:var(--ink-dim);overflow:visible}
+.ax-spark.ok{color:var(--ok)}
+.ax-spark.acc{color:var(--accent)}
+.ax-spark.flat{color:var(--ink-dim)}
+.ax-spark-l{fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round;
+  vector-effect:non-scaling-stroke}
+.ax-spark-a{fill:currentColor;opacity:.12;stroke:none}
+.ax-tile[aria-busy="true"] .ax-spark{opacity:.35}
+
+/* toolbar extras ─────────────────────────────────────────────────────────── */
+
+/* At 375px one row cannot hold search + segments + filters without clipping, so
+   the row reflows to two lines instead of overflowing the card. */
+@media (max-width:620px){
+  .content .toolbar{flex-wrap:wrap;overflow:visible;row-gap:var(--sp-2);
+    padding-bottom:var(--sp-2);align-items:center}
+  .content .toolbar .search{flex:1 1 100%;min-width:0}
+  .content .toolbar .seg{flex:1 1 auto;justify-content:space-between}
+  .content .toolbar .seg button{flex:1 1 auto;white-space:nowrap}
+  .content .toolbar .spacer{display:none}
+  .content .toolbar .ax-pop-wrap{flex:1 1 auto}
+  .content .toolbar .ax-pop-wrap .btn{width:100%;justify-content:center}
+  .content .toolbar .icon-btn{margin-left:auto}
+}
+
+.ax-pop-wrap{position:relative;display:flex}
+.ax-pop-wrap .btn{white-space:nowrap}
+.ax-pop-wrap .popover{margin-top:32px;right:0;left:auto}
+.ax-pop-h{margin-bottom:2px}
+.ax-pop-f{margin-top:var(--sp-2);padding-top:var(--sp-2);border-top:1px solid var(--line-soft);
+  display:flex;justify-content:flex-end}
+.ax-pop-clear{height:26px;font-size:var(--fs-2)}
+.ax-pop-wrap input[type="checkbox"]{width:14px;height:14px;accent-color:var(--accent);margin:0}
+.ax-hide-sm{white-space:nowrap}
+@media (max-width:820px){.ax-hide-sm{display:none}}
+
+/* tables scroll inside the card instead of widening the page */
+.ax-scroll{overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin}
+.ax-scroll .tbl{min-width:0}
+.ax-t-requests .tbl td,.ax-t-providers .tbl td{height:46px}
+.ax-t-requests .tbl th,.ax-t-providers .tbl th{padding-top:9px;padding-bottom:9px}
+
+.ax-time{font-size:var(--fs-2);font-variant-numeric:tabular-nums}
+.ax-strong{font-weight:550;color:var(--ink)}
+.ax-2line{display:flex;flex-direction:column;gap:1px;min-width:0;line-height:1.25}
+.ax-trunc{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* dashboard: drop the least-important columns before the page can overflow */
+@media (max-width:760px){
+  .ax-t-requests th:nth-child(5),.ax-t-requests td:nth-child(5){display:none}
+}
+@media (max-width:520px){
+  .ax-t-requests th:nth-child(1),.ax-t-requests td:nth-child(1){display:none}
+}
+
+/* ── provider health list ────────────────────────────────────────────────── */
+
+.ax-health{list-style:none;margin:0;padding:0}
+.ax-health-row{display:grid;grid-template-columns:minmax(0,1.4fr) 104px 90px minmax(0,1.2fr);
+  align-items:center;gap:var(--sp-3);padding:9px var(--sp-4);
+  border-bottom:1px solid var(--line-soft);font-size:var(--fs-3)}
+.ax-health-row:last-child{border-bottom:0}
+.ax-health-row:hover{background:var(--surface-2)}
+.ax-health-row.is-off{opacity:.7}
+.ax-health-name{display:flex;align-items:center;gap:var(--sp-2);min-width:0}
+.ax-health-name .ax-strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ax-health-err{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ax-hc{white-space:nowrap;font-variant-numeric:tabular-nums}
+@media (max-width:860px){
+  .ax-health-row{grid-template-columns:minmax(0,1fr) 96px 76px;gap:var(--sp-2)}
+  .ax-health-err{display:none}
+}
+@media (max-width:520px){
+  .ax-health-row{grid-template-columns:minmax(0,1fr) auto;row-gap:2px;
+    padding:10px var(--sp-3)}
+  .ax-hc{display:none}
+  .ax-hide-xs{display:none}
+}
+
+/* status dot — always a token colour */
+.ax-dot{width:6px;height:6px;border-radius:999px;flex:0 0 auto;background:var(--ink-dim)}
+.ax-dot.ok{background:var(--ok)}
+.ax-dot.warn{background:var(--warn)}
+.ax-dot.err,.ax-dot.off{background:var(--ink-dim)}
+.ax-dot.acc{background:var(--accent)}
+.ax-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+
+/* ── providers table ─────────────────────────────────────────────────────── */
+
+.ax-plink{display:flex;align-items:center;gap:var(--sp-2);min-width:0;width:100%;
+  background:none;border:0;padding:0;text-align:left;cursor:pointer;color:inherit;
+  border-radius:var(--r-1)}
+.ax-plink:hover .ax-strong{color:var(--accent)}
+.ax-pico{display:inline-grid;place-items:center;width:24px;height:24px;flex:0 0 auto;
+  border-radius:var(--r-1);background:var(--accent-soft);color:var(--accent)}
+.ax-pico.lg{width:30px;height:30px;border-radius:var(--r-1)}
+.ax-auth{letter-spacing:.02em}
+.ax-lasterr{max-width:230px}
+.ax-t-providers .tbl tbody tr{cursor:pointer}
+@media (max-width:860px){
+  .ax-t-providers th:nth-child(5),.ax-t-providers td:nth-child(5){display:none}
+  .ax-lasterr{max-width:180px}
+}
+@media (max-width:640px){
+  .ax-t-providers th:nth-child(4),.ax-t-providers td:nth-child(4){display:none}
+}
+@media (max-width:480px){
+  .ax-t-providers .tbl td,.ax-t-providers .tbl th{padding-left:8px;padding-right:8px}
+  .ax-t-providers .icon-btn{width:22px;height:22px}
+  .ax-t-providers .row-acts{gap:0;opacity:1}
+  .ax-t-providers th:nth-child(2),.ax-t-providers td:nth-child(2){width:auto}
+  .ax-t-providers th:nth-child(3),.ax-t-providers td:nth-child(3){display:none}
+}
+
+/* ── drawer: the kit ships a centred modal; re-anchor it to the right edge ──
+   `.modal[aria-label]` is the Drawer (b.js's Modal uses aria-labelledby), so
+   this cannot capture the settings dialogs. */
+.scrim:has(> .modal[aria-label]){place-items:stretch;padding:0;justify-content:flex-end}
+.scrim > .modal[aria-label]{position:fixed;top:0;right:0;bottom:0;width:min(440px,100%);
+  height:100dvh;max-height:100dvh;border-radius:0;border-right:0;border-top:0;border-bottom:0;
+  display:flex;flex-direction:column;animation:ax-in var(--t-base) both}
+@keyframes ax-in{from{transform:translateX(16px);opacity:0}to{transform:none;opacity:1}}
+.scrim > .modal[aria-label] .modal-h{flex:0 0 auto;padding:var(--sp-3) var(--sp-4);
+  background:var(--surface)}
+.scrim > .modal[aria-label] .modal-h h2{font-size:var(--fs-4);font-weight:650;margin:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.scrim > .modal[aria-label] .modal-b{flex:1 1 auto;overflow-y:auto;gap:var(--sp-4);
+  padding:var(--sp-4);display:flex;flex-direction:column}
+.scrim > .modal[aria-label] .modal-f{flex:0 0 auto;position:sticky;bottom:0;
+  background:var(--surface-2);border-top:1px solid var(--line);padding:var(--sp-3) var(--sp-4)}
+
+.ax-drawer-head{display:flex;align-items:center;gap:var(--sp-2);min-width:0;
+  padding-bottom:var(--sp-3);border-bottom:1px solid var(--line-soft)}
+.ax-drawer-form{display:flex;flex-direction:column;gap:var(--sp-3)}
+.ax-drawer-form .grid2{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media (max-width:420px){.ax-drawer-form .grid2{grid-template-columns:1fr}}
+.ax-drawer-form .input.mono{font-size:var(--fs-2)}
+.ax-sw-row{display:flex;align-items:center;gap:var(--sp-2);min-height:32px}
+
+/* switch (local copy: `.switch` belongs to b.css) */
+.ax-switch{position:relative;flex:0 0 auto;width:36px;height:20px;padding:0;border-radius:999px;
+  border:1px solid var(--line);background:var(--bg-alt);cursor:pointer;
+  transition:background var(--t-fast),border-color var(--t-fast)}
+.ax-switch .ax-knob{position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:999px;
+  background:var(--ink-dim);transition:transform var(--t-fast),background var(--t-fast)}
+.ax-switch.on{background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 55%,transparent)}
+.ax-switch.on .ax-knob{transform:translateX(16px);background:var(--accent)}
+
+/* read-only facts under the form */
+.ax-meta{display:flex;flex-direction:column;gap:0;border:1px solid var(--line-soft);
+  border-radius:var(--r-1);background:var(--bg-alt)}
+.ax-meta-row{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);
+  padding:7px var(--sp-3);border-bottom:1px solid var(--line-soft);font-size:var(--fs-2)}
+.ax-meta-row:last-child{border-bottom:0}
+.ax-meta-row .eyebrow{white-space:nowrap}
+.ax-meta-row .num{font-variant-numeric:tabular-nums}
+
+/* sticky save bar */
+.ax-savebar{display:flex;align-items:center;gap:var(--sp-2);width:100%;font-size:var(--fs-2)}
+.ax-sb-note{display:flex;align-items:center;gap:6px;color:var(--ink-muted);white-space:nowrap}
+.ax-sb-note.is-dirty{color:var(--accent)}
+.ax-savebar .btn{height:28px;font-size:var(--fs-2)}
+@media (max-width:420px){
+  .ax-savebar{flex-wrap:wrap;row-gap:var(--sp-2)}
+  .ax-savebar .spacer{display:none}
+  .ax-savebar .btn{flex:1;justify-content:center}
+  .ax-sb-note{width:100%}
+}
