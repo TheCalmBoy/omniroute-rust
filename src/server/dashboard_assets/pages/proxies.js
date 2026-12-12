@@ -520,6 +520,73 @@
     }
   }
 
+  // ── batch add ─────────────────────────────────────────────────────────────
+  // The API takes one proxy per POST, so this is a loop of creates with a
+  // per-line report. Kind is inferred from the scheme unless the operator
+  // pins one, because a pasted list is usually mixed.
+  function detectKind(url) {
+    const u = String(url || '').toLowerCase();
+    if (u.indexOf('socks') === 0) return 'socks5';
+    if (/^https?:\/\/[^/]+:\d+/.test(u)) return 'http';
+    if (u.indexOf('https://') === 0) return 'cf_relay';
+    return 'http';
+  }
+
+  function openBatchDrawer() {
+    const body = `
+      <div class="ui-field"><label for="px-b-lines">Proxy URLs</label>
+        <textarea class="ui-textarea" id="px-b-lines" rows="7" spellcheck="false"
+          placeholder="socks5h://user:pass@host:1080&#10;http://host:8080&#10;https://relay.example"></textarea>
+        <div class="ui-help">One per line. Credentials can sit in the URL (user:pass@host) and are split off server-side.</div></div>
+      <div class="ui-field"><label for="px-b-kind">Kind</label>
+        <select class="ui-select" id="px-b-kind">
+          <option value="auto">Detect per line</option>
+          ${KINDS.map(([id, label]) => `<option value="${esc(id)}">${esc(label)}</option>`).join('')}
+        </select></div>
+      <div class="ui-field"><label for="px-b-prefix">Name prefix</label>
+        <input class="ui-input" id="px-b-prefix" value="proxy" spellcheck="false" autocomplete="off">
+        <div class="ui-help">Each entry is named "prefix 1", "prefix 2", …</div></div>
+      <div class="ui-small ui-muted" id="px-b-out" role="status"></div>`;
+    const foot = `<button class="ui-btn ghost" data-act="close">Cancel</button>
+      <button class="ui-btn primary" data-act="batch-save">Add proxies</button>`;
+    return openDrawer({ title: 'Batch add proxies', body, foot });
+  }
+
+  async function batchSave(el, root) {
+    const out = root.querySelector('#px-b-out');
+    const forced = (root.querySelector('#px-b-kind') || {}).value || 'auto';
+    const prefix = String((root.querySelector('#px-b-prefix') || {}).value || '').trim() || 'proxy';
+    const lines = String((root.querySelector('#px-b-lines') || {}).value || '')
+      .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (!lines.length) { if (out) out.textContent = 'Paste at least one proxy URL.'; return; }
+    el.disabled = true;
+    let ok = 0, fail = 0, firstErr = '';
+    try {
+      for (let i = 0; i < lines.length; i++) {
+        const url = lines[i];
+        const kind = forced === 'auto' ? detectKind(url) : forced;
+        try {
+          await api('/v1/proxies', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ name: prefix + ' ' + (i + 1), kind, url, enabled: true }),
+          });
+          ok += 1;
+        } catch (e) {
+          fail += 1;
+          if (!firstErr) firstErr = (e && e.message) || 'rejected';
+        }
+        if (out) out.textContent = 'Adding… ' + (i + 1) + '/' + lines.length;
+      }
+      if (out) {
+        out.textContent = ok + ' added' + (fail ? ' · ' + fail + ' failed (' + firstErr + ')' : '');
+      }
+      say(ok + ' prox' + (ok === 1 ? 'y' : 'ies') + ' added' + (fail ? ', ' + fail + ' failed' : ''), fail === 0);
+      if (ok) { await refresh(); closeDrawer(); }
+    } finally {
+      el.disabled = false;
+    }
+  }
+
   // ── actions ───────────────────────────────────────────────────────────────
   async function testProxy(id) {
     if (state.testing.has(id)) return;
@@ -541,6 +608,7 @@
   const acts = {
     retry: () => { state.loading = true; paint(); refresh(); },
     add: () => openProxyDrawer(null),
+    batch: () => openBatchDrawer(),
     'clear-filters': () => {
       state.q = '';
       state.kind = '';
@@ -576,6 +644,7 @@
 
   drawerActs.close = () => closeDrawer();
   drawerActs['proxy-save'] = (el, root) => saveProxy(el, root);
+  drawerActs['batch-save'] = (el, root) => batchSave(el, root);
 
   function bind(root) {
     if (root.dataset.bound === '1') return;
@@ -626,6 +695,7 @@
             ${kindBtn('', 'All')}${kindBtn('http', 'HTTP')}${kindBtn('socks5', 'SOCKS5')}${kindBtn('cf_relay', 'CF relay')}
           </div>
           <span class="ui-spacer"></span>
+          <button class="ui-btn ghost" data-act="batch">${icon('playlist_add')}Batch add</button>
           <button class="ui-btn primary" data-act="add">${icon('add')}Add proxy</button>
         </div>
         <div id="px-list">${state.loading ? skeleton() : listHtml()}</div>
