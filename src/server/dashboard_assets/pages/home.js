@@ -34,6 +34,38 @@ const providerRows = (providers, connections) => {
   return conns;
 };
 
+// The catalogue is unbounded (hundreds of providers on a real install), so the
+// overview shows a worst-first slice and expands on request — never the whole list.
+const PROVIDER_CAP = 12;
+const ACTIVITY_CAP = 8;
+
+/** One status per row, in the order the overview should show it. */
+const providerStatus = (r) => {
+  if (r.enabled === false || r.active === false || r.hasKey === false) return 'disabled';
+  if (r.last_error || r.error || r.health === 'error' || Number(r.error_count ?? r.errors ?? 0) > 0) return 'error';
+  if (Number(r.cooldownMs ?? r.cooldown_ms ?? 0) > 0 || r.cooldown_until || r.status === 'cooldown') return 'cooldown';
+  if (r.connected === false || r.status === 'error' || r.status === 'failed') return 'error';
+  return 'ok';
+};
+
+const STATUS_ORDER = { error: 0, cooldown: 1, ok: 2, disabled: 3 };
+const STATUS_TONE = { error: 'err', cooldown: 'warn', ok: 'ok', disabled: '' };
+const STATUS_LABEL = { error: 'error', cooldown: 'cooldown', ok: 'active', disabled: 'disabled' };
+
+/** Worst-status-first, stable inside a status. */
+const byWorstStatus = (rows) => rows
+  .map((row, i) => ({ row, i, status: providerStatus(row) }))
+  .sort((a, b) => (STATUS_ORDER[a.status] - STATUS_ORDER[b.status]) || (a.i - b.i));
+
+/** Footer for a capped list: "showing 12 of 413 providers" + an in-place toggle. */
+const Pager = ({ shown, total, noun, expanded, onToggle }) => html`
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+    <span>showing ${shown} of ${total} ${noun}</span>
+    <${Button} variant="ghost" icon=${expanded ? 'expand_less' : 'expand_more'} onClick=${onToggle}>
+      ${expanded ? 'Show less' : 'Show all'}
+    </${Button}>
+  </div>`;
+
 function Overview() {
   const stats = useApi('/v1/stats');
   const providers = useApi('/v1/providers');
@@ -42,11 +74,13 @@ function Overview() {
 
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
+  const [showAllProviders, setShowAllProviders] = useState(false);
+  const [showAllActivity, setShowAllActivity] = useState(false);
 
-  const allRows = providerRows(providers.data, connections.data);
-  // The catalogue can carry hundreds of providers; this screen is an overview,
-  // so it shows the first slice and states the total rather than growing forever.
-  const rows = allRows.slice(0, 12);
+  const allRows = byWorstStatus(providerRows(providers.data, connections.data));
+  // Cap by worst status first, so the slice always leads with what is broken.
+  const rows = showAllProviders ? allRows.map((x) => x.row) : allRows.slice(0, PROVIDER_CAP).map((x) => x.row);
+  const activeCount = allRows.filter((x) => x.status === 'ok' || x.status === 'cooldown').length;
   const requests = stats.data?.requests_today ?? stats.data?.requests ?? stats.data?.total_requests;
   const tokens = stats.data?.tokens_today ?? stats.data?.tokens ?? stats.data?.total_tokens;
   const errors = stats.data?.errors_today ?? stats.data?.errors;
@@ -63,6 +97,10 @@ function Overview() {
       return true;
     });
   })();
+
+  // Traffic grows without bound too: the gateway can answer /v1/logs with a long
+  // history no matter what limit was asked for, so the slice is capped here.
+  const visibleLogs = showAllActivity ? logRows : logRows.slice(0, ACTIVITY_CAP);
 
   const loadingAny = stats.loading || providers.loading || connections.loading;
   const errorAny = stats.error || providers.error || connections.error;
@@ -83,7 +121,7 @@ function Overview() {
             onRetry=${() => { stats.reload(); providers.reload(); connections.reload(); }} />`
         : null}
 
-      <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:12px">
         ${loadingAny
           ? html`<${Skeleton} rows=${1} /><${Skeleton} rows=${1} /><${Skeleton} rows=${1} /><${Skeleton} rows=${1} />`
           : html`
@@ -95,14 +133,17 @@ function Overview() {
       </div>
 
       <${Card} title="Providers"
-        chip=${html`<${Chip}>${rows.filter((p) => p.enabled !== false).length} active</${Chip}>`}
+        chip=${html`<${Chip}>${loadingAny ? '—' : activeCount} active</${Chip}>`}
         flush
         actions=${html`<${Button} variant="ghost" icon="dns"
           onClick=${() => { location.pathname = '/dashboard/providers'; }}>Manage</${Button}>`}
-        footer=${allRows.length > rows.length ? `showing ${rows.length} of ${allRows.length} providers` : null}>
+        footer=${allRows.length > PROVIDER_CAP
+          ? html`<${Pager} shown=${rows.length} total=${allRows.length} noun="providers"
+              expanded=${showAllProviders} onToggle=${() => setShowAllProviders((v) => !v)} />`
+          : null}>
         ${loadingAny
           ? html`<${Skeleton} rows=${4} />`
-          : html`<${DataTable}
+          : html`<div style="overflow-x:auto"><${DataTable}
               cols=${[
                 { key: 'name', label: 'Provider' },
                 { key: 'status', label: 'Status' },
@@ -124,8 +165,8 @@ function Overview() {
                   </div>`;
                 }
                 if (c.key === 'status') {
-                  const ok = r.active ?? r.enabled ?? r.status === 'connected';
-                  return html`<${Chip} status=${ok ? 'ok' : 'warn'}>${ok ? 'active' : (r.status || 'idle')}</${Chip}>`;
+                  const s = providerStatus(r);
+                  return html`<${Chip} tone=${STATUS_TONE[s]}>${STATUS_LABEL[s]}</${Chip}>`;
                 }
                 if (c.key === 'models') return html`${compact(r.models_count ?? r.models ?? 0)}`;
                 if (c.key === 'requests') return html`${compact(r.requests ?? 0)}`;
@@ -136,10 +177,14 @@ function Overview() {
                     : html`<span class="ui-muted ui-small">—</span>`;
                 }
                 return null;
-              }} />`}
+              }} /></div>`}
       </${Card}>
 
       <${Card} title="Recent activity" flush
+        footer=${logRows.length > ACTIVITY_CAP
+          ? html`<${Pager} shown=${visibleLogs.length} total=${logRows.length} noun="events"
+              expanded=${showAllActivity} onToggle=${() => setShowAllActivity((v) => !v)} />`
+          : null}
         actions=${html`<${Button} variant="ghost" icon="terminal"
           onClick=${() => { location.pathname = '/dashboard/logs/traffic-inspector'; }}>Open logs</${Button}>`}>
         <${Toolbar}>
@@ -156,7 +201,7 @@ function Overview() {
           ? html`<${Skeleton} rows=${5} />`
           : logs.error
             ? html`<${ErrorBox} message=${logs.error} onRetry=${logs.reload} />`
-            : html`<${DataTable}
+            : html`<div style="overflow-x:auto"><${DataTable}
                 cols=${[
                   { key: 'time', label: 'Time', width: '92px' },
                   { key: 'status', label: 'Status', width: '86px' },
@@ -164,7 +209,7 @@ function Overview() {
                   { key: 'latency', label: 'Latency', align: 'right', width: '92px' },
                   { key: 'tokens', label: 'Tokens', align: 'right', width: '92px' },
                 ]}
-                rows=${logRows}
+                rows=${visibleLogs}
                 rowKey=${(r, i) => r.id || i}
                 empty=${html`<${Empty} icon="history" text="No requests match this filter." />`}
                 render=${(r, c) => {
@@ -190,7 +235,7 @@ function Overview() {
                     return html`<span class="ui-num">${compact(tin + tout)}</span>`;
                   }
                   return null;
-                }} />`}
+                }} /></div>`}
       </${Card}>
     </div>`;
 }

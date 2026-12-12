@@ -1,2 +1,1842 @@
-// pages/keys.js — Lane 3. Register with: PAGES.apikeys = { title, body, after }
-// (and PAGES.endpoints for the endpoints list)
+// pages/keys.js — Lane 3: the API keys page and the Endpoints page.
+//
+// Registers PAGES.apikeys and PAGES.endpoints. Both are rebuilt on the shared
+// `ui-*` primitives from ui/ui.css; everything page-specific (markup behaviour
+// and the `keys-*` layout rules) lives in this one file.
+//
+// Behaviour carried over from the legacy pages in app.js:
+//   API keys — search, status filter, create (name + role + access mode),
+//   reveal (audited POST) → click-to-copy, hide again, edit model access
+//   (all | restricted over models + combos + bare ids), enable/disable,
+//   rotate (secret shown once), delete.
+//   Endpoints — public/local base URL with copy, test link, local server id,
+//   tunnel states, custom system prompt toggle, endpoint surfaces with copy,
+//   VS Code alias and the protocol availability notes.
+(function () {
+  'use strict';
+
+  // ── translation shorthands (same namespaces the legacy pages used) ──────
+  const aw = (k, fb) => T('apiManager.' + k) || fb;
+  const ew = (k, fb) => T('endpoints.' + k) || fb;
+  const cw = (k, fb) => T('common.' + k) || fb;
+
+  // ── styles: one tag per lane, same id ui/boot.js would use ─────────────
+  // uiStyle() is defined by ui/boot.js, which loads *after* pages/*.js, so it
+  // is not callable at module load time — inject lazily, on first render.
+  const CSS = `
+/* ── API keys ─────────────────────────────────────────────────────────── */
+#keys-page .keys-card { overflow: hidden; border-radius: 12px; }
+
+/* ONE toolbar row: search · status segments · Filters (popover) · New key.
+   .ui-toolbar is the kit's single-row strip; the rules below only tighten
+   its geometry to this page (40px controls, pill segments) and let the
+   filters popover escape the strip. */
+.keys-toolbar {
+  position: relative;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
+  flex-wrap: nowrap;
+  overflow: visible;
+}
+.keys-toolbar .ui-search {
+  flex: 0 1 264px; min-width: 160px;
+  height: 40px; border-radius: 9999px; padding: 0 var(--sp-3);
+}
+.keys-toolbar .ui-search input { font-size: 14px; }
+.keys-toolbar .ui-search .material-symbols-outlined { font-size: 18px; }
+.keys-toolbar .ui-btn {
+  height: 40px; border-radius: 9999px;
+  padding: 0 var(--sp-4); font-size: 13.5px;
+}
+.keys-toolbar .ui-btn .material-symbols-outlined { font-size: 18px; }
+.keys-toolbar .ui-spacer { margin-left: auto; }
+
+.keys-seg { height: 40px; border-radius: 9999px; padding: 3px; gap: 2px; flex: none; }
+.keys-seg button {
+  display: inline-flex; align-items: center;
+  height: 32px; border-radius: 9999px;
+  padding: 0 var(--sp-3); font-size: 13px; white-space: nowrap;
+}
+.keys-seg-n { margin-left: 5px; color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+.ui-seg button[aria-pressed="true"] .keys-seg-n { color: inherit; opacity: .75; }
+
+/* filters popover — same anatomy as the providers page, page-scoped prefix */
+.keys-fwrap { position: relative; display: inline-flex; flex: none; }
+.keys-pop {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 40;
+  width: 320px; max-width: calc(100vw - 32px);
+  padding: var(--sp-3); display: grid; gap: var(--sp-3);
+  background: var(--color-surface); border: 1px solid var(--color-border);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, .38);
+}
+.keys-pop[hidden] { display: none; }
+.keys-pop-group { display: grid; gap: 6px; }
+.keys-pop .ui-seg { height: 32px; padding: 2px; }
+.keys-pop .ui-seg button { height: 26px; padding: 0 var(--sp-2); font-size: 12px; }
+.keys-pop .ui-btn { height: 28px; padding: 0 var(--sp-2); font-size: 12px; border-radius: 9999px; }
+.keys-pop-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
+  padding-top: var(--sp-2); border-top: 1px solid var(--table-cell-border);
+}
+.keys-pop-n { font-size: var(--fs-2); font-variant-numeric: tabular-nums; }
+.keys-fbtn[aria-expanded="true"] { background: var(--color-surface); color: var(--color-text-main); }
+
+.keys-tblwrap { overflow-x: auto; }
+/* fixed columns keep the masked key, which grows on reveal, in the widest slot */
+.keys-tbl thead th:nth-child(1) { width: 240px; }
+.keys-tbl thead th:nth-child(3) { width: 132px; }
+.keys-tbl thead th:nth-child(4) { width: 108px; }
+.keys-tbl thead th:nth-child(5) { width: 158px; }
+.keys-tbl th.keys-a { width: 140px; }
+.keys-tbl td.keys-a { text-align: right; }
+.keys-tbl td.keys-name-c { max-width: 240px; }
+#keys-page .keys-tbl tbody td { font-size: 14px; }
+#keys-page .keys-tbl tbody td.ui-muted, #keys-page .keys-tbl tbody td .ui-small { font-size: var(--fs-2); }
+
+.keys-name { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.keys-name > .material-symbols-outlined { font-size: 16px; color: var(--color-text-muted); flex: none; }
+.keys-name-txt { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; flex: 1; }
+.keys-name-txt b {
+  font-weight: 550; min-width: 0; flex: 1;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.keys-name-chips { display: flex; align-items: center; gap: 4px; flex: none; margin-left: auto; }
+
+.keys-key { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.keys-key code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--fs-2);
+  color: var(--color-text-muted);
+  background: var(--color-bg-alt);
+  border: 1px solid var(--color-border);
+  border-radius: var(--sp-1);
+  padding: 2px 6px;
+  max-width: 300px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.keys-key code.is-shown {
+  color: var(--color-text-main);
+  border-color: color-mix(in srgb, var(--color-primary) 45%, transparent);
+  white-space: normal; word-break: break-all;
+  cursor: pointer;
+  line-height: 1.35;
+}
+.keys-key .ui-iconbtn.is-busy { opacity: .45; }
+.keys-key .ui-iconbtn.is-dead { opacity: .28; cursor: help; }
+.keys-key .ui-iconbtn[aria-pressed="true"] { color: var(--color-primary); }
+
+.keys-actions { display: flex; justify-content: flex-end; gap: var(--sp-1); opacity: .5; }
+.keys-tbl tr:hover .keys-actions,
+.keys-tbl tr:focus-within .keys-actions { opacity: 1; }
+.keys-actions .keys-danger { color: var(--ui-err); }
+.keys-actions .ui-iconbtn.is-confirm { color: var(--ui-err); }
+
+.keys-used { white-space: nowrap; }
+.keys-used small { color: var(--color-text-muted); font-size: var(--fs-2); }
+.keys-cell-lbl { display: none; }
+
+.keys-tbl td.ui-statecell { height: auto; padding: 0; }
+
+/* ── dialog: centred, not a drawer ────────────────────────────────────── */
+.keys-scrim {
+  position: fixed; inset: 0; z-index: 70;
+  display: flex; align-items: center; justify-content: center;
+  padding: var(--sp-4);
+  background: rgba(5, 7, 11, .62);
+}
+.keys-modal {
+  display: flex; flex-direction: column;
+  width: min(920px, 100%);
+  max-height: min(88vh, 780px);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--r-3);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, .45);
+  overflow: hidden;
+}
+.keys-modal-head {
+  display: flex; align-items: center; gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--table-cell-border);
+}
+.keys-modal-head h2 {
+  margin: 0; font-size: var(--fs-5); font-weight: 650; letter-spacing: -.01em;
+  text-transform: none;
+}
+.keys-modal-head .keys-x { margin-left: auto; }
+.keys-modal-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+.keys-modal-body.pad { padding: var(--sp-4); gap: var(--sp-3); }
+.keys-modal-foot {
+  display: flex; align-items: center; gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border-top: 1px solid var(--table-cell-border);
+}
+.keys-modal-foot .ui-spacer { margin-left: auto; }
+.keys-foot-hint { font-size: var(--fs-2); color: var(--color-text-muted); min-width: 0; }
+.keys-foot-hint.warn { color: var(--ui-warn); }
+
+.keys-modal-bar {
+  display: flex; align-items: center; gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid var(--table-cell-border);
+  flex-wrap: wrap;
+}
+.keys-modal-bar .ui-search { flex: 1 1 200px; }
+.keys-count { font-size: var(--fs-2); color: var(--color-text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.keys-cols {
+  flex: 1; min-height: 0;
+  display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+  overflow: hidden;
+}
+.keys-col { display: flex; flex-direction: column; min-height: 0; padding: var(--sp-3) var(--sp-4); }
+.keys-col + .keys-col { border-left: 1px solid var(--table-cell-border); }
+.keys-col-head { display: flex; align-items: baseline; gap: var(--sp-2); }
+.keys-col-head .ui-muted { font-variant-numeric: tabular-nums; }
+.keys-cols.is-off { opacity: .45; pointer-events: none; }
+
+.keys-scroll {
+  flex: 1; min-height: 140px; margin-top: var(--sp-2);
+  overflow: auto;
+  background: var(--color-bg-alt);
+  border: 1px solid var(--color-border);
+  border-radius: var(--r-1);
+  padding: var(--sp-1) 0;
+}
+.keys-grouphead {
+  position: sticky; top: 0; z-index: 1;
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px var(--sp-3) 4px;
+  background: var(--color-bg-alt);
+  border-bottom: 1px solid var(--table-cell-border);
+  font-size: 10px; letter-spacing: .1em; text-transform: uppercase;
+  color: var(--color-text-muted);
+}
+.keys-grouphead .ui-chip { margin-left: auto; letter-spacing: 0; text-transform: none; }
+.keys-opt {
+  display: flex; align-items: center; gap: var(--sp-2);
+  padding: 3px var(--sp-3);
+  font-size: var(--fs-3);
+  cursor: pointer;
+}
+.keys-opt:hover { background: var(--table-row-hover); }
+.keys-opt input { accent-color: var(--color-primary); margin: 0; flex: none; }
+.keys-opt .m { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.keys-opt .ui-chip { margin-left: auto; flex: none; }
+.keys-opt.is-hidden, .keys-group.is-hidden { display: none; }
+.keys-emptyline { padding: var(--sp-3); font-size: var(--fs-2); color: var(--color-text-muted); }
+.keys-addnote { padding: var(--sp-3); font-size: var(--fs-2); color: var(--ui-err); }
+
+.keys-bare { display: flex; gap: 6px; margin-top: var(--sp-2); }
+.keys-bare .ui-input { flex: 1; min-width: 0; }
+.keys-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--sp-2); }
+.keys-chip {
+  display: inline-flex; align-items: center; gap: 2px;
+  height: 22px; padding: 0 3px 0 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-bg-alt);
+  font-size: var(--fs-1);
+  color: var(--color-text-main);
+}
+.keys-chip button {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px;
+  border: 0; border-radius: 999px;
+  background: none; color: var(--color-text-muted);
+  cursor: pointer;
+}
+.keys-chip button:hover { background: var(--table-row-hover); color: var(--ui-err); }
+.keys-chip button .material-symbols-outlined { font-size: 13px; }
+.keys-barehint { margin-top: var(--sp-2); }
+.keys-barehint code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+/* create / secret dialogs */
+.keys-form { display: flex; flex-direction: column; gap: var(--sp-3); }
+.keys-form .ui-seg { align-self: flex-start; }
+.keys-secret { display: flex; flex-direction: column; gap: var(--sp-3); }
+.keys-secret p { margin: 0; font-size: var(--fs-3); }
+.keys-secret .keys-key code { max-width: 100%; font-size: var(--fs-2); color: var(--color-text-main); }
+
+/* ── endpoints ────────────────────────────────────────────────────────── */
+.keys-epgroups { display: flex; flex-direction: column; gap: var(--sp-5); }
+.keys-epgroup { display: flex; flex-direction: column; gap: var(--sp-2); }
+.keys-epgroup-head { display: flex; align-items: baseline; gap: var(--sp-2); }
+.keys-epgroup-head h2 { margin: 0; font-size: var(--fs-5); font-weight: 650; letter-spacing: -.01em; }
+.keys-epgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(248px, 1fr)); gap: var(--sp-3); }
+.keys-epcard {
+  display: flex; flex-direction: column; gap: 6px;
+  min-width: 0;
+  padding: var(--sp-3);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--r-2);
+}
+.keys-epcard-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.keys-epcard-title { font-size: var(--fs-4); font-weight: 550; min-width: 0; line-height: 1.3; }
+.keys-epcard-meta { font-size: var(--fs-1); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+.keys-epcard-head .ui-iconbtn { margin-left: auto; flex: none; }
+.keys-epcard-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--fs-1);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.keys-epcard-desc { font-size: var(--fs-2); color: var(--color-text-muted); line-height: 1.45; }
+
+.keys-rows { display: flex; flex-direction: column; }
+.keys-row {
+  display: grid; grid-template-columns: 88px minmax(0, 1fr) 26px;
+  align-items: center; gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid var(--table-cell-border);
+  min-height: 40px;
+}
+.keys-row:last-child { border-bottom: 0; }
+.keys-row code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--fs-2);
+  color: var(--color-text-main);
+  overflow-wrap: anywhere;
+}
+.keys-row-v { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; flex-wrap: wrap; }
+.keys-row-help { grid-column: 2 / -1; font-size: var(--fs-2); color: var(--color-text-muted); margin-top: 2px; }
+.keys-prompt { grid-column: 1 / -1; display: flex; flex-direction: column; gap: var(--sp-2); padding-top: var(--sp-2); }
+.keys-prompt[hidden] { display: none; }
+.keys-switch {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 26px; padding: 0 var(--sp-2) 0 4px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-bg-alt);
+  color: var(--color-text-muted);
+  font: inherit; font-size: var(--fs-2);
+  cursor: pointer;
+}
+.keys-switch[aria-pressed="true"] { color: var(--color-primary); border-color: color-mix(in srgb, var(--color-primary) 40%, transparent); }
+.keys-switch .material-symbols-outlined { font-size: 18px; }
+
+/* ── responsive ───────────────────────────────────────────────────────── */
+@media (max-width: 860px) {
+  .keys-cols { grid-template-columns: minmax(0, 1fr); }
+  .keys-col + .keys-col { border-left: 0; border-top: 1px solid var(--table-cell-border); }
+  .keys-modal { max-height: 92vh; }
+}
+/* A single 40px row needs ~880px; below that the strip wraps to two lines
+   (search, then controls) instead of clipping its buttons. */
+@media (max-width: 1000px) {
+  .keys-toolbar { flex-wrap: wrap; overflow: visible; padding: var(--sp-2) var(--sp-3); row-gap: var(--sp-2); }
+  .keys-toolbar .ui-search { flex: 1 1 100%; max-width: none; }
+  .keys-toolbar .ui-spacer { margin-left: 0; flex: 1 1 auto; }
+  .keys-toolbar .ui-btn.primary { margin-left: auto; }
+  .keys-pop { left: var(--sp-2); right: var(--sp-2); width: auto; max-width: none; }
+  .keys-fwrap { position: static; }
+}
+@media (max-width: 720px) {
+  .keys-tblwrap { overflow: visible; }
+  .keys-tbl thead { display: none; }
+  .keys-tbl, .keys-tbl tbody, .keys-tbl tr, .keys-tbl td { display: block; width: auto; }
+  .keys-tbl tbody tr {
+    padding: var(--sp-3) var(--sp-4);
+    border-bottom: 1px solid var(--table-cell-border);
+  }
+  .keys-tbl tbody tr:last-child { border-bottom: 0; }
+  .keys-tbl tbody td { height: auto; padding: 2px 0; border: 0; }
+  .keys-tbl td.keys-a { text-align: left; padding-top: var(--sp-2); }
+  .keys-tbl td.keys-name-c { max-width: none; }
+  .keys-tbl td.keys-created, .keys-tbl td.keys-used { display: inline-flex; margin-right: var(--sp-3); }
+  .keys-tbl td.keys-created { align-items: center; gap: 4px; }
+  .keys-cell-lbl { display: inline; color: var(--color-text-muted); font-size: var(--fs-1); }
+  .keys-actions { opacity: 1; justify-content: flex-start; }
+  .keys-key code { max-width: 100%; }
+  .keys-row { grid-template-columns: minmax(0, 1fr) 26px; padding: var(--sp-3) var(--sp-4); }
+  .keys-row .ui-eyebrow { grid-column: 1 / -1; }
+  .keys-row-help { grid-column: 1 / -1; }
+  .keys-prompt { padding-top: 0; }
+}
+@media (max-width: 560px) {
+  /* counts live in the footer on phones; labels collapse to icons */
+  .keys-seg button { padding: 0 var(--sp-2); }
+  .keys-seg-n { display: none; }
+  .keys-new-lbl, .keys-fbtn-lbl { display: none; }
+  .keys-toolbar .ui-btn { padding: 0 10px; }
+  .keys-toolbar .ui-btn .material-symbols-outlined { font-size: 20px; }
+  /* the status strip scrolls inside itself instead of pushing a third line;
+     flex-basis 0 matters: with wrap on, a content-sized basis wraps first */
+  .keys-seg { flex: 1 1 0; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .keys-seg::-webkit-scrollbar { display: none; }
+}
+`;
+
+  let cssDone = false;
+  function injectCss() {
+    if (cssDone) return;
+    cssDone = true;
+    try {
+      if (typeof uiStyle === 'function') { uiStyle('keys', CSS); return; }
+    } catch (e) { /* fall through to the local tag */ }
+    let el = document.getElementById('ui-style-keys');
+    if (!el) {
+      el = document.createElement('style');
+      el.id = 'ui-style-keys';
+      document.head.appendChild(el);
+    }
+    el.textContent = CSS;
+  }
+
+  // ── small utilities ────────────────────────────────────────────────────
+
+  const ICON = (name, cls) =>
+    `<span class="material-symbols-outlined${cls ? ' ' + cls : ''}" aria-hidden="true">${name}</span>`;
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+
+  function fmtDate(ms) {
+    if (!ms) return '—';
+    const d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return '—';
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  }
+
+  function fmtAgo(ms) {
+    if (!ms) return 'never';
+    const diff = Date.now() - Number(ms);
+    if (!isFinite(diff) || diff < 0) return 'just now';
+    const m = Math.floor(diff / 60000);
+    if (m < 1) return 'just now';
+    if (m < 60) return m + 'm ago';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + 'h ago';
+    const d = Math.floor(h / 24);
+    if (d < 30) return d + 'd ago';
+    return fmtDate(ms);
+  }
+
+  const fmtInt = (n) => Number(n || 0).toLocaleString();
+
+  // Clipboard with a non-secure-context fallback; never throws into the console.
+  async function copyText(text, okMsg) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        toast(okMsg || cw('copied', 'copied'));
+        return true;
+      }
+    } catch (e) { /* denied or unavailable: try the legacy path */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      if (ok) { toast(okMsg || cw('copied', 'copied')); return true; }
+    } catch (e) { /* fall through to the toast */ }
+    toast(cw('copyFailed', 'copy failed — select the text manually'), false);
+    return false;
+  }
+
+  const httpStatus = (e) => {
+    const m = /HTTP (\d{3})/.exec(String((e && e.message) || e));
+    return m ? Number(m[1]) : 0;
+  };
+  const errText = (e) => String((e && e.message) || e || 'request failed');
+
+  // ── dialog plumbing (centred modal, one at a time) ─────────────────────
+
+  let dlg = null;
+  let popDocOff = null;
+
+  function dialogRoot() {
+    let root = document.getElementById('keys-dlg-root');
+    if (!root) {
+      root = document.createElement('div');
+      root.id = 'keys-dlg-root';
+      document.body.appendChild(root);
+    }
+    return root;
+  }
+
+  function onDialogKey(e) {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      closeDialog();
+    }
+  }
+
+  function closeDialog() {
+    const root = document.getElementById('keys-dlg-root');
+    const st = dlg;
+    dlg = null;
+    if (root) root.innerHTML = '';
+    document.removeEventListener('keydown', onDialogKey, true);
+    if (st) {
+      try { document.documentElement.style.overflow = st.prevOverflow || ''; } catch (e) {}
+      if (st.onClose) { try { st.onClose(); } catch (e) {} }
+      if (st.prevFocus && st.prevFocus.focus) { try { st.prevFocus.focus(); } catch (e) {} }
+    }
+  }
+
+  /**
+   * openDialog({ title, body, foot, width, bodyClass, mount, onClose })
+   * Returns the modal element; `mount` receives it for wiring.
+   */
+  function openDialog(opts) {
+    closeDialog();
+    const root = dialogRoot();
+    const prevFocus = document.activeElement;
+    const prevOverflow = document.documentElement.style.overflow;
+    root.innerHTML =
+      `<div class="keys-scrim" data-scrim>
+         <div class="keys-modal" role="dialog" aria-modal="true" aria-labelledby="keys-dlg-title"
+              ${opts.width ? `style="width:min(${opts.width}px,100%)"` : ''}>
+           <div class="keys-modal-head">
+             <h2 id="keys-dlg-title">${esc(opts.title || '')}</h2>
+             <button type="button" class="ui-iconbtn keys-x" data-dlg-close
+                     title="${esc(cw('close', 'close'))}" aria-label="${esc(cw('close', 'close'))}">${ICON('close')}</button>
+           </div>
+           <div class="keys-modal-body${opts.bodyClass ? ' ' + opts.bodyClass : ''}">${opts.body || ''}</div>
+           ${opts.foot ? `<div class="keys-modal-foot">${opts.foot}</div>` : ''}
+         </div>
+       </div>`;
+    const modal = root.querySelector('.keys-modal');
+    dlg = { modal, onClose: opts.onClose, prevFocus, prevOverflow };
+    try { document.documentElement.style.overflow = 'hidden'; } catch (e) {}
+    document.addEventListener('keydown', onDialogKey, true);
+    root.querySelector('[data-dlg-close]').addEventListener('click', closeDialog);
+    const scrim = root.querySelector('[data-scrim]');
+    scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) closeDialog(); });
+    if (opts.mount) { try { opts.mount(modal); } catch (e) { console.error('keys dialog mount failed', e); } }
+    return modal;
+  }
+
+  const qs = (root, sel) => root.querySelector(sel);
+  const qsa = (root, sel) => Array.from(root.querySelectorAll(sel));
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Model-access scope picker
+  //
+  // Shared by the row's "edit scope" action; state is a pair of Sets so the
+  // same picker can be reopened without leaking a previous selection.
+  // Previously-saved entries that the catalogue no longer offers stay visible
+  // and checked (their own group / chips), so saving cannot silently drop
+  // them.
+  // ══════════════════════════════════════════════════════════════════════
+
+  function openScopePicker(opts) {
+    const selModels = new Set(opts.models || []);
+    const selCombos = new Set(opts.combos || []);
+    let mode = opts.mode === 'restricted' ? 'restricted' : 'all';
+    let catalog = opts.catalog || null;
+    const isAdmin = !!opts.admin;
+
+    const body =
+      `<div class="keys-modal-bar">
+         <div class="ui-seg" id="ks-mode" role="group" aria-label="${esc(aw('accessMode', 'Access mode'))}">
+           <button type="button" data-mode="all">${esc(aw('accessAll', 'All models &amp; combos').replace('&amp;', '&'))}</button>
+           <button type="button" data-mode="restricted">${esc(aw('accessRestricted', 'Restricted'))}</button>
+         </div>
+         <label class="ui-search">${ICON('search')}
+           <input type="search" id="ks-q" autocomplete="off" spellcheck="false"
+                  placeholder="${esc(aw('scopeSearch', 'Filter models and combos'))}">
+         </label>
+         <span class="keys-count" id="ks-count" role="status"></span>
+         <button type="button" class="ui-btn ghost" id="ks-clear">${esc(aw('clearAll', 'Clear'))}</button>
+       </div>
+       <div class="keys-cols" id="ks-cols">
+         <div class="keys-col">
+           <div class="keys-col-head">
+             <span class="ui-eyebrow">${esc(aw('allowedModels', 'Models'))}</span>
+             <span class="ui-muted ui-small" id="ks-mcount"></span>
+           </div>
+           <div class="keys-scroll" id="ks-models"></div>
+         </div>
+         <div class="keys-col">
+           <div class="keys-col-head">
+             <span class="ui-eyebrow">${esc(aw('allowedCombos', 'Combos'))}</span>
+             <span class="ui-muted ui-small" id="ks-ccount"></span>
+           </div>
+           <div class="keys-scroll" id="ks-combos" style="min-height:100px"></div>
+           <div class="keys-bare">
+             <input class="ui-input" id="ks-bare" autocomplete="off" spellcheck="false"
+                    placeholder="${esc(aw('scopeBarePlaceholder', 'bare model id, e.g. deepseek-v4-flash'))}">
+             <button type="button" class="ui-btn" id="ks-bare-add">${esc(aw('add', 'Add'))}</button>
+           </div>
+           <div class="keys-chips" id="ks-chips"></div>
+           <div class="ui-muted ui-small keys-barehint">${esc(aw('scopeBareHint', 'A bare id admits that model on any provider; pick provider/model above to pin one pair.'))}</div>
+         </div>
+       </div>`;
+
+    const foot =
+      `<span class="keys-foot-hint" id="ks-hint"></span>
+       <span class="ui-spacer"></span>
+       <button type="button" class="ui-btn ghost" id="ks-cancel">${esc(cw('cancel', 'Cancel'))}</button>
+       <button type="button" class="ui-btn primary" id="ks-save">${esc(cw('save', 'Save'))}</button>`;
+
+    const rawTitle = aw('editScopeTitle', 'Model access — {name}');
+    const dialogTitle = rawTitle.indexOf('{name}') >= 0
+      ? rawTitle.replace('{name}', opts.name || '')
+      : rawTitle + (opts.name ? ' — ' + opts.name : '');
+
+    const modal = openDialog({
+      title: dialogTitle,
+      body,
+      foot,
+      bodyClass: 'flush',
+      mount: wire,
+      onClose: opts.onClose,
+    });
+
+    function wire(m) {
+      const cols = qs(m, '#ks-cols');
+      const modelsEl = qs(m, '#ks-models');
+      const combosEl = qs(m, '#ks-combos');
+      const chipsEl = qs(m, '#ks-chips');
+      const countEl = qs(m, '#ks-count');
+      const mcountEl = qs(m, '#ks-mcount');
+      const ccountEl = qs(m, '#ks-ccount');
+      const hintEl = qs(m, '#ks-hint');
+      const qEl = qs(m, '#ks-q');
+
+      const bareIds = () => Array.from(selModels).filter((v) => v.indexOf('/') < 0).sort();
+
+      function setMode(next) {
+        mode = next === 'restricted' ? 'restricted' : 'all';
+        qsa(m, '#ks-mode button').forEach((b) => {
+          b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
+        });
+        cols.classList.toggle('is-off', mode === 'all');
+        refresh();
+      }
+
+      function refresh() {
+        const n = selModels.size + selCombos.size;
+        const bare = bareIds().length;
+        if (mode === 'all') {
+          countEl.textContent = aw('accessAllCount', 'every model & combo is reachable');
+        } else {
+          const selWord = aw('selected', 'selected');
+          // Some locales carry the count as a {count} placeholder.
+          countEl.textContent = selWord.indexOf('{count}') >= 0
+            ? selWord.replace('{count}', String(n))
+            : n + ' ' + selWord;
+        }
+        mcountEl.textContent = selModels.size
+          ? selModels.size + (bare ? ' (' + bare + ' bare)' : '')
+          : '';
+        ccountEl.textContent = selCombos.size ? String(selCombos.size) : '';
+        const empty = mode === 'restricted' && n === 0;
+        hintEl.textContent = empty
+          ? aw('scopeEmptyHint', 'No models or combos selected — this key would reach nothing.')
+          : (isAdmin
+            ? aw('adminScopeHint', 'This key is an admin: the allow list is stored but bypassed.')
+            : '');
+        hintEl.classList.toggle('warn', empty || isAdmin);
+        drawChips();
+      }
+
+      function drawChips() {
+        chipsEl.innerHTML = bareIds()
+          .map((id) =>
+            `<span class="keys-chip">${esc(id)}<button type="button" data-bare="${esc(id)}"
+               title="${esc(aw('remove', 'remove'))}" aria-label="${esc(aw('remove', 'remove'))} ${esc(id)}">${ICON('close')}</button></span>`)
+          .join('');
+      }
+
+      function knownIds() {
+        const known = new Set();
+        ((catalog && catalog.providers) || []).forEach((p) => {
+          (p.models || []).forEach((mm) => known.add(p.provider + '/' + mm));
+        });
+        return known;
+      }
+
+      function drawModels() {
+        if (!catalog) {
+          modelsEl.innerHTML =
+            `<div class="keys-group">` +
+            Array.from({ length: 8 }, () => `<div style="padding:5px 12px"><span class="ui-skel" style="width:70%"></span></div>`).join('') +
+            `</div>`;
+          return;
+        }
+        if (catalog.__error) {
+          modelsEl.innerHTML = `<div class="keys-addnote">${esc(aw('catalogError', 'The model catalogue could not be loaded — only saved entries are shown.'))}</div>`;
+          return;
+        }
+        const known = knownIds();
+        const groups = [];
+        (catalog.providers || []).forEach((p) => {
+          const ids = (p.models || []).map((mm) => p.provider + '/' + mm);
+          if (ids.length) groups.push({ id: p.provider, label: p.provider, ids, connected: p.connected !== false });
+        });
+        const stale = Array.from(selModels)
+          .filter((v) => v.indexOf('/') > 0 && !known.has(v))
+          .sort();
+        if (stale.length) {
+          groups.push({ id: '__stale', label: aw('scopeOther', 'Saved — not offered now'), ids: stale, stale: true });
+        }
+        if (!groups.length) {
+          modelsEl.innerHTML = `<div class="keys-emptyline">${esc(aw('noConnectedModels', 'No connected provider offers models yet.'))}</div>`;
+          return;
+        }
+        modelsEl.innerHTML = groups
+          .map((g) =>
+            `<div class="keys-group" data-group="${esc(g.id)}">
+               <div class="keys-grouphead">
+                 <span>${esc(g.label)}</span>
+                 ${g.stale
+                  ? `<span class="ui-chip warn">${esc(aw('notOffered', 'not offered now'))}</span>`
+                  : (!g.connected ? `<span class="ui-chip">${esc(aw('noConnection', 'no connection'))}</span>` : '')}
+               </div>
+               ${g.ids.map((id) => {
+                 const short = g.stale ? id : id.slice(g.label.length + 1);
+                 return `<label class="keys-opt" data-search="${esc(id.toLowerCase())}">
+                   <input type="checkbox" data-kind="model" value="${esc(id)}"${selModels.has(id) ? ' checked' : ''}>
+                   <span class="m" title="${esc(id)}">${esc(short)}</span>
+                 </label>`;
+               }).join('')}
+             </div>`)
+          .join('');
+      }
+
+      function drawCombos() {
+        if (!catalog) {
+          combosEl.innerHTML = `<div class="keys-group">` +
+            Array.from({ length: 3 }, () => `<div style="padding:5px 12px"><span class="ui-skel" style="width:60%"></span></div>`).join('') +
+            `</div>`;
+          return;
+        }
+        const offered = ((catalog.combos || []).map((c) => c && c.name).filter(Boolean));
+        const offeredSet = new Set(offered);
+        const stale = Array.from(selCombos).filter((c) => !offeredSet.has(c)).sort();
+        const rows = offered.map((name) => ({ name, stale: false }))
+          .concat(stale.map((name) => ({ name, stale: true })));
+        combosEl.innerHTML = rows.length
+          ? rows.map((c) =>
+              `<label class="keys-opt" data-search="${esc(c.name.toLowerCase())}">
+                 <input type="checkbox" data-kind="combo" value="${esc(c.name)}"${selCombos.has(c.name) ? ' checked' : ''}>
+                 <span class="m" title="${esc(c.name)}">${esc(c.name)}</span>
+                 ${c.stale ? `<span class="ui-chip warn">${esc(aw('notOffered', 'not offered now'))}</span>` : ''}
+               </label>`).join('')
+          : `<div class="keys-emptyline">${esc(aw('noCombos', 'No combos can resolve right now.'))}</div>`;
+      }
+
+      function applyFilter() {
+        const q = (qEl.value || '').trim().toLowerCase();
+        qsa(m, '.keys-opt').forEach((row) => {
+          const hit = !q || (row.dataset.search || '').indexOf(q) >= 0;
+          row.classList.toggle('is-hidden', !hit);
+        });
+        qsa(m, '.keys-group').forEach((g) => {
+          const any = qsa(g, '.keys-opt').some((r) => !r.classList.contains('is-hidden'));
+          g.classList.toggle('is-hidden', !any);
+        });
+      }
+
+      function draw() {
+        drawModels();
+        drawCombos();
+        applyFilter();
+        refresh();
+      }
+
+      qsa(m, '#ks-mode button').forEach((b) => {
+        b.addEventListener('click', () => setMode(b.dataset.mode));
+      });
+
+      m.addEventListener('change', (e) => {
+        const input = e.target.closest('input[data-kind]');
+        if (!input) return;
+        const set = input.dataset.kind === 'combo' ? selCombos : selModels;
+        if (input.checked) set.add(input.value);
+        else set.delete(input.value);
+        refresh();
+      });
+
+      qEl.addEventListener('input', applyFilter);
+
+      qs(m, '#ks-clear').addEventListener('click', () => {
+        selModels.clear();
+        selCombos.clear();
+        qsa(m, 'input[data-kind]').forEach((x) => { x.checked = false; });
+        refresh();
+      });
+
+      const bareEl = qs(m, '#ks-bare');
+      const addBare = () => {
+        const v = (bareEl.value || '').trim();
+        if (!v) return;
+        selModels.add(v);
+        bareEl.value = '';
+        refresh();
+        drawModels();
+        applyFilter();
+      };
+      qs(m, '#ks-bare-add').addEventListener('click', addBare);
+      bareEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); addBare(); }
+      });
+
+      chipsEl.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-bare]');
+        if (!btn) return;
+        selModels.delete(btn.dataset.bare);
+        refresh();
+        drawModels();
+        applyFilter();
+      });
+
+      qs(m, '#ks-cancel').addEventListener('click', closeDialog);
+      qs(m, '#ks-save').addEventListener('click', async () => {
+        const saveBtn = qs(m, '#ks-save');
+        saveBtn.disabled = true;
+        try {
+          await opts.onSave({
+            mode,
+            models: Array.from(selModels).sort(),
+            combos: Array.from(selCombos).sort(),
+          });
+          closeDialog();
+        } catch (e) {
+          saveBtn.disabled = false;
+          hintEl.textContent = errText(e);
+          hintEl.classList.add('warn');
+        }
+      });
+
+      setMode(mode);
+      draw();
+      if (opts.loadCatalog) {
+        Promise.resolve()
+          .then(() => opts.loadCatalog())
+          .then((c) => { catalog = c || { providers: [], combos: [] }; draw(); })
+          .catch(() => { catalog = { providers: [], combos: [], __error: true }; draw(); })
+          .then(() => { try { qEl.focus(); } catch (e) {} });
+      } else {
+        try { qEl.focus(); } catch (e) {}
+      }
+    }
+
+    return modal;
+  }
+
+  // ══════════════════════════════════════════════════════════════════════
+  // API keys page
+  // ══════════════════════════════════════════════════════════════════════
+
+  const keyStatus = (k) => String(k.status || (k.enabled ? 'enabled' : 'disabled'));
+  const scopeMode = (k) => (String(k.modelAccessMode || 'all') === 'restricted' ? 'restricted' : 'all');
+  const allowedModels = (k) => (Array.isArray(k.allowedModels) ? k.allowedModels : []);
+  const allowedCombos = (k) => (Array.isArray(k.allowedCombos) ? k.allowedCombos : []);
+  const scopeCount = (k) => allowedModels(k).length + allowedCombos(k).length;
+
+  function statusChip(k) {
+    const s = keyStatus(k);
+    const label = {
+      enabled: cw('active', 'active'),
+      disabled: aw('statusDisabled', 'disabled'),
+      revoked: aw('statusRevoked', 'revoked'),
+      expired: aw('statusExpired', 'expired'),
+    }[s] || s;
+    const tone = s === 'enabled' ? 'ok' : (s === 'expired' ? 'warn' : 'err');
+    return `<span class="ui-chip ${tone}"><i class="ui-dot"></i>${esc(label)}</span>`;
+  }
+
+  function scopeChip(k) {
+    if (scopeMode(k) === 'restricted') {
+      const n = scopeCount(k);
+      const title = allowedModels(k).length + ' ' + cw('models', 'models') + ' · ' +
+        allowedCombos(k).length + ' ' + cw('combos', 'combos');
+      return `<span class="ui-chip accent" title="${esc(title)}">${esc(aw('restrictedShort', 'restricted'))} (${n})</span>`;
+    }
+    return `<span class="ui-chip" title="${esc(aw('allModelsHint', 'Every model and combo is reachable'))}">${esc(aw('allShort', 'all'))}</span>`;
+  }
+
+  function keyRow(k) {
+    const id = esc(k.id);
+    const name = esc(k.name || aw('untitled', 'untitled'));
+    const masked = esc(k.key || '');
+    // Every interpolation below goes through esc(); the markup is built from
+    // escaped strings only, so innerHTML never receives raw server text.
+    return `<tr data-id="${id}" data-name="${name}">
+      <td class="keys-name-c">
+        <div class="keys-name">
+          ${ICON(k.role === 'admin' ? 'vpn_key' : 'key')}
+          <div class="keys-name-txt">
+            <b title="${name}">${name}</b>
+            <span class="keys-name-chips">
+              ${k.role === 'admin' ? `<span class="ui-chip accent">${esc(aw('typeAdmin', 'admin'))}</span>` : ''}
+              ${statusChip(k)}
+            </span>
+          </div>
+        </div>
+      </td>
+      <td>
+        <div class="keys-key">
+          <code data-mask="${masked}" title="${masked}">${masked}</code>
+          <button type="button" class="ui-iconbtn" data-act="reveal" aria-pressed="false"
+                  title="${esc(aw('reveal', 'Reveal the secret (audited)'))}"
+                  aria-label="${esc(aw('reveal', 'Reveal the secret (audited)'))}">${ICON('lock')}</button>
+        </div>
+      </td>
+      <td>${scopeChip(k)}</td>
+      <td class="keys-created ui-muted ui-small"><span class="keys-cell-lbl">${esc(cw('created', 'created'))}</span> <span class="ui-num">${esc(fmtDate(k.created_at_ms))}</span></td>
+      <td class="keys-used">
+        <span class="ui-num"><span class="keys-cell-lbl">${esc(aw('lastUsed', 'last used'))}</span> ${esc(fmtAgo(k.last_used_at_ms))}</span>
+        <small class="ui-num"> · ${fmtInt(k.total_requests)} ${esc(aw('reqShort', 'req'))}</small>
+      </td>
+      <td class="keys-a">
+        <div class="keys-actions">
+          <button type="button" class="ui-iconbtn" data-act="toggle" data-on="${k.enabled ? 'true' : 'false'}"
+                  title="${esc(k.enabled ? cw('disable', 'Disable') : cw('enable', 'Enable'))}"
+                  aria-label="${esc(k.enabled ? cw('disable', 'Disable') : cw('enable', 'Enable'))}">${ICON(k.enabled ? 'toggle_on' : 'toggle_off')}</button>
+          <button type="button" class="ui-iconbtn" data-act="scope"
+                  title="${esc(aw('editScope', 'Edit model access'))}"
+                  aria-label="${esc(aw('editScope', 'Edit model access'))}">${ICON('lock_person')}</button>
+          <button type="button" class="ui-iconbtn" data-act="rotate"
+                  title="${esc(aw('rotate', 'Rotate secret'))}"
+                  aria-label="${esc(aw('rotate', 'Rotate secret'))}">${ICON('refresh')}</button>
+          <button type="button" class="ui-iconbtn keys-danger" data-act="delete"
+                  title="${esc(aw('revoke', 'Delete key'))}"
+                  aria-label="${esc(aw('revoke', 'Delete key'))}">${ICON('delete')}</button>
+        </div>
+      </td>
+    </tr>`;
+  }
+
+  function skeletonRows(n) {
+    return Array.from({ length: n }, (_, i) =>
+      `<tr class="keys-skelrow" aria-hidden="true">
+         <td><span class="ui-skel" style="width:${45 + ((i * 17) % 40)}%"></span></td>
+         <td><span class="ui-skel" style="width:${55 + ((i * 11) % 30)}%"></span></td>
+         <td><span class="ui-skel" style="width:60%"></span></td>
+         <td><span class="ui-skel" style="width:70%"></span></td>
+         <td><span class="ui-skel" style="width:50%"></span></td>
+         <td></td>
+       </tr>`).join('');
+  }
+
+  function keysBody() {
+    injectCss();
+    // A dialog outlives #page (it lives on <body>); drop a stale one on render.
+    const stale = document.getElementById('keys-dlg-root');
+    if (stale) stale.innerHTML = '';
+    dlg = null;
+
+    return `<div class="ui-page" id="keys-page">
+      <div class="ui-phead">
+        <div class="ui-phead-main">
+          <h1>${esc(aw('title', 'API keys'))}</h1>
+          <div class="ui-phead-sub">${esc(aw('subtitle', 'Keys that clients present to reach /v1. Secrets stay masked; revealing one is written to the audit log.'))}</div>
+        </div>
+      </div>
+
+      <section class="ui-card keys-card">
+        <div class="ui-toolbar keys-toolbar" id="keys-toolbar">
+          <label class="ui-search" for="keys-q">${ICON('search')}
+            <input type="search" id="keys-q" autocomplete="off" spellcheck="false"
+                   placeholder="${esc(cw('search', 'Search'))}…" aria-label="${esc(cw('search', 'Search'))}">
+          </label>
+          <div class="ui-seg keys-seg" id="keys-filter" role="group" aria-label="${esc(aw('filterStatus', 'Filter by status'))}">
+            <button type="button" data-f="all" aria-pressed="true">${esc(cw('all', 'All'))}<span class="keys-seg-n" data-n="all"></span></button>
+          </div>
+          <span class="keys-fwrap">
+            <button type="button" class="ui-btn ghost keys-fbtn" id="keys-fbtn"
+                    aria-expanded="false" aria-controls="keys-pop"
+                    title="${esc(aw('filters', 'Filters'))}" aria-label="${esc(aw('filters', 'Filters'))}">
+              ${ICON('tune')}<span class="keys-fbtn-lbl">${esc(aw('filters', 'Filters'))}</span><span class="keys-seg-n" id="keys-fcount"></span>
+            </button>
+            <div class="keys-pop" id="keys-pop" hidden>
+              <div class="keys-pop-group">
+                <span class="ui-eyebrow">${esc(aw('role', 'Role'))}</span>
+                <div class="ui-seg" id="keys-f-role" role="group" aria-label="${esc(aw('role', 'Role'))}">
+                  <button type="button" data-r="any" aria-pressed="true">${esc(cw('any', 'Any'))}</button>
+                  <button type="button" data-r="admin" aria-pressed="false">${esc(aw('typeAdmin', 'Admin'))}</button>
+                  <button type="button" data-r="default" aria-pressed="false">${esc(aw('roleStandard', 'Standard'))}</button>
+                </div>
+              </div>
+              <div class="keys-pop-group">
+                <span class="ui-eyebrow">${esc(aw('accessMode', 'Model access'))}</span>
+                <div class="ui-seg" id="keys-f-access" role="group" aria-label="${esc(aw('accessMode', 'Model access'))}">
+                  <button type="button" data-a="any" aria-pressed="true">${esc(cw('any', 'Any'))}</button>
+                  <button type="button" data-a="all" aria-pressed="false">${esc(aw('allShort', 'all models'))}</button>
+                  <button type="button" data-a="restricted" aria-pressed="false">${esc(aw('restrictedShort', 'restricted'))}</button>
+                </div>
+              </div>
+              <div class="keys-pop-foot">
+                <span class="keys-pop-n ui-muted" id="keys-pop-n"></span>
+                <button type="button" class="ui-btn ghost" id="keys-f-clear">${esc(aw('resetFilters', 'Reset'))}</button>
+              </div>
+            </div>
+          </span>
+          <span class="ui-spacer"></span>
+          <button type="button" class="ui-btn primary" id="keys-new">${ICON('add')}<span class="keys-new-lbl">${esc(aw('newKey', 'New key'))}</span></button>
+        </div>
+
+        <div class="keys-tblwrap">
+          <table class="ui-tbl keys-tbl" id="keys-tbl">
+            <thead>
+              <tr>
+                <th>${esc(cw('name', 'Name'))}</th>
+                <th>${esc(aw('keyColumn', 'Key'))}</th>
+                <th>${esc(aw('permissions', 'Access'))}</th>
+                <th>${esc(cw('created', 'Created'))}</th>
+                <th>${esc(aw('lastUsed', 'Last used'))}</th>
+                <th class="keys-a"><span class="sr-only">${esc(cw('actions', 'Actions'))}</span></th>
+              </tr>
+            </thead>
+            <tbody id="keys-rows">${skeletonRows(5)}</tbody>
+          </table>
+        </div>
+        <div class="ui-card-foot" id="keys-foot" role="status">${esc(aw('loading', 'Loading keys…'))}</div>
+      </section>
+    </div>`;
+  }
+
+  async function keysAfter() {
+    const page = document.getElementById('keys-page');
+    if (!page) return;
+
+    const tbody = qs(page, '#keys-rows');
+    const foot = qs(page, '#keys-foot');
+    const searchEl = qs(page, '#keys-q');
+    const filterEl = qs(page, '#keys-filter');
+
+    let all = [];
+    let filter = 'all';
+    let fRole = 'any';
+    let fAccess = 'any';
+    let q = '';
+    let loadError = null;
+    let catalogCache = null;
+    let catalogAt = 0;
+
+    // Status buckets come from the data, not from a fixed list: a build that
+    // never expires keys should not paint an "Expired 0" segment.
+    const BUCKETS = ['active', 'disabled', 'revoked', 'expired'];
+    const bucketLabel = (b) => ({
+      active: cw('active', 'Active'),
+      disabled: aw('statusDisabled', 'Disabled'),
+      revoked: aw('statusRevoked', 'Revoked'),
+      expired: aw('statusExpired', 'Expired'),
+    }[b] || b);
+
+    function bucketOf(k) {
+      const s = keyStatus(k);
+      return s === 'enabled' ? 'active' : s;
+    }
+
+    function activeFilterCount() {
+      return (fRole === 'any' ? 0 : 1) + (fAccess === 'any' ? 0 : 1);
+    }
+
+    function renderSeg() {
+      const present = BUCKETS.filter((b) => all.some((k) => bucketOf(k) === b));
+      if (filter !== 'all' && present.indexOf(filter) < 0) filter = 'all';
+      const items = [{ id: 'all', label: cw('all', 'All'), n: all.length }].concat(
+        present.map((b) => ({ id: b, label: bucketLabel(b), n: all.filter((k) => bucketOf(k) === b).length })));
+      filterEl.innerHTML = items.map((it) =>
+        `<button type="button" data-f="${it.id}" aria-pressed="${it.id === filter}">${esc(it.label)}<span class="keys-seg-n" data-n="${it.id}"> ${it.n}</span></button>`).join('');
+    }
+
+    function visible() {
+      const needle = q.trim().toLowerCase();
+      return all.filter((k) => {
+        if (filter !== 'all' && bucketOf(k) !== filter) return false;
+        if (fRole !== 'any' && String(k.role || 'default') !== fRole) return false;
+        if (fAccess !== 'any' && scopeMode(k) !== fAccess) return false;
+        if (!needle) return true;
+        return String(k.name || '').toLowerCase().indexOf(needle) >= 0
+          || String(k.key || '').toLowerCase().indexOf(needle) >= 0
+          || String(k.id || '').toLowerCase().indexOf(needle) >= 0;
+      });
+    }
+
+    // Toolbar chrome that must follow every render: filter badge, popover
+    // count, and the aria-expanded mirror of the popover's open state.
+    function syncChrome() {
+      const n = activeFilterCount();
+      const badge = qs(page, '#keys-fcount');
+      if (badge) badge.textContent = n ? ' ' + n : '';
+      const pn = qs(page, '#keys-pop-n');
+      if (pn) pn.textContent = visible().length + ' of ' + all.length;
+      const fb = qs(page, '#keys-fbtn');
+      const pop = qs(page, '#keys-pop');
+      if (fb && pop) fb.setAttribute('aria-expanded', String(!pop.hidden));
+    }
+
+    function draw() {
+      syncChrome();
+      if (loadError) {
+        tbody.innerHTML =
+          `<tr><td colspan="6" class="ui-statecell">
+             <div class="ui-error" style="margin:12px">
+               ${esc(aw('loadFailed', 'Could not load API keys'))} — ${esc(errText(loadError))}.
+               <button type="button" class="ui-btn ghost" id="keys-retry" style="margin-left:8px">${esc(aw('retry', 'Retry'))}</button>
+             </div>
+           </td></tr>`;
+        foot.textContent = '';
+        wireRetry();
+        return;
+      }
+      if (!all.length) {
+        tbody.innerHTML =
+          `<tr><td colspan="6" class="ui-statecell">
+             <div class="ui-empty">
+               ${ICON('vpn_key')}
+               <div>${esc(aw('emptyKeys', 'No API keys yet. Create one for each client that calls this gateway.'))}</div>
+               <button type="button" class="ui-btn ghost" data-empty-new>${ICON('add')}${esc(aw('create', 'Create key'))}</button>
+             </div>
+           </td></tr>`;
+        const b = qs(tbody, '[data-empty-new]');
+        if (b) b.addEventListener('click', openCreate);
+        foot.textContent = '0 of 0 ' + cw('keys', 'keys');
+        return;
+      }
+      const rows = visible();
+      if (!rows.length) {
+        tbody.innerHTML =
+          `<tr><td colspan="6" class="ui-statecell">
+             <div class="ui-empty">
+               ${ICON('search')}
+               <div>${esc(aw('noMatch', 'No keys match this search or filter.'))}</div>
+               <button type="button" class="ui-btn ghost" data-clear-filter>${esc(aw('clearFilters', 'Clear filters'))}</button>
+             </div>
+           </td></tr>`;
+        const b = qs(tbody, '[data-clear-filter]');
+        if (b) b.addEventListener('click', () => {
+          q = '';
+          searchEl.value = '';
+          setFilter('all');
+        });
+        foot.textContent = rows.length + ' of ' + all.length + ' ' + cw('keys', 'keys');
+        return;
+      }
+      tbody.innerHTML = rows.map(keyRow).join('');
+      foot.textContent = rows.length + ' of ' + all.length + ' ' + cw('keys', 'keys') +
+        ' · ' + aw('revealNote', 'revealing a secret is audited');
+    }
+
+    function setFilter(next) {
+      filter = next;
+      qsa(filterEl, 'button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.f === filter)));
+      draw();
+    }
+
+    // Filters popover: role + model-access refinements layered on the status
+    // segments. Single open state; the document listener is re-bound per
+    // render and the previous one is dropped, so navigation cannot stack them.
+    function wireFilters() {
+      const pop = qs(page, '#keys-pop');
+      const fbtn = qs(page, '#keys-fbtn');
+      const roleEl = qs(page, '#keys-f-role');
+      const accessEl = qs(page, '#keys-f-access');
+      if (!pop || !fbtn || !roleEl || !accessEl) return;
+
+      const openPop = (on) => {
+        pop.hidden = !on;
+        fbtn.setAttribute('aria-expanded', String(on));
+      };
+
+      fbtn.addEventListener('click', () => openPop(pop.hidden));
+
+      const pick = (host, attr, key, set) => host.addEventListener('click', (e) => {
+        const b = e.target.closest('button[' + attr + ']');
+        if (!b) return;
+        qsa(host, 'button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        set(b.dataset[key]);
+        draw();
+      });
+      pick(roleEl, 'data-r', 'r', (v) => { fRole = v; });
+      pick(accessEl, 'data-a', 'a', (v) => { fAccess = v; });
+
+      qs(page, '#keys-f-clear').addEventListener('click', () => {
+        fRole = 'any';
+        fAccess = 'any';
+        qsa(roleEl, 'button').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.r === 'any')));
+        qsa(accessEl, 'button').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.a === 'any')));
+        draw();
+      });
+
+      if (popDocOff) { popDocOff(); popDocOff = null; }
+      const onDoc = (e) => {
+        if (!document.contains(pop)) {
+          if (popDocOff) { popDocOff(); popDocOff = null; }
+          return;
+        }
+        if (e.type === 'keydown') {
+          if (e.key === 'Escape' && !pop.hidden) {
+            e.stopPropagation();
+            openPop(false);
+            try { fbtn.focus(); } catch (err) {}
+          }
+          return;
+        }
+        if (pop.hidden) return;
+        if (pop.contains(e.target) || fbtn.contains(e.target)) return;
+        openPop(false);
+      };
+      document.addEventListener('click', onDoc, true);
+      document.addEventListener('keydown', onDoc, true);
+      popDocOff = () => {
+        document.removeEventListener('click', onDoc, true);
+        document.removeEventListener('keydown', onDoc, true);
+      };
+    }
+
+    function wireRetry() {
+      const btn = qs(tbody, '#keys-retry');
+      if (btn) btn.addEventListener('click', () => load());
+    }
+
+    async function load() {
+      loadError = null;
+      if (!all.length) tbody.innerHTML = skeletonRows(5);
+      try {
+        const v = await api('/v1/api-keys');
+        all = Array.isArray(v.api_keys) ? v.api_keys : [];
+      } catch (e) {
+        loadError = e;
+        all = [];
+      }
+      renderSeg();
+      draw();
+    }
+
+    // ── reveal: audited POST, then click-to-copy, second click re-masks ──
+    async function reveal(btn) {
+      const cell = btn.closest('.keys-key');
+      const code = cell.querySelector('code');
+      const tr = btn.closest('tr');
+      if (btn.getAttribute('aria-pressed') === 'true') {
+        code.textContent = code.dataset.mask || code.textContent;
+        code.classList.remove('is-shown');
+        code.removeAttribute('title');
+        code.onclick = null;
+        code.style.cursor = '';
+        btn.setAttribute('aria-pressed', 'false');
+        btn.querySelector('.material-symbols-outlined').textContent = 'lock';
+        btn.title = aw('reveal', 'Reveal the secret (audited)');
+        return;
+      }
+      if (btn.dataset.dead === 'true') {
+        toast(btn.title, false);
+        return;
+      }
+      btn.disabled = true;
+      btn.classList.add('is-busy');
+      try {
+        const v = await api('/v1/api-keys/' + encodeURIComponent(tr.dataset.id) + '/reveal', { method: 'POST' });
+        if (!v || typeof v.key !== 'string' || !v.key) throw new Error('reveal returned no secret');
+        code.textContent = v.key;
+        code.classList.add('is-shown');
+        code.title = aw('copyHint', 'click to copy');
+        code.style.cursor = 'pointer';
+        code.onclick = () => { copyText(v.key, cw('copied', 'copied')); };
+        btn.setAttribute('aria-pressed', 'true');
+        btn.querySelector('.material-symbols-outlined').textContent = 'lock_open';
+        btn.title = aw('hide', 'Hide the secret');
+      } catch (e) {
+        // Graceful degradation: the row keeps its masked value and says why.
+        const status = httpStatus(e);
+        btn.dataset.dead = 'true';
+        btn.classList.add('is-dead');
+        btn.title = aw('revealUnavailable', 'Reveal is unavailable here') + (status ? ` (HTTP ${status})` : '');
+        toast(btn.title + ' — ' + errText(e), false);
+      } finally {
+        btn.disabled = false;
+        btn.classList.remove('is-busy');
+      }
+    }
+
+    async function patchKey(id, body) {
+      return api('/v1/api-keys/' + encodeURIComponent(id), {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    }
+
+    async function loadCatalog(force) {
+      const fresh = catalogCache && !force && Date.now() - catalogAt < 60000;
+      if (fresh) return catalogCache;
+      const v = await api('/v1/model-catalog/choices');
+      catalogCache = {
+        providers: Array.isArray(v.providers) ? v.providers : [],
+        combos: Array.isArray(v.combos) ? v.combos : [],
+      };
+      catalogAt = Date.now();
+      return catalogCache;
+    }
+
+    function openScopeFor(k) {
+      openScopePicker({
+        name: k.name || '',
+        admin: k.role === 'admin',
+        mode: scopeMode(k),
+        models: allowedModels(k),
+        combos: allowedCombos(k),
+        catalog: catalogCache,
+        loadCatalog: () => loadCatalog(false),
+        onSave: async ({ mode, models, combos }) => {
+          await patchKey(k.id, { model_access_mode: mode, allowed_models: models, allowed_combos: combos });
+          toast(cw('saved', 'saved'));
+          await load();
+        },
+      });
+    }
+
+    function showSecret({ title, secret, id, canScope }) {
+      openDialog({
+        title: title,
+        width: 560,
+        bodyClass: 'pad',
+        body: `<div class="keys-secret">
+            <p>${esc(aw('copyNow', 'Copy this secret now — it is shown once and cannot be read again.'))}</p>
+            <div class="keys-key">
+              <code class="is-shown">${esc(secret)}</code>
+              <button type="button" class="ui-btn ghost" id="sec-copy">${ICON('content_copy')}${esc(cw('copy', 'Copy'))}</button>
+            </div>
+            <p class="ui-muted ui-small">${esc(aw('secretUsage', 'Send it as Authorization: Bearer <key> to any /v1 endpoint.'))}</p>
+          </div>`,
+        foot: `${canScope ? `<button type="button" class="ui-btn ghost" id="sec-scope">${esc(aw('editScope', 'Edit model access'))}</button>` : ''}
+               <span class="ui-spacer"></span>
+               <button type="button" class="ui-btn primary" data-done>${esc(cw('done', 'Done'))}</button>`,
+        mount: (m) => {
+          qs(m, '#sec-copy').addEventListener('click', () => copyText(secret, cw('copied', 'copied')));
+          qs(m, '[data-done]').addEventListener('click', closeDialog);
+          const scopeBtn = qs(m, '#sec-scope');
+          if (scopeBtn) {
+            scopeBtn.addEventListener('click', () => {
+              closeDialog();
+              const entry = all.find((x) => x.id === id);
+              if (entry) openScopeFor(entry);
+            });
+          }
+          try { qs(m, '#sec-copy').focus(); } catch (e) {}
+        },
+      });
+    }
+
+    function openCreate() {
+      let role = 'default';
+      let mode = 'all';
+
+      const modal = openDialog({
+        title: aw('createTitle', 'Create API key'),
+        width: 560,
+        bodyClass: 'pad',
+        body: `<div class="keys-form">
+            <label class="ui-field">
+              <span>${esc(cw('name', 'Name'))}</span>
+              <input class="ui-input" id="kc-name" maxlength="200" autocomplete="off"
+                     placeholder="${esc(aw('keyNamePlaceholder', 'e.g. ci-pipeline'))}">
+              <span class="ui-help">${esc(aw('keyNameHelp', 'Name it after the client that will use it.'))}</span>
+            </label>
+            <div class="ui-field">
+              <span>${esc(aw('role', 'Role'))}</span>
+              <div class="ui-seg" id="kc-role" role="group">
+                <button type="button" data-role="default" aria-pressed="true">${esc(aw('roleStandard', 'Standard'))}</button>
+                <button type="button" data-role="admin" aria-pressed="false">${esc(aw('roleAdmin', 'Admin'))}</button>
+              </div>
+              <span class="ui-help" id="kc-role-help">${esc(aw('roleHelp', 'Standard keys obey the model access below. Admin keys bypass the allow list.'))}</span>
+            </div>
+            <div class="ui-field">
+              <span>${esc(aw('accessMode', 'Model access'))}</span>
+              <div class="ui-seg" id="kc-mode" role="group">
+                <button type="button" data-mode="all" aria-pressed="true">${esc(aw('accessAllShort', 'All models & combos'))}</button>
+                <button type="button" data-mode="restricted" aria-pressed="false">${esc(aw('accessRestricted', 'Restricted'))}</button>
+              </div>
+              <span class="ui-help" id="kc-mode-help">${esc(aw('createScopeHelp', 'Restricted keys start empty — pick their models right after creating.'))}</span>
+            </div>
+          </div>`,
+        foot: `<span class="ui-spacer"></span>
+               <button type="button" class="ui-btn ghost" data-cancel>${esc(cw('cancel', 'Cancel'))}</button>
+               <button type="button" class="ui-btn primary" id="kc-create">${esc(aw('create', 'Create key'))}</button>`,
+        mount: (m) => {
+          const nameEl = qs(m, '#kc-name');
+          const sync = () => {
+            qsa(m, '#kc-role button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.role === role)));
+            qsa(m, '#kc-mode button').forEach((b) => {
+              const dis = role === 'admin' && b.dataset.mode === 'restricted';
+              b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
+              b.disabled = dis;
+              b.style.opacity = dis ? '.4' : '';
+            });
+            qs(m, '#kc-mode-help').textContent = role === 'admin'
+              ? aw('adminModeHelp', 'An admin key always reaches every model — the allow list would never apply.')
+              : aw('createScopeHelp', 'Restricted keys start empty — pick their models right after creating.');
+          };
+          qsa(m, '#kc-role button').forEach((b) => b.addEventListener('click', () => {
+            role = b.dataset.role;
+            if (role === 'admin') mode = 'all';
+            sync();
+          }));
+          qsa(m, '#kc-mode button').forEach((b) => b.addEventListener('click', () => {
+            if (b.disabled) return;
+            mode = b.dataset.mode;
+            sync();
+          }));
+          qs(m, '[data-cancel]').addEventListener('click', closeDialog);
+          qs(m, '#kc-create').addEventListener('click', async () => {
+            const btn = qs(m, '#kc-create');
+            const name = (nameEl.value || '').trim() || 'default';
+            btn.disabled = true;
+            try {
+              const v = await api('/v1/api-keys', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  name: name,
+                  role: role,
+                  type: role === 'admin' ? 'admin' : (mode === 'restricted' ? 'restricted' : 'standard'),
+                  modelAccessMode: mode,
+                  allowedModels: [],
+                  allowedCombos: [],
+                }),
+              });
+              const created = (v && v.api_key) || null;
+              if (!created || !created.key) throw new Error('the key was not returned');
+              closeDialog();
+              toast(aw('created', 'key created'));
+              await load();
+              showSecret({
+                title: aw('secretTitle', 'Your new key'),
+                secret: created.key,
+                id: created.id,
+                canScope: scopeMode(created) === 'restricted',
+              });
+            } catch (e) {
+              btn.disabled = false;
+              toast(errText(e), false);
+            }
+          });
+          try { nameEl.focus(); } catch (e) {}
+        },
+      });
+      return modal;
+    }
+
+    // ── row actions, event delegated so re-renders keep working ──────────
+    tbody.addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) return;
+      const tr = btn.closest('tr');
+      const id = tr && tr.dataset.id;
+      const entry = all.find((x) => x.id === id);
+      if (!id) return;
+
+      if (btn.dataset.act === 'reveal') { reveal(btn); return; }
+      if (!entry) return;
+
+      if (btn.dataset.act === 'toggle') {
+        btn.disabled = true;
+        try {
+          await patchKey(id, { enabled: !(btn.dataset.on === 'true') });
+          await load();
+        } catch (err) {
+          btn.disabled = false;
+          toast(errText(err), false);
+        }
+        return;
+      }
+      if (btn.dataset.act === 'scope') { openScopeFor(entry); return; }
+      if (btn.dataset.act === 'rotate') {
+        if (!confirm(aw('rotateConfirm', 'Issue a new secret for this key? The old one stops working immediately.'))) return;
+        btn.disabled = true;
+        try {
+          const v = await api('/v1/api-keys/' + encodeURIComponent(id) + '/rotate', { method: 'POST' });
+          const fresh = (v && v.api_key) || null;
+          if (!fresh || !fresh.key) throw new Error('the new secret was not returned');
+          await load();
+          showSecret({ title: aw('rotatedTitle', 'New secret for ' + entry.name), secret: fresh.key, id, canScope: false });
+        } catch (err) {
+          btn.disabled = false;
+          toast(errText(err), false);
+        }
+        return;
+      }
+      if (btn.dataset.act === 'delete') {
+        if (!confirm(aw('revokeConfirm', 'Delete this key permanently? Clients using it stop working immediately.'))) return;
+        btn.disabled = true;
+        try {
+          await api('/v1/api-keys/' + encodeURIComponent(id), { method: 'DELETE' });
+          toast(aw('deleted', 'key deleted'));
+          await load();
+        } catch (err) {
+          btn.disabled = false;
+          toast(errText(err), false);
+        }
+      }
+    });
+
+    searchEl.addEventListener('input', () => { q = searchEl.value || ''; draw(); });
+    // Delegated: the status segments are rebuilt from the data on every load.
+    filterEl.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-f]');
+      if (b) setFilter(b.dataset.f);
+    });
+    qs(page, '#keys-new').addEventListener('click', openCreate);
+    wireFilters();
+
+    await load();
+  }
+
+  PAGES.apikeys = {
+    title: 'API keys',
+    body: keysBody,
+    after: keysAfter,
+  };
+
+  // ══════════════════════════════════════════════════════════════════════
+  // Endpoints page
+  // ══════════════════════════════════════════════════════════════════════
+
+  const EP_TITLES = {
+    chat: 'Chat completions',
+    responses: 'Responses',
+    completions: 'Legacy completions',
+    messages: 'Anthropic messages',
+    embeddings: 'Embeddings',
+    'images-generations': 'Image generation',
+    'images-edits': 'Image edits',
+    'audio-transcriptions': 'Audio transcriptions',
+    'audio-speech': 'Audio speech',
+    'music-generations': 'Music generation',
+    'videos-generations': 'Video generation',
+    search: 'Web search',
+    rerank: 'Rerank',
+    moderations: 'Moderations',
+    batches: 'Batches',
+    files: 'Files',
+    'models-list': 'Models',
+  };
+
+  const EP_DESC = {
+    chat: 'OpenAI-compatible chat completions — the surface most SDKs and tools call.',
+    responses: 'OpenAI Responses wire format, for clients that moved off chat completions.',
+    completions: 'Legacy text completions, kept for older clients.',
+    messages: 'Anthropic Messages API, native wire format.',
+    embeddings: 'Vectors for search, clustering and RAG.',
+    'images-generations': 'Text to image.',
+    'images-edits': 'Image edits and inpainting.',
+    'audio-transcriptions': 'Speech to text.',
+    'audio-speech': 'Text to speech.',
+    'music-generations': 'Music generation.',
+    'videos-generations': 'Video generation.',
+    search: 'Web search through the connected provider.',
+    rerank: 'Rerank documents against a query.',
+    moderations: 'Content moderation.',
+    batches: 'Batch jobs; pick the provider with the x-omniroute-provider header.',
+    files: 'Upload and fetch files for the models that need them.',
+    'models-list': 'One catalogue of every model the connected providers offer.',
+  };
+
+  const EP_GROUPS = [
+    ['Chat', ['chat', 'responses', 'completions', 'messages']],
+    ['Media & multimodal', ['embeddings', 'images-generations', 'images-edits', 'audio-transcriptions', 'audio-speech', 'music-generations', 'videos-generations']],
+    ['Search & tools', ['search', 'rerank', 'moderations', 'batches', 'files', 'models-list']],
+  ];
+
+  function endpointsBody() {
+    injectCss();
+    const stale = document.getElementById('keys-dlg-root');
+    if (stale) stale.innerHTML = '';
+    dlg = null;
+
+    return `<div class="ui-page" id="ep-page">
+      <div class="ui-phead">
+        <div class="ui-phead-main">
+          <h1>${esc(ew('title', 'Endpoints'))}</h1>
+          <div class="ui-phead-sub">${esc(ew('desc', 'Point a client at the base URL, then at one of the surfaces below.'))}</div>
+        </div>
+        <div class="ui-phead-actions">
+          <a class="ui-btn primary" id="ep-test" href="#" target="_blank" rel="noopener">${ICON('play_arrow')}${esc(ew('testEndpoint', 'Test endpoint'))}</a>
+        </div>
+      </div>
+
+      <section class="ui-card" id="ep-conn">
+        <div class="ui-card-head"><h2>${esc(ew('connection', 'Connection'))}</h2></div>
+        <div class="ui-card-body flush">
+          <div class="keys-rows" id="ep-conn-rows">
+            <div class="keys-row"><span class="ui-eyebrow">public</span><span class="ui-skel" style="width:60%"></span><span></span></div>
+            <div class="keys-row"><span class="ui-eyebrow">local</span><span class="ui-skel" style="width:50%"></span><span></span></div>
+            <div class="keys-row"><span class="ui-eyebrow">server</span><span class="ui-skel" style="width:30%"></span><span></span></div>
+          </div>
+        </div>
+      </section>
+
+      <div class="keys-epgroups" id="ep-catalog">
+        ${EP_GROUPS.map(([label, ids]) =>
+          `<div class="keys-epgroup"><div class="keys-epgroup-head"><h2>${esc(label)}</h2></div>
+             <div class="keys-epgrid">${ids.slice(0, 3).map(() =>
+               `<div class="keys-epcard" aria-hidden="true">
+                  <span class="ui-skel" style="width:55%"></span>
+                  <span class="ui-skel" style="width:85%"></span>
+                  <span class="ui-skel" style="width:70%"></span>
+                </div>`).join('')}</div>
+           </div>`).join('')}
+      </div>
+
+      <section class="ui-card" id="ep-gateway">
+        <div class="ui-card-head"><h2>${esc(ew('gateway', 'Gateway behaviour'))}</h2></div>
+        <div class="ui-card-body flush">
+          <div class="keys-rows" id="ep-gateway-rows">
+            <div class="keys-row"><span class="ui-skel" style="width:40%"></span><span class="ui-skel" style="width:30%"></span><span></span></div>
+          </div>
+        </div>
+      </section>
+    </div>`;
+  }
+
+  function epCard(e, rootUrl) {
+    const title = EP_TITLES[e.id] || String(e.id || '').replace(/-/g, ' ');
+    const desc = EP_DESC[e.id] || '';
+    const url = rootUrl + (e.path || '');
+    const models = Number(e.models || 0);
+    return `<article class="keys-epcard" data-ep="${esc(e.id)}">
+      <div class="keys-epcard-head">
+        <span class="keys-epcard-title">${esc(title)}</span>
+        <button type="button" class="ui-iconbtn" data-copy-url="${esc(url)}"
+                title="${esc(cw('copy', 'Copy'))} ${esc(url)}"
+                aria-label="${esc(cw('copy', 'Copy'))} ${esc(url)}">${ICON('content_copy')}</button>
+      </div>
+      <code class="keys-epcard-url">${esc(url)}</code>
+      <div class="keys-epcard-desc">${esc(desc)}</div>
+      ${models > 0 ? `<div class="keys-epcard-meta">${fmtInt(models)} ${esc(cw('models', 'models'))}</div>` : ''}
+    </article>`;
+  }
+
+  async function endpointsAfter() {
+    const page = document.getElementById('ep-page');
+    if (!page) return;
+    const connEl = qs(page, '#ep-conn-rows');
+    const catalogEl = qs(page, '#ep-catalog');
+    const gatewayEl = qs(page, '#ep-gateway-rows');
+    const testEl = qs(page, '#ep-test');
+
+    function connSkeleton() {
+      connEl.innerHTML =
+        `<div class="keys-row"><span class="ui-eyebrow">public</span><span class="ui-skel" style="width:60%"></span><span></span></div>
+         <div class="keys-row"><span class="ui-eyebrow">local</span><span class="ui-skel" style="width:50%"></span><span></span></div>
+         <div class="keys-row"><span class="ui-eyebrow">server</span><span class="ui-skel" style="width:30%"></span><span></span></div>`;
+    }
+
+    function errorState(err) {
+      connEl.innerHTML =
+        `<div class="keys-row"><span class="ui-eyebrow">status</span>
+           <span class="ui-muted ui-small">${esc(ew('dataUnavailable', 'endpoint data unavailable'))}</span><span></span></div>`;
+      catalogEl.innerHTML =
+        `<section class="ui-card"><div class="ui-error" style="margin:12px">
+           ${esc(ew('loadFailed', 'Could not load the endpoint catalogue'))} — ${esc(errText(err))}.
+           <button type="button" class="ui-btn ghost" id="ep-retry" style="margin-left:8px">${esc(aw('retry', 'Retry'))}</button>
+         </div></section>`;
+      gatewayEl.innerHTML = `<div class="keys-row"><span class="ui-muted ui-small">${esc(ew('dataUnavailable', 'endpoint data unavailable'))}</span></div>`;
+      const retry = qs(catalogEl, '#ep-retry');
+      if (retry) retry.addEventListener('click', () => render(null, true));
+    }
+
+    function connectionRows(v) {
+      const pub = (v.active && v.active.public) || '';
+      const loc = (v.active && v.active.local) || '';
+      const sid = (v.localServer && v.localServer.id) || '';
+      const running = !!(v.localServer && v.localServer.running);
+      const row = (label, value, copyable) =>
+        `<div class="keys-row">
+           <span class="ui-eyebrow">${esc(label)}</span>
+           <code>${esc(value || '—')}</code>
+           ${copyable
+            ? `<button type="button" class="ui-iconbtn" data-copy-url="${esc(value)}"
+                 title="${esc(cw('copy', 'Copy'))}" aria-label="${esc(cw('copy', 'Copy'))} ${esc(label)}">${ICON('content_copy')}</button>`
+            : '<span></span>'}
+         </div>`;
+      connEl.innerHTML =
+        row('public', pub, !!pub) +
+        row('local', loc, !!loc) +
+        `<div class="keys-row">
+           <span class="ui-eyebrow">server</span>
+           <div class="keys-row-v">
+             <span class="ui-mono ui-muted">${esc(sid ? sid.slice(0, 8) : '—')}</span>
+             <span class="ui-chip ${running ? 'ok' : 'err'}"><i class="ui-dot"></i>${esc(running ? ew('running', 'running') : ew('stopped', 'stopped'))}</span>
+           </div>
+           <span></span>
+         </div>`;
+    }
+
+    function catalog(v) {
+      const base = ((v.active && v.active.public) || '') || (location.origin + '/v1');
+      const rootUrl = base.replace(/\/v1\/?$/, '');
+      const list = Array.isArray(v.endpoints) ? v.endpoints : [];
+      if (!list.length) {
+        catalogEl.innerHTML =
+          `<div class="ui-card"><div class="ui-empty">
+             ${ICON('link')}
+             <div>${esc(ew('emptyCatalog', 'This build serves no endpoints.'))}</div>
+           </div></div>`;
+        return;
+      }
+      const byId = {};
+      list.forEach((e) => { byId[e.id] = e; });
+      catalogEl.innerHTML = EP_GROUPS.map(([label, ids]) => {
+        const cards = ids.filter((id) => byId[id]).map((id) => epCard(byId[id], rootUrl));
+        if (!cards.length) return '';
+        return `<div class="keys-epgroup">
+            <div class="keys-epgroup-head">
+              <h2>${esc(label)}</h2>
+              <span class="ui-muted ui-small">${cards.length} ${cards.length === 1 ? 'surface' : 'surfaces'}</span>
+            </div>
+            <div class="keys-epgrid">${cards.join('')}</div>
+          </div>`;
+      }).join('');
+      testEl.href = rootUrl + '/models';
+    }
+
+    function tunnels(v) {
+      const list = Array.isArray(v.tunnels) ? v.tunnels : [];
+      if (!list.length) return '';
+      const rows = list.map((t) => {
+        const state = String(t.state || '');
+        const tone = state === 'enabled' ? 'ok' : (state === 'needs-auth' ? 'warn' : '');
+        return `<div class="keys-row">
+            <span class="ui-eyebrow">tunnel</span>
+            <div class="keys-row-v">
+              <span>${esc(t.label || t.id || '')}</span>
+              <span class="ui-chip ${tone}"><i class="ui-dot"></i>${esc(state)}</span>
+              <button type="button" class="ui-btn ghost" disabled title="${esc(t.reason || '')}">${esc(ew('enable', 'Enable'))}</button>
+            </div>
+            <span></span>
+            <div class="keys-row-help">${esc(t.reason || '')}</div>
+          </div>`;
+      }).join('');
+      return `<section class="ui-card">
+          <div class="ui-card-head"><h2>${esc(ew('tunnels', 'Tunnels'))}</h2>
+            <span class="ui-chip">${list.length}</span></div>
+          <div class="ui-card-body flush"><div class="keys-rows">${rows}</div></div>
+        </section>`;
+    }
+
+    function gateway(v) {
+      const prompt = v.customSystemPrompt || '';
+      const alias = v.vscodeAlias || {};
+      gatewayEl.innerHTML =
+        `<div class="keys-row">
+           <span class="ui-eyebrow">prompt</span>
+           <div class="keys-row-v">
+             <span>${esc(ew('customPrompt', 'Custom system prompt'))}</span>
+             <button type="button" class="keys-switch" id="ep-prompt-toggle" aria-pressed="${prompt ? 'true' : 'false'}">
+               ${ICON(prompt ? 'toggle_on' : 'toggle_off')}<span>${esc(prompt ? ew('on', 'on') : ew('off', 'off'))}</span>
+             </button>
+           </div>
+           <span></span>
+           <div class="keys-row-help">${esc(ew('customPromptDesc', 'Injected into every chat request this gateway forwards.'))}</div>
+           <div class="keys-prompt" id="ep-prompt-box" hidden>
+             <textarea class="ui-textarea" id="ep-prompt-text" rows="4"
+                       placeholder="${esc(ew('customPromptPlaceholder', 'You are a concise assistant…'))}">${esc(prompt)}</textarea>
+             <div class="keys-row-v">
+               <button type="button" class="ui-btn" id="ep-prompt-save">${esc(cw('save', 'Save'))}</button>
+               <span class="ui-muted ui-small" id="ep-prompt-msg"></span>
+             </div>
+           </div>
+         </div>
+         <div class="keys-row">
+           <span class="ui-eyebrow">alias</span>
+           <div class="keys-row-v">
+             <span>${esc(ew('vscodeAlias', 'VS Code token alias'))}</span>
+             <span class="ui-chip ${alias.implemented ? 'ok' : ''}">${
+               esc(alias.implemented ? ew('implemented', 'active') : ew('notInBuild', 'not in this build'))}</span>
+           </div>
+           <span></span>
+           <div class="keys-row-help">${esc(alias.reason || '')}</div>
+         </div>
+         <div class="keys-row">
+           <span class="ui-eyebrow">protocols</span>
+           <div class="keys-row-v">
+             <span>${esc(ew('advancedProtocols', 'Advanced protocols'))}</span>
+           </div>
+           <span></span>
+           <div class="keys-row-help">${esc(ew('mcpNote', 'MCP is not part of the Rust build.'))} · ${esc(ew('a2aNote', 'A2A is not part of the Rust build.'))} · ${esc(ew('contextNote', 'Context sources are not part of the Rust build.'))}</div>
+         </div>`;
+
+      const toggle = qs(gatewayEl, '#ep-prompt-toggle');
+      const box = qs(gatewayEl, '#ep-prompt-box');
+      const text = qs(gatewayEl, '#ep-prompt-text');
+      const msg = qs(gatewayEl, '#ep-prompt-msg');
+      const save = async (value) => {
+        msg.textContent = '';
+        try {
+          await api('/v1/settings/custom-system-prompt', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ prompt: value }),
+          });
+          toast(value ? ew('promptSaved', 'system prompt saved') : ew('promptCleared', 'system prompt cleared'));
+          v.customSystemPrompt = value;
+          toggle.setAttribute('aria-pressed', value ? 'true' : 'false');
+          toggle.innerHTML = ICON(value ? 'toggle_on' : 'toggle_off') + `<span>${esc(value ? ew('on', 'on') : ew('off', 'off'))}</span>`;
+          box.hidden = !value;
+        } catch (e) {
+          msg.textContent = errText(e);
+        }
+      };
+      toggle.addEventListener('click', () => {
+        const on = toggle.getAttribute('aria-pressed') === 'true';
+        if (on) { save(''); return; }
+        box.hidden = false;
+        try { text.focus(); } catch (e) {}
+      });
+      qs(gatewayEl, '#ep-prompt-save').addEventListener('click', () => {
+        const value = (text.value || '').trim();
+        if (!value) { save(''); return; }
+        save(value);
+      });
+    }
+
+    async function render(v, retry) {
+      if (!v) {
+        connSkeleton();
+        try {
+          v = await api('/v1/endpoints');
+        } catch (e) {
+          errorState(e);
+          return;
+        }
+      }
+      connectionRows(v);
+      catalog(v);
+      gateway(v);
+      const host = qs(page, '#ep-gateway');
+      const tun = tunnels(v);
+      if (host) {
+        // Tunnels are their own card between the catalogue and gateway options.
+        let card = document.getElementById('ep-tunnels');
+        if (!card && tun) {
+          card = document.createElement('div');
+          card.id = 'ep-tunnels';
+          host.parentNode.insertBefore(card, host);
+        }
+        if (card) card.innerHTML = tun;
+      }
+    }
+
+    page.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-copy-url]');
+      if (!btn) return;
+      copyText(btn.dataset.copyUrl, cw('copied', 'copied'));
+    });
+
+    await render(null);
+  }
+
+  PAGES.endpoints = {
+    title: 'Endpoints',
+    body: endpointsBody,
+    after: endpointsAfter,
+  };
+})();

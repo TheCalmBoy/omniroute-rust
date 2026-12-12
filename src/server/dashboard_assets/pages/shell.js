@@ -1,2 +1,906 @@
-// pages/shell.js — Lane 5. Sidebar, topbar, breadcrumbs, command palette, density.
-// Do NOT redefine PAGES.*: this file augments the existing shell at boot.
+// pages/shell.js — Lane 5 · dashboard shell augmentation.
+//
+// app.js, index.html and ui/ui.css are owned by Lane 0 and must not be edited,
+// so this file does not redefine PAGES.*: it decorates the shell that app.js
+// already rendered and re-decorates it after every re-render.
+//
+// ── Re-render strategy (documented, single mechanism) ──────────────────────
+// One MutationObserver watches #sidebar-nav and #page (childList). app.js
+// rebuilds #sidebar-nav via innerHTML in buildSidebar() and replaces #page's
+// innerHTML in setPage(), so every navigation, every section collapse, every
+// nav-search keystroke and every popstate pass through those two mutations.
+// The callback is debounced with requestAnimationFrame and decoration is
+// idempotent (it detects its own wrappers), so a rebuild re-decorates and an
+// in-place patch costs nothing. No interval, no monkey-patching of setPage.
+//
+// ── What it adds ───────────────────────────────────────────────────────────
+//  1. Sidebar dedupe: the 14 entries that all route to `compression` collapse
+//     into one 'Compression' group with a count badge; every destination keeps
+//     its own anchor (moved, never recreated, so app.js listeners survive).
+//  2. Collapsible sections keep app.js's own persisted state
+//     ('sidebar-expanded-sections'); pins use 'omniroute_shell_pins' (app.js
+//     has no pin storage — grep for /pin/i only finds prose) and render in a
+//     Pinned block at the top of #sidebar-nav.
+//  3. Breadcrumbs: the `.breadcrumb` string setPage() injects is replaced by
+//     the `.ui-crumbs` primitive, same links and order.
+//  4. Ctrl-K command palette: centred overlay, fuzzy filter over label +
+//     section + keywords, arrows + Enter, Esc, focus trap. app.js's own
+//     #modal palette is shadowed by a capture-phase listener.
+//  5. Density switch in the topbar: html[data-density] comfortable/compact,
+//     persisted; touches --ui-row-h and .ui-tbl padding only.
+//  6. Focus + contrast pass on shell elements: --color-primary :focus-visible
+//     ring, decorative icons hidden from AT, health dot aria-label.
+//
+// Every innerHTML write below is either a literal template in this file or an
+// esc()-escaped interpolation of NAV metadata (labels, icons, ids) that app.js
+// itself already renders into the same DOM — never remote/user input.
+//
+// Debug hooks (read-only, for the QA lane):
+//   window.__shellLane5 = { tokens, index(), decorate(), openPalette, closePalette }
+(function () {
+  'use strict';
+  if (window.__shellLane5) return; // app.js re-dispatch must never double-bind
+
+  const D = document;
+  const root = D.documentElement;
+  const mqMobile = window.matchMedia('(max-width: 760px)');
+
+  // ── storage ──────────────────────────────────────────────────────────────
+  const KEY = {
+    pins: 'omniroute_shell_pins',
+    compression: 'omniroute_shell_compression_open',
+    density: 'omniroute_shell_density',
+    sidebar: 'omniroute_shell_sidebar',
+  };
+  const LS = {
+    get(k, fb) { try { const v = localStorage.getItem(k); return v === null ? fb : v; } catch (e) { return fb; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+    json(k, fb) { try { const raw = localStorage.getItem(k); return raw ? JSON.parse(raw) : fb; } catch (e) { return fb; } },
+    setJson(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+  };
+
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const navLabel = (it) => (typeof label === 'function' ? label(it.k, it.label) : it.label);
+  const navSub = (it) => (typeof subLabel === 'function' ? subLabel(it.k, it.sub, it.subKey) || it.sub || '' : it.sub || '');
+  const itemAccent = (id) => (typeof iconAccent === 'function' ? iconAccent(id) : 'currentColor');
+
+  // ── stylesheet (all shell CSS lives here; app.css is untouched) ───────────
+  const CSS = `
+/* ── 0. flat surface: the decorative grid lives in app.css (body::before) ── */
+body::before { background-image: none !important; background: none !important; }
+body { --grid-line: transparent; }
+main#page { background: var(--color-bg); }
+
+/* ── 1. focus pass: one visible ring, --color-primary, shell only ────────── */
+:is(#sidebar, #topbar, .shell-pal-scrim, .ui-crumbs) :is(a, button, input, [tabindex]):focus-visible,
+#quick-nav:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+#sidebar-nav .shell-row > a:focus-visible { outline-offset: -2px; }
+
+/* ── 2. sidebar rows: wrapper + pin affordance ───────────────────────────── */
+#sidebar-nav .shell-row { display: flex; align-items: center; position: relative; }
+#sidebar-nav .shell-row > a { flex: 1 1 auto; min-width: 0; padding-right: 30px; }
+#sidebar-nav .shell-pin {
+  position: absolute; right: 14px; top: 50%; transform: translateY(-50%);
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; padding: 0;
+  background: none; border: 0; border-radius: 5px; cursor: pointer;
+  color: var(--color-text-muted); opacity: 0;
+  transition: opacity .12s ease;
+}
+#sidebar-nav .shell-pin .material-symbols-outlined { font-size: 14px; }
+#sidebar-nav .shell-pin:hover { background: rgba(255, 255, 255, .07); color: var(--color-text-main); }
+#sidebar-nav .shell-row:hover .shell-pin,
+#sidebar-nav .shell-pin:focus-visible,
+#sidebar-nav .shell-pin[aria-pressed="true"] { opacity: 1; }
+#sidebar-nav .shell-pin[aria-pressed="true"] { color: var(--color-primary); }
+#sidebar-nav .shell-pin[aria-pressed="true"] .material-symbols-outlined { font-variation-settings: "FILL" 1, "wght" 400, "GRAD" 0, "opsz" 24; }
+@media (hover: none) { #sidebar-nav .shell-pin { opacity: .55; } }
+
+/* ── 3. pinned block ─────────────────────────────────────────────────────── */
+#sidebar-nav > .shell-pinned { margin: 2px 0 6px; padding-bottom: 6px; border-bottom: 1px solid var(--color-border); }
+.shell-pinned-head {
+  display: flex; align-items: center; gap: 6px;
+  padding: 10px 16px 4px;
+  font-size: 10px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase;
+  color: var(--color-text-muted);
+}
+.shell-pinned-head .material-symbols-outlined { font-size: 13px; color: var(--color-primary); }
+.shell-count {
+  margin-left: 2px; padding: 0 5px; border-radius: 999px;
+  background: var(--ci-color-accent-surface-subtle); color: var(--color-primary);
+  font-size: 9.5px; font-weight: 650; letter-spacing: 0; line-height: 15px;
+}
+
+/* ── 4. compression group (the 14 duplicate compression rows) ────────────── */
+.shell-grp { margin: 2px 0 4px; }
+.shell-grp-head {
+  display: flex; align-items: center; gap: 6px;
+  width: calc(100% - 16px); margin: 6px 8px 2px; padding: 5px 8px;
+  background: none; border: 0; border-radius: 6px; cursor: pointer;
+  color: var(--color-text-muted); font: inherit;
+  font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em;
+}
+.shell-grp-head:hover { background: rgba(255, 255, 255, .045); color: var(--color-text-main); }
+.shell-grp-head[aria-expanded="true"] { color: var(--color-text-main); }
+.shell-grp-head .material-symbols-outlined { font-size: 15px; margin-left: auto; }
+.shell-grp-body[hidden] { display: none; }
+.shell-grp-body { border-left: 1px solid var(--color-border); margin-left: 16px; }
+.shell-grp-body > .shell-row > a { padding-left: 10px; }
+
+/* ── 5. section toggles: the chevron app.js already renders, made legible ── */
+#sidebar-nav .grp-toggle { min-height: 26px; }
+#sidebar-nav .grp-toggle[aria-expanded="false"] { color: var(--color-text-muted); }
+
+/* ── 6. breadcrumbs → .ui-crumbs ─────────────────────────────────────────── */
+.ui-crumbs { margin-bottom: 8px; }
+.ui-crumbs span[aria-current="page"] { color: var(--color-text-main); }
+
+/* ── 7. density switch ───────────────────────────────────────────────────── */
+html[data-density="comfortable"] { --ui-row-h: 40px; }
+html[data-density="compact"] { --ui-row-h: 28px; }
+html[data-density="compact"] :is(.ui-tbl, #page table) tbody td { padding-top: 3px; padding-bottom: 3px; }
+html[data-density="compact"] :is(.ui-tbl, #page table) thead th { padding-top: 4px; padding-bottom: 4px; }
+html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right: 8px; }
+#shell-density { font-size: 0; }
+
+/* ── 8. command palette ──────────────────────────────────────────────────── */
+.shell-pal-scrim {
+  position: fixed; inset: 0; z-index: 90;
+  display: none; align-items: flex-start; justify-content: center;
+  padding: 12vh 16px 16px;
+  background: rgba(5, 7, 11, .58);
+}
+.shell-pal-scrim.open { display: flex; }
+.shell-pal {
+  width: min(620px, 100%);
+  max-height: min(72vh, 560px);
+  display: flex; flex-direction: column;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--r-3);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, .5);
+  overflow: hidden;
+}
+.shell-pal-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 14px; border-bottom: 1px solid var(--table-cell-border); }
+.shell-pal-head > .material-symbols-outlined { font-size: 18px; color: var(--color-text-muted); }
+.shell-pal-head input {
+  flex: 1 1 auto; min-width: 0;
+  background: none; border: 0; outline: none;
+  color: var(--color-text-main); font: inherit; font-size: 15px;
+}
+.shell-pal-head input::placeholder { color: var(--color-text-muted); }
+.shell-pal-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; padding: 0;
+  background: none; border: 0; border-radius: 6px; cursor: pointer;
+  color: var(--color-text-muted);
+}
+.shell-pal-close:hover { background: var(--table-row-hover); color: var(--color-text-main); }
+.shell-pal-close .material-symbols-outlined { font-size: 16px; }
+.shell-pal-list { flex: 1 1 auto; overflow: auto; padding: 6px 8px 6px 6px; scrollbar-gutter: stable; }
+.shell-pal-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 10px; border-radius: 8px; cursor: pointer;
+  color: var(--color-text-main); font-size: 13px;
+}
+.shell-pal-row[aria-selected="true"] { background: var(--ci-color-accent-surface-subtle); }
+.shell-pal-row .material-symbols-outlined { font-size: 17px; color: var(--color-text-muted); }
+.shell-pal-row[aria-selected="true"] .material-symbols-outlined { color: var(--color-primary); }
+.shell-pal-row b { font-weight: 550; }
+.shell-pal-row .shell-pal-sub { font-size: 11.5px; color: var(--color-text-muted); margin-top: 1px; }
+.shell-pal-row .shell-pal-sec { margin-left: auto; flex: 0 0 auto; font-size: 10.5px; color: var(--color-text-muted); letter-spacing: .04em; text-transform: uppercase; }
+.shell-pal-empty { padding: 22px 16px; text-align: center; color: var(--color-text-muted); font-size: 12.5px; }
+.shell-pal-foot {
+  display: flex; align-items: center; gap: 14px;
+  padding: 8px 14px; border-top: 1px solid var(--table-cell-border);
+  font-size: 11px; color: var(--color-text-muted);
+}
+.shell-pal-foot .ui-kbd { margin-right: 3px; }
+.shell-pal-foot .shell-pal-count { margin-left: auto; font-variant-numeric: tabular-nums; }
+
+/* ── 9. topbar: Ctrl K hint + density button ─────────────────────────────── */
+#quick-nav { cursor: pointer; }
+#quick-nav kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .04em; }
+#shell-density .material-symbols-outlined { font-size: 18px; }
+
+/* ── 10. narrow viewports: sidebar becomes a drawer app.js never had ─────── */
+@media (min-width: 761px) {
+  html[data-sb="hidden"] #sidebar { display: none; }
+}
+@media (max-width: 760px) {
+  #sidebar {
+    position: fixed; top: 0; left: 0; bottom: 0;
+    width: min(86vw, 300px); height: 100vh; z-index: 70;
+    transform: translateX(-103%);
+    transition: transform .18s ease;
+    box-shadow: none;
+  }
+  html[data-sb="open"] #sidebar { transform: none; box-shadow: 16px 0 48px rgba(0, 0, 0, .5); }
+  #main { width: 100%; }
+  #topbar { padding: 8px 10px; gap: 4px; flex-wrap: nowrap; }
+  #topbar .icon-btn { width: 28px; height: 28px; }
+  /* the page title is the only shrinkable item, so it must ellipsis not overlap */
+  #topbar .page-head { flex: 1 1 auto; min-width: 0; overflow: hidden; gap: 8px; }
+  #topbar .page-head > div { min-width: 0; }
+  #topbar .page-icon { width: 26px; height: 26px; }
+  #topbar .page-sub { display: none; }
+  #topbar .page-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+  #topbar .spacer { display: none; }
+  #topbar .quick-nav { flex: 0 0 auto; min-width: 0; padding: 5px 7px; gap: 5px; }
+  #topbar .quick-nav #quick-nav-label { display: none; }
+  #lang-selector { display: none !important; }
+  main#page { padding: 16px 14px 32px; }
+  .shell-pal-scrim { padding: 8px; }
+  .shell-pal { max-height: calc(100vh - 16px); width: 100%; }
+  .shell-pal-row .shell-pal-sec { display: none; }
+  .shell-pal-foot { gap: 10px; flex-wrap: wrap; }
+}
+.shell-scrim {
+  position: fixed; inset: 0; z-index: 65;
+  display: none; background: rgba(5, 7, 11, .5);
+}
+@media (max-width: 760px) { html[data-sb="open"] .shell-scrim { display: block; } }
+`;
+
+  function applyStyle(css) {
+    if (typeof window.uiStyle === 'function') { window.uiStyle('shell', css); return; }
+    // boot.js has not executed yet when this file is parsed; keep a fallback.
+    let el = D.getElementById('ui-style-shell');
+    if (!el) { el = D.createElement('style'); el.id = 'ui-style-shell'; D.head.appendChild(el); }
+    el.textContent = css;
+  }
+
+  // ── pins ─────────────────────────────────────────────────────────────────
+  function pinnedIds() {
+    const arr = LS.json(KEY.pins, []);
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : [];
+  }
+  function setPinned(ids) { LS.setJson(KEY.pins, ids.slice(0, 12)); }
+  function togglePin(id) {
+    const ids = pinnedIds();
+    const at = ids.indexOf(id);
+    if (at >= 0) ids.splice(at, 1); else ids.push(id);
+    setPinned(ids);
+    const nav = D.getElementById('sidebar-nav');
+    if (nav) { renderPinned(nav); syncPinButtons(nav); }
+  }
+
+  // ── sidebar decoration ───────────────────────────────────────────────────
+  function isDecorated(nav) {
+    const anchors = nav.querySelectorAll('a[data-item-id]');
+    if (!anchors.length) return false;
+    for (const a of anchors) {
+      if (!a.parentElement || !a.parentElement.classList.contains('shell-row')) return false;
+    }
+    return true;
+  }
+
+  // 14 anchors all point at `compression`; collapse them under one header.
+  function groupCompression(nav) {
+    const links = Array.from(nav.querySelectorAll('a[data-page="compression"]'));
+    if (links.length < 2) return;
+    if (links[0].closest('.shell-grp')) return;
+
+    const first = links[0];
+    let caption = first.previousElementSibling;
+    // app.js draws an in-section caption ("Compression Context") right above them.
+    if (caption && !caption.classList.contains('grp')) caption = null;
+
+    const grp = D.createElement('div');
+    grp.className = 'shell-grp';
+    const head = D.createElement('button');
+    head.type = 'button';
+    head.className = 'shell-grp-head';
+    head.innerHTML = '<span class="shell-grp-title">Compression</span>' +
+      `<span class="shell-count">${links.length}</span>` +
+      '<span class="material-symbols-outlined" aria-hidden="true">keyboard_arrow_down</span>';
+    const body = D.createElement('div');
+    body.className = 'shell-grp-body';
+
+    const activeInside = links.some((a) => a.classList.contains('active'));
+    let open = LS.get(KEY.compression, '') === '1';
+    if (activeInside && !open) { open = true; LS.set(KEY.compression, '1'); }
+
+    const paint = () => {
+      head.setAttribute('aria-expanded', open ? 'true' : 'false');
+      const chev = head.querySelector('.material-symbols-outlined');
+      if (chev) chev.textContent = open ? 'keyboard_arrow_up' : 'keyboard_arrow_down';
+      body.hidden = !open;
+    };
+    paint();
+    head.addEventListener('click', () => {
+      open = !open;
+      LS.set(KEY.compression, open ? '1' : '0');
+      paint();
+    });
+
+    grp.appendChild(head);
+    grp.appendChild(body);
+    if (caption) caption.replaceWith(grp); else nav.insertBefore(grp, first);
+    for (const a of links) body.appendChild(a); // moved, listeners intact
+  }
+
+  function wrapRow(a) {
+    if (a.parentElement && a.parentElement.classList.contains('shell-row')) return;
+    const row = D.createElement('div');
+    row.className = 'shell-row';
+    a.replaceWith(row);
+    row.appendChild(a);
+    const icon = a.querySelector(':scope > .material-symbols-outlined');
+    if (icon) icon.setAttribute('aria-hidden', 'true');
+    const pin = D.createElement('button');
+    pin.type = 'button';
+    pin.className = 'shell-pin';
+    pin.dataset.pinId = a.dataset.itemId;
+    pin.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      togglePin(a.dataset.itemId);
+    });
+    row.appendChild(pin);
+  }
+
+  function syncPinButtons(nav) {
+    const ids = pinnedIds();
+    nav.querySelectorAll('.shell-pin').forEach((btn) => {
+      const on = ids.indexOf(btn.dataset.pinId) >= 0;
+      const a = btn.parentElement && btn.parentElement.querySelector('a[data-item-id]');
+      const name = a ? (a.querySelector('.txt > div') || {}).textContent || btn.dataset.pinId : btn.dataset.pinId;
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      btn.setAttribute('aria-label', (on ? 'Unpin ' : 'Pin ') + name);
+      btn.title = (on ? 'Unpin ' : 'Pin ') + name;
+      btn.innerHTML = '<span class="material-symbols-outlined" aria-hidden="true">push_pin</span>';
+    });
+  }
+
+  function renderPinned(nav) {
+    const ids = pinnedIds();
+    const sig = ids.join('|');
+    let block = nav.querySelector(':scope > .shell-pinned');
+    if (!ids.length) { if (block) block.remove(); return; }
+    if (block && block.dataset.sig === sig) return;
+    if (block) block.remove();
+
+    block = D.createElement('div');
+    block.className = 'shell-pinned';
+    block.dataset.sig = sig;
+    block.innerHTML = '<div class="shell-pinned-head"><span class="material-symbols-outlined" aria-hidden="true">push_pin</span><span>Pinned</span>' +
+      `<span class="shell-count">${ids.length}</span></div>`;
+
+    for (const id of ids) {
+      const live = nav.querySelector(`a[data-item-id="${id}"]`);
+      if (!live) continue; // route hidden by nav search / a hidden-section preference
+      const row = D.createElement('div');
+      row.className = 'shell-row';
+      const a = live.cloneNode(true);
+      a.removeAttribute('data-item-id');
+      a.removeAttribute('data-page');
+      a.removeAttribute('aria-current');
+      a.dataset.pinItem = id;
+      a.title = 'Pinned: ' + (a.querySelector('.txt > div') || {}).textContent;
+      a.addEventListener('click', (e) => { e.preventDefault(); goToPinned(id); });
+      row.appendChild(a);
+      const unpin = D.createElement('button');
+      unpin.type = 'button';
+      unpin.className = 'shell-pin';
+      unpin.dataset.pinId = id;
+      unpin.setAttribute('aria-pressed', 'true');
+      unpin.setAttribute('aria-label', 'Unpin pinned item');
+      unpin.title = 'Unpin';
+      unpin.innerHTML = '<span class="material-symbols-outlined" aria-hidden="true">push_pin</span>';
+      unpin.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); togglePin(id); });
+      row.appendChild(unpin);
+      block.appendChild(row);
+    }
+    nav.insertBefore(block, nav.firstChild);
+  }
+
+  function goToPinned(id) {
+    const sel = `#sidebar-nav a[data-item-id="${id}"]`;
+    let a = D.querySelector(sel);
+    if (!a) return;
+    // Reveal the two kinds of collapsed ancestor before clicking through.
+    const wrap = a.closest('.grp-items.collapsed');
+    if (wrap) {
+      const tgl = wrap.previousElementSibling;
+      if (tgl && tgl.classList.contains('grp-toggle')) { tgl.click(); a = D.querySelector(sel); }
+    }
+    const grpBody = a && a.closest('.shell-grp-body[hidden]');
+    if (grpBody) {
+      const head = grpBody.parentElement && grpBody.parentElement.querySelector('.shell-grp-head');
+      if (head && head.getAttribute('aria-expanded') !== 'true') { head.click(); a = D.querySelector(sel); }
+    }
+    if (a) a.click();
+  }
+
+  function syncPinnedActive(nav) {
+    const cur = typeof CURRENT_ITEM === 'string' ? CURRENT_ITEM : null;
+    nav.querySelectorAll('.shell-pinned a[data-pin-item]').forEach((a) => {
+      a.classList.toggle('active', !!cur && a.dataset.pinItem === cur);
+      if (cur && a.dataset.pinItem === cur) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    });
+  }
+
+  function sectionAria(nav) {
+    nav.querySelectorAll('.grp-toggle').forEach((btn) => {
+      const body = btn.nextElementSibling;
+      const expanded = !(body && body.classList.contains('collapsed'));
+      btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      btn.setAttribute('aria-label', (btn.querySelector('span:nth-child(2)') || {}).textContent || 'Section');
+      const chev = btn.querySelector('.material-symbols-outlined');
+      if (chev) chev.setAttribute('aria-hidden', 'true');
+      const dot = btn.querySelector('.dotmark');
+      if (dot) dot.setAttribute('aria-hidden', 'true');
+    });
+    nav.querySelectorAll('a[data-item-id] > .material-symbols-outlined').forEach((i) => i.setAttribute('aria-hidden', 'true'));
+  }
+
+  function decorateSidebar() {
+    const nav = D.getElementById('sidebar-nav');
+    if (!nav) return;
+    if (!isDecorated(nav)) {
+      groupCompression(nav);
+      nav.querySelectorAll('a[data-item-id]').forEach(wrapRow);
+    }
+    renderPinned(nav);
+    syncPinButtons(nav);
+    syncPinnedActive(nav);
+    sectionAria(nav);
+  }
+
+  // ── breadcrumbs → .ui-crumbs ─────────────────────────────────────────────
+  function decoratePage() {
+    const page = D.getElementById('page');
+    if (!page) return;
+    const crumb = page.querySelector(':scope > .breadcrumb');
+    if (crumb) {
+      const parts = [];
+      for (const el of crumb.children) {
+        if (el.classList.contains('material-symbols-outlined')) continue; // chevron glyph
+        const text = (el.textContent || '').trim();
+        if (!text) continue;
+        if (el.tagName === 'A') parts.push({ kind: 'link', href: el.getAttribute('href') || '/home', text });
+        else if (el.tagName === 'B') parts.push({ kind: 'current', text });
+        else parts.push({ kind: 'text', text });
+      }
+      const nav = D.createElement('nav');
+      nav.className = 'ui-crumbs';
+      nav.setAttribute('aria-label', 'Breadcrumb');
+      parts.forEach((p, i) => {
+        if (i) {
+          const sep = D.createElement('span');
+          sep.className = 'sep';
+          sep.setAttribute('aria-hidden', 'true');
+          sep.textContent = '/';
+          nav.appendChild(sep);
+        }
+        if (p.kind === 'link') {
+          const a = D.createElement('a');
+          a.href = p.href;
+          a.textContent = p.text;
+          a.addEventListener('click', (e) => {
+            e.preventDefault();
+            if (typeof setPage === 'function') setPage('home', { push: true });
+          });
+          nav.appendChild(a);
+        } else {
+          const s = D.createElement('span');
+          s.textContent = p.text;
+          if (p.kind === 'current') s.setAttribute('aria-current', 'page');
+          nav.appendChild(s);
+        }
+      });
+      crumb.replaceWith(nav);
+    }
+    const nav = D.getElementById('sidebar-nav');
+    if (nav) syncPinnedActive(nav);
+  }
+
+  // ── palette index: every NAV route, label + section + keywords ───────────
+  function paletteIndex() {
+    const out = [];
+    const seen = new Set();
+    const navs = typeof NAV !== 'undefined' ? NAV : [];
+    const vis = typeof visibleItems === 'function' ? visibleItems : (sec) => sec.items || [];
+    for (const sec of navs) {
+      const secTitle = sec.title ? (typeof label === 'function' ? label(sec.k, sec.title) : sec.title) : '';
+      for (const it of vis(sec)) {
+        if (it.grp || it.href || !it.p || seen.has(it.id)) continue;
+        seen.add(it.id);
+        const l = navLabel(it);
+        const sub = navSub(it);
+        out.push({
+          id: it.id, page: it.p, icon: it.icon || 'widgets',
+          label: l, sub, section: secTitle,
+          hay: [l, sub, secTitle, it.id, it.k, it.p, it.title || '', it.subKey || ''].join(' ').replace(/[·/]/g, ' '),
+        });
+      }
+    }
+    return out;
+  }
+
+  // subsequence scoring: whole-string prefix > word-start > in-order gaps
+  function fuzzy(q, entry) {
+    if (!q) return 1;
+    const hay = entry.hay.toLowerCase();
+    const lab = entry.label.toLowerCase();
+    let qi = 0, score = 0, streak = 0, prev = -2;
+    for (let i = 0; i < hay.length && qi < q.length; i++) {
+      if (hay[i] !== q[qi]) { streak = 0; continue; }
+      score += 10 + (i === prev + 1 ? streak * 5 : 0);
+      if (i === 0 || /[^a-z0-9]/.test(hay[i - 1])) score += 9;
+      prev = i; qi++; streak++;
+    }
+    if (qi < q.length) return 0;
+    if (lab.startsWith(q)) score += 40;
+    else if (lab.indexOf(q) >= 0) score += 18;
+    if (entry.section.toLowerCase().startsWith(q)) score += 6;
+    return score - Math.min(24, Math.max(0, hay.length - q.length)) * 0.15;
+  }
+
+  // ── palette ──────────────────────────────────────────────────────────────
+  let pal = null;
+  let palState = { rows: [], active: 0, returnFocus: null };
+
+  function ensurePalette() {
+    if (pal) return pal;
+    const scrim = D.createElement('div');
+    scrim.className = 'shell-pal-scrim';
+    scrim.id = 'shell-pal';
+    scrim.innerHTML = `
+      <div class="shell-pal" role="dialog" aria-modal="true" aria-label="Command palette">
+        <div class="shell-pal-head">
+          <span class="material-symbols-outlined" aria-hidden="true">search</span>
+          <input id="shell-pal-input" type="text" role="combobox" aria-expanded="true"
+                 aria-controls="shell-pal-list" aria-autocomplete="list" aria-label="Search pages and sections"
+                 placeholder="Jump to a page or section…" autocomplete="off" spellcheck="false">
+          <button type="button" class="shell-pal-close" aria-label="Close palette"><span class="material-symbols-outlined" aria-hidden="true">close</span></button>
+        </div>
+        <div class="shell-pal-list" id="shell-pal-list" role="listbox" aria-label="Pages"></div>
+        <div class="shell-pal-foot">
+          <span><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd> move</span>
+          <span><kbd class="ui-kbd">Enter</kbd> open</span>
+          <span><kbd class="ui-kbd">Esc</kbd> close</span>
+          <span class="shell-pal-count" id="shell-pal-count"></span>
+        </div>
+      </div>`;
+    D.body.appendChild(scrim);
+
+    const input = scrim.querySelector('#shell-pal-input');
+    const list = scrim.querySelector('#shell-pal-list');
+    const closeBtn = scrim.querySelector('.shell-pal-close');
+
+    input.addEventListener('input', () => renderPalette(input.value.trim().toLowerCase()));
+    // Key handling lives on the scrim, not the input: Tab from the close button
+    // must reach the same handler or focus escapes the dialog.
+    scrim.addEventListener('keydown', onPaletteKey);
+    // Belt and braces: anything that still tries to move focus outside the
+    // dialog is pulled back to the input while the palette is open.
+    D.addEventListener('focusin', (e) => {
+      if (!pal || !pal.classList.contains('open')) return;
+      if (!pal.contains(e.target)) pal.querySelector('#shell-pal-input').focus({ preventScroll: true });
+    });
+    closeBtn.addEventListener('click', closePalette);
+    scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) closePalette(); });
+    list.addEventListener('mousemove', (e) => {
+      const row = e.target.closest && e.target.closest('.shell-pal-row');
+      if (row) setActive(Number(row.dataset.idx));
+    });
+    list.addEventListener('click', (e) => {
+      const row = e.target.closest && e.target.closest('.shell-pal-row');
+      if (row) activate(Number(row.dataset.idx));
+    });
+    pal = scrim;
+    return pal;
+  }
+
+  function renderPalette(q) {
+    const list = pal.querySelector('#shell-pal-list');
+    const count = pal.querySelector('#shell-pal-count');
+    const all = paletteIndex();
+    let rows = all;
+    if (q) {
+      rows = all
+        .map((e) => ({ e, s: fuzzy(q, e) }))
+        .filter((r) => r.s > 0)
+        .sort((a, b) => b.s - a.s)
+        .map((r) => r.e);
+    } else {
+      const pins = pinnedIds();
+      rows = all.slice().sort((a, b) => {
+        const pa = pins.indexOf(a.id) >= 0 ? 1 : 0;
+        const pb = pins.indexOf(b.id) >= 0 ? 1 : 0;
+        return pb - pa;
+      });
+    }
+    palState.rows = rows.slice(0, 60);
+    palState.active = 0;
+    list.innerHTML = '';
+    if (!palState.rows.length) {
+      const empty = D.createElement('div');
+      empty.className = 'shell-pal-empty';
+      empty.textContent = 'No page matches “' + q + '”';
+      list.appendChild(empty);
+      count.textContent = '0 / ' + all.length;
+      return;
+    }
+    palState.rows.forEach((e, i) => {
+      const row = D.createElement('div');
+      row.className = 'shell-pal-row';
+      row.id = 'shell-pal-row-' + i;
+      row.dataset.idx = String(i);
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', i === 0 ? 'true' : 'false');
+      row.innerHTML = `<span class="material-symbols-outlined" aria-hidden="true" style="color:${esc(itemAccent(e.id))}">${esc(e.icon)}</span>` +
+        `<span><b>${esc(e.label)}</b>${e.sub ? `<div class="shell-pal-sub">${esc(e.sub)}</div>` : ''}</span>` +
+        `<span class="shell-pal-sec">${esc(e.section)}</span>`;
+      list.appendChild(row);
+    });
+    count.textContent = palState.rows.length + ' / ' + all.length;
+    syncActive();
+  }
+
+  function setActive(i) {
+    if (!palState.rows.length) return;
+    palState.active = Math.max(0, Math.min(palState.rows.length - 1, i));
+    syncActive();
+  }
+
+  function syncActive() {
+    const list = pal.querySelector('#shell-pal-list');
+    if (!list) return;
+    list.querySelectorAll('.shell-pal-row').forEach((row) => {
+      const on = Number(row.dataset.idx) === palState.active;
+      row.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    const cur = list.querySelector('.shell-pal-row[aria-selected="true"]');
+    const input = pal.querySelector('#shell-pal-input');
+    if (cur) {
+      input.setAttribute('aria-activedescendant', cur.id);
+      if (cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' });
+    } else {
+      input.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function activate(i) {
+    const entry = palState.rows[i];
+    if (!entry) return;
+    closePalette();
+    if (typeof setPage !== 'function' || typeof PAGES === 'undefined' || !PAGES[entry.page]) return;
+    setPage(entry.page, { itemId: entry.id, push: true });
+  }
+
+  function onPaletteKey(e) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); setActive(palState.active + 1); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); setActive(palState.active - 1); return; }
+    if (e.key === 'Home') { e.preventDefault(); setActive(0); return; }
+    if (e.key === 'End') { e.preventDefault(); setActive(palState.rows.length - 1); return; }
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); activate(palState.active); return; }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePalette(); return; }
+    if (e.key === 'Tab') {
+      // two focusables inside the dialog: cycle between them, never escape.
+      e.preventDefault();
+      const input = pal.querySelector('#shell-pal-input');
+      const closeBtn = pal.querySelector('.shell-pal-close');
+      const to = D.activeElement === input ? closeBtn : input;
+      to.focus();
+      return;
+    }
+  }
+
+  function openPalette() {
+    ensurePalette();
+    if (pal.classList.contains('open')) return;
+    palState.returnFocus = D.activeElement;
+    pal.classList.add('open');
+    const input = pal.querySelector('#shell-pal-input');
+    input.value = '';
+    renderPalette('');
+    input.focus({ preventScroll: true });
+    D.body.style.overflow = 'hidden';
+    const qn = D.getElementById('quick-nav');
+    if (qn) qn.setAttribute('aria-expanded', 'true');
+  }
+
+  function closePalette() {
+    if (!pal || !pal.classList.contains('open')) return;
+    pal.classList.remove('open');
+    D.body.style.overflow = '';
+    const qn = D.getElementById('quick-nav');
+    if (qn) qn.setAttribute('aria-expanded', 'false');
+    const back = palState.returnFocus;
+    palState.returnFocus = null;
+    if (back && back.focus && D.contains(back)) back.focus({ preventScroll: true });
+  }
+
+  // ── density ──────────────────────────────────────────────────────────────
+  function applyDensity(mode, persist) {
+    const m = mode === 'compact' ? 'compact' : 'comfortable';
+    root.dataset.density = m;
+    const btn = D.getElementById('shell-density');
+    if (btn) {
+      btn.setAttribute('aria-pressed', m === 'compact' ? 'true' : 'false');
+      btn.setAttribute('aria-label', 'Row density: ' + m + ' (activate for ' + (m === 'compact' ? 'comfortable' : 'compact') + ')');
+      btn.title = 'Density: ' + m;
+      const icon = btn.querySelector('.material-symbols-outlined');
+      if (icon) icon.textContent = m === 'compact' ? 'density_small' : 'density_medium';
+    }
+    if (persist) LS.set(KEY.density, m);
+  }
+  function initDensity() {
+    applyDensity(LS.get(KEY.density, 'comfortable'), false);
+  }
+  function mountDensityButton() {
+    if (D.getElementById('shell-density')) return;
+    const bar = D.getElementById('topbar');
+    if (!bar) return;
+    const btn = D.createElement('button');
+    btn.id = 'shell-density';
+    btn.type = 'button';
+    btn.className = 'icon-btn';
+    btn.innerHTML = '<span class="material-symbols-outlined" aria-hidden="true">density_medium</span>';
+    btn.addEventListener('click', () => {
+      applyDensity(root.dataset.density === 'compact' ? 'comfortable' : 'compact', true);
+    });
+    const qn = D.getElementById('quick-nav');
+    if (qn && qn.parentElement === bar) qn.insertAdjacentElement('afterend', btn);
+    else bar.appendChild(btn);
+    applyDensity(root.dataset.density || LS.get(KEY.density, 'comfortable'), false);
+  }
+
+  // ── topbar: make the Ctrl K hint real ────────────────────────────────────
+  function mountQuickNav() {
+    const qn = D.getElementById('quick-nav');
+    if (!qn) return;
+    qn.setAttribute('tabindex', '0');
+    qn.setAttribute('role', 'button');
+    qn.setAttribute('aria-keyshortcuts', 'Control+K Meta+K');
+    qn.setAttribute('aria-haspopup', 'dialog');
+    qn.setAttribute('aria-expanded', 'false');
+    qn.setAttribute('aria-label', 'Open command palette (Ctrl K)');
+    qn.title = 'Command palette — Ctrl K';
+    let kbd = qn.querySelector('kbd');
+    if (!kbd) { kbd = D.createElement('kbd'); qn.appendChild(kbd); }
+    kbd.textContent = 'Ctrl K';
+    kbd.setAttribute('aria-hidden', 'true');
+    qn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); openPalette(); }
+    });
+  }
+
+  // ── health dot: aria-label synced to the title app.js writes ─────────────
+  function syncHealthDot() {
+    const dot = D.getElementById('health-dot');
+    if (!dot) return;
+    const state = dot.title || (dot.classList.contains('ok') ? 'healthy' : 'unreachable');
+    dot.setAttribute('role', 'img');
+    const label = 'Service health: ' + state;
+    if (dot.getAttribute('aria-label') !== label) dot.setAttribute('aria-label', label);
+  }
+
+  // ── sidebar drawer / collapse ────────────────────────────────────────────
+  function setSb(state, persist) {
+    root.dataset.sb = state;
+    if (persist) LS.set(KEY.sidebar, state);
+    const scrim = D.querySelector('.shell-scrim');
+    if (scrim) scrim.hidden = state !== 'open';
+  }
+  function toggleSidebar() {
+    if (mqMobile.matches) {
+      const open = root.dataset.sb === 'open';
+      setSb(open ? 'closed' : 'open', false);
+      if (!open) {
+        const first = D.querySelector('#sidebar-nav a, #sidebar-nav .grp-toggle');
+        if (first) first.focus({ preventScroll: true });
+      }
+    } else {
+      setSb(root.dataset.sb === 'hidden' ? 'shown' : 'hidden', true);
+    }
+  }
+  function initSidebarState() {
+    if (!D.querySelector('.shell-scrim')) {
+      const scrim = D.createElement('div');
+      scrim.className = 'shell-scrim';
+      scrim.hidden = true;
+      scrim.addEventListener('click', () => setSb('closed', false));
+      D.body.appendChild(scrim);
+    }
+    const saved = LS.get(KEY.sidebar, 'shown');
+    setSb(mqMobile.matches ? 'closed' : (saved === 'hidden' ? 'hidden' : 'shown'), false);
+    if (mqMobile.addEventListener) {
+      mqMobile.addEventListener('change', (ev) => {
+        setSb(ev.matches ? 'closed' : (LS.get(KEY.sidebar, 'shown') === 'hidden' ? 'hidden' : 'shown'), false);
+      });
+    }
+  }
+
+  // ── event interception (capture phase: app.js binds on bubble) ───────────
+  function wireKeys() {
+    D.addEventListener('keydown', (e) => {
+      const k = e.key || '';
+      if ((e.ctrlKey || e.metaKey) && (k === 'k' || k === 'K')) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (pal && pal.classList.contains('open')) closePalette(); else openPalette();
+        return;
+      }
+      if (k === 'Escape') {
+        if (pal && pal.classList.contains('open')) { e.preventDefault(); e.stopPropagation(); closePalette(); return; }
+        if (mqMobile.matches && root.dataset.sb === 'open') { e.stopPropagation(); setSb('closed', false); }
+      }
+    }, true);
+
+    D.addEventListener('click', (e) => {
+      const t = e.target && e.target.closest ? e.target : null;
+      if (!t) return;
+      if (t.closest('#sidebar-toggle')) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleSidebar();
+        return;
+      }
+      if (t.closest('#quick-nav')) {
+        e.preventDefault();
+        e.stopPropagation();
+        openPalette();
+      }
+    }, true);
+  }
+
+  // ── observer: one mechanism, documented at the top of this file ──────────
+  // A macrotask, not requestAnimationFrame: rAF is suspended in a background
+  // tab, and the shell must be decorated even when the dashboard boots hidden.
+  let pending = false;
+  function schedule() {
+    if (pending) return;
+    pending = true;
+    window.setTimeout(() => {
+      pending = false;
+      try { decorateSidebar(); decoratePage(); syncHealthDot(); } catch (err) { console.error('shell decoration failed', err); }
+    }, 0);
+  }
+
+  function observe() {
+    const mo = new MutationObserver(schedule);
+    const nav = D.getElementById('sidebar-nav');
+    const page = D.getElementById('page');
+    if (nav) mo.observe(nav, { childList: true });
+    if (page) mo.observe(page, { childList: true });
+    const dot = D.getElementById('health-dot');
+    if (dot) mo.observe(dot, { attributes: true, attributeFilter: ['class', 'title'] });
+  }
+
+  // ── boot ─────────────────────────────────────────────────────────────────
+  function boot() {
+    applyStyle(CSS);
+    initDensity();
+    mountDensityButton();
+    mountQuickNav();
+    initSidebarState();
+    ensurePalette();
+    wireKeys();
+    observe();
+    decorateSidebar();
+    decoratePage();
+    syncHealthDot();
+  }
+
+  if (D.readyState === 'loading') D.addEventListener('DOMContentLoaded', boot);
+  else boot();
+
+  window.__shellLane5 = {
+    tokens: KEY,
+    index: paletteIndex,
+    decorate: () => { decorateSidebar(); decoratePage(); },
+    openPalette,
+    closePalette,
+    setDensity: (m) => applyDensity(m, true),
+    pinnedIds,
+  };
+})();

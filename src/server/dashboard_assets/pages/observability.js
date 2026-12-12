@@ -1,2 +1,1214 @@
-// pages/observability.js — Lane 4. Register with: PAGES.logs = { title, body, after }
-// (and PAGES.usage / PAGES.providerstats as your deliverable needs)
+/* pages/observability.js — Lane 4 · Logs (traffic inspector) + Usage analytics.
+ *
+ * Registers PAGES.logs and PAGES.usage. Self-contained: page CSS ships from
+ * here through uiStyle('observability', …), every chart is inline SVG, no
+ * library, no build step. Reads only the classic-script globals app.js already
+ * exposes (PAGES, CURRENT_PAGE, api, esc, toast, $, readLogs, uiStyle).
+ *
+ * Endpoints, and the fields each one really returns:
+ *   GET /v1/history?limit&days        { days, limit, total, returned, writer, entries[] }
+ *   GET /v1/logs?limit                { logs[] }
+ *   GET /v1/usage/analytics           { summary, dailyTrend[], byModel[], byProvider[],
+ *                                       activityMap{}, weeklyPattern[], errorBreakdown[], … }
+ *   GET /v1/stats/providers           { providers[], sampled }
+ *   GET /v1/stats                     { pid, uptime_s, requests, failures, … }
+ * Request rows are state::RequestLogEntry: ts_ms, model, combo, combo_known,
+ * routed_model, provider, account?, requester?, endpoint, status, latency_ms,
+ * tokens_saved, compressed, prompt_tokens, completion_tokens, stream.
+ */
+(function () {
+  'use strict';
+
+  /* ───────────────────────────── style ─────────────────────────────────── */
+
+  const CSS = `
+/* the shell already pads main#page; a split pane wants that width back */
+.ui-page.obs { max-width: none; padding: 0; gap: var(--sp-3); }
+.obs-phead { align-items: center; }
+.obs-phead .ui-phead-actions { gap: var(--sp-2); }
+
+/* ── logs: card + split ─────────────────────────────────────────────────── */
+.obs-card { display: flex; flex-direction: column; min-width: 0; }
+/* the list carries six columns, so it gets the wider share of the split */
+.ui-split.obs-split { grid-template-columns: 208px minmax(0, 1.5fr) minmax(0, 1fr); height: calc(100vh - 308px); min-height: 420px; }
+
+.obs-count { white-space: nowrap; }
+.obs-live-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--color-text-muted); display: inline-block; }
+.ui-btn.live[aria-pressed="true"] { color: var(--color-primary); border-color: color-mix(in srgb, var(--color-primary) 40%, transparent); }
+.ui-btn.live[aria-pressed="true"] .obs-live-dot { background: var(--color-primary); box-shadow: 0 0 0 3px var(--ci-color-accent-surface-subtle); }
+.obs-filters-btn { display: none; }
+
+/* ── facet rail ─────────────────────────────────────────────────────────── */
+.obs-facets { overflow: auto; min-width: 0; padding-bottom: var(--sp-4); }
+.obs-facet + .obs-facet { border-top: 1px solid var(--table-cell-border); }
+.obs-facet-h {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  background: none; border: 0; cursor: pointer;
+  color: var(--color-text-main); font: inherit;
+  font-size: var(--fs-1); font-weight: 550; letter-spacing: .08em; text-transform: uppercase;
+  padding: var(--sp-2) var(--sp-3);
+}
+.obs-facet-h .n { margin-left: auto; color: var(--color-text-muted); font-weight: 400; letter-spacing: 0; text-transform: none; font-variant-numeric: tabular-nums; }
+.obs-facet-h .material-symbols-outlined { font-size: 15px; color: var(--color-text-muted); transition: transform .12s ease; }
+.obs-facet[data-open="false"] .obs-facet-h .material-symbols-outlined { transform: rotate(-90deg); }
+.obs-facet[data-open="false"] .obs-facet-body { display: none; }
+.obs-facet-body { padding: 0 var(--sp-2) var(--sp-2); display: flex; flex-direction: column; gap: 1px; }
+.obs-check { display: flex; align-items: center; gap: 7px; padding: 3px var(--sp-1); border-radius: var(--sp-1); font-size: var(--fs-2); cursor: pointer; color: var(--color-text-main); }
+.obs-check:hover { background: var(--table-row-hover); }
+.obs-check input { accent-color: var(--color-primary); width: 12px; height: 12px; margin: 0; flex: 0 0 auto; }
+.obs-check .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.obs-check .n { margin-left: auto; color: var(--color-text-muted); font-variant-numeric: tabular-nums; font-size: var(--fs-1); }
+.obs-check input:disabled + .lbl { opacity: .45; }
+.obs-check:has(input:disabled) { cursor: default; }
+.obs-check:has(input:disabled):hover { background: none; }
+.obs-more { background: none; border: 0; cursor: pointer; color: var(--color-primary); font: inherit; font-size: var(--fs-1); text-align: left; padding: 4px var(--sp-1); }
+.obs-clear { margin: var(--sp-2) var(--sp-3) 0; width: calc(100% - var(--sp-5)); justify-content: center; }
+
+/* ── request list ───────────────────────────────────────────────────────── */
+.obs-list { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+.obs-head, .obs-row {
+  display: grid; align-items: center; gap: var(--sp-2);
+  grid-template-columns: 62px 46px minmax(0, 1fr) 58px 50px 80px;
+}
+.obs-head {
+  height: 32px; padding: 0 var(--sp-3); flex: 0 0 auto; z-index: 2;
+  background: var(--table-header-bg); backdrop-filter: blur(6px);
+  border-bottom: 1px solid var(--table-cell-border);
+  font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-text-muted);
+}
+.obs-head > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.obs-head .r { text-align: right; }
+.obs-rows { overflow: auto; flex: 1 1 auto; min-height: 0; }
+.obs-row {
+  width: 100%; text-align: left; cursor: pointer;
+  background: none; border: 0; border-bottom: 1px solid var(--table-cell-border);
+  color: var(--color-text-main); font: inherit; font-size: var(--fs-3);
+  padding: 0 var(--sp-3); height: 36px; min-height: 36px;
+}
+.obs-row:hover { background: var(--table-row-hover); }
+.obs-row[aria-current="true"] { background: var(--ci-color-accent-surface-subtle); box-shadow: inset 2px 0 0 var(--color-primary); }
+.obs-row .t { font-variant-numeric: tabular-nums; color: var(--color-text-muted); font-size: var(--fs-2); }
+.obs-row .m { min-width: 0; display: flex; align-items: baseline; gap: 5px; overflow: hidden; white-space: nowrap; }
+.obs-row .m small { flex: 0 0 66px; color: var(--color-text-muted); font-size: var(--fs-2); overflow: hidden; text-overflow: ellipsis; }
+.obs-row .m small::after { content: '·'; margin-left: 4px; opacity: .5; }
+.obs-row .m b { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.obs-row .r { text-align: right; font-variant-numeric: tabular-nums; }
+.obs-row .r .u { color: var(--color-text-muted); font-size: var(--fs-1); margin-left: 1px; }
+.obs-row .c { color: var(--color-text-muted); font-size: var(--fs-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.obs-foot { flex: 0 0 auto; padding: 6px var(--sp-3); border-top: 1px solid var(--table-cell-border); font-size: var(--fs-1); color: var(--color-text-muted); display: flex; gap: var(--sp-2); min-height: 26px; align-items: center; }
+.obs-foot .sp { margin-left: auto; }
+.obs-skel-row { height: 36px; display: grid; grid-template-columns: 66px 52px minmax(0, 1fr) 68px; gap: var(--sp-2); align-items: center; padding: 0 var(--sp-3); border-bottom: 1px solid var(--table-cell-border); }
+.obs-state { padding: var(--sp-3); display: flex; flex-direction: column; gap: var(--sp-2); align-items: center; }
+
+/* ── detail pane ────────────────────────────────────────────────────────── */
+.obs-detail { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+.obs-detail-head { display: flex; align-items: center; gap: var(--sp-2); padding: 0 var(--sp-3); min-height: 32px; border-bottom: 1px solid var(--table-cell-border); }
+.obs-detail-head .when { font-size: var(--fs-2); font-variant-numeric: tabular-nums; color: var(--color-text-muted); }
+.obs-detail-head .ui-iconbtn { margin-left: auto; }
+.obs-detail-head [data-act="close-detail"] { display: none; }
+.obs-detail-body { overflow: auto; padding: var(--sp-3); display: flex; flex-direction: column; gap: var(--sp-3); }
+.obs-sec-h { display: flex; align-items: center; gap: 6px; font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-text-muted); }
+.obs-sec-h .ui-iconbtn { margin-left: auto; }
+.obs-kv { display: grid; grid-template-columns: minmax(96px, max-content) minmax(0, 1fr); gap: 4px var(--sp-3); font-size: var(--fs-2); }
+.obs-kv > span { color: var(--color-text-muted); }
+.obs-kv > b { font-weight: 550; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.obs-timing { display: flex; flex-direction: column; gap: 5px; }
+.obs-rank { position: relative; height: 6px; border-radius: 999px; background: var(--color-bg-alt); border: 1px solid var(--color-border); }
+.obs-rank i { position: absolute; top: -2px; width: 1px; height: 8px; background: var(--color-text-muted); opacity: .7; }
+.obs-rank u { position: absolute; top: 50%; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 999px; background: var(--color-primary); }
+.obs-tick { display: flex; justify-content: space-between; font-size: var(--fs-1); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+.obs-json { display: flex; flex-direction: column; gap: 4px; }
+.obs-json pre {
+  margin: 0; padding: var(--sp-2); max-height: 200px; overflow: auto;
+  background: var(--color-bg-alt); border: 1px solid var(--color-border); border-radius: var(--r-1);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-1);
+  line-height: 1.55; color: var(--color-text-main);
+}
+.obs-note { font-size: var(--fs-1); color: var(--color-text-muted); }
+
+/* ── usage: KPI + chart + table ─────────────────────────────────────────── */
+.ua-kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--sp-2); }
+.ua-kpi { padding: var(--sp-3); display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ua-kpi-lbl { font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-text-muted); white-space: nowrap; }
+.ua-kpi-val { font-size: var(--fs-6); font-weight: 650; letter-spacing: -.01em; line-height: 1.25; font-variant-numeric: tabular-nums; }
+.ua-kpi-sub { font-size: var(--fs-1); color: var(--color-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 14px; }
+.ua-spark { width: 100%; height: 26px; margin-top: var(--sp-2); display: block; }
+.ua-spark .sp-line { fill: none; stroke: var(--color-primary); stroke-width: 1.4; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.ua-spark .sp-area { fill: var(--ci-color-accent-surface-subtle); stroke: none; }
+.ua-spark .sp-flat { stroke: var(--color-text-muted); stroke-width: 1; stroke-dasharray: 2 3; vector-effect: non-scaling-stroke; }
+.ua-kpi.is-err .sp-line { stroke: var(--ui-err); }
+.ua-kpi.is-err .sp-area { fill: var(--ui-err-bg); }
+
+.ua-chart-wrap { position: relative; padding: var(--sp-2) var(--sp-2) 0 0; }
+.ua-chart { width: 100%; height: auto; display: block; overflow: visible; }
+.ua-chart text { font-size: 10px; fill: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+.ua-chart .gl { stroke: var(--table-cell-border); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.ua-chart .s-req { fill: none; stroke: var(--color-primary); stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.ua-chart .s-tok { fill: none; stroke: var(--color-text-muted); stroke-width: 1.4; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+.ua-chart .s-err { fill: none; stroke: var(--ui-err); stroke-width: 1.4; vector-effect: non-scaling-stroke; }
+.ua-chart .area { fill: var(--ci-color-accent-surface-subtle); }
+.ua-chart .cross { stroke: var(--color-text-muted); stroke-width: 1; stroke-dasharray: 2 2; opacity: .65; vector-effect: non-scaling-stroke; }
+.ua-chart .dot { stroke: var(--color-surface); stroke-width: 1.5; }
+.ua-chart .hit { fill: transparent; }
+.ua-readout {
+  position: absolute; top: var(--sp-2); right: var(--sp-3); pointer-events: none;
+  background: var(--color-bg-alt); border: 1px solid var(--color-border); border-radius: var(--r-1);
+  padding: 6px var(--sp-2); font-size: var(--fs-1); min-width: 148px; opacity: 0;
+}
+.ua-readout.on { opacity: 1; }
+.ua-readout b { display: block; font-size: var(--fs-2); font-weight: 550; margin-bottom: 3px; font-variant-numeric: tabular-nums; }
+.ua-readout .row { display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.ua-readout .row .v { margin-left: auto; color: var(--color-text-main); }
+.ua-readout i { width: 7px; height: 7px; border-radius: 2px; flex: 0 0 auto; }
+.ua-readout i.req { background: var(--color-primary); }
+.ua-readout i.tok { background: var(--color-text-muted); }
+.ua-readout i.err { background: var(--ui-err); }
+.ua-legend { display: flex; gap: 2px; margin-left: auto; flex-wrap: wrap; }
+.ua-legend button {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  background: none; border: 1px solid transparent; border-radius: 999px;
+  color: var(--color-text-muted); font: inherit; font-size: var(--fs-1); padding: 2px var(--sp-2);
+}
+.ua-legend button[aria-pressed="true"] { color: var(--color-text-main); border-color: var(--color-border); background: var(--color-bg-alt); }
+.ua-legend i { width: 8px; height: 8px; border-radius: 2px; }
+.ua-legend i.req { background: var(--color-primary); }
+.ua-legend i.tok { background: var(--color-text-muted); }
+.ua-legend i.err { background: var(--ui-err); }
+.ua-tbl-wrap { max-height: 340px; overflow: auto; }
+.ua-bar { position: relative; height: 4px; border-radius: 999px; background: var(--color-bg-alt); min-width: 56px; }
+.ua-bar i { position: absolute; inset: 0 auto 0 0; border-radius: 999px; background: var(--color-primary); }
+.ua-foot { display: flex; gap: var(--sp-3); flex-wrap: wrap; }
+
+/* ── responsive ─────────────────────────────────────────────────────────── */
+@media (max-width: 1240px) { .ua-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+
+@media (max-width: 1100px) {
+  .ui-split.obs-split { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 0; }
+  .ui-split.obs-split > .obs-facets { display: none; border-left: 0; border-bottom: 1px solid var(--table-cell-border); }
+  .ui-split.obs-split.facets-open > .obs-facets { display: block; }
+  .ui-split.obs-split > .obs-detail { display: none; border-left: 0; border-top: 1px solid var(--table-cell-border); }
+  .ui-split.obs-split.has-detail > .obs-detail { display: flex; }
+  .obs-filters-btn { display: inline-flex; }
+  .obs-detail-head [data-act="close-detail"] { display: inline-flex; }
+  .obs-rows { max-height: 58vh; }
+}
+
+@media (max-width: 760px) {
+  .ui-page.obs { gap: var(--sp-2); }
+  .obs-phead { flex-wrap: wrap; }
+  .obs-head, .obs-row { grid-template-columns: 58px 44px minmax(0, 1fr) 56px; }
+  .obs-row .c-tok, .obs-row .c-combo, .obs-head .h-tok, .obs-head .h-combo { display: none; }
+  .obs-skel-row { grid-template-columns: 58px 44px minmax(0, 1fr) 56px; }
+  .ua-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ua-kpi-val { font-size: var(--fs-5); }
+  .ua-card-head { flex-wrap: wrap; }
+  .ua-legend { margin-left: 0; width: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .obs-facet-h .material-symbols-outlined { transition: none; }
+}
+`;
+
+  function ensureStyle() {
+    if (typeof uiStyle === 'function') { uiStyle('observability', CSS); return; }
+    let el = document.getElementById('ui-style-observability');
+    if (!el) { el = document.createElement('style'); el.id = 'ui-style-observability'; document.head.appendChild(el); }
+    el.textContent = CSS;
+  }
+
+  /* ───────────────────────────── formatting ────────────────────────────── */
+
+  const N = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+  const nInt = (v) => N(v).toLocaleString('en-US');
+
+  function nCompact(v) {
+    const n = N(v), a = Math.abs(n);
+    const cut = (x) => x.toFixed(1).replace(/\.0$/, '');
+    if (a >= 1e9) return cut(n / 1e9) + 'B';
+    if (a >= 1e6) return cut(n / 1e6) + 'M';
+    if (a >= 1e4) return cut(n / 1e3) + 'K';
+    return nInt(n);
+  }
+  const nMs = (v) => (N(v) >= 1000 ? (N(v) / 1000).toFixed(2) + ' s' : Math.round(N(v)) + ' ms');
+  const pad2 = (n) => String(n).padStart(2, '0');
+
+  function parts(ms) {
+    const d = new Date(N(ms));
+    return {
+      y: d.getUTCFullYear(), mo: pad2(d.getUTCMonth() + 1), da: pad2(d.getUTCDate()),
+      h: pad2(d.getUTCHours()), mi: pad2(d.getUTCMinutes()), s: pad2(d.getUTCSeconds()),
+    };
+  }
+  const dayOf = (ms) => { const p = parts(ms); return p.y + '-' + p.mo + '-' + p.da; };
+  const clockOf = (ms) => { const p = parts(ms); return p.h + ':' + p.mi + ':' + p.s; };
+  const stampOf = (ms) => dayOf(ms) + ' ' + clockOf(ms);
+  function agoOf(ms) {
+    const s = Math.max(0, Math.round((Date.now() - N(ms)) / 1000));
+    if (s < 60) return s + 's ago';
+    if (s < 3600) return Math.round(s / 60) + 'm ago';
+    if (s < 86400) return Math.round(s / 3600) + 'h ago';
+    return Math.round(s / 86400) + 'd ago';
+  }
+
+  /* latency percentiles over a row set — nearest-rank, no interpolation */
+  function pctl(sortedAsc, p) {
+    if (!sortedAsc.length) return 0;
+    const i = Math.min(sortedAsc.length - 1, Math.max(0, Math.round((p / 100) * (sortedAsc.length - 1))));
+    return sortedAsc[i];
+  }
+  function latStats(rows) {
+    const a = rows.map((r) => N(r.latency_ms)).sort((x, y) => x - y);
+    return { p50: pctl(a, 50), p95: pctl(a, 95), max: a.length ? a[a.length - 1] : 0, n: a.length, sorted: a };
+  }
+
+  function niceMax(v) {
+    const n = N(v);
+    if (n <= 0) return 1;
+    const p = Math.pow(10, Math.floor(Math.log10(n)));
+    const f = n / p;
+    const nf = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
+    return nf * p;
+  }
+
+  const STATUS_TEXT = {
+    200: 'ok', 201: 'created', 202: 'accepted', 204: 'no content',
+    400: 'bad request', 401: 'unauthorised', 403: 'forbidden', 404: 'not found',
+    422: 'unprocessable', 429: 'rate limited', 499: 'client closed',
+    500: 'server error', 502: 'bad gateway', 503: 'unavailable', 504: 'gateway timeout',
+  };
+  const chipCls = (st) => (st < 300 ? 'ok' : st < 400 ? '' : st < 500 ? 'warn' : 'err');
+
+  /* ───────────────────────────── clipboard ─────────────────────────────── */
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        toast('copied to clipboard', true);
+        return;
+      }
+      throw new Error('no clipboard');
+    } catch (e) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        toast(ok ? 'copied to clipboard' : 'copy failed', ok);
+      } catch (e2) {
+        toast('copy failed', false);
+      }
+    }
+  }
+
+  /* ══════════════════════════════ LOGS ══════════════════════════════════ */
+
+  const LOG_LIMIT = 250;          // rows painted per pass; the rest are a filter away
+  const SRC_LABEL = { durable: 'durable JSONL', ring: 'in-memory ring' };
+  const WINDOWS = [['all', 'All'], ['24h', '24h'], ['1h', '1h'], ['15m', '15m']];
+  const WINDOW_MS = { '15m': 9e5, '1h': 36e5, '24h': 864e5 };
+
+  const L = {
+    rows: [], view: [],
+    source: 'ring', loadedAt: 0,
+    loading: true, error: null,
+    sel: null, live: false, timer: null, seq: 0,
+    f: { q: '', status: new Set(), provider: new Set(), combo: new Set(), model: new Set(), window: 'all' },
+    open: { status: true, provider: true, combo: true, model: true },
+    more: {}, wired: false, facetsOpen: false,
+  };
+
+  const providerOf = (r) => r.provider || '(unrouted)';
+  const modelOf = (r) => r.routed_model || r.model || '(none)';
+  const comboOf = (r) => r.combo || '(none)';
+  const keyOf = (r) => String(N(r.ts_ms)) + '|' + modelOf(r) + '|' + N(r.status);
+
+  function rowMatches(r) {
+    const f = L.f;
+    if (f.window !== 'all') {
+      const span = WINDOW_MS[f.window];
+      if (span && Date.now() - N(r.ts_ms) > span) return false;
+    }
+    if (f.status.size && !f.status.has(Math.floor(N(r.status) / 100) + 'xx')) return false;
+    if (f.provider.size && !f.provider.has(providerOf(r))) return false;
+    if (f.combo.size && !f.combo.has(comboOf(r))) return false;
+    if (f.model.size && !f.model.has(modelOf(r))) return false;
+    if (f.q) {
+      const hay = [r.model, r.routed_model, r.provider, r.combo, r.endpoint, r.requester, r.account]
+        .filter(Boolean).join(' ').toLowerCase();
+      if (!hay.includes(f.q)) return false;
+    }
+    return true;
+  }
+
+  const activeCount = () => L.f.status.size + L.f.provider.size + L.f.combo.size + L.f.model.size + (L.f.q ? 1 : 0);
+
+  function bump(map, k) { map.set(k, (map.get(k) || 0) + 1); }
+
+  function facetCounts() {
+    const c = { status: new Map([['2xx', 0], ['3xx', 0], ['4xx', 0], ['5xx', 0]]), provider: new Map(), combo: new Map(), model: new Map() };
+    for (const r of L.rows) {
+      bump(c.status, Math.floor(N(r.status) / 100) + 'xx');
+      bump(c.provider, providerOf(r));
+      bump(c.combo, comboOf(r));
+      bump(c.model, modelOf(r));
+    }
+    return c;
+  }
+
+  const byCount = (map) => [...map.entries()].sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
+
+  function facetGroup(id, label, entries, selected, limit) {
+    const open = L.open[id] !== false;
+    const shown = L.more[id] ? entries : entries.slice(0, limit);
+    const selN = selected.size;
+    return `<div class="obs-facet" data-open="${open}">
+      <button type="button" class="obs-facet-h" data-act="facet-toggle" data-g="${id}" aria-expanded="${open}">
+        <span>${esc(label)}</span>
+        <span class="n" title="${entries.length} distinct values">${selN ? selN + ' / ' + entries.length : entries.length}</span>
+        <span class="material-symbols-outlined">expand_more</span>
+      </button>
+      <div class="obs-facet-body">
+        ${shown.length ? shown.map(([k, n]) => `
+          <label class="obs-check">
+            <input type="checkbox" data-g="${id}" value="${esc(k)}"${selected.has(k) ? ' checked' : ''}${n ? '' : ' disabled'}>
+            <span class="lbl">${esc(k)}</span><span class="n">${nInt(n)}</span>
+          </label>`).join('') : '<span class="obs-note" style="padding:4px 4px">nothing loaded</span>'}
+        ${entries.length > limit ? `<button type="button" class="obs-more" data-act="facet-more" data-g="${id}">${L.more[id] ? 'Show fewer' : 'Show ' + (entries.length - limit) + ' more'}</button>` : ''}
+      </div>
+    </div>`;
+  }
+
+  function paintFacets() {
+    const host = document.getElementById('obs-facets');
+    if (!host) return;
+    if (L.loading && !L.rows.length) {
+      host.innerHTML = ['Status', 'Provider', 'Combo', 'Model'].map((t) => `
+        <div class="obs-facet" data-open="true">
+          <div class="obs-facet-h"><span>${t}</span><span class="n"><span class="ui-skel" style="width:18px;display:inline-block"></span></span></div>
+          <div class="obs-facet-body">${[0, 1, 2, 3].map(() => '<span class="ui-skel" style="height:10px;margin:3px 0"></span>').join('')}</div>
+        </div>`).join('');
+      return;
+    }
+    const c = facetCounts();
+    const n = activeCount();
+    host.innerHTML =
+      (n ? `<button type="button" class="ui-btn ghost obs-clear" data-act="clear">Clear ${n} filter${n > 1 ? 's' : ''}</button>` : '') +
+      facetGroup('status', 'Status', byCount(c.status), L.f.status, 4) +
+      facetGroup('provider', 'Provider', byCount(c.provider), L.f.provider, 7) +
+      facetGroup('combo', 'Combo', byCount(c.combo), L.f.combo, 6) +
+      facetGroup('model', 'Model', byCount(c.model), L.f.model, 7);
+  }
+
+  function paintToolbar() {
+    const count = document.getElementById('obs-count');
+    if (count) {
+      count.textContent = L.loading && !L.rows.length
+        ? 'loading…'
+        : nInt(L.view.length) + ' of ' + nInt(L.rows.length);
+    }
+    const live = document.getElementById('obs-live');
+    if (live) live.setAttribute('aria-pressed', String(!!L.live));
+    document.querySelectorAll('#obs-root [data-win]').forEach((b) => {
+      b.setAttribute('aria-pressed', String(b.dataset.win === L.f.window));
+    });
+    const fb = document.querySelector('#obs-root .obs-filters-btn');
+    if (fb) {
+      const n = activeCount();
+      fb.innerHTML = 'Filters' + (n ? ' (' + n + ')' : '');
+      fb.setAttribute('aria-pressed', String(!!L.facetsOpen));
+    }
+  }
+
+  const SKEL_ROW = `<div class="obs-skel-row">
+    <span class="ui-skel" style="width:48px"></span>
+    <span class="ui-skel" style="width:30px"></span>
+    <span class="ui-skel"></span>
+    <span class="ui-skel" style="width:40px"></span>
+  </div>`;
+
+  function paintList() {
+    const host = document.getElementById('obs-rows');
+    const foot = document.getElementById('obs-foot');
+    if (!host) return;
+    const prevTop = host.scrollTop;
+
+    if (L.error) {
+      host.innerHTML = `<div class="obs-state">
+        <div class="ui-error" style="width:100%">Could not load requests — ${esc(L.error)}</div>
+        <button type="button" class="ui-btn" data-act="reload"><span class="material-symbols-outlined">refresh</span>Retry</button>
+      </div>`;
+      if (foot) foot.innerHTML = '<span>source unavailable</span>';
+      return;
+    }
+    if (L.loading && !L.rows.length) {
+      host.innerHTML = new Array(14).fill(SKEL_ROW).join('');
+      if (foot) foot.innerHTML = '<span>reading the request log…</span>';
+      return;
+    }
+    if (!L.rows.length) {
+      host.innerHTML = `<div class="ui-empty">
+        <span class="material-symbols-outlined">inbox</span>
+        <div>No traffic recorded yet — send a request through the gateway.</div>
+        <button type="button" class="ui-btn ghost" data-act="reload">Refresh</button>
+      </div>`;
+      if (foot) foot.innerHTML = '<span>the ring is empty and no history file matched</span>';
+      return;
+    }
+    if (!L.view.length) {
+      host.innerHTML = `<div class="ui-empty">
+        <span class="material-symbols-outlined">filter_alt_off</span>
+        <div>No request matches these filters.</div>
+        <button type="button" class="ui-btn ghost" data-act="clear">Clear filters</button>
+      </div>`;
+      if (foot) foot.innerHTML = `<span>${nInt(L.rows.length)} loaded, none match</span>`;
+      return;
+    }
+
+    const rows = L.view.slice(0, LOG_LIMIT);
+    host.innerHTML = rows.map((r, i) => {
+      const st = N(r.status);
+      const toks = N(r.prompt_tokens) + N(r.completion_tokens);
+      const model = modelOf(r).split('/').pop();
+      const isSel = keyOf(r) === L.sel;
+      return `<button type="button" class="obs-row" data-i="${i}" aria-current="${isSel}" tabindex="${isSel || (i === 0 && !L.sel) ? '0' : '-1'}">
+        <span class="t">${clockOf(r.ts_ms)}</span>
+        <span><span class="ui-chip ${chipCls(st)}">${st}</span></span>
+        <span class="m" title="${esc(providerOf(r) + ' · ' + modelOf(r))}"><small>${esc(providerOf(r))}</small><b>${esc(model)}</b></span>
+        <span class="r">${Math.round(N(r.latency_ms))}<span class="u">ms</span></span>
+        <span class="r c-tok">${toks ? nCompact(toks) : '<span class="u">—</span>'}</span>
+        <span class="c c-combo" title="${esc(comboOf(r))}">${esc(r.combo || '—')}</span>
+      </button>`;
+    }).join('');
+    host.scrollTop = prevTop;
+
+    if (foot) {
+      const hidden = L.view.length - rows.length;
+      foot.innerHTML = `<span>${nInt(rows.length)} of ${nInt(L.view.length)} shown</span>
+        <span>· ${nInt(L.rows.length)} loaded from the ${SRC_LABEL[L.source] || 'log'}</span>
+        <span class="sp">${hidden ? 'narrow the filters to reach ' + nInt(hidden) + ' older rows' : 'updated ' + clockOf(L.loadedAt) + ' UTC'}</span>`;
+    }
+  }
+
+  function paintDetail() {
+    const host = document.getElementById('obs-detail');
+    const split = document.getElementById('obs-split');
+    if (!host) return;
+    const r = L.sel ? L.view.find((x) => keyOf(x) === L.sel) : null;
+    if (split) {
+      split.classList.toggle('has-detail', !!r);
+      split.classList.toggle('facets-open', !!L.facetsOpen);
+    }
+    if (L.loading && !L.rows.length) {
+      host.innerHTML = `<div class="obs-detail-head"><span class="ui-skel" style="width:120px"></span></div>
+        <div class="obs-detail-body">
+          ${[0, 1, 2, 3].map(() => '<span class="ui-skel" style="height:11px"></span>').join('')}
+          <span class="ui-skel" style="height:64px"></span>
+        </div>`;
+      return;
+    }
+    if (!r) {
+      host.innerHTML = `<div class="obs-detail-head"><span class="when">Request detail</span></div>
+        <div class="ui-empty" style="flex:1">
+          <span class="material-symbols-outlined">touch_app</span>
+          <div>Select a request to inspect it.</div>
+        </div>`;
+      return;
+    }
+
+    const st = N(r.status);
+    const lat = N(r.latency_ms);
+    const stats = latStats(L.view);
+    const max = Math.max(stats.max, lat, 1);
+    const rank = stats.n > 1
+      ? Math.round((stats.sorted.filter((v) => v <= lat).length / stats.n) * 100)
+      : 50;
+    const ratio = stats.p50 ? lat / stats.p50 : 0;
+    const tps = lat > 0 && N(r.completion_tokens) ? Math.round(N(r.completion_tokens) / (lat / 1000)) : 0;
+    const pos = (v) => Math.max(0, Math.min(100, (N(v) / max) * 100)).toFixed(1) + '%';
+
+    const req = { ts: stampOf(r.ts_ms), model: r.model };
+    if (r.combo) req.combo = r.combo;
+    if (r.endpoint) req.endpoint = r.endpoint;
+    req.stream = !!r.stream;
+    if (r.requester) req.requester = r.requester;
+    if (r.client_ip) req.client_ip = r.client_ip;
+    if (r.reasoning_effort) req.reasoning_effort = r.reasoning_effort;
+
+    const res = { status: st, latency_ms: lat };
+    if (r.provider) res.provider = r.provider;
+    if (r.routed_model) res.routed_model = r.routed_model;
+    if (r.account) res.account = r.account;
+    res.usage = { prompt_tokens: N(r.prompt_tokens), completion_tokens: N(r.completion_tokens) };
+    if (N(r.tokens_saved)) res.tokens_saved = N(r.tokens_saved);
+    if (r.compressed) res.compressed = true;
+
+    host.innerHTML = `
+      <div class="obs-detail-head">
+        <span class="ui-chip ${chipCls(st)}">${st} ${esc(STATUS_TEXT[st] || '')}</span>
+        <span class="when">${clockOf(r.ts_ms)} · ${agoOf(r.ts_ms)}</span>
+        <button type="button" class="ui-iconbtn" data-act="close-detail" aria-label="Close detail"><span class="material-symbols-outlined">close</span></button>
+      </div>
+      <div class="obs-detail-body">
+        <div class="obs-kv">
+          <span>Endpoint</span><b>${esc(r.endpoint || '—')}</b>
+          <span>Model asked</span><b>${esc(r.model || '—')}</b>
+          ${r.routed_model && r.routed_model !== r.model ? `<span>Served as</span><b>${esc(r.routed_model)}</b>` : ''}
+          <span>Provider</span><b>${esc(providerOf(r))}${r.account ? ' · ' + esc(r.account) : ''}</b>
+          <span>Combo</span><b>${esc(r.combo || '—')}</b>
+          <span>Requester</span><b>${esc(r.requester || '—')}</b>
+          <span>Client IP</span><b>${esc(r.client_ip || '—')}</b>
+          <span>Stream</span><b>${r.stream ? 'yes' : 'no'}</b>
+          <span>Compressed</span><b>${r.compressed ? 'yes · ' + nInt(r.tokens_saved) + ' tokens saved' : 'no'}</b>
+        </div>
+
+        <div class="obs-sec-h">Timing <span class="obs-note">across ${nInt(stats.n)} filtered requests</span></div>
+        <div class="obs-kv">
+          <span>Total latency</span><b>${nMs(lat)}</b>
+          <span>Against p50</span><b>${ratio ? ratio.toFixed(1) + '× (' + nMs(stats.p50) + ')' : '—'}</b>
+          <span>Completion rate</span><b>${tps ? nInt(tps) + ' tok/s' : '—'}</b>
+          <span>Rank</span><b>faster than ${rank}% of ${nInt(stats.n)}</b>
+        </div>
+        <div class="obs-rank" title="p50 ${nMs(stats.p50)} · p95 ${nMs(stats.p95)}">
+          <i style="left:${pos(stats.p50)}"></i><i style="left:${pos(stats.p95)}"></i><u style="left:${pos(lat)}"></u>
+        </div>
+        <div class="obs-tick"><span>0</span><span>p50 ${Math.round(stats.p50)} ms</span><span>p95 ${Math.round(stats.p95)} ms</span><span>${Math.round(max)} ms</span></div>
+
+        <div class="obs-json">
+          <div class="obs-sec-h">Request JSON
+            <button type="button" class="ui-iconbtn" data-act="copy" data-copy="obs-j-req" aria-label="Copy request"><span class="material-symbols-outlined">content_copy</span></button>
+          </div>
+          <pre id="obs-j-req">${esc(JSON.stringify(req, null, 2))}</pre>
+        </div>
+        <div class="obs-json">
+          <div class="obs-sec-h">Response JSON
+            <button type="button" class="ui-iconbtn" data-act="copy" data-copy="obs-j-res" aria-label="Copy response"><span class="material-symbols-outlined">content_copy</span></button>
+          </div>
+          <pre id="obs-j-res">${esc(JSON.stringify(res, null, 2))}</pre>
+        </div>
+        <div class="obs-note">The ring keeps no bodies — these blocks are the record's request and response halves, nothing inferred.</div>
+      </div>`;
+  }
+
+  function paintLogs() {
+    if (!document.getElementById('obs-root')) return;
+    L.view = L.rows.filter(rowMatches);
+    paintToolbar();
+    paintFacets();
+    paintList();
+    paintDetail();
+  }
+
+  async function loadLogs(quiet) {
+    const seq = ++L.seq;
+    if (!quiet) { L.loading = true; L.error = null; paintLogs(); }
+    try {
+      const res = await readLogs({ limit: 500, days: 1 });
+      if (seq !== L.seq) return;
+      const rows = (res.logs || []).slice().sort((a, b) => N(b.ts_ms) - N(a.ts_ms));
+      L.rows = rows;
+      L.source = res.source || 'ring';
+      L.loadedAt = Date.now();
+      L.error = null;
+      if (L.sel && !rows.some((x) => keyOf(x) === L.sel)) L.sel = null;
+    } catch (e) {
+      if (seq !== L.seq) return;
+      L.error = (e && e.message) || 'request failed';
+    } finally {
+      if (seq === L.seq) { L.loading = false; paintLogs(); }
+    }
+  }
+
+  function stopLive() {
+    L.live = false;
+    if (L.timer) { clearInterval(L.timer); L.timer = null; }
+  }
+
+  function tickLive() {
+    // setPage() swaps #page wholesale, so the page can vanish without telling a
+    // timer. Self-cancel instead of asking app.js for a leave hook.
+    const here = (typeof CURRENT_PAGE === 'string' ? CURRENT_PAGE : 'logs') === 'logs';
+    if (!here || !document.getElementById('obs-root')) { stopLive(); return; }
+    if (document.hidden || L.loading) return;
+    loadLogs(true);
+  }
+
+  function startLive() {
+    L.live = true;
+    if (L.timer) clearInterval(L.timer);
+    L.timer = setInterval(tickLive, 3000);
+  }
+
+  function onLogsClick(ev) {
+    const t = ev.target.closest('[data-act],[data-i],[data-win]');
+    if (!t) return;
+    if (t.dataset.win) {
+      L.f.window = t.dataset.win;
+      paintLogs();
+      return;
+    }
+    if (t.dataset.i !== undefined && t.classList.contains('obs-row')) {
+      const r = L.view[Number(t.dataset.i)];
+      if (r) { L.sel = keyOf(r); paintLogs(); }
+      return;
+    }
+    switch (t.dataset.act) {
+      case 'live': L.live ? stopLive() : startLive(); paintToolbar(); break;
+      case 'reload': loadLogs(false); break;
+      case 'clear':
+        L.f.q = ''; L.f.status.clear(); L.f.provider.clear(); L.f.combo.clear(); L.f.model.clear();
+        const q = document.getElementById('obs-q'); if (q) q.value = '';
+        paintLogs(); break;
+      case 'facet-toggle': L.open[t.dataset.g] = L.open[t.dataset.g] === false; paintFacets(); break;
+      case 'facet-more': L.more[t.dataset.g] = !L.more[t.dataset.g]; paintFacets(); break;
+      case 'toggle-facets': L.facetsOpen = !L.facetsOpen; paintDetail(); break;
+      case 'close-detail': L.sel = null; paintLogs(); break;
+      case 'copy': { const src = document.getElementById(t.dataset.copy); if (src) copyText(src.textContent); break; }
+      default: break;
+    }
+  }
+
+  function onLogsChange(ev) {
+    const el = ev.target;
+    if (!el || el.tagName !== 'INPUT') return;
+    if (el.id === 'obs-q') { L.f.q = el.value.trim().toLowerCase(); paintLogs(); return; }
+    const g = el.dataset.g;
+    if (!g || !L.f[g]) return;
+    if (el.checked) L.f[g].add(el.value); else L.f[g].delete(el.value);
+    paintLogs();
+  }
+
+  function onLogsKey(ev) {
+    if (!ev.target.classList || !ev.target.classList.contains('obs-row')) return;
+    const i = Number(ev.target.dataset.i);
+    if (!Number.isFinite(i)) return;
+    let next = null;
+    if (ev.key === 'ArrowDown') next = Math.min(L.view.length - 1, i + 1);
+    else if (ev.key === 'ArrowUp') next = Math.max(0, i - 1);
+    else if (ev.key === 'Home') next = 0;
+    else if (ev.key === 'End') next = Math.min(L.view.length - 1, LOG_LIMIT - 1);
+    else return;
+    ev.preventDefault();
+    const r = L.view[next];
+    if (!r) return;
+    L.sel = keyOf(r);
+    paintLogs();
+    const el = document.querySelector(`#obs-rows [data-i="${next}"]`);
+    if (el) { el.focus(); el.scrollIntoView({ block: 'nearest' }); }
+  }
+
+  function wireLogs() {
+    const page = document.getElementById('obs-page');
+    if (!page || page.dataset.wired === '1') return;
+    page.dataset.wired = '1';
+    page.addEventListener('click', onLogsClick);
+    page.addEventListener('change', onLogsChange);
+    page.addEventListener('input', onLogsChange);
+    page.addEventListener('keydown', onLogsKey);
+  }
+
+  PAGES.logs = {
+    title: 'Traffic inspector',
+    body() {
+      ensureStyle();
+      return `<div class="ui-page obs" id="obs-page">
+        <div class="ui-phead obs-phead">
+          <div class="ui-phead-main">
+            <h1>Traffic inspector</h1>
+            <div class="ui-phead-sub">Every request the gateway recorded. Facets on the left, the record on the right.</div>
+          </div>
+          <div class="ui-phead-actions">
+            <button type="button" class="ui-btn ghost" data-act="reload"><span class="material-symbols-outlined">refresh</span>Refresh</button>
+          </div>
+        </div>
+        <div class="ui-card obs-card" id="obs-root">
+          <div class="ui-toolbar">
+            <label class="ui-search">
+              <span class="material-symbols-outlined">search</span>
+              <input id="obs-q" type="search" placeholder="Model, provider, combo, endpoint…" value="${esc(L.f.q)}" autocomplete="off" spellcheck="false" aria-label="Search requests">
+            </label>
+            <div class="ui-seg" role="group" aria-label="Time range">
+              ${WINDOWS.map(([w, label]) => `<button type="button" data-win="${w}" aria-pressed="${L.f.window === w}">${label}</button>`).join('')}
+            </div>
+            <button type="button" class="ui-btn ghost obs-filters-btn" data-act="toggle-facets" aria-pressed="false">Filters</button>
+            <span class="ui-spacer"></span>
+            <span class="obs-count ui-small ui-muted ui-num" id="obs-count">…</span>
+            <button type="button" class="ui-btn live" id="obs-live" data-act="live" aria-pressed="${L.live}">
+              <span class="obs-live-dot"></span>Live tail
+            </button>
+          </div>
+          <div class="ui-split obs-split" id="obs-split">
+            <aside class="obs-facets" id="obs-facets" aria-label="Filters"></aside>
+            <section class="obs-list" aria-label="Requests">
+              <div class="obs-head">
+                <span>Time</span><span>Status</span><span>Provider / model</span>
+                <span class="r">Latency</span><span class="r h-tok">Tokens</span><span class="h-combo">Combo</span>
+              </div>
+              <div class="obs-rows" id="obs-rows" role="group" aria-label="Request log"></div>
+              <div class="obs-foot" id="obs-foot"></div>
+            </section>
+            <aside class="obs-detail" id="obs-detail" aria-label="Request detail"></aside>
+          </div>
+        </div>
+      </div>`;
+    },
+    async after() {
+      ensureStyle();
+      stopLive();
+      L.seq += 1;                 // orphan any in-flight load from a previous visit
+      L.loading = !L.rows.length;
+      L.error = null;
+      wireLogs();
+      paintLogs();
+      await loadLogs(!L.rows.length);
+    },
+  };
+
+  /* ══════════════════════════════ USAGE ═════════════════════════════════ */
+
+  const SERIES = [
+    { key: 'requests', label: 'Requests', cls: 's-req', sw: 'req', axis: 'l' },
+    { key: 'totalTokens', label: 'Tokens', cls: 's-tok', sw: 'tok', axis: 'r' },
+    { key: 'errs', label: 'Errors', cls: 's-err', sw: 'err', axis: 'l' },
+  ];
+
+  const U = {
+    data: null, provs: null, stats: null, rows: [],
+    days: [], loading: true, error: null, seq: 0,
+    range: 'all', on: { requests: true, totalTokens: true, errs: true },
+    wired: false, resizeT: null,
+  };
+
+  const rangeCutoff = () => (U.range === 'all' ? 0 : Date.now() - N(U.range) * 864e5);
+
+  function inRange(ms) { const c = rangeCutoff(); return !c || N(ms) >= c; }
+
+  function rangeDays() {
+    const all = (U.data && U.data.dailyTrend) || [];
+    const cut = rangeCutoff();
+    return all.filter((d) => {
+      if (!cut) return true;
+      const t = Date.parse(d.date + 'T23:59:59Z');
+      return Number.isFinite(t) ? t >= cut : true;
+    });
+  }
+
+  /* per-day error count and p50 from the request sample, keyed by day */
+  function perDayFromSample(days) {
+    const byDay = new Map();
+    for (const r of U.rows) {
+      if (!inRange(r.ts_ms)) continue;
+      const k = dayOf(r.ts_ms);
+      if (!byDay.has(k)) byDay.set(k, []);
+      byDay.get(k).push(r);
+    }
+    return days.map((d) => {
+      const list = byDay.get(d.date) || [];
+      const lats = list.map((r) => N(r.latency_ms)).sort((a, b) => a - b);
+      return {
+        errs: list.filter((r) => N(r.status) >= 400).length,
+        p50: pctl(lats, 50),
+        p95: pctl(lats, 95),
+        n: list.length,
+      };
+    });
+  }
+
+  function sparkSvg(values, opts) {
+    const o = opts || {};
+    const w = 100, h = 26, pad = 2;
+    const vals = (values || []).map(N);
+    const max = Math.max.apply(null, vals.concat([0]));
+    const min = Math.min.apply(null, vals.concat([0]));
+    const flat = vals.length < 2 || max === min;
+    if (flat) {
+      return `<svg class="ua-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+        <line class="sp-flat" x1="0" y1="${(h / 2).toFixed(1)}" x2="${w}" y2="${(h / 2).toFixed(1)}"></line></svg>`;
+    }
+    const x = (i) => (i / (vals.length - 1)) * w;
+    const y = (v) => h - pad - ((v - min) / (max - min)) * (h - pad * 2);
+    const pts = vals.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`);
+    const area = `M0,${h} L${pts.join(' L')} L${w},${h} Z`;
+    return `<svg class="ua-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+      <path class="sp-area" d="${area}"></path>
+      <polyline class="sp-line" points="${pts.join(' ')}"></polyline></svg>`;
+  }
+
+  function kpiCard(label, value, sub, values, isErr) {
+    return `<div class="ui-card ua-kpi${isErr ? ' is-err' : ''}">
+      <div class="ua-kpi-lbl">${esc(label)}</div>
+      <div class="ua-kpi-val">${value}</div>
+      <div class="ua-kpi-sub" title="${esc(sub)}">${esc(sub)}</div>
+      ${sparkSvg(values)}
+    </div>`;
+  }
+
+  function chartGeom() {
+    const wrap = document.querySelector('#ua-page .ua-chart-wrap');
+    const W = Math.max(320, Math.round((wrap && wrap.clientWidth) || 720) - 8);
+    return { W, H: 232, padL: 46, padR: 54, padT: 14, padB: 30 };
+  }
+
+  function chartSvg(days, perDay) {
+    const g = chartGeom();
+    const { W, H, padL, padR, padT, padB } = g;
+    const iw = W - padL - padR, ih = H - padT - padB;
+    const pts = days.map((d, i) => ({
+      date: d.date,
+      requests: N(d.requests),
+      totalTokens: N(d.totalTokens),
+      errs: perDay[i] ? perDay[i].errs : 0,
+      p50: perDay[i] ? perDay[i].p50 : 0,
+    }));
+    const on = SERIES.filter((s) => U.on[s.key]);
+    const leftMax = niceMax(Math.max(1, ...pts.map((p) => Math.max(
+      U.on.requests ? p.requests : 0, U.on.errs ? p.errs : 0))));
+    const rightMax = niceMax(Math.max(1, ...pts.map((p) => (U.on.totalTokens ? p.totalTokens : 0))));
+    const x = (i) => padL + (pts.length <= 1 ? iw / 2 : (i * iw) / (pts.length - 1));
+    const yl = (v) => padT + ih - (N(v) / leftMax) * ih;
+    const yr = (v) => padT + ih - (N(v) / rightMax) * ih;
+    const yOf = (s, v) => (s.axis === 'r' ? yr(v) : yl(v));
+
+    const ticks = [0, 0.25, 0.5, 0.75, 1];
+    const grid = ticks.map((f) => {
+      const y = padT + ih - f * ih;
+      return `<line class="gl" x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}"></line>
+        <text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end">${nCompact(leftMax * f)}</text>
+        <text x="${W - padR + 6}" y="${(y + 3).toFixed(1)}">${nCompact(rightMax * f)}</text>`;
+    }).join('');
+
+    const pathFor = (s) => pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${yOf(s, p[s.key]).toFixed(1)}`).join(' ');
+    const areas = on.filter((s) => s.key === 'requests').map((s) => {
+      if (!pts.length) return '';
+      const base = padT + ih;
+      return `<path class="area" d="M${x(0).toFixed(1)},${base} ${pathFor(s).replace(/^M/, 'L')} L${x(pts.length - 1).toFixed(1)},${base} Z"></path>`;
+    }).join('');
+
+    const lines = on.map((s) => `<path class="${s.cls}" d="${pathFor(s)}"></path>`).join('');
+    const dots = on.map((s) => pts.map((p, i) =>
+      `<circle class="dot" data-s="${s.key}" data-i="${i}" cx="${x(i).toFixed(1)}" cy="${yOf(s, p[s.key]).toFixed(1)}" r="3" fill="${s.sw === 'req' ? 'var(--color-primary)' : s.sw === 'tok' ? 'var(--color-text-muted)' : 'var(--ui-err)'}" visibility="hidden"></circle>`).join('')).join('');
+
+    const xLabs = (() => {
+      if (!pts.length) return '';
+      const idx = pts.length <= 2 ? pts.map((_, i) => i) : [0, Math.floor((pts.length - 1) / 2), pts.length - 1];
+      return idx.map((i) => `<text x="${x(i).toFixed(1)}" y="${H - 10}" text-anchor="${i === 0 ? 'start' : i === pts.length - 1 ? 'end' : 'middle'}">${esc(pts[i].date.slice(5))}</text>`).join('');
+    })();
+
+    const label = pts.length
+      ? `Line chart, ${pts[0].date} to ${pts[pts.length - 1].date}: ${on.map((s) => s.label.toLowerCase()).join(', ')}`
+      : 'Line chart, no data';
+
+    return `<svg class="ua-chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(label)}">
+      <text x="${padL}" y="${padT - 3}" text-anchor="start">requests</text>
+      <text x="${W - padR}" y="${padT - 3}" text-anchor="end">tokens</text>
+      ${grid}${areas}${lines}${dots}
+      <line class="cross" x1="0" y1="${padT}" x2="0" y2="${padT + ih}" visibility="hidden"></line>
+      ${xLabs}
+      <rect class="hit" x="${padL}" y="${padT}" width="${iw}" height="${ih}"></rect>
+    </svg>`;
+  }
+
+  function chartCard() {
+    return `<div class="ui-card">
+      <div class="ui-card-head ua-card-head">
+        <h2>Throughput</h2>
+        <span class="ui-chip" id="ua-range-chip">${U.range === 'all' ? 'all days' : U.range + ' days'}</span>
+        <div class="ua-legend" role="group" aria-label="Series">
+          ${SERIES.map((s) => `<button type="button" data-act="series" data-k="${s.key}" aria-pressed="${!!U.on[s.key]}">
+            <i class="${s.sw}"></i>${esc(s.label)}${s.axis === 'r' ? ' (right)' : ''}
+          </button>`).join('')}
+        </div>
+      </div>
+      <div class="ua-chart-wrap" id="ua-chart-wrap">
+        ${chartSvg(U.days, U.perDay)}
+        <div class="ua-readout" id="ua-readout"></div>
+      </div>
+      <div class="ui-card-foot ua-foot">
+        <span id="ua-chart-note">${U.days.length} day${U.days.length === 1 ? '' : 's'} with traffic · daily buckets from <span class="ui-mono">/v1/usage/analytics</span></span>
+      </div>
+    </div>`;
+  }
+
+  function wireChart() {
+    const wrap = document.getElementById('ua-chart-wrap');
+    if (!wrap) return;
+    const svg = wrap.querySelector('svg.ua-chart');
+    const readout = document.getElementById('ua-readout');
+    if (!svg || !readout) return;
+    const g = chartGeom();
+    const iw = g.W - g.padL - g.padR;
+    const n = U.days.length;
+    const cross = svg.querySelector('.cross');
+    const dots = [...svg.querySelectorAll('.dot')];
+
+    function place(i) {
+      if (!n) return;
+      const px = g.padL + (n <= 1 ? iw / 2 : (i * iw) / (n - 1));
+      cross.setAttribute('x1', px.toFixed(1));
+      cross.setAttribute('x2', px.toFixed(1));
+      cross.setAttribute('visibility', 'visible');
+      dots.forEach((d) => d.setAttribute('visibility', Number(d.dataset.i) === i ? 'visible' : 'hidden'));
+      const day = U.days[i];
+      const pd = U.perDay[i] || { errs: 0, p50: 0 };
+      const rows = SERIES.filter((s) => U.on[s.key]).map((s) => {
+        const v = s.key === 'errs' ? pd.errs : N(day[s.key]);
+        return `<div class="row"><i class="${s.sw}"></i><span>${esc(s.label)}</span><span class="v">${nCompact(v)}</span></div>`;
+      }).join('');
+      readout.innerHTML = `<b>${esc(day.date)}</b>${rows}<div class="row" style="margin-top:2px"><span class="ui-muted">p50</span><span class="v">${pd.p50 ? pd.p50 + ' ms' : '—'}</span></div>`;
+      readout.classList.add('on');
+      const left = px > g.W * 0.55;
+      readout.style.left = left ? '8px' : 'auto';
+      readout.style.right = left ? 'auto' : '8px';
+    }
+    function hide() {
+      readout.classList.remove('on');
+      cross.setAttribute('visibility', 'hidden');
+      dots.forEach((d) => d.setAttribute('visibility', 'hidden'));
+    }
+    svg.addEventListener('pointermove', (ev) => {
+      const pt = svg.createSVGPoint();
+      pt.x = ev.clientX; pt.y = ev.clientY;
+      const ctm = svg.getScreenCTM();
+      if (!ctm) return;
+      const loc = pt.matrixTransform(ctm.inverse());
+      const raw = n <= 1 ? 0 : ((loc.x - g.padL) / iw) * (n - 1);
+      place(Math.max(0, Math.min(n - 1, Math.round(raw))));
+    });
+    svg.addEventListener('pointerleave', hide);
+  }
+
+  function paintChart() {
+    const wrap = document.getElementById('ua-chart-wrap');
+    if (!wrap || !U.data) return;
+    wrap.innerHTML = chartSvg(U.days, U.perDay) + '<div class="ua-readout" id="ua-readout"></div>';
+    const chip = document.getElementById('ua-range-chip');
+    if (chip) chip.textContent = U.range === 'all' ? 'all days' : U.range + ' days';
+    const note = document.getElementById('ua-chart-note');
+    if (note) note.innerHTML = `${U.days.length} day${U.days.length === 1 ? '' : 's'} with traffic · daily buckets from <span class="ui-mono">/v1/usage/analytics</span> · errors and p50 from the ${U.rows.length ? nInt(U.rows.length) + '-row' : 'empty'} request sample`;
+    wireChart();
+  }
+
+  function providerTable() {
+    const provs = (U.provs && U.provs.providers) || null;
+    const rows = (provs || ((U.data && U.data.byProvider) || []).map((p) => ({
+      provider: p.provider, requests: p.requests, errors: null,
+      success_rate: null, avg_latency_ms: p.avgLatencyMs,
+      prompt_tokens: p.promptTokens, completion_tokens: p.completionTokens,
+      cooldown_ms: 0, in_flight: 0, has_key: true, format: '—',
+    }))).slice().sort((a, b) => N(b.requests) - N(a.requests));
+    if (!rows.length) {
+      return `<div class="ui-empty"><span class="material-symbols-outlined">dns</span><div>No provider has served a request in this window.</div></div>`;
+    }
+    const max = Math.max(1, ...rows.map((r) => N(r.requests)));
+    const sampled = U.provs && N(U.provs.sampled);
+    return `<div class="ua-tbl-wrap"><table class="ui-tbl">
+      <thead><tr>
+        <th>Provider</th><th class="num">Requests</th><th class="num">Errors</th>
+        <th class="num">Avg latency</th><th class="num">Tokens</th><th>Circuit</th>
+      </tr></thead>
+      <tbody>${rows.map((r) => {
+        const reqs = N(r.requests);
+        const errs = r.errors === null || r.errors === undefined ? null : N(r.errors);
+        const pctW = Math.max(2, Math.round((reqs / max) * 100));
+        const cool = N(r.cooldown_ms);
+        const chip = cool > 0
+          ? `<span class="ui-chip warn"><span class="ui-dot"></span>cooling ${Math.round(cool / 1000)}s</span>`
+          : !r.has_key
+            ? `<span class="ui-chip">no key</span>`
+            : `<span class="ui-chip ok"><span class="ui-dot"></span>ready</span>`;
+        return `<tr>
+          <td><b>${esc(r.provider)}</b> ${r.format && r.format !== 'unknown' ? `<span class="ui-muted ui-small">${esc(r.format)}</span>` : ''}</td>
+          <td class="num"><div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
+            <span class="ua-bar" style="width:56px"><i style="width:${pctW}%"></i></span>${nInt(reqs)}
+          </div></td>
+          <td class="num">${errs === null ? '—' : errs ? `<span class="ui-chip err">${nInt(errs)}</span>` : '<span class="ui-muted">0</span>'}</td>
+          <td class="num">${nMs(r.avg_latency_ms)}</td>
+          <td class="num">${nCompact(N(r.prompt_tokens) + N(r.completion_tokens))}</td>
+          <td>${chip}${N(r.in_flight) ? ` <span class="ui-muted ui-small">${N(r.in_flight)} in flight</span>` : ''}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>
+    ${sampled ? `<div class="ui-card-foot">${nInt(sampled)} sampled requests · sorted by request count</div>` : ''}`;
+  }
+
+  function usageSkeleton() {
+    return `<div class="ua-kpis">${new Array(6).fill(0).map(() => `
+      <div class="ui-card ua-kpi">
+        <span class="ui-skel" style="width:52px;height:8px"></span>
+        <span class="ui-skel" style="width:72px;height:20px;margin-top:6px"></span>
+        <span class="ui-skel" style="width:90%;height:8px"></span>
+        <span class="ui-skel" style="height:26px;margin-top:10px"></span>
+      </div>`).join('')}</div>
+      <div class="ui-card"><div class="ui-card-head"><h2>Throughput</h2></div>
+        <div class="ui-card-body"><span class="ui-skel" style="height:200px"></span></div></div>
+      <div class="ui-card"><div class="ui-card-head"><h2>By provider</h2></div>
+        <div class="ui-card-body">${new Array(5).fill('<span class="ui-skel" style="height:14px;margin:8px 0"></span>').join('')}</div></div>`;
+  }
+
+  function paintUsage() {
+    const host = document.getElementById('ua-body');
+    if (!host) return;
+    const sub = document.getElementById('ua-sub');
+
+    if (U.loading && !U.data) {
+      host.innerHTML = usageSkeleton();
+      if (sub) sub.textContent = 'reading the analytics aggregate…';
+      return;
+    }
+    if (U.error) {
+      host.innerHTML = `<div class="ui-card"><div class="ui-card-body">
+        <div class="ui-error">Could not load analytics — ${esc(U.error)}</div>
+        <div style="margin-top:12px"><button type="button" class="ui-btn" data-act="reload"><span class="material-symbols-outlined">refresh</span>Retry</button></div>
+      </div></div>`;
+      if (sub) sub.textContent = 'analytics unavailable';
+      return;
+    }
+
+    const A = U.data;
+    const s = A.summary || {};
+    U.days = rangeDays();
+    U.perDay = perDayFromSample(U.days);
+
+    const sum = (k) => U.days.reduce((acc, d) => acc + N(d[k]), 0);
+    const reqs = sum('requests');
+    const toks = sum('totalTokens');
+    const cost = sum('cost');
+    const sample = U.rows.filter((r) => inRange(r.ts_ms));
+    const errs = sample.filter((r) => N(r.status) >= 400).length;
+    const errRate = sample.length ? (errs / sample.length) * 100 : 0;
+    const st = latStats(sample);
+    const peak = U.days.reduce((mx, d) => (N(d.requests) > N(mx.requests) ? d : mx), { requests: 0, date: '—' });
+
+    if (sub) {
+      const first = s.firstRequest ? s.firstRequest.slice(0, 10) : '—';
+      sub.textContent = `${nInt(s.totalRequests)} requests in the ring since ${first} · ${nInt(s.totalTokens)} tokens · ${nInt(s.uniqueModels)} models · ${nInt(s.uniqueAccounts)} providers`;
+    }
+
+    const spark = (k) => U.days.map((d) => N(d[k]));
+
+    host.innerHTML = `
+      <div class="ua-kpis">
+        ${kpiCard('Requests', nInt(reqs), 'peak ' + nInt(peak.requests) + ' on ' + peak.date, spark('requests'))}
+        ${kpiCard('Tokens', nCompact(toks), nCompact(sum('promptTokens')) + ' in · ' + nCompact(sum('completionTokens')) + ' out', spark('totalTokens'))}
+        ${kpiCard('Cost', cost > 0 ? '$' + cost.toFixed(2) : '<span class="ui-muted">—</span>', cost > 0 ? 'sum of the daily buckets' : 'no price table in this gateway', spark('cost'))}
+        ${kpiCard('Error rate', sample.length ? errRate.toFixed(1) + '%' : '—', sample.length ? nInt(errs) + ' of ' + nInt(sample.length) + ' sampled' : 'no sample', U.perDay.map((d) => d.errs), true)}
+        ${kpiCard('Latency p50', st.n ? Math.round(st.p50) + ' ms' : '—', st.n ? 'over ' + nInt(st.n) + ' sampled requests' : 'no sample', U.perDay.map((d) => d.p50))}
+        ${kpiCard('Latency p95', st.n ? Math.round(st.p95) + ' ms' : '—', st.n ? 'worst ' + nMs(st.max) : 'no sample', U.perDay.map((d) => d.p95))}
+      </div>
+      <div id="ua-chart-card">${chartCard()}</div>
+      <div class="ui-card">
+        <div class="ui-card-head">
+          <h2>By provider</h2>
+          <span class="ui-chip">${nInt((U.provs ? U.provs.providers || [] : A.byProvider || []).length)} providers</span>
+        </div>
+        ${providerTable()}
+      </div>
+      <div class="ui-card"><div class="ui-card-foot ua-foot">
+        <span>gateway since boot: ${U.stats ? nInt(U.stats.requests) + ' requests · ' + nInt(U.stats.failures) + ' failures · ' + nInt(U.stats.providers_with_keys) + ' providers · ' + nInt(U.stats.models) + ' models' : 'runtime stats unavailable'}</span>
+        <span class="ui-muted">ring keeps the last 1000 requests; the daily series spans ${U.days.length} day${U.days.length === 1 ? '' : 's'}</span>
+      </div></div>`;
+    paintChart();
+  }
+
+  async function loadUsage(quiet) {
+    const seq = ++U.seq;
+    if (!quiet) { U.loading = true; U.error = null; paintUsage(); }
+    try {
+      const [A, P, S, rows] = await Promise.all([
+        api('/v1/usage/analytics'),
+        api('/v1/stats/providers').catch(() => null),
+        api('/v1/stats').catch(() => null),
+        readLogs({ limit: 1000, days: 14 }).catch(() => null),
+      ]);
+      if (seq !== U.seq) return;
+      U.data = A;
+      U.provs = P;
+      U.stats = S;
+      U.rows = (rows && rows.logs) || [];
+      U.error = null;
+    } catch (e) {
+      if (seq !== U.seq) return;
+      U.error = (e && e.message) || 'request failed';
+    } finally {
+      if (seq === U.seq) { U.loading = false; paintUsage(); }
+    }
+  }
+
+  function onUsageClick(ev) {
+    const t = ev.target.closest('[data-act],[data-k],[data-range]');
+    if (!t) return;
+    if (t.dataset.range) {
+      U.range = t.dataset.range === 'all' ? 'all' : N(t.dataset.range);
+      document.querySelectorAll('#ua-page [data-range]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.range === String(U.range)));
+      });
+      paintUsage();
+      return;
+    }
+    switch (t.dataset.act) {
+      case 'series': {
+        const k = t.dataset.k;
+        const shown = SERIES.filter((s) => U.on[s.key]).length;
+        if (U.on[k] && shown === 1) return;      // never hide the last series
+        U.on[k] = !U.on[k];
+        t.setAttribute('aria-pressed', String(U.on[k]));
+        paintChart();
+        break;
+      }
+      case 'reload': loadUsage(false); break;
+      default: break;
+    }
+  }
+
+  function wireUsage() {
+    const page = document.getElementById('ua-page');
+    if (!page || page.dataset.wired === '1') return;
+    page.dataset.wired = '1';
+    page.addEventListener('click', onUsageClick);
+  }
+
+  if (!U.resized) {
+    U.resized = true;
+    window.addEventListener('resize', () => {
+      if (U.resizeT) clearTimeout(U.resizeT);
+      U.resizeT = setTimeout(() => { if (document.getElementById('ua-chart-wrap')) paintChart(); }, 150);
+    });
+  }
+
+  PAGES.usage = {
+    title: 'Usage',
+    body() {
+      ensureStyle();
+      return `<div class="ui-page obs" id="ua-page">
+        <div class="ui-phead obs-phead">
+          <div class="ui-phead-main">
+            <h1>Usage analytics</h1>
+            <div class="ui-phead-sub" id="ua-sub">reading the analytics aggregate…</div>
+          </div>
+          <div class="ui-phead-actions">
+            <div class="ui-seg" role="group" aria-label="Window">
+              ${[['7', '7d'], ['14', '14d'], ['all', 'All']].map(([v, label]) =>
+                `<button type="button" data-range="${v}" aria-pressed="${String(U.range) === v}">${label}</button>`).join('')}
+            </div>
+            <button type="button" class="ui-btn ghost" data-act="reload"><span class="material-symbols-outlined">refresh</span>Refresh</button>
+          </div>
+        </div>
+        <div id="ua-body"></div>
+      </div>`;
+    },
+    async after() {
+      ensureStyle();
+      U.seq += 1;
+      U.loading = !U.data;
+      U.error = null;
+      wireUsage();
+      paintUsage();
+      await loadUsage(!U.data);
+    },
+  };
+})();
