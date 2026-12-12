@@ -16,7 +16,7 @@
 
   // ── page stylesheet (Lane 0 owns ui/ui.css; this is page-only) ──────────
   const CSS = `
-#pv-page { padding: 0 0 var(--sp-6); max-width: 1160px; }
+#pv-page { padding: 0 0 var(--sp-6); max-width: none; }
 #pv-toolbar { position: relative; overflow: visible; border-bottom: 0; flex-wrap: nowrap; }
 .pv-search { flex: 1 1 220px; max-width: 340px; min-width: 0; }
 .pv-fwrap { position: relative; display: inline-flex; }
@@ -652,8 +652,12 @@
       </section>
 
       <section class="ui-card pv-block">
-        <div class="pv-block-head"><h2>Connections</h2>
-          <div class="pv-block-acts"><span class="pv-chips">${chips.join('')}</span></div></div>
+        <div class="pv-block-head"><h2>Connections <span class="pv-sec-count num">${g.conns.length}</span></h2>
+          <div class="pv-block-acts">
+            <span class="pv-chips">${chips.join('')}</span>
+            <button class="ui-btn ghost" data-act="pv-open-batch">${icon('library_add')}Batch add</button>
+            <button class="ui-btn ghost" data-act="pv-open-proxies">${icon('lan')}Distribute proxies</button>
+          </div></div>
         <div class="pv-connfilter">
           <input class="ui-input pv-search" id="pv-dsearch" placeholder="Filter accounts…" spellcheck="false">
           <div class="pv-seg" id="pv-dseg">
@@ -663,6 +667,34 @@
             <button data-dfilter="off">Disabled</button>
           </div>
         </div>
+
+        <details class="disclose pv-util" id="pv-batch">
+          <summary><span class="material-symbols-outlined chev" style="font-size:16px">chevron_right</span>
+            Batch add accounts <span class="hint">one API key per line</span></summary>
+          <div class="body">
+            <textarea class="ui-input pv-ta" id="pv-batch-keys" rows="4" spellcheck="false"
+              placeholder="sk-aaa…&#10;sk-bbb…&#10;sk-ccc…"></textarea>
+            <div class="pv-util-row">
+              <input class="ui-input" id="pv-batch-prefix" value="acct" placeholder="name prefix" spellcheck="false">
+              <button class="ui-btn primary" data-act="pv-batch-add" data-provider="${esc(g.id)}">Add accounts</button>
+            </div>
+            <div class="ui-small ui-muted" id="pv-batch-out" role="status"></div>
+          </div>
+        </details>
+
+        <details class="disclose pv-util" id="pv-proxies">
+          <summary><span class="material-symbols-outlined chev" style="font-size:16px">chevron_right</span>
+            Distribute proxies <span class="hint">one URL per line, applied to every account</span></summary>
+          <div class="body">
+            <textarea class="ui-input pv-ta" id="pv-proxy-list" rows="3" spellcheck="false"
+              placeholder="socks5://host:1080&#10;http://user:pass@host:8080"></textarea>
+            <div class="pv-util-row">
+              <label class="pv-check"><input type="checkbox" id="pv-proxy-rotate" checked>Round-robin across accounts (otherwise the first proxy goes to all)</label>
+              <button class="ui-btn" data-act="pv-apply-proxies" data-provider="${esc(g.id)}">Apply</button>
+            </div>
+            <div class="ui-small ui-muted" id="pv-proxy-out" role="status"></div>
+          </div>
+        </details>
         <table class="ui-tbl">
           <thead><tr><th>Account</th><th class="pv-hide-sm">Key</th><th class="pv-col-status">Status</th>
           <th class="num pv-col-num pv-hide-sm">Priority</th><th class="num pv-col-num pv-hide-sm">Cooldown</th>
@@ -778,6 +810,74 @@
     return n;
   }
 
+  // ── provider-page utilities: batch add + proxy distribution ──────────────
+  // Both act on the connection list of the provider you are looking at. Batch
+  // add goes through the existing bulk import endpoint; proxy distribution is
+  // a round of PATCHes because the backend stores one proxy_url per connection
+  // (no server-side fan-out exists).
+  function detailGroup(root) {
+    const id = root.querySelector('[data-detail]')?.dataset.detail;
+    if (!id) return null;
+    return visibleGroups().groups.find((g) => g.id === id) || null;
+  }
+
+  async function batchAddAccounts(g, root) {
+    const out = root.querySelector('#pv-batch-out');
+    const keys = String((root.querySelector('#pv-batch-keys') || {}).value || '')
+      .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const prefix = String((root.querySelector('#pv-batch-prefix') || {}).value || 'acct').trim() || 'acct';
+    if (!g || !keys.length) { if (out) out.textContent = 'Paste at least one key.'; return; }
+    const btn = root.querySelector('[data-act="pv-batch-add"]');
+    if (btn) btn.disabled = true;
+    if (out) out.textContent = 'Adding ' + keys.length + '…';
+    try {
+      const res = await api('/v1/provider-connections/import', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          connections: keys.map((k, i) => ({ provider: g.id, name: prefix + ' ' + (i + 1), api_key: k })),
+        }),
+      });
+      const added = num(res && res.imported);
+      const errs = (res && res.errors) || [];
+      if (out) {
+        out.textContent = added + ' added'
+          + (errs.length ? ' · ' + errs.length + ' rejected: ' + ((errs[0] && errs[0].error) || '') : '');
+      }
+      if (added) refresh();
+    } catch (e) {
+      if (out) out.textContent = (e && e.message) || 'Import failed';
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function distributeProxies(g, root) {
+    const out = root.querySelector('#pv-proxy-out');
+    const list = String((root.querySelector('#pv-proxy-list') || {}).value || '')
+      .split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+    const rotate = !!(root.querySelector('#pv-proxy-rotate') || {}).checked;
+    if (!g || !g.conns.length) { if (out) out.textContent = 'No accounts on this provider.'; return; }
+    if (!list.length) { if (out) out.textContent = 'Paste at least one proxy URL.'; return; }
+    const btn = root.querySelector('[data-act="pv-apply-proxies"]');
+    if (btn) btn.disabled = true;
+    let ok = 0, fail = 0;
+    try {
+      for (let i = 0; i < g.conns.length; i++) {
+        const url = rotate ? list[i % list.length] : list[0];
+        try { await patchConn(g.conns[i].id, { proxy_url: url }); ok += 1; } catch (e) { fail += 1; }
+        if (out) out.textContent = 'Applying… ' + (i + 1) + '/' + g.conns.length;
+      }
+      if (out) {
+        out.textContent = ok + ' account' + (ok === 1 ? '' : 's') + ' updated'
+          + (fail ? ' · ' + fail + ' failed' : '');
+      }
+      refresh();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   // ── index interactions: tile → provider page ─────────────────────────────
   function wireList(root) {
     if (!root) return;
@@ -804,6 +904,22 @@
         paint(); syncUrl();
       });
     });
+
+    const openPanel = (sel) => {
+      const d = root.querySelector(sel);
+      if (!d) return;
+      d.open = true;
+      const ta = d.querySelector('textarea');
+      if (ta) ta.focus();
+    };
+    const b1 = root.querySelector('[data-act="pv-open-batch"]');
+    if (b1) b1.addEventListener('click', () => openPanel('#pv-batch'));
+    const b2 = root.querySelector('[data-act="pv-open-proxies"]');
+    if (b2) b2.addEventListener('click', () => openPanel('#pv-proxies'));
+    const b3 = root.querySelector('[data-act="pv-batch-add"]');
+    if (b3) b3.addEventListener('click', () => batchAddAccounts(detailGroup(root), root));
+    const b4 = root.querySelector('[data-act="pv-apply-proxies"]');
+    if (b4) b4.addEventListener('click', () => distributeProxies(detailGroup(root), root));
   }
 
   function openProvider(id) {
@@ -823,6 +939,10 @@
     if (sub) sub.textContent = subLine();
     const list = document.getElementById('pv-list');
     if (list) { list.innerHTML = listHtml(); wireList(list); }
+    // The index toolbar (provider search + add provider + test all) has no
+    // meaning once you are inside one provider, so it disappears with it.
+    const tb = document.getElementById('pv-toolbar');
+    if (tb) tb.hidden = !!state.detail;
     const fcount = document.getElementById('pv-fcount');
     if (fcount) {
       const n = filterCount();

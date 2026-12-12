@@ -626,6 +626,18 @@
 }
 .pv-seg button + button { border-left: 1px solid var(--color-border); }
 .pv-seg button[aria-pressed="true"] { background: var(--color-bg-alt); color: var(--color-text-main); font-weight: 600; }
+
+/* inline utility panels inside the Connections card */
+.pv-util { margin: 0; border: 0; border-bottom: 1px solid var(--table-cell-border); border-radius: 0; background: transparent; }
+.pv-util > summary { padding: 9px var(--sp-3); }
+.pv-util .body { gap: var(--sp-2); padding: var(--sp-3); }
+.pv-util-row { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.pv-util-row .ui-input { max-width: 220px; height: 30px; }
+.pv-util-row .pv-check { margin-left: auto; font-size: var(--fs-2); }
+.pv-ta {
+  width: 100%; min-height: 68px; resize: vertical;
+  font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.5;
+}
 .pv-hl { animation: pv-hl 2.4s ease-out; }
 @keyframes pv-hl { from { background: color-mix(in srgb, var(--color-primary) 14%, transparent); } to { background: transparent; } }
 @media (max-width: 720px) {
