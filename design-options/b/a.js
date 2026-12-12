@@ -208,7 +208,7 @@ const pathOf = (vals, { min, max, pad = 4 } = {}) => {
   }).join('');
 };
 
-const Spark = ({ data, tone = 'acc', h = 24, area = true }) => {
+const Spark = ({ data, tone = 'acc', area = true }) => {
   const d = pathOf(data, { pad: 3 });
   return html`
     <svg class=${'spark s-' + tone} viewBox="0 0 100 100" preserveAspectRatio="none"
