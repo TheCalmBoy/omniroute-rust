@@ -7276,7 +7276,9 @@ mod quota_dispatch_tests {
         set.rps = Some(1_000);
         set_limits(&state, ALPHA, set, 0);
 
+        let before = crate::router::quota::now_ms();
         let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
+        let after = crate::router::quota::now_ms();
         assert_eq!(resp.status(), 500, "the upstream failure is reported as-is");
         assert_eq!(lanes.fail.load(Ordering::SeqCst), 1);
         let key = key_of("conn-a");
@@ -7285,10 +7287,21 @@ mod quota_dispatch_tests {
             0,
             "the in-flight slot must come back on the error path"
         );
+        // The rps counter is a fixed window keyed by wall clock, so the instant
+        // that records the charge can sit one window behind the instant that
+        // reads it when the boundary falls between the two. Assert the charge
+        // happened exactly once, not which bucket holds it: a missing charge
+        // reads 0 and a double charge reads 2 under either instant.
+        let first = state.quota.used(ALPHA, &key, "rps", before).unwrap_or(0);
+        let second = if after == before {
+            first
+        } else {
+            state.quota.used(ALPHA, &key, "rps", after).unwrap_or(0)
+        };
         assert_eq!(
-            state.quota.used(ALPHA, &key, "rps", crate::router::quota::now_ms()),
-            Some(1),
-            "the request that was sent is still charged"
+            first.max(second),
+            1,
+            "the request that was sent is charged exactly once"
         );
     }
 
