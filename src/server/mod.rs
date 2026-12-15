@@ -114,6 +114,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/discovery/probe", post(discovery_admin::probe))
         .route("/v1/settings", post(settings::replace_settings))
         .route("/v1/settings", axum::routing::patch(settings::patch_settings))
+        .route("/v1/settings/document", get(settings::settings_document))
         .route("/v1/stats/providers", get(dashboard::stats_providers))
         .route("/v1/usage/analytics", get(dashboard::usage_analytics))
         .route("/v1/combo-health", get(dashboard::combo_health))

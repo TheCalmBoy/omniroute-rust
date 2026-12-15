@@ -1338,5 +1338,60 @@
   "provider": "anthropic",
   "proxy_id": null,
   "proxy": null
+ },
+ "/v1/settings/document": {
+  "compression_defaults": {
+   "enabled": true,
+   "default_mode": "standard",
+   "auto_trigger_tokens": 64000,
+   "min_message_length": 400,
+   "ultra_compression_rate": 0.5,
+   "ultra_min_score": 0.3
+  },
+  "prompt_cache": {
+   "strip_historical_reasoning": true,
+   "preserve_system_prompt": true,
+   "cache_tool_definitions": true,
+   "cache_system_prompts": false
+  },
+  "proxy_defaults": {
+   "default_strategy": "priority",
+   "sticky_session_window_seconds": 900,
+   "egress_proxy_url": null
+  },
+  "provider_defaults": {
+   "request_timeout_ms": 600000,
+   "connect_timeout_ms": 30000,
+   "stream_idle_timeout_ms": 600000,
+   "heartbeat_ms": 15000
+  },
+  "ui": {
+   "theme": "system",
+   "locale": "en",
+   "log_page_size": 50,
+   "default_combo": null,
+   "show_token_breakdown": true
+  },
+  "log_retention": {
+   "max_age_days": 7,
+   "max_entries": 10000
+  },
+  "updated_at_ms": 1797312058135
+ },
+ "/v1/settings": {
+  "rate_rpm": 60,
+  "rate_min_interval_ms": 350,
+  "rate_concurrent_requests": 6,
+  "rate_max_wait_ms": 30000,
+  "compression_default_mode": "standard",
+  "thinking_mode": "auto",
+  "thinking_budget": {},
+  "api_auth": "required",
+  "timeouts_ms": {
+   "request": 600000,
+   "connect": 30000,
+   "stream_idle": 600000,
+   "sse_heartbeat": 15000
+  }
  }
 }

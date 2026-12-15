@@ -94,14 +94,20 @@
 <script src="/dashboard/app.js"></script>
 <!-- UI overhaul page lanes: each file assigns PAGES.<id>, so app.js needs no
      edit per lane. ui/boot.js re-dispatches the boot page afterwards. -->
+<!-- ui/boot.js must come BEFORE the page modules: it defines uiStyle() and
+     registerPage(), which each pages/*.js calls at the bottom of its own
+     file. Loaded after them, every page module found window.uiStyle undefined,
+     silently skipped its stylesheet, and fell back to the legacy PAGES
+     binding — which is why the rebuilt pages rendered unstyled. -->
+<script src="/dashboard/ui/boot.js"></script>
 <script src="/dashboard/pages/providers.js"></script>
 <script src="/dashboard/pages/proxies.js"></script>
 <script src="/dashboard/pages/quota.js"></script>
+<script src="/dashboard/pages/settings.js"></script>
 <script src="/dashboard/pages/combos.js"></script>
 <script src="/dashboard/pages/keys.js"></script>
 <script src="/dashboard/pages/observability.js"></script>
 <script src="/dashboard/pages/shell.js"></script>
-<script src="/dashboard/ui/boot.js"></script>
 <!-- Preact pages (ES modules, resolved by the import map above) -->
 <script type="module" src="/dashboard/pages/home.js"></script>
 </body>

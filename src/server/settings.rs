@@ -427,6 +427,27 @@ pub async fn get_settings(
     (StatusCode::OK, axum::Json(view(&settings))).into_response()
 }
 
+/// `GET /v1/settings/document` — the persisted settings document, in the shape
+/// `PATCH /v1/settings` accepts.
+///
+/// `GET /v1/settings` answers the runtime rate/thinking configuration instead
+/// (`state.config`), and `SettingsPatch` ignores those fields, so a client
+/// cannot read that response back into a patch. This route exists so a form can
+/// be rendered from the same document it saves.
+pub async fn settings_document(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+        return e.into();
+    }
+    (
+        StatusCode::OK,
+        axum::Json(view(&store(&state).load())),
+    )
+        .into_response()
+}
+
 /// `PATCH /v1/settings` — merge the supplied fields into the persisted
 /// document. Unknown keys are ignored (serde default), present-but-invalid
 /// values are rejected with a 400 before anything is written.

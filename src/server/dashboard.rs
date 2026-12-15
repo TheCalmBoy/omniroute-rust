@@ -24,6 +24,7 @@ const UI_BOOT_JS: &str = include_str!("dashboard_assets/ui/boot.js");
 const PAGE_PROVIDERS_JS: &str = include_str!("dashboard_assets/pages/providers.js");
 const PAGE_PROXIES_JS: &str = include_str!("dashboard_assets/pages/proxies.js");
 const PAGE_QUOTA_JS: &str = include_str!("dashboard_assets/pages/quota.js");
+const PAGE_SETTINGS_JS: &str = include_str!("dashboard_assets/pages/settings.js");
 const PAGE_COMBOS_JS: &str = include_str!("dashboard_assets/pages/combos.js");
 const PAGE_KEYS_JS: &str = include_str!("dashboard_assets/pages/keys.js");
 const PAGE_OBSERVABILITY_JS: &str = include_str!("dashboard_assets/pages/observability.js");
@@ -173,6 +174,7 @@ pub async fn asset(Path(path): Path<String>) -> axum::response::Response {
         "pages/providers.js" => ("application/javascript; charset=utf-8", PAGE_PROVIDERS_JS),
         "pages/proxies.js" => ("application/javascript; charset=utf-8", PAGE_PROXIES_JS),
         "pages/quota.js" => ("application/javascript; charset=utf-8", PAGE_QUOTA_JS),
+        "pages/settings.js" => ("application/javascript; charset=utf-8", PAGE_SETTINGS_JS),
         "pages/combos.js" => ("application/javascript; charset=utf-8", PAGE_COMBOS_JS),
         "pages/keys.js" => ("application/javascript; charset=utf-8", PAGE_KEYS_JS),
         "pages/observability.js" => ("application/javascript; charset=utf-8", PAGE_OBSERVABILITY_JS),
