@@ -33,6 +33,8 @@
 .st-row-ctl .ui-input, .st-row-ctl .ui-select { width: 100%; max-width: 240px; }
 .st-row-ctl .st-num { max-width: 120px; text-align: right; font-variant-numeric: tabular-nums; }
 .st-unit { font-size: 11px; color: var(--color-text-muted); min-width: 26px; }
+.st-off { font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-muted); border: 1px solid var(--color-border); border-radius: 4px; padding: 1px 5px; }
+.st-state { font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .st-toggle { width: 38px; height: 22px; flex: 0 0 auto; }
 .st-ro { display: grid; grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); gap: 8px; padding: var(--sp-3); }
 .st-ro dt { font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-muted); margin: 0; }
@@ -53,8 +55,8 @@
       fields: [
         { key: 'enabled', label: 'Compress by default', type: 'bool', help: 'Off means new combos send the request unchanged.' },
         { key: 'default_mode', label: 'Default mode', type: 'select', options: MODES, help: 'How hard the compressor works on a request.' },
-        { key: 'auto_trigger_tokens', label: 'Auto-trigger above', type: 'int', unit: 'tok', help: 'Only compress once the prompt exceeds this size. 0 disables the trigger.' },
-        { key: 'min_message_length', label: 'Minimum message length', type: 'int', unit: 'chr', help: 'Shorter messages are left alone.' },
+        { key: 'auto_trigger_tokens', label: 'Auto-trigger above', type: 'int', unit: 'tok', zeroMeansOff: true, help: 'Only compress once the prompt exceeds this size. 0 disables the trigger.' },
+        { key: 'min_message_length', label: 'Minimum message length', type: 'int', unit: 'chr', zeroMeansOff: true, help: 'Shorter messages are left alone. 0 means no minimum.' },
         { key: 'ultra_compression_rate', label: 'Ultra sampling rate', type: 'float', step: '0.05', min: 0, max: 1, help: 'Share of turns Ultra is allowed to rewrite.' },
         { key: 'ultra_min_score', label: 'Ultra minimum score', type: 'float', step: '0.05', min: 0, max: 1, help: 'Below this score a rewrite is discarded.' },
       ],
@@ -84,7 +86,7 @@
       blurb: 'Applied when a combo or provider has no strategy of its own.',
       fields: [
         { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'How a combo picks its next connection.' },
-        { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', help: 'Reuse the same connection for this long. 0 means no stickiness.' },
+        { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', zeroMeansOff: true, help: 'Reuse the same connection for this long. 0 means no stickiness.' },
         { key: 'egress_proxy_url', label: 'Default egress proxy', type: 'text', nullable: true, placeholder: 'http://host:port', help: 'Fallback proxy for providers with no assignment of their own.' },
       ],
     },
@@ -157,16 +159,35 @@
     return `<input class="ui-input" type="text" ${attrs} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.placeholder || '')}" spellcheck="false">`;
   }
 
+  // Each card states its own condition in the header: a page of zeros and
+  // 'off' reads as 'nothing is configured', when in fact those ARE the
+  // shipped defaults (compression is opt-in, 0 means disabled).
+  function secState(sec, doc) {
+    const g = (k) => at(doc, sec.path + '.' + k);
+    if (sec.id === 'compression') return g('enabled') ? 'on · ' + g('default_mode') : 'off by default';
+    if (sec.id === 'cache') {
+      const on = sec.fields.filter((f) => g(f.key)).length;
+      return on + ' of ' + sec.fields.length + ' on';
+    }
+    if (sec.id === 'timeouts') return 'request ' + fmtMs(g('request_timeout_ms'));
+    if (sec.id === 'routing') return g('default_strategy') + (g('sticky_session_window_seconds') ? ' · sticky ' + g('sticky_session_window_seconds') + 's' : ' · no sticky');
+    if (sec.id === 'logs') return g('max_age_days') + ' days · ' + Number(g('max_entries') || 0).toLocaleString() + ' rows';
+    if (sec.id === 'ui') return String(g('theme') || 'system');
+    return '';
+  }
+
   function sectionHtml(sec) {
     const rows = sec.fields.map((f) => {
       const path = sec.path + '.' + f.key;
+      const v = at(state.draft, path);
+      const off = f.zeroMeansOff && (v === 0 || v === null) ? '<span class="st-off">off</span>' : '';
       return `<div class="st-row">
         <div class="st-row-label"><b>${esc(f.label)}</b>${f.help ? `<div class="ui-help">${esc(f.help)}</div>` : ''}</div>
-        <div class="st-row-ctl">${ctl(f, path)}</div>
+        <div class="st-row-ctl">${ctl(f, path)}${off}</div>
       </div>`;
     }).join('');
     return `<section class="ui-card st-sec" data-sec="${esc(sec.id)}">
-      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span></div>
+      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span></div>
       <div class="st-rows">${rows}</div>
     </section>`;
   }
