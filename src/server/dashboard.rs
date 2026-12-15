@@ -2345,6 +2345,10 @@ mod combo_log_filter_tests {
             completion_tokens: 1,
             stream: false,
         }
+
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }
 
     /// The combo filter must run over the whole ring, not over a gateway-wide
@@ -2408,6 +2412,10 @@ mod combo_attribution_tests {
             completion_tokens: 0,
             stream: false,
         }
+
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }
 
     /// D1: a plain request must not be credited to a combo just because that

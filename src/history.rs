@@ -108,6 +108,14 @@ pub struct HistoryRecord {
     pub prompt_tokens: u64,
     #[serde(default)]
     pub completion_tokens: u64,
+    /// Cache accounting reported by the provider. Old files predate these
+    /// fields, so they deserialize as 0 and render as "not reported".
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
     #[serde(default)]
     pub stream: bool,
 }
@@ -139,6 +147,9 @@ impl HistoryRecord {
             compressed: entry.compressed,
             prompt_tokens: entry.prompt_tokens,
             completion_tokens: entry.completion_tokens,
+            cache_read_tokens: entry.cache_read_tokens,
+            cache_write_tokens: entry.cache_write_tokens,
+            reasoning_tokens: entry.reasoning_tokens,
             stream: entry.stream,
         }
     }
@@ -166,6 +177,9 @@ impl HistoryRecord {
             compressed: self.compressed,
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: self.reasoning_tokens,
             stream: self.stream,
         }
     }
@@ -595,6 +609,10 @@ mod tests {
             completion_tokens: completion,
             stream: false,
         }
+
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }
 
     #[test]

@@ -68,7 +68,7 @@
 .obs-list { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 .obs-head, .obs-row {
   display: grid; align-items: center; gap: var(--sp-2);
-  grid-template-columns: 62px 46px minmax(0, 1fr) 58px 50px 80px;
+  grid-template-columns: 62px 46px minmax(0, 1fr) 58px 128px 80px;
 }
 .obs-head {
   height: 32px; padding: 0 var(--sp-3); flex: 0 0 auto; z-index: 2;
@@ -78,6 +78,12 @@
 }
 .obs-head > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .obs-head .r { text-align: right; }
+/* Three numbers in one cell: input, output, cache read. The labels are tiny and
+   only the cache value lights up, so a row scans as "in / out / —". */
+.obs-row .c-tok { display: flex; justify-content: flex-end; gap: 7px; }
+.obs-row .tk { display: inline-flex; align-items: baseline; gap: 2px; font-variant-numeric: tabular-nums; }
+.obs-row .tk i { font-style: normal; font-size: 9px; letter-spacing: .05em; text-transform: uppercase; color: var(--color-text-muted); }
+.obs-row .tk.hit { color: var(--ui-ok); }
 .obs-rows { overflow: auto; flex: 1 1 auto; min-height: 0; }
 .obs-row {
   width: 100%; text-align: left; cursor: pointer;
@@ -473,7 +479,9 @@
     const rows = L.view.slice(0, LOG_LIMIT);
     host.innerHTML = rows.map((r, i) => {
       const st = N(r.status);
-      const toks = N(r.prompt_tokens) + N(r.completion_tokens);
+      const tin = N(r.prompt_tokens);
+      const tout = N(r.completion_tokens);
+      const tcache = N(r.cache_read_tokens);
       const model = modelOf(r).split('/').pop();
       const isSel = keyOf(r) === L.sel;
       return `<button type="button" class="obs-row" data-i="${i}" aria-current="${isSel}" tabindex="${isSel || (i === 0 && !L.sel) ? '0' : '-1'}">
@@ -481,7 +489,7 @@
         <span><span class="ui-chip ${chipCls(st)}">${st}</span></span>
         <span class="m" title="${esc(providerOf(r) + ' · ' + modelOf(r))}"><small>${esc(providerOf(r))}</small><b>${esc(model)}</b></span>
         <span class="r">${Math.round(N(r.latency_ms))}<span class="u">ms</span></span>
-        <span class="r c-tok">${toks ? nCompact(toks) : '<span class="u">—</span>'}</span>
+        <span class="r c-tok" title="input ${nInt(tin)} · output ${nInt(tout)} · cache read ${tcache ? nInt(tcache) : 'not reported'}"><span class="tk"><i>in</i>${tin ? nCompact(tin) : '<span class="u">—</span>'}</span><span class="tk"><i>out</i>${tout ? nCompact(tout) : '<span class="u">—</span>'}</span><span class="tk c${tcache ? ' hit' : ''}"><i>cache</i>${tcache ? nCompact(tcache) : '<span class="u">—</span>'}</span></span>
         <span class="c c-combo" title="${esc(comboOf(r))}">${esc(r.combo || '—')}</span>
       </button>`;
     }).join('');
@@ -544,7 +552,13 @@
     if (r.provider) res.provider = r.provider;
     if (r.routed_model) res.routed_model = r.routed_model;
     if (r.account) res.account = r.account;
-    res.usage = { prompt_tokens: N(r.prompt_tokens), completion_tokens: N(r.completion_tokens) };
+    res.usage = {
+      prompt_tokens: N(r.prompt_tokens),
+      completion_tokens: N(r.completion_tokens),
+      cache_read_tokens: N(r.cache_read_tokens),
+      cache_write_tokens: N(r.cache_write_tokens),
+      reasoning_tokens: N(r.reasoning_tokens),
+    };
     if (N(r.tokens_saved)) res.tokens_saved = N(r.tokens_saved);
     if (r.compressed) res.compressed = true;
 
@@ -564,6 +578,10 @@
           <span>Requester</span><b>${esc(r.requester || '—')}</b>
           <span>Client IP</span><b>${esc(r.client_ip || '—')}</b>
           <span>Stream</span><b>${r.stream ? 'yes' : 'no'}</b>
+          <span>Tokens in</span><b>${nInt(r.prompt_tokens)}</b>
+          <span>Tokens out</span><b>${nInt(r.completion_tokens)}${N(r.reasoning_tokens) ? ` <span class="ui-muted ui-small">· ${nInt(r.reasoning_tokens)} reasoning</span>` : ''}</b>
+          <span>Cache read</span><b>${N(r.cache_read_tokens) ? nInt(r.cache_read_tokens) : '<span class="ui-muted">not reported</span>'}</b>
+          <span>Cache write</span><b>${N(r.cache_write_tokens) ? nInt(r.cache_write_tokens) : '<span class="ui-muted">not reported</span>'}</b>
           <span>Compressed</span><b>${r.compressed ? 'yes · ' + nInt(r.tokens_saved) + ' tokens saved' : 'no'}</b>
         </div>
 
@@ -747,7 +765,7 @@
             <section class="obs-list" aria-label="Requests">
               <div class="obs-head">
                 <span>Time</span><span>Status</span><span>Provider / model</span>
-                <span class="r">Latency</span><span class="r h-tok">Tokens</span><span class="h-combo">Combo</span>
+                <span class="r">Latency</span><span class="r h-tok">In · out · cache</span><span class="h-combo">Combo</span>
               </div>
               <div class="obs-rows" id="obs-rows" role="group" aria-label="Request log"></div>
               <div class="obs-foot" id="obs-foot"></div>
@@ -1009,7 +1027,7 @@
     return `<div class="ua-tbl-wrap"><table class="ui-tbl">
       <thead><tr>
         <th>Provider</th><th class="num">Requests</th><th class="num">Errors</th>
-        <th class="num">Avg latency</th><th class="num">Tokens</th><th>Circuit</th>
+        <th class="num">Avg latency</th><th class="num">Tokens in / out</th><th>Circuit</th>
       </tr></thead>
       <tbody>${rows.map((r) => {
         const reqs = N(r.requests);
@@ -1028,7 +1046,7 @@
           </div></td>
           <td class="num">${errs === null ? '—' : errs ? `<span class="ui-chip err">${nInt(errs)}</span>` : '<span class="ui-muted">0</span>'}</td>
           <td class="num">${nMs(r.avg_latency_ms)}</td>
-          <td class="num">${nCompact(N(r.prompt_tokens) + N(r.completion_tokens))}</td>
+          <td class="num">${nCompact(N(r.prompt_tokens))} <span class="ui-muted">/</span> ${nCompact(N(r.completion_tokens))}</td>
           <td>${chip}${N(r.in_flight) ? ` <span class="ui-muted ui-small">${N(r.in_flight)} in flight</span>` : ''}</td>
         </tr>`;
       }).join('')}</tbody>

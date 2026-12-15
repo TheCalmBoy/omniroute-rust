@@ -817,6 +817,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 compressed: compressed_flag,
                 prompt_tokens: prompt_context.max(0) as u64,
                 completion_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
                 stream: req.stream,
             });
             return e.into();
@@ -1252,6 +1255,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             compressed: compressed_flag || post.tokens_saved > 0,
                             prompt_tokens: u.prompt,
                             completion_tokens: u.completion,
+                            cache_read_tokens: u.cache_read,
+                            cache_write_tokens: u.cache_write,
+                            reasoning_tokens: u.reasoning,
                             // The field means "the client asked for a stream",
                             // and this writer also covers the case where the
                             // client streamed but the upstream answered JSON —
@@ -1488,6 +1494,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         // instead of a `0|0` that looks like nothing was sent.
         prompt_tokens: request_prompt_tokens(&req.body).max(0) as u64,
         completion_tokens: 0,
+        // Nothing reached an upstream, so nothing was cached either.
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
         stream: req.stream,
     });
     let mut error = ApiError {
@@ -3881,8 +3891,14 @@ fn value_has_output(value: &Value) -> bool {
 fn synthesized_usage(req_body: &Value, reply_text: &str) -> crate::state::TokenUsage {
     let prompt = crate::compression::estimate_body_tokens(req_body).max(0) as u64;
     let completion = crate::compression::estimate::estimate_tokens(reply_text).max(0) as u64;
-    crate::state::TokenUsage { prompt, completion }
-}
+    crate::state::TokenUsage {
+        prompt,
+        completion,
+        // An estimate cannot know what the provider cached.
+        cache_read: 0,
+        cache_write: 0,
+        reasoning: 0,
+    }
 
 /// Append one reply payload to `out`, following `content`-shaped values of any
 /// depth.
@@ -4369,6 +4385,9 @@ fn stream_response_pump(
                 compressed,
                 prompt_tokens: usage.prompt,
                 completion_tokens: 0,
+                cache_read_tokens: usage.cache_read,
+                cache_write_tokens: usage.cache_write,
+                reasoning_tokens: usage.reasoning,
                 stream: true,
             });
             return;
@@ -4382,6 +4401,10 @@ fn stream_response_pump(
                 prompt: prompt_estimate,
                 completion: crate::compression::estimate::estimate_tokens(&reply_text).max(0)
                     as u64,
+                // The upstream reported nothing, so nothing is known about caching.
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
             };
             tracing::warn!(
                 model = %request_model, provider = %provider, stream = true,
@@ -4432,6 +4455,9 @@ fn stream_response_pump(
             compressed,
             prompt_tokens: usage.prompt,
             completion_tokens: usage.completion,
+            cache_read_tokens: usage.cache_read,
+            cache_write_tokens: usage.cache_write,
+            reasoning_tokens: usage.reasoning,
             stream: true,
         });
     });

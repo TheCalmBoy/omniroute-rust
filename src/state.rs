@@ -111,6 +111,17 @@ pub struct RequestLogEntry {
     pub prompt_tokens: u64,
     #[serde(default)]
     pub completion_tokens: u64,
+    /// Prompt tokens the provider billed as a cache read. 0 means the provider
+    /// reported no caching for this request (or does not report it at all) —
+    /// the dashboard renders that as "—", never as "zero cached".
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Prompt tokens this request wrote into the provider's cache.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    /// Reasoning tokens, already included in `completion_tokens`.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
     /// true when the client asked for a stream
     #[serde(default)]
     pub stream: bool,
@@ -146,6 +157,18 @@ impl ModelAggregate {
 pub struct TokenUsage {
     pub prompt: u64,
     pub completion: u64,
+    /// Prompt tokens the provider served from its own cache, billed cheaper
+    /// than fresh input. OpenAI reports `usage.prompt_tokens_details.cached_tokens`,
+    /// Anthropic `usage.cache_read_input_tokens`, Gemini
+    /// `usageMetadata.cachedContentTokenCount`. Zero when the provider does not
+    /// report caching, which is why every reader treats 0 as "not reported".
+    pub cache_read: u64,
+    /// Prompt tokens written into the provider's cache by this request.
+    /// Only Anthropic reports it (`usage.cache_creation_input_tokens`).
+    pub cache_write: u64,
+    /// Reasoning tokens, a subset of `completion` on reasoning models
+    /// (`usage.completion_tokens_details.reasoning_tokens`).
+    pub reasoning: u64,
 }
 
 impl TokenUsage {
@@ -155,41 +178,61 @@ impl TokenUsage {
 }
 
 /// Pull usage out of any provider's response shape.
+///
+/// The cache counters ride along with the totals: a provider that reports
+/// caching puts them in a nested object, and dropping them here is what kept
+/// the dashboard from showing a cache column.
 pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
     let num = |x: &serde_json::Value| {
         x.as_u64()
             .or_else(|| x.as_i64().map(|i| i.max(0) as u64))
             .unwrap_or(0)
     };
+    let get = |obj: &serde_json::Value, key: &str| num(obj.get(key).unwrap_or(&serde_json::Value::Null));
     // openai / openai-compatible
     if let Some(u) = v.get("usage") {
-        let prompt = num(u.get("prompt_tokens").unwrap_or(&serde_json::Value::Null));
-        let completion = num(u
-            .get("completion_tokens")
-            .unwrap_or(&serde_json::Value::Null));
+        let prompt = get(u, "prompt_tokens");
+        let completion = get(u, "completion_tokens");
         if prompt > 0 || completion > 0 {
-            return TokenUsage { prompt, completion };
+            let details = u.get("prompt_tokens_details").cloned().unwrap_or(serde_json::Value::Null);
+            let comp_details = u.get("completion_tokens_details").cloned().unwrap_or(serde_json::Value::Null);
+            // DeepSeek reports cache hits at the top level of `usage` rather than
+            // inside `prompt_tokens_details`, and it is the provider this gateway
+            // sees most traffic from, so accept both spellings.
+            let cached = get(&details, "cached_tokens").max(get(u, "prompt_cache_hit_tokens"));
+            return TokenUsage {
+                prompt,
+                completion,
+                cache_read: cached,
+                cache_write: 0,
+                reasoning: get(&comp_details, "reasoning_tokens"),
+            };
         }
         // anthropic naming
-        let input = num(u.get("input_tokens").unwrap_or(&serde_json::Value::Null));
-        let output = num(u.get("output_tokens").unwrap_or(&serde_json::Value::Null));
+        let input = get(u, "input_tokens");
+        let output = get(u, "output_tokens");
         if input > 0 || output > 0 {
             return TokenUsage {
                 prompt: input,
                 completion: output,
+                cache_read: get(u, "cache_read_input_tokens"),
+                cache_write: get(u, "cache_creation_input_tokens"),
+                reasoning: 0,
             };
         }
     }
     // gemini
     if let Some(u) = v.get("usageMetadata") {
-        let prompt = num(u
-            .get("promptTokenCount")
-            .unwrap_or(&serde_json::Value::Null));
-        let completion = num(u
-            .get("candidatesTokenCount")
-            .unwrap_or(&serde_json::Value::Null));
+        let prompt = get(u, "promptTokenCount");
+        let completion = get(u, "candidatesTokenCount");
         if prompt > 0 || completion > 0 {
-            return TokenUsage { prompt, completion };
+            return TokenUsage {
+                prompt,
+                completion,
+                cache_read: get(u, "cachedContentTokenCount"),
+                cache_write: 0,
+                reasoning: get(u, "thoughtsTokenCount"),
+            };
         }
     }
     TokenUsage::default()
@@ -1197,6 +1240,10 @@ mod tests {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 stream: false,
+
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             });
         }
         // The ring has already dropped the first half…
@@ -1555,6 +1602,10 @@ mod tests {
             prompt_tokens: 1,
             completion_tokens: 1,
             stream: false,
+
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         });
         let row = state
             .request_log_snapshot(1)
@@ -1591,6 +1642,10 @@ mod tests {
             prompt_tokens: 0,
             completion_tokens: 0,
             stream: false,
+
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         };
         let json = serde_json::to_value(&row).unwrap();
         assert!(
