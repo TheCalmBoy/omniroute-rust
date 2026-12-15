@@ -6,7 +6,7 @@ description = "OmniRoute AI gateway rewritten in Rust: OpenAI-compatible endpoin
 license = "MIT"
 
 [dependencies]
-flate2 = \"1\"
+flate2 = "1"
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
