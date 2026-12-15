@@ -1383,15 +1383,18 @@
   "rate_min_interval_ms": 350,
   "rate_concurrent_requests": 6,
   "rate_max_wait_ms": 30000,
-  "compression_default_mode": "standard",
-  "thinking_mode": "auto",
-  "thinking_budget": {},
-  "api_auth": "required",
+  "compression_default_mode": "off",
+  "thinking_mode": "passthrough",
+  "thinking_budget": null,
+  "api_auth": "open",
   "timeouts_ms": {
    "request": 600000,
    "connect": 30000,
    "stream_idle": 600000,
-   "sse_heartbeat": 15000
+   "stream_readiness": 80000,
+   "stream_readiness_max": 180000,
+   "sse_heartbeat": 15000,
+   "disconnect_grace": 10000
   }
  },
  "/v1/history": {

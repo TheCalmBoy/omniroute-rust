@@ -195,14 +195,31 @@
   function runtimeHtml() {
     const r = state.runtime;
     if (!r) return '';
+    const budget = r.thinking_budget;
+    const budgetText = budget == null ? '—'
+      : typeof budget === 'object'
+        ? (budget.default != null ? String(budget.default) : Object.keys(budget).length + ' per-model')
+        : String(budget);
+    const t = r.timeouts_ms || {};
     const cells = [
       ['Requests / min', r.rate_rpm],
       ['Min interval', r.rate_min_interval_ms + ' ms'],
       ['Concurrency', r.rate_concurrent_requests],
       ['Max queue wait', fmtMs(r.rate_max_wait_ms)],
       ['Thinking mode', r.thinking_mode],
+      ['Thinking budget', budgetText],
+      ['Compression mode', r.compression_default_mode],
       ['API auth', r.api_auth === 'required' ? 'required' : 'open'],
-    ];
+      // timeouts_ms is nested: these four were prepared by the backend and shown
+      // nowhere, so a slow first token looked like a hang instead of a 80 s
+      // stream-readiness budget.
+      ['Request timeout', fmtMs(t.request)],
+      ['Connect timeout', fmtMs(t.connect)],
+      ['Stream idle', fmtMs(t.stream_idle)],
+      ['Stream readiness', t.stream_readiness == null ? null : fmtMs(t.stream_readiness) + (t.stream_readiness_max != null ? ' → ' + fmtMs(t.stream_readiness_max) : '')],
+      ['SSE heartbeat', fmtMs(t.sse_heartbeat)],
+      ['Disconnect grace', fmtMs(t.disconnect_grace)],
+    ].filter(([, v]) => v != null && v !== '—');
     return `<section class="ui-card st-sec">
       <div class="ui-card-head"><h2>Runtime limits</h2><span class="st-sec-blurb">read-only — comes from the config file and environment</span></div>
       <dl class="st-ro">${cells.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v == null ? '—' : v)}</dd></div>`).join('')}</dl>
