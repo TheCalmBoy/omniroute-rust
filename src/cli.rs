@@ -112,6 +112,11 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     // routing can step over an exhausted window instead of collecting 429s.
     let addr = format!("{}:{}", config.host, config.port);
     let state = std::sync::Arc::new(crate::state::AppState::new(config));
+    // OpenCode Go subscription quota: read the provider's own usage endpoint so
+    // routing can step over an exhausted window instead of collecting 429s.
+    if state.config.opencode_quota_auto_update {
+        crate::opencode_quota::spawn_background(state.clone(), state.config.opencode_quota_ttl_seconds);
+    }
     // Provider connection models sync: keep `synced_models` fresh from upstream /models.
     if state.config.provider_sync_auto_update {
         crate::provider_sync::spawn_background(state.clone(), state.config.provider_sync_ttl_seconds);
@@ -125,6 +130,13 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("server run")?;
+    // Flush the last few seconds of budget accounting before leaving; the
+    // background saver already wrote the rest.
+    let _ = crate::opencode_free_budget::save_disk(&state.config.data_dir);
+    let _ = crate::opencode_free::save_sessions_disk(
+        &state.config.data_dir,
+        &state.config.opencode_free_session_memo_file,
+    );
     let _ = std::fs::remove_file(pid_file());
     Ok(())
 }

@@ -327,8 +327,8 @@ fn add_opencode_headers(provider: &str, headers: &mut Vec<(String, String)>) {
     // tier decodes the first 12 hex characters as an inverted timestamp
     // (`ses_` descending, `msg_` ascending); a random UUID is refused with
     // 403 FreeTierError even when every header is present.
-    let session = new_session_id();
-    set_session_headers(headers, &session);
+    let session = crate::opencode_free::new_session_id();
+    crate::opencode_free::set_session_headers(headers, &session);
     headers.push(("x-opencode-client".into(), "cli".into()));
     headers.push(("x-opencode-project".into(), "global".into()));
     headers.push(("user-agent".into(), OFFICIAL_USER_AGENT.into()));
@@ -1336,14 +1336,14 @@ mod tests {
         };
         let session = header("x-opencode-session").unwrap();
         let request = header("x-opencode-request").unwrap();
-        assert!(session.starts_with("ses_") && session.len() >= 16);
+        assert!(crate::opencode_free::is_canonical_session(session));
         assert!(request.starts_with("msg_") && request.len() == 30);
-        for name in SESSION_HEADER_NAMES {
+        for name in crate::opencode_free::SESSION_HEADER_NAMES {
             assert_eq!(header(name), Some(session), "{name}");
         }
         assert_eq!(header("x-opencode-client"), Some("cli"));
         assert_eq!(header("x-opencode-project"), Some("global"));
-        assert_eq!(header("user-agent"), Some(OFFICIAL_USER_AGENT));
+        assert_eq!(header("user-agent"), Some(crate::opencode_free::OFFICIAL_USER_AGENT));
     }
 
     #[test]
@@ -1369,8 +1369,8 @@ mod tests {
                 .map(|(_, v)| v.as_str())
         };
         let session = header("x-opencode-session").unwrap();
-        assert!(session.starts_with("ses_") && session.len() >= 16);
-        for name in SESSION_HEADER_NAMES {
+        assert!(crate::opencode_free::is_canonical_session(session));
+        for name in crate::opencode_free::SESSION_HEADER_NAMES {
             assert_eq!(header(name), Some(session), "{name}");
         }
         assert_eq!(header("x-opencode-project"), Some("global"));

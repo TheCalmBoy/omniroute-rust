@@ -290,14 +290,32 @@ static ZEN_HEADERS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None
 /// The free roster is process-wide, so tests that install one must not overlap.
 static FREE_ROSTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Subscription plan the sub-quota mock reports as spent (`sk-spent` and friends).
-static SUBQUOTA_SPENT: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
-    std::sync::Mutex::new(None);
-/// Authorization tokens the sub-quota mock saw, in arrival order.
-static SUBQUOTA_CALLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-/// Per-account free plan the keyed mock treats as still free, keyed by token.
+/// Reset the process-wide free-lane accounting state. Every test that takes
+/// [`FREE_ROSTER_LOCK`] starts from a clean slate: the UTC-day budget (learned
+/// ceilings, egress scope) and the consent suspension are global, so one
+/// test's learned egress scope would otherwise park the next test's lane.
+fn reset_free_lane_state() {
+    omniroute_rust::opencode_free_budget::reset();
+    omniroute_rust::opencode_free::clear_consent_rejection();
+    // The session memo/warm set is process-wide too: a warm id learned by one
+    // test must not make another test's admission fallback fire.
+    omniroute_rust::opencode_free::reset_sessions();
+    install_session_admission(false);
+}
+
+/// Simulated per-account allowance of the keyed free lane: token -> remaining
+/// requests (`-1` = always 429, absent = allow). Installed by a test, cleared by
+/// the next install, so the keyed-free tests stay independent.
 static FREE_ACCOUNT_PLAN: std::sync::Mutex<Option<std::collections::HashMap<String, i64>>> =
     std::sync::Mutex::new(None);
+
+/// Keys whose subscription window the `subquota` mock reports as spent, plus the
+/// keys it saw. A spent key is answered with the tier's own monthly refusal —
+/// per credential, like the real upstream, so a sibling key still serves.
+static SUBQUOTA_SPENT: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+/// Authorization tokens the `subquota` mock saw, in arrival order.
+static SUBQUOTA_CALLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn install_subquota_plan(spent: &[&str]) {
     *SUBQUOTA_SPENT.lock().unwrap() =
@@ -561,6 +579,18 @@ async fn management_token(gateway: &str) -> String {
         .as_str()
         .unwrap()
         .to_string()
+}
+
+async fn free_lane_status(gateway: &str, token: &str) -> Value {
+    reqwest::Client::new()
+        .get(format!("{gateway}/v1/opencode-free"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
 }
 
 async fn free_lane_chat(gateway: &str) -> (reqwest::StatusCode, Value) {
@@ -2286,6 +2316,27 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         model_catalog_auto_update: false,
         model_catalog_ttl_hours: 24,
         model_catalog_url: omniroute_rust::model_catalog::CATALOG_URL.to_string(),
+        opencode_free_auto_update: false,
+        opencode_free_ttl_seconds: omniroute_rust::opencode_free::DEFAULT_REFRESH_SECONDS,
+        opencode_free_url: omniroute_rust::opencode_free::ZEN_BASE_URL.to_string(),
+        opencode_free_credential_mode: omniroute_rust::opencode_free_budget::CredentialMode::Auto,
+        opencode_free_daily_limit_per_account: 200,
+        opencode_free_daily_limit_public: 200,
+        opencode_free_learned_limit: true,
+        opencode_free_learned_limit_ttl_days: 7,
+        opencode_free_max_in_flight_per_account: 2,
+        opencode_free_session_fallback: true,
+        opencode_free_session_memo_file: omniroute_rust::opencode_free::SESSION_FILE.to_string(),
+        opencode_free_learned_min_samples:
+            omniroute_rust::opencode_free_budget::DEFAULT_LEARNED_MIN_SAMPLES,
+        opencode_free_short_quota_cooldown_secs:
+            omniroute_rust::opencode_free_budget::DEFAULT_SHORT_QUOTA_COOLDOWN_SECS,
+        opencode_free_proxy_pool: Vec::new(),
+        opencode_free_max_proxy_exits: omniroute_rust::opencode_free_egress::DEFAULT_MAX_PROXY_EXITS,
+        opencode_free_proxy_cooldown_secs:
+            omniroute_rust::opencode_free_egress::DEFAULT_PROXY_COOLDOWN_SECS,
+        opencode_quota_auto_update: false,
+        opencode_quota_ttl_seconds: 300,
         provider_sync_auto_update: false,
         provider_sync_ttl_seconds: omniroute_rust::config::DEFAULT_PROVIDER_SYNC_TTL_SECONDS,
         credentials: std::collections::HashMap::new(),
@@ -5267,6 +5318,50 @@ async fn over_limit_body_is_context_length_exceeded_413() {
     assert_eq!(ok.status(), 200);
 }
 
+/// A model that exists but cannot take the attachment must be described as
+/// such — not as a missing model (a client treats 404 `model_not_found` as
+/// unfixable and gives up).
+#[tokio::test]
+async fn an_unsupported_attachment_is_not_reported_as_a_missing_model() {
+    let _roster = FREE_ROSTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reset_free_lane_state();
+    let (mock_base, _seen) = spawn_mock().await;
+    omniroute_rust::opencode_free::install_live(vec!["zen-test-free".into()]);
+    let gw = spawn_gateway(Arc::new(zen_state(&mock_base))).await;
+
+    // `zen-test-free` is on the free roster, so it resolves — but the
+    // capability layer does not give it PDF input, so the attachment filter
+    // removes every candidate.
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({
+            "model": "opencode-zen/zen-test-free",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "read this"},
+                {"type": "file", "file": {"filename": "a.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}}
+            ]}],
+            "stream": false
+        }),
+    )
+    .await;
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    let text = body.to_string();
+    assert_ne!(status, 404, "a capability mismatch is not a missing model: {body}");
+    assert!(
+        text.contains("does not accept") || text.contains("unsupported_modality"),
+        "the error must name the attachment problem: {body}"
+    );
+    assert!(text.contains("PDF"), "the error must name the attachment: {body}");
+}
+
+/// A request that fits no candidate's context window is a context-size error,/// A request that fits no candidate's context window is a context-size error,
+/// not `404 model_not_found`: the misleading 404 made agent clients drop the
+/// turn instead of compacting the conversation and retrying.
+#[tokio::test]
 async fn over_context_window_is_not_model_not_found() {
     let (mock_base, _seen) = spawn_mock().await;
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
