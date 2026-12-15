@@ -118,10 +118,6 @@ enum TryResult {
     ),
     /// try the next candidate with this failure
     Next(ApiError),
-    /// The free lane's upstream quota (`429 FreeUsageLimitError`), with the
-    /// cooldown the response advertised in `Retry-After` (0 = unknown). The
-    /// caller switches account instead of treating it as a model verdict.
-    FreeQuota(ApiError, u128),
 }
 
 /// Does the post-translation compression stage run for this pair of formats?
@@ -768,11 +764,6 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let had_viable_candidates = resolved_any;
     let mut smallest_window: Option<i64> = None;
     let mut smallest_required: i64 = 0;
-    // How many candidates this request's own size ruled out. A survivor can
-    // still fail for an unrelated reason (an exhausted free-lane budget), and
-    // the terminal status must then blame the size the client can act on
-    // instead of reporting a rate limit it cannot.
-    let mut window_pruned: usize = 0;
     if prompt_context > 0 || requested_output > 0 {
         candidates.retain(|candidate| {
             let caps = state.capabilities_for_model(&candidate.provider, &candidate.model);
@@ -784,8 +775,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             if caps.context_window >= required {
                 true
             } else {
-                window_pruned += 1;
-                smallest_window = Some(smallest_window.map_or(caps.context_window, |w: i64| w.max(caps.context_window)));
+                smallest_window = Some(
+                    smallest_window
+                        .map_or(caps.context_window, |w: i64| w.max(caps.context_window)),
+                );
                 smallest_required = smallest_required.max(required);
                 false
             }
@@ -1306,41 +1299,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         join_compression_meta(compression_header_value.clone(), post.header),
                     );
                 }
-                TryResult::FreeQuota(err, _retry_after_ms) => {
-                    // The inner free-lane loop already learned from these 429s
-                    // (per-account cooldown, or the egress scope). The model is
-                    // not at fault — a sibling free model, or the combo's next
-                    // paid/Go step, may still serve — so it must not be cooled.
-                    tracing::warn!(
-                        provider = %cand.provider, model = %cand.model, status = err.status,
-                        "free-lane quota exhausted after trying every credential; not cooling the model"
-                    );
-                    lanes.push((cand.provider.clone(), err.clone()));
-                    last_err = Some(err);
-                    continue;
-                }
                 TryResult::Next(err) => {
-                    // A `FreeUsageLimitError` is a budget signal, not a verdict
-                    // about this model. Do not cool the id: another free model
-                    // can still serve while this one is rate-limited. The same
-                    // holds for a *local* budget refusal that never reached the
-                    // upstream (`QUOTA_ERROR_CODE`).
-                    if crate::opencode_free::is_free_lane_provider(&cand.provider)
-                        && (crate::opencode_free::is_free_usage_limit(err.status, &err.message)
-                            || err.code == crate::opencode_free_budget::QUOTA_ERROR_CODE
-                            || err.code == crate::opencode_free_budget::SATURATED_ERROR_CODE
-                            || err.code == crate::upstream::bun::EGRESS_ERROR_CODE)
-                    {
-                        // An egress failure (dead proxy) is likewise not a
-                        // verdict about the model or the lane's upstream.
-                        tracing::warn!(
-                            provider = %cand.provider, model = %cand.model,
-                            "free-lane quota or egress failure; not cooling the model"
-                        );
-                        lanes.push((cand.provider.clone(), err.clone()));
-                        last_err = Some(err);
-                        continue;
-                    }
                     let kind = FailureKind::from_status(err.status);
                     // A request-capability 404 from a multiplexing provider
                     // (OpenRouter) is a statement about the *request*, not about
@@ -1358,9 +1317,6 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         // candidate often serves the same request fine. Treat it
                         // as a model-level verdict (no provider cooldown) and
                         // keep walking the chain.
-                        if crate::opencode_free::is_opencode_tier(&cand.provider) {
-                            crate::opencode_free::record_verdict(&cand.model, &cand.provider, err.status, &err.message, account.as_ref().map(|a| a.label()).as_deref());
-                        }
                         tracing::warn!(
                             provider = %cand.provider, model = %cand.model, status = err.status,
                             msg = %err.message, "candidate rejected the request; falling back"
@@ -1382,16 +1338,8 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     //    host or every model behind it is down. Cooling the
                     //    account instead parked the account's other, perfectly
                     //    healthy models (measured: a 429 on one custom-provider
-                    //    model cooled both accounts entirely);
-                    //  * the OpenCode verdicts (region block, unsupported,
-                    //    delisted) are learned per model by
-                    //    `opencode_free::record_verdict` and never imply a
-                    //    provider-wide fault.
-                    let rate_limited = kind == FailureKind::RateLimit;
-                    let model_level = rate_limited
-                        || (crate::opencode_free::is_opencode_tier(&cand.provider)
-                            && crate::opencode_free::classify_failure(err.status, &err.message)
-                                .is_some_and(|reason| reason.is_model_level()));
+                    //    model cooled both accounts entirely).
+                    let model_level = kind == FailureKind::RateLimit;
                     if model_level {
                         // Cool the *model*, never the provider: the siblings of
                         // this id may still have quota, and freezing the whole
@@ -1459,53 +1407,20 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // When nothing could even be dispatched, the honest upstream status is
     // "temporarily unavailable", not a bare bad gateway, and callers get a
     // Retry-After so they can wait for the cooldown instead of giving up.
-    let status = terminal.as_ref().map(|e| e.status).unwrap_or(502);
-    let status = if dispatched_anything { status } else { 503 };
-    // This request's size already ruled candidates out, and every surviving
-    // failure is the free lane's *own* budget verdict — a wall the client
-    // cannot act on. An exhausted budget answers 429 with a Retry-After up to a
-    // day away, so a client that only sees "rate limited" retries into the same
-    // refusal; the size is the one thing it *can* change. A sibling candidate
-    // that failed for any other reason keeps ownership of the verdict: the
-    // request may well fit, and calling it too large would send the client to
-    // compact a conversation that was never the problem.
-    let size_explains_failure =
-        size_blames_the_request(window_pruned, smallest_window, &lanes, &skipped, terminal.as_ref());
-    if size_explains_failure {
-        let window = smallest_window.unwrap_or(0);
-        let required = smallest_required.max(1);
-        let e = ApiError::context_window_exceeded(required, window, &req.model_str);
-        tracing::warn!(
-            model = %req.model_str,
-            combo = %if combo_name.is_empty() { "-" } else { &combo_name },
-            window_pruned,
-            required,
-            window,
-            attempts,
-            "request failed: the request exceeds every windowed candidate and the surviving lane has no budget"
-        );
-        state.log_request(crate::state::RequestLogEntry {
-            ts_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
-            model: req.model_str.clone(),
-            combo: None,
-            combo_known: true,
-            routed_model: None,
-            provider: None,
-            account: None,
-            requester: req.requester.clone(),
-            endpoint: req.endpoint.clone(),
-            reasoning_effort: req.reasoning_effort.clone(),
-            client_ip: req.client_ip.clone(),
-            status: e.status,
-            latency_ms: started.elapsed().as_millis() as u64,
-            tokens_saved,
-            compressed: compressed_flag,
-            prompt_tokens: prompt_context.max(0) as u64,
-            completion_tokens: 0,
-            stream: req.stream,
-        });
-        return e.into();
-    }
+    //
+    // A quota gate is the exception: when every account sat behind a spent
+    // budget, the earliest reset is known, so the answer is a 429 that names
+    // the budget (upstream: ALL_TARGETS_SKIPPED answers 429 whenever an
+    // earliest retry instant exists, 503 only when it does not —
+    // `comboAttemptLoop.ts:805-819@v3.8.55`).
+    let quota_gated = !dispatched_any && quota_gate.any();
+    let status = if dispatched_any {
+        terminal.as_ref().map(|e| e.status).unwrap_or(502)
+    } else if quota_gated {
+        429
+    } else {
+        503
+    };
     let mut message = format!(
         "All providers failed for model '{}' (combo '{}', attempts: {attempts}).",
         req.model_str,
@@ -1559,18 +1474,6 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             })
             .max()
             .unwrap_or(0);
-        // A subscription window that published its reset is the most precise
-        // wait we can offer: tell the client when the tier comes back instead
-        // of leaving it to retry blindly against a guaranteed 429. A chain made
-        // only of free Go models is not waiting on that window — their own 429
-        // is a different budget, so borrowing the subscription reset would
-        // report "subscription quota exhausted, resets in 6h" for the wrong
-        // clock.
-        let quota_wait = if chain_has_subscription_gated(&candidates) {
-            crate::opencode_quota::gated(now_ms()).unwrap_or(0) as i64
-        } else {
-            0
-        };
         // A pure rate-limit refusal carries no cooldown at all, yet the
         // client still has to wait for the provider's min interval before the
         // next attempt can be admitted. Without the floor the 503 carries no
@@ -1580,11 +1483,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         } else {
             0
         };
-        cooldown
-            .max(quota_wait)
-            .max(model_cooldown)
-            .max(rate_floor)
-            .max(budget_wait)
+        cooldown.max(model_cooldown).max(rate_floor)
     };
     // One request-level line so an operator reading the journal can see the
     // outcome directly. Without it the failure is only visible as a trail of
@@ -1765,45 +1664,19 @@ fn error_meaning(e: &ApiError) -> u8 {
     }
 }
 
-/// Should the terminal verdict blame the request's size rather than what the
-/// surviving candidates refused on?
+/// Decide whether one observed lane is a terminal quota exhaustion.
 ///
-/// Only when the size has already eliminated candidates *and* every remaining
-/// failure is the free lane's own spent budget. That budget answers 429 with a
-/// Retry-After up to a day away, so a client reading "rate limited" retries into
-/// the same wall forever, while the size is the one thing it can change. Any
-/// other failure — a 5xx, an egress fault, a saturated pool that clears in
-/// seconds — means the request may well fit, and claiming otherwise would send
-/// the client to compact a conversation that was never the problem.
-fn size_blames_the_request(
-    window_pruned: usize,
-    smallest_window: Option<i64>,
-    lanes: &[(String, ApiError)],
-    skipped: &[String],
-    terminal: Option<&ApiError>,
-) -> bool {
-    if window_pruned == 0 || smallest_window.is_none() {
-        return false;
-    }
-    // A candidate that survived the size filter but was never dispatched (a
-    // cooling account, an open circuit, a rate queue) can still hold this
-    // request. The size is therefore not what failed it, and retrying later is
-    // the right advice: leave the verdict alone.
-    if !skipped.is_empty() {
-        return false;
-    }
-    let spent = crate::opencode_free_budget::QUOTA_ERROR_CODE;
-    // The representative verdict must itself be the spent budget, and every
-    // lane must agree. An empty lane list says nothing, so it never qualifies:
-    // an unsupported `all()` over it would otherwise be vacuously true.
-    if !terminal.is_some_and(|e| e.code == spent) {
-        return false;
-    }
-    !lanes.is_empty() && lanes.iter().all(|(_, e)| e.code == spent)
-}
-
-/// Pick the terminal error for a failed combo, knowing **which lane** each
-/// failure came from.
+/// Parity with `isQuotaExhaustionFailure` in
+/// `open-sse/services/combo/quotaExhaustion.ts`, restricted to the parts this
+/// slice ports: the status gate and the *text* phrase fallback. The status
+/// gate admits 402, 429, and 403 only - every other status can never imply
+/// quota exhaustion.
+///
+/// Gemini's own metric is authoritative and is consulted first: a
+/// minute-scale metric (RPM/TPM) is an explicit *false* verdict, so a body
+/// that still repeats a durable phrase stays a rate limit; the daily metric
+/// (RPD) is a *true* verdict; an unrecognized metric falls through to the
+/// text check.
 ///
 /// The chain is ordered by preference, so the head lane's verdict is the
 /// representative one. A quota exhaustion reported by a *different* lane is
@@ -2184,11 +2057,15 @@ fn quota_refusal(result: &TryResult) -> Option<&ApiError> {
 /// reached". Payment and auth answers stay candidate-level: those belong to the
 /// account too, but retrying them would only repeat the same refusal.
 fn is_account_quota_refusal(cand: &combo::Candidate, err: &ApiError) -> bool {
-    if err.status != 429 || !subscription_gated(&cand.provider, &cand.model) {
-        return false;
-    }
-    // A free-lane budget refusal is handled by the free lane's own rotation.
-    !crate::opencode_free::is_free_usage_limit(err.status, &err.message)
+    err.status == 429 && subscription_gated(&cand.provider, &cand.model)
+}
+
+/// Does the Go subscription-quota gate cover this model?
+///
+/// The paid ids draw against the subscription; the tier also re-exports
+/// zero-cost models, which keep serving while the paid window is spent.
+fn subscription_gated(provider: &str, model: &str) -> bool {
+    provider == "opencode-go" && !crate::router::combo::is_free_model(provider, model)
 }
 
 // ---------------------------------------------------------------------------
@@ -2424,484 +2301,10 @@ struct AttemptContext {
     started: std::time::Instant,
     tokens_saved: i64,
     compressed: bool,
-    /// The account drawn for this attempt (None: config/env credential or the
-    /// anonymous free lane). Chosen by the caller so the circuit store can name
-    /// the same account when recording the outcome.
+    /// The account drawn for this attempt (None: config/env credential).
+    /// Chosen by the caller so the circuit store can name the same account
+    /// when recording the outcome.
     account: Option<crate::state::AccountCredential>,
-    /// Free lane only: the exact `Authorization` bearer the budget planner
-    /// reserved for this attempt (an account key or the literal `public`).
-    lane_credential: Option<String>,
-    /// Free lane only: a specific `ses_*` session to send (a warm-session
-    /// fallback). `None` derives one from the conversation memo.
-    lane_session: Option<String>,
-    /// Free lane only: the exact egress the budget planner reserved for this
-    /// attempt (Direct, or the account's/pool's proxy). `None` falls back to the
-    /// account's `proxy_url`.
-    lane_egress: Option<crate::upstream::bun::Egress>,
-}
-
-/// Is this candidate on the anonymous OpenCode Zen free lane?
-///
-/// The roster is discovered from the live Zen directory and models.dev cost
-/// data (see `crate::opencode_free`), so this stays true after a rollout
-/// removes a model — unlike a hardcoded suffix list.
-fn is_opencode_free_lane(provider: &str, model: &str) -> bool {
-    crate::opencode_free::is_free_lane_provider(provider)
-        && crate::opencode_free::decide(model, provider).allowed
-}
-
-/// Does the discovered OpenCode Go subscription-quota gate cover this model?
-///
-/// The reading describes what the *subscription* has left, and only paid ids
-/// draw against it. The Go tier also re-exports zero-cost models (`-free` names
-/// such as `beam-free` / `step-5-preview-free`, or a catalog zero-cost
-/// verdict); those keep serving when the subscription window is spent. Gating
-/// on the provider alone deleted every free Go model from the combo chain, so
-/// `coding-free` could not fall through to `beam-free` at 100% usage.
-fn subscription_gated(provider: &str, model: &str) -> bool {
-    provider == "opencode-go" && !crate::router::combo::is_free_model(provider, model)
-}
-
-/// Whether any candidate in the chain is actually covered by that gate.
-///
-/// The terminal Retry-After must not borrow the paid window's reset for a chain
-/// that contains only free Go models: their own 429 comes from a different
-/// budget, and a subscription-shaped hint would make the caller wait out the
-/// wrong clock.
-fn chain_has_subscription_gated(candidates: &[combo::Candidate]) -> bool {
-    candidates
-        .iter()
-        .any(|candidate| subscription_gated(&candidate.provider, &candidate.model))
-}
-
-/// Try one free-lane candidate across the provider's credential pool.
-///
-/// The candidate stays the same; only the credential changes. That is the whole
-/// point of the pool: a 429 answers one key (or the shared egress), so a
-/// sibling account usually still has budget for the *same* model — switching
-/// provider/model would walk away from a free lane that is merely key-scoped.
-/// The anonymous `public` credential is the pool's last entry, and the budget
-/// planner skips it locally when its own window is spent.
-///
-/// Returns the account behind the outcome so the caller can name the same
-/// circuit key in its success/failure bookkeeping.
-async fn try_free_lane_candidate(
-    state: &Arc<AppState>,
-    req: &ChatRequest,
-    cand: &combo::Candidate,
-    entry: &RegistryEntry,
-    started: Instant,
-    tokens_saved: i64,
-    compressed: bool,
-) -> (Option<crate::state::AccountCredential>, TryResult) {
-    use crate::opencode_free_budget::{self as budget, Begin};
-
-    let mode = state.config.opencode_free_credential_mode;
-    let limits = budget::BudgetLimits::from_config(&state.config);
-    // The conversation's session comes from the persistent memo; a warm-session
-    // retry below may swap it for an id the upstream already accepted. The same
-    // seed also gives the anonymous proxy pool its sticky exit, so every turn
-    // of a conversation starts on the same egress.
-    let seed = crate::opencode_free::conversation_seed(&req.body);
-    let credentials = budget::lane_credentials(
-        state,
-        &cand.provider,
-        &cand.model,
-        mode,
-        now_ms(),
-        &seed,
-    );
-    let mut lane_session = crate::opencode_free::session_for(&seed, now_ms());
-    let mut warm_retried = false;
-    let mut tried: Vec<String> = Vec::new();
-    // A tunnel failure is retried on the next proxy exit, not reported as a
-    // quota/deadline verdict; keep the last one in case the whole pool fails.
-    let mut last_egress_error: Option<ApiError> = None;
-    let slot_deadline = Instant::now() + Duration::from_millis(budget::SLOT_WAIT_MS);
-    let mut last_account: Option<crate::state::AccountCredential> = None;
-    loop {
-        match budget::begin(&credentials, &limits, &tried, now_ms()) {
-            Begin::Ready(credential, guard) => {
-                let circuit_key = credential
-                    .account
-                    .as_ref()
-                    .map(|account| account.circuit_key(&cand.provider))
-                    .unwrap_or_else(|| cand.provider.clone());
-                // Provider concurrency is tracked exactly like a normal
-                // candidate; the budget guard below it is the *per-credential*
-                // in-flight cap.
-                let _circuit = state.circuits.begin_request_guard(&circuit_key);
-                last_account = credential.account.clone();
-                let result = try_candidate(
-                    state,
-                    req,
-                    cand,
-                    entry,
-                    &AttemptContext {
-                        started,
-                        tokens_saved,
-                        compressed,
-                        account: credential.account.clone(),
-                        lane_credential: Some(credential.secret.clone()),
-                        lane_session: Some(lane_session.clone()),
-                        lane_egress: Some(credential.egress.clone()),
-                    },
-                )
-                .await;
-                drop(guard);
-                match result {
-                    TryResult::FreeQuota(mut error, mut retry_after_ms) => {
-                        // A long Retry-After on a session the upstream has not
-                        // accepted before is the session-admission quota, not
-                        // the request budget. Retry the same body once with an
-                        // already-accepted (warm) session; only a 429 on that
-                        // retry proves the quota itself is exhausted.
-                        if state.config.opencode_free_session_fallback
-                            && !warm_retried
-                            && budget::classify_quota_429(retry_after_ms)
-                                == budget::QuotaClass::Daily
-                            && !crate::opencode_free::is_warm_session(
-                                &cand.provider,
-                                &lane_session,
-                            )
-                        {
-                            if let Some(warm) =
-                                crate::opencode_free::warm_session_for(&cand.provider)
-                            {
-                                warm_retried = true;
-                                let warm_prefix: String = warm.chars().take(6).collect();
-                                tracing::info!(
-                                    provider = %cand.provider, model = %cand.model,
-                                    credential = %budget::mask_bucket(&credential.bucket),
-                                    warm_session = %warm_prefix,
-                                    retry_after_ms,
-                                    "opencode free lane: fresh session refused with a long Retry-After; retrying once with a warm session"
-                                );
-                                // The refused attempt never reached the quota.
-                                budget::refund(&credential.bucket);
-                                // `free_warm_retry` no longer reserves on its own
-                                // (the exhaustion probe uses a different
-                                // reservation), so take the slot here.
-                                let warm_guard = match budget::begin(
-                                    std::slice::from_ref(&credential),
-                                    &limits,
-                                    &[],
-                                    now_ms(),
-                                ) {
-                                    Begin::Ready(_, guard) => guard,
-                                    _ => return (last_account, TryResult::Next(budget::quota_error(&budget::Exhaustion {
-                                        reset_at_ms: budget::window_reset_at(now_ms()),
-                                        cooldown_until_ms: 0,
-                                        egress: false,
-                                    }))),
-                                };
-                                if let Some((retry_account, retry_result)) = free_warm_retry(
-                                    state,
-                                    req,
-                                    cand,
-                                    entry,
-                                    &credential,
-                                    &warm,
-                                    started,
-                                    tokens_saved,
-                                    compressed,
-                                )
-                                .await
-                                {
-                                    drop(warm_guard);
-                                    match retry_result {
-                                        TryResult::Responded(response, usage) => {
-                                            crate::opencode_free::note_session_admission_refusal(
-                                                now_ms(),
-                                            );
-                                            crate::opencode_free::rebind_session(
-                                                &seed,
-                                                &warm,
-                                                now_ms(),
-                                            );
-                                            tracing::info!(
-                                                provider = %cand.provider, model = %cand.model,
-                                                warm_session = %warm_prefix,
-                                                result = 200,
-                                                "opencode free lane: warm session served the request; new-session admission is blocked"
-                                            );
-                                            return (
-                                                retry_account,
-                                                TryResult::Responded(response, usage),
-                                            );
-                                        }
-                                        TryResult::FreeQuota(next_error, next_retry) => {
-                                            tracing::info!(
-                                                provider = %cand.provider, model = %cand.model,
-                                                warm_session = %warm_prefix,
-                                                result = 429,
-                                                "opencode free lane: warm session was refused too; treating this as quota exhaustion"
-                                            );
-                                            error = next_error;
-                                            retry_after_ms = next_retry;
-                                            lane_session = warm;
-                                        }
-                                        other => return (retry_account, other),
-                                    }
-                                }
-                            }
-                        }
-                        let outcome = budget::note_quota_429(
-                            &credential.bucket,
-                            &cand.model,
-                            now_ms(),
-                            retry_after_ms,
-                            &limits,
-                        );
-                        tracing::warn!(
-                            provider = %cand.provider, model = %cand.model,
-                            credential = %budget::mask_bucket(&credential.bucket),
-                            anonymous = credential.anonymous,
-                            class = outcome.class.as_str(),
-                            learned_limit = outcome.learned_limit,
-                            learned_at_ms = outcome.learned_at_ms,
-                            scope = outcome.scope.as_str(),
-                            retry_after_ms,
-                            "opencode free lane: quota 429; cooling this credential"
-                        );
-                        if outcome.low_usage_suspected {
-                            // A daily-class 429 after barely any accepted
-                            // requests: almost certainly the upstream refusing
-                            // fresh sessions, not the request quota. Back off
-                            // briefly only; no learned ceiling, no window park.
-                            tracing::warn!(
-                                provider = %cand.provider, model = %cand.model,
-                                credential = %budget::mask_bucket(&credential.bucket),
-                                short_quota_refusals = outcome.short_quota_refusals,
-                                cooldown_until_ms = outcome.cooldown_until_ms,
-                                "opencode free lane: low-usage 429 — suspected session admission rather than quota exhaustion; short cooldown only"
-                            );
-                        }
-                        tried.push(credential.bucket);
-                        if outcome.egress_learned {
-                            // A second account of the same model failed inside
-                            // the probe window: the budget follows the egress,
-                            // so trying the remaining accounts would only burn
-                            // one 429 each. `note_quota_429` parked them all.
-                            tracing::warn!(
-                                provider = %cand.provider, model = %cand.model,
-                                "opencode free lane: budget is egress-scoped (two credentials answered 429 within the probe window); parking every credential for this UTC window"
-                            );
-                            return (last_account, TryResult::FreeQuota(error, retry_after_ms));
-                        }
-                        continue;
-                    }
-                    TryResult::Responded(response, usage) => {
-                        // A 2xx on the account we switched to settles the
-                        // scope as account-local (see `note_success`).
-                        budget::note_success(&credential.bucket, &cand.model, now_ms());
-                        return (credential.account, TryResult::Responded(response, usage));
-                    }
-                    TryResult::Next(error)
-                        if error.code == crate::upstream::bun::EGRESS_ERROR_CODE =>
-                    {
-                        // The proxy/tunnel failed before the upstream saw the
-                        // request: the reservation was not upstream quota
-                        // consumption, so give it back and rotate to the next
-                        // exit (the next candidate is a different proxy, or a
-                        // sibling account for a per-account proxy).
-                        tracing::warn!(
-                            provider = %cand.provider, model = %cand.model,
-                            bucket = %budget::mask_bucket(&credential.bucket),
-                            egress = %credential.egress.masked_label(),
-                            msg = %error.message,
-                            "opencode free lane: egress failed; rotating to the next exit"
-                        );
-                        budget::refund(&credential.bucket);
-                        tried.push(credential.bucket);
-                        last_egress_error = Some(error);
-                        continue;
-                    }
-                    other => return (credential.account, other),
-                }
-            }
-            Begin::Busy => {
-                // Every credential is idle but at its in-flight cap: wait a
-                // short bounded while instead of failing a healthy request.
-                if Instant::now() >= slot_deadline {
-                    tracing::warn!(
-                        provider = %cand.provider, model = %cand.model,
-                        wait_ms = budget::SLOT_WAIT_MS,
-                        "opencode free lane: every credential is at its in-flight cap; skipping without an upstream request"
-                    );
-                    return (last_account, TryResult::Next(budget::concurrency_error()));
-                }
-                tokio::time::sleep(Duration::from_millis(budget::SLOT_POLL_MS)).await;
-            }
-            Begin::Exhausted(exhaustion) => {
-                // A pool that failed at the transport level is a more useful
-                // verdict than "every credential is spent": no upstream request
-                // was ever refused for quota.
-                if let Some(error) = last_egress_error.take() {
-                    tracing::warn!(
-                        provider = %cand.provider, model = %cand.model,
-                        exits = tried.len(),
-                        "opencode free lane: every attempted proxy exit failed; reporting the last egress error"
-                    );
-                    return (last_account, TryResult::Next(error));
-                }
-                // Egress scope was already logged once when it was learned; a
-                // combo holding many free ids would otherwise repeat the same
-                // warning per candidate. Account-level exhaustion is new
-                // information and stays at warn.
-                if exhaustion.egress {
-                    tracing::debug!(
-                        provider = %cand.provider, model = %cand.model,
-                        reset_at_ms = exhaustion.reset_at_ms,
-                        "opencode free lane: egress-parked window; skipping without an upstream request"
-                    );
-                } else {
-                    tracing::warn!(
-                        provider = %cand.provider, model = %cand.model,
-                        reset_at_ms = exhaustion.reset_at_ms,
-                        credentials = credentials.len(),
-                        tried = tried.len(),
-                        "opencode free lane: no credential has budget left; skipping without an upstream request"
-                    );
-                }
-                // The local verdict only covers requests *this gateway* spent.
-                // A warm session the upstream already accepted keeps serving
-                // after the new-session admission quota runs out, so give the
-                // lane one probe before reporting exhaustion: without this a
-                // parked window also silences the whole session-memo feature.
-                //
-                // `begin_warm_probe` ignores the quota verdict for a single
-                // dispatch, which is the only way to disprove it. Refused ids
-                // are recorded so a dead session cannot monopolise the probe.
-                // `warm_retried` means the admission fallback above already
-                // spent a warm dispatch on this candidate: probing again would
-                // charge the same bucket twice and skew its accounting.
-                if state.config.opencode_free_session_fallback && !warm_retried {
-                    for warm in crate::opencode_free::warm_session_candidates(&cand.provider)
-                        .into_iter()
-                        .take(WARM_PROBE_ATTEMPTS)
-                    {
-                        let Begin::Ready(probe_credential, probe_guard) =
-                            budget::begin_warm_probe(&credentials, &limits, &tried, now_ms())
-                        else {
-                            break;
-                        };
-                        let warm_prefix: String = warm.chars().take(6).collect();
-                        tracing::info!(
-                            provider = %cand.provider, model = %cand.model,
-                            credential = %budget::mask_bucket(&probe_credential.bucket),
-                            warm_session = %warm_prefix,
-                            "opencode free lane: budget exhausted, probing a warm session"
-                        );
-                        let result = free_warm_retry(
-                            &state,
-                            &req,
-                            &cand,
-                            &entry,
-                            &probe_credential,
-                            &warm,
-                            started,
-                            tokens_saved,
-                            compressed,
-                        )
-                        .await;
-                        match result {
-                            Some((account, TryResult::FreeQuota(_, _)))
-                            | Some((account, TryResult::Next(_))) => {
-                                // The probe reached the upstream and was
-                                // refused: this id is dead, demote it and let
-                                // the next candidate have the slot.
-                                budget::refund(&probe_credential.bucket);
-                                drop(probe_guard);
-                                crate::opencode_free::note_warm_session_refused(
-                                    &cand.provider,
-                                    &warm,
-                                );
-                                last_account = account.or(last_account);
-                                continue;
-                            }
-                            Some((account, other)) => {
-                                // A served probe disproves the exhaustion for
-                                // this session, so reopen the window.
-                                drop(probe_guard);
-                                budget::note_success(&probe_credential.bucket, &cand.model, now_ms());
-                                crate::opencode_free::note_session_success(&cand.provider, &warm);
-                                tracing::info!(
-                                    provider = %cand.provider, model = %cand.model,
-                                    warm_session = %warm_prefix,
-                                    "opencode free lane: warm probe served; reopening the parked window"
-                                );
-                                return (account.or(last_account), other);
-                            }
-                            None => {
-                                // No slot could be reserved for the probe.
-                                drop(probe_guard);
-                                budget::refund(&probe_credential.bucket);
-                                break;
-                            }
-                        }
-                    }
-                }
-                return (last_account, TryResult::Next(budget::quota_error(&exhaustion)));
-            }
-        }
-    }
-}
-
-/// How many warm sessions a single exhaustion probe may try. Bounded so a lane
-/// whose warm set is entirely dead still fails fast instead of replaying the
-/// whole pool on every request.
-const WARM_PROBE_ATTEMPTS: usize = 3;
-
-/// One bounded retry of the same request on a warm session.
-///
-/// The caller reserves the slot: the exhaustion-probe path uses
-/// [`crate::opencode_free_budget::begin_warm_probe`] because the plain
-/// reservation would refuse the very request that disproves the park. Returns
-/// `None` only when the slot reservation already happened upstream of this call
-/// and no dispatch could be made.
-#[allow(clippy::too_many_arguments)]
-async fn free_warm_retry(
-    state: &Arc<AppState>,
-    req: &ChatRequest,
-    cand: &combo::Candidate,
-    entry: &RegistryEntry,
-    credential: &crate::opencode_free_budget::LaneCredential,
-    warm_session: &str,
-    started: Instant,
-    tokens_saved: i64,
-    compressed: bool,
-) -> Option<(Option<crate::state::AccountCredential>, TryResult)> {
-    let circuit_key = credential
-        .account
-        .as_ref()
-        .map(|account| account.circuit_key(&cand.provider))
-        .unwrap_or_else(|| cand.provider.clone());
-    let _circuit = state.circuits.begin_request_guard(&circuit_key);
-    let result = try_candidate(
-        state,
-        req,
-        cand,
-        entry,
-        &AttemptContext {
-            started,
-            tokens_saved,
-            compressed,
-            account: credential.account.clone(),
-            lane_credential: Some(credential.secret.clone()),
-            lane_session: Some(warm_session.to_string()),
-            lane_egress: Some(credential.egress.clone()),
-        },
-    )
-    .await;
-    Some((credential.account.clone(), result))
-}
-
-fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
 }
 
 /// Fields an OpenAI Chat message may carry to OpenCode Go.
@@ -3899,11 +3302,7 @@ async fn try_candidate(
         wire_entry.format = forced;
     }
     let want_stream = req.stream;
-    let free_lane = is_opencode_free_lane(&cand.provider, &cand.model);
-    // The anonymous lane only answers a streaming, agent-shaped body
-    // (`stream: true` + the official prompt and `read` tool) — see
-    // `crate::opencode_free::apply_agent_shape`.
-    let upstream_stream = want_stream || wire_entry.force_stream || free_lane;
+    let upstream_stream = want_stream || wire_entry.force_stream;
 
     let mut upstream_body = translate_request_body(
         req.inbound_format,
@@ -4015,59 +3414,24 @@ async fn try_candidate(
     // only those constraints, only here after endpoint/provider resolution and
     // before serialization, so other providers' bodies stay untouched.
     upstream_body = normalize_openrouter_tool_schemas(&cand.provider, &upstream_body);
-    // The anonymous lane only answers a streaming, agent-shaped body: the
-    // official CLI system prompt, the official `read` tool and one canonical
-    // `ses_` session. See `crate::opencode_free::apply_agent_shape`.
-    if free_lane {
-        if let Some(wire) = crate::opencode_free::LaneWire::from_format(wire_format) {
-            crate::opencode_free::apply_agent_shape(&mut upstream_body, &cand.model, wire);
-        }
-    }
     // Managed dashboard connections participate in routing: their stored
     // key/base (overlay) win over static config; blanks fall through.
     //
-    // Credential choice on the free lane is deliberate: a *keyed* call to a Zen
-    // free model is gated by the workspace's "Allow free endpoints" privacy
-    // setting and answers 400 `Free models may train on request data` until the
-    // operator opts in (live-checked 2026-10-16), while the literal `public`
-    // credential answers 200 for that same model. So the lane authenticates
-    // anonymously by default even when the provider carries a key;
-    // `OMNIROUTE_OPENCODE_FREE_USE_KEY=true` uses the configured key instead,
-    // for workspaces that have enabled the opt-in.
     // A provider may carry several managed accounts. Draw one for this request
     // (round-robin, skipping accounts whose own key is cooling) instead of
     // always using whichever connection was saved last. With no managed
     // account the config/env credential still applies, so single-credential
     // setups are untouched.
     let account = ctx.account.clone();
-    let configured_key = match &account {
+    let key_override = match &account {
         Some(a) => a.api_key.clone(),
         None => state.api_key_for(&cand.provider),
-    };
-    // The lane's credential rule (key when opted in and accepted, else the
-    // literal `public`) is shared with the dashboard probes so a "test" button
-    // and a real request can never disagree.
-    let key_override = if free_lane {
-        // The budget planner already reserved exactly which credential this
-        // attempt uses: a specific account's key, the env/config key, or the
-        // literal `public`. The fallback below only serves direct callers that
-        // skip the planner.
-        ctx.lane_credential.clone().or_else(|| {
-            crate::opencode_free::lane_credential(
-                state.config.opencode_free_credential_mode
-                    == crate::opencode_free_budget::CredentialMode::Key,
-                configured_key.clone(),
-                now_ms(),
-            )
-        })
-    } else {
-        configured_key.clone()
     };
     // Which account serves this request — the caller logs it, so an idle
     // account cannot stay invisible.
     let account_label = account.as_ref().map(|a| a.label());
     let _ = &account_label;
-    let (url, mut headers) = match build_upstream_request(
+    let (url, headers) = match build_upstream_request(
         &state.config,
         &state.registry,
         &wire_entry,
@@ -4086,60 +3450,6 @@ async fn try_candidate(
     ) {
         Ok(v) => v,
         Err(e) => return TryResult::Next(e),
-    };
-    // The free tier moved off `/zen/v1` on 2026-10-14: the client takes its
-    // base URL from the models.dev catalog and the identical body is refused on
-    // `/zen/v1`. Paid models keep the registry base; only the zero-cost lane is
-    // re-homed here — first onto the flat `/inference/v1` route (the legacy
-    // fallback), then onto the 2.1 client's family route
-    // (`/inference/openai/v1/...`).
-    let mut url = url;
-    if free_lane {
-        if let Some(rehomed) = crate::opencode_free::inference_url(&url) {
-            tracing::debug!(url = %rehomed, "free-lane request re-homed onto the inference surface");
-            url = rehomed;
-        }
-        if let Some(family) = crate::opencode_free::lane_url(&url) {
-            tracing::debug!(url = %family, "free-lane request re-homed onto the family route");
-            url = family;
-        }
-    }
-    let mut lane_session: Option<String> = None;
-    if free_lane {
-        // A canonical, conversation-stable `ses_` id: the lane rejects the
-        // random shape with 429 FreeUsageLimitError, and groups both its budget
-        // and the upstream prompt cache by this value. The official client
-        // sends the same value under four header names. The same helper sets
-        // the 2.1 User-Agent and drops the Go-tier request id the inference
-        // surface refuses.
-        //
-        // The caller may pin a specific session (the admission fallback retries
-        // with an already-accepted one); otherwise the persistent memo derives
-        // it from the conversation, so a restart does not mint a new session.
-        let seed = crate::opencode_free::conversation_seed(&req.body);
-        let session = ctx
-            .lane_session
-            .clone()
-            .unwrap_or_else(|| crate::opencode_free::session_for(&seed, now_ms()));
-        crate::opencode_free::apply_lane_headers(&mut headers, &session);
-        lane_session = Some(session);
-    }
-
-    // The free lane goes through the Bun-shaped BoringSSL transport: the
-    // upstream fingerprints reqwest/rustls as not-the-official-client and
-    // answers every request with `429 FreeUsageLimitError`.
-    //
-    // The egress is resolved by the caller for the free lane (the budget
-    // planner expands the anonymous credential over the proxy pool); other
-    // providers never tunnel here.
-    let free_egress = if free_lane {
-        ctx.lane_egress.clone().or_else(|| {
-            Some(crate::upstream::bun::Egress::from_proxy_url(
-                account.as_ref().and_then(|account| account.proxy_url.as_deref()),
-            ))
-        })
-    } else {
-        None
     };
     let body_bytes = Bytes::from(upstream_body.to_string());
     let dispatched = if crate::oauth::is_subscription_provider(&cand.provider) {
@@ -4190,44 +3500,11 @@ async fn try_candidate(
 
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        // The free lane's quota 429 advertises its reset in `Retry-After`
-        // (about the next 00:00 UTC). Read it before the body is consumed.
-        let retry_after_ms = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(crate::opencode_free_budget::parse_retry_after_ms);
         let text = resp.text().await.unwrap_or_default();
-        // Learn from the lane: a region block, a delisted id or a per-IP 429
-        // is a statement about the model (or this egress), not a gateway bug,
-        // so the roster drops it for a bounded window.
-        crate::opencode_free::record_verdict(&cand.model, &cand.provider, status, &text, ctx.account.as_ref().map(|a| a.label()).as_deref());
-        // Free-quota 429: report it with its cooldown so the caller can cool
-        // the credential and try a sibling account instead of a sibling model.
-        if free_lane && crate::opencode_free::is_free_usage_limit(status, &text) {
-            let body_json = serde_json::from_str::<Value>(&text).ok();
-            return TryResult::FreeQuota(
-                crate::upstream::executor::upstream_error_with_text(
-                    status,
-                    body_json,
-                    Some(&text),
-                ),
-                retry_after_ms.unwrap_or(0),
-            );
-        }
-        // An OpenCode tier's gate refusal is a statement about the lane, not
-        // about this caller's credentials: forward it as a retryable
-        // "lane unavailable" so the client does not read the upstream 401/403
-        // class as a bad API key (see `ApiError::free_lane_unavailable`).
-        if crate::opencode_free::is_opencode_tier(&cand.provider)
-            && crate::opencode_free::is_lane_gate_refusal(status, &text)
-        {
-            return TryResult::Next(ApiError::free_lane_unavailable(&text));
-        }
         let body_json = serde_json::from_str::<Value>(&text).ok();
-        if crate::opencode_free::is_opencode_tier(&cand.provider) && status == 400 {
-            // Temporary probe for the DSH long-session 400: what size did the
-            // gateway think this request was when the upstream refused it?
+        if status == 400 {
+            // Temporary probe for long-session 400s: what size did the gateway
+            // think this request was when the upstream refused it?
             let body_bytes = serde_json::to_vec(&req.body).map(|b| b.len()).unwrap_or(0);
             let msg_count = req
                 .body
@@ -4249,7 +3526,7 @@ async fn try_candidate(
                 full_estimate = crate::compression::estimate_body_tokens(&req.body),
                 output_tokens = request_output_tokens(&req.body),
                 msg = %crate::upstream::executor::upstream_error_with_text(status, body_json.clone(), Some(&text)).message,
-                "opencode tier 400 probe"
+                "upstream 400 probe"
             );
         }
         // A context-length refusal is recoverable for a client that owns
@@ -4267,23 +3544,15 @@ async fn try_candidate(
                 &cand.model,
             ));
         }
-        // OpenCode answers an over-window prompt with a bare "Invalid
-        // request" (measured on beam-free: 150k words + a 131072 cap dies
-        // with exactly this, while 140k words + the same cap succeeds — the
-        // window is prompt + output reservation). Shape problems, by
-        // contrast, always arrive with a specific `[invalid_value] ...`
-        // detail, so a *generic* "Invalid request" on a large request is a
-        // size refusal whose true token count the chars/4 estimate missed:
-        // a real DSH long session measured raw 621k / conservative 807k
-        // while the upstream rejected it, i.e. the estimate undercounts by
-        // at least 14% even after the margin. Report the recoverable
-        // context error (at more than half the window accounted for) so a
-        // compaction-capable client shrinks and retries instead of dying
-        // on a generic 400; small malformed requests keep their honest 400.
-        if status == 400
-            && crate::opencode_free::is_opencode_tier(&cand.provider)
-            && is_generic_invalid_request(&text)
-        {
+        // An over-window prompt often arrives as a bare "Invalid request".
+        // Shape problems always carry a specific `[invalid_value] ...` detail,
+        // so a *generic* "Invalid request" on a large request is a size
+        // refusal whose true token count the chars/4 estimate missed. Report
+        // the recoverable context error (at more than half the window accounted
+        // for) so a compaction-capable client shrinks and retries instead of
+        // dying on a generic 400; small malformed requests keep their honest
+        // 400.
+        if status == 400 && is_generic_invalid_request(&text) {
             let caps = state.capabilities_for_model(&cand.provider, &cand.model);
             let estimate = conservative_prompt_tokens(&req.body);
             let required = combo::candidate_required_context_tokens(
@@ -4315,12 +3584,6 @@ async fn try_candidate(
             body_json,
             Some(&text),
         ));
-    }
-    crate::opencode_free::record_verdict(&cand.model, &cand.provider, status, "", ctx.account.as_ref().map(|a| a.label()).as_deref());
-    if let Some(session) = &lane_session {
-        // Only a 2xx makes a session warm: a refused session must never be
-        // recommended for reuse (see `opencode_free::note_session_success`).
-        crate::opencode_free::note_session_success(&cand.provider, session);
     }
 
     let content_type = resp
@@ -4364,9 +3627,6 @@ async fn try_candidate(
                     // Nothing is downstream yet, so fall through instead of
                     // delivering a silent `0|0` turn.
                     if upstream_content_is_empty(&full) || !value_has_output(&full) {
-                        if crate::opencode_free::is_opencode_tier(&cand.provider) {
-                            crate::opencode_free::record_verdict(&cand.model, &cand.provider, 502, "empty content", ctx.account.as_ref().map(|a| a.label()).as_deref());
-                        }
                         tracing::warn!(
                             provider = %cand.provider, model = %cand.model,
                             "upstream stream folded to empty content; falling back"
@@ -4385,16 +3645,10 @@ async fn try_candidate(
                             "upstream reported no usage on a folded stream; reporting an estimate"
                         );
                     }
-                    TryResult::Responded(
-                        json_response(translate_json_response(
-                            wire_format,
-                            req.inbound_format,
-                            &full,
-                            &cand.model,
-                        )),
-                        Some(u),
-                        post_tx.clone(),
-                    )
+                    // The accumulator already emits canonical Chat JSON, not
+                    // the provider's native JSON dialect. Translating it as
+                    // Responses/Gemini/Claude again drops content and usage.
+                    TryResult::Responded(json_response(translate_json_response(ProvFormat::OpenAI, req.inbound_format, &full, &cand.model)), Some(u))
                 }
                 Err(e) => TryResult::Next(e),
             }
@@ -4415,9 +3669,6 @@ async fn try_candidate(
         // input/output `0|0` row while the turn silently produces nothing. Fail
         // the candidate so the combo walks on to a model that answers.
         if upstream_content_is_empty(&upstream_json) || !value_has_output(&upstream_json) {
-            if crate::opencode_free::is_opencode_tier(&cand.provider) {
-                crate::opencode_free::record_verdict(&cand.model, &cand.provider, 502, "empty content", ctx.account.as_ref().map(|a| a.label()).as_deref());
-            }
             tracing::warn!(
                 provider = %cand.provider, model = %cand.model,
                 "upstream returned empty content; falling back"
@@ -5448,110 +4699,6 @@ pub fn sse_response(frames: Vec<Bytes>) -> axum::response::Response {
 mod tests {
     use super::*;
 
-    /// A fresh exhausted subscription reading, as discovery would install it:
-    /// the paid Go window is spent for the next six hours.
-    fn install_exhausted_subscription_quota() {
-        crate::opencode_quota::install(crate::opencode_quota::Usage {
-            provider: "opencode-go".into(),
-            url: "https://opencode.ai/zen/go/v1/usage".into(),
-            fetched_at_ms: now_ms(),
-            monthly: Some(crate::opencode_quota::Window {
-                status: "rate-limited".into(),
-                used_percent: 100.0,
-                resets_at_ms: Some(now_ms() + 6 * 3_600_000),
-            }),
-            ..Default::default()
-        });
-    }
-
-    fn candidate(provider: &str, model: &str, position: usize) -> combo::Candidate {
-        combo::Candidate {
-            provider: provider.to_string(),
-            model: model.to_string(),
-            combo: Some("coding-free".into()),
-            position,
-            weight: 1.0,
-            order_locked: false,
-        }
-    }
-
-    /// The subscription window belongs to the paid Go tier. Free ids on the
-    /// same provider bill the zero-cost lane, so an exhausted paid window must
-    /// not delete them from the chain — `coding-free` has to reach `beam-free`
-    /// at 100% usage.
-    #[test]
-    fn exhausted_subscription_quota_gates_only_paid_opencode_go_models() {
-        let _serial = crate::opencode_quota::serial_test_guard();
-        install_exhausted_subscription_quota();
-        assert!(
-            crate::opencode_quota::gated(now_ms()).is_some(),
-            "precondition: the installed reading is fresh and exhausted"
-        );
-        for model in ["beam-free", "iceman-contributor-free", "step-5-preview-free"] {
-            assert!(
-                crate::router::combo::is_free_model("opencode-go", model),
-                "{model} must classify as free"
-            );
-            assert!(
-                !subscription_gated("opencode-go", model),
-                "{model} must keep dispatching while the paid window is spent"
-            );
-        }
-        for model in ["glm-5.2", "deepseek-v4-pro", "mimo-v2.6-flash"] {
-            assert!(
-                !crate::router::combo::is_free_model("opencode-go", model),
-                "{model} is a paid id"
-            );
-            assert!(
-                subscription_gated("opencode-go", model),
-                "{model} must stay behind the subscription gate"
-            );
-        }
-        // The gate is provider-scoped: it never touches another provider.
-        assert!(!subscription_gated("openai", "gpt-5.2"));
-        assert!(!subscription_gated("openrouter", "some-model-free"));
-        crate::opencode_quota::clear();
-    }
-
-    /// A mixed Go chain loses only its paid steps; a free-only chain must not
-    /// borrow the paid window's reset for its Retry-After hint.
-    #[test]
-    fn a_mixed_opencode_go_chain_skips_only_the_paid_models() {
-        let _serial = crate::opencode_quota::serial_test_guard();
-        install_exhausted_subscription_quota();
-        let chain = vec![
-            candidate("opencode-go", "glm-5.2", 0),
-            candidate("opencode-go", "beam-free", 1),
-            candidate("opencode-go", "iceman-contributor-free", 2),
-            candidate("opencode-go", "step-5-preview-free", 3),
-            candidate("openai-compatible-beta", "glm-5.2", 4),
-        ];
-        let skipped: Vec<String> = chain
-            .iter()
-            .filter(|c| subscription_gated(&c.provider, &c.model))
-            .map(|c| format!("{}/{}", c.provider, c.model))
-            .collect();
-        assert_eq!(
-            skipped,
-            vec!["opencode-go/glm-5.2".to_string()],
-            "only the paid Go step may be skipped"
-        );
-        assert!(
-            chain_has_subscription_gated(&chain),
-            "the mixed chain is covered by the paid gate"
-        );
-        let free_only: Vec<combo::Candidate> = chain
-            .iter()
-            .filter(|c| !subscription_gated(&c.provider, &c.model))
-            .cloned()
-            .collect();
-        assert!(
-            !chain_has_subscription_gated(&free_only),
-            "a free-only chain must not borrow the subscription reset"
-        );
-        crate::opencode_quota::clear();
-    }
-
     #[test]
     fn candidate_output_reservation_clamps_to_candidate_ceiling() {
         // A client asking for 384k output must not disqualify a 200k-window
@@ -5704,58 +4851,6 @@ mod tests {
         let j = json!({"object": "chat.completion", "choices": []});
         let out = translate_json_response(ProvFormat::OpenAI, Format::OpenAI, &j, "m");
         assert_eq!(out, j);
-    }
-
-    #[test]
-    fn opencode_free_lane_forces_stream_and_injects_the_agent_shape() {
-        let mut body = json!({"model": "mimo-v2.6-flash-free", "messages": []});
-        crate::opencode_free::apply_agent_shape(
-            &mut body,
-            "mimo-v2.6-flash-free",
-            crate::opencode_free::LaneWire::Chat,
-        );
-        assert_eq!(body["stream"], true);
-        assert_eq!(body["tool_choice"], "none");
-        let names: Vec<&str> = body["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|tool| tool.pointer("/function/name").and_then(|n| n.as_str()))
-            .collect();
-        assert_eq!(names, vec!["read"]);
-        assert!(body["messages"][0]["content"].as_str().is_some_and(
-            |system| system.contains(crate::opencode_free::AGENT_PROMPT_MARKER)
-        ));
-    }
-
-    #[test]
-    fn opencode_free_lane_membership_is_catalog_driven() {
-        // The name rule covers a model whose metadata has not loaded yet...
-        assert!(is_opencode_free_lane("opencode-zen", "mimo-v2.6-flash-free"));
-        // ...and the verified bootstrap list covers an id without a `-free` name.
-        assert!(is_opencode_free_lane("opencode", "big-pickle"));
-        // The Go subscription tier and other providers are untouched.
-        assert!(!is_opencode_free_lane("opencode-go", "glm-5.2"));
-        assert!(!is_opencode_free_lane("openai", "gpt-5.2"));
-        // A blocklisted id is never treated as a free-lane model.
-        assert!(!is_opencode_free_lane("opencode-zen", "exo-free"));
-    }
-
-    #[test]
-    fn opencode_free_lane_responses_shape_uses_flat_tools() {
-        let mut body = json!({"model": "muse-spark-1.3-contributor-free", "input": []});
-        crate::opencode_free::apply_agent_shape(
-            &mut body,
-            "muse-spark-1.3-contributor-free",
-            crate::opencode_free::LaneWire::Responses,
-        );
-        assert_eq!(body["stream"], true);
-        assert_eq!(body["tools"][0]["name"], "read");
-        assert!(body["tools"][0].get("function").is_none());
-        assert_eq!(body["tool_choice"], "auto");
-        assert!(body["instructions"].as_str().is_some_and(
-            |instructions| instructions.contains(crate::opencode_free::AGENT_PROMPT_MARKER)
-        ));
     }
 
     #[test]
@@ -6109,86 +5204,6 @@ mod tests {
         }
     }
 
-    /// A reasoning model can spend its whole output budget thinking and return
-    /// only `reasoning_content` with `finish_reason: length` (measured live:
-    /// `max_tokens=15` → content "", reasoning 63 chars). The upstream
-    /// answered, so folding must not call that reply empty and fall back.
-    #[test]
-    fn reasoning_only_replies_are_not_empty() {
-        let reply = json!({
-            "id": "chatcmpl-r", "object": "chat.completion", "created": 1,
-            "model": "glm-5.3-flash",
-            "choices": [{"index": 0, "message": {
-                "role": "assistant", "content": "",
-                "reasoning_content": "Okay, the user said hi, so I greet back."
-            }, "finish_reason": "length"}]
-        });
-        assert!(value_has_output(&reply), "reasoning is output");
-        assert!(
-            !upstream_content_is_empty(&reply),
-            "a reasoning-only reply must not read as empty"
-        );
-        assert!(!reply_text_of(&reply).is_empty(), "the estimate sees it");
-    }
-
-    /// An actually-empty reply stays empty: no content, no reasoning, no tools.
-    #[test]
-    fn a_reply_with_neither_content_nor_reasoning_is_still_empty() {
-        let reply = json!({
-            "choices": [{"index": 0, "message": {
-                "role": "assistant", "content": ""
-            }, "finish_reason": "stop"}]
-        });
-        assert!(!value_has_output(&reply), "nothing was produced");
-        assert!(upstream_content_is_empty(&reply), "this is the real empty case");
-    }
-
-    /// The same spent-reasoning shape on the Anthropic wire: a `thinking`
-    /// block with no text block. zai/agentrouter and the opencode-go models
-    /// that `format_for_model` maps to Claude serve this shape.
-    #[test]
-    fn an_anthropic_thinking_block_is_output() {
-        let reply = json!({
-            "id": "msg-r", "type": "message", "role": "assistant",
-            "content": [{"type": "thinking", "thinking": "Planning the answer..."}],
-            "stop_reason": "max_tokens"
-        });
-        assert!(value_has_output(&reply), "a thinking block is output");
-        assert!(!upstream_content_is_empty(&reply), "not empty");
-    }
-
-    /// And on the Responses wire: a reasoning item that carries actual
-    /// reasoning (a summary, encrypted payload or content items) counts even
-    /// when no text was produced; a bare type tag does not.
-    #[test]
-    fn a_responses_reasoning_item_is_output() {
-        let with_summary = json!({
-            "id": "resp-r", "object": "response", "status": "incomplete",
-            "output": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "thought about it"}]}]
-        });
-        assert!(value_has_output(&with_summary), "a summarized reasoning item is output");
-
-        let with_payload = json!({
-            "output": [{"type": "reasoning", "encrypted_content": "opaque"}]
-        });
-        assert!(value_has_output(&with_payload), "an encrypted reasoning item is output");
-
-        let bare = json!({"output": [{"type": "reasoning", "summary": []}]});
-        assert!(!value_has_output(&bare), "a bare type tag is nothing to serve");
-    }
-
-    /// The safety-rewritten thinking block: its payload is opaque, so its
-    /// presence alone counts as produced reasoning.
-    #[test]
-    fn a_redacted_thinking_block_is_output() {
-        let reply = json!({
-            "id": "msg-r", "type": "message", "role": "assistant",
-            "content": [{"type": "redacted_thinking", "data": "opaque"}],
-            "stop_reason": "max_tokens"
-        });
-        assert!(value_has_output(&reply), "redacted thinking is still output");
-    }
-
     #[test]
     fn non_openai_compatible_providers_map_developer_to_system() {
         let mut body = json!({"messages": [{"role": "developer", "content": "rules"}]});
@@ -6206,109 +5221,6 @@ mod tests {
             ProvFormat::OpenAIResponses,
         );
         assert_eq!(body["messages"][0]["role"], "developer");
-    }
-
-    fn spent_budget() -> ApiError {
-        let mut e = ApiError::new(429, "every free-lane credential is exhausted or cooling");
-        e.code = crate::opencode_free_budget::QUOTA_ERROR_CODE.to_string();
-        e
-    }
-
-    fn saturated() -> ApiError {
-        let mut e = ApiError::new(429, "every credential is at its in-flight cap");
-        e.code = crate::opencode_free_budget::SATURATED_ERROR_CODE.to_string();
-        e
-    }
-
-    fn lanes_with(errors: Vec<ApiError>) -> Vec<(String, ApiError)> {
-        errors
-            .into_iter()
-            .map(|e| ("opencode".to_string(), e))
-            .collect()
-    }
-
-    /// The size owns the verdict only when it pruned candidates and every
-    /// remaining refusal is the free lane's spent budget. Anything else means
-    /// the request may fit, and calling it too large would send the client to
-    /// compact a conversation that was never the problem.
-    #[test]
-    fn size_blames_the_request_only_for_a_spent_budget_behind_a_pruned_pool() {
-        let spent = spent_budget();
-        let lanes = lanes_with(vec![spent_budget()]);
-        assert!(
-            size_blames_the_request(3, Some(1_048_576), &lanes, &[], Some(&spent)),
-            "spent budget behind pruned candidates is a size refusal"
-        );
-    }
-
-    #[test]
-    fn a_saturated_pool_keeps_its_own_retryable_verdict() {
-        // In-flight saturation clears in seconds; reporting 400 would tell the
-        // client to shrink a request that fits.
-        let sat = saturated();
-        let lanes = lanes_with(vec![saturated()]);
-        assert!(!size_blames_the_request(3, Some(1_048_576), &lanes, &[], Some(&sat)));
-    }
-
-    #[test]
-    fn a_sibling_failure_of_another_kind_keeps_the_verdict() {
-        let spent = spent_budget();
-        let lanes = lanes_with(vec![spent_budget(), ApiError::new(502, "network error")]);
-        assert!(
-            !size_blames_the_request(3, Some(1_048_576), &lanes, &[], Some(&spent)),
-            "a real 5xx owns the verdict even when the size pruned others"
-        );
-    }
-
-    #[test]
-    fn a_skipped_candidate_that_could_hold_the_request_keeps_its_verdict() {
-        // The size filter kept a candidate that is merely cooling; only the
-        // exhausted free lane was actually dispatched. The request still fits,
-        // so the client must retry rather than compact.
-        let spent = spent_budget();
-        let lanes = lanes_with(vec![spent_budget()]);
-        let skipped = vec!["opencode-go/glm-5.3-flash (unavailable, retry in 5000ms)".to_string()];
-        assert!(!size_blames_the_request(
-            2,
-            Some(1_048_576),
-            &lanes,
-            &skipped,
-            Some(&spent)
-        ));
-    }
-
-    #[test]
-    fn every_lane_spent_still_blames_the_size() {
-        let spent = spent_budget();
-        let lanes = lanes_with(vec![spent_budget(), spent_budget()]);
-        assert!(size_blames_the_request(
-            3,
-            Some(1_048_576),
-            &lanes,
-            &[],
-            Some(&spent)
-        ));
-    }
-
-    #[test]
-    fn nothing_was_pruned_keeps_the_upstream_verdict() {
-        let spent = spent_budget();
-        let lanes = lanes_with(vec![spent_budget()]);
-        assert!(!size_blames_the_request(0, Some(1_048_576), &lanes, &[], Some(&spent)));
-        assert!(!size_blames_the_request(3, None, &lanes, &[], Some(&spent)));
-    }
-
-    #[test]
-    fn an_empty_lane_list_never_blames_the_size() {
-        // An unsupported truth over an empty list would otherwise fire here.
-        let spent = spent_budget();
-        assert!(!size_blames_the_request(3, Some(1_048_576), &[], &[], Some(&spent)));
-    }
-
-    #[test]
-    fn a_missing_terminal_error_never_blames_the_size() {
-        let lanes = lanes_with(vec![spent_budget()]);
-        assert!(!size_blames_the_request(3, Some(1_048_576), &lanes, &[], None));
     }
 
     #[test]
@@ -7306,10 +6218,9 @@ mod stream_gap_timer_tests {
             }
         }
         let elapsed = started.elapsed();
-        assert!(
-            ticks >= 4,
-            "the heartbeat should have fired several times, got {ticks}"
-        );
+        // Windows timer granularity can coalesce the 20ms sleeps to ~31ms.
+        let minimum_ticks = if cfg!(windows) { 3 } else { 4 };
+        assert!(ticks >= minimum_ticks, "the heartbeat should have fired several times, got {ticks}");
         assert!(
             elapsed.as_millis() >= 120,
             "the gap timer must fire at its own deadline even with keepalives; fired after {elapsed:?}"

@@ -2115,3 +2115,10 @@ mod target_metadata_tests {
         assert!(!out[0].hidden && !out[0].quota_only);
     }
 }
+
+/// A model id that names a free lane (`free`, `*-free`, `free-*`).
+pub fn is_free_name(model: &str) -> bool {
+    model.eq_ignore_ascii_case("free")
+        || model.to_ascii_lowercase().ends_with("-free")
+        || model.to_ascii_lowercase().starts_with("free-")
+}

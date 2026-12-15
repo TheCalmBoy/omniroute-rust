@@ -479,3 +479,13 @@ mod tests {
         assert!(!id.contains("example-credential"), "the fingerprint must not embed the key");
     }
 }
+
+/// The current reading for one credential, if the probe has recorded one.
+pub fn snapshot_for(credential: &str) -> Option<std::sync::Arc<Usage>> {
+    per_credential()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(credential)
+        .cloned()
+}
+
