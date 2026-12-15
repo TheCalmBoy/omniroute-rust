@@ -1655,40 +1655,31 @@ mod tests {
             models: vec![],
         };
         let mut st = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
-        st.config.credentials.insert(
-            "openai".into(),
-            crate::config::ProviderCredentials {
-                api_key: Some("k-openai".into()),
-                ..Default::default()
-            },
-        );
-        st.config.credentials.insert(
-            "groq".into(),
-            crate::config::ProviderCredentials {
-                api_key: Some("k-groq".into()),
-                ..Default::default()
-            },
-        );
-        st.provider_connections
-            .upsert(crate::server::providers_admin::ProviderConnection {
-                id: "hidden-openai-model".into(),
-                provider: "openai".into(),
-                name: "OpenAI".into(),
-                api_key: Some("k-openai".into()),
-                base_url: None,
-                api_type: None,
-                force_responses_upstream: None,
-                chat_path: None,
-                proxy_url: None,
-                model_list: vec!["gpt-4o".into()],
-                synced_models: Vec::new(),
-                model_metadata: std::collections::HashMap::new(),
-                synced_at_ms: 0,
-                hidden_models: vec!["gpt-4o".into()],
-                enabled: true,
-                created_at_ms: 0,
-                requires_plain_string_content: false,
-            });
+        st.config.credentials.insert("openai".into(), crate::config::ProviderCredentials {
+            api_key: Some("k-openai".into()),
+            ..Default::default()
+        });
+        st.config.credentials.insert("groq".into(), crate::config::ProviderCredentials {
+            api_key: Some("k-groq".into()),
+            ..Default::default()
+        });
+        st.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
+            oauth: Default::default(),
+            id: "hidden-openai-model".into(),
+            provider: "openai".into(),
+            name: "OpenAI".into(),
+            api_key: Some("k-openai".into()),
+            base_url: None,
+            api_type: None,
+            proxy_url: None,
+            model_list: vec!["gpt-4o".into()],
+            synced_models: Vec::new(),
+            model_metadata: std::collections::HashMap::new(),
+            synced_at_ms: 0,
+            hidden_models: vec!["gpt-4o".into()],
+            enabled: true,
+            created_at_ms: 0,
+        });
 
         let cands = resolve_candidates(&st, "code");
         assert_eq!(cands.len(), 1);
@@ -1751,27 +1742,23 @@ mod tests {
             "round-robin",
             vec!["openai/glm-5.3-flash".into()],
         );
-        state
-            .provider_connections
-            .upsert(crate::server::providers_admin::ProviderConnection {
-                id: "hidden-glm".into(),
-                provider: "openai".into(),
-                name: "OpenAI".into(),
-                api_key: Some("k".into()),
-                base_url: None,
-                api_type: None,
-                force_responses_upstream: None,
-                chat_path: None,
-                proxy_url: None,
-                model_list: vec!["glm-5.3-flash".into()],
-                synced_models: Vec::new(),
-                model_metadata: std::collections::HashMap::new(),
-                synced_at_ms: 0,
-                hidden_models: vec!["glm-5.3-flash".into()],
-                enabled: true,
-                created_at_ms: 0,
-                requires_plain_string_content: false,
-            });
+        state.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
+            id: "hidden-glm".into(),
+            oauth: Default::default(),
+            provider: "openai".into(),
+            name: "OpenAI".into(),
+            api_key: Some("k".into()),
+            base_url: None,
+            api_type: None,
+            proxy_url: None,
+            model_list: vec!["glm-5.3-flash".into()],
+            synced_models: Vec::new(),
+            model_metadata: std::collections::HashMap::new(),
+            synced_at_ms: 0,
+            hidden_models: vec!["glm-5.3-flash".into()],
+            enabled: true,
+            created_at_ms: 0,
+        });
         state.config.credentials.insert(
             "openai".into(),
             crate::config::ProviderCredentials {

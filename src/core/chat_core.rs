@@ -764,6 +764,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let had_viable_candidates = resolved_any;
     let mut smallest_window: Option<i64> = None;
     let mut smallest_required: i64 = 0;
+    // How many candidates this request's own size ruled out. A survivor can
+    // still fail for an unrelated reason (an exhausted free-lane budget), and
+    // the terminal status must then blame the size the client can act on
+    // instead of reporting a rate limit it cannot.
+    let mut window_pruned: usize = 0;
     if prompt_context > 0 || requested_output > 0 {
         candidates.retain(|candidate| {
             let caps = state.capabilities_for_model(&candidate.provider, &candidate.model);
@@ -775,10 +780,8 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             if caps.context_window >= required {
                 true
             } else {
-                smallest_window = Some(
-                    smallest_window
-                        .map_or(caps.context_window, |w: i64| w.max(caps.context_window)),
-                );
+                window_pruned += 1;
+                smallest_window = Some(smallest_window.map_or(caps.context_window, |w: i64| w.max(caps.context_window)));
                 smallest_required = smallest_required.max(required);
                 false
             }
@@ -1136,15 +1139,44 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         TryResult::Responded(_, Some(usage), _) => {
                             permit.release(usage.prompt, usage.completion)
                         }
-                        _ => permit.release(0, 0),
+                        first_try = false;
+                        out
+                    };
+                    // An upstream quota refusal answers *this credential*, not
+                    // the model: each account carries its own subscription
+                    // budget, so a spent sibling must not park an id the other
+                    // keys can still serve. Cool only the account that said no
+                    // and retry the same candidate on the next one; when every
+                    // account has refused, fall through to the next candidate
+                    // so the chain keeps moving.
+                    let Some(err) = quota_refusal(&result) else {
+                        break (account, result);
+                    };
+                    let subscription = crate::oauth::is_subscription_provider(&cand.provider);
+                    let quota_retry = is_account_quota_refusal(cand, err)
+                        || (subscription && err.status == 429);
+                    let auth_retry = subscription && matches!(err.status, 401 | 403);
+                    if !quota_retry && !auth_retry {
+                        break (account, result);
                     }
-                    dispatched_any = true;
-                    // Each sibling retry is a real upstream request, so it
-                    // must draw from the same global attempt budget the
-                    // candidate loop is bounded by; otherwise one candidate
-                    // could fan out to every account and overshoot the cap.
-                    if !first_try {
-                        extra_attempts += 1;
+                    if quota_retry {
+                        state.circuits.record_account_model_failure(
+                            &cand.provider, &cand.model, &circuit_key,
+                            FailureKind::RateLimit, entry.is_local,
+                        );
+                    } else {
+                        state.circuits.record_failure(&circuit_key,
+                            FailureKind::from_status(err.status), entry.is_local, entry.auth_type);
+                    }
+                    tracing::warn!(
+                        provider = %cand.provider, model = %cand.model, account = ?account.as_ref().map(|a| a.label()),
+                        status = err.status, "account refused request; considering an eligible sibling account"
+                    );
+                    accounts_left = accounts_left.saturating_sub(1);
+                    if accounts_left == 0
+                        || attempts.saturating_add(extra_attempts) >= MAX_GLOBAL_ATTEMPTS
+                        || Instant::now() >= deadline {
+                        break (account, result);
                     }
                     first_try = false;
                     out
@@ -1272,6 +1304,27 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     );
                 }
                 TryResult::Next(err) => {
+                    // A `FreeUsageLimitError` is a budget signal, not a verdict
+                    // about this model. Do not cool the id: another free model
+                    // can still serve while this one is rate-limited. The same
+                    // holds for a *local* budget refusal that never reached the
+                    // upstream (`QUOTA_ERROR_CODE`).
+                    if crate::opencode_free::is_free_lane_provider(&cand.provider)
+                        && (crate::opencode_free::is_free_usage_limit(err.status, &err.message)
+                            || err.code == crate::opencode_free_budget::QUOTA_ERROR_CODE
+                            || err.code == crate::opencode_free_budget::SATURATED_ERROR_CODE
+                            || err.code == crate::upstream::bun::EGRESS_ERROR_CODE)
+                    {
+                        // An egress failure (dead proxy) is likewise not a
+                        // verdict about the model or the lane's upstream.
+                        tracing::warn!(
+                            provider = %cand.provider, model = %cand.model,
+                            "free-lane quota or egress failure; not cooling the model"
+                        );
+                        lanes.push((cand.provider.clone(), err.clone()));
+                        last_err = Some(err);
+                        continue;
+                    }
                     let kind = FailureKind::from_status(err.status);
                     // A request-capability 404 from a multiplexing provider
                     // (OpenRouter) is a statement about the *request*, not about
@@ -1379,20 +1432,53 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // When nothing could even be dispatched, the honest upstream status is
     // "temporarily unavailable", not a bare bad gateway, and callers get a
     // Retry-After so they can wait for the cooldown instead of giving up.
-    //
-    // A quota gate is the exception: when every account sat behind a spent
-    // budget, the earliest reset is known, so the answer is a 429 that names
-    // the budget (upstream: ALL_TARGETS_SKIPPED answers 429 whenever an
-    // earliest retry instant exists, 503 only when it does not —
-    // `comboAttemptLoop.ts:805-819@v3.8.55`).
-    let quota_gated = !dispatched_any && quota_gate.any();
-    let status = if dispatched_any {
-        terminal.as_ref().map(|e| e.status).unwrap_or(502)
-    } else if quota_gated {
-        429
-    } else {
-        503
-    };
+    let status = terminal.as_ref().map(|e| e.status).unwrap_or(502);
+    let status = if dispatched_anything { status } else { 503 };
+    // This request's size already ruled candidates out, and every surviving
+    // failure is the free lane's *own* budget verdict — a wall the client
+    // cannot act on. An exhausted budget answers 429 with a Retry-After up to a
+    // day away, so a client that only sees "rate limited" retries into the same
+    // refusal; the size is the one thing it *can* change. A sibling candidate
+    // that failed for any other reason keeps ownership of the verdict: the
+    // request may well fit, and calling it too large would send the client to
+    // compact a conversation that was never the problem.
+    let size_explains_failure =
+        size_blames_the_request(window_pruned, smallest_window, &lanes, &skipped, terminal.as_ref());
+    if size_explains_failure {
+        let window = smallest_window.unwrap_or(0);
+        let required = smallest_required.max(1);
+        let e = ApiError::context_window_exceeded(required, window, &req.model_str);
+        tracing::warn!(
+            model = %req.model_str,
+            combo = %if combo_name.is_empty() { "-" } else { &combo_name },
+            window_pruned,
+            required,
+            window,
+            attempts,
+            "request failed: the request exceeds every windowed candidate and the surviving lane has no budget"
+        );
+        state.log_request(crate::state::RequestLogEntry {
+            ts_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+            model: req.model_str.clone(),
+            combo: None,
+            combo_known: true,
+            routed_model: None,
+            provider: None,
+            account: None,
+            requester: req.requester.clone(),
+            endpoint: req.endpoint.clone(),
+            reasoning_effort: req.reasoning_effort.clone(),
+            client_ip: req.client_ip.clone(),
+            status: e.status,
+            latency_ms: started.elapsed().as_millis() as u64,
+            tokens_saved,
+            compressed: compressed_flag,
+            prompt_tokens: prompt_context.max(0) as u64,
+            completion_tokens: 0,
+            stream: req.stream,
+        });
+        return e.into();
+    }
     let mut message = format!(
         "All providers failed for model '{}' (combo '{}', attempts: {attempts}).",
         req.model_str,
@@ -1636,19 +1722,45 @@ fn error_meaning(e: &ApiError) -> u8 {
     }
 }
 
-/// Decide whether one observed lane is a terminal quota exhaustion.
+/// Should the terminal verdict blame the request's size rather than what the
+/// surviving candidates refused on?
 ///
-/// Parity with `isQuotaExhaustionFailure` in
-/// `open-sse/services/combo/quotaExhaustion.ts`, restricted to the parts this
-/// slice ports: the status gate and the *text* phrase fallback. The status
-/// gate admits 402, 429, and 403 only - every other status can never imply
-/// quota exhaustion.
-///
-/// Gemini's own metric is authoritative and is consulted first: a
-/// minute-scale metric (RPM/TPM) is an explicit *false* verdict, so a body
-/// that still repeats a durable phrase stays a rate limit; the daily metric
-/// (RPD) is a *true* verdict; an unrecognized metric falls through to the
-/// text check.
+/// Only when the size has already eliminated candidates *and* every remaining
+/// failure is the free lane's own spent budget. That budget answers 429 with a
+/// Retry-After up to a day away, so a client reading "rate limited" retries into
+/// the same wall forever, while the size is the one thing it can change. Any
+/// other failure — a 5xx, an egress fault, a saturated pool that clears in
+/// seconds — means the request may well fit, and claiming otherwise would send
+/// the client to compact a conversation that was never the problem.
+fn size_blames_the_request(
+    window_pruned: usize,
+    smallest_window: Option<i64>,
+    lanes: &[(String, ApiError)],
+    skipped: &[String],
+    terminal: Option<&ApiError>,
+) -> bool {
+    if window_pruned == 0 || smallest_window.is_none() {
+        return false;
+    }
+    // A candidate that survived the size filter but was never dispatched (a
+    // cooling account, an open circuit, a rate queue) can still hold this
+    // request. The size is therefore not what failed it, and retrying later is
+    // the right advice: leave the verdict alone.
+    if !skipped.is_empty() {
+        return false;
+    }
+    let spent = crate::opencode_free_budget::QUOTA_ERROR_CODE;
+    // The representative verdict must itself be the spent budget, and every
+    // lane must agree. An empty lane list says nothing, so it never qualifies:
+    // an unsupported `all()` over it would otherwise be vacuously true.
+    if !terminal.is_some_and(|e| e.code == spent) {
+        return false;
+    }
+    !lanes.is_empty() && lanes.iter().all(|(_, e)| e.code == spent)
+}
+
+/// Pick the terminal error for a failed combo, knowing **which lane** each
+/// failure came from.
 ///
 /// The chain is ordered by preference, so the head lane's verdict is the
 /// representative one. A quota exhaustion reported by a *different* lane is
@@ -3424,26 +3536,35 @@ async fn try_candidate(
         Err(e) => return TryResult::Next(e),
     };
     let body_bytes = Bytes::from(upstream_body.to_string());
-    // Resolve the egress for this attempt BEFORE dialling. Fail-closed: a
-    // required or pool proxy that cannot resolve returns 503 here and must never
-    // fall through to a direct dial — that leak is exactly what the TS proxy
-    // path did in the live logs ("falling back to native fetch").
-    let egress_connection_id = account
-        .as_ref()
-        .map(|a| a.connection_id.clone())
-        .unwrap_or_default();
-    let (exit, headers) = match state.exit_for_egress(
-        &cand.provider,
-        &egress_connection_id,
-        account.as_ref().and_then(|a| a.proxy_url.as_deref()),
-        &url,
-        None,
-        headers,
-    ) {
-        Ok(v) => v,
-        // Fail closed: an unresolvable required or pool egress is a candidate
-        // failure (503 via EGRESS_ERROR_CODE), never a direct dial.
-        Err(e) => return TryResult::Next(e),
+    let dispatched = if crate::oauth::is_subscription_provider(&cand.provider) {
+        let Some(account) = &account else {
+            return TryResult::Next(ApiError::new(401, "Add an OAuth account for this subscription provider"));
+        };
+        let base = account.base_url.clone()
+            .or_else(|| state.base_url_for(&state.registry, &cand.provider))
+            .unwrap_or_else(|| entry.base_url.clone());
+        match crate::upstream::subscription::execute(
+            state, &cand.provider, &account.connection_id, &cand.model, &base, upstream_body,
+        ).await {
+            Ok(response) => Ok(response),
+            Err(error) => return TryResult::Next(error),
+        }
+    } else if let Some(egress) = &free_egress {
+        state
+            .upstream
+            .execute_free_lane(
+                &url,
+                headers,
+                body_bytes,
+                state.config.request_timeout_ms,
+                egress,
+            )
+            .await
+    } else {
+        state
+            .upstream
+            .execute(&url, reqwest::Method::POST, headers, Some(body_bytes), state.config.request_timeout_ms)
+            .await
     };
     let dispatched = state
         .upstream
@@ -4122,7 +4243,9 @@ impl UpstreamSource {
                 let Ok(data) = serde_json::from_str::<Value>(&ev.data) else {
                     return Vec::new();
                 };
-                gemini_stream_to_openai_chunks(&data, model, "chatcmpl-gemini", *created, state)
+                // Cloud Code wraps native Gemini payloads in `response`.
+                let data = data.get("response").unwrap_or(&data);
+                gemini_stream_to_openai_chunks(data, model, "chatcmpl-gemini", *created, state)
             }
             UpstreamSource::Responses(inner) => inner.translate(ev),
         }
@@ -5171,6 +5294,86 @@ mod tests {
         }
     }
 
+    /// A reasoning model can spend its whole output budget thinking and return
+    /// only `reasoning_content` with `finish_reason: length` (measured live:
+    /// `max_tokens=15` → content "", reasoning 63 chars). The upstream
+    /// answered, so folding must not call that reply empty and fall back.
+    #[test]
+    fn reasoning_only_replies_are_not_empty() {
+        let reply = json!({
+            "id": "chatcmpl-r", "object": "chat.completion", "created": 1,
+            "model": "glm-5.3-flash",
+            "choices": [{"index": 0, "message": {
+                "role": "assistant", "content": "",
+                "reasoning_content": "Okay, the user said hi, so I greet back."
+            }, "finish_reason": "length"}]
+        });
+        assert!(value_has_output(&reply), "reasoning is output");
+        assert!(
+            !upstream_content_is_empty(&reply),
+            "a reasoning-only reply must not read as empty"
+        );
+        assert!(!reply_text_of(&reply).is_empty(), "the estimate sees it");
+    }
+
+    /// An actually-empty reply stays empty: no content, no reasoning, no tools.
+    #[test]
+    fn a_reply_with_neither_content_nor_reasoning_is_still_empty() {
+        let reply = json!({
+            "choices": [{"index": 0, "message": {
+                "role": "assistant", "content": ""
+            }, "finish_reason": "stop"}]
+        });
+        assert!(!value_has_output(&reply), "nothing was produced");
+        assert!(upstream_content_is_empty(&reply), "this is the real empty case");
+    }
+
+    /// The same spent-reasoning shape on the Anthropic wire: a `thinking`
+    /// block with no text block. zai/agentrouter and the opencode-go models
+    /// that `format_for_model` maps to Claude serve this shape.
+    #[test]
+    fn an_anthropic_thinking_block_is_output() {
+        let reply = json!({
+            "id": "msg-r", "type": "message", "role": "assistant",
+            "content": [{"type": "thinking", "thinking": "Planning the answer..."}],
+            "stop_reason": "max_tokens"
+        });
+        assert!(value_has_output(&reply), "a thinking block is output");
+        assert!(!upstream_content_is_empty(&reply), "not empty");
+    }
+
+    /// And on the Responses wire: a reasoning item that carries actual
+    /// reasoning (a summary, encrypted payload or content items) counts even
+    /// when no text was produced; a bare type tag does not.
+    #[test]
+    fn a_responses_reasoning_item_is_output() {
+        let with_summary = json!({
+            "id": "resp-r", "object": "response", "status": "incomplete",
+            "output": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "thought about it"}]}]
+        });
+        assert!(value_has_output(&with_summary), "a summarized reasoning item is output");
+
+        let with_payload = json!({
+            "output": [{"type": "reasoning", "encrypted_content": "opaque"}]
+        });
+        assert!(value_has_output(&with_payload), "an encrypted reasoning item is output");
+
+        let bare = json!({"output": [{"type": "reasoning", "summary": []}]});
+        assert!(!value_has_output(&bare), "a bare type tag is nothing to serve");
+    }
+
+    /// The safety-rewritten thinking block: its payload is opaque, so its
+    /// presence alone counts as produced reasoning.
+    #[test]
+    fn a_redacted_thinking_block_is_output() {
+        let reply = json!({
+            "id": "msg-r", "type": "message", "role": "assistant",
+            "content": [{"type": "redacted_thinking", "data": "opaque"}],
+            "stop_reason": "max_tokens"
+        });
+        assert!(value_has_output(&reply), "redacted thinking is still output");
+    }
+
     #[test]
     fn non_openai_compatible_providers_map_developer_to_system() {
         let mut body = json!({"messages": [{"role": "developer", "content": "rules"}]});
@@ -5188,6 +5391,109 @@ mod tests {
             ProvFormat::OpenAIResponses,
         );
         assert_eq!(body["messages"][0]["role"], "developer");
+    }
+
+    fn spent_budget() -> ApiError {
+        let mut e = ApiError::new(429, "every free-lane credential is exhausted or cooling");
+        e.code = crate::opencode_free_budget::QUOTA_ERROR_CODE.to_string();
+        e
+    }
+
+    fn saturated() -> ApiError {
+        let mut e = ApiError::new(429, "every credential is at its in-flight cap");
+        e.code = crate::opencode_free_budget::SATURATED_ERROR_CODE.to_string();
+        e
+    }
+
+    fn lanes_with(errors: Vec<ApiError>) -> Vec<(String, ApiError)> {
+        errors
+            .into_iter()
+            .map(|e| ("opencode".to_string(), e))
+            .collect()
+    }
+
+    /// The size owns the verdict only when it pruned candidates and every
+    /// remaining refusal is the free lane's spent budget. Anything else means
+    /// the request may fit, and calling it too large would send the client to
+    /// compact a conversation that was never the problem.
+    #[test]
+    fn size_blames_the_request_only_for_a_spent_budget_behind_a_pruned_pool() {
+        let spent = spent_budget();
+        let lanes = lanes_with(vec![spent_budget()]);
+        assert!(
+            size_blames_the_request(3, Some(1_048_576), &lanes, &[], Some(&spent)),
+            "spent budget behind pruned candidates is a size refusal"
+        );
+    }
+
+    #[test]
+    fn a_saturated_pool_keeps_its_own_retryable_verdict() {
+        // In-flight saturation clears in seconds; reporting 400 would tell the
+        // client to shrink a request that fits.
+        let sat = saturated();
+        let lanes = lanes_with(vec![saturated()]);
+        assert!(!size_blames_the_request(3, Some(1_048_576), &lanes, &[], Some(&sat)));
+    }
+
+    #[test]
+    fn a_sibling_failure_of_another_kind_keeps_the_verdict() {
+        let spent = spent_budget();
+        let lanes = lanes_with(vec![spent_budget(), ApiError::new(502, "network error")]);
+        assert!(
+            !size_blames_the_request(3, Some(1_048_576), &lanes, &[], Some(&spent)),
+            "a real 5xx owns the verdict even when the size pruned others"
+        );
+    }
+
+    #[test]
+    fn a_skipped_candidate_that_could_hold_the_request_keeps_its_verdict() {
+        // The size filter kept a candidate that is merely cooling; only the
+        // exhausted free lane was actually dispatched. The request still fits,
+        // so the client must retry rather than compact.
+        let spent = spent_budget();
+        let lanes = lanes_with(vec![spent_budget()]);
+        let skipped = vec!["opencode-go/glm-5.3-flash (unavailable, retry in 5000ms)".to_string()];
+        assert!(!size_blames_the_request(
+            2,
+            Some(1_048_576),
+            &lanes,
+            &skipped,
+            Some(&spent)
+        ));
+    }
+
+    #[test]
+    fn every_lane_spent_still_blames_the_size() {
+        let spent = spent_budget();
+        let lanes = lanes_with(vec![spent_budget(), spent_budget()]);
+        assert!(size_blames_the_request(
+            3,
+            Some(1_048_576),
+            &lanes,
+            &[],
+            Some(&spent)
+        ));
+    }
+
+    #[test]
+    fn nothing_was_pruned_keeps_the_upstream_verdict() {
+        let spent = spent_budget();
+        let lanes = lanes_with(vec![spent_budget()]);
+        assert!(!size_blames_the_request(0, Some(1_048_576), &lanes, &[], Some(&spent)));
+        assert!(!size_blames_the_request(3, None, &lanes, &[], Some(&spent)));
+    }
+
+    #[test]
+    fn an_empty_lane_list_never_blames_the_size() {
+        // An unsupported truth over an empty list would otherwise fire here.
+        let spent = spent_budget();
+        assert!(!size_blames_the_request(3, Some(1_048_576), &[], &[], Some(&spent)));
+    }
+
+    #[test]
+    fn a_missing_terminal_error_never_blames_the_size() {
+        let lanes = lanes_with(vec![spent_budget()]);
+        assert!(!size_blames_the_request(3, Some(1_048_576), &lanes, &[], None));
     }
 
     #[test]

@@ -15,6 +15,17 @@ fn read_pid() -> Option<i32> {
     std::fs::read_to_string(pid_file()).ok()?.trim().parse().ok()
 }
 
+#[cfg(windows)]
+fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 { return false; }
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output().map(|out| String::from_utf8_lossy(&out.stdout)
+            .lines().any(|line| line.split(',').nth(1) == Some(format!("\"{pid}\"").as_str())))
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
 fn pid_alive(pid: i32) -> bool {
     // signal 0 checks existence without side effects
     std::process::Command::new("kill")
@@ -32,6 +43,14 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     if let Some(h) = host {
         config.host = h;
     }
+    // Validate before background tasks or binding a port. API-key-only users
+    // do not need subscription OAuth clients; enabled subscription accounts do.
+    let clients = crate::oauth::OAuthClientConfig::from_env();
+    let connections = crate::server::providers_admin::ProviderConnectionStore::new(&config.data_dir);
+    for connection in connections.all_unmasked().into_iter().filter(|c| c.enabled) {
+        clients.validate_provider(&connection.provider)
+            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    }
     std::fs::create_dir_all(&config.data_dir).ok();
     // Model capabilities: load the on-disk catalog (or the built-in snapshot),
     // then keep it fresh in the background.
@@ -48,6 +67,47 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
             config.model_catalog_url.clone(),
         );
     }
+    // OpenCode Zen free lane: warm the roster from the on-disk snapshot (so a
+    // cold boot answers immediately) and keep the live directory fresh.
+    let free_cached = crate::opencode_free::bootstrap(&config.data_dir);
+    if config.opencode_free_auto_update {
+        tracing::info!(
+            "opencode free lane: {} cached ids; refreshing from {}",
+            free_cached,
+            config.opencode_free_url
+        );
+        crate::opencode_free::spawn_background(
+            config.data_dir.clone(),
+            config.opencode_free_url.clone(),
+            config.opencode_free_ttl_seconds,
+        );
+    }
+    // Free-lane budget: resume the persisted UTC-day counters (managed accounts
+    // and the anonymous credential) so a restart does not re-spend a window, and
+    // keep them flushed while the gateway runs.
+    let free_budget_buckets = crate::opencode_free_budget::bootstrap(&config.data_dir);
+    if free_budget_buckets > 0 {
+        tracing::info!(
+            "opencode free lane: resumed {free_budget_buckets} budget bucket(s)"
+        );
+    }
+    crate::opencode_free_budget::spawn_background(config.data_dir.clone());
+    // Session memo/warm set: a restart must keep reusing the `ses_` ids the
+    // upstream already accepts instead of minting a fresh (now refused) one per
+    // conversation.
+    let session_file = config.opencode_free_session_memo_file.clone();
+    let free_sessions_cached =
+        crate::opencode_free::bootstrap_sessions(&config.data_dir, &session_file);
+    if free_sessions_cached > 0 {
+        tracing::info!(
+            "opencode free lane: resumed {free_sessions_cached} memoized session(s)"
+        );
+    }
+    crate::opencode_free::spawn_session_saver(config.data_dir.clone(), session_file);
+    let addr = format!("{}:{}", config.host, config.port);
+    let mut state = crate::state::AppState::new(config);
+    state.oauth = crate::oauth::OAuthRuntime::with_clients(clients);
+    let state = std::sync::Arc::new(state);
     // OpenCode Go subscription quota: read the provider's own usage endpoint so
     // routing can step over an exhausted window instead of collecting 429s.
     let addr = format!("{}:{}", config.host, config.port);
@@ -149,6 +209,16 @@ pub async fn stop() -> anyhow::Result<()> {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .status().context("stop Windows gateway process")?;
+        if !status.success() && pid_alive(pid) {
+            return Err(anyhow!("failed to stop process {pid}"));
         }
     }
     let _ = std::fs::remove_file(pid_file());

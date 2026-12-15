@@ -483,6 +483,10 @@ fn conn_json(c: &ProviderConnection) -> Value {
             Some(k) => Value::String(mask_key(k)),
             None => Value::Null,
         },
+        "hasAccessToken": c.oauth.access_token.is_some(),
+        "hasRefreshToken": c.oauth.refresh_token.is_some(),
+        "expiresAt": c.oauth.expires_at,
+        "projectId": c.oauth.project_id,
         "baseUrl": c.base_url, "apiType": c.api_type,
         // Optional custom chat path (`psd.chatPath` parity). Echoed as
         // configured; sanitization (leading `/`, no traversal/NUL) happens
@@ -530,7 +534,7 @@ pub async fn provider_connections_list(
 /// background cadence. A dashboard connection starts with an empty model list,
 /// so the operator would otherwise see no models until the next TTL round.
 fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnection) {
-    if !conn.enabled {
+    if !conn.enabled || crate::oauth::is_subscription_provider(&conn.provider) {
         return;
     }
     let state = state.clone();
@@ -632,7 +636,31 @@ pub async fn provider_connections_update(
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
     let before = conn.clone();
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let body: Value = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(_) => return crate::errors::ApiError::new(400, "Invalid JSON body").into(),
+    };
+    // Patch explicitly supplied OAuth fields only. Never round-trip redacted
+    // secrets from a dashboard response back into the credential store.
+    for (snake, camel, field) in [
+        ("access_token", "accessToken", &mut conn.oauth.access_token),
+        ("refresh_token", "refreshToken", &mut conn.oauth.refresh_token),
+        ("id_token", "idToken", &mut conn.oauth.id_token),
+        ("project_id", "projectId", &mut conn.oauth.project_id),
+    ] {
+        if let Some(value) = body.get(snake).or_else(|| body.get(camel)) {
+            if value.is_null() { *field = None; }
+            else if let Some(value) = value.as_str().filter(|s| *s != "[redacted]") {
+                *field = (!value.is_empty()).then(|| value.to_string());
+            }
+        }
+    }
+    if let Some(value) = body.get("expires_at").or_else(|| body.get("expiresAt")) {
+        conn.oauth.expires_at = value.as_u64();
+    }
+    if let Some(value) = body.get("provider_specific_data").or_else(|| body.get("providerSpecificData")) {
+        conn.oauth.provider_specific_data = (!value.is_null()).then(|| value.clone());
+    }
     if let Some(k) = body.get("api_key").and_then(|x| x.as_str()) {
         conn.api_key = Some(k.to_string());
     }
@@ -687,7 +715,8 @@ pub async fn provider_connections_update(
     }
     // Only a change that can alter the upstream roster needs a refresh; hiding
     // a model or renaming a connection must not hit `/models` again.
-    let sync_relevant_change = before.api_key != conn.api_key
+    let sync_relevant_change = before.oauth != conn.oauth
+        || before.api_key != conn.api_key
         || before.base_url != conn.base_url
         || before.api_type != conn.api_type
         || before.chat_path != conn.chat_path
@@ -1218,7 +1247,32 @@ pub async fn probe_connection_with_model(
         .unwrap_or_else(|| probe_model(conn, &entry));
     let (wire_entry, wire_format) = probe_wire_entry(state, &conn.provider, &model, &entry);
     let mut body = probe_body(wire_format, &model);
-    sanitize_non_stream_probe_options(&mut body, wire_format);
+    if crate::oauth::is_subscription_provider(&conn.provider) {
+        let started = std::time::Instant::now();
+        let base = conn.base_url.as_deref().unwrap_or(&entry.base_url);
+        return match crate::upstream::subscription::execute(
+            state, &conn.provider, &conn.id, &model, base, body,
+        ).await {
+            Ok(response) => {
+                let status = response.status();
+                (status.is_success(), started.elapsed().as_millis() as u64, format!("HTTP {}", status.as_u16()))
+            }
+            Err(error) => (false, started.elapsed().as_millis() as u64, error.message),
+        };
+    }
+    // The anonymous Zen lane answers only a streaming, agent-shaped body with a
+    // canonical `ses_*` session (see `crate::opencode_free`). A probe that skips
+    // that contract gets `403 FreeTierError`, which is a false alarm about the
+    // operator's connection — so the probe speaks the same shape a real request
+    // does, and reads only the status (a stream needs no JSON body to prove the
+    // credential and the shape were accepted).
+    let free_lane = crate::opencode_free::is_free_lane_provider(&conn.provider)
+        && crate::opencode_free::decide(&model, &conn.provider).allowed;
+    if free_lane {
+        if let Some(wire) = crate::opencode_free::LaneWire::from_format(wire_format) {
+            crate::opencode_free::apply_agent_shape(&mut body, &model, wire);
+        }
+    }
 
     let started = std::time::Instant::now();
     let (key, base) = connection_probe_creds(state, conn);
@@ -1332,9 +1386,8 @@ pub async fn provider_connections_test(
 }
 
 /// `POST /v1/provider-connections/{id}/sync-models` — pull the upstream
-/// `/models` listing into the connection's `synced_models` (parity: the
-/// original's sync-models route; per-provider discovery adapters reduced to
-/// the three listable wire formats).
+/// model listing into the connection's `synced_models`, using native OAuth
+/// discovery for subscription providers and `/models` for API-key providers.
 pub async fn provider_connections_sync_models(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1362,6 +1415,16 @@ pub async fn provider_connections_sync_models(
         )
         .into();
     };
+    let started = std::time::Instant::now();
+    let subscription = crate::oauth::is_subscription_provider(&conn.provider);
+    let body = if subscription {
+        match crate::upstream::subscription::discover_models(&state, &id, &base).await {
+            Ok(body) => body,
+            Err(e) => return axum::Json(serde_json::json!({
+                "ok": false, "provider": conn.provider, "detail": e.message,
+            })).into_response(),
+        }
+    } else {
     let url = models_url_for(&base);
     // headers mirror the chat path so auth behaves identically
     let (_, hdrs) = match crate::upstream::executor::build_upstream_request(
@@ -1377,7 +1440,6 @@ pub async fn provider_connections_sync_models(
         Ok(v) => v,
         Err(e) => return e.into(),
     };
-    let started = std::time::Instant::now();
     let resp = match state
         .upstream
         .execute(&url, reqwest::Method::GET, hdrs, None, 30_000)
@@ -1414,13 +1476,17 @@ pub async fn provider_connections_sync_models(
         )
             .into_response();
     }
-    let body: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({}));
-    let (mut models, metadata) = parse_models_list_with_metadata(entry.format, &body);
+    serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::json!({}))
+    };
+    let format = if subscription { crate::registry::Format::OpenAI } else { entry.format };
+    let (mut models, metadata) = parse_models_list_with_metadata(format, &body);
     models.sort();
     models.dedup();
     models.truncate(500);
     let latency = started.elapsed().as_millis() as u64;
     let metadata_count = metadata.len();
+    // OAuth refresh may have rotated credentials while discovery was running.
+    conn = state.provider_connections.get(&id).unwrap_or(conn);
     conn.synced_models = models.clone();
     conn.model_metadata = metadata;
     conn.synced_at_ms = crate::server::security::now_ms();
@@ -1707,6 +1773,7 @@ mod tests {
     #[test]
     fn a_connection_view_masks_the_proxy_credentials() {
         let mut conn = ProviderConnection {
+            oauth: Default::default(),
             id: "c-proxy".into(),
             provider: "opencode-zen".into(),
             name: "zen via proxy".into(),
@@ -1744,6 +1811,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         let mut conn = ProviderConnection {
+            oauth: Default::default(),
             id: "c1".into(),
             provider: "openrouter".into(),
             name: "or".into(),
@@ -1856,6 +1924,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         let conn = ProviderConnection {
+            oauth: Default::default(),
             id: "cards".into(),
             provider: "openrouter".into(),
             name: String::new(),
@@ -1899,6 +1968,7 @@ mod tests {
         let entry = state.registry.get("openrouter").unwrap();
         // registry default (openrouter's `auto`: bare ids are a 404 upstream)
         let bare = ProviderConnection {
+            oauth: Default::default(),
             id: "c1".into(),
             provider: "openrouter".into(),
             name: String::new(),
@@ -1946,6 +2016,7 @@ mod tests {
             .get("openai-compatible-omniroute-server")
             .unwrap();
         let conn = ProviderConnection {
+            oauth: Default::default(),
             id: "chain".into(),
             provider: "openai-compatible-omniroute-server".into(),
             name: "omniroute-server".into(),
@@ -1982,6 +2053,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         state.provider_connections.upsert(ProviderConnection {
+            oauth: Default::default(),
             id: "first".into(),
             provider: "opencode-go".into(),
             name: "primary".into(),
@@ -2004,6 +2076,7 @@ mod tests {
         // No `hidden_models` in the request: this is a new account with no
         // opinion yet, so it inherits.
         let mut second = ProviderConnection {
+            oauth: Default::default(),
             id: "second".into(),
             provider: "opencode-go".into(),
             name: "backup".into(),
@@ -2039,6 +2112,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         state.provider_connections.upsert(ProviderConnection {
+            oauth: Default::default(),
             id: "first".into(),
             provider: "opencode-go".into(),
             name: "primary".into(),
@@ -2058,6 +2132,7 @@ mod tests {
             requires_plain_string_content: false,
         });
         let mut conn = ProviderConnection {
+            oauth: Default::default(),
             id: "second".into(),
             provider: "opencode-go".into(),
             name: "backup".into(),
@@ -2100,6 +2175,7 @@ mod tests {
         for n in 1..=4 {
             let id = format!("conn-{n}");
             state.provider_connections.upsert(ProviderConnection {
+                oauth: Default::default(),
                 id: id.clone(),
                 provider: "openai-compatible-four".into(),
                 name: format!("acct{n}"),
@@ -2155,6 +2231,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         state.provider_connections.upsert(ProviderConnection {
+            oauth: Default::default(),
             id: "zen".into(),
             provider: "opencode-zen".into(),
             name: "zen".into(),
@@ -2174,6 +2251,7 @@ mod tests {
             requires_plain_string_content: false,
         });
         let mut go = ProviderConnection {
+            oauth: Default::default(),
             id: "go".into(),
             provider: "opencode-go".into(),
             name: "go".into(),
@@ -2234,6 +2312,7 @@ mod tests {
 
     fn probe_conn(proxy_url: Option<&str>) -> ProviderConnection {
         ProviderConnection {
+            oauth: Default::default(),
             id: "c-probe".into(),
             provider: "opencode-zen".into(),
             name: "zen".into(),

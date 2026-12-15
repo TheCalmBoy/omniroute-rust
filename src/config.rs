@@ -234,8 +234,8 @@ pub fn resolve_data_dir() -> PathBuf {
         return PathBuf::from(d);
     }
     let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     home.join(".omniroute-rust")
 }
 
