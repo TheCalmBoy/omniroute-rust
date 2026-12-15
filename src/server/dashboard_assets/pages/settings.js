@@ -119,8 +119,9 @@
 
   function fmtMs(ms) {
     if (ms == null) return '—';
-    if (ms >= 60000) return (ms / 60000) + ' min';
-    if (ms >= 1000) return (ms / 1000) + ' s';
+    const one = (v) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
+    if (ms >= 60000) return one(ms / 60000) + ' min';
+    if (ms >= 1000) return one(ms / 1000) + ' s';
     return ms + ' ms';
   }
 
