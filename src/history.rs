@@ -607,12 +607,11 @@ mod tests {
             compressed: true,
             prompt_tokens: prompt,
             completion_tokens: completion,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
             stream: false,
         }
-
-        cache_read_tokens: 0,
-        cache_write_tokens: 0,
-        reasoning_tokens: 0,
     }
 
     #[test]
