@@ -1143,8 +1143,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         TryResult::Responded(_, Some(usage), _) => {
                             permit.release(usage.prompt, usage.completion)
                         }
-                        first_try = false;
-                        out
+                        _ => permit.release(0, 0),
                     };
                     // An upstream quota refusal answers *this credential*, not
                     // the model: each account carries its own subscription
