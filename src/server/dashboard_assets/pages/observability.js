@@ -68,7 +68,7 @@
 .obs-list { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 .obs-head, .obs-row {
   display: grid; align-items: center; gap: var(--sp-2);
-  grid-template-columns: 62px 46px minmax(0, 1fr) 58px 128px 80px;
+  grid-template-columns: 62px 46px minmax(0, 1fr) 58px 64px 64px 68px 84px;
 }
 .obs-head {
   height: 32px; padding: 0 var(--sp-3); flex: 0 0 auto; z-index: 2;
@@ -78,12 +78,11 @@
 }
 .obs-head > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .obs-head .r { text-align: right; }
-/* Three numbers in one cell: input, output, cache read. The labels are tiny and
-   only the cache value lights up, so a row scans as "in / out / —". */
-.obs-row .c-tok { display: flex; justify-content: flex-end; gap: 7px; }
-.obs-row .tk { display: inline-flex; align-items: baseline; gap: 2px; font-variant-numeric: tabular-nums; }
-.obs-row .tk i { font-style: normal; font-size: 9px; letter-spacing: .05em; text-transform: uppercase; color: var(--color-text-muted); }
-.obs-row .tk.hit { color: var(--ui-ok); }
+/* Token counts are their own columns, not three numbers sharing one cell: a
+   128px cell with 9px labels read as a single blob, and the cache figure — the
+   one that tells you a provider is actually caching — disappeared into it. */
+.obs-row .c-in, .obs-row .c-out, .obs-row .c-cache { font-variant-numeric: tabular-nums; }
+.obs-row .c-cache.hit { color: var(--ui-ok); }
 .obs-rows { overflow: auto; flex: 1 1 auto; min-height: 0; }
 .obs-row {
   width: 100%; text-align: left; cursor: pointer;
@@ -202,8 +201,8 @@
 @media (max-width: 760px) {
   .ui-page.obs { gap: var(--sp-2); }
   .obs-phead { flex-wrap: wrap; }
-  .obs-head, .obs-row { grid-template-columns: 58px 44px minmax(0, 1fr) 56px; }
-  .obs-row .c-tok, .obs-row .c-combo, .obs-head .h-tok, .obs-head .h-combo { display: none; }
+  .obs-head, .obs-row { grid-template-columns: 58px 44px minmax(0, 1fr) 56px 52px 52px; }
+  .obs-row .c-cache, .obs-row .c-combo, .obs-head .h-cache, .obs-head .h-combo { display: none; }
   .obs-skel-row { grid-template-columns: 58px 44px minmax(0, 1fr) 56px; }
   .ua-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ua-kpi-val { font-size: var(--fs-5); }
@@ -489,7 +488,9 @@
         <span><span class="ui-chip ${chipCls(st)}">${st}</span></span>
         <span class="m" title="${esc(providerOf(r) + ' · ' + modelOf(r))}"><small>${esc(providerOf(r))}</small><b>${esc(model)}</b></span>
         <span class="r">${Math.round(N(r.latency_ms))}<span class="u">ms</span></span>
-        <span class="r c-tok" title="input ${nInt(tin)} · output ${nInt(tout)} · cache read ${tcache ? nInt(tcache) : 'not reported'}"><span class="tk"><i>in</i>${tin ? nCompact(tin) : '<span class="u">—</span>'}</span><span class="tk"><i>out</i>${tout ? nCompact(tout) : '<span class="u">—</span>'}</span><span class="tk c${tcache ? ' hit' : ''}"><i>cache</i>${tcache ? nCompact(tcache) : '<span class="u">—</span>'}</span></span>
+        <span class="r c-in" title="input ${nInt(tin)}">${tin ? nCompact(tin) : '<span class="u">—</span>'}</span>
+        <span class="r c-out" title="output ${nInt(tout)}${N(r.reasoning_tokens) ? ' · ' + nInt(N(r.reasoning_tokens)) + ' reasoning' : ''}">${tout ? nCompact(tout) : '<span class="u">—</span>'}</span>
+        <span class="r c-cache${tcache ? ' hit' : ''}" title="cache read ${tcache ? nInt(tcache) : 'not reported'} · cache write ${N(r.cache_write_tokens) ? nInt(N(r.cache_write_tokens)) : 'not reported'}">${tcache ? nCompact(tcache) : '<span class="u">—</span>'}</span>
         <span class="c c-combo" title="${esc(comboOf(r))}">${esc(r.combo || '—')}</span>
       </button>`;
     }).join('');
@@ -765,7 +766,7 @@
             <section class="obs-list" aria-label="Requests">
               <div class="obs-head">
                 <span>Time</span><span>Status</span><span>Provider / model</span>
-                <span class="r">Latency</span><span class="r h-tok">In · out · cache</span><span class="h-combo">Combo</span>
+                <span class="r">Latency</span><span class="r h-in">In</span><span class="r h-out">Out</span><span class="r h-cache">Cache</span><span class="h-combo">Combo</span>
               </div>
               <div class="obs-rows" id="obs-rows" role="group" aria-label="Request log"></div>
               <div class="obs-foot" id="obs-foot"></div>
