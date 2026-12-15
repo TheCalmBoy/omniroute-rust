@@ -3899,6 +3899,7 @@ fn synthesized_usage(req_body: &Value, reply_text: &str) -> crate::state::TokenU
         cache_write: 0,
         reasoning: 0,
     }
+}
 
 /// Append one reply payload to `out`, following `content`-shaped values of any
 /// depth.
