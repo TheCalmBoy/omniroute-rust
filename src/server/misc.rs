@@ -75,6 +75,7 @@ pub async fn combos_test(
             if siblings.is_empty() {
                 siblings.push(crate::server::providers_admin::ProviderConnection {
                     oauth: Default::default(),
+                    oauth: Default::default(),
                     id: format!("probe-{}", candidate.provider),
                     provider: candidate.provider.clone(),
                     name: candidate.provider.clone(),

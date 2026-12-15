@@ -1015,6 +1015,7 @@ async fn combo_test_walks_sibling_accounts_instead_of_only_the_first() {
         state
             .provider_connections
             .upsert(omniroute_rust::server::providers_admin::ProviderConnection {
+                oauth: Default::default(),
                 id: id.into(),
                 provider: "opencode-go".into(),
                 name: name.into(),
@@ -5127,6 +5128,7 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
     let state = Arc::new(AppState::build(cfg));
 
     let mut conn = omniroute_rust::server::providers_admin::ProviderConnection {
+        oauth: Default::default(),
         oauth: Default::default(),
         id: "bg-sync".into(),
         provider: "openai-compatible-bgsync".into(),

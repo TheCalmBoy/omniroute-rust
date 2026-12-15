@@ -483,10 +483,6 @@ fn conn_json(c: &ProviderConnection) -> Value {
             Some(k) => Value::String(mask_key(k)),
             None => Value::Null,
         },
-        "hasAccessToken": c.oauth.access_token.is_some(),
-        "hasRefreshToken": c.oauth.refresh_token.is_some(),
-        "expiresAt": c.oauth.expires_at,
-        "projectId": c.oauth.project_id,
         "baseUrl": c.base_url, "apiType": c.api_type,
         // Optional custom chat path (`psd.chatPath` parity). Echoed as
         // configured; sanitization (leading `/`, no traversal/NUL) happens
@@ -534,7 +530,7 @@ pub async fn provider_connections_list(
 /// background cadence. A dashboard connection starts with an empty model list,
 /// so the operator would otherwise see no models until the next TTL round.
 fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnection) {
-    if !conn.enabled || crate::oauth::is_subscription_provider(&conn.provider) {
+    if !conn.enabled {
         return;
     }
     let state = state.clone();
@@ -636,31 +632,7 @@ pub async fn provider_connections_update(
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
     let before = conn.clone();
-    let body: Value = match serde_json::from_slice(&bytes) {
-        Ok(body) => body,
-        Err(_) => return crate::errors::ApiError::new(400, "Invalid JSON body").into(),
-    };
-    // Patch explicitly supplied OAuth fields only. Never round-trip redacted
-    // secrets from a dashboard response back into the credential store.
-    for (snake, camel, field) in [
-        ("access_token", "accessToken", &mut conn.oauth.access_token),
-        ("refresh_token", "refreshToken", &mut conn.oauth.refresh_token),
-        ("id_token", "idToken", &mut conn.oauth.id_token),
-        ("project_id", "projectId", &mut conn.oauth.project_id),
-    ] {
-        if let Some(value) = body.get(snake).or_else(|| body.get(camel)) {
-            if value.is_null() { *field = None; }
-            else if let Some(value) = value.as_str().filter(|s| *s != "[redacted]") {
-                *field = (!value.is_empty()).then(|| value.to_string());
-            }
-        }
-    }
-    if let Some(value) = body.get("expires_at").or_else(|| body.get("expiresAt")) {
-        conn.oauth.expires_at = value.as_u64();
-    }
-    if let Some(value) = body.get("provider_specific_data").or_else(|| body.get("providerSpecificData")) {
-        conn.oauth.provider_specific_data = (!value.is_null()).then(|| value.clone());
-    }
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
     if let Some(k) = body.get("api_key").and_then(|x| x.as_str()) {
         conn.api_key = Some(k.to_string());
     }
@@ -715,8 +687,7 @@ pub async fn provider_connections_update(
     }
     // Only a change that can alter the upstream roster needs a refresh; hiding
     // a model or renaming a connection must not hit `/models` again.
-    let sync_relevant_change = before.oauth != conn.oauth
-        || before.api_key != conn.api_key
+    let sync_relevant_change = before.api_key != conn.api_key
         || before.base_url != conn.base_url
         || before.api_type != conn.api_type
         || before.chat_path != conn.chat_path
@@ -1218,13 +1189,6 @@ fn probe_body(format: crate::registry::Format, model: &str) -> Value {
     }
 }
 
-/// The one probe session a provider uses. Shared across its models on purpose:
-/// a fresh `ses_` id per model is exactly what the upstream's session-admission
-/// gate refuses once its egress quota is spent.
-fn probe_session_seed(provider: &str) -> String {
-    format!("probe:{provider}")
-}
-
 /// Dispatch one probe request through the lane-aware transport.
 async fn dispatch_probe(
     state: &Arc<AppState>,
@@ -1254,32 +1218,7 @@ pub async fn probe_connection_with_model(
         .unwrap_or_else(|| probe_model(conn, &entry));
     let (wire_entry, wire_format) = probe_wire_entry(state, &conn.provider, &model, &entry);
     let mut body = probe_body(wire_format, &model);
-    if crate::oauth::is_subscription_provider(&conn.provider) {
-        let started = std::time::Instant::now();
-        let base = conn.base_url.as_deref().unwrap_or(&entry.base_url);
-        return match crate::upstream::subscription::execute(
-            state, &conn.provider, &conn.id, &model, base, body,
-        ).await {
-            Ok(response) => {
-                let status = response.status();
-                (status.is_success(), started.elapsed().as_millis() as u64, format!("HTTP {}", status.as_u16()))
-            }
-            Err(error) => (false, started.elapsed().as_millis() as u64, error.message),
-        };
-    }
-    // The anonymous Zen lane answers only a streaming, agent-shaped body with a
-    // canonical `ses_*` session (see `crate::opencode_free`). A probe that skips
-    // that contract gets `403 FreeTierError`, which is a false alarm about the
-    // operator's connection — so the probe speaks the same shape a real request
-    // does, and reads only the status (a stream needs no JSON body to prove the
-    // credential and the shape were accepted).
-    let free_lane = crate::opencode_free::is_free_lane_provider(&conn.provider)
-        && crate::opencode_free::decide(&model, &conn.provider).allowed;
-    if free_lane {
-        if let Some(wire) = crate::opencode_free::LaneWire::from_format(wire_format) {
-            crate::opencode_free::apply_agent_shape(&mut body, &model, wire);
-        }
-    }
+    sanitize_non_stream_probe_options(&mut body, wire_format);
 
     let started = std::time::Instant::now();
     let (key, base) = connection_probe_creds(state, conn);
@@ -1289,140 +1228,18 @@ pub async fn probe_connection_with_model(
         &wire_entry,
         &conn.provider,
         &model,
-        free_lane,
+        false,
         key,
         base,
     ) {
-        Ok((url, mut hdrs)) => {
-            let mut url = url;
-            let mut session_used: Option<String> = None;
-            if free_lane {
-                if let Some(rehomed) = crate::opencode_free::inference_url(&url) {
-                    url = rehomed;
-                }
-                if let Some(family) = crate::opencode_free::lane_url(&url) {
-                    url = family;
-                }
-                // One shared probe session per provider, not one per model: a
-                // brand-new `ses_` id per model is exactly what the upstream's
-                // session-admission gate refuses once its egress quota is
-                // spent, and the official client keeps reusing accepted
-                // sessions too.
-                let session = crate::opencode_free::session_for(
-                    &probe_session_seed(&conn.provider),
-                    crate::server::security::now_ms(),
-                );
-                crate::opencode_free::apply_lane_headers(&mut hdrs, &session);
-                session_used = Some(session);
-            }
+        Ok((url, headers)) => {
             let payload = axum::body::Bytes::from(body.to_string());
-            let r = dispatch_probe(state, &url, hdrs.clone(), payload.clone(), free_lane, &egress).await;
+            let r = dispatch_probe(state, &url, headers, payload).await;
             let latency = started.elapsed().as_millis() as u64;
             match r {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    if free_lane && (200..300).contains(&status) {
-                        if let Some(session) = &session_used {
-                            crate::opencode_free::note_session_success(
-                                &conn.provider,
-                                session,
-                            );
-                        }
-                        // Streaming body: the status is the proof.
-                        drop(resp);
-                        return (true, latency, "connection ok".to_string());
-                    }
-                    // The admission fallback needs the headers before the body
-                    // is consumed.
-                    let retry_after_ms = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(crate::opencode_free_budget::parse_retry_after_ms);
                     let text = resp.text().await.unwrap_or_default();
-                    // A fresh probe session refused with a long Retry-After may
-                    // be the session-admission gate rather than a dead
-                    // connection: retry the probe once on a warm session
-                    // before reporting a false failure to the operator.
-                    if free_lane
-                        && status == 429
-                        && state.config.opencode_free_session_fallback
-                        && crate::opencode_free::is_free_usage_limit(status, &text)
-                        && crate::opencode_free_budget::classify_quota_429(
-                            retry_after_ms.unwrap_or(0),
-                        ) == crate::opencode_free_budget::QuotaClass::Daily
-                    {
-                        let session = session_used.clone().unwrap_or_default();
-                        if !crate::opencode_free::is_warm_session(&conn.provider, &session) {
-                            if let Some(warm) =
-                                crate::opencode_free::warm_session_for(&conn.provider)
-                            {
-                                let warm_prefix: String = warm.chars().take(6).collect();
-                                tracing::info!(
-                                    provider = %conn.provider, warm_session = %warm_prefix,
-                                    retry_after_ms = retry_after_ms.unwrap_or(0),
-                                    "opencode free lane probe: fresh session refused with a long Retry-After; retrying once with a warm session"
-                                );
-                                let mut retry_headers = hdrs.clone();
-                                crate::opencode_free::apply_lane_headers(
-                                    &mut retry_headers,
-                                    &warm,
-                                );
-                                let retry = dispatch_probe(
-                                    state,
-                                    &url,
-                                    retry_headers,
-                                    payload.clone(),
-                                    true,
-                                    &egress,
-                                )
-                                .await;
-                                let retry_latency = started.elapsed().as_millis() as u64;
-                                return match retry {
-                                    Ok(resp) => {
-                                        let retry_status = resp.status().as_u16();
-                                        if (200..300).contains(&retry_status) {
-                                            drop(resp);
-                                            let now = crate::server::security::now_ms();
-                                            crate::opencode_free::note_session_admission_refusal(now);
-                                            crate::opencode_free::rebind_session(
-                                                &probe_session_seed(&conn.provider),
-                                                &warm,
-                                                now,
-                                            );
-                                            crate::opencode_free::note_session_success(
-                                                &conn.provider,
-                                                &warm,
-                                            );
-                                            tracing::info!(
-                                                provider = %conn.provider, warm_session = %warm_prefix,
-                                                result = 200,
-                                                "opencode free lane probe: warm session served the probe; new-session admission is blocked"
-                                            );
-                                            (true, retry_latency, "connection ok".to_string())
-                                        } else {
-                                            let retry_text =
-                                                resp.text().await.unwrap_or_default();
-                                            tracing::info!(
-                                                provider = %conn.provider, warm_session = %warm_prefix,
-                                                result = retry_status,
-                                                "opencode free lane probe: warm session was refused too; reporting the quota failure"
-                                            );
-                                            (
-                                                false,
-                                                retry_latency,
-                                                format!(
-                                                    "HTTP {retry_status}: {}",
-                                                    retry_text.chars().take(200).collect::<String>()
-                                                ),
-                                            )
-                                        }
-                                    }
-                                    Err(error) => (false, retry_latency, error.to_string()),
-                                };
-                            }
-                        }
-                    }
                     let ok_flag = (200..300).contains(&status) && !text.contains("\"error\"");
                     if ok_flag {
                         (true, latency, "connection ok".to_string())
@@ -1515,8 +1332,9 @@ pub async fn provider_connections_test(
 }
 
 /// `POST /v1/provider-connections/{id}/sync-models` — pull the upstream
-/// model listing into the connection's `synced_models`, using native OAuth
-/// discovery for subscription providers and `/models` for API-key providers.
+/// `/models` listing into the connection's `synced_models` (parity: the
+/// original's sync-models route; per-provider discovery adapters reduced to
+/// the three listable wire formats).
 pub async fn provider_connections_sync_models(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1544,16 +1362,6 @@ pub async fn provider_connections_sync_models(
         )
         .into();
     };
-    let started = std::time::Instant::now();
-    let subscription = crate::oauth::is_subscription_provider(&conn.provider);
-    let body = if subscription {
-        match crate::upstream::subscription::discover_models(&state, &id, &base).await {
-            Ok(body) => body,
-            Err(e) => return axum::Json(serde_json::json!({
-                "ok": false, "provider": conn.provider, "detail": e.message,
-            })).into_response(),
-        }
-    } else {
     let url = models_url_for(&base);
     // headers mirror the chat path so auth behaves identically
     let (_, hdrs) = match crate::upstream::executor::build_upstream_request(
@@ -1569,6 +1377,7 @@ pub async fn provider_connections_sync_models(
         Ok(v) => v,
         Err(e) => return e.into(),
     };
+    let started = std::time::Instant::now();
     let resp = match state
         .upstream
         .execute(&url, reqwest::Method::GET, hdrs, None, 30_000)
@@ -1605,17 +1414,13 @@ pub async fn provider_connections_sync_models(
         )
             .into_response();
     }
-    serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::json!({}))
-    };
-    let format = if subscription { crate::registry::Format::OpenAI } else { entry.format };
-    let (mut models, metadata) = parse_models_list_with_metadata(format, &body);
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({}));
+    let (mut models, metadata) = parse_models_list_with_metadata(entry.format, &body);
     models.sort();
     models.dedup();
     models.truncate(500);
     let latency = started.elapsed().as_millis() as u64;
     let metadata_count = metadata.len();
-    // OAuth refresh may have rotated credentials while discovery was running.
-    conn = state.provider_connections.get(&id).unwrap_or(conn);
     conn.synced_models = models.clone();
     conn.model_metadata = metadata;
     conn.synced_at_ms = crate::server::security::now_ms();
@@ -2487,6 +2292,7 @@ mod tests {
             "https://example.com/v1",
         ] {
             let mut conn = ProviderConnection {
+                oauth: Default::default(),
                 id: "c-placeholder".into(),
                 provider: "openai-compatible-broken".into(),
                 name: "broken".into(),
@@ -2521,6 +2327,7 @@ mod tests {
 
         // A blank base still normalizes to "inherit the default" (no rejection).
         let mut blank = ProviderConnection {
+            oauth: Default::default(),
             id: "c-blank".into(),
             provider: "openai-compatible-blank".into(),
             name: "blank".into(),

@@ -59,8 +59,8 @@ pub const AUTO_COMBO_NAMES: [&str; 18] = [
 /// Auto ids that mean "zero-cost models only". They share one resolver: the
 /// original catalogued `auto/best-free` but the generic `auto/*` branch picked
 /// the first model of every provider, which happily routed a "free" request to
-/// a paid model. Following the OpenCode free roster (see
-/// [`crate::opencode_free`]) keeps the promise as the roster changes.
+/// a paid model. Following the zero-cost classification keeps the promise as
+/// rosters change.
 pub const AUTO_FREE_COMBO_NAMES: [&str; 2] = ["auto/best-free", "auto/free"];
 
 /// Upper bound on the free chain: enough for the discovered Zen roster plus a
@@ -756,7 +756,6 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
     // reason; the paid `auto/*` branch needs the same, so the caller's own
     // fit test can report `context_length_exceeded` instead.
     let build = |fit: Option<RequestFit>| -> Vec<Candidate> {
-        let now = now_epoch_ms();
         let mut out: Vec<Candidate> = Vec::new();
         for provider in state.providers_with_keys() {
             let models: Vec<String> = state
@@ -770,13 +769,8 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
                 // would only produce a guaranteed context failure.
                 continue;
             }
-            // Rank by the same composite score the free chain uses (newness has no
-            // directory for these providers, so context/multimodality/recent
-            // success decide), then take the provider's best.
-            let Some(model) = crate::opencode_free::order_models_for(&provider, &models, now)
-                .into_iter()
-                .next()
-            else {
+            // Rank by context width, then name, and take the provider's best.
+            let Some(model) = rank_models(state, &provider, models).into_iter().next() else {
                 continue;
             };
             out.push(Candidate {
@@ -832,10 +826,7 @@ fn parse_with_registry(state: &AppState, model_str: &str) -> crate::model::Parse
 /// for every other provider the model id (`-free` suffix / `free` name) or the
 /// models.dev cost verdict.
 pub fn is_free_model(provider: &str, model: &str) -> bool {
-    if crate::opencode_free::is_free_lane_provider(provider) {
-        return crate::opencode_free::models().iter().any(|m| m == model);
-    }
-    if crate::opencode_free::is_free_name(model) {
+    if is_free_name(model) {
         return true;
     }
     crate::model_catalog::lookup(provider, model)
@@ -843,95 +834,31 @@ pub fn is_free_model(provider: &str, model: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Epoch milliseconds, for the roster's age-based ranking.
-fn now_epoch_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+/// A zero-cost model id by name: a `-free` suffix or the literal `free`.
+pub fn is_free_name(model: &str) -> bool {
+    model.eq_ignore_ascii_case("free")
+        || model.to_ascii_lowercase().ends_with("-free")
+        || model.to_ascii_lowercase().starts_with("free-")
 }
 
-/// Candidate pool for `auto/free`: the Zen anonymous lane first (zero cost and
-/// no credential), then any other provider's free ids. Models this gateway has
-/// already used successfully on the free lane sort first, so the chain starts
-/// from a known-good model instead of whatever sorts alphabetically.
+/// Order model ids best-first: widest context window, then reasoning support,
+/// then name. Newness has no directory here, so this is the whole score.
+pub fn rank_models(state: &AppState, provider: &str, models: Vec<String>) -> Vec<String> {
+    let mut scored: Vec<(i64, bool, String)> = models
+        .into_iter()
+        .map(|model| {
+            let caps = state.capabilities_for_model(provider, &model);
+            (caps.context_window, caps.supports_reasoning, model)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    scored.into_iter().map(|(_, _, model)| model).collect()
+}
+
+/// Candidate pool for `auto/free`: every provider's zero-cost ids, best-first.
 pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
-    let now = now_epoch_ms();
     let mut candidates: Vec<Candidate> = Vec::new();
-
-    // Anonymous Zen lane. Prefer the provider the operator actually
-    // configured: a configured key first, then a base-URL override. The
-    // executor falls back to the literal `public` credential when no key is
-    // set, so a keyless deployment still routes here and the plain `opencode`
-    // id is the last resort.
-    let free_lane_ids = ["opencode", "opencode-zen"];
-    let mut zen_provider: Option<&str> = None;
-    let mut best: Option<(u8, i32)> = None;
-    for (index, id) in free_lane_ids.iter().enumerate() {
-        if !state.registry.contains(id) {
-            continue;
-        }
-        let registry_base = state.registry.get(id).map(|entry| entry.base_url.clone());
-        let base_overridden = state
-            .base_url_for(&state.registry, id)
-            .map(|base| Some(base) != registry_base)
-            .unwrap_or(false);
-        let score = if state.api_key_for(id).is_some() {
-            2
-        } else if base_overridden {
-            1
-        } else {
-            0
-        };
-        let rank = (score, -(index as i32));
-        if best.is_none_or(|current| rank > current) {
-            best = Some(rank);
-            zen_provider = Some(id);
-        }
-    }
-    // A parked lane gate is upstream policy, not a property of one model: while
-    // it is closed the zero-cost chain skips the whole Zen roster instead of
-    // spending one refused round trip per id. The roster keeps listing the
-    // models and the gate reopens by itself after `LANE_GATE_TTL_MS`, so a
-    // recovered lane is picked up without a restart.
-    if crate::opencode_free::lane_gate_active(now) {
-        tracing::debug!("auto/free: OpenCode free lane parked by its own gate; skipping its roster");
-    } else if crate::opencode_free_budget::egress_parked(now) {
-        // The free budget was learned to be egress-scoped and is parked until
-        // the UTC window resets: walking the roster locally would only add one
-        // refusal per id, so leave the step to the other free providers.
-        tracing::debug!(
-            "auto/free: OpenCode free budget parked for the egress window; skipping its roster"
-        );
-    } else if let Some(provider) = zen_provider {
-        // Composite score: newest / widest context / most modalities, with a
-        // small reliability nudge — see `opencode_free::rank_score`. Recomputed
-        // here on every resolve, so the chain follows the roster continuously.
-        let roster = crate::opencode_free::order_roster(&crate::opencode_free::models(), now);
-        for model in roster {
-            if state.model_is_hidden(provider, &model) {
-                continue;
-            }
-            candidates.push(Candidate {
-                provider: provider.to_string(),
-                model,
-                combo: Some(combo_name.to_string()),
-                position: candidates.len(),
-                weight: 1.0,
-            order_locked: false,
-            });
-            if candidates.len() >= AUTO_FREE_MAX_CANDIDATES {
-                return candidates;
-            }
-        }
-    }
-
-    // Free ids on every other usable provider, scored the same way (they have
-    // no directory of their own, so their newness component is 0).
     for provider in state.providers_with_keys() {
-        if crate::opencode_free::is_free_lane_provider(&provider) {
-            continue;
-        }
         let free: Vec<String> = state
             .models_for_provider(&provider)
             .into_iter()
@@ -939,7 +866,7 @@ pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
                 is_free_model(&provider, model) && !state.model_is_hidden(&provider, model)
             })
             .collect();
-        for model in crate::opencode_free::order_models_for(&provider, &free, now) {
+        for model in rank_models(state, &provider, free) {
             candidates.push(Candidate {
                 provider: provider.clone(),
                 model,
@@ -1104,7 +1031,7 @@ pub fn resolve_candidates_with(
         // `opencode/...` request must fail with that tier's own error instead
         // of chaining through unrelated providers (which also mixed a foreign
         // `insufficient_quota` into the terminal message).
-        if crate::opencode_free::is_free_lane_provider(prov) || prov == "opencode-go" {
+        if matches!(prov.as_str(), "opencode" | "opencode-zen" | "opencode-go") {
             return out;
         }
         let fmt = state.config.format_for(&state.registry, prov);
@@ -1271,7 +1198,6 @@ mod tests {
 
     #[test]
     fn auto_routers_pick_a_fitting_model_instead_of_the_first_listed() {
-        let _guard = crate::opencode_free::test_lock();
         let mut state = AppState::for_tests(Vec::new(), None);
         // `providers_with_keys()` only offers providers with a usable
         // credential, so give this one a key.
@@ -1476,8 +1402,6 @@ mod tests {
 
     #[test]
     fn a_combo_step_can_reference_an_auto_virtual_combo() {
-        let _guard = crate::opencode_free::test_lock();
-        crate::opencode_free::install_live(vec!["zen-one-free".into(), "zen-two-free".into()]);
         // `coding-free → auto/free`: the free roster is spliced in as steps.
         let state = state_with_free_lane(&["zen-one-free", "zen-two-free"], &[]);
         managed_combo(&state, "coding-free", vec!["auto/free".into()]);
@@ -1731,31 +1655,41 @@ mod tests {
             models: vec![],
         };
         let mut st = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
-        st.config.credentials.insert("openai".into(), crate::config::ProviderCredentials {
-            api_key: Some("k-openai".into()),
-            ..Default::default()
-        });
-        st.config.credentials.insert("groq".into(), crate::config::ProviderCredentials {
-            api_key: Some("k-groq".into()),
-            ..Default::default()
-        });
-        st.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
-            oauth: Default::default(),
-            id: "hidden-openai-model".into(),
-            provider: "openai".into(),
-            name: "OpenAI".into(),
-            api_key: Some("k-openai".into()),
-            base_url: None,
-            api_type: None,
-            proxy_url: None,
-            model_list: vec!["gpt-4o".into()],
-            synced_models: Vec::new(),
-            model_metadata: std::collections::HashMap::new(),
-            synced_at_ms: 0,
-            hidden_models: vec!["gpt-4o".into()],
-            enabled: true,
-            created_at_ms: 0,
-        });
+        st.config.credentials.insert(
+            "openai".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k-openai".into()),
+                ..Default::default()
+            },
+        );
+        st.config.credentials.insert(
+            "groq".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k-groq".into()),
+                ..Default::default()
+            },
+        );
+        st.provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                oauth: Default::default(),
+                id: "hidden-openai-model".into(),
+                provider: "openai".into(),
+                name: "OpenAI".into(),
+                api_key: Some("k-openai".into()),
+                base_url: None,
+                api_type: None,
+                force_responses_upstream: None,
+                chat_path: None,
+                proxy_url: None,
+                model_list: vec!["gpt-4o".into()],
+                synced_models: Vec::new(),
+                model_metadata: std::collections::HashMap::new(),
+                synced_at_ms: 0,
+                hidden_models: vec!["gpt-4o".into()],
+                enabled: true,
+                created_at_ms: 0,
+                requires_plain_string_content: false,
+            });
 
         let cands = resolve_candidates(&st, "code");
         assert_eq!(cands.len(), 1);
@@ -1818,23 +1752,28 @@ mod tests {
             "round-robin",
             vec!["openai/glm-5.3-flash".into()],
         );
-        state.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
-            id: "hidden-glm".into(),
-            oauth: Default::default(),
-            provider: "openai".into(),
-            name: "OpenAI".into(),
-            api_key: Some("k".into()),
-            base_url: None,
-            api_type: None,
-            proxy_url: None,
-            model_list: vec!["glm-5.3-flash".into()],
-            synced_models: Vec::new(),
-            model_metadata: std::collections::HashMap::new(),
-            synced_at_ms: 0,
-            hidden_models: vec!["glm-5.3-flash".into()],
-            enabled: true,
-            created_at_ms: 0,
-        });
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                oauth: Default::default(),
+                id: "hidden-glm".into(),
+                provider: "openai".into(),
+                name: "OpenAI".into(),
+                api_key: Some("k".into()),
+                base_url: None,
+                api_type: None,
+                force_responses_upstream: None,
+                chat_path: None,
+                proxy_url: None,
+                model_list: vec!["glm-5.3-flash".into()],
+                synced_models: Vec::new(),
+                model_metadata: std::collections::HashMap::new(),
+                synced_at_ms: 0,
+                hidden_models: vec!["glm-5.3-flash".into()],
+                enabled: true,
+                created_at_ms: 0,
+                requires_plain_string_content: false,
+            });
         state.config.credentials.insert(
             "openai".into(),
             crate::config::ProviderCredentials {
@@ -2114,11 +2053,4 @@ mod target_metadata_tests {
         assert!(out[0].label.is_none());
         assert!(!out[0].hidden && !out[0].quota_only);
     }
-}
-
-/// A model id that names a free lane (`free`, `*-free`, `free-*`).
-pub fn is_free_name(model: &str) -> bool {
-    model.eq_ignore_ascii_case("free")
-        || model.to_ascii_lowercase().ends_with("-free")
-        || model.to_ascii_lowercase().starts_with("free-")
 }

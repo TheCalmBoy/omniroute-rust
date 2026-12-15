@@ -24,8 +24,12 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConnection {
+    oauth: Default::default(),
+    /// Subscription OAuth credentials (34a3830). Default = no OAuth.
+    #[serde(default)]
+    pub oauth: crate::oauth::OAuthCredentials,
     #[serde(default)]
     pub id: String,
     /// provider: registry id (anthropic/openai/...) or compatible family id
@@ -35,9 +39,6 @@ pub struct ProviderConnection {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "apiKey")]
     pub api_key: Option<String>,
-    /// OAuth fields are flattened for compatibility with connection JSON.
-    #[serde(flatten)]
-    pub oauth: crate::oauth::OAuthCredentials,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "baseUrl")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "apiType")]
@@ -569,11 +570,11 @@ impl ProviderConnectionStore {
         }
     }
 
-    fn persist(&self, connections: &[ProviderConnection]) -> std::io::Result<()> {
-        // Atomic replacement and restrictive Unix permissions. Keep the write
-        // lock until replacement finishes so concurrent updates cannot race.
-        let payload = serde_json::to_string_pretty(connections)?;
-        crate::write_secret_file(&self.path, &payload)
+    fn persist(&self, connections: &[ProviderConnection]) {
+        write_private_json(
+            &self.path,
+            &serde_json::to_string_pretty(connections).unwrap_or_default(),
+        );
     }
 
     fn persist_extras(&self, extras: &std::collections::HashMap<String, ConnectionExtras>) {
@@ -598,7 +599,6 @@ impl ProviderConnectionStore {
         snapshot
             .into_iter()
             .map(|mut x| {
-                if mask { x.oauth.redact(); }
                 if mask && x.api_key.is_some() {
                     x.api_key = Some(mask_key(x.api_key.as_deref().unwrap_or("")));
                 }
@@ -646,51 +646,42 @@ impl ProviderConnectionStore {
     }
 
     pub fn upsert(&self, conn: ProviderConnection) {
-        let mut snapshot = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = self
+            .connections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(pos) = snapshot.iter().position(|x| x.id == conn.id) {
             snapshot[pos] = conn;
         } else {
             snapshot.push(conn);
         }
-        if self.persist(&snapshot).is_err() {
-            tracing::error!("Could not persist provider connections");
-        }
+        self.persist(&snapshot);
+        *self.connections.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
     }
 
     /// Remove the connection and everything keyed to it, so a re-created id
     /// does not inherit a dead account's headers.
     pub fn remove(&self, id: &str) -> bool {
-        let mut snapshot = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = self
+            .connections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let before = snapshot.len();
         snapshot.retain(|x| x.id != id);
-        if self.persist(&snapshot).is_err() {
-            tracing::error!("Could not persist provider connection deletion");
+        self.persist(&snapshot);
+        *self.connections.write().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
+        let mut extras = self
+            .extras
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if extras.remove(id).is_some() {
+            self.persist_extras(&extras);
+            *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
         }
         snapshot.len() != before
-    }
-
-    /// Preserve concurrent account settings when rotating OAuth tokens.
-    pub fn update_oauth(&self, id: &str, oauth: crate::oauth::OAuthCredentials) -> bool {
-        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
-        let Some(conn) = connections.iter_mut().find(|c| c.id == id) else { return false };
-        let mut oauth = oauth;
-        // Refresh changes tokens, not project assignment. Discovery can finish
-        // while the token endpoint is in flight.
-        oauth.project_id = conn.oauth.project_id.clone();
-        conn.oauth = oauth;
-        // Retain rotated tokens in memory even if disk fails, but do not
-        // silently claim the credentials survived a restart.
-        self.persist(&connections).is_ok()
-    }
-
-    /// Project discovery must not overwrite tokens rotated during its HTTP call.
-    pub fn update_project(&self, id: &str, project: String) -> Option<crate::oauth::OAuthCredentials> {
-        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
-        let conn = connections.iter_mut().find(|c| c.id == id)?;
-        conn.oauth.project_id = Some(project);
-        let oauth = conn.oauth.clone();
-        self.persist(&connections).ok()?;
-        Some(oauth)
     }
 
     pub fn all_unmasked(&self) -> Vec<ProviderConnection> {
@@ -1132,6 +1123,7 @@ mod header_guard_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ProviderConnectionStore::new(dir.path());
         store.upsert(ProviderConnection {
+            oauth: Default::default(),
             id: "conn-1".into(),
             provider: "openai-compatible-gw".into(),
             name: "gw".into(),
@@ -1440,6 +1432,7 @@ mod base_url_validation_tests {
         // A validated proxy lands on the connection and resolves to the matching
         // tunnel (one proxy per account), without leaking its password.
         let mut conn = ProviderConnection {
+            oauth: Default::default(),
             id: "p".into(),
             provider: "openai".into(),
             name: "p".into(),
