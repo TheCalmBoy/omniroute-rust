@@ -548,6 +548,30 @@ pub struct ProviderConnectionStore {
 }
 
 impl ProviderConnectionStore {
+    /// Rotate a connection's OAuth credentials, keeping its project binding.
+    pub fn update_oauth(&self, id: &str, oauth: crate::oauth::OAuthCredentials) -> bool {
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = connections.iter_mut().find(|c| c.id == id) else { return false };
+        let mut oauth = oauth;
+        // Refresh changes tokens, not project assignment: discovery can finish
+        // while the token endpoint is in flight.
+        oauth.project_id = conn.oauth.project_id.clone();
+        conn.oauth = oauth;
+        // Keep rotated tokens in memory even if disk fails, but never claim
+        // they survived a restart when the write did not.
+        self.persist(&connections).is_ok()
+    }
+
+    /// Point a connection at a different upstream project, keeping its tokens.
+    pub fn update_project(&self, id: &str, project: String) -> Option<crate::oauth::OAuthCredentials> {
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let conn = connections.iter_mut().find(|c| c.id == id)?;
+        conn.oauth.project_id = Some(project);
+        let oauth = conn.oauth.clone();
+        self.persist(&connections).ok()?;
+        Some(oauth)
+    }
+
     pub fn new(data_dir: &std::path::Path) -> Self {
         let path = data_dir.join("provider-connections.json");
         let connections = std::fs::read_to_string(&path)

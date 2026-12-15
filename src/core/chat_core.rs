@@ -1145,15 +1145,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // and retry the same candidate on the next one; when every
                     // account has refused, fall through to the next candidate
                     // so the chain keeps moving.
-                    let Some(err) = quota_refusal(&result) else {
-                        break (account, result);
+                    let Some(err) = quota_refusal(&out) else {
+                        break (account, out);
                     };
                     let subscription = crate::oauth::is_subscription_provider(&cand.provider);
                     let quota_retry = is_account_quota_refusal(cand, err)
                         || (subscription && err.status == 429);
                     let auth_retry = subscription && matches!(err.status, 401 | 403);
                     if !quota_retry && !auth_retry {
-                        break (account, result);
+                        break (account, out);
                     }
                     if quota_retry {
                         state.circuits.record_account_model_failure(
@@ -1172,7 +1172,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     if accounts_left == 0
                         || attempts.saturating_add(extra_attempts) >= MAX_GLOBAL_ATTEMPTS
                         || Instant::now() >= deadline {
-                        break (account, result);
+                        break (account, out);
                     }
                     first_try = false;
                     out
