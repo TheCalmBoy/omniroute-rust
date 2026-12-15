@@ -26,7 +26,6 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConnection {
-    oauth: Default::default(),
     /// Subscription OAuth credentials (34a3830). Default = no OAuth.
     #[serde(default)]
     pub oauth: crate::oauth::OAuthCredentials,

@@ -96,7 +96,6 @@ async fn setup(provider: &str, expired: bool) -> (Arc<AppState>, tempfile::TempD
     state.oauth = test_oauth_runtime();
     let state = Arc::new(state);
     state.provider_connections.upsert(ProviderConnection {
-        oauth: Default::default(),
         id:"account".into(), provider:provider.into(), enabled:true, base_url:Some(base.clone()),
         oauth:OAuthCredentials {
             access_token:Some("old-access".into()), refresh_token:Some("old-refresh".into()),
@@ -214,7 +213,6 @@ fn startup_rejects_missing_oauth_client_before_binding() {
     store.upsert(ProviderConnection {
         oauth: Default::default(),
         id: "startup-account".into(), provider: "antigravity".into(), enabled: true,
-        oauth: OAuthCredentials { access_token: Some("synthetic-access".into()), ..Default::default() },
         ..Default::default()
     });
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_omniroute"))
@@ -277,7 +275,6 @@ async fn combo_falls_back_from_codex_to_antigravity() {
     original.provider_connections.upsert(ProviderConnection {
         oauth: Default::default(),
         id:"codex-rejected".into(),provider:"codex".into(),enabled:true,base_url:Some(base),
-        oauth:OAuthCredentials{access_token:Some("rejected".into()),..Default::default()},
         ..Default::default()
     });
     drop(original);
@@ -308,7 +305,6 @@ async fn subscription_account_failure_tries_sibling_before_failing_combo() {
     state.provider_connections.upsert(ProviderConnection {
         oauth: Default::default(),
         id:"sibling".into(),provider:"codex".into(),enabled:true,base_url:Some(base),
-        oauth:OAuthCredentials{access_token:Some("new-access".into()),..Default::default()},
         ..Default::default()
     });
     omniroute_rust::server::admin::refresh_account_pool(&state,"codex");
@@ -342,7 +338,6 @@ async fn quota_page_lists_real_oauth_accounts_without_exposing_tokens() {
             state.provider_connections.upsert(ProviderConnection {
                 oauth: Default::default(),
                 id:format!("{provider}-{i}"),name:format!("Account {i}"),provider:provider.into(),enabled:true,
-                oauth:OAuthCredentials{refresh_token:Some("private-test-refresh".into()),..Default::default()},
                 ..Default::default()
             });
         }
