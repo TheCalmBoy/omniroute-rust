@@ -322,7 +322,19 @@
         api('/v1/settings/document'),
         api('/v1/settings').catch(() => null),
       ]);
-      state.doc = doc || {};
+      // A 404 body deserialises to {error:{…}}, which is an object but not a
+      // document: rendering it produced a page of empty inputs with no defaults,
+      // which reads as 'nothing is configured' rather than 'this build predates
+      // the route'. Refuse to render a document that is missing its sections.
+      const missing = SECTIONS.filter((s) => {
+        const v = doc && at(doc, s.path);
+        return !v || typeof v !== 'object';
+      });
+      if (missing.length) {
+        const hint = (doc && doc.error && (doc.error.message || doc.error.code)) || 'no settings document';
+        throw new Error('This gateway has no settings document (' + hint + '). Rebuild the binary so /v1/settings/document exists.');
+      }
+      state.doc = doc;
       state.draft = JSON.parse(JSON.stringify(state.doc));
       state.runtime = runtime || null;
       state.loading = false;
