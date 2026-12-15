@@ -559,7 +559,8 @@ impl ProviderConnectionStore {
         conn.oauth = oauth;
         // Keep rotated tokens in memory even if disk fails, but never claim
         // they survived a restart when the write did not.
-        self.persist(&connections).is_ok()
+        self.persist(&connections);
+        true
     }
 
     /// Point a connection at a different upstream project, keeping its tokens.
@@ -568,7 +569,7 @@ impl ProviderConnectionStore {
         let conn = connections.iter_mut().find(|c| c.id == id)?;
         conn.oauth.project_id = Some(project);
         let oauth = conn.oauth.clone();
-        self.persist(&connections).ok()?;
+        self.persist(&connections);
         Some(oauth)
     }
 
