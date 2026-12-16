@@ -49,7 +49,7 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::errors::ApiError;
 use crate::state::{AccountCredential, AppState};
-use crate::upstream::bun::Egress;
+use crate::upstream::egress::Egress;
 
 /// Atomic snapshot file inside the data dir.
 pub const BUDGET_FILE: &str = "opencode-free-budget.json";
@@ -610,7 +610,7 @@ pub fn mask_bucket(bucket: &str) -> String {
     let (base, egress) = split_bucket(bucket);
     let masked = mask_credential_bucket(base);
     match egress {
-        Some(label) => format!("{masked} @ {}", crate::upstream::bun::mask_egress_label(label)),
+        Some(label) => format!("{masked} @ {}", crate::upstream::egress::mask_egress_label(label)),
         None => masked,
     }
 }
@@ -649,7 +649,7 @@ pub fn egress_mode(label: &str) -> String {
 
 /// Masked `host:port` of an egress label, for the status endpoint.
 pub fn egress_masked_label(label: &str) -> String {
-    let masked = crate::upstream::bun::mask_egress_label(label);
+    let masked = crate::upstream::egress::mask_egress_label(label);
     masked
         .split_once("://")
         .map(|(_, authority)| authority.to_string())

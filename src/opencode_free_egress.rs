@@ -7,7 +7,7 @@
 //! lane means adding exits: HTTP CONNECT proxies, SOCKS5 proxies, other hosts.
 //! This module owns the *policy* — which pool entries are valid, which exit a
 //! conversation starts on, how many a request may try — while
-//! [`crate::upstream::bun`] owns the tunneling and
+//! [`crate::upstream::egress`] owns the tunneling and
 //! [`crate::opencode_free_budget`] owns per-egress accounting.
 //!
 //! Semantics:
@@ -30,7 +30,7 @@
 use crate::config::Config;
 use crate::opencode_free_budget::{egress_masked_label, egress_mode, EgressView};
 use crate::state::AccountCredential;
-use crate::upstream::bun::{self, Egress};
+use crate::upstream::egress::{self as egress, Egress};
 
 /// Upper bound on proxy exits a single request may try, regardless of pool
 /// size. Four covers a WARP exit plus a couple of fallbacks without turning one
@@ -55,7 +55,7 @@ pub fn parse_pool(raw: &[String]) -> Vec<Egress> {
         if entry.is_empty() {
             continue;
         }
-        if bun::validate_proxy_url(entry).is_err() {
+        if egress::validate_proxy_url(entry).is_err() {
             continue;
         }
         let egress = Egress::from_proxy_url(Some(entry));

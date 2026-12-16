@@ -300,7 +300,7 @@ pub fn resolve_opencode_free_settings(
             if entry.is_empty() {
                 return false;
             }
-            match crate::upstream::bun::validate_proxy_url(entry) {
+            match crate::upstream::egress::validate_proxy_url(entry) {
                 Ok(()) => true,
                 Err(reason) => {
                     tracing::warn!(
