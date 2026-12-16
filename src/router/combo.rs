@@ -1171,6 +1171,10 @@ mod tests {
     /// models it expects to see, which also keeps them from depending on
     /// whatever credentials the host happens to export.
     fn state_with_free_lane(free: &[&str], paid: &[&str]) -> AppState {
+        // `free_candidates` ranks the *discovered* roster, so a helper that only
+        // injects config credentials leaves the test reading whatever roster a
+        // sibling test installed. Callers hold `opencode_free::test_lock()`.
+        crate::opencode_free::install_live(free.iter().map(|m| m.to_string()).collect());
         let mut state = AppState::for_tests(Vec::new(), None);
         state.config.credentials.insert(
             "openrouter".into(),
@@ -1301,6 +1305,7 @@ mod tests {
 
     #[test]
     fn both_free_ids_resolve_to_the_same_scored_chain() {
+        let _roster = crate::opencode_free::test_lock();
         let state = state_with_free_lane(&["zen-alpha-free", "zen-beta-free"], &[]);
         let free = resolve_candidates(&state, "auto/free");
         let best = resolve_candidates(&state, "auto/best-free");
@@ -1334,6 +1339,7 @@ mod tests {
 
     #[test]
     fn free_auto_combos_resolve_to_the_discovered_zero_cost_roster() {
+        let _roster = crate::opencode_free::test_lock();
         // The roster is whatever zero-cost models the configured providers
         // advertise; this test declares its own so it does not depend on host
         // credentials. Ranking is by context window, then reasoning, then
@@ -1402,6 +1408,7 @@ mod tests {
 
     #[test]
     fn a_combo_step_can_reference_an_auto_virtual_combo() {
+        let _roster = crate::opencode_free::test_lock();
         // `coding-free → auto/free`: the free roster is spliced in as steps.
         let state = state_with_free_lane(&["zen-one-free", "zen-two-free"], &[]);
         managed_combo(&state, "coding-free", vec!["auto/free".into()]);
@@ -1432,6 +1439,7 @@ mod tests {
     /// remote gateway showed 15/15 requests landing on the same model.
     #[test]
     fn round_robin_still_rotates_leaf_steps_when_a_free_step_is_present() {
+        let _roster = crate::opencode_free::test_lock();
         let state = state_with_free_lane(&["zen-a-free", "zen-b-free"], &[]);
         managed_combo_with_strategy(
             &state,
