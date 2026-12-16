@@ -132,6 +132,7 @@ fn with_mode(mode: CompressionMode) -> CompressionConfig {
     // below any auto-trigger threshold would otherwise pick the default.
     c.enabled = true;
     c
+..Default::default(),
 }
 
 fn wire_bytes(v: &Value) -> usize {
@@ -250,6 +251,7 @@ fn standard_mode_is_caveman_and_not_a_second_pass() {
         compress_roles: roles,
         skip_rules: cfg.skip_rules.clone(),
         min_message_length: cfg.min_message_length,
+    ..Default::default(),
     };
     let (caveman_msgs, _stats) =
         omniroute_rust::compression::caveman::caveman_compress(&base["messages"], &caveman_cfg);

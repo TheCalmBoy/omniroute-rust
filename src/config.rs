@@ -627,6 +627,72 @@ pub fn load_credentials_file(
     Ok(out)
 }
 
+impl Default for Config {
+    /// The documented baseline: no env vars, no `omniroute.toml`, no
+    /// credentials file. `load` layers every one of those on top of these
+    /// values, so a field left unset here is a field nobody configured.
+    ///
+    /// Zeroes are not a safe stand-in: a `max_body_bytes` of 0 rejects every
+    /// request and a `request_timeout_ms` of 0 disables the timeout entirely,
+    /// so this mirrors the constants `load` falls back to.
+    fn default() -> Self {
+        let opencode_free = crate::config::resolve_opencode_free_settings(
+            &|_: &str| None,
+            &OpenCodeFreeTuning::default(),
+        );
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: DEFAULT_PORT,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            data_dir: std::path::PathBuf::new(),
+            api_key: None,
+            request_timeout_ms: REQUEST_TIMEOUT_MS,
+            connect_timeout_ms: CONNECT_TIMEOUT_MS,
+            stream_idle_timeout_ms: STREAM_IDLE_TIMEOUT_MS,
+            heartbeat_ms: SSE_HEARTBEAT_INTERVAL_MS,
+            readiness_timeout_ms: STREAM_READINESS_TIMEOUT_MS,
+            readiness_max_timeout_ms: STREAM_READINESS_MAX_TIMEOUT_MS,
+            disconnect_grace_ms: DISCONNECT_GRACE_MS,
+            rate_rpm: DEFAULT_RATE_RPM,
+            rate_min_interval_ms: DEFAULT_RATE_MIN_INTERVAL_MS,
+            rate_concurrent_requests: DEFAULT_RATE_CONCURRENCY,
+            rate_max_wait_ms: DEFAULT_RATE_MAX_WAIT_MS,
+            rate_auto_enable_api_key_providers: true,
+            credentials: std::collections::HashMap::new(),
+            tuning: Default::default(),
+            combos: Vec::new(),
+            compression: crate::compression::CompressionConfig::default(),
+            thinking_mode: "passthrough".into(),
+            thinking_budget: None,
+            strip_historical_reasoning: true,
+            model_catalog_auto_update: true,
+            model_catalog_ttl_hours: 24,
+            model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
+            opencode_free_auto_update: true,
+            opencode_free_ttl_seconds: crate::opencode_free::DEFAULT_REFRESH_SECONDS,
+            opencode_free_url: crate::opencode_free::ZEN_BASE_URL.to_string(),
+            opencode_free_credential_mode: opencode_free.credential_mode,
+            opencode_free_daily_limit_per_account: opencode_free.daily_limit_per_account,
+            opencode_free_daily_limit_public: opencode_free.daily_limit_public,
+            opencode_free_learned_limit: opencode_free.learned_limit,
+            opencode_free_learned_limit_ttl_days: opencode_free.learned_limit_ttl_days,
+            opencode_free_max_in_flight_per_account: opencode_free.max_in_flight_per_account,
+            opencode_free_session_fallback: opencode_free.session_fallback,
+            opencode_free_learned_min_samples: opencode_free.learned_min_samples,
+            opencode_free_short_quota_cooldown_secs: opencode_free.short_quota_cooldown_secs,
+            opencode_free_proxy_pool: opencode_free.proxy_pool,
+            opencode_free_max_proxy_exits: opencode_free.max_proxy_exits,
+            opencode_free_proxy_cooldown_secs: opencode_free.proxy_cooldown_secs,
+            opencode_free_session_memo_file: opencode_free.session_memo_file,
+            opencode_quota_auto_update: true,
+            opencode_quota_ttl_seconds: 300,
+            provider_sync_auto_update: true,
+            provider_sync_ttl_seconds: DEFAULT_PROVIDER_SYNC_TTL_SECONDS.max(1),
+            log_level: "info".into(),
+        }
+    }
+}
+
 impl Config {
     /// Load full configuration. `port_override` comes from the CLI `--port`.
     pub fn load(port_override: Option<u16>) -> anyhow::Result<Self> {

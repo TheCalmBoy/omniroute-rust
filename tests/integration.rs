@@ -800,6 +800,7 @@ async fn exhausted_subscription_quota_is_skipped_with_a_diagnostic() {
             "openai-compatible-alpha/mock-model".into(),
         ],
         models: vec![],
+    ..Default::default(),
     };
     let mut cfg = test_config(&mock_base, vec![combo]);
     cfg.credentials.insert(
@@ -866,6 +867,7 @@ async fn exhausted_subscription_quota_keeps_free_opencode_go_models_dispatchable
             "opencode-go/beam-free".into(),
         ],
         models: vec![],
+    ..Default::default(),
     };
     let mut cfg = test_config(&mock_base, vec![combo]);
     cfg.credentials.insert(
@@ -920,6 +922,7 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
         strategy: Some("priority".into()),
         providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
         models: vec![],
+    ..Default::default(),
     };
     let mut cfg = test_config(&mock_base, vec![combo]);
     cfg.credentials.insert(
@@ -942,6 +945,7 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
                 api_type: None,
                 proxy_url: None,
                 force_responses_upstream: None,
+                chat_path: None,
             },
             omniroute_rust::state::AccountCredential {
                 connection_id: "conn-live".into(),
@@ -951,6 +955,7 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
                 api_type: None,
                 proxy_url: None,
                 force_responses_upstream: None,
+                chat_path: None,
             },
         ],
     );
@@ -991,6 +996,7 @@ async fn combo_test_walks_sibling_accounts_instead_of_only_the_first() {
         strategy: Some("priority".into()),
         providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
         models: vec![],
+    ..Default::default(),
     };
     let mut cfg = test_config(&mock_base, vec![combo]);
     // The connection store persists to `data_dir`, which every test in this
@@ -1074,6 +1080,7 @@ async fn a_spent_subscription_account_does_not_cool_the_model() {
         strategy: Some("priority".into()),
         providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
         models: vec![],
+    ..Default::default(),
     };
     let mut cfg = test_config(&mock_base, vec![combo]);
     cfg.credentials.insert(
@@ -1096,6 +1103,7 @@ async fn a_spent_subscription_account_does_not_cool_the_model() {
                 api_type: None,
                 proxy_url: None,
                 force_responses_upstream: None,
+                chat_path: None,
             },
             omniroute_rust::state::AccountCredential {
                 connection_id: "conn-live".into(),
@@ -1105,6 +1113,7 @@ async fn a_spent_subscription_account_does_not_cool_the_model() {
                 api_type: None,
                 proxy_url: None,
                 force_responses_upstream: None,
+                chat_path: None,
             },
         ],
     );
@@ -1332,6 +1341,7 @@ fn free_lane_candidates_fall_back_in_the_documented_order() {
             api_type: None,
             proxy_url: None,
             force_responses_upstream: None,
+            chat_path: None,
         }],
     );
     let creds = omniroute_rust::opencode_free_budget::lane_credentials(
@@ -2376,6 +2386,7 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         },
     );
     cfg
+..Default::default(),
 }
 
 fn test_config_for(dir: &std::path::Path, mock_base: &str) -> Config {
@@ -2383,6 +2394,7 @@ fn test_config_for(dir: &std::path::Path, mock_base: &str) -> Config {
     cfg.data_dir = dir.to_path_buf();
     cfg.api_key = None; // dashboard-session-driven management
     cfg
+..Default::default(),
 }
 
 /// A discovered subscription quota feeds routing: an exhausted OpenCode Go
@@ -2414,6 +2426,7 @@ async fn exhausted_subscription_quota_is_skipped_with_a_diagnostic() {
             "openai-compatible-alpha/mock-model".into(),
         ],
         models: vec![],
+    ..Default::default(),
     };
     let mut cfg = test_config(&mock_base, vec![combo]);
     cfg.credentials.insert(
@@ -2480,6 +2493,7 @@ async fn exhausted_subscription_quota_keeps_free_opencode_go_models_dispatchable
             "opencode-go/beam-free".into(),
         ],
         models: vec![],
+    ..Default::default(),
     };
     let mut cfg = test_config(&mock_base, vec![combo]);
     cfg.credentials.insert(
@@ -2534,6 +2548,7 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
         strategy: Some("priority".into()),
         providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
         models: vec![],
+    ..Default::default(),
     };
     let mut cfg = test_config(&mock_base, vec![combo]);
     cfg.credentials.insert(
@@ -2605,6 +2620,7 @@ async fn a_spent_subscription_account_does_not_cool_the_model() {
         strategy: Some("priority".into()),
         providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
         models: vec![],
+    ..Default::default(),
     };
     let mut cfg = test_config(&mock_base, vec![combo]);
     cfg.credentials.insert(
@@ -3439,6 +3455,7 @@ async fn failover_on_500() {
         strategy: Some("priority".into()),
         providers: vec!["openai-compatible-alpha/m".into(), "openai-compatible-beta/m".into()],
         models: vec![],
+    ..Default::default(),
     };
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![combo])))).await;
 
@@ -3469,6 +3486,7 @@ async fn cooled_provider_is_probed_instead_of_reporting_zero_attempts() {
         strategy: Some("priority".into()),
         providers: vec!["openai-compatible-alpha/m".into()],
         models: vec![],
+    ..Default::default(),
     };
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![combo])))).await;
     let before = ALPHA_HITS.load(Ordering::SeqCst);
@@ -3651,6 +3669,7 @@ async fn combos_test_endpoint_lists_chain() {
         strategy: Some("priority".into()),
         providers: vec!["openai-compatible-alpha/m".into(), "openai-compatible-beta/m".into()],
         models: vec![],
+    ..Default::default(),
     };
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![combo])))).await;
     let r = post_json(&format!("{gw}/v1/combos/test"), Some("test-key"), json!({"model": "m"})).await;
@@ -5253,6 +5272,24 @@ async fn wait_for_synced_model(
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+            api_key: None,
+            api_type: None,
+            base_url: None,
+            chat_path: None,
+            created_at_ms: None,
+            enabled: None,
+            force_responses_upstream: None,
+            hidden_models: None,
+            id: None,
+            model_list: None,
+            model_metadata: None,
+            name: None,
+            oauth: None,
+            provider: None,
+            proxy_url: None,
+            requires_plain_string_content: false,
+            synced_at_ms: None,
+            synced_models: None,
 }
 
 /// A long agent context (multi-MiB body) must reach the upstream instead of

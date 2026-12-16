@@ -55,6 +55,7 @@ fn test_config(dir: &std::path::Path) -> Config {
         }],
         log_level: "info".into(),
     }
+..Default::default(),
 }
 
 async fn spawn() -> Gateway {
