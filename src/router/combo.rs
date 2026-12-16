@@ -858,6 +858,11 @@ pub fn rank_models(state: &AppState, provider: &str, models: Vec<String>) -> Vec
 /// Candidate pool for `auto/free`: every provider's zero-cost ids, best-first.
 pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
     let mut candidates: Vec<Candidate> = Vec::new();
+    // The same id can reach this list twice: once from the provider's configured
+    // model_list and once from the discovered directory. A duplicate candidate
+    // is not a second chance at the same model, it is the same attempt retried
+    // on the same account, so each (provider, model) is taken once.
+    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
     for provider in state.providers_with_keys() {
         let free: Vec<String> = state
             .models_for_provider(&provider)
@@ -867,6 +872,9 @@ pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
             })
             .collect();
         for model in rank_models(state, &provider, free) {
+            if !seen.insert((provider.clone(), model.clone())) {
+                continue;
+            }
             candidates.push(Candidate {
                 provider: provider.clone(),
                 model,
