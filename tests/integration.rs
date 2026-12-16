@@ -4998,6 +4998,7 @@ async fn wait_for_synced_model(
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+}
 
 /// A long agent context (multi-MiB body) must reach the upstream instead of
 /// dying on axum's built-in 2 MiB `DefaultBodyLimit` (the DSH/coding-plan 413).
