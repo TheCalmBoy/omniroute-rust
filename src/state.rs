@@ -473,8 +473,17 @@ impl AppState {
             host: "127.0.0.1".into(),
             port: 0,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-            data_dir: data_dir
-                .unwrap_or_else(|| std::path::PathBuf::from("/tmp/omniroute-rust-tests")),
+            // One directory per state: a fixed shared path let a test read the
+            // roster, budget and credentials an earlier run had persisted there,
+            // so free-model ranking depended on machine history.
+            data_dir: data_dir.unwrap_or_else(|| {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                std::env::temp_dir().join(format!(
+                    "omniroute-rust-tests-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ))
+            }),
             api_key: None,
             request_timeout_ms: REQUEST_TIMEOUT_MS,
             connect_timeout_ms: CONNECT_TIMEOUT_MS,
