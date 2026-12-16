@@ -7128,8 +7128,6 @@ mod quota_dispatch_tests {
             tuning: HashMap::new(),
             combos,
             log_level: "warn".into(),
-            combos: Vec::new(),
-            credentials: Default::default(),
             opencode_free_credential_mode: Default::default(),
             opencode_free_auto_update: false,
             opencode_free_ttl_seconds: 0,
