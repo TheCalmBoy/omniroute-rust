@@ -941,6 +941,7 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
                 base_url: None,
                 api_type: None,
                 proxy_url: None,
+                force_responses_upstream: None,
             },
             omniroute_rust::state::AccountCredential {
                 connection_id: "conn-live".into(),
@@ -949,6 +950,7 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
                 base_url: None,
                 api_type: None,
                 proxy_url: None,
+                force_responses_upstream: None,
             },
         ],
     );
@@ -1093,6 +1095,7 @@ async fn a_spent_subscription_account_does_not_cool_the_model() {
                 base_url: None,
                 api_type: None,
                 proxy_url: None,
+                force_responses_upstream: None,
             },
             omniroute_rust::state::AccountCredential {
                 connection_id: "conn-live".into(),
@@ -1101,6 +1104,7 @@ async fn a_spent_subscription_account_does_not_cool_the_model() {
                 base_url: None,
                 api_type: None,
                 proxy_url: None,
+                force_responses_upstream: None,
             },
         ],
     );
@@ -1327,6 +1331,7 @@ fn free_lane_candidates_fall_back_in_the_documented_order() {
             base_url: None,
             api_type: None,
             proxy_url: None,
+            force_responses_upstream: None,
         }],
     );
     let creds = omniroute_rust::opencode_free_budget::lane_credentials(
