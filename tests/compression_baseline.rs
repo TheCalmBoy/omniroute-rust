@@ -132,7 +132,6 @@ fn with_mode(mode: CompressionMode) -> CompressionConfig {
     // below any auto-trigger threshold would otherwise pick the default.
     c.enabled = true;
     c
-..Default::default()
 }
 
 fn wire_bytes(v: &Value) -> usize {
