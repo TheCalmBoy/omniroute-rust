@@ -2386,7 +2386,6 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         },
     );
     cfg
-..Default::default()
 }
 
 fn test_config_for(dir: &std::path::Path, mock_base: &str) -> Config {
@@ -2394,7 +2393,6 @@ fn test_config_for(dir: &std::path::Path, mock_base: &str) -> Config {
     cfg.data_dir = dir.to_path_buf();
     cfg.api_key = None; // dashboard-session-driven management
     cfg
-..Default::default()
 }
 
 /// A discovered subscription quota feeds routing: an exhausted OpenCode Go
