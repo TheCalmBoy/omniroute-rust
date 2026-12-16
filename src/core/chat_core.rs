@@ -3465,34 +3465,39 @@ async fn try_candidate(
             Ok(response) => Ok(response),
             Err(error) => return TryResult::Next(error),
         }
-    } else if let Some(egress) = &free_egress {
+    } else {
+        // The egress must be resolved before dispatch: a pinned proxy that cannot
+        // be dialled has to fail closed here, not silently fall back to this
+        // host's address. `exit_for_egress` also rewrites headers for the relays
+        // it owns, so its returned vector is the one that goes on the wire.
+        let conn_id = account
+            .as_ref()
+            .map(|a| a.connection_id.clone())
+            .unwrap_or_default();
+        let pinned_proxy = account.as_ref().and_then(|a| a.proxy_url.clone());
+        let (exit, headers) = match state.exit_for_egress(
+            &cand.provider,
+            &conn_id,
+            pinned_proxy.as_deref(),
+            &url,
+            None,
+            headers,
+        ) {
+            Ok(v) => v,
+            Err(e) => return TryResult::Next(e),
+        };
         state
             .upstream
-            .execute_free_lane(
+            .execute_via(
+                exit,
                 &url,
+                reqwest::Method::POST,
                 headers,
-                body_bytes,
+                Some(body_bytes),
                 state.config.request_timeout_ms,
-                egress,
             )
             .await
-    } else {
-        state
-            .upstream
-            .execute(&url, reqwest::Method::POST, headers, Some(body_bytes), state.config.request_timeout_ms)
-            .await
     };
-    let dispatched = state
-        .upstream
-        .execute_via(
-            exit,
-            &url,
-            reqwest::Method::POST,
-            headers,
-            Some(body_bytes),
-            state.config.request_timeout_ms,
-        )
-        .await;
     let resp = match dispatched {
         Ok(r) => r,
         Err(e) => return TryResult::Next(ApiError::new(502, format!("network error: {e}"))),
