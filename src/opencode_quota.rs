@@ -923,6 +923,9 @@ mod tests {
             let key = if id == "c3" { "key-second" } else { "key-shared" };
             state.provider_connections.upsert(ProviderConnection {
                 oauth: Default::default(),
+                chat_path: None,
+                force_responses_upstream: None,
+                requires_plain_string_content: None,
                 id: id.into(),
                 provider: provider.into(),
                 name: name.into(),
@@ -954,6 +957,9 @@ mod tests {
         let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
         state.provider_connections.upsert(ProviderConnection {
             oauth: Default::default(),
+            chat_path: None,
+            force_responses_upstream: None,
+            requires_plain_string_content: None,
             id: "x".into(),
             provider: "openai-compatible-plain".into(),
             name: "plain".into(),

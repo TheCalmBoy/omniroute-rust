@@ -119,10 +119,63 @@ pub fn with_forced_responses_upstream(
 ///
 /// The call sites only need the status, the headers, the body as text/bytes, or
 /// the body as a byte stream, so those are the four accessors.
+/// The body of an upstream reply.
+///
+/// Ordinary replies carry the transport's own body. A synthesised reply - the
+/// SSE sniff re-emits the bytes it already read and chains the rest of the
+/// stream onto them - cannot be expressed as a `reqwest::Response`, so both
+/// shapes share one enum and the accessors below stay identical for callers.
+pub enum UpstreamBody {
+    /// The transport's own body.
+    Transport(Box<reqwest::Response>),
+    /// A stream this gateway built: a replayed prefix plus the remaining
+    /// transport chunks.
+    Stream(BoxStream<'static, std::io::Result<Bytes>>),
+}
+
+impl UpstreamBody {
+    async fn text(self) -> Result<String, UpstreamError> {
+        match self {
+            Self::Transport(response) => Ok(response.text().await?),
+            Self::Stream(mut stream) => {
+                let mut buf = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    buf.extend_from_slice(&chunk?);
+                }
+                Ok(String::from_utf8_lossy(&buf).into_owned())
+            }
+        }
+    }
+
+    async fn bytes(self) -> Result<Bytes, UpstreamError> {
+        match self {
+            Self::Transport(response) => Ok(response.bytes().await?),
+            Self::Stream(mut stream) => {
+                let mut buf = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    buf.extend_from_slice(&chunk?);
+                }
+                Ok(Bytes::from(buf))
+            }
+        }
+    }
+
+    fn bytes_stream(self) -> BoxStream<'static, std::io::Result<Bytes>> {
+        match self {
+            Self::Transport(response) => Box::pin(
+                response
+                    .bytes_stream()
+                    .map(|chunk| chunk.map_err(|error| std::io::Error::other(error.to_string()))),
+            ),
+            Self::Stream(stream) => stream,
+        }
+    }
+}
+
 pub struct UpstreamResponse {
     status: reqwest::StatusCode,
     headers: reqwest::header::HeaderMap,
-    body: Box<reqwest::Response>,
+    body: UpstreamBody,
 }
 
 // `Debug` by hand so tests can `unwrap_err()` a `Result<UpstreamResponse, _>`
@@ -140,7 +193,7 @@ impl UpstreamResponse {
         Self {
             status: response.status(),
             headers: response.headers().clone(),
-            body: Box::new(response),
+            body: UpstreamBody::Transport(Box::new(response)),
         }
     }
 
@@ -188,11 +241,7 @@ impl UpstreamResponse {
     /// Stream the body as byte chunks. Transport errors surface as
     /// `std::io::Error` so the SSE pumps handle them uniformly.
     pub fn bytes_stream(self) -> BoxStream<'static, std::io::Result<Bytes>> {
-        Box::pin(
-            self.body
-                .bytes_stream()
-                .map(|chunk| chunk.map_err(|error| std::io::Error::other(error.to_string()))),
-        )
+        self.body.bytes_stream()
     }
 }
 

@@ -110,10 +110,6 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     let state = std::sync::Arc::new(state);
     // OpenCode Go subscription quota: read the provider's own usage endpoint so
     // routing can step over an exhausted window instead of collecting 429s.
-    let addr = format!("{}:{}", config.host, config.port);
-    let state = std::sync::Arc::new(crate::state::AppState::new(config));
-    // OpenCode Go subscription quota: read the provider's own usage endpoint so
-    // routing can step over an exhausted window instead of collecting 429s.
     if state.config.opencode_quota_auto_update {
         crate::opencode_quota::spawn_background(state.clone(), state.config.opencode_quota_ttl_seconds);
     }

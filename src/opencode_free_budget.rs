@@ -2756,6 +2756,8 @@ mod tests {
             account_bucket(
                 &AccountCredential {
                     connection_id: "conn-1".into(),
+                    chat_path: None,
+                    force_responses_upstream: None,
                     name: String::new(),
                     api_key: None,
                     base_url: None,

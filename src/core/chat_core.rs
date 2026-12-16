@@ -1146,14 +1146,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // account has refused, fall through to the next candidate
                     // so the chain keeps moving.
                     let Some(err) = quota_refusal(&out) else {
-                        break (account, out);
+                        break AttemptOutcome::Dispatched(account, out);
                     };
                     let subscription = crate::oauth::is_subscription_provider(&cand.provider);
                     let quota_retry = is_account_quota_refusal(cand, err)
                         || (subscription && err.status == 429);
                     let auth_retry = subscription && matches!(err.status, 401 | 403);
                     if !quota_retry && !auth_retry {
-                        break (account, out);
+                        break AttemptOutcome::Dispatched(account, out);
                     }
                     if quota_retry {
                         state.circuits.record_account_model_failure(
@@ -1172,7 +1172,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     if accounts_left == 0
                         || attempts.saturating_add(extra_attempts) >= MAX_GLOBAL_ATTEMPTS
                         || Instant::now() >= deadline {
-                        break (account, out);
+                        break AttemptOutcome::Dispatched(account, out);
                     }
                     first_try = false;
                     out
@@ -3653,7 +3653,7 @@ async fn try_candidate(
                     // The accumulator already emits canonical Chat JSON, not
                     // the provider's native JSON dialect. Translating it as
                     // Responses/Gemini/Claude again drops content and usage.
-                    TryResult::Responded(json_response(translate_json_response(ProvFormat::OpenAI, req.inbound_format, &full, &cand.model)), Some(u))
+                    TryResult::Responded(json_response(translate_json_response(ProvFormat::OpenAI, req.inbound_format, &full, &cand.model)), Some(u), post_tx.clone())
                 }
                 Err(e) => TryResult::Next(e),
             }
@@ -7128,6 +7128,26 @@ mod quota_dispatch_tests {
             tuning: HashMap::new(),
             combos,
             log_level: "warn".into(),
+            combos: Vec::new(),
+            credentials: Default::default(),
+            opencode_free_credential_mode: Default::default(),
+            opencode_free_auto_update: false,
+            opencode_free_ttl_seconds: 0,
+            opencode_free_url: String::new(),
+            opencode_free_daily_limit_per_account: 0,
+            opencode_free_daily_limit_public: 0,
+            opencode_free_learned_limit: false,
+            opencode_free_learned_limit_ttl_days: 0,
+            opencode_free_max_in_flight_per_account: 0,
+            opencode_free_session_fallback: false,
+            opencode_free_learned_min_samples: 0,
+            opencode_free_short_quota_cooldown_secs: 0,
+            opencode_free_proxy_pool: Vec::new(),
+            opencode_free_max_proxy_exits: 0,
+            opencode_free_proxy_cooldown_secs: 0,
+            opencode_free_session_memo_file: String::new(),
+            opencode_quota_auto_update: false,
+            opencode_quota_ttl_seconds: 0,
         }
     }
 

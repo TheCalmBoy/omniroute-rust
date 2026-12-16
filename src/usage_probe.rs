@@ -481,12 +481,11 @@ mod tests {
 }
 
 /// The current reading for one credential, if the probe has recorded one.
-pub fn snapshot_for(credential: &str) -> Option<std::sync::Arc<Usage>> {
-    per_credential()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(credential)
-        .cloned()
+pub fn snapshot_for(credential: &str) -> Option<std::sync::Arc<crate::opencode_quota::Usage>> {
+    // The readings live in opencode_quota's per-credential map; this module
+    // only fingerprints credentials, so it forwards rather than keeping a
+    // second copy that would drift.
+    crate::opencode_quota::snapshot_for(credential)
 }
 
 
