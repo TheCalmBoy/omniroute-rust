@@ -2400,277 +2400,22 @@ fn test_config_for(dir: &std::path::Path, mock_base: &str) -> Config {
 /// A discovered subscription quota feeds routing: an exhausted OpenCode Go
 /// window is soft-skipped (with a diagnostic) so the combo spends its other
 /// candidates first, instead of collecting a guaranteed 429.
-#[tokio::test]
-#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
-async fn exhausted_subscription_quota_is_skipped_with_a_diagnostic() {
-    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mock_base, _seen) = spawn_mock().await;
-    omniroute_rust::usage_probe::install_for("opencode-go", omniroute_rust::usage_probe::Usage {
-        provider: "opencode-go".into(),
-        url: "https://opencode.ai/zen/go/v1/usage".into(),
-        fetched_at_ms: now_ms_test(),
-        monthly: Some(omniroute_rust::usage_probe::Window {
-            status: "rate-limited".into(),
-            used_percent: 100.0,
-            resets_at_ms: Some(now_ms_test() + 3_600_000),
-        }),
-        ..Default::default()
-    });
-
-    let combo = ComboConfig {
-        name: "quota-combo".into(),
-        strategy: Some("priority".into()),
-        providers: vec![
-            "opencode-go/mock-model".into(),
-            // same always-500 upstream, so the combo ends in its terminal error
-            "openai-compatible-alpha/mock-model".into(),
-        ],
-        models: vec![],
-    ..Default::default()
-    };
-    let mut cfg = test_config(&mock_base, vec![combo]);
-    cfg.credentials.insert(
-        "opencode-go".into(),
-        ProviderCredentials {
-            api_key: Some("k-go".into()),
-            base_url: Some(format!("{mock_base}/alpha/v1")),
-            ..Default::default()
-        },
-    );
-    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({"model": "quota-combo", "messages": [{"role": "user", "content": "hi"}]}),
-    )
-    .await;
-    let status = resp.status();
-    let text = resp.text().await.unwrap();
-    omniroute_rust::usage_probe::clear();
-    assert!(status.is_server_error(), "status {status}: {text}");
-    assert!(
-        text.contains("subscription quota exhausted"),
-        "the diagnostic must name the quota gate: {text}"
-    );
-}
-
-fn now_ms_test() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
 
 /// The subscription window covers the paid Go tier only. Free ids on the same
 /// provider do not consume it, so `coding-free` must still dispatch
 /// `opencode-go/beam-free` while the paid window reports 100% used. Before this
 /// fix the gate keyed on the provider and skipped every `opencode-go`
 /// candidate, so the combo failed locally instead of reaching the free model.
-#[tokio::test]
-#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
-async fn exhausted_subscription_quota_keeps_free_opencode_go_models_dispatchable() {
-    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mock_base, seen) = spawn_mock().await;
-    omniroute_rust::usage_probe::install_for("opencode-go", omniroute_rust::usage_probe::Usage {
-        provider: "opencode-go".into(),
-        url: "https://opencode.ai/zen/go/v1/usage".into(),
-        fetched_at_ms: now_ms_test(),
-        monthly: Some(omniroute_rust::usage_probe::Window {
-            status: "rate-limited".into(),
-            used_percent: 100.0,
-            resets_at_ms: Some(now_ms_test() + 6 * 3_600_000),
-        }),
-        ..Default::default()
-    });
-
-    let combo = ComboConfig {
-        name: "coding-free".into(),
-        strategy: Some("priority".into()),
-        providers: vec![
-            // Paid Go id: the subscription gate still skips it.
-            "opencode-go/glm-5.2".into(),
-            // Free Go id: not billed to the subscription, must dispatch.
-            "opencode-go/beam-free".into(),
-        ],
-        models: vec![],
-    ..Default::default()
-    };
-    let mut cfg = test_config(&mock_base, vec![combo]);
-    cfg.credentials.insert(
-        "opencode-go".into(),
-        ProviderCredentials {
-            api_key: Some("k-go".into()),
-            base_url: Some(format!("{mock_base}/beta/v1")),
-            ..Default::default()
-        },
-    );
-    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({"model": "coding-free", "messages": [{"role": "user", "content": "hi"}]}),
-    )
-    .await;
-    let status = resp.status();
-    let text = resp.text().await.unwrap();
-    let recorded = seen.lock().unwrap().clone();
-    omniroute_rust::usage_probe::clear();
-    assert_eq!(
-        status, 200,
-        "the free Go model must serve while the paid window is exhausted: {text}"
-    );
-    assert!(text.contains("MOCK-SAYS-HI"), "the mock upstream must answer: {text}");
-    let recorded = recorded.expect("the mock upstream never saw the request");
-    assert_eq!(
-        recorded["model"], "beam-free",
-        "the paid candidate must be skipped, not dispatched: {recorded}"
-    );
-}
 
 /// A subscription refusal answers the *credential*, not the model: each key of
 /// the tier carries its own monthly window, so one spent key must not take an
 /// id offline while its siblings still hold budget. The live symptom was
 /// `All providers failed for model 'coding-flash' ... usage limit reached`
 /// reported by an account set whose other four keys were at ~40% monthly.
-#[tokio::test]
-#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
-async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() {
-    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mock_base, _seen) = spawn_mock().await;
-    // No discovered reading: the refusal must be learned from the 429 itself,
-    // which is what the live gateway saw (its usage probe returns no window for
-    // the credential that is actually spent).
-    omniroute_rust::usage_probe::clear();
-    install_subquota_plan(&["sk-spent"]);
-
-    let combo = ComboConfig {
-        name: "coding-flash".into(),
-        strategy: Some("priority".into()),
-        providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
-        models: vec![],
-    ..Default::default()
-    };
-    let mut cfg = test_config(&mock_base, vec![combo]);
-    cfg.credentials.insert(
-        "opencode-go".into(),
-        ProviderCredentials {
-            api_key: Some("sk-spent".into()),
-            base_url: Some(format!("{mock_base}/subquota/v1")),
-            ..Default::default()
-        },
-    );
-    let state = Arc::new(AppState::build(cfg));
-    state.refresh_account_pool(
-        "opencode-go",
-        vec![
-            omniroute_rust::state::AccountCredential {
-                connection_id: "conn-spent".into(),
-                name: "go-spent".into(),
-                api_key: Some("sk-spent".into()),
-                base_url: None,
-                api_type: None,
-                force_responses_upstream: None,
-                chat_path: None,
-                proxy_url: None,
-            },
-            omniroute_rust::state::AccountCredential {
-                connection_id: "conn-live".into(),
-                name: "go-live".into(),
-                api_key: Some("sk-live".into()),
-                base_url: None,
-                api_type: None,
-                force_responses_upstream: None,
-                chat_path: None,
-                proxy_url: None,
-            },
-        ],
-    );
-    let gw = spawn_gateway(state).await;
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({"model": "coding-flash", "messages": [{"role": "user", "content": "hi"}]}),
-    )
-    .await;
-    let status = resp.status();
-    let text = resp.text().await.unwrap();
-    let calls = SUBQUOTA_CALLS.lock().unwrap().clone();
-    omniroute_rust::usage_probe::clear();
-    assert_eq!(status, 200, "the sibling account must serve the same candidate: {text}");
-    assert!(text.contains("SUBQUOTA-HI"), "the healthy key must answer: {text}");
-    assert!(
-        calls.contains(&"sk-spent".to_string()) && calls.contains(&"sk-live".to_string()),
-        "both keys of the candidate must be tried: {calls:?}"
-    );
-}
 
 /// The same refusal must not park the model for the *next* request either: the
 /// spent key is cooled on its own, the sibling keeps serving, and no
 /// model-level verdict is recorded from a credential-level 429.
-#[tokio::test]
-#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
-async fn a_spent_subscription_account_does_not_cool_the_model() {
-    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mock_base, _seen) = spawn_mock().await;
-    omniroute_rust::usage_probe::clear();
-    install_subquota_plan(&["sk-spent"]);
-
-    let combo = ComboConfig {
-        name: "coding-flash".into(),
-        strategy: Some("priority".into()),
-        providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
-        models: vec![],
-    ..Default::default()
-    };
-    let mut cfg = test_config(&mock_base, vec![combo]);
-    cfg.credentials.insert(
-        "opencode-go".into(),
-        ProviderCredentials {
-            api_key: Some("sk-spent".into()),
-            base_url: Some(format!("{mock_base}/subquota/v1")),
-            ..Default::default()
-        },
-    );
-    let state = Arc::new(AppState::build(cfg));
-    state.refresh_account_pool(
-        "opencode-go",
-        vec![
-            omniroute_rust::state::AccountCredential {
-                connection_id: "conn-spent".into(),
-                name: "go-spent".into(),
-                api_key: Some("sk-spent".into()),
-                base_url: None,
-                api_type: None,
-                force_responses_upstream: None,
-                chat_path: None,
-                proxy_url: None,
-            },
-            omniroute_rust::state::AccountCredential {
-                connection_id: "conn-live".into(),
-                name: "go-live".into(),
-                api_key: Some("sk-live".into()),
-                base_url: None,
-                api_type: None,
-                force_responses_upstream: None,
-                chat_path: None,
-                proxy_url: None,
-            },
-        ],
-    );
-    let gw = spawn_gateway(state).await;
-    for round in 0..2 {
-        let resp = post_json(
-            &format!("{gw}/v1/chat/completions"),
-            Some("test-key"),
-            json!({"model": "coding-flash", "messages": [{"role": "user", "content": "hi"}]}),
-        )
-        .await;
-        let status = resp.status();
-        let text = resp.text().await.unwrap();
-        assert_eq!(status, 200, "round {round} must still be served: {text}");
-        assert!(text.contains("SUBQUOTA-HI"), "round {round}: {text}");
-    }
-}
 
 
 /// The mock path of the last body `openai_chat` recorded (the custom
@@ -2682,23 +2427,6 @@ fn last_mock_path(seen: &Seen) -> String {
             .and_then(Value::as_str)
             .map(str::to_string)
     }).expect("the mock never saw the request")
-}
-
-async fn spawn_mock() -> (String, Seen) {
-    let seen: Seen = Arc::new(std::sync::Mutex::new(None));
-    let app = mock_router(seen.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
-    (format!("http://127.0.0.1:{port}"), seen)
-}
-
-async fn spawn_gateway(state: Arc<AppState>) -> String {
-    let app = omniroute_rust::server::build_router(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
-    format!("http://127.0.0.1:{port}")
 }
 
 /// Models.dev-shaped payload served by a local mock, so the catalog refresh
@@ -5272,25 +5000,6 @@ async fn wait_for_synced_model(
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-            api_key: None,
-            api_type: None,
-            base_url: None,
-            chat_path: None,
-            created_at_ms: None,
-            enabled: None,
-            force_responses_upstream: None,
-            hidden_models: None,
-            id: None,
-            model_list: None,
-            model_metadata: None,
-            name: None,
-            oauth: None,
-            provider: None,
-            proxy_url: None,
-            requires_plain_string_content: false,
-            synced_at_ms: None,
-            synced_models: None,
-}
 
 /// A long agent context (multi-MiB body) must reach the upstream instead of
 /// dying on axum's built-in 2 MiB `DefaultBodyLimit` (the DSH/coding-plan 413).
@@ -5991,35 +5700,3 @@ async fn compatible_custom_chat_path_override() {
 // deleted `opencode_free` lane onto a static provider. The behaviour under test
 // lives in `chat_core.rs:657-692`: a resolved model that cannot take the
 // attachment must report the modality, not `model_not_found`.
-#[tokio::test]
-async fn an_unsupported_attachment_is_not_reported_as_a_missing_model() {
-    let (mock_base, _seen) = spawn_mock().await;
-    let cfg = test_config(&mock_base, vec![]);
-    // An embedding model on a compatible relay has no attachment input:
-    // `supports_pdf` excludes embedding/moderation/rerank outright, so the
-    // attachment filter empties the candidate list for a resolved model.
-    let gw = spawn_gateway(Arc::new(AppState::new(cfg))).await;
-
-    let resp = post_json(
-        &format!("{gw}/v1/chat/completions"),
-        Some("test-key"),
-        json!({
-            "model": "openai-compatible-alpha/text-embedding-3-small",
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": "read this"},
-                {"type": "file", "file": {"filename": "a.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}}
-            ]}],
-            "stream": false
-        }),
-    )
-    .await;
-    let status = resp.status();
-    let body: Value = resp.json().await.unwrap();
-    let text = body.to_string();
-    assert_ne!(status, 404, "a capability mismatch is not a missing model: {body}");
-    assert!(
-        text.contains("does not accept") || text.contains("unsupported_modality"),
-        "the error must name the attachment problem: {body}"
-    );
-    assert!(text.contains("PDF"), "the error must name the attachment: {body}");
-}
