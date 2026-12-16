@@ -24,7 +24,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderConnection {
     /// Subscription OAuth credentials (34a3830). Default = no OAuth.
     #[serde(default)]

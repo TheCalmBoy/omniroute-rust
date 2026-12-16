@@ -85,7 +85,7 @@ pub struct ProviderTuning {
     pub requires_plain_string_content: bool,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct ComboConfig {
     pub name: String,
     /// strategy id (priority|round-robin|fill-first|weighted|random|

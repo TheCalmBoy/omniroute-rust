@@ -80,7 +80,7 @@ fn test_oauth_runtime() -> omniroute_rust::oauth::OAuthRuntime {
         codex_client_id: Some("synthetic-codex-client".into()),
         antigravity_client_id: Some("synthetic-google-client".into()),
         antigravity_client_secret: Some("synthetic-google-secret".into()),
-    ..Default::default(),
+    ..Default::default()
     })
 }
 async fn setup(provider: &str, expired: bool) -> (Arc<AppState>, tempfile::TempDir, Mock, tokio::task::JoinHandle<()>) {
@@ -282,7 +282,7 @@ async fn combo_falls_back_from_codex_to_antigravity() {
     let mut state=AppState::for_tests(vec![omniroute_rust::config::ComboConfig {
         name:"subscription-fallback".into(),strategy:Some("priority".into()),
         providers:vec!["codex/gpt-5.4".into(),"antigravity/gemini-3-flash".into()],models:vec![],
-    ..Default::default(),
+    ..Default::default()
     }],Some(dir.path().to_path_buf()));
     state.oauth = test_oauth_runtime();
     let state = Arc::new(state);

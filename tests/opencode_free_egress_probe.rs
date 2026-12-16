@@ -125,7 +125,7 @@ struct ConnectProxyConfig {
     reject: Option<&'static str>,
     /// Require this exact `Proxy-Authorization` value.
     expected_auth: Option<String>,
-..Default::default(),
+..Default::default()
 }
 
 #[derive(Debug, Default)]
@@ -466,7 +466,7 @@ fn base_config(dir: &std::path::Path, upstream: &Upstream) -> Config {
         },
     );
     cfg
-..Default::default(),
+..Default::default()
 }
 
 /// Anonymous-lane state on the mock upstream with an optional proxy pool.
@@ -565,7 +565,7 @@ async fn the_anonymous_lane_tunnels_through_the_connect_proxy_pool() {
     let proxy = spawn_connect_proxy(ConnectProxyConfig {
         reject: None,
         expected_auth: Some(basic("user", "s3cret")),
-    ..Default::default(),
+    ..Default::default()
     })
     .await;
     let dir = tempfile::tempdir().unwrap();
@@ -637,7 +637,7 @@ async fn a_refusing_exit_rotates_to_the_next_one() {
     let rejecting = spawn_connect_proxy(ConnectProxyConfig {
         reject: Some("502 Bad Gateway"),
         expected_auth: None,
-    ..Default::default(),
+    ..Default::default()
     })
     .await;
     let working = spawn_connect_proxy(ConnectProxyConfig::default()).await;
@@ -668,13 +668,13 @@ async fn a_pool_where_every_exit_fails_falls_back_to_the_direct_dial() {
     let first = spawn_connect_proxy(ConnectProxyConfig {
         reject: Some("407 Proxy Authentication Required"),
         expected_auth: None,
-    ..Default::default(),
+    ..Default::default()
     })
     .await;
     let second = spawn_connect_proxy(ConnectProxyConfig {
         reject: Some("502 Bad Gateway"),
         expected_auth: None,
-    ..Default::default(),
+    ..Default::default()
     })
     .await;
     let dir = tempfile::tempdir().unwrap();
@@ -741,13 +741,13 @@ async fn a_dead_pool_without_a_direct_dial_fails_without_an_upstream_call() {
     let first = spawn_connect_proxy(ConnectProxyConfig {
         reject: Some("407 Proxy Authentication Required"),
         expected_auth: None,
-    ..Default::default(),
+    ..Default::default()
     })
     .await;
     let second = spawn_connect_proxy(ConnectProxyConfig {
         reject: Some("502 Bad Gateway"),
         expected_auth: None,
-    ..Default::default(),
+    ..Default::default()
     })
     .await;
     let dir = tempfile::tempdir().unwrap();
