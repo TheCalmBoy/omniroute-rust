@@ -3567,8 +3567,8 @@ async fn compression_via_request_header() {
     let (mock_base, seen) = spawn_mock().await;
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
 
-    // long tool result > 2000 chars should be truncated by the lite engine
-    let tool_output = "filler line ".repeat(400); // 4800 chars
+    // long tool log should be capped by rtk (legacy "lite" maps to rtk)
+    let tool_output = std::iter::once("$ cargo build".to_string()).chain((0..500).map(|i| format!("build output line {i}"))).collect::<Vec<_>>().join("\n");
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{gw}/v1/chat/completions"))
@@ -3587,14 +3587,14 @@ async fn compression_via_request_header() {
     assert_eq!(resp.status(), 200);
     // response meta header present with stats
     let meta = resp.headers().get("x-omniroute-compression").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    assert!(meta.starts_with("lite; source=request-header"), "meta header was: {meta}");
+    assert!(meta.starts_with("rtk; source=request-header"), "legacy lite maps to rtk: {meta}");
     assert!(meta.contains("tokens="), "stats in header: {meta}");
 
     // upstream saw the compressed tool result
     let last = seen.lock().unwrap().clone().unwrap();
     let tool_content = last["messages"][1]["content"].as_str().unwrap();
-    assert!(tool_content.contains("...[truncated]"), "tool result truncated: {}", tool_content.len());
-    assert!(tool_content.chars().count() < 2200);
+    assert!(tool_content.contains("elided"), "tool result capped: {}", tool_content.len());
+    assert!(!tool_content.contains("build output line 300"));
 }
 
 #[tokio::test]
@@ -3610,11 +3610,11 @@ async fn post_translation_compression_reports_both_stages_in_the_header() {
     // Translating to an OpenAI provider splits the block into exactly that
     // message, and the post-translation pass then truncates it — the
     // target-specific shape the inbound body never carried.
-    let tool_output = "filler line ".repeat(400); // 4800 chars
+    let tool_output = std::iter::once("$ cargo build".to_string()).chain((0..500).map(|i| format!("build output line {i}"))).collect::<Vec<_>>().join("\n");
     let resp = reqwest::Client::new()
         .post(format!("{gw}/v1/messages"))
         .bearer_auth("test-key")
-        .header("x-omniroute-compression", "lite")
+        .header("x-omniroute-compression", "rtk")
         .json(&json!({
             "model": "openai-compatible-beta/mock-model",
             "max_tokens": 20,
@@ -3634,7 +3634,7 @@ async fn post_translation_compression_reports_both_stages_in_the_header() {
     assert_eq!(resp.status(), 200);
 
     // Each stage contributes one `mode; source=…` segment, `; `-joined. The
-    // pre stage cannot report `tokens=` here (lite returns no stats when it
+    // pre stage cannot report `tokens=` here (rtk returns no stats when it
     // applies nothing), so a second segment can only come from the post stage
     // actually shrinking the translated body.
     let meta = resp
@@ -3644,7 +3644,7 @@ async fn post_translation_compression_reports_both_stages_in_the_header() {
         .unwrap_or("")
         .to_string();
     assert_eq!(
-        meta.matches("lite; source=request-header").count(),
+        meta.matches("rtk; source=request-header").count(),
         2,
         "both compression stages must report: {meta}"
     );
@@ -3658,11 +3658,11 @@ async fn post_translation_compression_reports_both_stages_in_the_header() {
         .expect("the translated tool result reached the upstream");
     let content = tool["content"].as_str().unwrap();
     assert!(
-        content.contains("...[truncated]"),
+        content.contains("elided"),
         "the post-translation stage must be the one that shrank it: {}",
         content.len()
     );
-    assert!(content.chars().count() < 2200);
+    assert!(!content.contains("build output line 300"));
 }
 
 #[tokio::test]
@@ -3670,8 +3670,6 @@ async fn compression_modes_report_real_body_savings() {
     let (mock_base, seen) = spawn_mock().await;
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
     let client = reqwest::Client::new();
-    let long_tool = "filler line ".repeat(400);
-    let long_assistant = "The build completed successfully and the generated artifact is available for the next validation step. ".repeat(300);
     let long_prose = "Please make sure to provide a detailed explanation of the current implementation, thanks, and remember to keep the answer concise while preserving the important details. ".repeat(80);
     let long_log = std::iter::once("$ cargo build".to_string())
         .chain((0..500).map(|i| format!("build output line {i}")))
@@ -3679,30 +3677,7 @@ async fn compression_modes_report_real_body_savings() {
         .join("\n");
     let cases = vec![
         (
-            "lite",
-            json!({"messages": [
-                {"role": "user", "content": "inspect the tool output"},
-                {"role": "tool", "content": long_tool}
-            ]}),
-        ),
-        (
             "standard",
-            // The trailing user turn is the live instruction (never rewritten);
-            // the long prose must sit *before* it to be compressible.
-            json!({"messages": [
-                {"role": "user", "content": long_prose},
-                {"role": "user", "content": "next: verify the artifact"}
-            ]}),
-        ),
-        (
-            "aggressive",
-            json!({"messages": [
-                {"role": "assistant", "content": long_assistant},
-                {"role": "user", "content": "what should I verify next?"}
-            ]}),
-        ),
-        (
-            "ultra",
             json!({"messages": [
                 {"role": "user", "content": long_prose},
                 {"role": "user", "content": "next: verify the artifact"}
@@ -3711,6 +3686,20 @@ async fn compression_modes_report_real_body_savings() {
         (
             "rtk",
             json!({"messages": [{"role": "tool", "content": long_log}]}),
+        ),
+        (
+            "lrc",
+            json!({"messages": [
+                {"role": "user", "content": "inspect the tool output"},
+                {"role": "assistant", "content": "running it now"},
+                {"role": "tool", "content": long_log},
+                {"role": "assistant", "content": "first pass done"},
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": "second pass"},
+                {"role": "user", "content": "and now"},
+                {"role": "assistant", "content": "third pass"},
+                {"role": "user", "content": "summarize"}
+            ]}),
         ),
     ];
 
@@ -3748,12 +3737,10 @@ async fn compression_modes_report_real_body_savings() {
         let upstream_json = serde_json::to_string(&upstream).unwrap();
         assert!(!upstream_json.is_empty(), "mode={mode} upstream body missing");
         match mode {
-            "lite" => assert!(upstream_json.contains("...[truncated]")),
-            "standard" | "ultra" => {
+            "standard" => {
                 assert_ne!(upstream["messages"][0]["content"], body["messages"][0]["content"]);
             }
-            "aggressive" => assert_ne!(upstream["messages"][0]["content"], body["messages"][0]["content"]),
-            "rtk" => assert!(!upstream_json.contains("build output line 300")),
+            "rtk" | "lrc" => assert!(!upstream_json.contains("build output line 300")),
             _ => unreachable!(),
         }
         assert!(compressed > 0, "mode={mode} reported an empty compressed body: {meta}");
@@ -3769,7 +3756,8 @@ async fn compression_config_endpoint() {
     assert_eq!(r.status(), 200);
     let v = r.json::<Value>().await.unwrap();
     assert_eq!(v["modes"][0], "off");
-    assert_eq!(v["modes"][5], "rtk");
+    assert_eq!(v["modes"][2], "rtk");
+    assert_eq!(v["legacy_modes"]["lite"], "rtk");
     assert_eq!(v["per_request_header"], "x-omniroute-compression");
 }
 
@@ -3976,7 +3964,7 @@ async fn runtime_compression_config_update_and_logging() {
     let v = client.get(format!("{gw}/v1/compression")).bearer_auth("test-key").send().await.unwrap().json::<Value>().await.unwrap();
     assert_eq!(v["default_mode"], "off");
 
-    // flip to lite at runtime via POST
+    // flip to legacy lite at runtime via POST (maps to rtk)
     let r = client
         .post(format!("{gw}/v1/compression"))
         .bearer_auth("test-key")
@@ -3986,13 +3974,13 @@ async fn runtime_compression_config_update_and_logging() {
         .unwrap();
     assert_eq!(r.status(), 200);
     let v = r.json::<Value>().await.unwrap();
-    assert_eq!(v["default_mode"], "lite");
+    assert_eq!(v["default_mode"], "rtk", "legacy lite maps to rtk");
 
     // GET reflects the runtime update
     let v = client.get(format!("{gw}/v1/compression")).bearer_auth("test-key").send().await.unwrap().json::<Value>().await.unwrap();
-    assert_eq!(v["default_mode"], "lite");
+    assert_eq!(v["default_mode"], "rtk", "legacy lite maps to rtk");
 
-    // chat request now goes through the lite engine (visible in the meta header)
+    // chat request now goes through rtk (visible in the meta header)
     let resp = client
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth("test-key")
@@ -4003,7 +3991,7 @@ async fn runtime_compression_config_update_and_logging() {
         .await
         .unwrap();
     let meta = resp.headers().get("x-omniroute-compression").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    assert!(meta.starts_with("lite; source=default"), "meta: {meta}");
+    assert!(meta.starts_with("rtk; source=default"), "meta: {meta}");
 
     // logs endpoint records the request
     let v = client.get(format!("{gw}/v1/logs?limit=5")).bearer_auth("test-key").send().await.unwrap().json::<Value>().await.unwrap();

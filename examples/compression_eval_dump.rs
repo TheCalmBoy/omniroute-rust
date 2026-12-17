@@ -145,10 +145,6 @@ fn main() {
     ];
     let engines: Vec<(&str, Box<dyn Fn(&mut CompressionConfig) -> &'static str>)> = vec![
         ("off", Box::new(|_| "off")),
-        ("lite", Box::new(|_| "lite")),
-        ("aggressive", Box::new(|_| "aggressive")),
-        ("ultra", Box::new(|_| "ultra")),
-        ("caveman-full", Box::new(|c: &mut CompressionConfig| { c.caveman_intensity = "full".into(); c.compress_roles = vec!["user".into(), "assistant".into()]; "standard" })),
         ("caveman-lite", Box::new(|c: &mut CompressionConfig| { c.caveman_intensity = "lite".into(); "standard" })),
         ("rtk40", Box::new(|c: &mut CompressionConfig| { c.rtk_max_lines = 40; "rtk" })),
         ("lrc-balanced", Box::new(|c: &mut CompressionConfig| { c.lrc_profile = "balanced".into(); "lrc" })),

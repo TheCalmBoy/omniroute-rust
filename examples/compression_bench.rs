@@ -588,16 +588,7 @@ fn main() {
     use Stage::*;
     let singles: Vec<(&str, Vec<Stage>)> = vec![
         ("off (baseline)", vec![]),
-        ("lite", vec![Lite]),
         ("std/cav-lite (default roles=user)", vec![CavLite]),
-        ("std/cav-full", vec![CavFull]),
-        ("std/cav-ultra", vec![CavUltra]),
-        ("cav-full(user+asst)", vec![CavFullUA]),
-        ("cav-ultra(user+asst)", vec![CavUltraUA]),
-        ("aggressive", vec![Aggressive]),
-        ("ultra(.5)", vec![Ultra]),
-        ("ultra(.3)", vec![Ultra03]),
-        ("ultra(.5,minScore.6)", vec![UltraMin6]),
         ("rtk(120)", vec![Rtk]),
         ("rtk(40)", vec![Rtk40]),
         ("lrc-conservative", vec![LrcCons]),
@@ -605,6 +596,9 @@ fn main() {
         ("lrc-aggressive", vec![LrcAgg]),
         ("lrc-extreme", vec![LrcExt]),
         ("lrc:extreme(header)", vec![LrcExtHeader]),
+        ("legacy lite (->rtk)", vec![Lite]),
+        ("legacy aggressive (->lrc:aggressive)", vec![Aggressive]),
+        ("legacy ultra (->lrc:extreme)", vec![Ultra]),
     ];
     let runs = 15;
     println!("## Single engines (aggregate over {} scenarios; latency = sum of per-scenario medians, {runs} runs, 2 warmup)\n", corpus.len());
@@ -669,26 +663,13 @@ fn main() {
     }
 
     let combos: Vec<(&str, Vec<Stage>)> = vec![
-        ("lite -> lrc-balanced", vec![Lite, LrcBal]),
-        ("lrc-balanced -> lite", vec![LrcBal, Lite]),
         ("rtk(120) -> lrc-balanced", vec![Rtk, LrcBal]),
         ("lrc-balanced -> rtk(120)", vec![LrcBal, Rtk]),
-        ("cav-full(ua) -> lrc-balanced", vec![CavFullUA, LrcBal]),
-        ("lrc-balanced -> cav-full(ua)", vec![LrcBal, CavFullUA]),
-        ("aggressive -> lrc-balanced", vec![Aggressive, LrcBal]),
-        ("lrc-balanced -> aggressive", vec![LrcBal, Aggressive]),
-        ("ultra(.5) -> lrc-balanced", vec![Ultra, LrcBal]),
-        ("lrc-balanced -> ultra(.5)", vec![LrcBal, Ultra]),
-        ("lite -> cav-full(ua) -> rtk(120)", vec![Lite, CavFullUA, Rtk]),
-        ("rtk(120) -> aggressive", vec![Rtk, Aggressive]),
-        ("aggressive -> rtk(120)", vec![Aggressive, Rtk]),
-        ("lrc-extreme -> ultra(.5)", vec![LrcExt, Ultra]),
-        ("ultra(.5) -> lrc-extreme", vec![Ultra, LrcExt]),
-        ("lrc-balanced -> cav-ultra(ua)", vec![LrcBal, CavUltraUA]),
-        ("cav-ultra(ua) -> lrc-extreme", vec![CavUltraUA, LrcExt]),
-        ("lrc-extreme -> cav-ultra(ua)", vec![LrcExt, CavUltraUA]),
-        ("rtk(40) -> lrc-extreme -> cav-full(ua)", vec![Rtk40, LrcExt, CavFullUA]),
-        ("lite -> lrc-extreme", vec![Lite, LrcExt]),
+        ("rtk(40) -> lrc-balanced", vec![Rtk40, LrcBal]),
+        ("cav-lite -> lrc-balanced", vec![CavLite, LrcBal]),
+        ("lrc-balanced -> cav-lite", vec![LrcBal, CavLite]),
+        ("rtk(40) -> lrc-extreme", vec![Rtk40, LrcExt]),
+        ("lrc-conservative -> cav-lite", vec![LrcCons, CavLite]),
     ];
     println!("\n## Pipelines / combos (aggregate; order as written)\n");
     println!("| pipeline | tokens | reduction % | canary % (hit/tot) | median ms (all) | validity |");
