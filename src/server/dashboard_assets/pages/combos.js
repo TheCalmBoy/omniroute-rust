@@ -667,8 +667,6 @@
         if (st.targets.length > 64) return 'A combo accepts at most 64 steps.';
         if (C.combos.some((c) => c.name.toLowerCase() === name.toLowerCase() && String(c.id) !== String(st.id)))
           return `A combo named “${name}” already exists — pick another name.`;
-        if (st.defModel && !st.targets.some((t) => t.target === st.defModel))
-          return 'Default model is not one of the steps — add it as a step or choose “First reachable target”.';
         if (st.targets[0] && st.targets[0].quota)
           return 'First step is quota-only, so it can never trigger — move it after a normal step.';
         for (let i = 0; i < st.targets.length; i++) {
@@ -833,8 +831,6 @@
           ? ['All weights are 0 — every step gets the tiny floor share, effectively equal. Set weights or pick Round robin.'] : []),
         ...(st.strategy === 'round-robin' && st.targets.some((t) => t.quota)
           ? ['Round robin with quota-only steps: the cursor still lands on them; they only serve after quota exhaustion.'] : []),
-        ...(st.defModel && !st.targets.some((t) => t.target === st.defModel)
-          ? ['Default model is outside the chain.'] : []),
         ...(dirty && !isNew ? ['Unsaved changes — Test cascade and Probe use the saved combo, not these edits.'] : []),
         ...st.targets.map((t) => nestedOf(t.target)).filter((n) => n && !n.virtual && n.strategy !== 'priority')
           .map((n) => `Nested combo “${n.name}” uses ${stratLabel(n.strategy)}, but nested strategies are currently ignored — this combo's ${stratLabel(st.strategy)} strategy orders all flattened targets until the gateway orders nested blocks hierarchically.`),
@@ -882,7 +878,7 @@
       <div class="ui-page" id="cb-editor">
         <${PageHeader} crumbs=${[{ label: 'Combos', href: '/dashboard/combos' }, { label: isNew ? 'New combo' : `Edit ${initial.name}` }]}
           title=${isNew ? 'New combo' : `Edit ${initial.name}`}
-          sub="Ordered targets under one model id. Only settings the gateway honours are editable here."
+          sub="One name callers send as the model id; the strategy picks which step serves each request. Only settings the gateway honours are editable here."
           actions=${html`
             <${Button} variant="ghost" onClick=${() => { if (!dirty || window.confirm('Discard unsaved changes?')) setPage('combos'); }}>Cancel<//>
             ${dirty ? html`<${Badge} tone="warn">unsaved changes<//>` : null}
@@ -936,21 +932,14 @@
               <span class="ui-help">Strategy orders the steps (provider/model targets), not accounts. Which account serves a step is separate: requests rotate round-robin across that provider's accounts, skipping any cooling down or out of quota, and retry the same step on a sibling account if one key refuses.</span>
             </div>
             <div class="ui-field">
-              <label for="cb-f-tags">Tags</label>
+              <label for="cb-f-tags">Tags (labels for grouping)</label>
               <input class="ui-input" id="cb-f-tags" value=${st.tags.join(', ')} placeholder="prod, coding" autocomplete="off" spellcheck="false"
                 onInput=${(e) => patch({ tags: e.currentTarget.value.split(',').map((s) => s.trim()).filter(Boolean) })} />
               <span class="ui-help">Comma separated, for grouping related chains.</span>
             </div>
             <div class="ui-field">
-              <label for="cb-f-defmodel">Default model</label>
-              <select class="ui-select" id="cb-f-defmodel" value=${st.defModel} onChange=${(e) => patch({ defModel: e.currentTarget.value })}>
-                <option value="">First reachable target</option>
-                ${[...new Set([...st.targets.map((t) => t.target), ...C.models])].map((id) => {
-                  const caps = capLabel(modelMetaOf(id));
-                  return html`<option value=${id}>${caps ? `${id} — ${caps}` : id}</option>`;
-                })}
-              </select>
-              <span class="ui-help">What a caller receives when it names the combo without picking a member.</span>
+              <span>When a caller names this combo</span>
+              <span class="ui-help">Callers send the combo name as the model id. There is no separate default model: the strategy picks a step, that step's model serves the request, and the response and logs report the actual provider/model that answered. If that step fails, the next step in the chain is tried.</span>
             </div>
           </div>
           <div class="ui-small ui-muted">${isNew
@@ -981,7 +970,7 @@
           </div>
         <//>
 
-        <${Card} title=${`Targets (${st.targets.length})`} sub="Drag to reorder, or use the arrows. Expand a step for label, flags and active hours.">
+        <${Card} title=${`Steps (${st.targets.length})`} sub="Each step is a provider, provider/model, or another combo. Drag to reorder, or use the arrows. Expand a step for its display name, on/off, and active hours.">
           ${st.targets.length ? html`<ol class="cb-steps">
             ${st.targets.map((t, i) => html`
             <li class=${'cb-step' + (t.enabled === false ? ' is-off' : '')} key=${t.uid}
@@ -1042,26 +1031,26 @@
               <div class="cb-step-body">
                 <div class="cb-form-grid">
                   <div class="ui-field">
-                    <label for=${`cb-label-${t.uid}`}>Label</label>
-                    <input class="ui-input" id=${`cb-label-${t.uid}`} value=${t.label || ''} maxlength="120" placeholder="Shown instead of the raw target"
+                    <label for=${`cb-label-${t.uid}`}>Display name (optional)</label>
+                    <input class="ui-input" id=${`cb-label-${t.uid}`} value=${t.label || ''} maxlength="120" placeholder="Shown in this list instead of the raw target"
                       onInput=${(e) => patchTarget(t.uid, { label: e.currentTarget.value })} />
                   </div>
                   <div class="ui-field">
-                    <label for=${`cb-target-${t.uid}`}>Target</label>
+                    <label for=${`cb-target-${t.uid}`}>Step target</label>
                     <input class="ui-input" id=${`cb-target-${t.uid}`} value=${t.target} spellcheck="false"
                       onInput=${(e) => patchTarget(t.uid, { target: e.currentTarget.value })} />
                     <span class="ui-help">provider, provider/model, or another combo${capLabel(modelMetaOf(t.target)) ? ` · ${capLabel(modelMetaOf(t.target))}` : ''}</span>
                   </div>
                 </div>
                 <div class="cb-flags">
-                  <${SwitchField} id=${`cb-en-${t.uid}`} label="Step enabled" checked=${t.enabled !== false}
+                  <${SwitchField} id=${`cb-en-${t.uid}`} label="Step on" checked=${t.enabled !== false}
                     onChange=${(v) => patchTarget(t.uid, { enabled: v })} />
                   <label class="ui-check"><input type="checkbox" checked=${!!t.hidden}
-                    onChange=${(e) => patchTarget(t.uid, { hidden: e.currentTarget.checked })} /> Hidden from /v1/models</label>
+                    onChange=${(e) => patchTarget(t.uid, { hidden: e.currentTarget.checked })} /> Hide from model list (/v1/models)</label>
                   <label class="ui-check"><input type="checkbox" checked=${!!t.quota}
-                    onChange=${(e) => patchTarget(t.uid, { quota: e.currentTarget.checked })} /> Only after quota exhaustion</label>
+                    onChange=${(e) => patchTarget(t.uid, { quota: e.currentTarget.checked })} /> Backup only — use after earlier steps run out of quota</label>
                   <label class="ui-check"><input type="checkbox" checked=${!!t.schedule}
-                    onChange=${(e) => patchTarget(t.uid, { schedule: e.currentTarget.checked ? { timezone: localZone, windows: [{ days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], start: '09:00', end: '17:00' }] } : null })} /> Active hours only</label>
+                    onChange=${(e) => patchTarget(t.uid, { schedule: e.currentTarget.checked ? { timezone: localZone, windows: [{ days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], start: '09:00', end: '17:00' }] } : null })} /> Only during set hours</label>
                 </div>
                 ${t.schedule ? html`
                 <div class="cb-schedule">
