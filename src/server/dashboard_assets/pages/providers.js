@@ -46,6 +46,14 @@
 .pv2-facts{display:grid;grid-template-columns:140px minmax(0,1fr);gap:4px var(--sp-3);font-size:var(--fs-2)}
 .pv2-facts dt{color:var(--color-text-muted)} .pv2-facts dd{margin:0;overflow-wrap:anywhere}
 .pv2-models{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:6px;list-style:none;margin:0;padding:0}
+.pv2-mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr));gap:var(--sp-3)}
+.pv2-mcard{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);align-content:start;background:var(--color-surface)}
+.pv2-mcard.is-hidden{opacity:.55}
+.pv2-mcard-top{display:flex;justify-content:space-between;gap:var(--sp-2);align-items:flex-start}
+.pv2-mname{overflow-wrap:anywhere;font-size:var(--fs-2);font-weight:650}
+.pv2-mfacts{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--sp-2);margin:0}
+.pv2-mfacts dt{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--color-text-muted)}
+.pv2-mfacts dd{margin:2px 0 0;font-size:var(--fs-2);font-weight:650;overflow-wrap:anywhere}
 .pv2-models li{border:1px solid var(--color-border);border-radius:var(--r-1);padding:6px 8px;font-size:var(--fs-2);overflow-wrap:anywhere}
 .pv2-stack{display:grid;gap:var(--sp-3)} .pv2-grow{flex:1;min-width:0}
 @media(max-width:700px){.pv2-row{grid-template-columns:auto minmax(0,1fr)}.pv2-acts{grid-column:2;justify-content:flex-start}.pv2-metrics{grid-template-columns:repeat(2,1fr)}.pv2-xrow{grid-template-columns:1fr}}
@@ -559,8 +567,12 @@
                 for (const c of g.conns)
                   await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
                 say('Sync requested'); reload(); })}>Sync<//>`}>
-            ${models.length ? html`<ul class="pv2-models">${models.slice(0, 60).map((m) =>
-              html`<li key=${m} class="ui-mono">${m}</li>`)}</ul>
+            ${models.length ? html`<div class="pv2-mgrid">${models.slice(0, 60).map((m) => {
+              const tags = window.modelTags ? window.modelTags({}, m) : [];
+              return html`<article key=${m} class="pv2-mcard">
+                <span class="ui-mono pv2-mname">${m}</span>
+                <div class="pv2-chips">${tags.map((t) => html`<${Badge} key=${t.label}>${t.label}${t.inferred ? ' (inferred)' : ''}<//>`)}</div>
+              </article>`; })}</div>
               ${models.length > 60 && html`<p class="ui-small ui-muted">Showing 60 of ${models.length}</p>`}`
             : html`<${Empty} icon="model_training" text="No models synced yet — run Sync to pull the catalogue." />`}
           <//>
@@ -861,85 +873,114 @@
       }
 
       function ModelsDrawer({ conn: c }) {
-        const [m, setM] = useState({ q:'', vis:'all', view:null, error:null, add:'' });
+        const [m, setM] = useState({ q:'', vis:'all', price:'all', sort:'name', view:null, error:null, add:'', testing:false });
         const loadM = async () => { setM((s) => ({ ...s, view:null, error:null }));
           try { const view = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/models');
             setM((s) => ({ ...s, view })); }
           catch (e) { setM((s) => ({ ...s, error:(e && e.message) || 'Could not load models' })); } };
         useEffect(() => { loadM(); }, []);
         const view = m.view;
-        const cards = view ? arr(view.cards).filter((x) =>
+        const provFree = !!(meta(c.provider) && meta(c.provider).freeTier);
+        const isFree = (x) => provFree || /[:\-_/]free($|[:\-_/])/.test(x.model.toLowerCase()) || x.free === true;
+        const all = view ? arr(view.cards) : [];
+        let cards = all.filter((x) =>
           (m.vis === 'all' || (m.vis === 'visible') !== !!x.hidden)
-          && (!m.q || x.model.toLowerCase().includes(m.q.toLowerCase()))) : [];
+          && (m.price === 'all' || (m.price === 'free') === isFree(x))
+          && (!m.q || x.model.toLowerCase().includes(m.q.toLowerCase())));
+        cards = cards.slice().sort((a, b) => m.sort === 'context'
+          ? num((b.capabilities || {}).contextWindow) - num((a.capabilities || {}).contextWindow)
+          : m.sort === 'free' ? (isFree(b) - isFree(a)) || a.model.localeCompare(b.model)
+          : a.model.localeCompare(b.model));
         const patchHidden = (hidden) => act('models', async () => {
           await patchConn(c.id, { hidden_models:hidden }); loadM(); load(); });
+        const testOne = async (x) => {
+          const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
+            { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify({ model:x.model }) });
+          return v; };
+        const testAll = async () => { setM((s) => ({ ...s, testing:true }));
+          let ok = 0, fail = 0;
+          for (const x of cards.filter((y) => !y.hidden)) {
+            try { const v = await testOne(x); v && v.ok ? ok++ : fail++; } catch (e) { fail++; } }
+          setM((s) => ({ ...s, testing:false }));
+          say('Tested ' + (ok + fail) + ' models · ' + ok + ' ok' + (fail ? ' · ' + fail + ' failed' : ''), !fail); };
+        const fmtCtx = (n) => n >= 1000000 ? (n / 1000000).toFixed(n % 1000000 ? 1 : 0) + 'M'
+          : n >= 1000 ? Math.round(n / 1000) + 'K' : String(n);
         return html`<${Drawer} open title=${(c.name || c.id) + ' · models'} onClose=${() => setDrawer(null)}
           footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Close<//>`}>
           ${m.error ? html`<${ErrorBox} message=${m.error} onRetry=${loadM} />`
           : !view ? html`<${Skeleton} rows=${3} label="Loading models" />`
           : html`<div class="pv2-stack">
+            <p class="ui-small ui-muted" style="margin:0">Hidden models are removed from
+              <span class="ui-mono">/v1/models</span> and from routing for this account.
+              Tags show direction: image-in understands pictures, image-out creates them;
+              audio-in transcribes, audio-out speaks. Inferred tags are labelled.</p>
             <${Toolbar} label="Model filters" wrap>
-              <div class="pv2-search"><${Search} label="Filter models" placeholder="Filter models"
+              <div class="pv2-search"><${Search} label="Filter models" placeholder="Filter models…"
                 value=${m.q} onInput=${(v) => setM((s) => ({ ...s, q:v }))} /></div>
               <${Segmented} label="Model visibility" value=${m.vis}
                 onChange=${(v) => setM((s) => ({ ...s, vis:v }))}
-                options=${[{ value:'all', label:'All' }, { value:'visible', label:'Routable' },
+                options=${[{ value:'all', label:'All' }, { value:'visible', label:'Visible' },
                   { value:'hidden', label:'Hidden' }]} />
+              <${Segmented} label="Model price" value=${m.price}
+                onChange=${(v) => setM((s) => ({ ...s, price:v }))}
+                options=${[{ value:'all', label:'Any price' }, { value:'free', label:'Free' },
+                  { value:'paid', label:'Paid' }]} />
+              <select class="ui-select" aria-label="Sort models" value=${m.sort} style="width:auto"
+                onChange=${(e) => setM((s) => ({ ...s, sort:e.currentTarget.value }))}>
+                <option value="name">Name</option><option value="free">Free first</option>
+                <option value="context">Context</option></select>
+            <//>
+            <div class="pv2-bulk" role="toolbar" aria-label="Model bulk actions">
               <${Button} variant="ghost" sm icon="sync" onClick=${() => act('sync', async () => {
                 const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
                 say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok));
                 loadM(); load(); })}>Sync<//>
-            <//>
-            <div class="ui-table-wrap" tabindex="0" aria-label="Models table">
-            <table class="ui-tbl"><thead><tr><th>Model</th><th>Source</th><th class="num">Context</th>
-              <th>State</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>
-              ${cards.length ? cards.map((x) => { const caps = x.capabilities || {};
-                const ctx = num(caps.contextWindow);
-                const chips = [caps.maxOutputTokens ? 'out ' + (num(caps.maxOutputTokens) >= 1000
-                    ? Math.round(num(caps.maxOutputTokens) / 1000) + 'K' : caps.maxOutputTokens) : '',
-                  caps.supportsVision ? 'vision' : '', caps.supportsPdf ? 'pdf' : '',
-                  caps.supportsReasoning ? 'reasoning' : '',
-                  arr(caps.input).length ? arr(caps.input).join('+') : '',
-                  arr(caps.reasoningEfforts).length ? 'effort ' + arr(caps.reasoningEfforts).join('/') : '',
-                  ...(window.modelTags ? window.modelTags({ ...caps, capabilities:caps }, x.model)
-                    .map((t) => t.inferred ? t.label + ' (inferred)' : t.label) : [])]
-                  .filter(Boolean).filter((t, i, a) => a.indexOf(t) === i);
-                return html`<tr key=${x.model}>
-                  <td><span class="ui-mono" title=${view.provider + '/' + x.model}>${x.model}</span>
-                    ${chips.length ? html`<div class="pv2-chips">${chips.map((t) => html`<${Badge} key=${t}>${t}<//>`)}</div>` : null}</td>
-                  <td><${Badge}>${x.source === 'registry' ? 'built-in' : x.source}<//></td>
-                  <td class="num">${ctx > 0 ? (ctx >= 1000 ? Math.round(ctx / 1000) + 'K' : ctx) : '—'}</td>
-                  <td><${Badge} tone=${x.hidden ? '' : 'ok'} dot=${!x.hidden}>${x.hidden ? 'hidden' : 'routable'}<//></td>
-                  <td><div class="pv2-acts">
-                    <${IconButton} icon="play_arrow" title="Test this model" onClick=${() => act('mtest', async () => {
-                      const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
-                        { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify({ model:x.model }) });
-                      say(v && v.ok ? 'ok · ' + (v.latency_ms || 0) + 'ms' : ((v && v.detail) || 'Test failed'), !!(v && v.ok)); })} />
-                    <${IconButton} icon=${x.hidden ? 'visibility_off' : 'visibility'}
-                      title=${x.hidden ? 'Route this model again' : 'Hide from routing'}
-                      onClick=${() => { const h = new Set(arr(view.hidden));
-                        x.hidden ? h.delete(x.model) : h.add(x.model); patchHidden(Array.from(h)); }} />
-                    <${IconButton} icon="content_copy" title="Copy gateway id"
-                      onClick=${() => copyText(view.provider + '/' + x.model)} />
-                    ${x.source === 'manual' && html`<${IconButton} icon="delete" title="Remove this manual model"
-                      onClick=${() => { if (!window.confirm('Remove the manual model "' + x.model + '"?')) return;
-                        act('mdel', async () => {
-                          await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/models/'
-                            + encodeURIComponent(x.model), { method:'DELETE' });
-                          say('Model removed'); loadM(); load(); }); }} />`}
-                  </div></td></tr>`; })
-              : html`<tr><td colspan="5"><${Empty} icon="search_off" text="No model matches this filter." /></td></tr>`}
-            </tbody></table></div>
-            <div class="pv2-foot"><span class="ui-small ui-muted">
-              ${arr(view.cards).filter((x) => !x.hidden).length}/${arr(view.cards).length} routable ·
-              synced ${rel(view.syncedAtMs)}</span>
-              <span class="pv2-bulk">
-                <${Button} variant="ghost" sm icon="visibility" onClick=${() => patchHidden([])}>Show all<//>
-                <${Button} variant="ghost" sm icon="visibility_off"
-                  onClick=${() => patchHidden(arr(view.cards).map((x) => x.model))}>Hide all<//>
-              </span></div>
+              <${Button} variant="ghost" sm icon="play_arrow" disabled=${m.testing || !cards.length} onClick=${testAll}>
+                ${m.testing ? 'Testing…' : 'Test visible'}<//>
+              <${Button} variant="ghost" sm icon="visibility" onClick=${() => patchHidden([])}>Show all<//>
+              <${Button} variant="ghost" sm icon="visibility_off"
+                onClick=${() => patchHidden(all.map((x) => x.model))}>Hide all<//>
+              <span class="ui-small ui-muted">${all.filter((x) => !x.hidden).length}/${all.length} visible
+                · synced ${rel(view.syncedAtMs)}</span>
+            </div>
+            ${cards.length ? html`<div class="pv2-mgrid">${cards.map((x) => {
+              const caps = x.capabilities || {}; const ctx = num(caps.contextWindow);
+              const tags = window.modelTags ? window.modelTags({ ...caps, capabilities:caps }, x.model) : [];
+              return html`<article key=${x.model} class=${'pv2-mcard' + (x.hidden ? ' is-hidden' : '')}>
+                <div class="pv2-mcard-top">
+                  <span class="ui-mono pv2-mname" title=${view.provider + '/' + x.model}>${x.model}</span>
+                  <${Badge} tone=${x.hidden ? '' : 'ok'} dot=${!x.hidden}>${x.hidden ? 'hidden' : 'visible'}<//>
+                </div>
+                <div class="pv2-chips">
+                  <${Badge} tone=${isFree(x) ? 'ok' : ''}>${isFree(x) ? 'free' : 'paid'}<//>
+                  ${tags.map((t) => html`<${Badge} key=${t.label}>${t.label}${t.inferred ? ' (inferred)' : ''}<//>`)}
+                </div>
+                <dl class="pv2-mfacts">
+                  <div><dt>Context</dt><dd>${ctx > 0 ? fmtCtx(ctx) : '—'}</dd></div>
+                  <div><dt>Max out</dt><dd>${num(caps.maxOutputTokens) ? fmtCtx(num(caps.maxOutputTokens)) : '—'}</dd></div>
+                  <div><dt>Thinking</dt><dd>${caps.supportsReasoning ? 'yes' + (arr(caps.reasoningEfforts).length ? ' · ' + arr(caps.reasoningEfforts).join('/') : '') : '—'}</dd></div>
+                </dl>
+                <div class="pv2-acts" style="justify-content:flex-start">
+                  <${IconButton} icon="play_arrow" title="Test this model" onClick=${() => act('mtest', async () => {
+                    const v = await testOne(x);
+                    say(v && v.ok ? 'ok · ' + (v.latency_ms || 0) + 'ms' : ((v && v.detail) || 'Test failed'), !!(v && v.ok)); })} />
+                  <${IconButton} icon=${x.hidden ? 'visibility_off' : 'visibility'}
+                    title=${x.hidden ? 'Show in /v1/models and routing again' : 'Hide from /v1/models and routing'}
+                    onClick=${() => { const h = new Set(arr(view.hidden));
+                      x.hidden ? h.delete(x.model) : h.add(x.model); patchHidden(Array.from(h)); }} />
+                  <${IconButton} icon="content_copy" title="Copy gateway id"
+                    onClick=${() => copyText(view.provider + '/' + x.model)} />
+                  ${x.source === 'manual' && html`<${IconButton} icon="delete" title="Remove this manual model"
+                    onClick=${() => { if (!window.confirm('Remove the manual model "' + x.model + '"?')) return;
+                      act('mdel', async () => {
+                        await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/models/'
+                          + encodeURIComponent(x.model), { method:'DELETE' });
+                        say('Model removed'); loadM(); load(); }); }} />`}
+                </div>
+              </article>`; })}</div>`
+            : html`<${Empty} icon="search_off" text="No model matches this filter." />`}
             <${Field} id="pv2-m-add" label="Add a model by id"
-              help="Hand-added models survive every sync; delete one with the row action.">
+              help="Hand-added models survive every sync; delete one with the card action.">
               <div class="pv2-bulk"><input class="ui-input pv2-grow" id="pv2-m-add"
                 placeholder="e.g. claude-sonnet-4-5" spellcheck="false" value=${m.add}
                 onInput=${(e) => setM((s) => ({ ...s, add:e.currentTarget.value }))} />
