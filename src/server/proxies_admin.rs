@@ -27,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::upstream::egress::mask_proxy_url;
 
@@ -343,6 +343,10 @@ impl StoreFile {
 /// reuse on every call. Any mutation clears it.
 pub struct ProxyStore {
     inner: RwLock<StoreFile>,
+    /// Serialises mutations. Each one snapshots, persists, then swaps the
+    /// in-memory copy; without this lock two concurrent writers snapshot the
+    /// same base and the later swap silently drops the earlier update.
+    write_lock: Mutex<()>,
     path: std::path::PathBuf,
     clients: RwLock<HashMap<String, reqwest::Client>>,
     /// Set when the on-disk document could not be loaded. Surfaced on
@@ -477,6 +481,7 @@ impl ProxyStore {
         };
         Self {
             inner: RwLock::new(file),
+            write_lock: Mutex::new(()),
             path,
             clients: RwLock::new(HashMap::new()),
             load_error,
@@ -498,6 +503,10 @@ impl ProxyStore {
         } else {
             Ok(())
         }
+    }
+
+    fn lock_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn snapshot(&self) -> StoreFile {
@@ -541,7 +550,12 @@ impl ProxyStore {
     /// Insert or replace. The record is normalized (id generated when absent,
     /// URL validated) before it is stored; a rejected record leaves the store
     /// untouched.
-    pub fn upsert(&self, mut proxy: Proxy) -> Result<Proxy, String> {
+    pub fn upsert(&self, proxy: Proxy) -> Result<Proxy, String> {
+        let _guard = self.lock_writes();
+        self.upsert_locked(proxy)
+    }
+
+    fn upsert_locked(&self, mut proxy: Proxy) -> Result<Proxy, String> {
         self.ensure_writable()?;
         proxy.normalize()?;
         let mut file = self.snapshot();
@@ -555,6 +569,7 @@ impl ProxyStore {
     /// `username` / `relay_token` clears that credential, which is the only way
     /// to remove one without deleting the record.
     pub fn patch(&self, id: &str, body: &serde_json::Value) -> Result<Proxy, String> {
+        let _guard = self.lock_writes();
         let mut proxy = self
             .get(id)
             .ok_or_else(|| format!("proxy '{id}' not found"))?;
@@ -573,7 +588,7 @@ impl ProxyStore {
                 .ok_or_else(|| "enabled must be a boolean".to_string())?;
         }
         proxy.id = id.to_string();
-        self.upsert(proxy)
+        self.upsert_locked(proxy)
     }
 
     /// Remove a record and every reference to it: a provider assignment that
@@ -581,6 +596,7 @@ impl ProxyStore {
     /// Returns the providers that were unassigned and whether the global chain
     /// was disabled.
     pub fn remove(&self, id: &str) -> Result<(bool, Vec<String>, bool), String> {
+        let _guard = self.lock_writes();
         self.ensure_writable()?;
         let mut file = self.snapshot();
         let before = file.proxies.len();
@@ -619,6 +635,7 @@ impl ProxyStore {
     /// Assign (or, with `None`, clear) a provider's proxy. The proxy must exist,
     /// so an assignment can never be born dangling.
     pub fn set_provider_proxy(&self, provider: &str, proxy_id: Option<&str>) -> Result<(), String> {
+        let _guard = self.lock_writes();
         self.ensure_writable()?;
         let provider = provider.trim();
         if provider.is_empty() {
@@ -650,6 +667,7 @@ impl ProxyStore {
     /// id that does not exist, is refused: an enabled chain that resolves to
     /// nothing would fail every request closed with a confusing message.
     pub fn set_upstream(&self, chain: UpstreamChain) -> Result<UpstreamChain, String> {
+        let _guard = self.lock_writes();
         self.ensure_writable()?;
         let mut file = self.snapshot();
         if chain.enabled {
@@ -683,6 +701,7 @@ impl ProxyStore {
         id: &str,
         outcome: Result<u64, String>,
     ) -> Result<Option<Proxy>, String> {
+        let _guard = self.lock_writes();
         self.ensure_writable()?;
         let mut file = self.snapshot();
         let Some(position) = file.proxies.iter().position(|p| p.id == id) else {
@@ -1207,6 +1226,46 @@ mod store_tests {
             }
         });
         port
+    }
+
+    #[test]
+    fn concurrent_writers_do_not_lose_updates() {
+        let (dir, store) = temp_store();
+        let store = Arc::new(store);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for n in 0..8 {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                store
+                    .upsert(record(
+                        &format!("proxy-{n}"),
+                        ProxyKind::Http,
+                        "http://127.0.0.1:3128",
+                    ))
+                    .unwrap();
+                store
+                    .set_provider_proxy(&format!("provider-{n}"), Some(&format!("proxy-{n}")))
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(store.all_unmasked().len(), 8, "no upsert may be lost");
+        assert_eq!(store.provider_assignments().len(), 8);
+        let reopened = ProxyStore::new(dir.path());
+        assert_eq!(reopened.all_unmasked().len(), 8, "disk matches memory");
+        assert_eq!(reopened.provider_assignments().len(), 8);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files survive: {leftovers:?}");
     }
 
     #[test]
