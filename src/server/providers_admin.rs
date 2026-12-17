@@ -549,28 +549,41 @@ pub struct ProviderConnectionStore {
 
 impl ProviderConnectionStore {
     /// Rotate a connection's OAuth credentials, keeping its project binding.
-    pub fn update_oauth(&self, id: &str, oauth: crate::oauth::OAuthCredentials) -> bool {
+    /// `Ok(false)` = no such connection. `Err` = rotated tokens are live in
+    /// memory but did **not** reach disk, so they will not survive a restart;
+    /// the caller must surface that instead of claiming persistence.
+    pub fn update_oauth(
+        &self,
+        id: &str,
+        oauth: crate::oauth::OAuthCredentials,
+    ) -> Result<bool, String> {
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
-        let Some(conn) = connections.iter_mut().find(|c| c.id == id) else { return false };
+        let Some(conn) = connections.iter_mut().find(|c| c.id == id) else {
+            return Ok(false);
+        };
         let mut oauth = oauth;
         // Refresh changes tokens, not project assignment: discovery can finish
         // while the token endpoint is in flight.
         oauth.project_id = conn.oauth.project_id.clone();
         conn.oauth = oauth;
-        // Keep rotated tokens in memory even if disk fails, but never claim
-        // they survived a restart when the write did not.
-        self.persist(&connections);
-        true
+        self.persist(&connections)?;
+        Ok(true)
     }
 
     /// Point a connection at a different upstream project, keeping its tokens.
-    pub fn update_project(&self, id: &str, project: String) -> Option<crate::oauth::OAuthCredentials> {
+    pub fn update_project(
+        &self,
+        id: &str,
+        project: String,
+    ) -> Result<Option<crate::oauth::OAuthCredentials>, String> {
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
-        let conn = connections.iter_mut().find(|c| c.id == id)?;
+        let Some(conn) = connections.iter_mut().find(|c| c.id == id) else {
+            return Ok(None);
+        };
         conn.oauth.project_id = Some(project);
         let oauth = conn.oauth.clone();
-        self.persist(&connections);
-        Some(oauth)
+        self.persist(&connections)?;
+        Ok(Some(oauth))
     }
 
     pub fn new(data_dir: &std::path::Path) -> Self {
@@ -594,23 +607,28 @@ impl ProviderConnectionStore {
         }
     }
 
-    fn persist(&self, connections: &[ProviderConnection]) {
-        write_private_json(
-            &self.path,
-            &serde_json::to_string_pretty(connections).unwrap_or_default(),
-        );
+    fn persist(&self, connections: &[ProviderConnection]) -> Result<(), String> {
+        // Never write an empty file on serialisation failure: that would
+        // destroy every stored credential while reporting success.
+        let payload = serde_json::to_string_pretty(connections)
+            .map_err(|e| format!("could not serialise provider connections: {e}"))?;
+        write_private_json(&self.path, &payload)
+            .map_err(|e| format!("could not persist provider connections: {e}"))
     }
 
-    fn persist_extras(&self, extras: &std::collections::HashMap<String, ConnectionExtras>) {
+    fn persist_extras(
+        &self,
+        extras: &std::collections::HashMap<String, ConnectionExtras>,
+    ) -> Result<(), String> {
         // An empty extras row carries no information: drop it so the sidecar
         // does not grow one entry per connection a user once typed a header
         // into.
         let trimmed: std::collections::HashMap<&String, &ConnectionExtras> =
             extras.iter().filter(|(_, v)| !v.is_empty()).collect();
-        write_private_json(
-            &self.extras_path,
-            &serde_json::to_string_pretty(&trimmed).unwrap_or_default(),
-        );
+        let payload = serde_json::to_string_pretty(&trimmed)
+            .map_err(|e| format!("could not serialise connection extras: {e}"))?;
+        write_private_json(&self.extras_path, &payload)
+            .map_err(|e| format!("could not persist connection extras: {e}"))
     }
 
     /// Every connection, with api keys masked when `mask`.
@@ -659,7 +677,7 @@ impl ProviderConnectionStore {
 
     /// Replace a connection's extras. Headers are sanitized here, so an
     /// injection payload never reaches disk.
-    pub fn set_extras(&self, id: &str, extras: ConnectionExtras) {
+    pub fn set_extras(&self, id: &str, extras: ConnectionExtras) -> Result<(), String> {
         let mut snapshot = self
             .extras
             .read()
@@ -671,11 +689,12 @@ impl ProviderConnectionStore {
         } else {
             snapshot.insert(id.to_string(), extras);
         }
-        self.persist_extras(&snapshot);
+        self.persist_extras(&snapshot)?;
         *self.extras.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        Ok(())
     }
 
-    pub fn upsert(&self, conn: ProviderConnection) {
+    pub fn upsert(&self, conn: ProviderConnection) -> Result<(), String> {
         let mut snapshot = self
             .connections
             .read()
@@ -686,13 +705,14 @@ impl ProviderConnectionStore {
         } else {
             snapshot.push(conn);
         }
-        self.persist(&snapshot);
+        self.persist(&snapshot)?;
         *self.connections.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        Ok(())
     }
 
     /// Remove the connection and everything keyed to it, so a re-created id
     /// does not inherit a dead account's headers.
-    pub fn remove(&self, id: &str) -> bool {
+    pub fn remove(&self, id: &str) -> Result<bool, String> {
         let mut snapshot = self
             .connections
             .read()
@@ -700,18 +720,21 @@ impl ProviderConnectionStore {
             .clone();
         let before = snapshot.len();
         snapshot.retain(|x| x.id != id);
-        self.persist(&snapshot);
-        *self.connections.write().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
+        if snapshot.len() == before {
+            return Ok(false);
+        }
+        self.persist(&snapshot)?;
+        *self.connections.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
         let mut extras = self
             .extras
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if extras.remove(id).is_some() {
-            self.persist_extras(&extras);
+            self.persist_extras(&extras)?;
             *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
         }
-        snapshot.len() != before
+        Ok(true)
     }
 
     pub fn all_unmasked(&self) -> Vec<ProviderConnection> {
@@ -728,32 +751,11 @@ impl ProviderConnectionStore {
 /// must not be world-readable — the default umask created them 0644, which on a
 /// shared host is every credential on the box. Temp file at 0600 + rename also
 /// makes the update atomic.
-pub(crate) fn write_private_json(path: &std::path::Path, payload: &str) {
-    let tmp = path.with_extension("tmp");
-    let written = {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&tmp) {
-            Ok(mut f) => f.write_all(payload.as_bytes()).is_ok(),
-            Err(_) => false,
-        }
-    };
-    if written {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        let _ = std::fs::rename(&tmp, path);
-    } else {
-        let _ = crate::write_secret_file(path, payload);
-    }
+pub(crate) fn write_private_json(
+    path: &std::path::Path,
+    payload: &str,
+) -> std::io::Result<()> {
+    crate::write_secret_file(path, payload)
 }
 
 pub fn mask_key(key: &str) -> String {
@@ -994,7 +996,9 @@ pub async fn provider_connection_extras_put(
     if let Err(e) = sanitize_headers(&extras.headers) {
         return crate::errors::ApiError::new(400, e).into();
     }
-    state.provider_connections.set_extras(&id, extras);
+    if let Err(e) = state.provider_connections.set_extras(&id, extras) {
+        return crate::errors::ApiError::new(500, e).into();
+    }
     (
         axum::http::StatusCode::OK,
         Json(extras_json(&state.provider_connections.extras(&id))),
@@ -1171,7 +1175,7 @@ mod header_guard_tests {
             enabled: true,
             created_at_ms: 0,
             requires_plain_string_content: false,
-        });
+        }).unwrap();
         store.set_extras(
             "conn-1",
             ConnectionExtras {
@@ -1181,7 +1185,8 @@ mod header_guard_tests {
                 }],
                 timeout_ms: Some(45_000),
             },
-        );
+        )
+        .unwrap();
 
         // An unknown id reads as empty, not as an error.
         assert_eq!(store.extras("nope"), ConnectionExtras::default());
@@ -1199,7 +1204,7 @@ mod header_guard_tests {
 
         // Removing the connection drops its extras, so a re-created id cannot
         // inherit them.
-        assert!(store.remove("conn-1"));
+        assert!(store.remove("conn-1").unwrap());
         assert_eq!(store.extras("conn-1"), ConnectionExtras::default());
         let raw =
             std::fs::read_to_string(dir.path().join("provider-connection-extras.json")).unwrap();
@@ -1520,7 +1525,8 @@ mod secret_file_permission_tests {
             enabled: true,
             created_at_ms: 0,
             requires_plain_string_content: false,
-        });
+        })
+        .unwrap();
 
         let mode = std::fs::metadata(dir.join("provider-connections.json"))
             .unwrap()
@@ -1581,7 +1587,7 @@ mod connection_serialization_tests {
         assert_eq!(connections[0].model_list, Vec::<String>::new());
         assert_eq!(connections[0].hidden_models, Vec::<String>::new());
         // A rewrite preserves the rest of the row and keeps the field absent.
-        store.upsert(connections[0].clone());
+        store.upsert(connections[0].clone()).unwrap();
         let reloaded = super::ProviderConnectionStore::new(dir.path());
         assert_eq!(reloaded.all_unmasked()[0].proxy_url, None);
         assert_eq!(
@@ -1611,5 +1617,43 @@ mod connection_serialization_tests {
             direct.get("proxy_url").is_none(),
             "direct egress must stay implicit"
         );
+    }
+
+    #[test]
+    fn persistence_failure_is_reported_not_claimed_as_success() {
+        // Data dir path is a regular file: every write under it fails.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let store = super::ProviderConnectionStore::new(&blocker);
+        let err = store.upsert(sample(None)).unwrap_err();
+        assert!(err.contains("persist"), "{err}");
+        assert!(store.all_unmasked().is_empty(), "failed write must not enter memory");
+        assert!(store
+            .set_extras("conn-1", super::ConnectionExtras::default())
+            .is_err());
+    }
+
+    #[test]
+    fn oauth_rotation_reports_when_it_did_not_reach_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::ProviderConnectionStore::new(dir.path());
+        store.upsert(sample(None)).unwrap();
+        // Replace the store file with a directory so the atomic rename fails.
+        let path = dir.path().join("provider-connections.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let oauth = crate::oauth::OAuthCredentials {
+            access_token: Some("rotated".into()),
+            ..Default::default()
+        };
+        assert!(store.update_oauth("conn-1", oauth).is_err());
+        // Rotated token stays live in memory, but the error says it is not durable.
+        assert_eq!(
+            store.get("conn-1").unwrap().oauth.access_token.as_deref(),
+            Some("rotated")
+        );
+        assert!(store.update_project("conn-1", "proj".into()).is_err());
+        assert!(store.remove("conn-1").is_err());
     }
 }

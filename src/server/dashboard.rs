@@ -1265,7 +1265,10 @@ pub async fn provider_connections_import(
                     continue;
                 }
                 let provider = conn.provider.clone();
-                state.provider_connections.upsert(conn);
+                if let Err(e) = state.provider_connections.upsert(conn) {
+                    errors.push(serde_json::json!({ "index": i, "error": e }));
+                    continue;
+                }
                 crate::server::admin::refresh_account_pool(&state, &provider);
                 imported += 1;
             }

@@ -104,7 +104,7 @@ async fn setup(provider: &str, expired: bool) -> (Arc<AppState>, tempfile::TempD
             provider_specific_data:Some(json!({"workspaceId":"workspace-test", "tokenUrl":format!("{base}/token")})),
             ..Default::default()
         }, ..Default::default()
-    });
+    }).unwrap();
     omniroute_rust::server::admin::refresh_account_pool(&state,provider);
     (state,dir,mock,task)
 }
@@ -179,7 +179,7 @@ async fn subscription_quota_does_not_cool_other_models_on_sibling_accounts() {
     for id in ["sibling-1", "sibling-2"] {
         let mut connection = first.clone();
         connection.id = id.into();
-        state.provider_connections.upsert(connection);
+        state.provider_connections.upsert(connection).unwrap();
     }
     omniroute_rust::server::admin::refresh_account_pool(&state, "antigravity");
     *mock.limited_model.lock().unwrap() = Some("gemini-3-flash".into());
@@ -215,7 +215,7 @@ fn startup_rejects_missing_oauth_client_before_binding() {
         id: "startup-account".into(), provider: "antigravity".into(), enabled: true,
         oauth: OAuthCredentials { access_token: Some("synthetic-access".into()), ..Default::default() },
         ..Default::default()
-    });
+    }).unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_omniroute"))
         .args(["serve", "--port", "0"])
         .env("OMNIROUTE_DATA_DIR", dir.path())
@@ -241,11 +241,11 @@ async fn subscription_fanout_obeys_global_attempt_budget_for_quota_and_auth() {
             connection.id = format!("sibling-{index}");
             // A terminal 401 is tested without an account-local refresh retry.
             connection.oauth.refresh_token = None;
-            state.provider_connections.upsert(connection);
+            state.provider_connections.upsert(connection).unwrap();
         }
         let mut first = first;
         first.oauth.refresh_token = None;
-        state.provider_connections.upsert(first);
+        state.provider_connections.upsert(first).unwrap();
         omniroute_rust::server::admin::refresh_account_pool(&state, "antigravity");
         mock.refusal_status.store(status, Ordering::SeqCst);
         let response = chat(state, "antigravity/gemini-3-flash", false).await;
@@ -277,7 +277,7 @@ async fn combo_falls_back_from_codex_to_antigravity() {
         id:"codex-rejected".into(),provider:"codex".into(),enabled:true,base_url:Some(base),
         oauth:OAuthCredentials{access_token:Some("rejected".into()),..Default::default()},
         ..Default::default()
-    });
+    }).unwrap();
     drop(original);
     let mut state=AppState::for_tests(vec![omniroute_rust::config::ComboConfig {
         name:"subscription-fallback".into(),strategy:Some("priority".into()),
@@ -303,12 +303,12 @@ async fn subscription_account_failure_tries_sibling_before_failing_combo() {
     // already has a valid access token, so provider-level failover is needless.
     let mut first=state.provider_connections.get("account").unwrap();
     first.oauth.refresh_token=None;
-    state.provider_connections.upsert(first);
+    state.provider_connections.upsert(first).unwrap();
     state.provider_connections.upsert(ProviderConnection {
         id:"sibling".into(),provider:"codex".into(),enabled:true,base_url:Some(base),
         oauth:OAuthCredentials{access_token:Some("new-access".into()),..Default::default()},
         ..Default::default()
-    });
+    }).unwrap();
     omniroute_rust::server::admin::refresh_account_pool(&state,"codex");
     let response=chat(state,"codex/gpt-5.4",false).await;
     assert_eq!(response.status(),200);
@@ -341,7 +341,7 @@ async fn quota_page_lists_real_oauth_accounts_without_exposing_tokens() {
                 id:format!("{provider}-{i}"),name:format!("Account {i}"),provider:provider.into(),enabled:true,
                 oauth:OAuthCredentials{refresh_token:Some("private-test-refresh".into()),..Default::default()},
                 ..Default::default()
-            });
+            }).unwrap();
         }
     }
     let session=state.auth.new_session();

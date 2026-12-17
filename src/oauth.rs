@@ -168,8 +168,17 @@ impl OAuthRuntime {
         }
         if let Some(id_token) = tokens.get("id_token").and_then(Value::as_str) { oauth.id_token = Some(id_token.to_string()); }
         oauth.expires_at = Some(now_ms().saturating_add(tokens.get("expires_in").and_then(Value::as_u64).unwrap_or(3600).saturating_mul(1000)));
-        if !state.provider_connections.update_oauth(id, oauth.clone()) {
-            return Err(ApiError::new(500, "Cannot persist rotated OAuth credentials"));
+        match state.provider_connections.update_oauth(id, oauth.clone()) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ApiError::new(500, "Cannot persist rotated OAuth credentials"))
+            }
+            Err(e) => {
+                // Rotated tokens are live in memory; failing the request
+                // would discard them. Surface loudly instead of claiming
+                // they survived a restart.
+                tracing::error!(connection = %id, error = %e, "rotated OAuth credentials could not be persisted");
+            }
         }
         Ok(oauth)
     }

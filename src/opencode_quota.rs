@@ -947,7 +947,7 @@ mod tests {
                 hidden_models: Vec::new(),
                 enabled: true,
                 created_at_ms: 0,
-            });
+            }).unwrap();
         }
         let targets = credential_targets(&state);
         assert_eq!(targets.len(), 2, "two distinct keys → two targets, saw {targets:?}", );
@@ -981,7 +981,7 @@ mod tests {
             hidden_models: Vec::new(),
             enabled: true,
             created_at_ms: 0,
-        });
+        }).unwrap();
         assert!(credential_targets(&state).is_empty(), "no probe → no target");
     }
 

@@ -502,17 +502,17 @@ impl ProxyStore {
 
     /// Atomic, 0600 write. Credentials live in this file, so a rename is the
     /// only acceptable update path: a half-written store would lose them.
-    fn persist(&self, file: &StoreFile) {
-        if self.write_blocked {
-            tracing::error!(path = %self.path.display(), "refusing to overwrite unreadable proxy store");
-            return;
-        }
-        let payload = serde_json::to_string_pretty(file).unwrap_or_default();
-        crate::server::providers_admin::write_private_json(&self.path, &payload);
+    fn persist(&self, file: &StoreFile) -> Result<(), String> {
+        self.ensure_writable()?;
+        let payload = serde_json::to_string_pretty(file)
+            .map_err(|e| format!("could not serialise proxy store: {e}"))?;
+        crate::server::providers_admin::write_private_json(&self.path, &payload)
+            .map_err(|e| format!("could not persist proxy store: {e}"))?;
         self.clients
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        Ok(())
     }
 
     /// Every record, unmasked. Only the egress layer may use this: it needs the
@@ -542,7 +542,7 @@ impl ProxyStore {
         proxy.normalize()?;
         let mut file = self.snapshot();
         file.upsert(proxy.clone());
-        self.persist(&file);
+        self.persist(&file)?;
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
         Ok(proxy)
     }
@@ -576,16 +576,14 @@ impl ProxyStore {
     /// outlived its proxy would fail every request for that provider closed.
     /// Returns the providers that were unassigned and whether the global chain
     /// was disabled.
-    pub fn remove(&self, id: &str) -> (bool, Vec<String>, bool) {
-        if self.ensure_writable().is_err() {
-            return (false, Vec::new(), false);
-        }
+    pub fn remove(&self, id: &str) -> Result<(bool, Vec<String>, bool), String> {
+        self.ensure_writable()?;
         let mut file = self.snapshot();
         let before = file.proxies.len();
         file.proxies.retain(|p| p.id != id);
         let removed = file.proxies.len() != before;
         if !removed {
-            return (false, Vec::new(), false);
+            return Ok((false, Vec::new(), false));
         }
         let unassigned: Vec<String> = file
             .provider_proxies
@@ -601,9 +599,9 @@ impl ProxyStore {
             file.upstream = UpstreamChain::default();
             chain_disabled = true;
         }
-        self.persist(&file);
+        self.persist(&file)?;
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
-        (true, unassigned, chain_disabled)
+        Ok((true, unassigned, chain_disabled))
     }
 
     pub fn provider_proxy(&self, provider: &str) -> Option<String> {
@@ -635,7 +633,7 @@ impl ProxyStore {
                 file.provider_proxies.remove(provider);
             }
         }
-        self.persist(&file);
+        self.persist(&file)?;
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
         Ok(())
     }
@@ -670,18 +668,22 @@ impl ProxyStore {
                 proxy_id: chain.proxy_id.filter(|id| !id.trim().is_empty()),
             };
         }
-        self.persist(&file);
+        self.persist(&file)?;
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
         Ok(self.upstream())
     }
 
     /// Record a probe outcome on the stored row.
-    pub fn record_probe(&self, id: &str, outcome: Result<u64, String>) -> Option<Proxy> {
-        if self.ensure_writable().is_err() {
-            return None;
-        }
+    pub fn record_probe(
+        &self,
+        id: &str,
+        outcome: Result<u64, String>,
+    ) -> Result<Option<Proxy>, String> {
+        self.ensure_writable()?;
         let mut file = self.snapshot();
-        let position = file.proxies.iter().position(|p| p.id == id)?;
+        let Some(position) = file.proxies.iter().position(|p| p.id == id) else {
+            return Ok(None);
+        };
         let now_ms = now_ms();
         {
             let proxy = &mut file.proxies[position];
@@ -697,10 +699,10 @@ impl ProxyStore {
                 }
             }
         }
-        self.persist(&file);
+        self.persist(&file)?;
         let updated = file.proxies[position].clone();
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
-        Some(updated)
+        Ok(Some(updated))
     }
 
     /// Probe one stored proxy through the plan real traffic would use (global
@@ -745,7 +747,9 @@ impl ProxyStore {
         let latency_ms = started.elapsed().as_millis() as u64;
         let outcome = match result {
             Ok(status) => {
-                self.record_probe(id, Ok(latency_ms));
+                if let Err(e) = self.record_probe(id, Ok(latency_ms)) {
+                    tracing::warn!(proxy = %id, error = %e, "probe outcome could not be persisted");
+                }
                 ProbeOutcome {
                     id: id.to_string(),
                     ok: true,
@@ -755,7 +759,9 @@ impl ProxyStore {
                 }
             }
             Err(error) => {
-                self.record_probe(id, Err(error.clone()));
+                if let Err(e) = self.record_probe(id, Err(error.clone())) {
+                    tracing::warn!(proxy = %id, error = %e, "probe outcome could not be persisted");
+                }
                 ProbeOutcome {
                     id: id.to_string(),
                     ok: false,
@@ -986,7 +992,10 @@ pub async fn proxies_delete(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
-    let (deleted, unassigned_providers, upstream_disabled) = state.proxies.remove(&id);
+    let (deleted, unassigned_providers, upstream_disabled) = match state.proxies.remove(&id) {
+        Ok(result) => result,
+        Err(error) => return bad_request(error),
+    };
     if !deleted {
         return not_found(format!("proxy '{id}' not found"));
     }
@@ -1230,7 +1239,7 @@ mod store_tests {
         assert!(reopened.upstream().enabled);
 
         // A second write replaces the document rather than appending to it.
-        assert!(reopened.remove("proxy-b").0);
+        assert!(reopened.remove("proxy-b").unwrap().0);
         let again = ProxyStore::new(dir.path());
         assert_eq!(again.all_unmasked().len(), 1);
         assert!(!again.upstream().enabled, "the deleted chain proxy disables the chain");
@@ -1399,6 +1408,20 @@ mod store_tests {
         store
             .upsert(record("proxy-a", ProxyKind::Http, "http://127.0.0.1:3128"))
             .unwrap();
+    }
+
+    #[test]
+    fn persistence_failure_is_reported_and_memory_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let store = ProxyStore::new(&blocker);
+        assert!(store.load_error().is_some());
+        let err = store
+            .upsert(record("proxy-a", ProxyKind::Http, "http://127.0.0.1:3128"))
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(store.all_unmasked().is_empty());
     }
 }
 

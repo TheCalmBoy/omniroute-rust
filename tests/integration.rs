@@ -1034,7 +1034,8 @@ async fn combo_test_walks_sibling_accounts_instead_of_only_the_first() {
                 model_list: vec!["deepseek-v4.1-flash".into()],
                 enabled: true,
                 ..Default::default()
-            });
+            })
+            .unwrap();
     }
     let gw = spawn_gateway(state).await;
 
@@ -4914,7 +4915,7 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
     };
     omniroute_rust::server::admin::apply_connection(&state, &mut conn)
         .expect("a mock local base is a usable baseUrl");
-    state.provider_connections.upsert(conn);
+    state.provider_connections.upsert(conn).unwrap();
 
     omniroute_rust::provider_sync::spawn_background(state.clone(), ttl_seconds);
 

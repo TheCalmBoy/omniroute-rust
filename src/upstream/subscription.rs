@@ -296,7 +296,10 @@ async fn discover_project(
     let project = body.get("cloudaicompanionProject").and_then(|p| p.as_str().or_else(|| p.get("id").and_then(Value::as_str)))
         .filter(|s| !s.trim().is_empty() && *s != "__REQUIRES_GCP_PROJECT__")
         .ok_or_else(|| ApiError::new(422, "Antigravity requires a Cloud Code project ID; configure projectId on this account"))?;
-    *oauth = state.provider_connections.update_project(id, project.to_string())
+    *oauth = state
+        .provider_connections
+        .update_project(id, project.to_string())
+        .map_err(|e| ApiError::new(500, format!("Cannot persist discovered Antigravity project: {e}")))?
         .ok_or_else(|| ApiError::new(500, "Cannot persist discovered Antigravity project"))?;
     Ok(())
 }

@@ -1765,7 +1765,7 @@ mod tests {
                 enabled: true,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
-            });
+            }).unwrap();
 
         let cands = resolve_candidates(&st, "code");
         assert_eq!(cands.len(), 1);
@@ -1849,7 +1849,7 @@ mod tests {
                 enabled: true,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
-            });
+            }).unwrap();
         state.config.credentials.insert(
             "openai".into(),
             crate::config::ProviderCredentials {

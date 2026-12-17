@@ -600,12 +600,19 @@ pub async fn provider_connections_create(
         );
         return crate::errors::ApiError::new(400, e).into();
     }
+    if let Err(e) = state.provider_connections.upsert(conn.clone()) {
+        state.audit(
+            "provider_connection.upsert",
+            format!("provider={} id={} persist failed", conn.provider, conn.id),
+            false,
+        );
+        return crate::errors::ApiError::new(500, e).into();
+    }
     state.audit(
         "provider_connection.upsert",
         format!("provider={} id={}", conn.provider, conn.id),
         true,
     );
-    state.provider_connections.upsert(conn.clone());
     // Refresh after the store write: the pool is rebuilt *from* the store, so
     // refreshing before the upsert would hand out the previous roster and the
     // account just added would be missing from every rotation.
@@ -701,7 +708,9 @@ pub async fn provider_connections_update(
         );
         return crate::errors::ApiError::new(400, e).into();
     }
-    state.provider_connections.upsert(conn.clone());
+    if let Err(e) = state.provider_connections.upsert(conn.clone()) {
+        return crate::errors::ApiError::new(500, e).into();
+    }
     refresh_account_pool(&state, &conn.provider);
     if sync_relevant_change {
         spawn_connection_sync(&state, conn.clone());
@@ -876,8 +885,11 @@ pub async fn provider_connections_delete(
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
+    if let Err(e) = state.provider_connections.remove(&id) {
+        state.audit("provider_connection.remove", format!("id={id} persist failed"), false);
+        return crate::errors::ApiError::new(500, e).into();
+    }
     state.audit("provider_connection.remove", format!("id={id}"), true);
-    state.provider_connections.remove(&id);
     if !crate::registry::static_registry()
         .iter()
         .any(|e| e.id == conn.provider)
@@ -1609,7 +1621,17 @@ pub async fn provider_connections_sync_models(
     conn.synced_models = models.clone();
     conn.model_metadata = metadata;
     conn.synced_at_ms = crate::server::security::now_ms();
-    state.provider_connections.upsert(conn);
+    if let Err(e) = state.provider_connections.upsert(conn) {
+        state.audit(
+            "provider_connection.sync_models",
+            format!("id={id} persist failed"),
+            false,
+        );
+        return axum::Json(serde_json::json!({
+            "ok": false, "provider": entry.id, "detail": e,
+        }))
+        .into_response();
+    }
     state.audit(
         "provider_connection.sync_models",
         format!("id={id} synced={}", models.len()),
@@ -1765,7 +1787,9 @@ pub async fn provider_connection_model_delete(
         )
         .into();
     }
-    state.provider_connections.upsert(conn.clone());
+    if let Err(e) = state.provider_connections.upsert(conn.clone()) {
+        return crate::errors::ApiError::new(500, e).into();
+    }
     state.audit(
         "provider_connection.model_delete",
         format!("id={id} model={model}"),
@@ -2190,7 +2214,7 @@ mod tests {
             enabled: true,
             created_at_ms: 0,
             requires_plain_string_content: false,
-        });
+        }).unwrap();
 
         // No `hidden_models` in the request: this is a new account with no
         // opinion yet, so it inherits.
@@ -2249,7 +2273,7 @@ mod tests {
             enabled: true,
             created_at_ms: 0,
             requires_plain_string_content: false,
-        });
+        }).unwrap();
         let mut conn = ProviderConnection {
             oauth: Default::default(),
             id: "second".into(),
@@ -2312,7 +2336,7 @@ mod tests {
                 enabled: true,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
-            });
+            }).unwrap();
             refresh_account_pool(&state, "openai-compatible-four");
             let pool = state.accounts_for("openai-compatible-four");
             assert_eq!(
@@ -2368,7 +2392,7 @@ mod tests {
             enabled: true,
             created_at_ms: 0,
             requires_plain_string_content: false,
-        });
+        }).unwrap();
         let mut go = ProviderConnection {
             oauth: Default::default(),
             id: "go".into(),
