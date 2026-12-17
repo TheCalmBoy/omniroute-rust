@@ -1199,6 +1199,47 @@ mod tests {
         state
     }
 
+    /// The upstream free-roster contract, pinned without depending on roster
+    /// contents: `auto/best-free` is the discovered roster plus configured
+    /// zero-cost models, deduped on `(provider, model)` and ranked by
+    /// context window. So every candidate is zero-cost, no paid id ever
+    /// appears, the ids a test injected are all present, and no
+    /// `(provider, model)` pair repeats. The roster itself may grow or
+    /// re-rank; none of that may break these invariants.
+    fn assert_free_chain_contract(candidates: &[Candidate], injected: &[&str], paid: &[&str]) {
+        assert!(!candidates.is_empty(), "the free chain resolved to nothing");
+        let mut seen = std::collections::BTreeSet::new();
+        for candidate in candidates {
+            assert!(
+                is_free_model(&candidate.provider, &candidate.model),
+                "{}/{} is not zero-cost but sits in the free chain",
+                candidate.provider,
+                candidate.model
+            );
+            assert!(
+                seen.insert((candidate.provider.clone(), candidate.model.clone())),
+                "{}/{} appears twice in the free chain",
+                candidate.provider,
+                candidate.model
+            );
+            assert!(
+                !paid.contains(&candidate.model.as_str()),
+                "paid model {} must never spend from the free chain",
+                candidate.model
+            );
+        }
+        for model in injected {
+            assert!(
+                candidates.iter().any(|c| c.model == *model),
+                "injected free model {model} missing from the chain: {:?}",
+                candidates
+                    .iter()
+                    .map(|c| format!("{}/{}", c.provider, c.model))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
     #[test]
     fn strategy_aliases_normalize() {
         assert_eq!(normalize_strategy("failover"), "priority");
@@ -1317,9 +1358,13 @@ mod tests {
         let state = state_with_free_lane(&["zen-alpha-free", "zen-beta-free"], &[]);
         let free = resolve_candidates(&state, "auto/free");
         let best = resolve_candidates(&state, "auto/best-free");
-        let ids = |c: &[Candidate]| c.iter().map(|x| x.model.clone()).collect::<Vec<_>>();
+        let ids = |c: &[Candidate]| {
+            c.iter()
+                .map(|x| format!("{}/{}", x.provider, x.model))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ids(&free), ids(&best), "the two free ids must not diverge");
-        assert_eq!(free.len(), 2);
+        assert_free_chain_contract(&free, &["zen-alpha-free", "zen-beta-free"], &[]);
 
         // ...and neither is re-ordered destructively when used as a combo step,
         // whatever strategy the combo declares (`weighted` would drop the head).
@@ -1348,26 +1393,19 @@ mod tests {
     #[test]
     fn free_auto_combos_resolve_to_the_discovered_zero_cost_roster() {
         let _roster = crate::opencode_free::test_lock();
-        // The roster is whatever zero-cost models the configured providers
-        // advertise; this test declares its own so it does not depend on host
-        // credentials. Ranking is by context window, then reasoning, then
-        // name — with no capability data all three tie on size, so the name
-        // decides and `alpha` sorts before `beta`.
+        // The roster is the discovered zero-cost directory plus whatever
+        // zero-cost models the configured providers advertise; this test
+        // injects its own ids so it does not depend on host credentials, and
+        // pins the contract rather than the roster's contents or order.
         let state = state_with_free_lane(&["zen-alpha-free", "zen-beta-free"], &["zen-paid"]);
 
         for name in AUTO_FREE_COMBO_NAMES {
             let candidates = resolve_candidates(&state, name);
-            let models: Vec<String> = candidates.iter().map(|c| c.model.clone()).collect();
-            assert!(!candidates.is_empty(), "{name} resolved to nothing");
-            assert!(
-                models.contains(&"zen-alpha-free".to_string()),
-                "{name}: {models:?}"
+            assert_free_chain_contract(
+                &candidates,
+                &["zen-alpha-free", "zen-beta-free"],
+                &["zen-paid"],
             );
-            assert!(
-                !models.contains(&"zen-paid".to_string()),
-                "{name} must never spend a paid model: {models:?}"
-            );
-            assert_eq!(models[0], "zen-alpha-free", "{name}: {models:?}");
             assert!(candidates.iter().all(|c| c.combo.as_deref() == Some(name)));
         }
     }
@@ -1461,24 +1499,46 @@ mod tests {
             ],
         );
 
-        // The free roster keeps its scored order and stays at the end.
-        let first = resolve_candidates(&state, "coding-free");
-        let first_models: Vec<String> = first.iter().map(|c| c.model.clone()).collect();
-        assert_eq!(
-            &first_models[first_models.len() - 2..],
-            &["zen-a-free".to_string(), "zen-b-free".to_string()],
-            "the free roster must keep its scored ranking: {first_models:?}"
+        // The free roster keeps its scored order and stays at the end: the
+        // order_locked suffix is exactly the chain `auto/best-free` resolves
+        // to on its own, injected ids included.
+        let free_chain: Vec<String> = resolve_candidates(&state, "auto/best-free")
+            .iter()
+            .map(|c| format!("{}/{}", c.provider, c.model))
+            .collect();
+        assert_free_chain_contract(
+            &resolve_candidates(&state, "auto/best-free"),
+            &["zen-a-free", "zen-b-free"],
+            &[],
         );
-        assert!(
-            first.iter().skip(first.len() - 2).all(|c| c.order_locked),
-            "free-roster candidates must be order_locked"
-        );
+        let leaf_models = ["gpt-4o-mini", "claude-3-haiku", "gemini-flash"];
 
-        // …while the leaf steps rotate across calls.
+        // …while the leaf steps rotate across calls, and every call still
+        // visits each free step in the same scored order.
         let mut heads = std::collections::HashSet::new();
         for _ in 0..6 {
             let candidates = resolve_candidates(&state, "coding-free");
-            heads.insert(candidates.first().unwrap().model.clone());
+            let suffix: Vec<String> = candidates
+                .iter()
+                .filter(|c| c.order_locked)
+                .map(|c| format!("{}/{}", c.provider, c.model))
+                .collect();
+            assert_eq!(
+                suffix, free_chain,
+                "the free steps must keep their scored order on every rotation"
+            );
+            assert!(
+                candidates[candidates.len() - suffix.len()..]
+                    .iter()
+                    .all(|c| c.order_locked),
+                "the free roster stays as the locked tail of the chain"
+            );
+            let head = candidates.first().unwrap().model.clone();
+            assert!(
+                leaf_models.contains(&head.as_str()),
+                "rotation must head the chain with a leaf step, saw {head}"
+            );
+            heads.insert(head);
         }
         assert!(
             heads.len() > 1,
