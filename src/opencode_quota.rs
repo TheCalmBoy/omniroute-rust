@@ -125,13 +125,20 @@ pub fn snapshot_all() -> std::collections::BTreeMap<String, Arc<Usage>> {
         .clone()
 }
 
-/// The reading for one credential, if any.
+/// The reading for one credential, if any. Falls back to the shared
+/// reading when it was taken for this provider: `install` (manual refresh,
+/// tests) records the provider-level reading, and the routing gate reads it
+/// by provider id before trying account keys.
 pub fn snapshot_for(credential: &str) -> Option<Arc<Usage>> {
-    per_credential()
+    if let Some(usage) = per_credential()
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(credential)
         .cloned()
+    {
+        return Some(usage);
+    }
+    snapshot().filter(|usage| usage.provider == credential)
 }
 
 /// Forget every per-credential reading (tests, re-keying).

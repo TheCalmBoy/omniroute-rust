@@ -1189,16 +1189,29 @@ fn probe_body(format: crate::registry::Format, model: &str) -> Value {
     }
 }
 
-/// Dispatch one probe request through the lane-aware transport.
+/// The one probe session a provider uses. Shared across its models on purpose:
+/// a fresh `ses_` id per model is exactly what the upstream's session-admission
+/// gate refuses once its egress quota is spent.
+fn probe_session_seed(provider: &str) -> String {
+    format!("probe:{provider}")
+}
+
+/// Dispatch one probe request through the resolved egress exit, so a probe
+/// leaves through the same proxy a real request for this connection would.
 async fn dispatch_probe(
     state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
     url: &str,
     headers: Vec<(String, String)>,
     payload: axum::body::Bytes,
+    pinned_proxy: Option<&str>,
 ) -> Result<crate::upstream::executor::UpstreamResponse, crate::upstream::executor::UpstreamError> {
+    let (exit, headers) = state
+        .exit_for_egress(&conn.provider, &conn.id, pinned_proxy, url, None, headers)
+        .map_err(|e| crate::upstream::executor::UpstreamError::Transport(e.message))?;
     state
         .upstream
-        .execute(url, reqwest::Method::POST, headers, Some(payload), 15_000)
+        .execute_via(exit, url, reqwest::Method::POST, headers, Some(payload), 15_000)
         .await
 }
 
@@ -1218,28 +1231,174 @@ pub async fn probe_connection_with_model(
         .unwrap_or_else(|| probe_model(conn, &entry));
     let (wire_entry, wire_format) = probe_wire_entry(state, &conn.provider, &model, &entry);
     let mut body = probe_body(wire_format, &model);
-    sanitize_non_stream_probe_options(&mut body, wire_format);
+    // The anonymous Zen lane answers only a streaming, agent-shaped body with
+    // a canonical `ses_*` session. A probe that skips that contract gets
+    // `403 FreeTierError`, a false alarm about the operator's connection.
+    let free_lane = crate::opencode_free::is_free_lane_provider(&conn.provider)
+        && crate::opencode_free::decide(&model, &conn.provider).allowed;
+    if free_lane {
+        if let Some(wire) = crate::opencode_free::LaneWire::from_format(wire_format) {
+            crate::opencode_free::apply_agent_shape(&mut body, &model, wire);
+        }
+    } else {
+        sanitize_non_stream_probe_options(&mut body, wire_format);
+    }
 
     let started = std::time::Instant::now();
     let (key, base) = connection_probe_creds(state, conn);
+    let key = if free_lane {
+        crate::opencode_free::lane_credential(
+            state.config.opencode_free_credential_mode
+                == crate::opencode_free_budget::CredentialMode::Key,
+            key,
+            crate::server::security::now_ms(),
+        )
+    } else {
+        key
+    };
+    // The connection's own proxy wins; a free-lane probe otherwise leaves
+    // through the configured pool exit for this connection.
+    let pinned_proxy: Option<String> = conn
+        .proxy_url
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| {
+            if free_lane {
+                crate::opencode_free_egress::ordered_pool_egresses(
+                    &state.config,
+                    &format!("probe:{}", conn.id),
+                )
+                .into_iter()
+                .find_map(|egress| match egress {
+                    crate::upstream::egress::Egress::HttpConnect { url }
+                    | crate::upstream::egress::Egress::Socks5 { url }
+                    | crate::upstream::egress::Egress::Socks5h { url } => Some(url),
+                    crate::upstream::egress::Egress::Direct => None,
+                })
+            } else {
+                None
+            }
+        });
     match crate::upstream::executor::build_upstream_request(
         &state.config,
         &state.registry,
         &wire_entry,
         &conn.provider,
         &model,
-        false,
+        free_lane,
         key,
         base,
     ) {
-        Ok((url, headers)) => {
+        Ok((url, mut headers)) => {
+            let mut url = url;
+            let mut session_used: Option<String> = None;
+            if free_lane {
+                if let Some(rehomed) = crate::opencode_free::inference_url(&url) {
+                    url = rehomed;
+                }
+                if let Some(family) = crate::opencode_free::lane_url(&url) {
+                    url = family;
+                }
+                let session = crate::opencode_free::session_for(
+                    &probe_session_seed(&conn.provider),
+                    crate::server::security::now_ms(),
+                );
+                crate::opencode_free::apply_lane_headers(&mut headers, &session);
+                session_used = Some(session);
+            }
             let payload = axum::body::Bytes::from(body.to_string());
-            let r = dispatch_probe(state, &url, headers, payload).await;
+            let r = dispatch_probe(
+                state,
+                conn,
+                &url,
+                headers.clone(),
+                payload.clone(),
+                pinned_proxy.as_deref(),
+            )
+            .await;
             let latency = started.elapsed().as_millis() as u64;
             match r {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
+                    if free_lane && (200..300).contains(&status) {
+                        if let Some(session) = &session_used {
+                            crate::opencode_free::note_session_success(&conn.provider, session);
+                        }
+                        drop(resp);
+                        return (true, latency, "connection ok".to_string());
+                    }
+                    let retry_after_ms = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(crate::opencode_free_budget::parse_retry_after_ms);
                     let text = resp.text().await.unwrap_or_default();
+                    // A fresh probe session refused with a long Retry-After
+                    // may be the session-admission gate: retry once on a
+                    // warm session before reporting a false failure.
+                    if free_lane
+                        && status == 429
+                        && state.config.opencode_free_session_fallback
+                        && crate::opencode_free::is_free_usage_limit(status, &text)
+                        && crate::opencode_free_budget::classify_quota_429(
+                            retry_after_ms.unwrap_or(0),
+                        ) == crate::opencode_free_budget::QuotaClass::Daily
+                    {
+                        let session = session_used.clone().unwrap_or_default();
+                        if !crate::opencode_free::is_warm_session(&conn.provider, &session) {
+                            if let Some(warm) =
+                                crate::opencode_free::warm_session_for(&conn.provider)
+                            {
+                                let mut retry_headers = headers.clone();
+                                crate::opencode_free::apply_lane_headers(
+                                    &mut retry_headers,
+                                    &warm,
+                                );
+                                let retry = dispatch_probe(
+                                    state,
+                                    conn,
+                                    &url,
+                                    retry_headers,
+                                    payload.clone(),
+                                    pinned_proxy.as_deref(),
+                                )
+                                .await;
+                                let retry_latency = started.elapsed().as_millis() as u64;
+                                return match retry {
+                                    Ok(resp) => {
+                                        let retry_status = resp.status().as_u16();
+                                        if (200..300).contains(&retry_status) {
+                                            drop(resp);
+                                            let now = crate::server::security::now_ms();
+                                            crate::opencode_free::note_session_admission_refusal(now);
+                                            crate::opencode_free::rebind_session(
+                                                &probe_session_seed(&conn.provider),
+                                                &warm,
+                                                now,
+                                            );
+                                            crate::opencode_free::note_session_success(
+                                                &conn.provider,
+                                                &warm,
+                                            );
+                                            (true, retry_latency, "connection ok".to_string())
+                                        } else {
+                                            let retry_text =
+                                                resp.text().await.unwrap_or_default();
+                                            (
+                                                false,
+                                                retry_latency,
+                                                format!(
+                                                    "HTTP {retry_status}: {}",
+                                                    retry_text.chars().take(200).collect::<String>()
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    Err(error) => (false, retry_latency, error.to_string()),
+                                };
+                            }
+                        }
+                    }
                     let ok_flag = (200..300).contains(&status) && !text.contains("\"error\"");
                     if ok_flag {
                         (true, latency, "connection ok".to_string())

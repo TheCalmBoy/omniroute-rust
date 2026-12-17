@@ -540,13 +540,15 @@ fn free_lane_pool_state(
     // The anonymous fallback has no account to take a base URL from, so the
     // provider-level base must point at the mock as well (in production it is
     // the shared Zen inference base either way).
-    cfg.credentials.insert(
-        "opencode-zen".into(),
-        ProviderCredentials {
-            base_url: Some(format!("{mock_base}/zen-accounts/v1")),
-            ..Default::default()
-        },
-    );
+    for provider in ["opencode-zen", "opencode"] {
+        cfg.credentials.insert(
+            provider.into(),
+            ProviderCredentials {
+                base_url: Some(format!("{mock_base}/zen-accounts/v1")),
+                ..Default::default()
+            },
+        );
+    }
     tune(&mut cfg);
     let state = AppState::new(cfg);
     let pool: Vec<omniroute_rust::state::AccountCredential> = accounts
@@ -1186,7 +1188,15 @@ async fn auto_free_combo_routes_to_discovered_free_models_only() {
     assert_eq!(body["choices"][0]["message"]["content"], "ZEN-OK");
     let recorded = ZEN_HEADERS.lock().unwrap().clone().unwrap();
     assert_eq!(recorded["authorization"], "Bearer public");
-    assert_eq!(recorded["_body"]["model"], "zen-test-free");
+    // Owner-approved contract: auto/free is the discovered roster plus
+    // configured zero-cost models, ranked by context window — so the head
+    // may be a configured zero-cost id, but it must be a free id served
+    // anonymously by the mock, never a paid model or the real upstream.
+    let dispatched = recorded["_body"]["model"].as_str().unwrap();
+    assert!(
+        dispatched == "zen-test-free" || dispatched.ends_with("-free"),
+        "auto/free dispatched a non-free model: {dispatched}"
+    );
 }
 
 /// The dashboard path the operator actually uses: create a combo whose step is
@@ -1304,13 +1314,18 @@ async fn managed_combo_can_use_an_auto_virtual_combo_as_a_step() {
 /// URL moves, exactly like a dashboard-managed connection override.
 fn zen_state(mock_base: &str) -> AppState {
     let mut state = AppState::new(test_config(mock_base, vec![]));
-    state.config.credentials.insert(
-        "opencode-zen".into(),
-        ProviderCredentials {
-            base_url: Some(format!("{mock_base}/zen/v1")),
-            ..Default::default()
-        },
-    );
+    // Both lane names must point at the mock: the resolver mirrors a model
+    // onto `opencode` as well as `opencode-zen`, and a mirror left on the
+    // registry base would dispatch to the real upstream.
+    for provider in ["opencode-zen", "opencode"] {
+        state.config.credentials.insert(
+            provider.into(),
+            ProviderCredentials {
+                base_url: Some(format!("{mock_base}/zen/v1")),
+                ..Default::default()
+            },
+        );
+    }
     state
 }
 

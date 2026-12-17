@@ -120,6 +120,35 @@ impl ApiError {
         }
     }
 
+    /// The upstream zero-cost lane's own gate refused this gateway.
+    ///
+    /// OpenCode's free tier answers `403 FreeTierError` to request shapes it
+    /// does not accept. Forwarding that status is misleading: clients
+    /// classify a bare 401/403 as an authentication failure while the truth
+    /// is an upstream policy on a free lane, with the caller's key and this
+    /// gateway's quota both untouched. Report a retryable
+    /// `503 service_unavailable` instead, keeping the wording free of the
+    /// tokens `401`/`403` because clients match those substrings too.
+    pub fn free_lane_unavailable(detail: &str) -> Self {
+        let detail = redact_auth_status_tokens(detail.trim());
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(" Upstream said: {detail}")
+        };
+        Self {
+            status: 503,
+            message: format!(
+                "The zero-cost OpenCode lane is unavailable: its upstream gate refused this \
+                 request (that tier may only be driven from inside the OpenCode client, or the \
+                 upstream is restricting this network/region). No API key or gateway quota is at \
+                 fault — retry later, or select a keyed model.{suffix}"
+            ),
+            etype: "service_unavailable".into(),
+            code: "free_lane_unavailable".into(),
+        }
+    }
+
     pub fn not_found_unknown_route(path: &str) -> Self {
         Self {
             status: 404,
@@ -141,6 +170,15 @@ impl ApiError {
 }
 
 /// Replace authentication-looking status tokens inside free text.
+fn redact_auth_status_tokens(text: &str) -> String {
+    let mut out: String = text.replace("403", "4xx").replace("401", "4xx");
+    if out.chars().count() > 300 {
+        out = out.chars().take(300).collect();
+        out.push('…');
+    }
+    out
+}
+
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "[{} {} {}] {}", self.status, self.etype, self.code, self.message)

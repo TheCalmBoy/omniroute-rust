@@ -118,6 +118,9 @@ enum TryResult {
     ),
     /// try the next candidate with this failure
     Next(ApiError),
+    /// free-lane quota 429 with its Retry-After (ms): the credential pool
+    /// loop cools this credential and retries the same candidate on a sibling
+    FreeQuota(ApiError, u128),
 }
 
 /// Does the post-translation compression stage run for this pair of formats?
@@ -1074,6 +1077,26 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // provider name for config-level credentials (no connection
             // id), so two of them would share one key and never look
             // "already tried".
+            // The free lane draws its own credential pool (managed accounts,
+            // then the anonymous `public` key) and may retry the *same*
+            // candidate on a sibling account after a quota 429; its budget
+            // reservations and in-flight guards live inside
+            // `try_free_lane_candidate`. Every other provider keeps the
+            // quota-gated account draw below.
+            let mut last_try: Option<(Option<crate::state::AccountCredential>, TryResult)> = None;
+            let outcome = if is_opencode_free_lane(&cand.provider, &cand.model) {
+                let (account, result) = try_free_lane_candidate(
+                    &state,
+                    &req,
+                    cand,
+                    &entry,
+                    started,
+                    tokens_saved,
+                    compressed_flag,
+                )
+                .await;
+                AttemptOutcome::Dispatched(account, result)
+            } else {
             let mut accounts_left = state.accounts_for(&cand.provider).len().max(1);
             let mut tried_keys: Vec<String> = Vec::new();
             // The candidate itself was already counted by `attempts += 1`
@@ -1081,7 +1104,6 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             let mut first_try = true;
             // The last upstream result, kept so a "no sibling left to draw"
             // exit reports it instead of pretending nothing was dispatched.
-            let mut last_try: Option<(Option<crate::state::AccountCredential>, TryResult)> = None;
             let outcome = loop {
                 let (account, mut permit) = match admit_account(
                     &state,
@@ -1122,6 +1144,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             tokens_saved,
                             compressed: compressed_flag,
                             account: account.clone(),
+                            lane_credential: None,
+                            lane_session: None,
+                            lane_egress: None,
                         },
                     )
                     .await;
@@ -1177,38 +1202,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     first_try = false;
                     out
                 };
-                // An upstream quota refusal answers *this credential*, not
-                // the model: each account carries its own subscription
-                // budget, so a spent sibling must not park an id the other
-                // keys can still serve. Cool only the account that said no
-                // and retry the same candidate on the next one; when every
-                // account has refused, fall through to the next candidate
-                // so the chain keeps moving.
-                let Some(err) = quota_refusal(&result) else {
-                    break AttemptOutcome::Dispatched(account, result);
-                };
-                if !is_account_quota_refusal(cand, err) {
-                    break AttemptOutcome::Dispatched(account, result);
-                }
-                state.circuits.record_account_model_failure(
-                    &cand.provider,
-                    &cand.model,
-                    &circuit_key,
-                    FailureKind::RateLimit,
-                    entry.is_local,
-                );
-                tracing::warn!(
-                    provider = %cand.provider, model = %cand.model, account = ?account.as_ref().map(|a| a.label()),
-                    status = err.status, "account quota exhausted; retrying this candidate on a sibling account"
-                );
-                accounts_left = accounts_left.saturating_sub(1);
-                if accounts_left == 0 {
-                    break AttemptOutcome::Dispatched(account, result);
-                }
-                // The next iteration draws the sibling through
-                // `pick_account_excluding`, which already excludes
-                // `tried_keys`; no separate draw is needed here.
                 last_try = Some((account, result));
+            };
+            outcome
             };
             let (account, result) = match outcome {
                 // A candidate whose every account is out of quota is skipped,
@@ -1304,7 +1300,40 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         join_compression_meta(compression_header_value.clone(), post.header),
                     );
                 }
+                TryResult::FreeQuota(err, _retry_after_ms) => {
+                    // The inner free-lane loop already learned from these
+                    // 429s (per-account cooldown, or the egress scope). The
+                    // model is not at fault — a sibling free model, or the
+                    // combo's next step, may still serve — so it must not
+                    // be cooled.
+                    tracing::warn!(
+                        provider = %cand.provider, model = %cand.model, status = err.status,
+                        "free-lane quota exhausted after trying every credential; not cooling the model"
+                    );
+                    quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
+                    lanes.push((cand.provider.clone(), err.clone()));
+                    last_err = Some(err);
+                    continue;
+                }
                 TryResult::Next(err) => {
+                    // A free-lane budget/egress refusal is not a verdict
+                    // about this model: do not cool the id, another free
+                    // model can still serve.
+                    if crate::opencode_free::is_free_lane_provider(&cand.provider)
+                        && (crate::opencode_free::is_free_usage_limit(err.status, &err.message)
+                            || err.code == crate::opencode_free_budget::QUOTA_ERROR_CODE
+                            || err.code == crate::opencode_free_budget::SATURATED_ERROR_CODE
+                            || err.code == crate::upstream::egress::EGRESS_ERROR_CODE)
+                    {
+                        tracing::warn!(
+                            provider = %cand.provider, model = %cand.model,
+                            "free-lane quota or egress failure; not cooling the model"
+                        );
+                        quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
+                        lanes.push((cand.provider.clone(), err.clone()));
+                        last_err = Some(err);
+                        continue;
+                    }
                     let kind = FailureKind::from_status(err.status);
                     // A request-capability 404 from a multiplexing provider
                     // (OpenRouter) is a statement about the *request*, not about
@@ -1344,7 +1373,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     //    account instead parked the account's other, perfectly
                     //    healthy models (measured: a 429 on one custom-provider
                     //    model cooled both accounts entirely).
-                    let model_level = kind == FailureKind::RateLimit;
+                    // OpenCode verdicts (region block, unsupported, delisted)
+                    // are learned per model and never imply a provider fault.
+                    let model_level = kind == FailureKind::RateLimit
+                        || (crate::opencode_free::is_opencode_tier(&cand.provider)
+                            && crate::opencode_free::classify_failure(err.status, &err.message)
+                                .is_some_and(|reason| reason.is_model_level()));
                     if model_level {
                         // Cool the *model*, never the provider: the siblings of
                         // this id may still have quota, and freezing the whole
@@ -2301,6 +2335,441 @@ async fn admit_account<'a>(
     }
 }
 
+fn is_opencode_free_lane(provider: &str, model: &str) -> bool {
+    crate::opencode_free::is_free_lane_provider(provider)
+        && crate::opencode_free::decide(model, provider).allowed
+}
+
+/// Try one free-lane candidate across the provider's credential pool.
+///
+/// The candidate stays the same; only the credential changes. That is the whole
+/// point of the pool: a 429 answers one key (or the shared egress), so a
+/// sibling account usually still has budget for the *same* model — switching
+/// provider/model would walk away from a free lane that is merely key-scoped.
+/// The anonymous `public` credential is the pool's last entry, and the budget
+/// planner skips it locally when its own window is spent.
+///
+/// Returns the account behind the outcome so the caller can name the same
+/// circuit key in its success/failure bookkeeping.
+async fn try_free_lane_candidate(
+    state: &Arc<AppState>,
+    req: &ChatRequest,
+    cand: &combo::Candidate,
+    entry: &RegistryEntry,
+    started: Instant,
+    tokens_saved: i64,
+    compressed: bool,
+) -> (Option<crate::state::AccountCredential>, TryResult) {
+    use crate::opencode_free_budget::{self as budget, Begin};
+
+    let mode = state.config.opencode_free_credential_mode;
+    let limits = budget::BudgetLimits::from_config(&state.config);
+    // The conversation's session comes from the persistent memo; a warm-session
+    // retry below may swap it for an id the upstream already accepted. The same
+    // seed also gives the anonymous proxy pool its sticky exit, so every turn
+    // of a conversation starts on the same egress.
+    let seed = crate::opencode_free::conversation_seed(&req.body);
+    let credentials = budget::lane_credentials(
+        state,
+        &cand.provider,
+        &cand.model,
+        mode,
+        now_ms(),
+        &seed,
+    );
+    let mut lane_session = crate::opencode_free::session_for(&seed, now_ms());
+    let mut warm_retried = false;
+    let mut tried: Vec<String> = Vec::new();
+    // A tunnel failure is retried on the next proxy exit, not reported as a
+    // quota/deadline verdict; keep the last one in case the whole pool fails.
+    let mut last_egress_error: Option<ApiError> = None;
+    let slot_deadline = Instant::now() + Duration::from_millis(budget::SLOT_WAIT_MS);
+    let mut last_account: Option<crate::state::AccountCredential> = None;
+    loop {
+        match budget::begin(&credentials, &limits, &tried, now_ms()) {
+            Begin::Ready(credential, guard) => {
+                let circuit_key = credential
+                    .account
+                    .as_ref()
+                    .map(|account| account.circuit_key(&cand.provider))
+                    .unwrap_or_else(|| cand.provider.clone());
+                // Provider concurrency is tracked exactly like a normal
+                // candidate; the budget guard below it is the *per-credential*
+                // in-flight cap.
+                let _circuit = state.circuits.begin_request_guard(&circuit_key);
+                last_account = credential.account.clone();
+                let result = try_candidate(
+                    state,
+                    req,
+                    cand,
+                    entry,
+                    &AttemptContext {
+                        started,
+                        tokens_saved,
+                        compressed,
+                        account: credential.account.clone(),
+                        lane_credential: Some(credential.secret.clone()),
+                        lane_session: Some(lane_session.clone()),
+                        lane_egress: Some(credential.egress.clone()),
+                    },
+                )
+                .await;
+                drop(guard);
+                match result {
+                    TryResult::FreeQuota(mut error, mut retry_after_ms) => {
+                        // A long Retry-After on a session the upstream has not
+                        // accepted before is the session-admission quota, not
+                        // the request budget. Retry the same body once with an
+                        // already-accepted (warm) session; only a 429 on that
+                        // retry proves the quota itself is exhausted.
+                        if state.config.opencode_free_session_fallback
+                            && !warm_retried
+                            && budget::classify_quota_429(retry_after_ms)
+                                == budget::QuotaClass::Daily
+                            && !crate::opencode_free::is_warm_session(
+                                &cand.provider,
+                                &lane_session,
+                            )
+                        {
+                            if let Some(warm) =
+                                crate::opencode_free::warm_session_for(&cand.provider)
+                            {
+                                warm_retried = true;
+                                let warm_prefix: String = warm.chars().take(6).collect();
+                                tracing::info!(
+                                    provider = %cand.provider, model = %cand.model,
+                                    credential = %budget::mask_bucket(&credential.bucket),
+                                    warm_session = %warm_prefix,
+                                    retry_after_ms,
+                                    "opencode free lane: fresh session refused with a long Retry-After; retrying once with a warm session"
+                                );
+                                // The refused attempt never reached the quota.
+                                budget::refund(&credential.bucket);
+                                // `free_warm_retry` no longer reserves on its own
+                                // (the exhaustion probe uses a different
+                                // reservation), so take the slot here.
+                                let warm_guard = match budget::begin(
+                                    std::slice::from_ref(&credential),
+                                    &limits,
+                                    &[],
+                                    now_ms(),
+                                ) {
+                                    Begin::Ready(_, guard) => guard,
+                                    _ => return (last_account, TryResult::Next(budget::quota_error(&budget::Exhaustion {
+                                        reset_at_ms: budget::window_reset_at(now_ms()),
+                                        cooldown_until_ms: 0,
+                                        egress: false,
+                                    }))),
+                                };
+                                if let Some((retry_account, retry_result)) = free_warm_retry(
+                                    state,
+                                    req,
+                                    cand,
+                                    entry,
+                                    &credential,
+                                    &warm,
+                                    started,
+                                    tokens_saved,
+                                    compressed,
+                                )
+                                .await
+                                {
+                                    drop(warm_guard);
+                                    match retry_result {
+                                        TryResult::Responded(response, usage, post) => {
+                                            crate::opencode_free::note_session_admission_refusal(
+                                                now_ms(),
+                                            );
+                                            crate::opencode_free::rebind_session(
+                                                &seed,
+                                                &warm,
+                                                now_ms(),
+                                            );
+                                            tracing::info!(
+                                                provider = %cand.provider, model = %cand.model,
+                                                warm_session = %warm_prefix,
+                                                result = 200,
+                                                "opencode free lane: warm session served the request; new-session admission is blocked"
+                                            );
+                                            return (
+                                                retry_account,
+                                                TryResult::Responded(response, usage, post),
+                                            );
+                                        }
+                                        TryResult::FreeQuota(next_error, next_retry) => {
+                                            tracing::info!(
+                                                provider = %cand.provider, model = %cand.model,
+                                                warm_session = %warm_prefix,
+                                                result = 429,
+                                                "opencode free lane: warm session was refused too; treating this as quota exhaustion"
+                                            );
+                                            error = next_error;
+                                            retry_after_ms = next_retry;
+                                            lane_session = warm;
+                                        }
+                                        other => return (retry_account, other),
+                                    }
+                                }
+                            }
+                        }
+                        let outcome = budget::note_quota_429(
+                            &credential.bucket,
+                            &cand.model,
+                            now_ms(),
+                            retry_after_ms,
+                            &limits,
+                        );
+                        tracing::warn!(
+                            provider = %cand.provider, model = %cand.model,
+                            credential = %budget::mask_bucket(&credential.bucket),
+                            anonymous = credential.anonymous,
+                            class = outcome.class.as_str(),
+                            learned_limit = outcome.learned_limit,
+                            learned_at_ms = outcome.learned_at_ms,
+                            scope = outcome.scope.as_str(),
+                            retry_after_ms,
+                            "opencode free lane: quota 429; cooling this credential"
+                        );
+                        if outcome.low_usage_suspected {
+                            // A daily-class 429 after barely any accepted
+                            // requests: almost certainly the upstream refusing
+                            // fresh sessions, not the request quota. Back off
+                            // briefly only; no learned ceiling, no window park.
+                            tracing::warn!(
+                                provider = %cand.provider, model = %cand.model,
+                                credential = %budget::mask_bucket(&credential.bucket),
+                                short_quota_refusals = outcome.short_quota_refusals,
+                                cooldown_until_ms = outcome.cooldown_until_ms,
+                                "opencode free lane: low-usage 429 — suspected session admission rather than quota exhaustion; short cooldown only"
+                            );
+                        }
+                        tried.push(credential.bucket);
+                        if outcome.egress_learned {
+                            // A second account of the same model failed inside
+                            // the probe window: the budget follows the egress,
+                            // so trying the remaining accounts would only burn
+                            // one 429 each. `note_quota_429` parked them all.
+                            tracing::warn!(
+                                provider = %cand.provider, model = %cand.model,
+                                "opencode free lane: budget is egress-scoped (two credentials answered 429 within the probe window); parking every credential for this UTC window"
+                            );
+                            return (last_account, TryResult::FreeQuota(error, retry_after_ms));
+                        }
+                        continue;
+                    }
+                    TryResult::Responded(response, usage, post) => {
+                        // A 2xx on the account we switched to settles the
+                        // scope as account-local (see `note_success`).
+                        budget::note_success(&credential.bucket, &cand.model, now_ms());
+                        return (credential.account, TryResult::Responded(response, usage, post));
+                    }
+                    TryResult::Next(error)
+                        if error.code == crate::upstream::egress::EGRESS_ERROR_CODE =>
+                    {
+                        // The proxy/tunnel failed before the upstream saw the
+                        // request: the reservation was not upstream quota
+                        // consumption, so give it back and rotate to the next
+                        // exit (the next candidate is a different proxy, or a
+                        // sibling account for a per-account proxy).
+                        tracing::warn!(
+                            provider = %cand.provider, model = %cand.model,
+                            bucket = %budget::mask_bucket(&credential.bucket),
+                            egress = %credential.egress.masked_label(),
+                            msg = %error.message,
+                            "opencode free lane: egress failed; rotating to the next exit"
+                        );
+                        budget::refund(&credential.bucket);
+                        tried.push(credential.bucket);
+                        last_egress_error = Some(error);
+                        continue;
+                    }
+                    other => return (credential.account, other),
+                }
+            }
+            Begin::Busy => {
+                // Every credential is idle but at its in-flight cap: wait a
+                // short bounded while instead of failing a healthy request.
+                if Instant::now() >= slot_deadline {
+                    tracing::warn!(
+                        provider = %cand.provider, model = %cand.model,
+                        wait_ms = budget::SLOT_WAIT_MS,
+                        "opencode free lane: every credential is at its in-flight cap; skipping without an upstream request"
+                    );
+                    return (last_account, TryResult::Next(budget::concurrency_error()));
+                }
+                tokio::time::sleep(Duration::from_millis(budget::SLOT_POLL_MS)).await;
+            }
+            Begin::Exhausted(exhaustion) => {
+                // A pool that failed at the transport level is a more useful
+                // verdict than "every credential is spent": no upstream request
+                // was ever refused for quota.
+                if let Some(error) = last_egress_error.take() {
+                    tracing::warn!(
+                        provider = %cand.provider, model = %cand.model,
+                        exits = tried.len(),
+                        "opencode free lane: every attempted proxy exit failed; reporting the last egress error"
+                    );
+                    return (last_account, TryResult::Next(error));
+                }
+                // Egress scope was already logged once when it was learned; a
+                // combo holding many free ids would otherwise repeat the same
+                // warning per candidate. Account-level exhaustion is new
+                // information and stays at warn.
+                if exhaustion.egress {
+                    tracing::debug!(
+                        provider = %cand.provider, model = %cand.model,
+                        reset_at_ms = exhaustion.reset_at_ms,
+                        "opencode free lane: egress-parked window; skipping without an upstream request"
+                    );
+                } else {
+                    tracing::warn!(
+                        provider = %cand.provider, model = %cand.model,
+                        reset_at_ms = exhaustion.reset_at_ms,
+                        credentials = credentials.len(),
+                        tried = tried.len(),
+                        "opencode free lane: no credential has budget left; skipping without an upstream request"
+                    );
+                }
+                // The local verdict only covers requests *this gateway* spent.
+                // A warm session the upstream already accepted keeps serving
+                // after the new-session admission quota runs out, so give the
+                // lane one probe before reporting exhaustion: without this a
+                // parked window also silences the whole session-memo feature.
+                //
+                // `begin_warm_probe` ignores the quota verdict for a single
+                // dispatch, which is the only way to disprove it. Refused ids
+                // are recorded so a dead session cannot monopolise the probe.
+                // `warm_retried` means the admission fallback above already
+                // spent a warm dispatch on this candidate: probing again would
+                // charge the same bucket twice and skew its accounting.
+                if state.config.opencode_free_session_fallback && !warm_retried {
+                    for warm in crate::opencode_free::warm_session_candidates(&cand.provider)
+                        .into_iter()
+                        .take(WARM_PROBE_ATTEMPTS)
+                    {
+                        let Begin::Ready(probe_credential, probe_guard) =
+                            budget::begin_warm_probe(&credentials, &limits, &tried, now_ms())
+                        else {
+                            break;
+                        };
+                        let warm_prefix: String = warm.chars().take(6).collect();
+                        tracing::info!(
+                            provider = %cand.provider, model = %cand.model,
+                            credential = %budget::mask_bucket(&probe_credential.bucket),
+                            warm_session = %warm_prefix,
+                            "opencode free lane: budget exhausted, probing a warm session"
+                        );
+                        let result = free_warm_retry(
+                            &state,
+                            &req,
+                            &cand,
+                            &entry,
+                            &probe_credential,
+                            &warm,
+                            started,
+                            tokens_saved,
+                            compressed,
+                        )
+                        .await;
+                        match result {
+                            Some((account, TryResult::FreeQuota(_, _)))
+                            | Some((account, TryResult::Next(_))) => {
+                                // The probe reached the upstream and was
+                                // refused: this id is dead, demote it and let
+                                // the next candidate have the slot.
+                                budget::refund(&probe_credential.bucket);
+                                drop(probe_guard);
+                                crate::opencode_free::note_warm_session_refused(
+                                    &cand.provider,
+                                    &warm,
+                                );
+                                last_account = account.or(last_account);
+                                continue;
+                            }
+                            Some((account, other)) => {
+                                // A served probe disproves the exhaustion for
+                                // this session, so reopen the window.
+                                drop(probe_guard);
+                                budget::note_success(&probe_credential.bucket, &cand.model, now_ms());
+                                crate::opencode_free::note_session_success(&cand.provider, &warm);
+                                tracing::info!(
+                                    provider = %cand.provider, model = %cand.model,
+                                    warm_session = %warm_prefix,
+                                    "opencode free lane: warm probe served; reopening the parked window"
+                                );
+                                return (account.or(last_account), other);
+                            }
+                            None => {
+                                // No slot could be reserved for the probe.
+                                drop(probe_guard);
+                                budget::refund(&probe_credential.bucket);
+                                break;
+                            }
+                        }
+                    }
+                }
+                return (last_account, TryResult::Next(budget::quota_error(&exhaustion)));
+            }
+        }
+    }
+}
+
+/// How many warm sessions a single exhaustion probe may try. Bounded so a lane
+/// whose warm set is entirely dead still fails fast instead of replaying the
+/// whole pool on every request.
+const WARM_PROBE_ATTEMPTS: usize = 3;
+
+/// One bounded retry of the same request on a warm session.
+///
+/// The caller reserves the slot: the exhaustion-probe path uses
+/// [`crate::opencode_free_budget::begin_warm_probe`] because the plain
+/// reservation would refuse the very request that disproves the park. Returns
+/// `None` only when the slot reservation already happened upstream of this call
+/// and no dispatch could be made.
+#[allow(clippy::too_many_arguments)]
+async fn free_warm_retry(
+    state: &Arc<AppState>,
+    req: &ChatRequest,
+    cand: &combo::Candidate,
+    entry: &RegistryEntry,
+    credential: &crate::opencode_free_budget::LaneCredential,
+    warm_session: &str,
+    started: Instant,
+    tokens_saved: i64,
+    compressed: bool,
+) -> Option<(Option<crate::state::AccountCredential>, TryResult)> {
+    let circuit_key = credential
+        .account
+        .as_ref()
+        .map(|account| account.circuit_key(&cand.provider))
+        .unwrap_or_else(|| cand.provider.clone());
+    let _circuit = state.circuits.begin_request_guard(&circuit_key);
+    let result = try_candidate(
+        state,
+        req,
+        cand,
+        entry,
+        &AttemptContext {
+            started,
+            tokens_saved,
+            compressed,
+            account: credential.account.clone(),
+            lane_credential: Some(credential.secret.clone()),
+            lane_session: Some(warm_session.to_string()),
+            lane_egress: Some(credential.egress.clone()),
+        },
+    )
+    .await;
+    Some((credential.account.clone(), result))
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
 /// Execute one candidate end-to-end: translate → upstream → translate back.
 struct AttemptContext {
     started: std::time::Instant,
@@ -2310,6 +2779,13 @@ struct AttemptContext {
     /// Chosen by the caller so the circuit store can name the same account
     /// when recording the outcome.
     account: Option<crate::state::AccountCredential>,
+    /// Free-lane only: the exact credential secret the budget planner
+    /// reserved for this attempt (account key, config key, or `public`).
+    lane_credential: Option<String>,
+    /// Free-lane only: the session id to pin (warm-session retry).
+    lane_session: Option<String>,
+    /// Free-lane only: the egress this attempt must leave through.
+    lane_egress: Option<crate::upstream::egress::Egress>,
 }
 
 /// Fields an OpenAI Chat message may carry to OpenCode Go.
@@ -3307,7 +3783,11 @@ async fn try_candidate(
         wire_entry.format = forced;
     }
     let want_stream = req.stream;
-    let upstream_stream = want_stream || wire_entry.force_stream;
+    let free_lane = is_opencode_free_lane(&cand.provider, &cand.model);
+    // The anonymous lane only answers a streaming, agent-shaped body
+    // (`stream: true` + the official prompt and `read` tool) — see
+    // `crate::opencode_free::apply_agent_shape`.
+    let upstream_stream = want_stream || wire_entry.force_stream || free_lane;
 
     let mut upstream_body = translate_request_body(
         req.inbound_format,
@@ -3419,6 +3899,15 @@ async fn try_candidate(
     // only those constraints, only here after endpoint/provider resolution and
     // before serialization, so other providers' bodies stay untouched.
     upstream_body = normalize_openrouter_tool_schemas(&cand.provider, &upstream_body);
+    // The anonymous lane only answers a streaming, agent-shaped body: the
+    // official CLI system prompt, the official `read` tool and one canonical
+    // `ses_` session. See `crate::opencode_free::apply_agent_shape`. Shaping
+    // runs last so no sanitizer above can strip the gate tool or prompt.
+    if free_lane {
+        if let Some(wire) = crate::opencode_free::LaneWire::from_format(wire_format) {
+            crate::opencode_free::apply_agent_shape(&mut upstream_body, &cand.model, wire);
+        }
+    }
     // Managed dashboard connections participate in routing: their stored
     // key/base (overlay) win over static config; blanks fall through.
     //
@@ -3428,15 +3917,32 @@ async fn try_candidate(
     // account the config/env credential still applies, so single-credential
     // setups are untouched.
     let account = ctx.account.clone();
-    let key_override = match &account {
+    let configured_key = match &account {
         Some(a) => a.api_key.clone(),
         None => state.api_key_for(&cand.provider),
+    };
+    // Credential choice on the free lane is deliberate: a *keyed* call to a
+    // Zen free model is gated by the workspace's "Allow free endpoints"
+    // privacy setting, while the literal `public` credential answers. The
+    // budget planner already reserved exactly which credential this attempt
+    // uses; the fallback only serves direct callers that skip the planner.
+    let key_override = if free_lane {
+        ctx.lane_credential.clone().or_else(|| {
+            crate::opencode_free::lane_credential(
+                state.config.opencode_free_credential_mode
+                    == crate::opencode_free_budget::CredentialMode::Key,
+                configured_key.clone(),
+                now_ms(),
+            )
+        })
+    } else {
+        configured_key.clone()
     };
     // Which account serves this request — the caller logs it, so an idle
     // account cannot stay invisible.
     let account_label = account.as_ref().map(|a| a.label());
     let _ = &account_label;
-    let (url, headers) = match build_upstream_request(
+    let (url, mut headers) = match build_upstream_request(
         &state.config,
         &state.registry,
         &wire_entry,
@@ -3456,6 +3962,31 @@ async fn try_candidate(
         Ok(v) => v,
         Err(e) => return TryResult::Next(e),
     };
+    // The free tier moved off `/zen/v1`: only the zero-cost lane is re-homed
+    // onto the inference surface, then the 2.1 client's family route. Both
+    // rewrites only apply to the real upstream host, so a configured
+    // proxy/mock base keeps its own path.
+    let mut url = url;
+    let mut lane_session: Option<String> = None;
+    if free_lane {
+        if let Some(rehomed) = crate::opencode_free::inference_url(&url) {
+            url = rehomed;
+        }
+        if let Some(family) = crate::opencode_free::lane_url(&url) {
+            url = family;
+        }
+        // A canonical, conversation-stable `ses_` id under all four header
+        // names, the 2.1 User-Agent, and no Go-tier request id. The caller
+        // may pin a session (warm-session retry); otherwise the persistent
+        // memo derives it from the conversation.
+        let seed = crate::opencode_free::conversation_seed(&req.body);
+        let session = ctx
+            .lane_session
+            .clone()
+            .unwrap_or_else(|| crate::opencode_free::session_for(&seed, now_ms()));
+        crate::opencode_free::apply_lane_headers(&mut headers, &session);
+        lane_session = Some(session);
+    }
     let body_bytes = Bytes::from(upstream_body.to_string());
     let dispatched = if crate::oauth::is_subscription_provider(&cand.provider) {
         let Some(account) = &account else {
@@ -3479,7 +4010,16 @@ async fn try_candidate(
             .as_ref()
             .map(|a| a.connection_id.clone())
             .unwrap_or_default();
-        let pinned_proxy = account.as_ref().and_then(|a| a.proxy_url.clone());
+        // The free-lane planner may expand one credential over several proxy
+        // exits; that exit is this attempt's pin and wins over the account's
+        // own proxy_url (which the planner already folded into the egress).
+        let lane_proxy = match &ctx.lane_egress {
+            Some(crate::upstream::egress::Egress::HttpConnect { url })
+            | Some(crate::upstream::egress::Egress::Socks5 { url })
+            | Some(crate::upstream::egress::Egress::Socks5h { url }) => Some(url.clone()),
+            _ => None,
+        };
+        let pinned_proxy = lane_proxy.or_else(|| account.as_ref().and_then(|a| a.proxy_url.clone()));
         let (exit, headers) = match state.exit_for_egress(
             &cand.provider,
             &conn_id,
@@ -3510,8 +4050,48 @@ async fn try_candidate(
 
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
+        // The free lane's quota 429 advertises its reset in `Retry-After`.
+        // Read it before the body is consumed.
+        let retry_after_ms = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::opencode_free_budget::parse_retry_after_ms);
         let text = resp.text().await.unwrap_or_default();
         let body_json = serde_json::from_str::<Value>(&text).ok();
+        // Learn from the lane: a region block, a delisted id or a per-IP 429
+        // is a statement about the model (or this egress), so the roster
+        // drops it for a bounded window.
+        if crate::opencode_free::is_opencode_tier(&cand.provider) {
+            crate::opencode_free::record_verdict(
+                &cand.model,
+                &cand.provider,
+                status,
+                &text,
+                ctx.account.as_ref().map(|a| a.label()).as_deref(),
+            );
+        }
+        // Free-quota 429: report it with its cooldown so the caller can cool
+        // the credential and try a sibling account instead of a sibling model.
+        if free_lane && crate::opencode_free::is_free_usage_limit(status, &text) {
+            return TryResult::FreeQuota(
+                crate::upstream::executor::upstream_error_with_text(
+                    status,
+                    body_json,
+                    Some(&text),
+                ),
+                retry_after_ms.unwrap_or(0),
+            );
+        }
+        // An OpenCode tier's gate refusal is a statement about the lane, not
+        // about this caller's credentials: forward it as a retryable
+        // "lane unavailable" so the client does not read the upstream
+        // 401/403 class as a bad API key.
+        if crate::opencode_free::is_opencode_tier(&cand.provider)
+            && crate::opencode_free::is_lane_gate_refusal(status, &text)
+        {
+            return TryResult::Next(ApiError::free_lane_unavailable(&text));
+        }
         if status == 400 {
             // Temporary probe for long-session 400s: what size did the gateway
             // think this request was when the upstream refused it?
@@ -3596,6 +4176,20 @@ async fn try_candidate(
         ));
     }
 
+    if crate::opencode_free::is_opencode_tier(&cand.provider) {
+        crate::opencode_free::record_verdict(
+            &cand.model,
+            &cand.provider,
+            status,
+            "",
+            ctx.account.as_ref().map(|a| a.label()).as_deref(),
+        );
+    }
+    if let Some(session) = &lane_session {
+        // Only a 2xx makes a session warm: a refused session must never be
+        // recommended for reuse.
+        crate::opencode_free::note_session_success(&cand.provider, session);
+    }
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
