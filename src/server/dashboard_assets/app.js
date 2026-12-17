@@ -2291,33 +2291,134 @@ PAGES.logexport = {
 };
 
 // ── Tools: playground (real chat call through the gateway) ──
+// Migrated onto the shared primitives (ui/boot.js). The wire behaviour is
+// unchanged: GET /v1/models fills the picker, POST /v1/chat/completions
+// sends {model, messages:[system?, user], stream} with the session bearer
+// and the optional x-omniroute-compression header, exactly as legacy did.
+// What changed is presentation: streamed SSE frames are parsed into the
+// assistant text (raw frames only as a fallback when nothing parses),
+// status is announced instead of the output region spamming a live region
+// per token, and the model list gets loading/empty/error states instead of
+// silently collapsing every failure into "no models".
 PAGES.playground = {
   title: 'Playground',
   body: () => {
     const gw = (k, fb) => T('playground.' + k) || fb;
-    const cw = (k, fb) => T('common.' + k) || fb;
+    const prim = window.uiPrimitives;
     return `
-    <h1>${esc(gw('title', 'Playground'))}</h1>
-    <p class="muted small">${esc(gw('description', 'Send a real request through this gateway (uses your configured providers)'))}</p>
-    <div class="combo">
-      <label>${esc(gw('model', 'model'))}</label><select id="pg-model"></select>
-      <label>${esc(gw('stream', 'stream'))}</label><select id="pg-stream"><option value="false">${esc(T('common.no') || 'no')}</option><option value="true">${esc(T('common.yes') || 'yes')}</option></select>
-      <label>${esc(gw('systemPrompt', 'system'))}</label><input type="text" id="pg-system" style="width:420px" placeholder="${esc(gw('systemPromptPlaceholder', '(optional)'))}">
-      <label>${esc(gw('promptLabel', 'prompt'))}</label><br><textarea id="pg-prompt" rows="4" style="width:100%;margin-top:6px"></textarea>
-      <div style="margin-top:10px"><button class="save" id="pg-send">${esc(gw('send', 'Send'))}</button>
-      <label style="margin-left:12px">${esc(gw('compressionLabel', 'compression'))}</label><select id="pg-comp"><option value="">default</option><option value="off">off</option><option value="standard">standard</option><option value="aggressive">aggressive</option><option value="ultra">ultra</option><option value="rtk">rtk</option></select></div>
+    <div class="pg-page">
+    <div class="section-title">
+      <h2 style="margin:0">${esc(gw('title', 'Playground'))}</h2>
+      <span class="muted small" id="pg-summary" role="status" aria-live="polite">—</span>
     </div>
-    <h2>${esc(gw('response', 'Response'))}</h2>
-    <div class="panel"><pre id="pg-out" style="white-space:pre-wrap;margin:0;font-size:12px">—</pre></div>`;
+    <p class="muted small pg-intro">${esc(gw('description', 'Send a real request through this gateway (uses your configured providers)'))}</p>
+    <div id="pg-state">${prim ? prim.stateLoading('Loading models') : ''}</div>
+    <div class="pg-toolbar" role="toolbar" aria-label="${esc(gw('title', 'Playground'))}">
+      <label for="pg-model">${esc(gw('model', 'model'))}</label>
+      <select id="pg-model" disabled></select>
+      <label for="pg-stream">${esc(gw('stream', 'stream'))}</label>
+      <select id="pg-stream"><option value="false">${esc(T('common.no') || 'no')}</option><option value="true">${esc(T('common.yes') || 'yes')}</option></select>
+      <label for="pg-comp">${esc(gw('compressionLabel', 'compression'))}</label>
+      <select id="pg-comp"><option value="">default</option><option value="off">off</option><option value="standard">standard</option><option value="aggressive">aggressive</option><option value="ultra">ultra</option><option value="rtk">rtk</option></select>
+      <button type="button" class="ui-btn primary" id="pg-send" disabled><span class="material-symbols-outlined" aria-hidden="true">send</span> ${esc(gw('send', 'Send'))}</button>
+    </div>
+    <section class="section-card pg-card" aria-labelledby="pg-request-h">
+      <h3 id="pg-request-h">${esc(gw('request', 'Request'))}</h3>
+      <div class="pg-field">
+        <label for="pg-system">${esc(gw('systemPrompt', 'system'))}</label>
+        <input type="text" id="pg-system" placeholder="${esc(gw('systemPromptPlaceholder', '(optional)'))}" autocomplete="off">
+      </div>
+      <div class="pg-field">
+        <label for="pg-prompt">${esc(gw('promptLabel', 'prompt'))}</label>
+        <textarea id="pg-prompt" rows="5" aria-describedby="pg-hint"></textarea>
+        <p class="muted small pg-hint" id="pg-hint">Ctrl+Enter (or Cmd+Enter) sends. Enter adds a new line.</p>
+      </div>
+    </section>
+    <section class="section-card pg-card" aria-labelledby="pg-response-h">
+      <div class="pg-response-head">
+        <h3 id="pg-response-h">${esc(gw('response', 'Response'))}</h3>
+        <span class="muted small" id="pg-status" role="status" aria-live="polite"></span>
+        <button type="button" class="ui-btn ghost" id="pg-clear" disabled>${esc(T('common.clear') || 'Clear')}</button>
+      </div>
+      <pre id="pg-out" class="pg-out" tabindex="0" role="region" aria-label="${esc(gw('response', 'Response'))}" aria-busy="false">—</pre>
+      <p class="muted small pg-meta" id="pg-meta"></p>
+    </section>
+    </div>`;
   },
   after: async () => {
     const gw = (k, fb) => T('playground.' + k) || fb;
-    const models = await api('/v1/models').catch(() => ({ data: [] }));
-    $('pg-model').innerHTML = arr(obj(models).data).map((m) => `<option value="${esc(obj(m).id)}">${esc(obj(m).id)}</option>`).join('') || `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
+    const prim = window.uiPrimitives;
+    const modelSel = $('pg-model');
+    const sendBtn = $('pg-send');
+    const out = $('pg-out');
+    const status = $('pg-status');
+    const meta = $('pg-meta');
+    let busy = false;
+    let models = [];
+
     $('pg-prompt').value = 'Reply with exactly: pong';
-    $('pg-send').addEventListener('click', async () => {
+
+    function setStatus(text) {
+      status.textContent = text || '';
+      if (prim && text) prim.announce(text);
+    }
+    function setBusy(on) {
+      busy = on;
+      sendBtn.disabled = on || !models.length;
+      out.setAttribute('aria-busy', on ? 'true' : 'false');
+    }
+
+    async function loadModels() {
+      const state = $('pg-state');
+      if (!state) return;
+      state.innerHTML = prim ? prim.stateLoading('Loading models') : '';
+      modelSel.disabled = true;
+      sendBtn.disabled = true;
+      let v;
+      try {
+        v = await api('/v1/models');
+      } catch (e) {
+        if (!$('pg-state')) return;
+        models = [];
+        modelSel.innerHTML = `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
+        $('pg-summary').textContent = '—';
+        state.innerHTML = prim
+          ? prim.stateError('Could not load models. ' + (e && e.message ? e.message : ''), 'id="pg-retry"')
+          : '';
+        const retry = $('pg-retry');
+        if (retry) retry.addEventListener('click', loadModels);
+        return;
+      }
+      if (!$('pg-state')) return;
+      models = arr(obj(v).data).map((m) => obj(m).id).filter(Boolean);
+      modelSel.innerHTML = models.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join('')
+        || `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
+      modelSel.disabled = !models.length;
+      sendBtn.disabled = busy || !models.length;
+      $('pg-summary').textContent = models.length
+        ? `${models.length} ${gw('model', 'model')}${models.length === 1 ? '' : 's'}`
+        : '—';
+      state.innerHTML = models.length ? '' : (prim
+        ? prim.stateEmpty('science', gw('noModels', 'no models') + ' — connect a provider first.')
+        : `<p class="muted small">${esc(gw('noModels', 'no models'))}</p>`);
+    }
+
+    // Extract assistant text from one parsed SSE chunk, in the shapes the
+    // gateway emits: OpenAI delta, final message, or plain text parts.
+    function chunkText(j) {
+      const c = obj(arr(obj(j).choices)[0]);
+      const delta = obj(c.delta);
+      const msg = obj(c.message);
+      const part = delta.content != null ? delta.content : (msg.content != null ? msg.content : c.text);
+      if (typeof part === 'string') return part;
+      if (Array.isArray(part)) return part.map((p) => obj(p).text || '').join('');
+      return '';
+    }
+
+    async function send() {
+      if (busy || !modelSel.value) return;
       const body = {
-        model: $('pg-model').value,
+        model: modelSel.value,
         messages: [
           ...($('pg-system').value ? [{ role: 'system', content: $('pg-system').value }] : []),
           { role: 'user', content: $('pg-prompt').value },
@@ -2326,28 +2427,98 @@ PAGES.playground = {
       };
       const headers = { 'content-type': 'application/json', authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') };
       if ($('pg-comp').value) headers['x-omniroute-compression'] = $('pg-comp').value;
-      $('pg-out').textContent = '…';
+      setBusy(true);
+      $('pg-clear').disabled = true;
+      out.textContent = '…';
+      meta.textContent = '';
+      setStatus(body.stream ? 'Streaming response…' : 'Sending…');
       const t0 = performance.now();
+      const finishMeta = (usage, comp) => {
+        meta.textContent = `— ${Math.round(performance.now() - t0)}ms · usage ${JSON.stringify(usage || {})} · compression ${comp || 'n/a'}`;
+      };
       try {
-        if (body.stream) {
-          const r = await fetch('/v1/chat/completions', { method: 'POST', headers, body: JSON.stringify(body) });
+        const r = await fetch('/v1/chat/completions', { method: 'POST', headers, body: JSON.stringify(body) });
+        if (body.stream && r.ok && r.body) {
           const reader = r.body.getReader();
           const dec = new TextDecoder();
-          let acc = '';
+          let raw = '';
+          let text = '';
+          let usage = null;
+          let pending = '';
+          const feed = (chunk) => {
+            raw += chunk;
+            pending += chunk;
+            const lines = pending.split('\n');
+            pending = lines.pop();
+            for (const line of lines) {
+              const t = line.trim();
+              if (!t.startsWith('data:')) continue;
+              const payload = t.slice(5).trim();
+              if (!payload || payload === '[DONE]') continue;
+              try {
+                const j = JSON.parse(payload);
+                if (obj(j).usage) usage = j.usage;
+                text += chunkText(j);
+              } catch { /* non-JSON frame: raw fallback below */ }
+            }
+            // Parsed text once any arrives; raw frames until then, capped
+            // at the same tail legacy showed.
+            out.textContent = text || raw.slice(-4000);
+          };
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            acc += dec.decode(value, { stream: true });
-            $('pg-out').textContent = acc.slice(-4000);
+            feed(dec.decode(value, { stream: true }));
           }
+          feed(dec.decode());
+          if (pending.trim()) feed('\n');
+          out.textContent = text || raw.slice(-4000) || '—';
+          finishMeta(usage, r.headers.get('x-omniroute-compression'));
+          setStatus('Response complete.');
         } else {
-          const r = await fetch('/v1/chat/completions', { method: 'POST', headers, body: JSON.stringify(body) });
-          const j = await r.json();
-          const txt = j?.choices?.[0]?.message?.content ?? JSON.stringify(j, null, 2);
-          $('pg-out').textContent = `${txt}\n\n— ${Math.round(performance.now() - t0)}ms · usage ${JSON.stringify(j.usage || {})} · compression ${r.headers.get('x-omniroute-compression') || 'n/a'}`;
+          const rawText = await r.text();
+          let j = null;
+          try { j = JSON.parse(rawText); } catch { /* plain-text body */ }
+          if (!r.ok) {
+            out.textContent = `HTTP ${r.status}\n` + (j ? JSON.stringify(j, null, 2) : rawText.slice(0, 4000));
+            setStatus(`Request failed: HTTP ${r.status}.`);
+            if (prim) prim.toast(`HTTP ${r.status}`, false);
+          } else if (j) {
+            const txt = j?.choices?.[0]?.message?.content ?? JSON.stringify(j, null, 2);
+            out.textContent = txt;
+            finishMeta(j.usage, r.headers.get('x-omniroute-compression'));
+            setStatus('Response complete.');
+          } else {
+            out.textContent = rawText || '—';
+            finishMeta(null, r.headers.get('x-omniroute-compression'));
+            setStatus('Response complete.');
+          }
         }
-      } catch (e) { $('pg-out').textContent = 'error: ' + e; }
+      } catch (e) {
+        out.textContent = 'error: ' + e;
+        setStatus('Request failed.');
+        if (prim) prim.toast(String(e && e.message ? e.message : e), false);
+      } finally {
+        setBusy(false);
+        $('pg-clear').disabled = false;
+      }
+    }
+
+    sendBtn.addEventListener('click', send);
+    for (const id of ['pg-prompt', 'pg-system']) {
+      $(id).addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); }
+      });
+    }
+    $('pg-clear').addEventListener('click', () => {
+      out.textContent = '—';
+      meta.textContent = '';
+      status.textContent = '';
+      $('pg-clear').disabled = true;
+      $('pg-prompt').focus();
     });
+
+    await loadModels();
   },
 };
 
