@@ -1366,69 +1366,114 @@ PAGES.storage = {
     const sw = (k, fb) => T('settings.' + k) || fb;
     const cw = (k, fb) => T('common.' + k) || fb;
     return `
-    <h1>${esc(T('sidebar.settingsStorage') || sw('storageTitle', 'Settings · Storage'))}</h1>
-    <p class="muted small">${esc(sw('storageIntro', 'Back up every document this server holds, or restore one. Export is redacted by default — set secrets back with an explicit "include secrets".'))}</p>
+    <div class="st-page">
+    <div class="section-title">
+      <h2 style="margin:0">${esc(T('sidebar.settingsStorage') || sw('storageTitle', 'Settings · Storage'))}</h2>
+      <span class="muted small" id="st2-summary-line" role="status" aria-live="polite">—</span>
+    </div>
+    <p class="muted small st-intro">${esc(sw('storageIntro', 'Back up every document this server holds, or restore one. Export is redacted by default — set secrets back with an explicit "include secrets".'))}</p>
+    <div class="st-toolbar" role="toolbar" aria-label="${esc(sw('backupActions', 'Backup actions'))}">
+      <button type="button" class="ui-btn ghost" id="st2-snap-refresh" aria-label="${esc(sw('refreshSnapshots', 'Refresh snapshots'))}"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> ${esc(sw('refresh', 'Refresh'))}</button>
+      <button type="button" class="ui-btn primary" id="st2-snap-create"><span class="material-symbols-outlined" aria-hidden="true">backup</span> ${esc(sw('snapshotNow', 'Snapshot now'))}</button>
+    </div>
 
-    <div id="st2-status" class="panel" style="margin-bottom:14px">${esc(sw('storageLoading', 'loading…'))}</div>
+    <div id="st2-status"></div>
 
-    <h2>${esc(sw('exportBackup', 'Export'))}</h2>
-    <div class="panel">
-      <p class="small muted" style="margin:0 0 10px">${esc(sw('exportNote', 'Exports include every document except the model catalog, which is regenerated on boot. Redacted exports keep your shapes but replace credentials with placeholders.'))}</p>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-        <button class="save" id="st2-dl-redacted">${esc(sw('exportRedacted', 'Download redacted'))}</button>
-        <button class="save" id="st2-dl-full">${esc(sw('exportFull', 'Download full (includes secrets)'))}</button>
+    <section class="ui-card st-card" aria-labelledby="st2-export-h">
+      <div class="ui-card-head"><h2 id="st2-export-h">${esc(sw('exportBackup', 'Export'))}</h2></div>
+      <div class="ui-card-body">
+        <p class="muted small st-note">${esc(sw('exportNote', 'Exports include every document except the model catalog, which is regenerated on boot. Redacted exports keep your shapes but replace credentials with placeholders.'))}</p>
+        <div class="st-actions">
+          <button type="button" class="ui-btn ghost" id="st2-dl-redacted"><span class="material-symbols-outlined" aria-hidden="true">download</span> ${esc(sw('exportRedacted', 'Download redacted'))}</button>
+          <button type="button" class="ui-btn danger" id="st2-dl-full"><span class="material-symbols-outlined" aria-hidden="true">key</span> ${esc(sw('exportFull', 'Download full (includes secrets)'))}</button>
+        </div>
       </div>
-    </div>
+    </section>
 
-    <h2>${esc(sw('importBackup', 'Restore from file'))}</h2>
-    <div class="panel">
-      <p class="small muted" style="margin:0 0 10px">${esc(sw('importNote', 'Pick a file to inspect it. Nothing is written until you confirm, and a redacted file is refused unless you allow it.'))}</p>
-      <input type="file" id="st2-file" accept=".json,application/json">
-      <div id="st2-summary" class="small" style="margin-top:10px"></div>
-      <div id="st2-actions" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px" hidden>
-        <button class="mini" id="st2-dry">${esc(sw('importDryRun', 'Preview (dry run)'))}</button>
-        <button class="grad-btn" id="st2-apply">${esc(sw('importConfirm', 'Restore now'))}</button>
-        <button class="mini" id="st2-cancel">${esc(cw('cancel', 'Cancel'))}</button>
+    <section class="ui-card st-card" aria-labelledby="st2-import-h">
+      <div class="ui-card-head"><h2 id="st2-import-h">${esc(sw('importBackup', 'Restore from file'))}</h2></div>
+      <div class="ui-card-body">
+        <div class="ui-field">
+          <label for="st2-file">${esc(sw('backupFile', 'Backup file'))}</label>
+          <input type="file" id="st2-file" class="st-file" accept=".json,application/json" aria-describedby="st2-import-note">
+          <span class="ui-help" id="st2-import-note">${esc(sw('importNote', 'Pick a file to inspect it. Nothing is written until you confirm, and a redacted file is refused unless you allow it.'))}</span>
+        </div>
+        <div id="st2-summary" class="small st-summary" aria-live="polite"></div>
+        <div id="st2-actions" class="st-actions" hidden>
+          <button type="button" class="ui-btn ghost" id="st2-dry">${esc(sw('importDryRun', 'Preview (dry run)'))}</button>
+          <button type="button" class="ui-btn danger" id="st2-apply">${esc(sw('importConfirm', 'Restore now'))}</button>
+          <button type="button" class="ui-btn ghost" id="st2-cancel">${esc(cw('cancel', 'Cancel'))}</button>
+        </div>
+        <div id="st2-restart" class="ui-error st-restart" role="alert" hidden>${esc(sw('restartRequired', 'Restore applied. Restart the service for running connections to pick up the new configuration.'))}</div>
       </div>
-      <div id="st2-restart" hidden>
-        <div class="s-err" style="margin-top:10px">${esc(sw('restartRequired', 'Restore applied. Restart the service for running connections to pick up the new configuration.'))}</div>
+    </section>
+
+    <section class="ui-card st-card" aria-labelledby="st2-snapshots-h">
+      <div class="ui-card-head"><h2 id="st2-snapshots-h">${esc(sw('snapshots', 'Saved snapshots'))}</h2></div>
+      <div class="ui-card-body">
+        <p class="muted small st-note">${esc(sw('snapshotsNote', 'Snapshots are full backups kept on disk alongside the documents. They are the safe way to test a restore before touching live state.'))}</p>
+        <div id="st2-snap-list"></div>
+        <p class="muted small st-note st-keep">${esc(sw('snapshotKeepNote', 'Older snapshots age out once the store is past its keep limit.'))}</p>
       </div>
-    </div>
+    </section>
 
-    <h2>${esc(sw('snapshots', 'Saved snapshots'))}</h2>
-    <p class="small muted" style="margin:0 0 10px">${esc(sw('snapshotsNote', 'Snapshots are full backups kept on disk alongside the documents. They are the safe way to test a restore before touching live state.'))}</p>
-    <div id="st2-snap-list" class="small"></div>
-    <div style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap">
-      <button class="grad-btn" id="st2-snap-create">${esc(sw('snapshotNow', 'Snapshot now'))}</button>
-      <button class="mini" id="st2-snap-refresh">${esc(sw('refresh', 'Refresh'))}</button>
-      <span class="muted small" style="align-self:center">${esc(sw('snapshotKeepNote', 'Older snapshots age out once the store is past its keep limit.'))}</span>
-    </div>
-
-    <h2>${esc(sw('maintenance', 'Maintenance'))}</h2>
-    <div class="combo">
-      <label><input type="checkbox" id="st2-allow-redacted"> ${esc(sw('allowRedacted', 'Allow restoring redacted backups'))}</label>
-    </div>
-    <p class="muted small" style="margin:8px 0 0">${esc(sw('maintenanceNote', 'Do not enable this unless the file you are restoring is a full backup. Redacted values are placeholders, not secrets.'))}</p>
-    <div style="margin-top:10px"><button class="mini" id="st2-quit">${esc(sw('stop', 'Stop service'))}</button></div>
-    <div id="st2-msg" class="small" style="margin-top:10px"></div>`;
+    <section class="ui-card st-card" aria-labelledby="st2-maintenance-h">
+      <div class="ui-card-head"><h2 id="st2-maintenance-h">${esc(sw('maintenance', 'Maintenance'))}</h2></div>
+      <div class="ui-card-body">
+        <label class="st-check" for="st2-allow-redacted"><input type="checkbox" id="st2-allow-redacted" aria-describedby="st2-maintenance-note"> ${esc(sw('allowRedacted', 'Allow restoring redacted backups'))}</label>
+        <p class="muted small st-note" id="st2-maintenance-note">${esc(sw('maintenanceNote', 'Do not enable this unless the file you are restoring is a full backup. Redacted values are placeholders, not secrets.'))}</p>
+        <div class="st-actions"><button type="button" class="ui-btn danger" id="st2-quit">${esc(sw('stop', 'Stop service'))}</button></div>
+      </div>
+    </section>
+    <div id="st2-msg" class="small st-msg" aria-live="polite"></div>
+    </div>`;
   },
   after: async () => {
     const sw = (k, fb) => T('settings.' + k) || fb;
     const cw = (k, fb) => T('common.' + k) || fb;
+    // Shared primitives (ui/boot.js), with legacy fallbacks for a cached
+    // shell that predates them — same pattern as the limits page.
+    const prim = window.uiPrimitives || {};
+    const say = (msg, ok) => (prim.toast ? prim.toast(msg, ok !== false) : toast(msg, ok !== false));
+    const loadingHTML = (label) => (prim.stateLoading ? prim.stateLoading(label) : '<div class="na-note">loading…</div>');
+    const emptyHTML = (icon, text) => (prim.stateEmpty ? prim.stateEmpty(icon, text) : '<div class="na-note">' + esc(text) + '</div>');
+    const errorHTML = (text, act) => (prim.stateError ? prim.stateError(text, 'data-act="' + act + '"') : '<div class="na-note">' + esc(text) + '</div>');
     const fmtBytes = (b) => {
-      if (!b) return '0 B';
-      if (b < 1024) return b + ' B';
-      if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
-      return (b / 1048576).toFixed(2) + ' MB';
+      const n = Number(b);
+      if (!Number.isFinite(n) || n <= 0) return '0 B';
+      if (n < 1024) return n + ' B';
+      if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+      return (n / 1048576).toFixed(2) + ' MB';
     };
     const fmtWhen = (ms) => {
-      const d = new Date(ms);
-      const s = d.toLocaleString();
-      const age = Date.now() - ms;
+      const n = Number(ms);
+      if (!Number.isFinite(n) || n <= 0) return '—';
+      const s = new Date(n).toLocaleString();
+      const age = Date.now() - n;
       if (age < 60000) return s + ' (just now)';
       if (age < 86400000) return s + ` (${Math.round(age / 60000)}m ago)`;
       return s + ` (${Math.round(age / 86400000)}d ago)`;
     };
+
+    // Confirm through the shared modal primitive; falls back to confirm()
+    // only if a cached shell predates uiPrimitives.
+    const confirmAction = (title, text, actionLabel) => new Promise((resolve) => {
+      if (!prim.openModal) { resolve(window.confirm(text)); return; }
+      let settled = false;
+      const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+      prim.openModal({
+        title,
+        body: `<p class="st-confirm-text">${esc(text)}</p>`,
+        foot: `<button type="button" class="ui-btn ghost" data-confirm="cancel">${esc(cw('cancel', 'Cancel'))}</button>
+               <button type="button" class="ui-btn danger" data-confirm="ok">${esc(actionLabel)}</button>`,
+        initialFocus: '[data-confirm="cancel"]',
+        onClose: () => done(false),
+        mount: (root) => {
+          root.querySelector('[data-confirm="cancel"]').addEventListener('click', () => prim.closeDialog());
+          root.querySelector('[data-confirm="ok"]').addEventListener('click', () => { done(true); prim.closeDialog(); });
+        },
+      });
+    });
 
     // `allow_redacted` is a UI-only preference for this page: it gates the
     // restore call, not the endpoint. A redacted restore over live secrets is
@@ -1444,7 +1489,7 @@ PAGES.storage = {
     const msg = (kind, text) => {
       const el = $('st2-msg');
       if (el) el.innerHTML = `<span class="${kind === 'ok' ? 's-ok' : 's-err'}">${esc(text)}</span>`;
-      toast(text, kind === 'ok');
+      say(text, kind === 'ok');
     };
 
     const authHeader = () => ({ authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') });
@@ -1452,43 +1497,58 @@ PAGES.storage = {
     // ── snapshot list ──
     const loadSnapshots = async () => {
       const box = $('st2-snap-list');
+      box.innerHTML = loadingHTML(sw('storageLoading', 'loading…'));
       try {
         const v = await api('/v1/backup');
-        const rows = arr(obj(v).snapshots).map(obj).map((s) => `
-          <tr data-snap="${esc(s.id)}" style="cursor:pointer">
-            <td><b>${esc(fmtWhen(s.created_at_ms))}</b></td>
-            <td><span class="badge">${esc(s.mode)}</span></td>
-            <td>${esc(s.documents)} docs</td>
-            <td>${esc(fmtBytes(s.bytes))}</td>
+        const snaps = arr(obj(v).snapshots).map(obj);
+        if (!snaps.length) {
+          box.innerHTML = emptyHTML('backup', sw('noSnapshots', 'no snapshots yet'));
+          return;
+        }
+        const rows = snaps.map((s) => {
+          const when = fmtWhen(s.created_at_ms);
+          const label = s.id || when;
+          return `
+          <tr data-snap="${esc(s.id)}">
+            <th scope="row"><b>${esc(when)}</b></th>
+            <td><span class="ui-chip${s.mode === 'redacted' ? ' warn' : ''}">${esc(s.mode)}</span></td>
+            <td class="num">${esc(s.documents)} docs</td>
+            <td class="num">${esc(fmtBytes(s.bytes))}</td>
             <td><span class="muted small">${esc(s.app_version)}</span></td>
-            <td><button class="mini" data-act="restore">${esc(sw('restore', 'Restore'))}</button>
-              <button class="mini" data-act="restore-dry">${esc(sw('dryRun', 'Preview'))}</button>
-              <button class="mini" data-act="download">${esc(sw('download', 'Download'))}</button>
-              <button class="mini" data-act="delete">${esc(cw('delete', 'Delete'))}</button></td>
-          </tr>`);
-        box.innerHTML = `<table><thead><tr><th>${esc(sw('when', 'when'))}</th><th>${esc(sw('mode', 'mode'))}</th>
-          <th>${esc(sw('docs', 'docs'))}</th><th>${esc(sw('size', 'size'))}</th><th>${esc(sw('version', 'version'))}</th><th>${esc(sw('actions', 'actions'))}</th></tr></thead>
-          <tbody>${rows.length ? rows.join('') : `<tr><td colspan="6" class="muted">${esc(sw('noSnapshots', 'no snapshots yet'))}</td></tr>`}</tbody></table>`;
+            <td><div class="st-row-actions">
+              <button type="button" class="ui-btn ghost" data-act="restore" aria-label="${esc(sw('restore', 'Restore'))} ${esc(label)}">${esc(sw('restore', 'Restore'))}</button>
+              <button type="button" class="ui-btn ghost" data-act="restore-dry" aria-label="${esc(sw('dryRun', 'Preview'))} ${esc(label)}">${esc(sw('dryRun', 'Preview'))}</button>
+              <button type="button" class="ui-btn ghost" data-act="download" aria-label="${esc(sw('download', 'Download'))} ${esc(label)}">${esc(sw('download', 'Download'))}</button>
+              <button type="button" class="ui-btn danger" data-act="delete" aria-label="${esc(cw('delete', 'Delete'))} ${esc(label)}">${esc(cw('delete', 'Delete'))}</button>
+            </div></td>
+          </tr>`;
+        });
+        box.innerHTML = `<div class="ui-table-wrap" tabindex="0" role="region" aria-label="${esc(sw('snapshotsTable', 'Saved snapshots table, scrollable'))}">
+          <table class="ui-tbl st-table"><caption class="sr-only">${esc(sw('snapshots', 'Saved snapshots'))}</caption>
+          <thead><tr><th scope="col">${esc(sw('when', 'when'))}</th><th scope="col">${esc(sw('mode', 'mode'))}</th>
+          <th scope="col" class="num">${esc(sw('docs', 'docs'))}</th><th scope="col" class="num">${esc(sw('size', 'size'))}</th><th scope="col">${esc(sw('version', 'version'))}</th><th scope="col"><span class="sr-only">${esc(sw('actions', 'actions'))}</span></th></tr></thead>
+          <tbody>${rows.join('')}</tbody></table></div>`;
         box.querySelectorAll('tr[data-snap]').forEach((tr) => {
           const id = tr.dataset.snap;
           tr.querySelectorAll('button[data-act]').forEach((b) =>
-            b.addEventListener('click', async (e) => {
-              e.stopPropagation();
+            b.addEventListener('click', async () => {
               const act = b.dataset.act;
               try {
                 if (act === 'delete') {
-                  if (!confirm(`${cw('confirmDeleteSnapshot', 'Delete this snapshot? This cannot be undone.')}`)) return;
+                  if (!(await confirmAction(cw('delete', 'Delete'), cw('confirmDeleteSnapshot', 'Delete this snapshot? This cannot be undone.'), cw('delete', 'Delete')))) return;
+                  b.disabled = true;
                   const r = await fetch('/v1/backup/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeader() });
                   if (!r.ok) throw new Error('HTTP ' + r.status);
                   msg('ok', sw('snapshotDeleted', 'snapshot deleted'));
                   await loadSnapshots();
                   return;
                 }
-                const q = act === 'restore-dry' ? '?dry_run=1' : '';
                 if (act === 'restore' && !allowRedacted) {
                   msg('err', sw('allowRedactedNeeded', 'tick "allow restoring redacted backups" to restore a redacted file'));
                   return;
                 }
+                if (act === 'restore' && !(await confirmAction(sw('restore', 'Restore'), sw('confirmRestoreSnapshot', 'Restore this snapshot over the live documents? This rewrites current state.'), sw('restore', 'Restore')))) return;
+                b.disabled = true;
                 if (act === 'download') {
                   const r = await fetch('/v1/backup/' + encodeURIComponent(id), { headers: authHeader() });
                   if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1498,45 +1558,56 @@ PAGES.storage = {
                   a.download = id;
                   a.click();
                   URL.revokeObjectURL(a.href);
+                  b.disabled = false;
                   return;
                 }
+                const q = act === 'restore-dry' ? '?dry_run=1' : '';
                 const r = await fetch('/v1/backup/' + encodeURIComponent(id) + '/restore' + q, {
                   method: 'POST', headers: authHeader(),
                 });
                 if (!r.ok) throw new Error('HTTP ' + r.status);
                 const j = await r.json();
-                if (j.restart_required) {
-                  $('st2-restart').hidden = false;
-                  $('st2-restart').innerHTML = `<div class="s-err" style="margin-top:10px">${esc(sw('restartRequired', 'Restore applied. Restart the service for running connections to pick up the new configuration.'))}</div>`;
-                }
+                if (j.restart_required) $('st2-restart').hidden = false;
                 msg('ok', act === 'restore-dry' ? sw('dryRunOk', 'preview — nothing was written') : sw('restored', 'restored'));
               } catch (err) {
                 msg('err', String(err.message || err));
+              } finally {
+                if (b.isConnected) b.disabled = false;
               }
             })
           );
         });
       } catch (e) {
-        box.innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
+        box.innerHTML = errorHTML(String(e.message || e), 'retry-snapshots');
       }
     };
+    $('st2-snap-list').addEventListener('click', (e) => {
+      if (e.target.closest('[data-act="retry-snapshots"]')) loadSnapshots();
+    });
 
     // ── status + export ──
     const loadStatus = async () => {
+      const box = $('st2-status');
+      box.innerHTML = loadingHTML(sw('storageLoading', 'loading…'));
       try {
         const v = await api('/v1/backup');
         const s = arr(obj(v).snapshots);
-        $('st2-status').innerHTML = `
-          <div class="cards">
-            <div class="card"><div class="k">${esc(sw('snapshots', 'Snapshots'))}</div><div class="v">${s.length}</div></div>
-            <div class="card"><div class="k">${esc(sw('stored', 'Stored'))}</div><div class="v">${fmtBytes(obj(v).total_bytes || 0)}</div></div>
-            <div class="card"><div class="k">${esc(sw('dataDir', 'data dir'))}</div><div class="v" style="font-size:11px">${esc(obj(v).data_dir)}</div></div>
-            <div class="card"><div class="k">${esc(sw('formatVersion', 'format'))}</div><div class="v">v${esc(obj(v).format_version)}</div></div>
-          </div>`;
+        $('st2-summary-line').textContent = `${s.length} ${sw('snapshots', 'Snapshots')} · ${fmtBytes(obj(v).total_bytes || 0)}`;
+        box.innerHTML = `
+          <dl class="st-stats">
+            <div class="st-stat"><dt>${esc(sw('snapshots', 'Snapshots'))}</dt><dd>${s.length}</dd></div>
+            <div class="st-stat"><dt>${esc(sw('stored', 'Stored'))}</dt><dd>${fmtBytes(obj(v).total_bytes || 0)}</dd></div>
+            <div class="st-stat"><dt>${esc(sw('dataDir', 'data dir'))}</dt><dd class="st-stat-path" title="${esc(obj(v).data_dir)}">${esc(obj(v).data_dir)}</dd></div>
+            <div class="st-stat"><dt>${esc(sw('formatVersion', 'format'))}</dt><dd>v${esc(obj(v).format_version)}</dd></div>
+          </dl>`;
       } catch (e) {
-        $('st2-status').innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
+        $('st2-summary-line').textContent = sw('unavailable', 'unavailable');
+        box.innerHTML = errorHTML(String(e.message || e), 'retry-status');
       }
     };
+    $('st2-status').addEventListener('click', (e) => {
+      if (e.target.closest('[data-act="retry-status"]')) loadStatus();
+    });
 
     const download = async (url, name) => {
       const r = await fetch(url, { headers: authHeader() });
@@ -1549,14 +1620,20 @@ PAGES.storage = {
       URL.revokeObjectURL(a.href);
     };
 
-    $('st2-dl-redacted').addEventListener('click', async () => {
+    $('st2-dl-redacted').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
       try { await download('/v1/backup/export', 'omniroute-backup-redacted.json'); msg('ok', sw('exportDownloaded', 'export downloaded')); }
-      catch (e) { msg('err', String(e.message || e)); }
+      catch (err) { msg('err', String(err.message || err)); }
+      finally { btn.disabled = false; }
     });
-    $('st2-dl-full').addEventListener('click', async () => {
-      if (!confirm(sw('confirmFullExport', 'This file contains every provider credential and the dashboard password. Store it accordingly?'))) return;
+    $('st2-dl-full').addEventListener('click', async (e) => {
+      if (!(await confirmAction(sw('exportFull', 'Download full (includes secrets)'), sw('confirmFullExport', 'This file contains every provider credential and the dashboard password. Store it accordingly?'), sw('download', 'Download')))) return;
+      const btn = e.currentTarget;
+      btn.disabled = true;
       try { await download('/v1/backup/export?full=1', 'omniroute-backup-full.json'); msg('ok', sw('exportDownloaded', 'export downloaded')); }
-      catch (e) { msg('err', String(e.message || e)); }
+      catch (err) { msg('err', String(err.message || err)); }
+      finally { btn.disabled = false; }
     });
 
     // ── import / restore ──
@@ -1565,8 +1642,10 @@ PAGES.storage = {
       pending = null;
       const s = $('st2-summary');
       const a = $('st2-actions');
+      const f = $('st2-file');
       if (s) s.innerHTML = '';
       if (a) a.hidden = true;
+      if (f) f.value = '';
     };
 
     const showSummary = (name, text, value) => {
@@ -1579,16 +1658,15 @@ PAGES.storage = {
         const present = docs.filter((d) => d.present !== false);
         $('st2-summary').innerHTML = `
           <div><b>${esc(name)}</b> <span class="muted small">${esc(fmtWhen(j.created_at_ms || 0))} · ${esc(j.format_version ? 'v' + j.format_version : '?')} · ${present.length} ${esc(cw('documents', 'documents'))}</span></div>
-          <div class="small muted" style="margin-top:4px">
-            ${esc(sw('importSummaryMode', 'mode'))}: <b>${esc(j.mode)}</b>${j.mode === 'redacted' ? ' — redacted, will be refused unless allowed' : ''}
+          <div class="small muted st-summary-mode">
+            ${esc(sw('importSummaryMode', 'mode'))}: <span class="ui-chip${j.mode === 'redacted' ? ' warn' : ''}">${esc(j.mode)}</span>${j.mode === 'redacted' ? ' — redacted, will be refused unless allowed' : ''}
           </div>
-          <ul class="small" style="margin:6px 0 0 16px;padding:0">
+          <ul class="small st-doc-list">
             ${docs.map((d) => `<li>${esc(d.name)} ${d.present ? esc(fmtBytes(d.bytes)) : '— absent'}</li>`).join('')}
           </ul>`;
       } catch {
         $('st2-summary').innerHTML = `<b>${esc(name)}</b>`;
       }
-      $('st2-summary').querySelectorAll('li').forEach((li) => li.classList.remove('muted'));
     };
 
     $('st2-file').addEventListener('change', async () => {
@@ -1596,6 +1674,7 @@ PAGES.storage = {
       if (!f) return;
       const text = await f.text();
       clearRestore();
+      $('st2-summary').innerHTML = loadingHTML(sw('inspecting', 'Inspecting backup file'));
       try {
         const r = await fetch('/v1/backup/inspect', {
           method: 'POST', headers: { ...authHeader(), 'content-type': 'application/json' }, body: text,
@@ -1609,8 +1688,9 @@ PAGES.storage = {
       }
     });
 
-    const doRestore = async (dry) => {
+    const doRestore = async (dry, btn) => {
       if (!pending) return;
+      if (btn) btn.disabled = true;
       try {
         const r = await fetch('/v1/backup/restore?dry_run=' + (dry ? '1' : '0') + '&allow_redacted=' + (allowRedacted ? '1' : '0'), {
           method: 'POST', headers: { ...authHeader(), 'content-type': 'application/json' }, body: pending.value,
@@ -1625,26 +1705,34 @@ PAGES.storage = {
         await loadSnapshots();
       } catch (e) {
         msg('err', String(e.message || e));
+      } finally {
+        if (btn && btn.isConnected) btn.disabled = false;
       }
     };
-    $('st2-dry').addEventListener('click', () => doRestore(true));
-    $('st2-apply').addEventListener('click', () => {
-      if (!allowRedacted && pending && /redacted/i.test(pending.text || '')) {
-        if (!confirm(sw('confirmRedactedRestore', 'This backup is redacted. Restoring it will write placeholders over live credentials. Continue?'))) return;
-      }
-      doRestore(false);
+    $('st2-dry').addEventListener('click', (e) => doRestore(true, e.currentTarget));
+    $('st2-apply').addEventListener('click', async (e) => {
+      if (!pending) return;
+      const redacted = !allowRedacted && /redacted/i.test(pending.text || '');
+      const text = redacted
+        ? sw('confirmRedactedRestore', 'This backup is redacted. Restoring it will write placeholders over live credentials. Continue?')
+        : sw('confirmRestore', 'Restore this backup over the live documents? This rewrites current state.');
+      if (!(await confirmAction(sw('importConfirm', 'Restore now'), text, sw('importConfirm', 'Restore now')))) return;
+      doRestore(false, e.currentTarget);
     });
     $('st2-cancel').addEventListener('click', clearRestore);
 
     // ── stop ──
-    $('st2-quit').addEventListener('click', async () => {
-      if (!confirm(sw('confirmStop', 'Stop this gateway? The service will exit.'))) return;
+    $('st2-quit').addEventListener('click', async (e) => {
+      if (!(await confirmAction(sw('stop', 'Stop service'), sw('confirmStop', 'Stop this gateway? The service will exit.'), sw('stop', 'Stop service')))) return;
+      const btn = e.currentTarget;
+      btn.disabled = true;
       try {
         const r = await api('/v1/admin/service/stop', { method: 'POST' });
         msg('ok', sw('stopped', 'stopping…'));
         if (r && r.restart_required) $('st2-restart').hidden = false;
-      } catch (e) {
-        msg('err', String(e.message || e));
+      } catch (err) {
+        msg('err', String(err.message || err));
+        btn.disabled = false;
       }
     });
 
@@ -1670,7 +1758,6 @@ PAGES.storage = {
     await loadStatus();
   },
 };
-
 // The nav entry for this page is `{ id: 'settings-storage', p: 'backup' }` and its
 // path is /dashboard/backup, but the page object above is registered as `storage`.
 // Without this alias setPage('backup') finds no PAGES entry and returns before
