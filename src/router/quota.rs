@@ -82,6 +82,12 @@ use serde::{Deserialize, Serialize};
 
 /// File (under `$DATA_DIR`) holding the [`QuotaLimits`] document.
 pub const FILE_NAME: &str = "quota-limits.json";
+/// File holding persisted per-account usage counters (bucket rings), so
+/// budgets/pacing are not blind for the first window after a restart.
+pub const USAGE_FILE_NAME: &str = "quota-usage.json";
+const MAX_PERSISTED_ACCOUNTS: usize = 4096;
+const MAX_USAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const SAVE_THROTTLE_MS: u64 = 5_000;
 
 /// Wall clock in epoch milliseconds.
 ///
@@ -357,6 +363,9 @@ impl Permit {
         if self.counted {
             entry.in_flight = entry.in_flight.saturating_sub(1);
         }
+        drop(state);
+        self.tracker.mark_dirty();
+        self.tracker.maybe_save_usage(now_ms, false);
     }
 
     fn untracked(tracker: QuotaTracker) -> Arc<Permit> {
@@ -382,6 +391,67 @@ impl Drop for Permit {
     }
 }
 
+const LIMIT_NAMES: [&str; 12] = [
+    "rps", "tps", "rpm", "tpm", "rph", "tph", "rpd", "tpd", "rpw", "tpw", "rp_month",
+    "tp_month",
+];
+
+#[derive(Serialize, Deserialize)]
+struct PersistedUsage {
+    saved_at_ms: u64,
+    accounts: HashMap<String, PersistedAccount>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedAccount {
+    generation: u64,
+    counters: HashMap<String, PersistedCounter>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedCounter {
+    window: PersistedWindow,
+    basis_ms: u64,
+    anchor_ms: u64,
+    span: usize,
+    month_anchor_day: Option<u32>,
+    buckets: Vec<(i64, u64)>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PersistedWindow {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+}
+
+impl PersistedWindow {
+    fn of(window: Window) -> Self {
+        match window {
+            Window::Second => Self::Second,
+            Window::Minute => Self::Minute,
+            Window::Hour => Self::Hour,
+            Window::Day => Self::Day,
+            Window::Week => Self::Week,
+            Window::Month => Self::Month,
+        }
+    }
+    fn to_window(self) -> Window {
+        match self {
+            Self::Second => Window::Second,
+            Self::Minute => Window::Minute,
+            Self::Hour => Window::Hour,
+            Self::Day => Window::Day,
+            Self::Week => Window::Week,
+            Self::Month => Window::Month,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tracker
 // ---------------------------------------------------------------------------
@@ -389,6 +459,14 @@ impl Drop for Permit {
 struct TrackerInner {
     limits: RwLock<QuotaLimits>,
     state: Mutex<HashMap<String, AccountState>>,
+    persist: Mutex<PersistState>,
+}
+
+#[derive(Default)]
+struct PersistState {
+    path: Option<PathBuf>,
+    dirty: bool,
+    last_save_ms: u64,
 }
 
 /// Cloneable handle: clones share the same limits and counters, which is
@@ -405,13 +483,154 @@ impl QuotaTracker {
             inner: Arc::new(TrackerInner {
                 limits: RwLock::new(limits),
                 state: Mutex::new(HashMap::new()),
+                persist: Mutex::new(PersistState::default()),
             }),
         }
     }
 
-    /// Load limits from `$DATA_DIR/quota-limits.json` (missing = no limits).
+    /// Load limits from `$DATA_DIR/quota-limits.json` (missing = no limits)
+    /// and restore persisted usage counters from `quota-usage.json`.
     pub fn load(data_dir: &Path) -> Self {
-        Self::new(QuotaLimits::load(data_dir))
+        let tracker = Self::new(QuotaLimits::load(data_dir));
+        let path = data_dir.join(USAGE_FILE_NAME);
+        tracker.restore_usage(&path, now_ms());
+        tracker.inner.persist.lock().unwrap_or_else(|e| e.into_inner()).path = Some(path);
+        tracker
+    }
+
+    /// Restore counters written by a previous process. Expired buckets
+    /// and future-dated buckets beyond one step of clock skew are dropped;
+    /// a corrupt file is quarantined and the tracker starts empty
+    /// (fail-open: a gateway that starts beats perfect accounting).
+    fn restore_usage(&self, path: &Path, now: u64) {
+        let Ok(meta) = std::fs::metadata(path) else { return };
+        if meta.len() > MAX_USAGE_FILE_BYTES {
+            tracing::warn!(path = %path.display(), "quota usage file oversized; ignoring");
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        let persisted: PersistedUsage = match serde_json::from_str(&text) {
+            Ok(p) => p,
+            Err(error) => {
+                let quarantine = path.with_extension(format!("json.corrupt-{now}"));
+                let _ = std::fs::rename(path, &quarantine);
+                tracing::warn!(%error, quarantined = %quarantine.display(),
+                    "quota usage state corrupt; quarantined, starting empty");
+                return;
+            }
+        };
+        let mut state = self.lock_state();
+        for (key, account) in persisted.accounts.into_iter().take(MAX_PERSISTED_ACCOUNTS) {
+            let mut entry = AccountState {
+                generation: account.generation,
+                active: true,
+                ..Default::default()
+            };
+            for (name, counter) in account.counters {
+                let Some(static_name) = LIMIT_NAMES.iter().find(|n| **n == name) else {
+                    continue;
+                };
+                let shape = Shape {
+                    window: counter.window.to_window(),
+                    basis_ms: counter.basis_ms,
+                    anchor_ms: counter.anchor_ms,
+                    span: counter.span.clamp(1, 1024),
+                    month_anchor_day: counter.month_anchor_day,
+                };
+                let probe = Counter { shape, ring: Ring::with_len(shape.span) };
+                let current = probe.key(now);
+                let mut ring = Ring::with_len(shape.span);
+                for (bucket, used) in counter.buckets {
+                    // Keep only buckets still inside the measured window;
+                    // allow one future bucket for clock skew, drop rest.
+                    if used > 0 && bucket <= current + 1 && bucket > current - shape.span as i64 {
+                        ring.add(bucket, used);
+                    }
+                }
+                entry.counters.push((static_name, Counter { shape, ring }));
+            }
+            if !entry.counters.is_empty() {
+                state.insert(key, entry);
+            }
+        }
+    }
+
+    fn mark_dirty(&self) {
+        self.inner.persist.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+    }
+
+    /// Persist counters if dirty and the throttle elapsed. Called after
+    /// mutations with no state lock held; write is atomic tmp+rename.
+    fn maybe_save_usage(&self, now: u64, force: bool) {
+        let path = {
+            let mut persist = self.inner.persist.lock().unwrap_or_else(|e| e.into_inner());
+            if !persist.dirty || persist.path.is_none() {
+                return;
+            }
+            if !force && now.saturating_sub(persist.last_save_ms) < SAVE_THROTTLE_MS {
+                return;
+            }
+            persist.dirty = false;
+            persist.last_save_ms = now;
+            persist.path.clone().unwrap()
+        };
+        let persisted = {
+            let state = self.lock_state();
+            PersistedUsage {
+                saved_at_ms: now,
+                accounts: state
+                    .iter()
+                    .filter(|(_, e)| e.active && !e.counters.is_empty())
+                    .take(MAX_PERSISTED_ACCOUNTS)
+                    .map(|(key, entry)| {
+                        (
+                            key.clone(),
+                            PersistedAccount {
+                                generation: entry.generation,
+                                counters: entry
+                                    .counters
+                                    .iter()
+                                    .map(|(name, counter)| {
+                                        (
+                                            name.to_string(),
+                                            PersistedCounter {
+                                                window: PersistedWindow::of(counter.shape.window),
+                                                basis_ms: counter.shape.basis_ms,
+                                                anchor_ms: counter.shape.anchor_ms,
+                                                span: counter.shape.span,
+                                                month_anchor_day: counter.shape.month_anchor_day,
+                                                buckets: counter
+                                                    .ring
+                                                    .buckets
+                                                    .iter()
+                                                    .filter(|b| b.used > 0)
+                                                    .map(|b| (b.key, b.used))
+                                                    .collect(),
+                                            },
+                                        )
+                                    })
+                                    .collect(),
+                            },
+                        )
+                    })
+                    .collect(),
+            }
+        };
+        let Ok(text) = serde_json::to_string(&persisted) else { return };
+        let tmp = path.with_extension("json.tmp");
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        });
+        if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+            self.mark_dirty();
+        }
+    }
+
+    /// Force-persist usage counters now (shutdown / operator action).
+    pub fn flush_usage(&self) {
+        self.mark_dirty();
+        self.maybe_save_usage(now_ms(), true);
     }
 
     pub fn limits(&self) -> QuotaLimits {
@@ -459,7 +678,10 @@ impl QuotaTracker {
         for limiter in &limiters {
             entry.ensure(limiter);
         }
-        verdict_for(entry, &limiters, now_ms)
+        let verdict = verdict_for(entry, &limiters, now_ms);
+        drop(state);
+        self.maybe_save_usage(now_ms, false);
+        verdict
     }
 
     /// Charge one request and hand back an owned [`Permit`] that must be
@@ -592,6 +814,7 @@ impl QuotaTracker {
         if capped {
             entry.in_flight = entry.in_flight.saturating_add(1);
         }
+        self.mark_dirty();
         Arc::new(Permit {
             tracker: self.clone(),
             key: Some(key),
@@ -646,6 +869,9 @@ impl QuotaTracker {
             entry.generation = entry.generation.wrapping_add(1);
             entry.active = false;
         }
+        drop(state);
+        self.mark_dirty();
+        self.maybe_save_usage(now_ms(), true);
         cleared
     }
 
@@ -1908,5 +2134,50 @@ mod tests {
             Verdict::Exhausted { limit: "rpm", .. }
         ));
         drop(held);
+    }
+    #[test]
+    fn usage_counters_survive_restart_and_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut set = LimitSet::default();
+        set.rpm = Some(5);
+        set.tpm = Some(1_000);
+        set.tp_month = Some(10_000);
+        let mut limits = QuotaLimits::default();
+        limits.provider_defaults.insert(P.to_string(), set);
+        limits.save(dir.path()).unwrap();
+        let now = now_ms();
+        {
+            let tracker = QuotaTracker::load(dir.path());
+            for _ in 0..5 {
+                let permit = tracker.acquire(P, "acct", now);
+                permit.release_at(now, 60, 40);
+            }
+            tracker.flush_usage();
+        }
+        // Restart: same window, budget still spent.
+        let tracker = QuotaTracker::load(dir.path());
+        assert!(matches!(
+            tracker.check(P, "acct", now),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(500));
+        assert_eq!(tracker.used(P, "acct", "tp_month", now), Some(500));
+        // Two minutes later the minute windows have drained; month has not.
+        assert_eq!(tracker.used(P, "acct", "rpm", now + 121_000), Some(0));
+        assert_eq!(tracker.used(P, "acct", "tp_month", now + 121_000), Some(500));
+    }
+
+    #[test]
+    fn corrupt_usage_file_is_quarantined_and_fails_open() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(USAGE_FILE_NAME), "{nope").unwrap();
+        let tracker = QuotaTracker::load(dir.path());
+        assert_eq!(tracker.check(P, "acct", now_ms()), Verdict::Allowed);
+        assert!(!dir.path().join(USAGE_FILE_NAME).exists());
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
+        assert!(quarantined);
     }
 }
