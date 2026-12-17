@@ -656,7 +656,7 @@
         <div class="ui-help">One per line. Credentials can sit in the URL (user:pass@host) and are split off server-side.</div></div>
       <div class="ui-field"><label for="px-b-kind">Kind</label>
         <select class="ui-select" id="px-b-kind">
-          <option value="auto">Detect per line</option>
+          <option value="auto">Auto — detect from each URL (socks… → SOCKS5, http://host:port → HTTP, https://… → relay)</option>
           ${KINDS.map(([id, label]) => `<option value="${esc(id)}">${esc(label)}</option>`).join('')}
         </select></div>
       <div class="ui-field"><label for="px-b-prefix">Name prefix</label>

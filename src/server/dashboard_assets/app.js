@@ -1357,26 +1357,6 @@ PAGES.compression = {
         Stacked execution is not live yet: today only the <b>main</b> engine runs per request.</p>
       <div id="c-engines"></div>
     </section>
-    <section class="section-card cp-card" id="c-lrc" aria-labelledby="cp-lrc-h">
-      <h3 id="cp-lrc-h">LRC <span class="muted small">${esc(T('compression.lrcSubtitle') || 'Layered Reversible Compression')}</span></h3>
-      <p class="muted small cp-note">${esc(T('compression.lrcHint') || 'Bucket-aware, fail-open pipeline: protect → lossless → lossy-reversible → gate → ledger. Targets historical reasoning, tool-call arguments, tool results and tools schema — the payload the text-level engines never touch.')}</p>
-      <div class="engine-row">
-        <div class="engine-main">
-          <h4 class="engine-title">LRC <span class="muted small">${esc(T('compression.lrcEngine') || 'engine')}</span></h4>
-          <div class="muted small">${esc(T('compression.lrcEngineDesc') || 'Reversible compression with 100% protected-fragment fidelity')}</div>
-        </div>
-        <div class="engine-controls">
-          <label class="cp-field-label" for="cp-lrc-profile">${esc(T('compression.lrcFieldProfile') || 'profile')}
-            <select id="cp-lrc-profile" data-lrc="lrc_profile">
-              ${['conservative', 'balanced', 'aggressive', 'extreme'].map((x) => `<option value="${x}">${esc(T('compression.lrcProfile_' + x) || x)}</option>`).join('')}
-            </select></label>
-          <label class="switch cp-switch"><input type="checkbox" id="c-lrc-on"> <span>${esc(cw('useLrc', 'Use LRC'))}</span></label>
-        </div>
-      </div>
-      <div class="metric-grid cp-grid" id="c-lrc-values"></div>
-      <div class="cp-actions"><button type="button" class="ui-btn ghost" id="c-lrc-save">${esc(cw('saveLrc', 'Save LRC settings'))}</button>
-        <span id="c-lrc-msg" class="small" role="status" aria-live="polite"></span></div>
-    </section>
     <section class="section-card cp-card" id="cp-preview-card" aria-labelledby="cp-preview-h">
       <h3 id="cp-preview-h">Preview size</h3>
       <p class="muted small cp-note">Paste a prompt to estimate its size and see which mode would run.
@@ -1574,28 +1554,29 @@ PAGES.compression = {
         ['Caveman', 'standard', 'Rule-based prose compression; respects preserve-system and min length.',
           `<div class="cp-field"><label for="cp-caveman">Caveman intensity</label>
              <select id="cp-caveman">${['lite','full','ultra'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select>
-             <span class="muted small">Higher strips more filler words. Default: lite.</span></div>`],
+             <span class="muted small">Higher removes more filler words from prose. Saves more, but wording changes more. Default: lite.</span></div>`],
         ['RTK', 'rtk', 'Command-output filtering: caps lines per tool result, drops noise lines.',
           `<div class="cp-field"><label for="cp-rtk-lines">RTK max lines per tool result</label>
              <input type="number" id="cp-rtk-lines" min="1" inputmode="numeric">
-             <span class="muted small">Default: 120. Tool-heavy preset uses 80.</span></div>`],
+             <span class="muted small">Long command output is cut to this many lines. Lower saves more but can hide the line you needed. Default: 120.</span></div>`],
         ['Aggressive', 'aggressive', 'Summary + aging of old turns once messages pass its size threshold.',
           '<span class="muted small">Its thresholds cannot be edited from the dashboard yet — flagged for eris.</span>'],
         ['Ultra', 'ultra', 'Scores content and prunes below the keep-rate / min-score you set.',
           `<div class="cp-field"><label for="cp-ultra-rate">Ultra keep-rate (0–1)</label>
              <input type="number" id="cp-ultra-rate" min="0" max="1" step="0.05" inputmode="decimal">
-             <span class="muted small">Fraction of scored content Ultra keeps. Default: 0.5.</span></div>
+             <span class="muted small">Share of older content Ultra keeps; the rest is dropped. Lower saves more, risks losing context. Default: 0.5.</span></div>
            <div class="cp-field"><label for="cp-ultra-score">Ultra min score (0–1)</label>
              <input type="number" id="cp-ultra-score" min="0" max="1" step="0.05" inputmode="decimal">
-             <span class="muted small">Default: 0.3.</span></div>`],
-        ['LRC', 'lrc', 'Bucket-aware reversible pipeline (protect → lossless → lossy-reversible → gate).',
-          `<div class="cp-field"><label for="cp-lrc-profile-engine">LRC profile</label>
-             <select id="cp-lrc-profile-engine">${['conservative','balanced','aggressive','extreme'].map((x) => `<option value="${x}">${x}</option>`).join('')}</select>
-             <span class="muted small">Default: balanced. Full LRC tuning is in the LRC card below.</span></div>`],
+             <span class="muted small">Content scoring below this is dropped first. Higher drops more. Default: 0.3.</span></div>`],
+        ['LRC', 'lrc', 'Shrinks old conversation history and tool results in a way that can be undone. Best for long coding sessions.',
+          `<div class="cp-field"><label for="cp-lrc-profile">How hard LRC works</label>
+             <select id="cp-lrc-profile" data-lrc="lrc_profile">${['conservative','balanced','aggressive','extreme'].map((x) => `<option value="${x}">${x}</option>`).join('')}</select>
+             <span class="muted small">Sets the starting point for every setting below. Balanced suits most people; extreme saves the most but removes the most detail.</span></div>
+           <div class="metric-grid cp-grid" id="c-lrc-values"></div>`],
       ];
       const renderEngines = () => {
         const keep = {};
-        ['cp-caveman','cp-rtk-lines','cp-ultra-rate','cp-ultra-score','cp-lrc-profile-engine'].forEach((id) => {
+        ['cp-caveman','cp-rtk-lines','cp-ultra-rate','cp-ultra-score','cp-lrc-profile'].forEach((id) => {
           const el = $(id); if (el) keep[id] = el.value;
         });
         $('c-engines').innerHTML = ENGINES.map(([label, mode, desc, config]) => {
@@ -1621,7 +1602,7 @@ PAGES.compression = {
         // restore config values after re-render
         const vals = { 'cp-caveman': c.caveman_intensity || 'lite', 'cp-rtk-lines': c.rtk_max_lines ?? 120,
           'cp-ultra-rate': c.ultra_compression_rate ?? 0.5, 'cp-ultra-score': c.ultra_min_score ?? 0.3,
-          'cp-lrc-profile-engine': c.lrc_profile || 'balanced' };
+          'cp-lrc-profile': c.lrc_profile || 'balanced' };
         // keep unsaved edits: only fill when empty-ish first render handled by tune init below
         for (const [id, v] of Object.entries(vals)) { const el = $(id); if (el) el.value = keep[id] !== undefined ? keep[id] : v; }
         $('c-engines').querySelectorAll('[data-engine]').forEach((box) => box.addEventListener('change', () => {
@@ -1636,20 +1617,18 @@ PAGES.compression = {
             if (activeMode === mode) activeMode = [...engineSet][0] || 'off';
             if (!engineSet.size) $('c-enabled').checked = false;
           }
-          renderEngines(); refreshPresetState();
+          renderEngines(); renderLrcFields(); refreshPresetState();
         }));
         $('c-engines').querySelectorAll('[data-primary]').forEach((b) => b.addEventListener('click', () => {
           activeMode = b.dataset.primary;
           notify(`${activeMode} is now the main engine — the one that runs. Save to persist`);
           renderEngines(); refreshPresetState();
         }));
-        const lrcEngineSel = $('cp-lrc-profile-engine');
-        if (lrcEngineSel) lrcEngineSel.addEventListener('change', () => {
-          const sel = $('cp-lrc-profile'); if (sel) sel.value = lrcEngineSel.value;
-        });
+        const lrcEngineSel = $('cp-lrc-profile');
+        if (lrcEngineSel) lrcEngineSel.addEventListener('change', () => { renderLrcFields(); });
       };
-      renderEngines();
-      // Tune fields (all backend-honoured)
+      renderEngines(); renderLrcFields();
+      // Advanced fields (all backend-honoured)
       $('cp-auto-tokens').value = c.auto_trigger_tokens ?? 0;
       $('cp-auto-mode').value = c.auto_trigger_mode || 'lite';
       if ($('cp-caveman')) $('cp-caveman').value = c.caveman_intensity || 'lite';
@@ -1681,34 +1660,72 @@ PAGES.compression = {
         'aggressive: max tokens per message': c.aggressive_max_tokens_per_message,
         'aggressive: minimum savings to bother': c.aggressive_min_savings,
       }).map(([k, v]) => `<div><dt class="muted small">${esc(k)}</dt><dd><b>${esc(v === undefined || v === null || v === '' ? '—' : String(v))}</b></dd></div>`).join('');
-      // ---- LRC block -------------------------------------------------------
-      const lrcProfile = (c.lrc_profile || 'balanced');
-      const lrcSel = $('cp-lrc-profile');
-      if (lrcSel) lrcSel.value = lrcProfile;
-      const lrcEngineSel2 = $('cp-lrc-profile-engine'); if (lrcEngineSel2) lrcEngineSel2.value = lrcProfile;
-      $('c-lrc-on').checked = active && (c.default_mode === 'lrc' || c.lrc_profile !== undefined);
-      const LRC_FIELDS = [
-        ['lrc_schema', c.lrc_schema || 'preset', ['preset', 'off', 'spec', 'stub', 'prune'], 'lrcFieldSchema'],
-        ['lrc_reasoning', c.lrc_reasoning || 'preset', ['preset', 'off', 'auto', 'on'], 'lrcFieldReasoning'],
-        ['lrc_filter', c.lrc_filter || 'preset', ['preset', 'off', 'light', 'full'], 'lrcFieldFilter'],
-      ];
-      const LRC_NUM = [
-        ['lrc_recent_turns', c.lrc_recent_turns, 0, 50, 'lrcFieldRecentTurns'],
-        ['lrc_args_min_tokens', c.lrc_args_min_tokens, 0, 4096, 'lrcFieldArgsMinTokens'],
-        ['lrc_text_min_tokens', c.lrc_text_min_tokens, 0, 8192, 'lrcFieldTextMinTokens'],
-        ['lrc_head_lines', c.lrc_head_lines, 0, 500, 'lrcFieldHeadLines'],
-        ['lrc_tail_lines', c.lrc_tail_lines, 0, 500, 'lrcFieldTailLines'],
-        ['lrc_dump_max_files', c.lrc_dump_max_files, 0, 100000, 'lrcFieldDumpMaxFiles'],
-      ];
-      $('c-lrc-values').innerHTML = [
-        ...LRC_FIELDS.map(([k, v, opts, lk]) => `<div class="cp-field"><label for="cp-${esc(k)}">${esc(T('compression.' + lk) || k)}</label><select id="cp-${esc(k)}" data-lrc="${esc(k)}">${opts.map((o) => `<option value="${esc(o)}" ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></div>`),
-        ...LRC_NUM.map(([k, v, lo, hi, lk]) => `<div class="cp-field"><label for="cp-${esc(k)}">${esc(T('compression.' + lk) || k)}</label><input type="number" id="cp-${esc(k)}" data-lrc="${esc(k)}" min="${lo}" max="${hi}" inputmode="numeric" value="${v === undefined || v === null ? '' : esc(String(v))}"></div>`),
-        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_retire_args" ${c.lrc_retire_args ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldRetireArgs') || 'lrc_retire_args')}</span></label></div>`,
-        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_dedupe_results" ${c.lrc_dedupe_results ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldDedupeResults') || 'lrc_dedupe_results')}</span></label></div>`,
-        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_trim_assistant_text" ${c.lrc_trim_assistant_text ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldTrimAssistantText') || 'lrc_trim_assistant_text')}</span></label></div>`,
-        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_dump" ${c.lrc_dump ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldDump') || 'lrc_dump')}</span></label></div>`,
-        `<div class="cp-field"><label for="cp-lrc_dump_dir">${esc(T('compression.lrcFieldDumpDir') || 'lrc_dump_dir')}</label><input type="text" id="cp-lrc_dump_dir" data-lrc="lrc_dump_dir" value="${esc(c.lrc_dump_dir || '')}"></div>`,
-      ].join('');
+      // ---- LRC fields (inside the LRC engine dropdown) -------------------
+      // What each profile actually sets (src/compression/lrc/mod.rs preset()).
+      function renderLrcFields() {
+        const LRC_PRESET = {
+          conservative: { lrc_schema: 'spec', lrc_reasoning: 'off', lrc_filter: 'light' },
+          balanced: { lrc_schema: 'spec', lrc_reasoning: 'auto', lrc_filter: 'full' },
+          aggressive: { lrc_schema: 'stub', lrc_reasoning: 'auto', lrc_filter: 'full' },
+          extreme: { lrc_schema: 'prune', lrc_reasoning: 'on', lrc_filter: 'full' },
+        };
+        const LRC_OPT_LABEL = {
+          off: 'Off — leave it alone',
+          spec: 'Spec — shorten tool descriptions, keep every tool',
+          stub: 'Stub — replace tool descriptions with short placeholders',
+          prune: 'Prune — drop descriptions of tools not used yet',
+          auto: 'Auto — trim old reasoning unless signed reasoning is present',
+          on: 'On — always trim old reasoning',
+          light: 'Light — trim only the longest tool output',
+          full: 'Full — trim tool output to the useful lines',
+        };
+        const host = $('c-lrc-values'); if (!host) return;
+        const keep = {};
+        host.querySelectorAll('[data-lrc],[data-lrc-bool]').forEach((el) => {
+          keep[el.dataset.lrc || el.dataset.lrcBool] = el.type === 'checkbox' ? el.checked : el.value;
+        });
+        const profile = ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced';
+        const val = (k, fb) => keep[k] !== undefined ? keep[k] : (c[k] ?? fb);
+        const sel = (k, label, opts, brief) => {
+          const v = val(k, 'preset');
+          const resolved = LRC_PRESET[profile][k];
+          return `<div class="cp-field"><label for="cp-${k}">${label}</label>
+            <select id="cp-${k}" data-lrc="${k}">${opts.map((o) => `<option value="${o}" ${o === v ? 'selected' : ''}>${o === 'preset' ? esc(LRC_OPT_LABEL[resolved]) + ' (from ' + esc(profile) + ')' : esc(LRC_OPT_LABEL[o] || o)}</option>`).join('')}</select>
+            <span class="muted small">${brief}</span></div>`;
+        };
+        const numF = (k, label, lo, hi, brief) => `<div class="cp-field"><label for="cp-${k}">${label}</label>
+          <input type="number" id="cp-${k}" data-lrc="${k}" min="${lo}" max="${hi}" inputmode="numeric" value="${esc(String(val(k, '')))}">
+          <span class="muted small">${brief}</span></div>`;
+        const boolF = (k, label, brief) => `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="${k}" ${val(k, false) ? 'checked' : ''}> <span>${label}</span></label>
+          <span class="muted small">${brief}</span></div>`;
+        host.innerHTML = [
+          sel('lrc_schema', 'Tool descriptions', ['preset', 'off', 'spec', 'stub', 'prune'],
+            'Tool descriptions repeat on every request. Shortening them saves a lot; pruning risks the model forgetting a tool exists.'),
+          sel('lrc_reasoning', 'Old reasoning', ['preset', 'off', 'auto', 'on'],
+            'Thinking from earlier turns. Trimming saves tokens; signed reasoning must stay untouched or some providers reject the request — Auto handles that.'),
+          sel('lrc_filter', 'Old tool output', ['preset', 'off', 'light', 'full'],
+            'Results from earlier tool calls. Trimming saves tokens but can remove a detail the model later needs.'),
+          numF('lrc_recent_turns', 'Keep last turns untouched', 0, 50,
+            'The newest assistant turns are never compressed. Higher is safer, saves less.'),
+          numF('lrc_args_min_tokens', 'Only shrink tool calls over (tokens)', 0, 4096,
+            'Small tool-call arguments are left alone; only bigger ones are shortened.'),
+          numF('lrc_text_min_tokens', 'Only shrink messages over (tokens)', 0, 8192,
+            'Short older messages are left alone; only longer ones are trimmed.'),
+          numF('lrc_head_lines', 'Keep first lines of tool output', 0, 500,
+            'When old tool output is trimmed, this many opening lines survive.'),
+          numF('lrc_tail_lines', 'Keep last lines of tool output', 0, 500,
+            'When old tool output is trimmed, this many closing lines survive — errors usually live here.'),
+          boolF('lrc_retire_args', 'Shorten old tool-call arguments',
+            'Replaces bulky arguments of finished tool calls with a short note. Saves tokens; the model cannot re-read the original.'),
+          boolF('lrc_dedupe_results', 'Remove duplicate tool results',
+            'If the same result appears twice, keep one copy. Safe saving.'),
+          boolF('lrc_trim_assistant_text', 'Trim old assistant messages',
+            'Shortens what the assistant said earlier. Saves more; can lose nuance.'),
+          boolF('lrc_dump', 'Save removed content to disk',
+            'Keeps a local copy of everything removed, so it can be inspected or restored. Uses disk space.'),
+        ].join('');
+      }
+      renderLrcFields();
     };
 
     const load = async () => {
@@ -1773,6 +1790,14 @@ PAGES.compression = {
         rtk_max_lines: num('cp-rtk-lines') ?? c.rtk_max_lines,
         preserve_system_prompt: $('cp-preserve').checked,
       };
+      document.querySelectorAll('[data-lrc]').forEach((el) => {
+        const k = el.dataset.lrc;
+        if (k === 'lrc_profile') return;
+        if (/^lrc_(schema|reasoning|filter)$/.test(k)) { if (el.value !== 'preset') body[k] = el.value; return; }
+        if (el.type === 'number') { if (el.value !== '') body[k] = Number(el.value); return; }
+        if (el.value) body[k] = el.value;
+      });
+      document.querySelectorAll('[data-lrc-bool]').forEach((el) => { body[el.dataset.lrcBool] = el.checked; });
       try {
         await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         c.enabled = body.enabled;
@@ -1782,43 +1807,6 @@ PAGES.compression = {
         if (prim) prim.announce(cw('saved', 'saved'));
       } catch (e) {
         $('c-msg').innerHTML = `<span class="s-err">${esc(cw('saveFailed', 'save failed'))}</span>`;
-        notify(cw('saveFailed', 'save failed'), false);
-      }
-    });
-    $('c-lrc-save').addEventListener('click', async () => {
-      if (!c) return;
-      const lrcSel = $('cp-lrc-profile');
-      const body = { lrc_profile: lrcSel ? lrcSel.value : (c.lrc_profile || 'balanced') };
-      $('c-lrc').querySelectorAll('[data-lrc]').forEach((el) => {
-        if (el === lrcSel) return;
-        const k = el.dataset.lrc;
-        if (typeof el.value === 'string' && /^lrc_(schema|reasoning|filter)$/.test(k)) {
-          if (el.value !== 'preset') body[k] = el.value;
-          return;
-        }
-        if (el.type === 'number') { if (el.value !== '') body[k] = Number(el.value); return; }
-        if (k === 'lrc_dump_dir') { if (el.value) body[k] = el.value; return; }
-        body[k] = el.value;
-      });
-      $('c-lrc').querySelectorAll('[data-lrc-bool]').forEach((el) => { body[el.dataset.lrcBool] = el.checked; });
-      // The switch next to the profile selector drives the global compression
-      // switch plus the default mode, so the whole page stays consistent.
-      if ($('c-lrc-on').checked) {
-        body.enabled = true;
-        body.default_mode = 'lrc';
-      } else if (c.default_mode === 'lrc') {
-        body.default_mode = 'off';
-      }
-      try {
-        const r = await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-        const where = (r && r.persisted_path) || c.persisted_path || 'omniroute.toml';
-        if (body.enabled !== undefined) { c.enabled = body.enabled; $('c-enabled').checked = body.enabled; }
-        if (body.default_mode) c.default_mode = body.default_mode;
-        summary();
-        $('c-lrc-msg').innerHTML = `<span class="s-ok">${esc(cw('saved', 'saved'))}</span> <span class="muted small">${esc(cw('persistedTo', 'persisted to'))} <code>${esc(where)}</code></span>`;
-        if (prim) prim.announce(cw('saved', 'saved'));
-      } catch (e) {
-        $('c-lrc-msg').innerHTML = `<span class="s-err">${esc(cw('saveFailed', 'save failed'))}</span>`;
         notify(cw('saveFailed', 'save failed'), false);
       }
     });
