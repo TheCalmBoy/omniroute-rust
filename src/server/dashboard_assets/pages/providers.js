@@ -6,7 +6,7 @@
 (function () {
   'use strict';
   const CSS = `
-.pv2-page{padding:0 0 var(--sp-6)} .pv2-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
+.pv2-page{padding:0 0 var(--sp-6);max-width:none;width:100%} .pv2-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
 .pv2-search{flex:1 1 220px;max-width:360px;min-width:0} .pv2-popwrap{position:relative}
 .pv2-pop{position:absolute;top:calc(100% + 6px);left:0;z-index:40;width:300px;max-width:calc(100vw - 40px);padding:var(--sp-3);display:grid;gap:var(--sp-3);background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--r-2);box-shadow:0 12px 32px rgba(0,0,0,.35)}
 .pv2-legend{display:flex;flex-wrap:wrap;gap:6px;margin:var(--sp-3) 0}
@@ -14,7 +14,7 @@
 .pv2-leg b{color:var(--color-text-main);margin-right:5px} .pv2-leg.bad b{color:var(--ui-err)}
 .pv2-sec{margin-top:var(--sp-5)} .pv2-sechead{display:flex;align-items:baseline;gap:var(--sp-2);flex-wrap:wrap}
 .pv2-sechead h2{margin:0;font-size:var(--fs-5)}
-.pv2-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:var(--sp-3);margin-top:var(--sp-3)}
+.pv2-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:var(--sp-3);margin-top:var(--sp-3)}
 .pv2-tile{text-align:left;background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-4);display:grid;gap:var(--sp-3);cursor:pointer;color:inherit;font:inherit;width:100%}
 .pv2-tile:hover{border-color:var(--color-primary)} .pv2-tile:focus-visible{outline:2px solid var(--color-primary);outline-offset:2px}
 .pv2-tile-top{display:flex;gap:var(--sp-2);align-items:flex-start}

@@ -1324,12 +1324,9 @@ PAGES.compression = {
       <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
     </div>
     <p class="muted small cp-intro">Shrink prompts before they reach the provider to cut token usage.
-      A preset is a set of engines toggled on or off, each with its own config.
-      <b>Honest limit:</b> the gateway currently runs exactly <b>one mode</b> per request, so an active
-      preset applies its <b>primary engine</b> plus knobs today; other toggled engines are recorded in
-      the preset but do not stack until stacked multi-engine execution lands (flagged for eris).
-      Precedence: master switch off &gt; per-request <code>x-omniroute-compression</code> header &gt;
-      auto-trigger for large prompts &gt; the active mode below. Savings show up in Usage → Compression &amp; cache.</p>
+      Pick a preset below; each preset is a set of engines you can toggle, and turning one on
+      shows its settings. <b>One limit today:</b> only the preset's main engine actually runs —
+      running several engines together is flagged for eris. Savings show up in Usage → Compression &amp; cache.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1338,11 +1335,11 @@ PAGES.compression = {
     <div id="cp-state">${prim ? prim.stateLoading('Loading compression settings') : ''}</div>
     <div id="cp-content" hidden>
     <section class="section-card cp-card" id="cp-pipeline-card" aria-labelledby="cp-pipeline-h">
-      <h3 id="cp-pipeline-h">Active mode — pick a preset</h3>
-      <p class="muted small cp-note">Clicking a preset chooses it. The active mode applies to every request
-        unless the per-request header or the auto-trigger overrides it.
-        “Risk” is how much meaning the mode can remove; when in doubt start with Lite or LRC balanced.</p>
-      <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Active compression mode preset"></div>
+      <h3 id="cp-pipeline-h">Compression preset</h3>
+      <p class="muted small cp-note"><b>Click a preset to use it, then press Save.</b> The highlighted preset is the one
+        that will run on your requests. “Risk” is how much meaning compression can remove;
+        when in doubt start with Safe or Balanced.</p>
+      <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Compression preset"></div>
       <div class="cp-custom-preset">
         <label for="cp-custom-name">Save current settings as a preset</label>
         <input type="text" id="cp-custom-name" maxlength="60" placeholder="My preset" autocomplete="off">
@@ -1357,7 +1354,7 @@ PAGES.compression = {
       <p class="muted small cp-note">Toggle engines on or off; activating one drops down its config with
         good defaults you can change. Only the engines below exist in this gateway — session-dedup, CCR,
         headroom, LLMLingua and OmniGlyph are not implemented here (flagged for eris).
-        Stacked execution is not live yet: today only the <b>primary</b> engine runs per request.</p>
+        Stacked execution is not live yet: today only the <b>main</b> engine runs per request.</p>
       <div id="c-engines"></div>
     </section>
     <section class="section-card cp-card" id="c-lrc" aria-labelledby="cp-lrc-h">
@@ -1390,22 +1387,25 @@ PAGES.compression = {
       <p class="muted small" id="cp-preview-out" role="status">—</p>
     </section>
     <section class="section-card cp-card" id="cp-runtime-card" aria-labelledby="cp-runtime-h">
-      <h3 id="cp-runtime-h">Tune</h3>
-      <p class="muted small cp-note">Global fields honoured by the gateway and saved with the Save button above. Per-engine config lives under each engine toggle.
-        Aggressive-mode thresholds and per-model exclusions have no API yet (flagged for eris), so they are not faked here.</p>
+      <details>
+      <summary><h3 id="cp-runtime-h" style="display:inline">Advanced</h3></summary>
+      <p class="muted small cp-note">Optional settings that apply whichever preset you picked. Saved with the Save button above.
+        Each engine's own settings live under its toggle above.</p>
       <div class="metric-grid cp-grid">
-        <div class="cp-field"><label for="cp-auto-tokens">Auto-trigger at (tokens, 0 = off)</label>
+        <div class="cp-field"><label for="cp-auto-tokens">Use stronger compression for prompts over (tokens, 0 = never)</label>
           <input type="number" id="cp-auto-tokens" min="0" step="1000" inputmode="numeric">
-          <span class="muted small">Prompts estimated at/above this use the auto-trigger mode instead of the active mode.</span></div>
-        <div class="cp-field"><label for="cp-auto-mode">Auto-trigger mode</label>
+          <span class="muted small">Very large prompts switch to the engine on the right instead of your preset.</span></div>
+        <div class="cp-field"><label for="cp-auto-mode">Engine for very large prompts</label>
           <select id="cp-auto-mode">${['lite','standard','rtk','aggressive','ultra','lrc'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select></div>
-        <div class="cp-field"><label for="cp-minlen">Min message length (chars)</label>
+        <div class="cp-field"><label for="cp-minlen">Leave messages shorter than (characters)</label>
           <input type="number" id="cp-minlen" min="0" inputmode="numeric">
           <span class="muted small">Shorter messages are left alone.</span></div>
-        <div class="cp-field"><label class="switch cp-switch"><input type="checkbox" id="cp-preserve"> <span>Preserve system prompt</span></label>
+        <div class="cp-field"><label class="switch cp-switch"><input type="checkbox" id="cp-preserve"> <span>Never compress the system prompt</span></label>
           <span class="muted small">Never compress system-role messages.</span></div>
       </div>
-      <dl class="metric-grid cp-grid" id="c-values" style="margin-top:12px"></dl>
+      <details style="margin-top:12px"><summary class="muted small">Gateway-only values (not editable here)</summary>
+      <dl class="metric-grid cp-grid" id="c-values" style="margin-top:12px"></dl></details>
+      </details>
     </section>
     </div>
     </div>`;
@@ -1439,8 +1439,7 @@ PAGES.compression = {
       ['max', 'Max', 'high', 'Ultra pruning to a 35% keep-rate.',
         'Biggest token cut', 'Fidelity risk — review outputs', { enabled: true, mode: 'ultra', engines: ['ultra'], ultraRate: 0.35 }],
     ];
-    // Active mode is chosen by clicking a preset (or Set as active mode on
-    // an engine) — no separate Default mode select. Held in closure state,
+    // Preset is chosen by clicking its card — no separate Default mode select. Held in closure state,
     // persisted as default_mode on Save.
     let activeMode = null;
     let engineSet = null;
@@ -1568,10 +1567,10 @@ PAGES.compression = {
           render();
         });
       }
-      $('c-autobudget').innerHTML = `<b>Auto-trigger</b>: ${Number(c.auto_trigger_tokens) > 0 ? `${esc(String(c.auto_trigger_tokens))} tokens → <code>${esc(c.auto_trigger_mode || '—')}</code>` : 'off'} · per-request override header <code>${esc(c.per_request_header || 'x-omniroute-compression')}</code>`;
+      $('c-autobudget').innerHTML = `<b>Very large prompts</b>: ${Number(c.auto_trigger_tokens) > 0 ? `over ${esc(String(c.auto_trigger_tokens))} tokens switch to <code>${esc(c.auto_trigger_mode || '—')}</code> (change under Advanced)` : 'no special handling (set under Advanced)'}`;
       const ENGINES = [
         ['Lite', 'lite', 'Whitespace/formatting cleanup; tool results trimmed. Lossless-ish.',
-          '<span class="muted small">Uses the global min message length and preserve-system settings in Tune below.</span>'],
+          '<span class="muted small">Uses the message-length and system-prompt settings under Advanced below.</span>'],
         ['Caveman', 'standard', 'Rule-based prose compression; respects preserve-system and min length.',
           `<div class="cp-field"><label for="cp-caveman">Caveman intensity</label>
              <select id="cp-caveman">${['lite','full','ultra'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select>
@@ -1581,7 +1580,7 @@ PAGES.compression = {
              <input type="number" id="cp-rtk-lines" min="1" inputmode="numeric">
              <span class="muted small">Default: 120. Tool-heavy preset uses 80.</span></div>`],
         ['Aggressive', 'aggressive', 'Summary + aging of old turns once messages pass its size threshold.',
-          '<span class="muted small">Thresholds are read-only in the gateway today (shown in Tune) — no editable config yet, flagged for eris.</span>'],
+          '<span class="muted small">Its thresholds cannot be edited from the dashboard yet — flagged for eris.</span>'],
         ['Ultra', 'ultra', 'Scores content and prunes below the keep-rate / min-score you set.',
           `<div class="cp-field"><label for="cp-ultra-rate">Ultra keep-rate (0–1)</label>
              <input type="number" id="cp-ultra-rate" min="0" max="1" step="0.05" inputmode="decimal">
@@ -1607,7 +1606,7 @@ PAGES.compression = {
           <div class="engine-row" id="cp-engine-${esc(mode)}">
             <div class="engine-main">
               <h4 class="engine-title">${esc(label)} <span class="muted small">mode: ${esc(mode)}</span>
-                ${primary ? '<span class="tag">primary — runs today</span>' : on ? '<span class="tag">in preset · stacking not live yet</span>' : ''}</h4>
+                ${primary ? '<span class="tag">main engine — this one runs</span>' : on ? '<span class="tag">in preset · not running yet</span>' : ''}</h4>
               <div class="muted small">${esc(desc)}</div>
               ${expanded ? `<div class="cp-engine-config">${config}</div>` : ''}
             </div>
@@ -1615,10 +1614,7 @@ PAGES.compression = {
               <label class="switch cp-switch"><input type="checkbox" data-engine="${esc(mode)}" ${on ? 'checked' : ''}
                 aria-label="Toggle ${esc(label)} engine in this preset"> <span>${on ? 'On' : 'Off'}</span></label>
               ${on && !primary ? `<button type="button" class="cp-detail" data-primary="${esc(mode)}"
-                aria-label="Make ${esc(label)} the primary engine">Make primary</button>` : ''}
-              ${c.default_mode === mode && active ? '<span class="tag">currently active</span>'
-                : `<button type="button" class="cp-detail" data-usemode="${esc(mode)}"
-                    aria-label="Set ${esc(label)} as active mode">Set as active mode</button>`}
+                aria-label="Make ${esc(label)} the main engine">Make main engine</button>` : ''}
             </div>
           </div>`;
         }).join('');
@@ -1634,7 +1630,7 @@ PAGES.compression = {
             engineSet.add(mode); expandedEngines.add(mode);
             $('c-enabled').checked = true;
             if (!activeMode || !engineSet.has(activeMode)) activeMode = mode;
-            notify(`${mode} engine on — config below, defaults applied. Only the primary engine runs today; stacking is flagged for eris.`);
+            notify(`${mode} engine on — config below, defaults applied. Only the main engine runs today; running several together is flagged for eris.`);
           } else {
             engineSet.delete(mode); expandedEngines.delete(mode);
             if (activeMode === mode) activeMode = [...engineSet][0] || 'off';
@@ -1644,14 +1640,7 @@ PAGES.compression = {
         }));
         $('c-engines').querySelectorAll('[data-primary]').forEach((b) => b.addEventListener('click', () => {
           activeMode = b.dataset.primary;
-          notify(`${activeMode} is now the primary engine — the one that runs today. Save to persist`);
-          renderEngines(); refreshPresetState();
-        }));
-        $('c-engines').querySelectorAll('[data-usemode]').forEach((b) => b.addEventListener('click', () => {
-          activeMode = b.dataset.usemode;
-          engineSet.add(activeMode); expandedEngines.add(activeMode);
-          $('c-enabled').checked = true;
-          notify(`Active mode set to ${b.dataset.usemode} — it applies to every request unless the header or auto-trigger overrides it. Save to persist`);
+          notify(`${activeMode} is now the main engine — the one that runs. Save to persist`);
           renderEngines(); refreshPresetState();
         }));
         const lrcEngineSel = $('cp-lrc-profile-engine');
@@ -1687,11 +1676,10 @@ PAGES.compression = {
         });
       }
       $('c-values').innerHTML = Object.entries({
-        'compress roles': arr(c.compress_roles).join(', ') || '—',
+        'message types compressed': arr(c.compress_roles).join(', ') || '—',
         'skip rules': arr(c.skip_rules).join(', ') || 'none',
-        'aggressive max tokens/message (read-only)': c.aggressive_max_tokens_per_message,
-        'aggressive min savings (read-only)': c.aggressive_min_savings,
-        'persisted to': c.persisted_path || 'omniroute.toml',
+        'aggressive: max tokens per message': c.aggressive_max_tokens_per_message,
+        'aggressive: minimum savings to bother': c.aggressive_min_savings,
       }).map(([k, v]) => `<div><dt class="muted small">${esc(k)}</dt><dd><b>${esc(v === undefined || v === null || v === '' ? '—' : String(v))}</b></dd></div>`).join('');
       // ---- LRC block -------------------------------------------------------
       const lrcProfile = (c.lrc_profile || 'balanced');
