@@ -2522,8 +2522,13 @@ pub fn static_registry() -> Vec<RegistryEntry> {
     v
 }
 
-/// alias → canonical id table (parity: `PROVIDER_ID_TO_ALIAS`).
-pub fn provider_aliases() -> HashMap<&'static str, &'static str> {
+/// alias → canonical id table (parity: `PROVIDER_ID_TO_ALIAS`). Built once:
+/// resolution is on the per-request path and rebuilding ~100 inserts per
+/// lookup cost microseconds a request for a table that never changes.
+pub fn provider_aliases() -> &'static HashMap<&'static str, &'static str> {
+    static ALIASES: std::sync::OnceLock<HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    ALIASES.get_or_init(|| {
     let mut m = HashMap::new();
     m.insert("codex", "codex");
     m.insert("cx", "codex");
@@ -2622,6 +2627,7 @@ pub fn provider_aliases() -> HashMap<&'static str, &'static str> {
     m.insert("vecp", "volcengine-coding-plan");
     m.insert("zm", "zenmux");
     m
+    })
 }
 
 /// Resolve a provider token (id or alias) to canonical id.

@@ -251,14 +251,14 @@ fn has_unescaped_unicode_property(pattern: &str) -> bool {
 /// properties gets `properties: {}` and `additionalProperties: true`, and an
 /// object schema with an empty `properties` map gets `additionalProperties:
 /// true`. An explicit `additionalProperties` is never overridden.
-fn keep_opaque_object_schemas_open(schema: &mut Map<String, Value>) {
+fn keep_opaque_object_schemas_open(schema: &mut Map<String, Value>) -> bool {
     if schema.contains_key("additionalProperties") {
-        return;
+        return false;
     }
     let is_object_schema = schema.get("type").and_then(Value::as_str) == Some("object")
         || schema.get("properties").is_some_and(is_plain_object);
     if !is_object_schema {
-        return;
+        return false;
     }
     let properties_state = schema.get("properties").map(|properties| match properties {
         Value::Object(map) => Some(map.is_empty()),
@@ -269,12 +269,14 @@ fn keep_opaque_object_schemas_open(schema: &mut Map<String, Value>) {
         None => {
             schema.insert("properties".into(), Value::Object(Map::new()));
             schema.insert("additionalProperties".into(), Value::Bool(true));
+            true
         }
         // `properties: {}` — nothing declared, so the object is opaque.
         Some(Some(true)) => {
             schema.insert("additionalProperties".into(), Value::Bool(true));
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -629,18 +631,181 @@ pub fn sanitize_claude_tool_schemas(tools: &Value) -> Value {
     Value::Array(sanitized)
 }
 
+/// In-place form of [`coerce_schema_numeric_fields`]: mutates only the
+/// fields that actually change and reports whether anything did, so a clean
+/// schema costs a walk, not a deep clone of every tool on every request.
+fn coerce_schema_numeric_fields_in_place(schema: &mut Value) -> bool {
+    match schema {
+        Value::Array(entries) => entries
+            .iter_mut()
+            .map(coerce_schema_numeric_fields_in_place)
+            .fold(false, |changed, next| changed || next),
+        Value::Object(object) => {
+            let mut changed = object.remove("default").is_some();
+            if object
+                .get("pattern")
+                .and_then(Value::as_str)
+                .is_some_and(has_unsupported_regex_syntax)
+            {
+                object.remove("pattern");
+                changed = true;
+            }
+            for field in NUMERIC_FIELDS {
+                if let Some(value) = object.get_mut(field) {
+                    let coerced = coerce_numeric_string(field, value);
+                    if coerced != *value {
+                        *value = coerced;
+                        changed = true;
+                    }
+                }
+            }
+            for field in CONTAINS_COUNT_FIELDS {
+                if let Some(value) = object.get_mut(field) {
+                    let coerced = coerce_contains_count(value);
+                    if coerced != *value {
+                        *value = coerced;
+                        changed = true;
+                    }
+                }
+            }
+            for field in OBJECT_MAP_FIELDS {
+                if let Some(Value::Object(map)) = object.get_mut(field) {
+                    for value in map.values_mut() {
+                        changed |= coerce_schema_numeric_fields_in_place(value);
+                    }
+                }
+            }
+            for field in SINGLE_SCHEMA_FIELDS {
+                let is_open_slot =
+                    matches!(field, "additionalProperties" | "unevaluatedProperties");
+                let recurse = match object.get(field) {
+                    Some(value) if is_open_slot => value.is_object(),
+                    Some(value) => value.is_object() || value.is_array(),
+                    None => false,
+                };
+                if recurse {
+                    if let Some(value) = object.get_mut(field) {
+                        changed |= coerce_schema_numeric_fields_in_place(value);
+                    }
+                }
+            }
+            for field in SCHEMA_ARRAY_FIELDS {
+                if let Some(Value::Array(entries)) = object.get_mut(field) {
+                    for entry in entries {
+                        changed |= coerce_schema_numeric_fields_in_place(entry);
+                    }
+                }
+            }
+            changed |= keep_opaque_object_schemas_open(object);
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn apply_description_sanitizer_in_place(target: &mut Map<String, Value>) -> bool {
+    let Some(description) = target.get("description") else {
+        return false;
+    };
+    let Some(clean) = sanitize_description_value(description) else {
+        return false;
+    };
+    if clean == *description {
+        return false;
+    }
+    target.insert("description".into(), clean);
+    true
+}
+
+fn sanitize_tool_description_in_place(tool: &mut Value) -> bool {
+    let Some(map) = tool.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(Value::Object(function)) = map.get_mut("function") {
+        if function.contains_key("description") {
+            changed |= apply_description_sanitizer_in_place(function);
+        }
+    } else {
+        changed |= apply_description_sanitizer_in_place(map);
+    }
+    if let Some(Value::Array(declarations)) = map.get_mut("functionDeclarations") {
+        for declaration in declarations {
+            if let Some(decl_map) = declaration.as_object_mut() {
+                changed |= apply_description_sanitizer_in_place(decl_map);
+            }
+        }
+    }
+    changed
+}
+
+fn coerce_tool_schemas_in_place(tools: &mut Value) -> bool {
+    let Some(entries) = tools.as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for tool in entries {
+        let Some(map) = tool.as_object_mut() else {
+            continue;
+        };
+        if let Some(Value::Object(function)) = map.get_mut("function") {
+            if let Some(parameters) = function.get_mut("parameters") {
+                changed |= coerce_schema_numeric_fields_in_place(parameters);
+            }
+        }
+        if let Some(input_schema) = map.get_mut("input_schema") {
+            changed |= coerce_schema_numeric_fields_in_place(input_schema);
+        }
+        let nested_function = map.get("function").is_some_and(Value::is_object);
+        if !nested_function {
+            if let Some(parameters) = map.get_mut("parameters") {
+                changed |= coerce_schema_numeric_fields_in_place(parameters);
+            }
+        }
+        if let Some(Value::Array(declarations)) = map.get_mut("functionDeclarations") {
+            for declaration in declarations {
+                if let Some(decl_map) = declaration.as_object_mut() {
+                    if let Some(parameters) = decl_map.get_mut("parameters") {
+                        changed |= coerce_schema_numeric_fields_in_place(parameters);
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn sanitize_claude_tool_schemas_in_place(tools: &mut Value) -> bool {
+    let Some(entries) = tools.as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for tool in entries {
+        let Some(map) = tool.as_object_mut() else {
+            continue;
+        };
+        let Some(input_schema) = map.get("input_schema") else {
+            continue;
+        };
+        if !has_root_level_schema_union(input_schema) {
+            continue;
+        }
+        let normalized = normalize_claude_tool_input_schema(input_schema);
+        if normalized != *input_schema {
+            map.insert("input_schema".into(), normalized);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Claude-wire variant of [`normalize_request_tool_schemas_in_place`]. Returns
 /// `true` when the body's `tools` were rewritten.
 pub fn normalize_claude_request_tool_schemas_in_place(body: &mut Value) -> bool {
-    let Some(tools) = body.get("tools").cloned() else {
+    let Some(tools) = body.get_mut("tools") else {
         return false;
     };
-    let sanitized = sanitize_claude_tool_schemas(&tools);
-    if sanitized == tools {
-        return false;
-    }
-    body["tools"] = sanitized;
-    true
+    sanitize_claude_tool_schemas_in_place(tools)
 }
 
 /// Whole-body pass: `coerceToolSchemas` + `sanitizeToolDescriptions`, in the
@@ -658,21 +823,16 @@ pub fn normalize_request_tool_schemas(body: &Value) -> Value {
 /// In-place form of [`normalize_request_tool_schemas`]. Returns `true` when the
 /// body's `tools` were rewritten.
 pub fn normalize_request_tool_schemas_in_place(body: &mut Value) -> bool {
-    let Some(tools) = body.get("tools").cloned() else {
+    let Some(tools) = body.get_mut("tools") else {
         return false;
     };
-    let coerced = coerce_tool_schemas(&tools);
-    let sanitized = match coerced {
-        Value::Array(entries) => {
-            Value::Array(entries.iter().map(sanitize_tool_description).collect())
+    let mut changed = coerce_tool_schemas_in_place(tools);
+    if let Some(entries) = tools.as_array_mut() {
+        for entry in entries {
+            changed |= sanitize_tool_description_in_place(entry);
         }
-        other => other,
-    };
-    if sanitized == tools {
-        return false;
     }
-    body["tools"] = sanitized;
-    true
+    changed
 }
 
 // ── Optional-field omission sentinels (Responses strict mode) ──────────────
