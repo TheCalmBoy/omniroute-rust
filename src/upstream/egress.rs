@@ -447,8 +447,17 @@ impl Default for ScopeRotation {
 /// time, so a per-request client would rebuild a connection pool (and re-do
 /// TLS + DNS) on every dispatch. Clients are built lazily on first use and
 /// reused for the life of the pool.
+/// Caps so adopted pins and cached clients cannot grow without bound.
+const MAX_PINS: usize = 256;
+const MAX_CLIENTS: usize = 256;
+
 pub struct ProxyPool {
     entries: Vec<ProxyEntry>,
+    /// Account pins adopted from `proxy_url`. Kept **separate** from the
+    /// roster: a pin belongs to one connection and must never become a
+    /// candidate for unrelated scopes through the general pool.
+    pins: Vec<ProxyEntry>,
+    pin_seq: u64,
     /// Entries registered for each `(provider, connection)` scope. An entry can
     /// serve several scopes, so this is a scope -> ids map (the pool is a
     /// per-scope view over the shared roster, not a partition of it).
@@ -560,6 +569,8 @@ impl ProxyPool {
     pub fn new(connect_timeout_ms: u64, request_timeout_ms: u64) -> Self {
         Self {
             entries: Vec::new(),
+            pins: Vec::new(),
+            pin_seq: 0,
             membership: HashMap::new(),
             rotations: HashMap::new(),
             clients: HashMap::new(),
@@ -577,8 +588,12 @@ impl ProxyPool {
         // sees the same members, until a scope is given its own assignment.
         self.membership.clear();
         // Drop cached clients for entries that left the pool.
-        let live: std::collections::HashSet<&str> =
-            self.entries.iter().map(|e| e.id.as_str()).collect();
+        let live: std::collections::HashSet<&str> = self
+            .entries
+            .iter()
+            .chain(self.pins.iter())
+            .map(|e| e.id.as_str())
+            .collect();
         self.clients.retain(|id, _| live.contains(id.as_str()));
     }
 
@@ -614,7 +629,17 @@ impl ProxyPool {
     }
 
     pub fn entry(&self, id: &str) -> Option<&ProxyEntry> {
-        self.entries.iter().find(|e| e.id == id)
+        self.entries
+            .iter()
+            .chain(self.pins.iter())
+            .find(|e| e.id == id)
+    }
+
+    fn entry_mut(&mut self, id: &str) -> Option<&mut ProxyEntry> {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            return Some(entry);
+        }
+        self.pins.iter_mut().find(|e| e.id == id)
     }
 
     /// Adopt an account's raw `proxy_url` as a pinned pool entry, returning the
@@ -626,25 +651,60 @@ impl ProxyPool {
     /// cached entry and its client.
     pub fn adopt_required_url(&mut self, connection_id: &str, url: &str) -> Option<String> {
         let kind = classify_kind(url)?;
-        let id = format!("required:{connection_id}:{url}");
-        if !self.entries.iter().any(|e| e.id == id) {
-            self.entries.push(ProxyEntry {
+        // The id must not embed the URL: it surfaces in error messages and
+        // the URL may carry credentials.
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in connection_id.bytes().chain([0]).chain(url.bytes()) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let id = format!("required:{connection_id}:{hash:016x}");
+        self.pin_seq = self.pin_seq.wrapping_add(1);
+        let seq = self.pin_seq;
+        // One pin per connection: adopting a new URL replaces the old pin
+        // (and its cached client) instead of accumulating both.
+        let prefix = format!("required:{connection_id}:");
+        let stale: Vec<String> = self
+            .pins
+            .iter()
+            .filter(|e| e.id.starts_with(&prefix) && e.id != id)
+            .map(|e| e.id.clone())
+            .collect();
+        for stale_id in stale {
+            self.pins.retain(|e| e.id != stale_id);
+            self.clients.remove(&stale_id);
+        }
+        if let Some(entry) = self.pins.iter_mut().find(|e| e.id == id) {
+            entry.enabled = true;
+            entry.kind = kind;
+            entry.url = url.to_string();
+            entry.last_used_ms = seq;
+        } else {
+            self.pins.push(ProxyEntry {
                 id: id.clone(),
                 kind,
                 url: url.to_string(),
                 label: String::new(),
                 enabled: true,
-                health: crate::upstream::egress::Health::Unknown,
+                health: Health::Unknown,
                 consecutive_errors: 0,
                 latency_ms: None,
-                last_used_ms: 0,
+                last_used_ms: seq,
             });
-        } else if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-            // A re-adopted pin is always enabled; it is the operator's explicit
-            // requirement for this connection.
-            entry.enabled = true;
-            entry.kind = kind;
-            entry.url = url.to_string();
+        }
+        // Bound pin accumulation: evict least-recently-adopted pins (and
+        // their clients) past the cap.
+        while self.pins.len() > MAX_PINS {
+            let Some(oldest) = self
+                .pins
+                .iter()
+                .min_by_key(|e| e.last_used_ms)
+                .map(|e| e.id.clone())
+            else {
+                break;
+            };
+            self.pins.retain(|e| e.id != oldest);
+            self.clients.remove(&oldest);
         }
         Some(id)
     }
@@ -686,6 +746,18 @@ impl ProxyPool {
             }
             .map_err(|e| format!("proxy {} unavailable: {e}", entry.masked_label()))?;
             self.clients.insert(entry_id.to_string(), client);
+            while self.clients.len() > MAX_CLIENTS {
+                let oldest = self
+                    .clients
+                    .keys()
+                    .filter(|id| id.as_str() != entry_id)
+                    .min_by_key(|id| {
+                        self.entry(id).map(|e| e.last_used_ms).unwrap_or(0)
+                    })
+                    .cloned();
+                let Some(oldest) = oldest else { break };
+                self.clients.remove(&oldest);
+            }
         }
         Ok(self.clients.get(entry_id).expect("just inserted").clone())
     }
@@ -749,11 +821,14 @@ impl ProxyPool {
         let sticky_armed = self.rotations[&key].sticky_armed;
         let sticky_since = self.rotations[&key].sticky_since_ms;
 
-        let candidates: Vec<&ProxyEntry> = self
-            .entries
-            .iter()
+        let member_entries: Vec<ProxyEntry> = self
+            .members_of(&key)
+            .unwrap_or_default()
+            .into_iter()
             .filter(|e| e.eligible(now_ms))
+            .cloned()
             .collect();
+        let candidates: Vec<&ProxyEntry> = member_entries.iter().collect();
         if candidates.is_empty() {
             return Err(ProxyResolution::PoolExhausted);
         }
@@ -804,7 +879,7 @@ impl ProxyPool {
 
     /// Record that an entry served a request.
     pub fn mark_used(&mut self, entry_id: &str, now_ms: u64) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == entry_id) {
+        if let Some(entry) = self.entry_mut(entry_id) {
             entry.last_used_ms = now_ms;
         }
     }
@@ -812,7 +887,7 @@ impl ProxyPool {
     /// Record a successful send: clears the failing streak and folds the
     /// observed latency into the rolling average.
     pub fn record_success(&mut self, entry_id: &str, latency_ms: u64) {
-        let Some(entry) = self.entries.iter_mut().find(|e| e.id == entry_id) else {
+        let Some(entry) = self.entry_mut(entry_id) else {
             return;
         };
         entry.consecutive_errors = 0;
@@ -831,7 +906,7 @@ impl ProxyPool {
     /// not *promote* it to `Ok` (that would launder a real failure), it only
     /// accumulates toward `Failing`.
     pub fn record_failure(&mut self, entry_id: &str) {
-        let Some(entry) = self.entries.iter_mut().find(|e| e.id == entry_id) else {
+        let Some(entry) = self.entry_mut(entry_id) else {
             return;
         };
         entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
@@ -1891,7 +1966,9 @@ mod pool_tests {
         let id = pool.adopt_required_url("conn-1", "socks5h://u:pw@192.0.2.1:1080").unwrap();
         let id2 = pool.adopt_required_url("conn-1", "socks5h://u:pw@192.0.2.1:1080").unwrap();
         assert_eq!(id, id2, "re-adopting the same url reuses one entry");
-        assert_eq!(pool.entries.len(), 1, "no duplicate entries");
+        assert_eq!(pool.entries.len(), 0, "pins never join the general roster");
+        assert_eq!(pool.pins.len(), 1, "no duplicate pins");
+        assert!(!id.contains("pw"), "pin id must not embed credentials: {id}");
         let resolved = pool
             .resolve("openai", "conn-1", Some(&id), None, 0)
             .unwrap()
@@ -1900,6 +1977,41 @@ mod pool_tests {
         assert!(!resolved.rewrite_to_worker);
         // An unusable url is refused, not silently ignored.
         assert!(pool.adopt_required_url("conn-2", "ftp://junk").is_none());
+        // A direct-plan request for another connection must not exit via
+        // conn-1's pin: with no roster it resolves direct.
+        assert!(pool
+            .resolve("openai", "conn-2", None, None, 0)
+            .unwrap()
+            .is_none());
+        // Even with a roster, rotation only sees roster members.
+        pool.set_entries(vec![http("roster-1")]);
+        for _ in 0..4 {
+            let picked = pool
+                .resolve("openai", "conn-2", None, None, 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(picked.entry.id, "roster-1");
+        }
+    }
+
+    #[test]
+    fn adopted_pins_are_bounded_and_replaced_per_connection() {
+        let mut pool = pool_of(Vec::new());
+        let first = pool
+            .adopt_required_url("conn-1", "http://192.0.2.1:3128")
+            .unwrap();
+        let second = pool
+            .adopt_required_url("conn-1", "http://192.0.2.2:3128")
+            .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(pool.pins.len(), 1, "re-adopting replaces the old pin");
+        assert!(pool.entry(&first).is_none());
+        for i in 0..(MAX_PINS + 10) {
+            pool.adopt_required_url(&format!("conn-{i}"), "http://192.0.2.1:3128")
+                .unwrap();
+        }
+        assert!(pool.pins.len() <= MAX_PINS, "pins are capped");
+        assert!(pool.clients.len() <= MAX_CLIENTS);
     }
 
     #[test]
