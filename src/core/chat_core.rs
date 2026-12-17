@@ -1249,6 +1249,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 }
                 AttemptOutcome::Dispatched(account, result) => (account, result),
             };
+            // This candidate reached the upstream (or a sibling retry of it
+            // did, via `last_try`): chain exhaustion must pass the upstream
+            // verdict through instead of reporting a synthetic 503, which is
+            // reserved for chains where nothing could be dispatched at all.
+            dispatched_any = true;
             let circuit_key = match &account {
                 Some(a) => a.circuit_key(&cand.provider),
                 None => cand.provider.clone(),
@@ -7202,6 +7207,17 @@ mod quota_dispatch_tests {
         format!("{ALPHA}#{conn}")
     }
 
+    /// Park the free-lane mirrors of `m1`. The resolver mirrors a bare model
+    /// onto the always-usable OpenCode providers, so an exhaustion test that
+    /// only gates alpha still dispatches — to the real upstream — and the
+    /// terminal status becomes that dispatch's verdict instead of the quota
+    /// answer under test.
+    fn park_free_lane_mirrors(state: &AppState) {
+        for provider in ["opencode", "opencode-zen"] {
+            state.circuits.ban_model(provider, "m1");
+        }
+    }
+
     /// A combo never fails because one target is out of quota: the spent
     /// account is skipped without an upstream request and the next candidate
     /// serves.
@@ -7249,6 +7265,7 @@ mod quota_dispatch_tests {
             .write()
             .unwrap()
             .insert(ALPHA.into(), vec![account("conn-a", &base, "a")]);
+        park_free_lane_mirrors(&state);
         let mut set = LimitSet::default();
         set.rpm = Some(1);
         set_limits(&state, ALPHA, set, 0);
@@ -7387,6 +7404,31 @@ mod quota_dispatch_tests {
         );
     }
 
+    /// The mirror image of the passthrough above: when no candidate could
+    /// even be dispatched and no quota gate refused it, exhaustion is a
+    /// synthetic 503 — there is no upstream verdict to pass through.
+    #[tokio::test]
+    async fn an_undispatchable_chain_is_a_synthetic_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], false)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "a")]);
+        state.circuits.ban_model(ALPHA, "m1");
+        park_free_lane_mirrors(&state);
+
+        let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
+        assert_eq!(
+            resp.status(),
+            503,
+            "nothing dispatched and nothing quota-gated is temporarily unavailable"
+        );
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 0, "nothing was dispatched");
+    }
+
     /// No limits configured = the feature is inert: every account is Allowed
     /// and nothing is counted.
     #[tokio::test]
@@ -7464,6 +7506,7 @@ mod quota_dispatch_tests {
         let mut set = LimitSet::default();
         set.rps = Some(1_000);
         set_limits(&state, ALPHA, set, 120);
+        park_free_lane_mirrors(&state);
         let key = key_of("conn-a");
         let held = state.quota.acquire(ALPHA, &key, crate::router::quota::now_ms());
 
