@@ -1011,3 +1011,17 @@ html[data-theme="light"] .ch-page .s-err { color: var(--bad); }
 .cp-preset-main { display: grid; gap: 4px; min-width: 0; }
 
 .lb3-note a { text-decoration: underline; }
+#cb-foot {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 12px;
+  padding: 10px 0 18px;
+  /* Outrank the card's own background, or the step rows show through. */
+  background: var(--color-card);
+  border-top: 1px solid var(--color-border);
+}
+#modal-card:has(#cb-foot) { padding-bottom: 0; }
