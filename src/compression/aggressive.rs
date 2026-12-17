@@ -417,9 +417,13 @@ pub fn compress_aggressive(messages: &Value, cfg: &AggressiveConfig) -> (Value, 
 
     if savings_percent < cfg.min_savings_threshold * 100.0 {
         // caveman fallback — keep the last user message verbatim
+        let mut roles = vec!["user".to_string(), "assistant".to_string()];
+        if !cfg.preserve_system_prompt {
+            roles.push("system".to_string());
+        }
         let cav_cfg = CavemanConfig {
             intensity: Intensity::Full,
-            compress_roles: vec!["user".into(), "assistant".into(), "system".into()],
+            compress_roles: roles,
             ..Default::default()
         };
         let (cand, _) = caveman_compress(&final_msgs, &cav_cfg);
