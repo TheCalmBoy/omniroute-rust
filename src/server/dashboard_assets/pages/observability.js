@@ -1536,7 +1536,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         { icon: 'check_circle', label: 'Success rate (analytics)', value: s.successRatePct != null && N(s.totalRequests) ? N(s.successRatePct).toFixed(1) + '%' : '—', title: s.successfulRequests != null ? fmtTitle(s.successfulRequests) + ' of ' + fmtTitle(s.totalRequests) + ' requests succeeded' : '' },
         { icon: 'timer', label: 'Avg latency (analytics)', value: s.avgLatencyMs != null && N(s.totalRequests) ? nMs(s.avgLatencyMs) : '—', title: 'mean latency over the analytics window' },
         { icon: 'token', label: 'Avg tokens / request', value: reqs ? fmtN(Math.round(toks / reqs)) : '—' },
-        { icon: 'swap_horiz', label: 'Input / output', value: io ? io.toFixed(1) + '×' : '—' },
+        { icon: 'compare_arrows', label: 'Input / output', value: io ? io.toFixed(1) + '×' : '—' },
         { icon: 'speed', label: 'Latency p50 · p95', value: st.n ? nMs(st.p50) + ' · ' + nMs(st.p95) : '—', title: st.n ? 'from ' + nInt(st.n) + ' sampled requests' : '' },
         { icon: 'payments', label: 'Cost / request', value: cost > 0 && reqs ? '$' + (cost / reqs).toFixed(4) : 'not tracked' },
       ])}

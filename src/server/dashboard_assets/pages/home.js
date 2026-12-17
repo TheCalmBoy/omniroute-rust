@@ -289,7 +289,7 @@ function Overview() {
         ${history.loading && !history.data
           ? html`<${Skeleton} rows=${2} /><${Skeleton} rows=${2} /><${Skeleton} rows=${2} /><${Skeleton} rows=${2} />`
           : html`
-            <${Kpi} icon="swap_horiz" label="Requests / min"
+            <${Kpi} icon="compare_arrows" label="Requests / min"
               value=${(live15.floor ? '≥' : '') + (live15.req < 10 ? live15.req.toFixed(1) : fmtCompact(Math.round(live15.req)))}
               sub=${`last 15m sample · ${fmtExact(live15.rows)} requests`} />
             <${Kpi} icon="token" label="Tokens / min"
@@ -319,7 +319,7 @@ function Overview() {
                     value=${fmtCompact(today?.totalTokens)} title=${fmtExact(today?.totalTokens)}
                     sub=${`${fmtCompact(periodTokens)} in window · in ${fmtCompact(periodIn)} · out ${fmtCompact(periodOut)}${periodCache ? ' · cache ' + fmtCompact(periodCache) : ''}`}
                     spark=${trend.map((d) => numOr(d.totalTokens, 0))} />
-                  <${Kpi} icon="swap_horiz" label=${today ? `Requests · ${today.date}` : 'Requests'}
+                  <${Kpi} icon="compare_arrows" label=${today ? `Requests · ${today.date}` : 'Requests'}
                     value=${fmtCompact(today?.requests)} title=${fmtExact(today?.requests)}
                     sub=${`${fmtCompact(periodReqs)} in window${summary.successRatePct != null ? ' · ' + fmtPct(summary.successRatePct) + ' success' : ''}`}
                     spark=${trend.map((d) => numOr(d.requests, 0))} />
