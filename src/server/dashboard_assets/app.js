@@ -185,54 +185,42 @@ const NAV = [
   { hideTitle: true, items: [
     { id: 'home', p: 'home', k: 'home', icon: 'home', label: 'Home', sub: 'Gateway status' },
   ]},
-  { title: 'OmniProxy', k: 'omniProxySection', items: [
-    { id: 'endpoints', p: 'endpoints', k: 'endpoints', icon: 'api', label: 'Endpoints', sub: 'Served AI surface' },
+  { title: 'Gateway', k: 'gatewaySection', items: [
+    { id: 'endpoints', p: 'endpoints', k: 'endpoints', icon: 'api', label: 'Endpoints', sub: 'Served AI surface · connect a client' },
     { id: 'api-manager', p: 'apikeys', k: 'apiManager', icon: 'vpn_key', label: 'API Manager', sub: 'Client API keys' },
-    { id: 'providers', p: 'providers', k: 'providers', icon: 'dns', label: 'Providers', sub: 'Connections & catalog' },
+    { id: 'providers', p: 'providers', k: 'providers', icon: 'dns', label: 'Providers', sub: 'Connections · catalog · local services' },
     { id: 'proxies', p: 'proxies', k: 'proxies', icon: 'lan', label: 'Proxies', sub: 'Egress pool' },
-    { id: 'embedded-services', p: 'embeddedservices', k: 'localServices', icon: 'deployed_code', label: 'Local services', sub: 'Local models & executors' },
-    { id: 'combos', p: 'combos', k: 'combos', icon: 'layers', label: 'Combos', sub: 'Routing chains' },
-    { id: 'quota', p: 'quota', k: 'quotaMerged', icon: 'tune', label: 'Quota', sub: 'Provider quota · limits · sharing' },
+    { id: 'combos', p: 'combos', k: 'combos', icon: 'layers', label: 'Combos', sub: 'Routing chains · live cascade' },
     { id: 'context-settings', p: 'compression', k: 'compressionMerged', icon: 'compress', label: 'Compression', sub: 'Modes, engines & savings' },
-    { title: 'Tools', k: 'toolsGroup', grp: true },
-    { id: 'cli-code', p: 'clicode', k: 'cliCode', icon: 'terminal', label: 'CLI Code', sub: 'Connect coding CLIs' },
   ]},
-  { title: 'Analytics', k: 'analyticsSection', items: [
-    { id: 'analytics', p: 'usage', k: 'usage', icon: 'analytics', label: 'Usage', sub: 'Analytics · providers · combos · cache' },
-  ]},
-  { title: 'Costs', k: 'costsSection', pending: true, items: [
+  { title: 'Quota & cost', k: 'quotaCostSection', items: [
+    { id: 'quota', p: 'quota', k: 'quotaMerged', icon: 'tune', label: 'Quota', sub: 'Provider quota · limits · sharing' },
     { id: 'costs-free-tiers', p: 'freetiers', k: 'costsFreeTiers', icon: 'request_quote', label: 'Free tiers', sub: 'Free-tier catalog', pending: true },
+  ]},
+  { title: 'Observe', k: 'observeSection', items: [
+    { id: 'analytics', p: 'usage', k: 'usage', icon: 'analytics', label: 'Usage', sub: 'Analytics · providers · combos · cache' },
+    { id: 'logs', p: 'logs', k: 'logs', icon: 'description', label: 'Logs', sub: 'Requests · export' },
+    { id: 'audit', p: 'audit', k: 'auditLog', icon: 'policy', label: 'Audit log', sub: 'Management actions' },
     { id: 'radar', p: 'routingtrace', k: 'radar', icon: 'radar', label: 'Radar', sub: 'Routing decisions', pending: true },
   ]},
-  { title: 'Monitoring', k: 'monitoringSection', items: [
-    { id: 'logs', p: 'logs', k: 'logs', icon: 'description', label: 'Logs', sub: 'Request ring' },
-    { title: 'Audit', k: 'auditGroup', grp: true, pending: true },
-    { id: 'audit', p: 'audit', k: 'auditLog', icon: 'policy', label: 'Audit log', sub: 'Management actions', pending: true },
-    { title: 'System', k: 'systemGroup', grp: true },
+  { title: 'System', k: 'systemSection', items: [
     { id: 'health', p: 'health', k: 'health', icon: 'health_and_safety', label: 'Health', sub: 'Probes' },
     { id: 'runtime', p: 'runtime', k: 'runtime', icon: 'bolt', label: 'Runtime', sub: 'Process & RSS' },
     { id: 'resilience-connections', p: 'resilience', k: 'resilienceConnections', icon: 'shield', label: 'Resilience', sub: 'Cooldowns' },
   ]},
-  { title: 'Dev Tools', k: 'devtoolsSection', items: [
-    { id: 'translator', p: 'translator', k: 'translator', icon: 'translate', label: 'Translator', sub: 'Format conversion' },
-    { id: 'playground', p: 'playground', k: 'playground', icon: 'science', label: 'Playground', sub: 'Send a chat request' },
+  { title: 'Tools', k: 'toolsSection', items: [
+    { id: 'playground', p: 'playground', k: 'playground', icon: 'science', label: 'Playground', sub: 'Send a request · translator probe' },
+    { id: 'batch', p: 'batch', k: 'batch', icon: 'view_list', label: 'Batch', sub: 'Jobs · upload files' },
   ]},
-  { title: 'Other Features', k: 'otherFeaturesSection', items: [
-    { title: 'Batch', k: 'batchGroup', grp: true },
-    { id: 'batch', p: 'batch', k: 'batch', icon: 'view_list', label: 'Batch', sub: 'Batch API status' },
-    { id: 'batch-files', p: 'batchfiles', k: 'batchFiles', icon: 'folder', label: 'Batch files', sub: 'Files API passthrough' },
-  ]},
-  { title: 'Configuration', k: 'configurationSection', items: [
-    { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'Settings · General', sub: 'Limits & auth', subKey: 'sidebar.settingsGeneralSubtitle' },
-    { id: 'settings-storage', p: 'backup', k: 'settingsBackup', icon: 'backup', label: 'Settings · Backup & Restore', sub: 'Snapshots, export & restore' },
-    { id: 'settings-appearance', p: 'appearance', k: 'settingsAppearance', icon: 'palette', label: 'Settings · Appearance', sub: 'Theme & language' },
-    { id: 'settings-security', p: 'security', k: 'settingsSecurity', icon: 'shield', label: 'Settings · Security', sub: 'Password & auth' },
-    { id: 'settings-sidebar', p: 'sidebarsettings', k: 'settingsSidebar', icon: 'view_sidebar', label: 'Settings · Sidebar', sub: 'Visible sections' },
+  { title: 'Settings', k: 'settingsSection', items: [
+    { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'General', sub: 'Limits, auth, appearance & sidebar', subKey: 'sidebar.settingsGeneralSubtitle' },
+    { id: 'settings-security', p: 'security', k: 'settingsSecurity', icon: 'shield', label: 'Security', sub: 'Password & auth' },
+    { id: 'settings-storage', p: 'backup', k: 'settingsBackup', icon: 'backup', label: 'Backup & Restore', sub: 'Snapshots, export & restore' },
   ]},
   { title: 'Help', k: 'helpSection', items: [
     { id: 'docs', label: 'Docs', k: 'docs', icon: 'menu_book', sub: 'Upstream docs', href: 'https://github.com/diegosouzapw/OmniRoute' },
     { id: 'issues', label: 'Issues', k: 'issues', icon: 'bug_report', sub: 'Report a bug in this build', href: 'https://github.com/TheCalmBoy/omniroute-rust/issues' },
-    { id: 'changelog', p: 'changelog', k: 'changelog', icon: 'campaign', label: 'Changelog', sub: 'Release notes' },
+    { id: 'changelog', label: 'Changelog', k: 'changelog', icon: 'campaign', sub: 'Release notes', href: 'https://github.com/TheCalmBoy/omniroute-rust/releases' },
   ]},
 ];
 
@@ -314,6 +302,7 @@ function buildSidebar(filter) {
           a.classList.add('active');
           a.setAttribute('aria-current', 'page');
           CURRENT_ITEM = it.id;
+          window.__quotaTab = null; window.__logsTab = null; window.__analyticsSection = null; window.__hostTab = {};
           setPage(it.p, { itemId: it.id, push: true });
         });
       }
@@ -335,6 +324,7 @@ const ITEM_PATH = {
   'embedded-services': '/dashboard/providers/services',
   combos: '/dashboard/combos',
   'combos-live': '/dashboard/combos/live',
+  combostudio: '/dashboard/combos/live',
   quota: '/dashboard/quota',
   limits: '/dashboard/limits',
   'costs-quota-share': '/dashboard/costs/quota-share',
@@ -433,6 +423,9 @@ function itemFromPath(pathname) {
     '/dashboard/logs/traffic-inspector': 'logs', '/dashboard/log-export': 'logs',
     '/dashboard/logs/activity': 'logs', '/dashboard/combos/live': 'combos',
     '/dashboard/settings/resilience': 'resilience-connections',
+    '/dashboard/cli-code': 'endpoints', '/dashboard/translator': 'playground',
+    '/dashboard/batch/files': 'batch', '/dashboard/settings/appearance': 'settings-general',
+    '/dashboard/settings/sidebar': 'settings-general', '/dashboard/providers/services': 'providers',
   };
   if (PATH_ALIAS[clean]) {
     for (const sec of NAV) for (const it of sec.items) if (it.id === PATH_ALIAS[clean]) return it;
@@ -501,6 +494,21 @@ function pageFromPath() {
   if (cleanPath === '/dashboard/costs/quota-share') { window.__quotaTab = 'share'; return 'quota'; }
   if (cleanPath === '/dashboard/log-export') { window.__logsTab = 'export'; return 'logs'; }
   if (cleanPath === '/dashboard/combos/live') return 'combostudio';
+  const tabParam = new URLSearchParams(location.search).get('tab');
+  const HOST_BY_PATH = { '/dashboard/cli-code': ['endpoints', 'connect'],
+    '/dashboard/translator': ['playground', 'translator'],
+    '/dashboard/batch/files': ['batch', 'files'],
+    '/dashboard/settings/appearance': ['settings', 'appearance'],
+    '/dashboard/settings/sidebar': ['settings', 'sidebar'],
+    '/dashboard/providers/services': ['providers', 'local'] };
+  if (HOST_BY_PATH[cleanPath]) { const [host, tab] = HOST_BY_PATH[cleanPath];
+    window.__hostTab = { ...(window.__hostTab || {}), [host]: tab }; return host; }
+  if (tabParam) {
+    if (cleanPath === '/dashboard/quota') window.__quotaTab = tabParam;
+    else if (cleanPath === '/dashboard/logs') window.__logsTab = tabParam;
+    else { const it0 = itemFromPath(location.pathname);
+      if (it0) window.__hostTab = { ...(window.__hostTab || {}), [it0.p]: tabParam }; }
+  }
   const it = itemFromPath(location.pathname);
   if (it) return it.p;
   // Unknown route: the server already 404s unknown sections, so land on Home
@@ -516,14 +524,77 @@ function syncPath(id, itemId, { push = false } = {}) {
     const it = navItemFor(id, null);
     target = it ? it.id : id;
   }
-  const want = (id === 'usage' && window.__analyticsSection && ANALYTICS_SECTION_PATH[window.__analyticsSection])
-    || itemPath(target);
+  let want = (id === 'usage' && window.__analyticsSection && ANALYTICS_SECTION_PATH[window.__analyticsSection])
+    || (id === 'combostudio' ? '/dashboard/combos/live' : itemPath(target));
+  const tabQ = id === 'quota' && window.__quotaTab && window.__quotaTab !== 'overview' ? window.__quotaTab
+    : id === 'logs' && window.__logsTab && window.__logsTab !== 'requests' ? window.__logsTab
+    : (window.__hostTab && window.__hostTab[id]) || null;
+  if (tabQ) want += '?tab=' + encodeURIComponent(tabQ);
   const current = itemFromPath(location.pathname);
-  if (location.pathname !== want && !(current && current.id === target)) {
+  if ((location.pathname + location.search) !== want && !(current && current.id === target && !tabQ && id !== 'combostudio')) {
     if (push) history.pushState(null, '', want);
     else history.replaceState(history.state, '', want);
   }
   return want;
+}
+
+
+// ── merged-page host tabs (IA consolidation) ─────────────────────────────
+// Thin pages merged into a host as tabs, reusing their existing renderers:
+// CLI Code→Endpoints, Translator→Playground, Batch files→Batch,
+// Appearance/Sidebar→Settings General, Embedded→Providers.
+const HOST_TABS = {
+  endpoints: [['main', 'Endpoints'], ['connect', 'Connect a client', 'clicode']],
+  playground: [['main', 'Playground'], ['translator', 'Translator probe', 'translator']],
+  batch: [['main', 'Jobs'], ['files', 'Upload files', 'batchfiles']],
+  settings: [['main', 'General'], ['appearance', 'Appearance', 'appearance'], ['sidebar', 'Sidebar', 'sidebarsettings']],
+  providers: [['main', 'Providers'], ['local', 'Local & executors', 'embeddedservices']],
+};
+function wrapHostTabs(id) {
+  const tabs = HOST_TABS[id];
+  const page = PAGES[id];
+  if (!tabs || !page || page.__hostWrapped) return;
+  page.__hostWrapped = true;
+  const origBody = page.body.bind(page);
+  const origAfter = page.after ? page.after.bind(page) : null;
+  const curTab = () => {
+    const t = (window.__hostTab || {})[id];
+    return tabs.some(([tid]) => tid === t) ? t : 'main';
+  };
+  page.body = () => {
+    const tab = curTab();
+    const bar = '<div class="ui-tabs" role="tablist" aria-label="' + esc(page.title || id) + ' sections">' +
+      tabs.map(([tid, label]) => '<button type="button" role="tab" id="ht-' + id + '-' + tid +
+        '" aria-selected="' + (tab === tid) + '" aria-controls="ht-section" data-hosttab="' + tid + '">' +
+        esc(label) + '</button>').join('') + '</div>';
+    const sub = tabs.find(([tid]) => tid === tab);
+    const inner = tab !== 'main' && sub[2] && PAGES[sub[2]] ? PAGES[sub[2]].body() : origBody();
+    return '<div class="ui-page">' + bar + '<div id="ht-section" role="tabpanel" aria-labelledby="ht-' +
+      id + '-' + tab + '">' + inner + '</div></div>';
+  };
+  page.after = async () => {
+    document.querySelectorAll('[data-hosttab]').forEach((b) => {
+      b.addEventListener('click', () => {
+        window.__hostTab = { ...(window.__hostTab || {}), [id]: b.dataset.hosttab === 'main' ? null : b.dataset.hosttab };
+        setPage(id, { push: true });
+      });
+      b.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault();
+        const ids = tabs.map(([tid]) => tid);
+        const next = ids[(ids.indexOf(curTab()) + (e.key === 'ArrowRight' ? 1 : ids.length - 1)) % ids.length];
+        window.__hostTab = { ...(window.__hostTab || {}), [id]: next === 'main' ? null : next };
+        setPage(id, { push: true });
+        const btn = document.getElementById('ht-' + id + '-' + next);
+        if (btn) btn.focus();
+      });
+    });
+    const tab = curTab();
+    const sub = tabs.find(([tid]) => tid === tab);
+    if (tab !== 'main' && sub[2] && PAGES[sub[2]]) {
+      if (PAGES[sub[2]].after) await PAGES[sub[2]].after();
+    } else if (origAfter) await origAfter();
+  };
 }
 
 function setPage(id, { sync = true, itemId = null, push = false } = {}) {
@@ -537,6 +608,15 @@ function setPage(id, { sync = true, itemId = null, push = false } = {}) {
     id = 'quota'; itemId = 'quota';
   }
   if (id === 'logexport') { window.__logsTab = 'export'; id = 'logs'; itemId = 'logs'; }
+  const MERGED = { clicode: ['endpoints', 'connect', 'endpoints'],
+    translator: ['playground', 'translator', 'playground'],
+    batchfiles: ['batch', 'files', 'batch'],
+    appearance: ['settings', 'appearance', 'settings-general'],
+    sidebarsettings: ['settings', 'sidebar', 'settings-general'],
+    embeddedservices: ['providers', 'local', 'providers'] };
+  if (MERGED[id]) { const [host, tab, item] = MERGED[id];
+    window.__hostTab = { ...(window.__hostTab || {}), [host]: tab }; id = host; itemId = item; }
+  wrapHostTabs(id);
   const p = PAGES[id];
   if (!p) return;
   if (itemId) CURRENT_ITEM = itemId;
@@ -1256,6 +1336,7 @@ PAGES.compression = {
       <p class="muted small cp-note">Applied to every request unless the auto-trigger or a request header overrides it.
         “Risk” is how much meaning the mode can remove; when in doubt start with Lite or LRC balanced.</p>
       <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Default compression mode"></div>
+      <p class="muted small" id="c-preset-state" role="status" aria-live="polite"></p>
       <div class="info-strip" id="c-autobudget">—</div>
     </section>
     <section class="section-card cp-card" id="cp-engines-card" aria-labelledby="cp-engines-h">
@@ -1330,6 +1411,8 @@ PAGES.compression = {
     const prim = window.uiPrimitives;
     const notify = (msg, ok = true) => { if (prim) prim.toast(msg, ok); else toast(msg, ok); };
     let c = null;
+    document.addEventListener('input', (e) => { if (e.target && /^(c-enabled|cp-)/.test(e.target.id || '')) { try { refreshPresetState(); } catch (_) {} } });
+    document.addEventListener('change', (e) => { if (e.target && /^(c-enabled|cp-)/.test(e.target.id || '')) { try { refreshPresetState(); } catch (_) {} } });
 
     const summary = () => {
       if (!c) return;
@@ -1352,12 +1435,44 @@ PAGES.compression = {
       ['max', 'Max', 'high', 'Ultra pruning to a 35% keep-rate.',
         'Biggest token cut', 'Fidelity risk — review outputs', { enabled: true, mode: 'ultra', ultraRate: 0.35 }],
     ];
+    // Preset diff / Custom detection: compare the live form against each
+    // preset's fields; exact match highlights it, otherwise "Custom" with
+    // the closest preset and what differs.
+    const presetDiff = (set) => {
+      const cur = { enabled: $('c-enabled').checked,
+        mode: ($('cp-mode') || {}).value,
+        autoTokens: Number(($('cp-auto-tokens') || {}).value),
+        autoMode: ($('cp-auto-mode') || {}).value,
+        rtkLines: Number(($('cp-rtk-lines') || {}).value),
+        ultraRate: Number(($('cp-ultra-rate') || {}).value),
+        lrcProfile: ($('cp-lrc-profile') || {}).value };
+      const labels = { enabled: 'enabled', mode: 'default mode', autoTokens: 'auto-trigger tokens',
+        autoMode: 'auto-trigger mode', rtkLines: 'RTK max lines', ultraRate: 'ultra keep-rate', lrcProfile: 'LRC profile' };
+      return Object.keys(set).filter((k) => String(cur[k]) !== String(set[k]))
+        .map((k) => `${labels[k] || k}: ${cur[k]} (preset ${set[k]})`);
+    };
+    const refreshPresetState = () => {
+      const box = $('c-presets'); const out = $('c-preset-state');
+      if (!box || !out) return;
+      let best = null;
+      for (const p of PRESETS) { const d = presetDiff(p[6]);
+        const score = d.length - ((p[6].mode && ($('cp-mode') || {}).value === p[6].mode) ? 0.5 : 0);
+        if (!best || score < best.score) best = { p, d, score }; }
+      box.querySelectorAll('.cp-preset').forEach((el) => {
+        const on = best && best.d.length === 0 && el.dataset.preset === best.p[0];
+        el.classList.toggle('is-on', !!on);
+        el.setAttribute('aria-checked', on ? 'true' : 'false');
+      });
+      out.textContent = !best ? '' : best.d.length === 0
+        ? `Current form matches the ${best.p[1]} preset.`
+        : `Custom — closest preset is ${best.p[1]}; differs in ${best.d.join('; ')}.`;
+    };
     const render = () => {
       const active = c.enabled;
       $('c-enabled').checked = active;
       summary();
       $('c-presets').innerHTML = PRESETS.map(([id, label, risk, desc, pro, con]) => `
-      <button type="button" class="cp-preset" data-preset="${id}">
+      <button type="button" role="radio" aria-checked="false" class="cp-preset" data-preset="${id}">
         <span class="cp-preset-main">
           <b>${esc(label)}</b> <span class="tag">risk: ${esc(risk)}</span>
           <span class="muted small">${esc(desc)}</span>
@@ -1378,9 +1493,8 @@ PAGES.compression = {
         if (set.rtkLines !== undefined) $('cp-rtk-lines').value = set.rtkLines;
         if (set.ultraRate !== undefined) $('cp-ultra-rate').value = set.ultraRate;
         if (set.lrcProfile) { const sel = $('cp-lrc-profile'); if (sel) sel.value = set.lrcProfile; }
-        $('c-presets').querySelectorAll('.cp-preset').forEach((el) =>
-          el.classList.toggle('is-on', el === b));
         notify(`${preset[1]} preset applied to the form — Save to persist`);
+        refreshPresetState();
       }));
       $('c-autobudget').innerHTML = `<b>Auto-trigger</b>: ${Number(c.auto_trigger_tokens) > 0 ? `${esc(String(c.auto_trigger_tokens))} tokens → <code>${esc(c.auto_trigger_mode || '—')}</code>` : 'off'} · per-request override header <code>${esc(c.per_request_header || 'x-omniroute-compression')}</code>`;
       const ENGINES = [
@@ -1417,6 +1531,7 @@ PAGES.compression = {
       $('cp-ultra-score').value = c.ultra_min_score ?? 0.3;
       $('cp-rtk-lines').value = c.rtk_max_lines ?? 120;
       $('cp-preserve').checked = c.preserve_system_prompt !== false;
+      refreshPresetState();
       const pv = $('cp-preview-text');
       if (pv && !pv.dataset.wired) {
         pv.dataset.wired = '1';
@@ -2281,7 +2396,7 @@ PAGES.utilization = {
   body: () => {
     const aw = (k, fb) => T('analytics.' + k) || fb;
     return `
-    <h1>${esc(T('sidebar.analyticsUtilization') || aw('utilization', 'Utilization'))}</h1>
+    <h2>${esc(T('sidebar.analyticsUtilization') || aw('utilization', 'Utilization'))}</h2>
     <p class="muted small">${esc(aw('utilizationSubtitle', 'Per-provider rate-limit window usage and concurrency'))}</p>
     <div class="ch-tbl-wrap" tabindex="0" role="region" aria-label="${esc(aw('utilization', 'Utilization'))}"><table class="ui-tbl"><thead><tr><th scope="col">${esc(T('logs.provider') || 'provider')}</th><th scope="col" class="num">${esc(aw('utilizationWindowHits', 'window hits'))}</th><th scope="col" class="num">${esc(aw('utilizationBudget', 'budget / min'))}</th><th scope="col">${esc(aw('utilizationUsed', 'used'))}</th><th scope="col" class="num">${esc(aw('utilizationInFlight', 'in-flight'))}</th><th scope="col" class="num">${esc(T('providers.cooldown') || 'cooldown')}</th></tr></thead><tbody id="ut-rows"></tbody></table></div>
     <p class="muted small" id="ut-note"></p>`;
@@ -2318,7 +2433,7 @@ PAGES.compressionstats = {
   body: () => {
     const aw = (k, fb) => T('analytics.' + k) || fb;
     return `
-    <h1>${esc(T('sidebar.analyticsCompression') || aw('compressionAnalyticsTitle', 'Compression'))}</h1>
+    <h2>${esc(T('sidebar.analyticsCompression') || aw('compressionAnalyticsTitle', 'Compression'))}</h2>
     <p class="muted small">${esc(aw('compressionSubtitle', 'Tokens saved by the compression engines over the request ring'))}</p>
     <div class="cards" id="cs-cards"></div>
     <table><thead><tr><th>${esc(aw('compressionEngineCol', 'model'))}</th><th>${esc(aw('compressionAnalyticsTotalRequests', 'requests'))}</th><th>${esc(aw('compressionSaved', 'saved'))}</th></tr></thead><tbody id="cs-rows"></tbody></table>`;
@@ -2354,7 +2469,7 @@ PAGES.providerstats = {
     const pw = (k, fb) => T('providerStats.' + k) || fb;
     const aw2 = (k, fb) => T('analytics.' + k) || fb;
     return `
-    <h1>${esc(T('sidebar.providerStats') || 'Provider Stats')}</h1>
+    <h2>${esc(T('sidebar.providerStats') || 'Provider Stats')}</h2>
     <p class="muted small">${esc(pw('subtitle', 'Latency, errors and tokens per provider, from the durable request history'))}</p>
     <table><thead><tr><th>${esc(pw('provider', 'provider'))}</th><th>${esc(pw('format', 'format'))}</th><th>${esc(pw('requests', 'requests'))}</th><th>${esc(T('common.errors') || pw('success', 'errors'))}</th><th>${esc(pw('rate', 'success'))}</th><th>${esc(pw('avgLatency', 'avg ms'))}</th><th>${esc(pw('tokensIn', 'tokens in'))} / ${esc(pw('tokensOut', 'out'))}</th><th class="num">${esc(aw2('utilizationInFlight', 'in-flight'))}</th><th>${esc(T('providers.cooldown') || 'cooldown')}</th></tr></thead><tbody id="ps-rows"></tbody></table>
     <p class="muted small" id="ps-note"></p>`;
@@ -2827,7 +2942,7 @@ PAGES.cachehealth = {
   body: () => {
     const cw2 = (k, fb) => T('cache.' + k) || fb;
     return `
-    <h1>${esc(T('sidebar.cache') || 'Cache health')}</h1>
+    <h2>${esc(T('sidebar.cache') || 'Cache health')}</h2>
     <p class="muted small">${esc(cw2('description', 'Semantic cache and dedup/compression effectiveness'))}</p>
     <div class="cards" id="ch2-cards"></div>
     <div id="ch2-note" class="na-note" style="margin-top:12px"></div>`;
@@ -2990,22 +3105,7 @@ PAGES.clicode = {
   },
 };
 
-// ── Help: changelog (no CHANGELOG.md is shipped in this repo — release notes
-// live in the upstream git history) ──
-PAGES.changelog = {
-  title: 'Changelog',
-  body: () => `
-    <div class="section-card">
-      <div class="section-head">
-        <span class="plogo" style="background:rgba(229,172,130,.16);color:var(--color-accent-light)"><span class="material-symbols-outlined">campaign</span></span>
-        <div>
-          <h3>Changelog</h3>
-          <div class="muted small">Release notes</div>
-        </div>
-      </div>
-      <div class="info-strip">This repository ships no CHANGELOG file. Release notes live in the upstream git history — see the <a href="https://github.com/diegosouzapw/OmniRoute/releases" target="_blank" rel="noreferrer">upstream releases page ↗</a>.</div>
-    </div>`,
-};
+// Changelog migrated to Preact in pages/settings.js (legacy-final).
 
 // ── health polling ──
 async function pollHealth() {

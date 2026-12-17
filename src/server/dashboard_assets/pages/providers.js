@@ -18,6 +18,7 @@
 .pv2-tile{text-align:left;background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-4);display:grid;gap:var(--sp-3);cursor:pointer;color:inherit;font:inherit;width:100%}
 .pv2-tile:hover{border-color:var(--color-primary)} .pv2-tile:focus-visible{outline:2px solid var(--color-primary);outline-offset:2px}
 .pv2-tile-top{display:flex;gap:var(--sp-2);align-items:flex-start}
+.pv2-logo-text{font-size:11px;font-weight:700;letter-spacing:.02em}
 .pv2-logo{width:32px;height:32px;flex:0 0 auto;border-radius:var(--r-1);display:grid;place-items:center;background:var(--color-bg-alt);border:1px solid var(--color-border);color:var(--color-primary)}
 .pv2-tile h3{margin:0;font-size:var(--fs-4);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv2-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--sp-2)}
@@ -271,6 +272,10 @@
         const models = new Set(); gs.forEach((g) => arr(g.p.models).forEach((m) => models.add(g.id + '/' + m)));
         const keyed = gs.filter((g) => !arr(g.p.serviceKinds).some((k) => /oauth/i.test(k)));
         const oauth = gs.filter((g) => arr(g.p.serviceKinds).some((k) => /oauth/i.test(k)));
+        const BAD_ICONS = new Set(['proxy','dahl','server','opencode','openference','vector_polygon','unorouter']);
+        const ProvIcon = ({ p }) => (p.iconText || BAD_ICONS.has(p.icon))
+          ? html`<span class="pv2-logo-text" aria-hidden="true">${p.iconText || (p.name || p.id || '?').slice(0, 2)}</span>`
+          : html`<${Icon} name=${p.icon || 'dns'} />`;
         const tile = (g) => { const p = g.p, cd = num(p.cooldownMs);
           const synced = g.conns.map(cSynced).filter(Boolean);
           const quota = data.quotas[g.id] || {};
@@ -282,7 +287,7 @@
               aria-label=${(p.name || g.id) + ' — ' + status}
               onClick=${(e) => { if (!e.target.closest('button')) openDetail(g.id); }}
               onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(g.id); } }}>
-            <div class="pv2-tile-top"><span class="pv2-logo"><${Icon} name=${p.icon || 'dns'} /></span>
+            <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIcon} p=${p} /></span>
               <div class="pv2-grow"><h3 title=${g.id}>${p.name || g.id}</h3>
                 <span class="ui-small ui-muted">${arr(p.serviceKinds).slice(0, 2).map((k) => KIND[k] || k).join(' · ') || 'Chat'}
                 ${p.baseUrl ? ' · ' + String(p.baseUrl).replace(/^https?:\/\//, '').replace(/\/.*$/, '') : ''}</span></div>
@@ -329,7 +334,7 @@
               aria-label=${'Add ' + (p.name || p.id)}
               onClick=${() => setDrawer({ kind:'conn', provider:p.id })}
               onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setDrawer({ kind:'conn', provider:p.id }); } }}>
-              <div class="pv2-tile-top"><span class="pv2-logo"><${Icon} name=${p.icon || 'dns'} /></span>
+              <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIcon} p=${p} /></span>
                 <div class="pv2-grow"><h3 title=${p.id}>${p.name || p.id}</h3>
                 <span class="ui-small ui-muted">${arr(p.serviceKinds).slice(0, 2).map((k) => KIND[k] || k).join(' · ')}</span></div>
                 <${Icon} name="add" /></div>
@@ -439,7 +444,7 @@
         const website = typeof safeHttpUrl === 'function' ? safeHttpUrl(p.website) : null;
         return html`<div class="pv2-stack">
           <div><${Button} variant="ghost" sm icon="arrow_back" onClick=${back}>All providers<//></div>
-          <div class="pv2-tile-top"><span class="pv2-logo"><${Icon} name=${p.icon || 'dns'} /></span>
+          <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIcon} p=${p} /></span>
             <div class="pv2-grow"><h2 style="margin:0">${p.name || g.id}</h2>
               <span class="ui-small ui-muted">${g.conns.length} connection${g.conns.length === 1 ? '' : 's'}
               ${g.st.ok ? ' · ' + g.st.ok + ' connected' : ''}${g.st.err ? ' · ' + g.st.err + ' error' : ''}

@@ -590,6 +590,7 @@
         });
         section.setAttribute('aria-labelledby', 'pq-tab-' + qtab);
         window.__quotaTab = qtab;
+        history.replaceState(history.state, '', '/dashboard/quota' + (qtab === 'overview' ? '' : '?tab=' + qtab));
         if (qtab === 'limits' && PAGES.limits) {
           section.innerHTML = PAGES.limits.body();
           await PAGES.limits.after();

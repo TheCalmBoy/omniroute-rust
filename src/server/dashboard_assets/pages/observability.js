@@ -891,6 +891,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       let tab = window.__logsTab === 'export' ? 'export' : 'requests';
       const renderTab = async () => {
         window.__logsTab = tab;
+        history.replaceState(history.state, '', '/dashboard/logs' + (tab === 'requests' ? '' : '?tab=' + tab));
         document.querySelectorAll('[data-lgtab]').forEach((b) =>
           b.setAttribute('aria-selected', String(b.dataset.lgtab === tab)));
         section.setAttribute('aria-labelledby', 'lg-tab-' + tab);
