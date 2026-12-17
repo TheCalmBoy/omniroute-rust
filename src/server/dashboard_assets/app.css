@@ -1193,3 +1193,33 @@ html[data-theme="light"] .st-page .ui-btn.danger, html[data-theme="light"] .st-p
   .cc-toolbar .ui-btn.primary { margin-left: 0; }
   .cc-base { flex: 1 1 100%; }
 }
+
+/* ── Compression settings page: pipeline, engines, LRC, runtime values ── */
+.cp-intro { margin: 8px 0 12px; max-width: 72ch; }
+.cp-intro a { color: var(--color-accent-light); text-decoration: underline; }
+.cp-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 12px 0 16px; }
+.cp-toolbar .ui-btn.primary { margin-left: auto; }
+.cp-card { margin-bottom: 16px; }
+.cp-card h3 { margin: 0 0 8px; font-size: 15px; font-weight: 650; }
+.cp-note { margin: 0 0 12px; max-width: 72ch; }
+.cp-switch { min-height: 32px; }
+.cp-switch input { width: 18px; height: 18px; flex: none; accent-color: var(--color-primary); }
+.cp-grid { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); margin: 0; }
+.cp-grid dd { margin: 0; }
+.cp-field { display: grid; gap: 4px; align-content: start; min-width: 0; }
+.cp-field > label { font-size: 12px; color: var(--color-text-muted); overflow-wrap: anywhere; }
+.cp-field input, .cp-field select { width: 100%; min-width: 0; min-height: 32px; box-sizing: border-box; }
+.cp-field-label { display: grid; gap: 4px; font-size: 12px; color: var(--color-text-muted); }
+.cp-field-label select { min-height: 32px; }
+.cp-actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-top: 16px; }
+.cp-detail { background: none; border: 0; padding: 4px 2px; min-height: 24px; font: inherit; font-size: 12px; color: var(--color-accent-light); text-decoration: underline; cursor: pointer; }
+.cp-current { outline: 2px solid var(--color-primary); outline-offset: 2px; border-radius: var(--radius-control); }
+.cp-page .engine-row { flex-wrap: wrap; }
+.cp-page .engine-controls { flex-wrap: wrap; }
+.cp-page button:focus-visible, .cp-page input:focus-visible, .cp-page select:focus-visible, .cp-page a:focus-visible {
+  outline: 2px solid var(--color-primary); outline-offset: 2px;
+}
+@media (max-width: 480px) {
+  .cp-toolbar .ui-btn.primary { margin-left: 0; }
+  .cp-page .engine-controls { flex: 1 1 100%; }
+}

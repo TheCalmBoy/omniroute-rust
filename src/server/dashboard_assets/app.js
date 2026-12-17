@@ -487,7 +487,10 @@ function setPage(id, { sync = true, itemId = null, push = false } = {}) {
   document.body.classList.remove('page-wide');
   // Resolve the entry from the item we navigated to, else the URL's path
   // segment, else any entry for the page.
-  const preferId = itemId || (location.pathname.split('/').filter(Boolean).pop() || '');
+  // Exact path lookup first: entries like context-caveman (/dashboard/context/
+  // caveman) never match by last segment alone and fell back to the page's
+  // first entry, rewriting deep links to it.
+  const preferId = itemId || (itemFromPath(location.pathname) || {}).id || (location.pathname.split('/').filter(Boolean).pop() || '');
   const it = navItemFor(id, preferId);
   // The resolved entry is the authority on which sidebar row is current —
   // history restores and deep links never pass an itemId.
@@ -1178,109 +1181,232 @@ PAGES.runtime = {
   },
 };
 
+// ── Compression settings ──
+// Migrated onto the shared primitives (ui/boot.js): one toolbar row with
+// Save as the sole primary (the LRC save is ghost), h2 -> h3 -> h4 heading
+// order, labelled switches/selects/inputs, and loading / empty / error
+// states. Endpoints, posted bodies, and settings values are unchanged.
+// Fourteen sidebar entries route to this one page (shell.js collapses them
+// into a group); the entry the user arrived from highlights its engine row
+// or section instead of every entry landing on an identical page top.
+// Per-engine switches were display-only in the legacy page (no handler, and
+// POST /v1/compression has no per-engine field), so they are disabled with
+// a note rather than pretending to persist — flagged for eris in the PR.
 PAGES.compression = {
   title: 'Compression Settings',
   body: () => {
     const pw = (k, fb) => T('sidebar.' + k) || fb;
     const cw = (k, fb) => T('common.' + k) || fb;
+    const prim = window.uiPrimitives;
     return `
-    <div class="section-card">
-      <div class="section-head">
-        <span class="plogo" style="background:rgba(229,172,130,.16);color:var(--color-accent-light)"><span class="material-symbols-outlined">compress</span></span>
-        <div>
-          <h3>${esc(pw('contextSettings', 'Prompt compression'))}</h3>
-          <div class="muted small">${esc(pw('contextSettingsSubtitle', 'Compress prompts before they reach the provider to cut token usage'))}</div>
-          <a class="muted small" href="https://github.com/diegosouzapw/OmniRoute" target="_blank">${esc(cw('fullDocs', 'Full compression guide'))} ↗</a>
-        </div>
-        <label class="switch" style="margin-left:auto"><input type="checkbox" id="c-enabled"><span></span></label>
-      </div>
+    <div class="cp-page">
+    <div class="section-title">
+      <h2 style="margin:0">${esc(pw('contextSettings', 'Prompt compression'))}</h2>
+      <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
+    </div>
+    <p class="muted small cp-intro">${esc(pw('contextSettingsSubtitle', 'Compress prompts before they reach the provider to cut token usage'))}
+      <a href="https://github.com/diegosouzapw/OmniRoute" target="_blank" rel="noopener noreferrer" aria-label="${esc(cw('fullDocs', 'Full compression guide'))} (opens in new tab)">${esc(cw('fullDocs', 'Full compression guide'))} <span aria-hidden="true">↗</span></a></p>
+    <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
+      <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
+      <span id="c-msg" class="small" role="status" aria-live="polite"></span>
+      <button type="button" class="ui-btn primary" id="c-save">${esc(cw('save', 'Save'))}</button>
+    </div>
+    <div id="cp-state">${prim ? prim.stateLoading('Loading compression settings') : ''}</div>
+    <div id="cp-content" hidden>
+    <section class="section-card cp-card" id="cp-pipeline-card" aria-labelledby="cp-pipeline-h">
+      <h3 id="cp-pipeline-h">${esc(cw('activePipeline', 'Effective pipeline'))}</h3>
       <div class="info-strip" id="c-pipeline">—</div>
       <div class="info-strip" id="c-autobudget">—</div>
-    </div>
-    <div class="section-card" id="c-engines"></div>
-    <div class="section-card" id="c-lrc">
-      <h3 style="margin:0 0 4px">LRC <span class="muted small">${esc(T('compression.lrcSubtitle') || 'Layered Reversible Compression')}</span></h3>
-      <div class="muted small" style="margin-bottom:12px">${esc(T('compression.lrcHint') || 'Bucket-aware, fail-open pipeline: protect → lossless → lossy-reversible → gate → ledger. Targets historical reasoning, tool-call arguments, tool results and tools schema — the payload the text-level engines never touch.')}</div>
-      <div class="engine-row" style="margin-bottom:10px">
+    </section>
+    <section class="section-card cp-card" id="cp-engines-card" aria-labelledby="cp-engines-h">
+      <h3 id="cp-engines-h">${esc(cw('engines', 'Engines'))}</h3>
+      <p class="muted small cp-note">${esc(cw('engineTogglesNote', 'Per-engine switches show the current pipeline only — the compression API does not persist them. Use the global switch above and the default mode.'))}</p>
+      <div id="c-engines"></div>
+    </section>
+    <section class="section-card cp-card" id="c-lrc" aria-labelledby="cp-lrc-h">
+      <h3 id="cp-lrc-h">LRC <span class="muted small">${esc(T('compression.lrcSubtitle') || 'Layered Reversible Compression')}</span></h3>
+      <p class="muted small cp-note">${esc(T('compression.lrcHint') || 'Bucket-aware, fail-open pipeline: protect → lossless → lossy-reversible → gate → ledger. Targets historical reasoning, tool-call arguments, tool results and tools schema — the payload the text-level engines never touch.')}</p>
+      <div class="engine-row">
         <div class="engine-main">
-          <div class="engine-title">LRC <span class="muted small">${esc(T('compression.lrcEngine') || 'engine')}</span></div>
+          <h4 class="engine-title">LRC <span class="muted small">${esc(T('compression.lrcEngine') || 'engine')}</span></h4>
           <div class="muted small">${esc(T('compression.lrcEngineDesc') || 'Reversible compression with 100% protected-fragment fidelity')}</div>
         </div>
         <div class="engine-controls">
-          <select data-lrc="lrc_profile" title="${esc(T('compression.lrcFieldProfile') || 'profile')}">
-            ${['conservative', 'balanced', 'aggressive', 'extreme'].map((x) => `<option value="${x}">${esc(T('compression.lrcProfile_' + x) || x)}</option>`).join('')}
-          </select>
-          <label class="switch"><input type="checkbox" id="c-lrc-on"><span></span></label>
+          <label class="cp-field-label" for="cp-lrc-profile">${esc(T('compression.lrcFieldProfile') || 'profile')}
+            <select id="cp-lrc-profile" data-lrc="lrc_profile">
+              ${['conservative', 'balanced', 'aggressive', 'extreme'].map((x) => `<option value="${x}">${esc(T('compression.lrcProfile_' + x) || x)}</option>`).join('')}
+            </select></label>
+          <label class="switch cp-switch"><input type="checkbox" id="c-lrc-on"> <span>${esc(cw('useLrc', 'Use LRC'))}</span></label>
         </div>
       </div>
-      <div class="metric-grid" id="c-lrc-values"></div>
-      <div style="margin-top:12px"><button class="save" id="c-lrc-save">${esc(cw('save', 'Save'))}</button>
-        <span id="c-lrc-msg" class="small" style="margin-left:10px"></span></div>
+      <div class="metric-grid cp-grid" id="c-lrc-values"></div>
+      <div class="cp-actions"><button type="button" class="ui-btn ghost" id="c-lrc-save">${esc(cw('saveLrc', 'Save LRC settings'))}</button>
+        <span id="c-lrc-msg" class="small" role="status" aria-live="polite"></span></div>
+    </section>
+    <section class="section-card cp-card" id="cp-runtime-card" aria-labelledby="cp-runtime-h">
+      <h3 id="cp-runtime-h">${esc(cw('manualConfig', 'Runtime values'))}</h3>
+      <dl class="metric-grid cp-grid" id="c-values"></dl>
+    </section>
     </div>
-    <div class="section-card">
-      <h3 style="margin:0 0 4px">${esc(pw('contextGroup', 'Engines'))}</h3>
-      <div class="muted small" style="margin-bottom:10px">${esc(cw('manualConfig', 'Runtime values'))}</div>
-      <div class="metric-grid" id="c-values"></div>
-      <div style="margin-top:12px"><button class="save" id="c-save">${esc(cw('save', 'Save'))}</button>
-        <span id="c-msg" class="small" style="margin-left:10px"></span></div>
     </div>`;
   },
   after: async () => {
     const cw = (k, fb) => T('common.' + k) || fb;
-    const c = obj(await api('/v1/compression').catch(() => null));
-    const ENGINES = [
-      ['session-dedup', 'SESSION-DEDUP', T('compression.sessionDedup') || 'Cross-turn block deduplication', 'safe', false],
-      ['ccr', 'CCR', T('compression.ccr') || 'Content-addressed retrieval markers', 'safe', false],
-      ['lite', 'LITE', T('compression.lite') || 'Whitespace and formatting cleanup', 'safe', false],
-      ['rtk', 'RTK', T('compression.rtk') || 'Command-output filtering', null, true],
-      ['codex-responses', 'CODEX-RESPONSES', T('compression.codexResponses') || 'Conservative compaction of supported Responses tool output', null, false],
-      ['headroom', 'HEADROOM', T('compression.headroom') || 'Tabular JSON compaction', 'safe', false],
-      ['caveman', 'CAVEMAN', T('compression.caveman') || 'Rule-engine prompt compression', 'safe', false],
-      ['aggressive', 'AGGRESSIVE', T('compression.aggressive') || 'Summary + aging of old turns', null, false],
-      ['ultra', 'ULTRA', T('compression.ultra') || 'Heuristic score pruning', null, false],
-    ];
-    const active = c.enabled;
-    $('c-enabled').checked = active;
-    $('c-pipeline').innerHTML = `<b>${cw('activePipeline', 'Effective pipeline')}</b>: ${cw('mode', 'mode')}: <code>${esc(c.default_mode)}</code>`;
-    $('c-autobudget').innerHTML = `<b>${cw('adaptiveBudget', 'Adaptive context budget')}</b>: ${c.auto_trigger_tokens > 0 ? `${c.auto_trigger_tokens} tokens → ${esc(c.auto_trigger_mode)}` : esc(cw('disabled', 'off'))}`;
-    $('c-engines').innerHTML = `<h3 style="margin:0 0 8px">${esc(cw('engines', 'Engines'))}</h3>` + ENGINES.map(([id, label, desc, safety, hasIntensity]) => `
-      <div class="engine-row">
+    const prim = window.uiPrimitives;
+    const notify = (msg, ok = true) => { if (prim) prim.toast(msg, ok); else toast(msg, ok); };
+    let c = null;
+
+    const summary = () => {
+      if (!c) return;
+      $('cp-summary').textContent = `${c.enabled ? cw('enabled', 'enabled') : cw('disabled', 'disabled')} · ${cw('mode', 'mode')} ${c.default_mode || '—'}`;
+    };
+
+    const render = () => {
+      const ENGINES = [
+        ['session-dedup', 'SESSION-DEDUP', T('compression.sessionDedup') || 'Cross-turn block deduplication', 'safe', false],
+        ['ccr', 'CCR', T('compression.ccr') || 'Content-addressed retrieval markers', 'safe', false],
+        ['lite', 'LITE', T('compression.lite') || 'Whitespace and formatting cleanup', 'safe', false],
+        ['rtk', 'RTK', T('compression.rtk') || 'Command-output filtering', null, true],
+        ['codex-responses', 'CODEX-RESPONSES', T('compression.codexResponses') || 'Conservative compaction of supported Responses tool output', null, false],
+        ['headroom', 'HEADROOM', T('compression.headroom') || 'Tabular JSON compaction', 'safe', false],
+        ['caveman', 'CAVEMAN', T('compression.caveman') || 'Rule-engine prompt compression', 'safe', false],
+        ['aggressive', 'AGGRESSIVE', T('compression.aggressive') || 'Summary + aging of old turns', null, false],
+        ['ultra', 'ULTRA', T('compression.ultra') || 'Heuristic score pruning', null, false],
+      ];
+      const active = c.enabled;
+      $('c-enabled').checked = active;
+      summary();
+      $('c-pipeline').innerHTML = `<b>${esc(cw('activePipeline', 'Effective pipeline'))}</b>: ${esc(cw('mode', 'mode'))}: <code>${esc(c.default_mode || '—')}</code>`;
+      $('c-autobudget').innerHTML = `<b>${esc(cw('adaptiveBudget', 'Adaptive context budget'))}</b>: ${Number(c.auto_trigger_tokens) > 0 ? `${esc(String(c.auto_trigger_tokens))} tokens → ${esc(c.auto_trigger_mode || '—')}` : esc(cw('disabled', 'off'))}`;
+      $('c-engines').innerHTML = ENGINES.map(([id, label, desc, safety, hasIntensity]) => `
+      <div class="engine-row" id="cp-engine-${esc(id)}">
         <div class="engine-main">
-          <div class="engine-title">${esc(label)} <span class="muted small">${esc(id.toUpperCase())}</span></div>
+          <h4 class="engine-title">${esc(label)} <span class="muted small">${esc(id.toUpperCase())}</span></h4>
           <div class="muted small">${esc(desc)}</div>
           <div class="engine-badges">
             ${safety ? `<span class="tag">${esc(cw('safeDefault', 'safe default'))}</span>` : ''}
-            <a class="muted small" href="#" data-detail="${esc(id)}">${esc(cw('details', 'details'))}</a>
+            <button type="button" class="cp-detail" data-detail="${esc(id)}" aria-label="${esc(label)} ${esc(cw('details', 'details'))}">${esc(cw('details', 'details'))}</button>
           </div>
         </div>
         <div class="engine-controls">
-          ${hasIntensity ? `<select data-intensity="${esc(id)}">${['minimal', 'standard', 'aggressive'].map((x) => `<option ${x === (c.rtk_intensity || 'standard') ? 'selected' : ''}>${x}</option>`).join('')}</select>` : ''}
-          <label class="switch"><input type="checkbox" data-engine="${esc(id)}" ${active && ['lite', 'caveman'].includes(id) ? 'checked' : ''}><span></span></label>
+          ${hasIntensity ? `<label class="cp-field-label" for="cp-rtk-intensity">${esc(cw('rtkIntensity', 'RTK intensity'))}
+            <select id="cp-rtk-intensity" data-intensity="${esc(id)}">${['minimal', 'standard', 'aggressive'].map((x) => `<option ${x === (c.rtk_intensity || 'standard') ? 'selected' : ''}>${x}</option>`).join('')}</select></label>` : ''}
+          <label class="switch cp-switch"><input type="checkbox" data-engine="${esc(id)}" disabled ${active && ['lite', 'caveman'].includes(id) ? 'checked' : ''} aria-label="${esc(label)} ${esc(cw('engineDisplayOnly', 'engine, display only'))}"> <span>${esc(cw('displayOnly', 'display only'))}</span></label>
         </div>
       </div>`).join('');
-    $('c-engines').querySelectorAll('[data-detail]').forEach((a) => a.addEventListener('click', (e) => {
-      e.preventDefault();
-      toast(`${a.dataset.detail}: ${cw('detailsInDocs', 'see the compression guide for the full rule set')}`);
-    }));
-    $('c-values').innerHTML = Object.entries({
-      default_mode: c.default_mode,
-      auto_trigger_tokens: c.auto_trigger_tokens,
-      auto_trigger_mode: c.auto_trigger_mode,
-      caveman_intensity: c.caveman_intensity,
-      preserve_system_prompt: c.preserve_system_prompt,
-      compress_roles: arr(c.compress_roles).join(','),
-      min_message_length: c.min_message_length,
-      ultra_compression_rate: c.ultra_compression_rate,
-      ultra_min_score: c.ultra_min_score,
-      aggressive_max_tokens_per_message: c.aggressive_max_tokens_per_message,
-      aggressive_min_savings: c.aggressive_min_savings,
-      rtk_max_lines: c.rtk_max_lines,
-    }).map(([k, v]) => `<div><span class="muted small">${esc(k)}</span><b>${esc(String(v))}</b></div>`).join('');
+      $('c-engines').querySelectorAll('[data-detail]').forEach((b) => b.addEventListener('click', () => {
+        notify(`${b.dataset.detail}: ${cw('detailsInDocs', 'see the compression guide for the full rule set')}`);
+      }));
+      $('c-values').innerHTML = Object.entries({
+        default_mode: c.default_mode,
+        auto_trigger_tokens: c.auto_trigger_tokens,
+        auto_trigger_mode: c.auto_trigger_mode,
+        caveman_intensity: c.caveman_intensity,
+        preserve_system_prompt: c.preserve_system_prompt,
+        compress_roles: arr(c.compress_roles).join(','),
+        min_message_length: c.min_message_length,
+        ultra_compression_rate: c.ultra_compression_rate,
+        ultra_min_score: c.ultra_min_score,
+        aggressive_max_tokens_per_message: c.aggressive_max_tokens_per_message,
+        aggressive_min_savings: c.aggressive_min_savings,
+        rtk_max_lines: c.rtk_max_lines,
+      }).map(([k, v]) => `<div><dt class="muted small">${esc(k)}</dt><dd><b>${esc(v === undefined || v === null || v === '' ? '—' : String(v))}</b></dd></div>`).join('');
+      // ---- LRC block -------------------------------------------------------
+      const lrcProfile = (c.lrc_profile || 'balanced');
+      const lrcSel = $('cp-lrc-profile');
+      if (lrcSel) lrcSel.value = lrcProfile;
+      $('c-lrc-on').checked = active && (c.default_mode === 'lrc' || c.lrc_profile !== undefined);
+      const LRC_FIELDS = [
+        ['lrc_schema', c.lrc_schema || 'preset', ['preset', 'off', 'spec', 'stub', 'prune'], 'lrcFieldSchema'],
+        ['lrc_reasoning', c.lrc_reasoning || 'preset', ['preset', 'off', 'auto', 'on'], 'lrcFieldReasoning'],
+        ['lrc_filter', c.lrc_filter || 'preset', ['preset', 'off', 'light', 'full'], 'lrcFieldFilter'],
+      ];
+      const LRC_NUM = [
+        ['lrc_recent_turns', c.lrc_recent_turns, 0, 50, 'lrcFieldRecentTurns'],
+        ['lrc_args_min_tokens', c.lrc_args_min_tokens, 0, 4096, 'lrcFieldArgsMinTokens'],
+        ['lrc_text_min_tokens', c.lrc_text_min_tokens, 0, 8192, 'lrcFieldTextMinTokens'],
+        ['lrc_head_lines', c.lrc_head_lines, 0, 500, 'lrcFieldHeadLines'],
+        ['lrc_tail_lines', c.lrc_tail_lines, 0, 500, 'lrcFieldTailLines'],
+        ['lrc_dump_max_files', c.lrc_dump_max_files, 0, 100000, 'lrcFieldDumpMaxFiles'],
+      ];
+      $('c-lrc-values').innerHTML = [
+        ...LRC_FIELDS.map(([k, v, opts, lk]) => `<div class="cp-field"><label for="cp-${esc(k)}">${esc(T('compression.' + lk) || k)}</label><select id="cp-${esc(k)}" data-lrc="${esc(k)}">${opts.map((o) => `<option value="${esc(o)}" ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></div>`),
+        ...LRC_NUM.map(([k, v, lo, hi, lk]) => `<div class="cp-field"><label for="cp-${esc(k)}">${esc(T('compression.' + lk) || k)}</label><input type="number" id="cp-${esc(k)}" data-lrc="${esc(k)}" min="${lo}" max="${hi}" inputmode="numeric" value="${v === undefined || v === null ? '' : esc(String(v))}"></div>`),
+        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_retire_args" ${c.lrc_retire_args ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldRetireArgs') || 'lrc_retire_args')}</span></label></div>`,
+        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_dedupe_results" ${c.lrc_dedupe_results ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldDedupeResults') || 'lrc_dedupe_results')}</span></label></div>`,
+        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_trim_assistant_text" ${c.lrc_trim_assistant_text ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldTrimAssistantText') || 'lrc_trim_assistant_text')}</span></label></div>`,
+        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_dump" ${c.lrc_dump ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldDump') || 'lrc_dump')}</span></label></div>`,
+        `<div class="cp-field"><label for="cp-lrc_dump_dir">${esc(T('compression.lrcFieldDumpDir') || 'lrc_dump_dir')}</label><input type="text" id="cp-lrc_dump_dir" data-lrc="lrc_dump_dir" value="${esc(c.lrc_dump_dir || '')}"></div>`,
+      ].join('');
+      // Highlight where the sidebar entry the user came from points.
+      const ENTRY_TARGET = {
+        'context-settings': 'cp-pipeline-card',
+        'context-combos': 'cp-engines-card',
+        'compression-studio': 'cp-engines-card',
+        'compression-exclusions': 'cp-runtime-card',
+        'context-caveman': 'cp-engine-caveman',
+        'context-rtk': 'cp-engine-rtk',
+        'context-headroom': 'cp-engine-headroom',
+        'context-session-dedup': 'cp-engine-session-dedup',
+        'context-ccr': 'cp-engine-ccr',
+        'context-lite': 'cp-engine-lite',
+        'context-aggressive': 'cp-engine-aggressive',
+        'context-ultra': 'cp-engine-ultra',
+      };
+      const target = document.getElementById(ENTRY_TARGET[CURRENT_ITEM] || '');
+      if (target && CURRENT_ITEM !== 'context-settings') {
+        target.classList.add('cp-current');
+        target.scrollIntoView({ block: 'nearest' });
+      }
+    };
+
+    const load = async () => {
+      const state = $('cp-state');
+      const content = $('cp-content');
+      state.innerHTML = prim ? prim.stateLoading('Loading compression settings') : '';
+      content.hidden = true;
+      let data;
+      try {
+        data = obj(await api('/v1/compression'));
+      } catch (e) {
+        c = null;
+        $('cp-summary').textContent = cw('unavailable', 'unavailable');
+        state.innerHTML = prim
+          ? prim.stateError(cw('compressionUnavailable', 'Compression settings unavailable.'), 'id="cp-retry"')
+          : `<div class="ui-error" role="alert">${esc(cw('compressionUnavailable', 'Compression settings unavailable.'))}</div>`;
+        const retry = $('cp-retry');
+        if (retry) retry.addEventListener('click', load);
+        return;
+      }
+      if (!Object.keys(data).length) {
+        c = null;
+        $('cp-summary').textContent = cw('unavailable', 'unavailable');
+        state.innerHTML = prim
+          ? prim.stateEmpty('compress', cw('compressionEmpty', 'No compression settings returned.'), '<button type="button" class="ui-btn ghost" id="cp-retry">Retry</button>')
+          : '';
+        const retry = $('cp-retry');
+        if (retry) retry.addEventListener('click', load);
+        return;
+      }
+      c = data;
+      state.innerHTML = '';
+      content.hidden = false;
+      render();
+    };
+
     $('c-enabled').addEventListener('change', async () => {
-      await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: $('c-enabled').checked }) });
-      toast($('c-enabled').checked ? cw('enabled', 'enabled') : cw('disabled', 'disabled'));
+      const box = $('c-enabled');
+      try {
+        await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: box.checked }) });
+        if (c) { c.enabled = box.checked; summary(); }
+        notify(box.checked ? cw('enabled', 'enabled') : cw('disabled', 'disabled'));
+      } catch (e) {
+        box.checked = !box.checked;
+        notify(cw('saveFailed', 'save failed'), false);
+      }
     });
     $('c-save').addEventListener('click', async () => {
+      if (!c) return;
       const body = {
         enabled: $('c-enabled').checked,
         default_mode: c.default_mode,
@@ -1288,38 +1414,19 @@ PAGES.compression = {
       };
       try {
         await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        c.enabled = body.enabled;
+        summary();
         $('c-msg').innerHTML = `<span class="s-ok">${esc(cw('saved', 'saved'))}</span> <span class="muted small">${esc(cw('persistedTo', 'persisted to'))} <code>${esc((c.persisted_path || 'omniroute.toml'))}</code></span>`;
-      } catch { $('c-msg').innerHTML = `<span class="s-err">${esc(cw('saveFailed', 'save failed'))}</span>`; }
+        if (prim) prim.announce(cw('saved', 'saved'));
+      } catch (e) {
+        $('c-msg').innerHTML = `<span class="s-err">${esc(cw('saveFailed', 'save failed'))}</span>`;
+        notify(cw('saveFailed', 'save failed'), false);
+      }
     });
-    // ---- LRC block -------------------------------------------------------
-    const lrcProfile = (c.lrc_profile || 'balanced');
-    const lrcSel = $('c-lrc').querySelector('[data-lrc="lrc_profile"]');
-    if (lrcSel) lrcSel.value = lrcProfile;
-    $('c-lrc-on').checked = active && (c.default_mode === 'lrc' || c.lrc_profile !== undefined);
-    const LRC_FIELDS = [
-      ['lrc_schema', c.lrc_schema || 'preset', ['preset', 'off', 'spec', 'stub', 'prune'], 'lrcFieldSchema'],
-      ['lrc_reasoning', c.lrc_reasoning || 'preset', ['preset', 'off', 'auto', 'on'], 'lrcFieldReasoning'],
-      ['lrc_filter', c.lrc_filter || 'preset', ['preset', 'off', 'light', 'full'], 'lrcFieldFilter'],
-    ];
-    const LRC_NUM = [
-      ['lrc_recent_turns', c.lrc_recent_turns, 0, 50, 'lrcFieldRecentTurns'],
-      ['lrc_args_min_tokens', c.lrc_args_min_tokens, 0, 4096, 'lrcFieldArgsMinTokens'],
-      ['lrc_text_min_tokens', c.lrc_text_min_tokens, 0, 8192, 'lrcFieldTextMinTokens'],
-      ['lrc_head_lines', c.lrc_head_lines, 0, 500, 'lrcFieldHeadLines'],
-      ['lrc_tail_lines', c.lrc_tail_lines, 0, 500, 'lrcFieldTailLines'],
-      ['lrc_dump_max_files', c.lrc_dump_max_files, 0, 100000, 'lrcFieldDumpMaxFiles'],
-    ];
-    $('c-lrc-values').innerHTML = [
-      ...LRC_FIELDS.map(([k, v, opts, lk]) => `<div><span class="muted small">${esc(T('compression.' + lk) || k)}</span><br><select data-lrc="${esc(k)}">${opts.map((o) => `<option value="${esc(o)}" ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></div>`),
-      ...LRC_NUM.map(([k, v, lo, hi, lk]) => `<div><span class="muted small">${esc(T('compression.' + lk) || k)}</span><br><input type="number" data-lrc="${esc(k)}" min="${lo}" max="${hi}" value="${v === undefined || v === null ? '' : esc(String(v))}" style="width:100%"></div>`),
-      `<div><span class="muted small">${esc(T('compression.lrcFieldRetireArgs') || 'lrc_retire_args')}</span><br><label class="switch"><input type="checkbox" data-lrc-bool="lrc_retire_args" ${c.lrc_retire_args ? 'checked' : ''}><span></span></label></div>`,
-      `<div><span class="muted small">${esc(T('compression.lrcFieldDedupeResults') || 'lrc_dedupe_results')}</span><br><label class="switch"><input type="checkbox" data-lrc-bool="lrc_dedupe_results" ${c.lrc_dedupe_results ? 'checked' : ''}><span></span></label></div>`,
-      `<div><span class="muted small">${esc(T('compression.lrcFieldTrimAssistantText') || 'lrc_trim_assistant_text')}</span><br><label class="switch"><input type="checkbox" data-lrc-bool="lrc_trim_assistant_text" ${c.lrc_trim_assistant_text ? 'checked' : ''}><span></span></label></div>`,
-      `<div><span class="muted small">${esc(T('compression.lrcFieldDump') || 'lrc_dump')}</span><br><label class="switch"><input type="checkbox" data-lrc-bool="lrc_dump" ${c.lrc_dump ? 'checked' : ''}><span></span></label></div>`,
-      `<div><span class="muted small">${esc(T('compression.lrcFieldDumpDir') || 'lrc_dump_dir')}</span><br><input type="text" data-lrc="lrc_dump_dir" value="${esc(c.lrc_dump_dir || '')}" style="width:100%"></div>`,
-    ].join('');
     $('c-lrc-save').addEventListener('click', async () => {
-      const body = { lrc_profile: lrcSel ? lrcSel.value : lrcProfile };
+      if (!c) return;
+      const lrcSel = $('cp-lrc-profile');
+      const body = { lrc_profile: lrcSel ? lrcSel.value : (c.lrc_profile || 'balanced') };
       $('c-lrc').querySelectorAll('[data-lrc]').forEach((el) => {
         if (el === lrcSel) return;
         const k = el.dataset.lrc;
@@ -1343,11 +1450,18 @@ PAGES.compression = {
       try {
         const r = await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         const where = (r && r.persisted_path) || c.persisted_path || 'omniroute.toml';
+        if (body.enabled !== undefined) { c.enabled = body.enabled; $('c-enabled').checked = body.enabled; }
+        if (body.default_mode) c.default_mode = body.default_mode;
+        summary();
         $('c-lrc-msg').innerHTML = `<span class="s-ok">${esc(cw('saved', 'saved'))}</span> <span class="muted small">${esc(cw('persistedTo', 'persisted to'))} <code>${esc(where)}</code></span>`;
+        if (prim) prim.announce(cw('saved', 'saved'));
       } catch (e) {
         $('c-lrc-msg').innerHTML = `<span class="s-err">${esc(cw('saveFailed', 'save failed'))}</span>`;
+        notify(cw('saveFailed', 'save failed'), false);
       }
     });
+
+    await load();
   },
 };
 
@@ -2988,6 +3102,8 @@ async function bootAuth() {
   CURRENT_ITEM = (() => {
     const seg = (location.pathname.match(/^\/dashboard\/(.+)$/) || [])[1];
     const last = seg ? seg.split('/').filter(Boolean).pop() : '';
+    const exact = itemFromPath(location.pathname);
+    if (exact && exact.p === target) return exact.id;
     for (const sec of NAV) for (const it of sec.items) if (it.p === target && it.id === last) return it.id;
     // A section path (/dashboard/settings, /dashboard/logs) has no last-segment
     // item; land on that section's first entry so the sidebar highlights a real
