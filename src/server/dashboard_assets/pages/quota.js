@@ -359,8 +359,6 @@
             if (!byKind.has(k)) byKind.set(k, []);
             byKind.get(k).push(Number(w.remainingPercent));
           }
-          const credits = filtered.reduce((sum, a) =>
-            sum + (Number(a.balance) || 0) + (Number(a.manualBalance) || 0), 0);
           const cards = [...byKind.entries()].map(([kind, vals]) => {
             const mean = vals.reduce((x, y) => x + y, 0) / vals.length;
             const crit = vals.filter((v) => v <= 10).length;
@@ -373,10 +371,6 @@
               <span class="ui-muted ui-small">Average remaining across reporting accounts — per-account detail below, critical first.</span>
             </div>`;
           });
-          if (credits > 0) cards.push(`<div class="pq-agg-card">
-            <div style="display:flex;gap:8px;align-items:baseline"><b>Credits / balance</b>
-            <span class="num" style="margin-left:auto"><b>${credits.toLocaleString('en-US', { maximumFractionDigits: 2 })}</b></span></div>
-            <span class="ui-muted ui-small">Sum of reported and manual balances across filtered accounts.</span></div>`);
           return cards.length ? `<div class="pq-agg" aria-label="Combined quota across accounts">${cards.join('')}</div>` : '';
         })()}
         <div class="pq-acct-tools">
