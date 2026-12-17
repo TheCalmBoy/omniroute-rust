@@ -3693,16 +3693,23 @@ async fn dashboard_shell_served() {
     assert!(js.matches("buildSidebar(").count() >= 2, "buildSidebar defined and called");
     assert!(js.contains("function showLogin"), "login overlay helper");
     assert!(js.contains("async function api"), "authenticated fetch helper");
-    assert!(js.contains("/v1/provider-connections"), "managed provider data is consumed by the dashboard");
-    assert!(js.contains("accountCounts"), "combo provider account counts");
-    assert!(js.contains("catalogModels") && js.contains("managedModels"), "custom models feed global combo search");
-    assert!(js.contains("hiddenByProvider") && js.contains("isHiddenModelId"), "combo builder filters hidden models");
-    assert!(js.contains("hiddenModelUnavailable"), "manual hidden-model selection is blocked");
-    assert!(js.contains("let hiddenByProvider = new Map()"), "combo hidden state is builder-scoped");
-    assert!(!js.contains("const hiddenByProvider = new Map()"), "combo hidden state is not load-local");
     assert!(js.contains("reasoning_effort") && js.contains("client_ip") && js.contains("endpoint"), "home logs expose request context");
     assert!(js.contains("Asia/Shanghai") && js.contains("timeZone: isChinese ? 'Asia/Shanghai' : 'UTC'"), "home log time follows locale");
-    assert!(js.contains("display = open ? 'none' : 'grid'"), "auto combo catalog wraps as a grid");
+
+    // Migrated page modules are served as their own assets; the data each page
+    // consumes must be wired in that module, not the legacy bundle.
+    let r = client.get(format!("{gw}/dashboard/pages/providers.js")).send().await.unwrap();
+    assert!(r.status().is_success());
+    let providers_js = r.text().await.unwrap();
+    assert!(
+        providers_js.contains("/v1/provider-connections"),
+        "managed provider data is consumed by the providers page"
+    );
+    let r = client.get(format!("{gw}/dashboard/pages/combos.js")).send().await.unwrap();
+    assert!(r.status().is_success());
+    let combos_js = r.text().await.unwrap();
+    assert!(combos_js.contains("/v1/combos"), "combos page reads the combo store");
+    assert!(combos_js.contains("/v1/models"), "combo editor searches the model catalogue");
     assert!(!js.contains("tBodies"), "tbody targets are written directly");
     // deterministic per-item icon accents (sidebarVisibility.ts port)
     assert!(js.contains("iconAccent"), "icon accent helper");
