@@ -1164,8 +1164,15 @@ impl SmartRateLimiter {
                     block = Some(block.map_or(wait, |known: u64| known.max(wait)));
                 }
             }
+            // Headroom only against a real cap: a user limit, or a tight
+            // learned interval. A bare lower bound is a floor the provider
+            // has already proven it allows, not a ceiling — treating it as
+            // a cap scored every just-used key 0 and forced rotation away
+            // from warm caches after a single request.
             let headroom_cap = user.or_else(|| {
-                interval.filter(|i| i.lower > 0).map(|i| i.lower)
+                interval
+                    .filter(|i| i.tight() && i.samples >= 3 && i.lower > 0)
+                    .map(|i| i.lower)
             });
             if let Some(cap) = headroom_cap.filter(|c| *c > 0) {
                 let remaining = 1.0 - (usage[&dim] as f64 / cap as f64).min(1.0);

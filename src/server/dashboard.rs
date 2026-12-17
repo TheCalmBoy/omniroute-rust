@@ -2375,6 +2375,7 @@ mod combo_log_filter_tests {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             stream: false,
+            selection_reason: None,
         }
     }
 
@@ -2441,6 +2442,7 @@ mod combo_attribution_tests {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             stream: false,
+            selection_reason: None,
         }
     }
 

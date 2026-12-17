@@ -67,7 +67,7 @@ impl AttemptBudget {
 
 /// Supported strategy ids (for /v1 + validation). `failover` is an accepted
 /// alias of `priority`.
-pub const STRATEGIES: [&str; 10] = [
+pub const STRATEGIES: [&str; 11] = [
     "priority",
     "round-robin",
     "fill-first",
@@ -78,6 +78,7 @@ pub const STRATEGIES: [&str; 10] = [
     "cost-optimized",
     "lkgp",
     "auto",
+    "smart",
 ];
 
 /// Built-in auto-router model ids exposed by the original dashboard/catalog.
@@ -128,6 +129,7 @@ pub fn normalize_strategy(s: &str) -> &'static str {
         "cost-optimized" | "cost" => "cost-optimized",
         "lkgp" | "last-known-good" => "lkgp",
         "auto" => "auto",
+        "smart" => "smart",
         _ => "priority", // unknown → priority
     }
 }
@@ -265,7 +267,7 @@ pub fn candidate_fits(
 }
 
 /// Approximate relative unit cost used by `cost-optimized`.
-fn provider_cost(provider: &str) -> u64 {
+pub(crate) fn provider_cost(provider: &str) -> u64 {
     match provider {
         "ollama" | "lmstudio" | "vllm" => 0,
         "groq" | "deepseek" | "glm" | "kimi" | "zai" | "ollama-cloud" | "dashscope" => 1,
@@ -394,6 +396,24 @@ pub fn order_candidates(
         }
         "cost-optimized" => {
             sub.sort_by_key(|c| provider_cost(&c.provider));
+        }
+        "smart" => {
+            // Candidate-level half of smart selection: prefer idle, cheap,
+            // recently-successful providers. Account-level cache affinity /
+            // quota headroom scoring happens in admit_account.
+            if !preview_only() {
+                sub.sort_by_key(|c| {
+                    (
+                        state.circuits.inflight(&c.provider),
+                        provider_cost(&c.provider),
+                        state
+                            .circuits
+                            .last_success(&c.provider)
+                            .map(|t| t.elapsed().as_nanos())
+                            .unwrap_or(u128::MAX),
+                    )
+                });
+            }
         }
         // priority / fill-first / auto → keep declared order
         _ => {}

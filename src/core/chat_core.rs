@@ -63,6 +63,8 @@ pub struct ChatRequest {
     pub api_key: Option<String>,
     /// `x-omniroute-compression` request header value (per-request override)
     pub compression_header: Option<String>,
+    /// Client session/conversation id header, for cache-affinity pinning.
+    pub session_id: Option<String>,
 }
 
 impl std::fmt::Debug for ChatRequest {
@@ -76,6 +78,21 @@ impl std::fmt::Debug for ChatRequest {
             .field("has_api_key", &self.api_key.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// Session/conversation id from client headers, for cache affinity.
+pub fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    for name in ["x-session-id", "x-omniroute-session", "session-id"] {
+        if let Some(value) = headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= 256)
+        {
+            return Some(value.to_string());
+        }
+    }
+    None
 }
 
 pub fn client_ip_from_headers(headers: &HeaderMap, remote: std::net::SocketAddr) -> Option<String> {
@@ -730,7 +747,21 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         reasoning_effort: req.reasoning_effort,
         requester: req.requester,
         compression_header: req.compression_header,
+        session_id: req.session_id,
     };
+
+    // Cache-affinity identity for smart account selection: hash only,
+    // computed on the post-compression body that actually goes upstream.
+    let (affinity_key, est_prefix_tokens) = crate::router::selection::affinity_for_request(
+        req.session_id.as_deref(),
+        &req.body,
+        crate::compression::estimate_body_tokens(&req.body).max(0) as u64,
+    );
+    let selection_config = state
+        .selection_config
+        .read()
+        .map(|c| c.clone())
+        .unwrap_or_default();
 
     // The request's own size goes into candidate *resolution*, not just the
     // filter below: `auto/*` routers pick the best model a provider has that
@@ -842,6 +873,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 cache_write_tokens: 0,
                 reasoning_tokens: 0,
                 stream: req.stream,
+                selection_reason: None,
             });
             return e.into();
         }
@@ -895,6 +927,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // Set once any candidate has failed with a quota / rate-limit exhaustion:
     // `fallbackOnlyOnQuotaExhaustion` targets stay parked until then.
     let mut quota_seen = false;
+    let mut last_selection_reason: Option<String> = None;
     // Candidates declined only because of a soft gate (provider cooldown /
     // open breaker / rate queue). They stay eligible for the half-open probe
     // pass below, so a transient breaker can no longer hard-fail a combo.
@@ -1096,7 +1129,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // reservations and in-flight guards live inside
             // `try_free_lane_candidate`. Every other provider keeps the
             // quota-gated account draw below.
-            let mut last_try: Option<(Option<crate::state::AccountCredential>, TryResult)> = None;
+            let mut last_try: Option<(
+                Option<crate::state::AccountCredential>,
+                TryResult,
+                Option<String>,
+            )> = None;
             let outcome = if is_opencode_free_lane(&cand.provider, &cand.model) {
                 let (account, result) = try_free_lane_candidate(
                     &state,
@@ -1109,7 +1146,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     &attempt_budget,
                 )
                 .await;
-                AttemptOutcome::Dispatched(account, result)
+                AttemptOutcome::Dispatched(account, result, None)
             } else {
             let mut accounts_left = state.accounts_for(&cand.provider).len().max(1);
             let mut tried_keys: Vec<String> = Vec::new();
@@ -1128,20 +1165,25 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // The last upstream result, kept so a "no sibling left to draw"
             // exit reports it instead of pretending nothing was dispatched.
             let outcome = loop {
-                let (account, permit) = match admit_account(
+                let (account, permit, selection_reason) = match admit_account(
                     &state,
                     &cand.provider,
                     Some(&cand.model),
                     &mut tried_keys,
                     queue_wait_ms,
                     reserved_tokens,
+                    &selection_config,
+                    &affinity_key,
+                    est_prefix_tokens,
                 )
                 .await
                 {
-                    Admit::Ready(account, permit) => (account, permit),
+                    Admit::Ready(account, permit, reason) => (account, permit, reason),
                     Admit::NoAccount => {
                         break match last_try.take() {
-                            Some((account, result)) => AttemptOutcome::Dispatched(account, result),
+                            Some((account, result, reason)) => {
+                                AttemptOutcome::Dispatched(account, result, reason)
+                            }
                             // The first draw is never excluded, so this is the
                             // "nothing to try here" case.
                             None => AttemptOutcome::Undispatchable,
@@ -1173,9 +1215,18 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             lane_egress: None,
                             quota_permit: Some(permit.clone()),
                             attempt_budget: attempt_budget.clone(),
+                            selection_reason: Some(selection_reason.as_str().to_string()),
                         },
                     )
                     .await;
+                    state.selection.record_outcome(
+                        &account
+                            .as_ref()
+                            .map(|a| a.quota_key(&cand.provider))
+                            .unwrap_or_else(|| cand.provider.clone()),
+                        started.elapsed().as_millis() as u64,
+                        matches!(out, TryResult::Responded(..)),
+                    );
                     // Settle the quota permit with what this attempt measured.
                     // A live stream (`usage == None`) is the exception: its
                     // pump owns a clone of the permit and settles the final
@@ -1205,7 +1256,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // account has refused, fall through to the next candidate
                     // so the chain keeps moving.
                     let Some(err) = quota_refusal(&out) else {
-                        break AttemptOutcome::Dispatched(account, out);
+                        break AttemptOutcome::Dispatched(
+                            account,
+                            out,
+                            Some(selection_reason.as_str().to_string()),
+                        );
                     };
                     let subscription = crate::oauth::is_subscription_provider(&cand.provider);
                     // A 429 answers this key, not the model: with a pool of
@@ -1214,7 +1269,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     let quota_retry = err.status == 429;
                     let auth_retry = subscription && matches!(err.status, 401 | 403);
                     if !quota_retry && !auth_retry {
-                        break AttemptOutcome::Dispatched(account, out);
+                        break AttemptOutcome::Dispatched(
+                            account,
+                            out,
+                            Some(selection_reason.as_str().to_string()),
+                        );
                     }
                     if quota_retry {
                         record_rate_limited(
@@ -1237,15 +1296,23 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     if accounts_left == 0
                         || attempt_budget.exhausted()
                         || Instant::now() >= deadline {
-                        break AttemptOutcome::Dispatched(account, out);
+                        break AttemptOutcome::Dispatched(
+                            account,
+                            out,
+                            Some(selection_reason.as_str().to_string()),
+                        );
                     }
                     out
                 };
-                last_try = Some((account, result));
+                last_try = Some((
+                    account,
+                    result,
+                    Some(selection_reason.as_str().to_string()),
+                ));
             };
             outcome
             };
-            let (account, result) = match outcome {
+            let (account, result, selection_reason) = match outcome {
                 // A candidate whose every account is out of quota is skipped,
                 // never failed: the chain keeps walking, and only when nothing
                 // can serve does the request become a 429 carrying the earliest
@@ -1267,7 +1334,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // upstream verdict (the normal failure path below) instead
                     // of pretending this candidate never dispatched.
                     match last_try.take() {
-                        Some((account, result)) => (account, result),
+                        Some((account, result, reason)) => (account, result, reason),
                         None => continue,
                     }
                 }
@@ -1282,13 +1349,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     ));
                     continue;
                 }
-                AttemptOutcome::Dispatched(account, result) => (account, result),
+                AttemptOutcome::Dispatched(account, result, reason) => (account, result, reason),
             };
             // This candidate reached the upstream (or a sibling retry of it
             // did, via `last_try`): chain exhaustion must pass the upstream
             // verdict through instead of reporting a synthetic 503, which is
             // reserved for chains where nothing could be dispatched at all.
             dispatched_any = true;
+            if selection_reason.is_some() {
+                last_selection_reason = selection_reason.clone();
+            }
             let circuit_key = match &account {
                 Some(a) => a.circuit_key(&cand.provider),
                 None => cand.provider.clone(),
@@ -1322,6 +1392,21 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             crate::router::quota::now_ms(),
                         );
                     }
+                    // Cache affinity: pin this conversation to the account
+                    // that served it (re-pin + cold-ingest accounting on
+                    // failover lives in record_served).
+                    state.selection.record_served(
+                        &selection_config,
+                        &cand.provider,
+                        &cand.model,
+                        &affinity_key,
+                        &account
+                            .as_ref()
+                            .map(|a| a.quota_key(&cand.provider))
+                            .unwrap_or_else(|| cand.provider.clone()),
+                        est_prefix_tokens,
+                        crate::router::quota::now_ms(),
+                    );
                     // A live SSE stream reports its usage only at the end, so the pump
                     // writes that entry itself (usage == None).
                     if let Some(u) = usage {
@@ -1357,6 +1442,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             // the gateway then synthesizes SSE here. Hardcoding
                             // `false` hid those rows from `?stream=true`.
                             stream: req.stream,
+                            selection_reason: selection_reason.clone(),
                         });
                     }
                     return attach_compression_header(
@@ -1631,6 +1717,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         cache_write_tokens: 0,
         reasoning_tokens: 0,
         stream: req.stream,
+        selection_reason: last_selection_reason,
     });
     let mut error = ApiError {
         status,
@@ -2241,7 +2328,11 @@ enum Admit {
     /// A charged permit and the account that holds it (`None` = the
     /// config/env credential). Release the permit with the attempt's usage;
     /// for a live stream, clone it into the pump instead.
-    Ready(Option<crate::state::AccountCredential>, Arc<Permit>),
+    Ready(
+        Option<crate::state::AccountCredential>,
+        Arc<Permit>,
+        crate::router::selection::SelectionReason,
+    ),
     /// No account is left to draw: every one was tried already or is cooling
     /// this model. No quota verdict is implied.
     NoAccount,
@@ -2252,7 +2343,11 @@ enum Admit {
 /// How one candidate's attempt loop ended.
 enum AttemptOutcome {
     /// An upstream attempt produced a result (success or failure).
-    Dispatched(Option<crate::state::AccountCredential>, TryResult),
+    Dispatched(
+        Option<crate::state::AccountCredential>,
+        TryResult,
+        Option<String>,
+    ),
     /// No attempt ran: every account of this candidate is out of quota, so the
     /// chain walks on instead of failing the request
     /// (`executeTargetGates.ts:111-119@v3.8.55`: a pre-dispatch gate skips one
@@ -2349,6 +2444,7 @@ fn record_rate_limited(
 /// the caller otherwise settles it explicitly with the attempt's measured
 /// usage. `reserved_tokens` is charged against the token limits at
 /// admission (non-streamed requests) and reconciled on settlement.
+#[allow(clippy::too_many_arguments)]
 async fn admit_account(
     state: &AppState,
     provider: &str,
@@ -2356,6 +2452,9 @@ async fn admit_account(
     tried: &mut Vec<String>,
     queue_wait_ms: u64,
     reserved_tokens: u64,
+    selection_config: &crate::router::selection::SelectionConfig,
+    affinity_key: &crate::router::selection::AffinityKey,
+    est_prefix_tokens: u64,
 ) -> Admit {
     let tracker = &state.quota;
     let mut waited_ms = 0u64;
@@ -2399,7 +2498,13 @@ async fn admit_account(
             // slot between the decision and the charge, so a hard RPS/TPS
             // in-flight cap is never exceeded by this path.
             match tracker.try_acquire_with_reservation(provider, &key, now, reserved_tokens) {
-                Ok(permit) => return Admit::Ready(None, permit),
+                Ok(permit) => {
+                    return Admit::Ready(
+                        None,
+                        permit,
+                        crate::router::selection::SelectionReason::OnlyAccount,
+                    )
+                }
                 Err(Verdict::Exhausted {
                     retry_after_ms,
                     limit,
@@ -2429,12 +2534,14 @@ async fn admit_account(
         let mut busy_here: Vec<String> = Vec::new();
         loop {
             let now = crate::router::quota::now_ms();
-            // Smart selection among the pool: skip tried/exhausted/busy,
-            // circuit-cooling, rate-limit-cooling and paced keys; prefer
-            // most headroom, then least recently used, rotation tiebreak.
+            // Smart selection among the pool: hard filters first (tried /
+            // exhausted / busy, circuit-cooling, rate-limit-cooling,
+            // paced), then the scored pick (cache affinity + headroom +
+            // load/latency/error/cost, or a legacy mode). Affinity never
+            // overrides a hard filter.
             let accounts = state.accounts_for(provider);
             let offset = state.next_account_cursor() as usize;
-            let mut best: Option<(f64, std::cmp::Reverse<u64>, usize, usize)> = None;
+            let mut eligible: Vec<crate::router::selection::AccountSignals> = Vec::new();
             let mut soonest_block: Option<u64> = None;
             for (index, account) in accounts.iter().enumerate() {
                 let key = account.circuit_key(provider);
@@ -2474,20 +2581,34 @@ async fn admit_account(
                     soonest_block = Some(soonest_block.map_or(wait, |k: u64| k.min(wait)));
                     continue;
                 }
-                let last_used = state.ratelimit.last_used_ms(provider, model_name, &quota_key);
-                let rotation = (index + accounts.len() - offset % accounts.len().max(1))
-                    % accounts.len().max(1);
-                let rank = (headroom, std::cmp::Reverse(last_used), usize::MAX - rotation, index);
-                if best.is_none_or(|known| rank > known) {
-                    best = Some(rank);
-                }
+                eligible.push(crate::router::selection::AccountSignals {
+                    account_key: quota_key.clone(),
+                    headroom,
+                    inflight: state.circuits.inflight(&key),
+                    last_used_ms: state
+                        .ratelimit
+                        .last_used_ms(provider, model_name, &quota_key),
+                    cost: combo::provider_cost(provider),
+                    index,
+                });
             }
-            let Some((_, _, _, index)) = best else {
+            if eligible.is_empty() {
                 if let Some(wait) = soonest_block {
                     denial.note_exhausted(wait, "learned-rate-limit");
                 }
                 break;
-            };
+            }
+            let (pick, selection_reason) = state.selection.select(
+                selection_config,
+                provider,
+                model_name,
+                affinity_key,
+                est_prefix_tokens,
+                &eligible,
+                offset,
+                now,
+            );
+            let index = eligible[pick].index;
             let account = accounts[index].clone();
             // Exclusion lists speak circuit keys; the quota tracker speaks
             // bare connection ids, the key the dashboard's overrides, usage,
@@ -2506,7 +2627,7 @@ async fn admit_account(
             // in-flight cap is a hard wall, so the decision and the charge must
             // not be separable by a concurrent request.
             match tracker.try_acquire_with_reservation(provider, &quota_key, now, reserved_tokens) {
-                Ok(permit) => return Admit::Ready(Some(account), permit),
+                Ok(permit) => return Admit::Ready(Some(account), permit, selection_reason),
                 Err(Verdict::Exhausted {
                     retry_after_ms,
                     limit,
@@ -2632,6 +2753,7 @@ async fn try_free_lane_candidate(
                         lane_egress: Some(credential.egress.clone()),
                         quota_permit: None,
                         attempt_budget: attempt_budget.clone(),
+                        selection_reason: None,
                     },
                 )
                 .await;
@@ -2995,6 +3117,7 @@ async fn free_warm_retry(
             lane_egress: Some(credential.egress.clone()),
             quota_permit: None,
             attempt_budget: attempt_budget.clone(),
+            selection_reason: None,
         },
     )
     .await;
@@ -3041,6 +3164,8 @@ struct AttemptContext {
     /// The request-wide attempt budget; `try_candidate` takes a slot at
     /// the actual dispatch so every retry path is bounded and counted.
     attempt_budget: AttemptBudget,
+    /// Smart-selection reason code for the account drawn for this attempt.
+    selection_reason: Option<String>,
 }
 
 /// Fields an OpenAI Chat message may carry to OpenCode Go.
@@ -4586,6 +4711,7 @@ async fn try_candidate(
                     req.client_ip.clone(),
                     req.requester.clone(),
                     ctx.quota_permit.clone(),
+                    ctx.selection_reason.clone(),
                 ),
                 None,
                 post_tx.clone(),
@@ -5299,6 +5425,7 @@ fn stream_response_pump(
     // the account's in-flight slot occupied for the stream's whole duration.
     // If the task is aborted, dropping the last clone settles it instead.
     quota_permit: Option<Arc<Permit>>,
+    selection_reason: Option<String>,
 ) -> axum::response::Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(32);
     let idle = Duration::from_millis(state.config.stream_idle_timeout_ms);
@@ -5527,6 +5654,7 @@ fn stream_response_pump(
                 cache_write_tokens: usage.cache_write,
                 reasoning_tokens: usage.reasoning,
                 stream: true,
+                selection_reason: selection_reason.clone(),
             });
             return;
         }
@@ -5592,6 +5720,7 @@ fn stream_response_pump(
                 cache_write_tokens: usage.cache_write,
                 reasoning_tokens: usage.reasoning,
                 stream: true,
+                selection_reason: selection_reason.clone(),
             });
             return;
         }
@@ -5648,6 +5777,7 @@ fn stream_response_pump(
                 cache_write_tokens: usage.cache_write,
                 reasoning_tokens: usage.reasoning,
                 stream: true,
+                selection_reason: selection_reason.clone(),
             });
             return;
         }
@@ -5727,6 +5857,7 @@ fn stream_response_pump(
             cache_write_tokens: usage.cache_write,
             reasoning_tokens: usage.reasoning,
             stream: true,
+            selection_reason: selection_reason.clone(),
         });
     });
 
@@ -8658,6 +8789,7 @@ mod quota_dispatch_tests {
             requester: None,
             api_key: None,
             compression_header: None,
+            session_id: None,
         }
     }
 
@@ -8824,6 +8956,54 @@ mod quota_dispatch_tests {
         let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
         assert_eq!(resp.status(), 200, "reset by connection id frees dispatch");
         assert_eq!(lanes.a.load(Ordering::SeqCst), 2);
+    }
+
+    /// Cache affinity: one session with a large prefix stays on the
+    /// account that first served it across turns (the provider-side prompt
+    /// cache lives there), and the log row carries the reason code.
+    #[tokio::test]
+    async fn session_stays_pinned_to_one_account_across_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        state.account_pools.write().unwrap().insert(
+            ALPHA.into(),
+            vec![
+                account("conn-a", &base, "a"),
+                account("conn-b", &base, "b"),
+            ],
+        );
+        park_free_lane_mirrors(&state);
+        let big_system = "system context ".repeat(4_000);
+        for turn in 0..6 {
+            let mut request = req(&format!("{ALPHA}/m1"));
+            request.session_id = Some("sess-affinity".into());
+            request.body = json!({
+                "model": format!("{ALPHA}/m1"),
+                "messages": [
+                    {"role": "system", "content": big_system},
+                    {"role": "user", "content": "first question"},
+                    {"role": "assistant", "content": "answer"},
+                    {"role": "user", "content": format!("turn {turn}")}
+                ]
+            });
+            let resp = handle_chat(state.clone(), request).await;
+            assert_eq!(resp.status(), 200, "turn {turn} served");
+        }
+        let a = lanes.a.load(Ordering::SeqCst);
+        let b = lanes.b.load(Ordering::SeqCst);
+        assert_eq!(a + b, 6);
+        assert!(
+            a == 6 || b == 6,
+            "all turns on one account (cache locality), got a={a} b={b}"
+        );
+        let rows = state.request_log_snapshot(50);
+        assert!(
+            rows.iter()
+                .any(|r| r.selection_reason.as_deref() == Some("affinity-hit")),
+            "log rows carry the selection reason: {:?}",
+            rows.iter().map(|r| &r.selection_reason).collect::<Vec<_>>()
+        );
     }
 
     /// Busy is a concurrency wall, not a reason to fail: the free sibling wins.

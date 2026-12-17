@@ -46,6 +46,7 @@ pub async fn messages(
         reasoning_effort: None,
         requester: crate::server::auth::inference_requester(&state, &headers),
         compression_header,
+        session_id: crate::core::chat_core::session_id_from_headers(&headers),
     };
     handle_chat(state, req).await
 }
