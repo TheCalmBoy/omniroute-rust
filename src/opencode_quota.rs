@@ -334,7 +334,22 @@ pub async fn fetch_probe(
         .await
         .map_err(|e| format!("request failed: {e}"))?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    // Bounded read; a read error is reported, never an empty body.
+    let text = if (200..300).contains(&status) {
+        crate::upstream::executor::read_response_text_capped(
+            response,
+            crate::upstream::executor::MAX_CONTROL_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| format!("usage endpoint body read failed: {e}"))?
+    } else {
+        crate::upstream::executor::read_response_error_text(
+            response,
+            crate::upstream::executor::MAX_ERROR_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| format!("usage endpoint body read failed: {e}"))?
+    };
     if !(200..300).contains(&status) {
         return Err(format!(
             "usage endpoint returned HTTP {status}: {}",
@@ -393,7 +408,22 @@ pub async fn fetch(client: &reqwest::Client, provider: &str, base: &str, key: &s
         .await
         .map_err(|e| format!("request failed: {e}"))?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    // Bounded read; a read error is reported, never an empty body.
+    let text = if (200..300).contains(&status) {
+        crate::upstream::executor::read_response_text_capped(
+            response,
+            crate::upstream::executor::MAX_CONTROL_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| format!("usage endpoint body read failed: {e}"))?
+    } else {
+        crate::upstream::executor::read_response_error_text(
+            response,
+            crate::upstream::executor::MAX_ERROR_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| format!("usage endpoint body read failed: {e}"))?
+    };
     if !(200..300).contains(&status) {
         // 401/403 mean "no subscription for this key" — a neutral state, not a
         // gateway error (parity with `dsh-cost-meter`'s soft handling).

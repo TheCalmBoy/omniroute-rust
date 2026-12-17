@@ -171,7 +171,9 @@ impl OAuthRuntime {
             return Err(ApiError::new(if status.as_u16() == 429 { 429 } else if status.is_server_error() { 502 } else { 401 },
                 "OAuth refresh rejected; reconnect the account if the problem persists"));
         }
-        let text = response.text().await
+        let text = response
+            .text_capped(crate::upstream::executor::MAX_CONTROL_BODY_BYTES)
+            .await
             .map_err(|_| ApiError::new(502, "Invalid OAuth token response"))?;
         let tokens: Value = serde_json::from_str(&text)
             .map_err(|_| ApiError::new(502, "Invalid OAuth token response"))?;

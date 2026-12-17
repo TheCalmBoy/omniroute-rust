@@ -22,6 +22,8 @@ pub struct OpenaiToClaudeStream {
     text_index: i64,
     block_count: i64,
     tool_blocks: std::collections::HashMap<i64, i64>,
+    /// Set when distinct tool indices exceed the retention cap.
+    pub overflowed: bool,
     finished: bool,
     input_tokens: i64,
     output_tokens: i64,
@@ -121,6 +123,12 @@ impl OpenaiToClaudeStream {
             if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
                 for tc in tcs {
                     let tidx = tc.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
+                    if !self.tool_blocks.contains_key(&tidx)
+                        && self.tool_blocks.len() >= crate::translate::responses::MAX_STREAM_TOOLS
+                    {
+                        self.overflowed = true;
+                        continue;
+                    }
                     let block_idx = match self.tool_blocks.get(&tidx) {
                         Some(b) => *b,
                         None => {
@@ -238,6 +246,8 @@ pub struct ClaudeToOpenaiStream {
     /// name — the arguments arrive but the call is unidentifiable.
     tool_meta: std::collections::HashMap<i64, (String, String)>,
     next_tool_idx: i64,
+    /// Set when distinct content blocks exceed the retention cap.
+    pub overflowed: bool,
     finish: Option<String>,
     input_tokens: i64,
     output_tokens: i64,
@@ -281,6 +291,12 @@ impl ClaudeToOpenaiStream {
             }
             "content_block_start" => {
                 let idx = data.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
+                if !self.block_type.contains_key(&idx)
+                    && self.block_type.len() >= crate::translate::responses::MAX_STREAM_TOOLS
+                {
+                    self.overflowed = true;
+                    return Vec::new();
+                }
                 let btype = data
                     .pointer("/content_block/type")
                     .and_then(|x| x.as_str())

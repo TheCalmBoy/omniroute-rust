@@ -1040,19 +1040,30 @@ pub async fn refresh(data_dir: &std::path::Path) -> Result<Vec<Candidate>, Strin
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
-    let primary: PrimaryIndex = client
+    let primary_response = client
         .get(PRIMARY_URL)
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("primary catalog: {e}"))?
-        .json()
-        .await
+        .map_err(|e| format!("primary catalog: {e}"))?;
+    let primary_text = crate::upstream::executor::read_response_text_capped(
+        primary_response,
+        crate::upstream::executor::MAX_CATALOG_BODY_BYTES,
+    )
+    .await
+    .map_err(|e| format!("primary catalog: {e}"))?;
+    let primary: PrimaryIndex = serde_json::from_str(&primary_text)
         .map_err(|e| format!("primary catalog parse: {e}"))?;
 
     let secondary: Option<SecondaryIndex> = match client.get(SECONDARY_URL).send().await {
         Ok(r) => match r.error_for_status() {
-            Ok(resp) => resp.json().await.ok(),
+            Ok(resp) => crate::upstream::executor::read_response_text_capped(
+                resp,
+                crate::upstream::executor::MAX_CATALOG_BODY_BYTES,
+            )
+            .await
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok()),
             Err(_) => None,
         },
         Err(_) => None,

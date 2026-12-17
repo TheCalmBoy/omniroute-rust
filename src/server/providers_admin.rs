@@ -915,7 +915,15 @@ async fn probe_models_listing(
     match result {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
+            let text = if (200..300).contains(&status) {
+                resp.text_capped(crate::upstream::executor::MAX_CATALOG_BODY_BYTES).await
+            } else {
+                resp.error_text().await
+            };
+            let text = match text {
+                Ok(text) => text,
+                Err(e) => return Err((latency, format!("body read failed: {e}"))),
+            };
             if !(200..300).contains(&status) {
                 return Err((latency, format!("HTTP {status}: {}", clip(&text, 200))));
             }

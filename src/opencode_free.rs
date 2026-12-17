@@ -1806,7 +1806,14 @@ pub async fn fetch_models_at(client: &reqwest::Client, url: &str) -> Result<Vec<
     if !(200..300).contains(&status) {
         return Err(format!("models endpoint {url} returned HTTP {status}"));
     }
-    let payload: serde_json::Value = response.json().await.map_err(|e| format!("invalid JSON: {e}"))?;
+    let text = crate::upstream::executor::read_response_text_capped(
+        response,
+        crate::upstream::executor::MAX_CATALOG_BODY_BYTES,
+    )
+    .await
+    .map_err(|e| format!("models endpoint body: {e}"))?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("invalid JSON: {e}"))?;
     let ids: Vec<String> = payload
         .get("data")
         .and_then(|d| d.as_array())

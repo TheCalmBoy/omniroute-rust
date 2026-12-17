@@ -1344,7 +1344,14 @@ pub async fn probe_connection_with_model(
                         .get(reqwest::header::RETRY_AFTER)
                         .and_then(|value| value.to_str().ok())
                         .and_then(crate::opencode_free_budget::parse_retry_after_ms);
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = match if (200..300).contains(&status) {
+                        resp.text_capped(crate::upstream::executor::MAX_SUCCESS_BODY_BYTES).await
+                    } else {
+                        resp.error_text().await
+                    } {
+                        Ok(text) => text,
+                        Err(e) => return (false, latency, format!("body read failed: {e}")),
+                    };
                     // A fresh probe session refused with a long Retry-After
                     // may be the session-admission gate: retry once on a
                     // warm session before reporting a false failure.
@@ -1394,8 +1401,16 @@ pub async fn probe_connection_with_model(
                                             );
                                             (true, retry_latency, "connection ok".to_string())
                                         } else {
-                                            let retry_text =
-                                                resp.text().await.unwrap_or_default();
+                                            let retry_text = match resp.error_text().await {
+                                                Ok(text) => text,
+                                                Err(e) => {
+                                                    return (
+                                                        false,
+                                                        retry_latency,
+                                                        format!("body read failed: {e}"),
+                                                    )
+                                                }
+                                            };
                                             (
                                                 false,
                                                 retry_latency,
@@ -1587,7 +1602,27 @@ pub async fn provider_connections_sync_models(
             }
         };
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let text = match if (200..300).contains(&status) {
+            resp.text_capped(crate::upstream::executor::MAX_CATALOG_BODY_BYTES).await
+        } else {
+            resp.error_text().await
+        } {
+            Ok(text) => text,
+            Err(e) => {
+                state.audit(
+                    "provider_connection.sync_models",
+                    format!("id={id} body read failed"),
+                    false,
+                );
+                return (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
+                        "status": status,
+                        "detail": format!("body read failed: {e}")})),
+                )
+                    .into_response();
+            }
+        };
         if !(200..300).contains(&status) {
             state.audit(
                 "provider_connection.sync_models",

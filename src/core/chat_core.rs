@@ -4152,7 +4152,19 @@ async fn try_candidate(
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .and_then(crate::opencode_free_budget::parse_retry_after_ms);
-        let text = resp.text().await.unwrap_or_default();
+        // Bounded diagnostic: an oversized error body truncates with a
+        // marker, and a read error fails the attempt — it is never an
+        // empty body that would misclassify the upstream's verdict.
+        let text = match resp.error_text().await {
+            Ok(text) => text,
+            Err(e) => {
+                let mut error = ApiError::new(502, format!("upstream read error: {e}"));
+                if egress_pinned {
+                    error.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
+                }
+                return TryResult::Next(error);
+            }
+        };
         let body_json = serde_json::from_str::<Value>(&text).ok();
         // Learn from the lane: a region block, a delisted id or a per-IP 429
         // is a statement about the model (or this egress), so the roster
@@ -4357,7 +4369,11 @@ async fn try_candidate(
         let text = match resp.text().await {
             Ok(t) => t,
             Err(e) => {
-                return TryResult::Next(ApiError::new(502, format!("upstream read error: {e}")))
+                let mut error = ApiError::new(502, format!("upstream read error: {e}"));
+                if egress_pinned {
+                    error.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
+                }
+                return TryResult::Next(error);
             }
         };
         let upstream_json: Value = match serde_json::from_str(&text) {
@@ -4640,10 +4656,35 @@ fn synthesized_usage(req_body: &Value, reply_text: &str) -> crate::state::TokenU
 /// all of them as output. Taking only `as_str()` here silently skipped the
 /// structured forms, so a turn that did produce text was estimated at zero
 /// tokens and the client showed an unexplained `0|0`.
+/// Retention cap for reply text kept only to estimate usage / log. A
+/// longer reply truncates with [`REPLY_TEXT_TRUNCATED`] instead of being
+/// held whole for the life of the request.
+pub(crate) const MAX_REPLY_TEXT_BYTES: usize = 1024 * 1024;
+pub(crate) const REPLY_TEXT_TRUNCATED: &str = "\n[truncated: reply text retention limit]";
+
+/// Append `text` to a bounded reply-text buffer, truncating on a char
+/// boundary and marking the truncation exactly once.
+pub(crate) fn push_bounded_reply_text(out: &mut String, text: &str) {
+    if out.ends_with(REPLY_TEXT_TRUNCATED) {
+        return;
+    }
+    let room = MAX_REPLY_TEXT_BYTES.saturating_sub(out.len());
+    if text.len() <= room {
+        out.push_str(text);
+        return;
+    }
+    let mut cut = room;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    out.push_str(&text[..cut]);
+    out.push_str(REPLY_TEXT_TRUNCATED);
+}
+
 fn append_reply_text(out: &mut String, v: Option<&Value>) {
     let Some(v) = v else { return };
     match v {
-        Value::String(s) => out.push_str(s),
+        Value::String(s) => push_bounded_reply_text(out, s),
         Value::Array(items) => {
             for item in items {
                 append_reply_text(out, Some(item));
@@ -4870,6 +4911,14 @@ impl UpstreamSource {
         }
     }
 
+    fn overflowed(&self) -> bool {
+        match self {
+            UpstreamSource::Claude(inner) => inner.overflowed,
+            UpstreamSource::Responses(inner) => inner.overflowed,
+            _ => false,
+        }
+    }
+
     fn translate(&mut self, ev: &SseEvent, model: &str) -> Vec<Value> {
         match self {
             UpstreamSource::Openai => {
@@ -4913,6 +4962,14 @@ impl InboundSink {
             }
             Format::Completions => InboundSink::Completions,
             _ => InboundSink::Openai,
+        }
+    }
+
+    fn overflowed(&self) -> bool {
+        match self {
+            InboundSink::Claude(conv) => conv.overflowed,
+            InboundSink::Responses(st, _) => st.overflowed,
+            _ => false,
         }
     }
 
@@ -5005,6 +5062,12 @@ fn stream_response_pump(
         // and role frames arrive before the first token, and replaying them
         // for a stream that then dies would leak a half-turn to the client.
         let mut buffered: Vec<Value> = Vec::new();
+        // Serialized size of `buffered`: the frame count alone does not
+        // bound retention when each held frame can be megabytes.
+        let mut buffered_bytes: usize = 0;
+        // An SSE line/event or held-frame accumulation past its cap: the
+        // turn fails with an error frame, never a clean finish.
+        let mut oversized: Option<String> = None;
         let mut usage = crate::state::TokenUsage::default();
         let mut reply_text = String::new();
         // 200 until something proves otherwise. A mid-stream transport error
@@ -5062,7 +5125,14 @@ fn stream_response_pump(
             match next {
                 None => break,
                 Some(Ok(buf)) => {
-                    for ev in parser.feed(&buf) {
+                    let events = match parser.feed(&buf) {
+                        Ok(events) => events,
+                        Err(e) => {
+                            oversized = Some(e.to_string());
+                            break;
+                        }
+                    };
+                    for ev in events {
                         // The terminal marker (`[DONE]`, `message_stop`,
                         // `response.completed`) is translated first, then
                         // the pump finishes now instead of waiting out a
@@ -5073,7 +5143,7 @@ fn stream_response_pump(
                             if !u.is_zero() {
                                 usage = u;
                             }
-                            reply_text.push_str(&reply_text_of(&chunk));
+                            push_bounded_reply_text(&mut reply_text, &reply_text_of(&chunk));
                             if !saw_output {
                                 if value_has_output(&chunk) {
                                     saw_output = true;
@@ -5093,9 +5163,18 @@ fn stream_response_pump(
                                     // limit — a real answer follows within a few
                                     // frames, and past the cap the stream is not
                                     // answering at all.
-                                    if buffered.len() < 64 {
-                                        buffered.push(chunk);
+                                    buffered_bytes = buffered_bytes
+                                        .saturating_add(chunk.to_string().len());
+                                    if buffered.len() >= 64
+                                        || buffered_bytes > crate::sse::MAX_SSE_EVENT_BYTES
+                                    {
+                                        oversized = Some(
+                                            "upstream stream held frames exceeded the retention limit"
+                                                .to_string(),
+                                        );
+                                        break 'pump;
                                     }
+                                    buffered.push(chunk);
                                     continue;
                                 }
                             }
@@ -5108,6 +5187,13 @@ fn stream_response_pump(
                                     break 'pump;
                                 }
                             }
+                        }
+                        if up.overflowed() || down.overflowed() {
+                            oversized = Some(
+                                "upstream stream exceeded the translator retention limit"
+                                    .to_string(),
+                            );
+                            break 'pump;
                         }
                         if terminal {
                             break 'pump;
@@ -5127,6 +5213,63 @@ fn stream_response_pump(
                     break;
                 }
             }
+        }
+
+        // Oversized upstream accumulation: same honest signal as a
+        // timeout — an SSE error frame, no finish tail, logged as 502.
+        if let Some(message) = oversized {
+            tracing::warn!(
+                model = %request_model, provider = %provider, stream = true,
+                saw_output, %message, "upstream stream exceeded a retention cap; failing the turn"
+            );
+            upstream_status = 502;
+            let _ = tx
+                .send(Ok(frame_data(
+                    &json!({
+                        "error": {
+                            "message": message,
+                            "type": "upstream_error",
+                            "code": "upstream_body_too_large"
+                        }
+                    })
+                    .to_string(),
+                )))
+                .await;
+            if usage.prompt == 0 && usage.completion == 0 && saw_output {
+                usage.prompt = prompt_estimate;
+                usage.completion =
+                    crate::compression::estimate::estimate_tokens(&reply_text).max(0) as u64;
+            }
+            if let Some(permit) = &quota_permit {
+                permit.release(usage.prompt, usage.completion);
+            }
+            state_for_log.log_request(crate::state::RequestLogEntry {
+                ts_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0),
+                model: request_model,
+                combo,
+                combo_known: true,
+                routed_model: Some(format!("{provider}/{model}")),
+                provider: Some(provider),
+                account: account_label,
+                requester,
+                endpoint,
+                reasoning_effort,
+                client_ip,
+                status: upstream_status,
+                latency_ms: started.elapsed().as_millis() as u64,
+                tokens_saved,
+                compressed,
+                prompt_tokens: usage.prompt,
+                completion_tokens: usage.completion,
+                cache_read_tokens: usage.cache_read,
+                cache_write_tokens: usage.cache_write,
+                reasoning_tokens: usage.reasoning,
+                stream: true,
+            });
+            return;
         }
 
         // Readiness/idle expiry: the client already has 200 headers, so the
@@ -5378,10 +5521,28 @@ async fn accumulate_stream_json(
             Ok(Some(Err(e))) => return Err(ApiError::new(502, format!("stream read error: {e}"))),
             Ok(Some(Ok(buf))) => {
                 got_first = true;
-                for ev in parser.feed(&buf) {
+                let events = parser
+                    .feed(&buf)
+                    .map_err(|e| ApiError::new(502, e.to_string()))?;
+                for ev in events {
                     let terminal = up.is_terminal(&ev);
                     for chunk in up.translate(&ev, &model) {
+                        if up.overflowed() {
+                            return Err(ApiError::new(
+                                502,
+                                "upstream stream exceeded the translator retention limit",
+                            ));
+                        }
                         acc.fold(&chunk);
+                        if acc.overflowed {
+                            return Err(ApiError::new(
+                                502,
+                                format!(
+                                    "upstream stream exceeded the {}-byte folded-body limit",
+                                    MAX_FOLDED_BODY_BYTES
+                                ),
+                            ));
+                        }
                     }
                     if terminal {
                         break 'fold;
@@ -5393,8 +5554,15 @@ async fn accumulate_stream_json(
     Ok(acc.finish())
 }
 
+/// Cap for a folded (forced-stream → JSON) reply: content, reasoning and
+/// tool arguments together. Past it the attempt fails; a truncated fold is
+/// never delivered as a complete answer.
+pub(crate) const MAX_FOLDED_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Cap on distinct tool-call slots one folded reply may open.
+const MAX_FOLDED_TOOL_CALLS: usize = 1024;
+
 /// Fold canonical openai chunks into a single chat.completion JSON.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct CompletionAccumulator {
     id: String,
     created: i64,
@@ -5410,10 +5578,49 @@ pub struct CompletionAccumulator {
     tool_calls: BTreeMap<i64, (String, String, String)>, // index → (id, name, args)
     finish: Option<String>,
     usage: Option<Value>,
+    /// Bytes retained in content/reasoning/tool names+args so far.
+    retained: usize,
+    /// Retention cap; a field so tests can exercise overflow cheaply.
+    limit: usize,
+    /// Set when a fold would cross `limit`: retention stops and the
+    /// caller fails the attempt instead of delivering a truncated fold.
+    overflowed: bool,
+}
+
+impl Default for CompletionAccumulator {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            created: 0,
+            model: String::new(),
+            content: String::new(),
+            reasoning: String::new(),
+            role: None,
+            tool_calls: BTreeMap::new(),
+            finish: None,
+            usage: None,
+            retained: 0,
+            limit: MAX_FOLDED_BODY_BYTES,
+            overflowed: false,
+        }
+    }
 }
 
 impl CompletionAccumulator {
+    /// Account `added` retained bytes; false (and `overflowed`) past cap.
+    fn retain(&mut self, added: usize) -> bool {
+        if added > self.limit.saturating_sub(self.retained) {
+            self.overflowed = true;
+            return false;
+        }
+        self.retained += added;
+        true
+    }
+
     pub fn fold(&mut self, chunk: &Value) {
+        if self.overflowed {
+            return;
+        }
         if self.id.is_empty() {
             self.id = chunk
                 .get("id")
@@ -5443,7 +5650,9 @@ impl CompletionAccumulator {
                 .map(str::to_string);
         }
         if let Some(c) = delta.get("content").and_then(|c| c.as_str()) {
-            self.content.push_str(c);
+            if self.retain(c.len()) {
+                self.content.push_str(c);
+            }
         }
         // Thinking arrives as `reasoning_content` (or `reasoning`) deltas.
         if let Some(r) = delta
@@ -5451,28 +5660,50 @@ impl CompletionAccumulator {
             .or_else(|| delta.get("reasoning"))
             .and_then(|v| v.as_str())
         {
-            self.reasoning.push_str(r);
+            if self.retain(r.len()) {
+                self.reasoning.push_str(r);
+            }
         }
         if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
             for tc in tcs {
                 let idx = tc.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
-                let entry = self.tool_calls.entry(idx).or_insert_with(|| {
-                    (
-                        tc.get("id")
-                            .and_then(|i| i.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        String::new(),
-                        String::new(),
-                    )
-                });
+                if !self.tool_calls.contains_key(&idx) {
+                    if self.tool_calls.len() >= MAX_FOLDED_TOOL_CALLS {
+                        self.overflowed = true;
+                        return;
+                    }
+                    self.tool_calls.insert(
+                        idx,
+                        (
+                            tc.get("id")
+                                .and_then(|i| i.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            String::new(),
+                            String::new(),
+                        ),
+                    );
+                }
                 if let Some(name) = tc.pointer("/function/name").and_then(|n| n.as_str()) {
-                    if !name.is_empty() {
-                        entry.1 = name.to_string();
+                    let old_len = self.tool_calls.get(&idx).map(|e| e.1.len()).unwrap_or(0);
+                    let unchanged =
+                        self.tool_calls.get(&idx).is_some_and(|e| e.1 == name);
+                    if !name.is_empty() && !unchanged {
+                        // Replacement frees the old name's bytes.
+                        self.retained = self.retained.saturating_sub(old_len);
+                        if self.retain(name.len()) {
+                            if let Some(entry) = self.tool_calls.get_mut(&idx) {
+                                entry.1 = name.to_string();
+                            }
+                        }
                     }
                 }
                 if let Some(args) = tc.pointer("/function/arguments").and_then(|a| a.as_str()) {
-                    entry.2.push_str(args);
+                    if self.retain(args.len()) {
+                        if let Some(entry) = self.tool_calls.get_mut(&idx) {
+                            entry.2.push_str(args);
+                        }
+                    }
                 }
             }
         }
@@ -6053,6 +6284,45 @@ mod tests {
             );
             assert!(usage.completion > 0, "zero completion on a non-empty reply");
         }
+    }
+
+    #[test]
+    fn reply_text_retention_is_bounded_with_a_marker() {
+        let huge = "x".repeat(MAX_REPLY_TEXT_BYTES + 100_000);
+        let reply = json!({"choices": [{"message": {"content": huge}}]});
+        let text = reply_text_of(&reply);
+        assert!(text.len() <= MAX_REPLY_TEXT_BYTES + REPLY_TEXT_TRUNCATED.len());
+        assert!(text.ends_with(REPLY_TEXT_TRUNCATED), "truncation is marked");
+        // Streaming accumulation truncates the same way, marker once.
+        let mut acc = String::new();
+        push_bounded_reply_text(&mut acc, &"y".repeat(MAX_REPLY_TEXT_BYTES));
+        push_bounded_reply_text(&mut acc, "more");
+        push_bounded_reply_text(&mut acc, "even more");
+        assert_eq!(acc.matches(REPLY_TEXT_TRUNCATED).count(), 1);
+        assert!(acc.len() <= MAX_REPLY_TEXT_BYTES + REPLY_TEXT_TRUNCATED.len());
+    }
+
+    #[test]
+    fn folded_stream_accumulation_overflow_is_flagged() {
+        let mut acc = CompletionAccumulator::default();
+        acc.limit = 1024;
+        let chunk = |content: &str| {
+            json!({"id": "c1", "model": "m", "choices": [{"index": 0,
+                "delta": {"content": content}, "finish_reason": null}]})
+        };
+        acc.fold(&chunk(&"a".repeat(600)));
+        assert!(!acc.overflowed);
+        acc.fold(&chunk(&"b".repeat(600)));
+        assert!(acc.overflowed, "crossing the folded cap is flagged, not truncated silently");
+        assert_eq!(acc.content.len(), 600, "the over-cap delta is not retained");
+
+        // Tool-argument accumulation counts toward the same cap.
+        let mut acc = CompletionAccumulator::default();
+        acc.limit = 128;
+        acc.fold(&json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "t1", "function": {"name": "f", "arguments": "x".repeat(200)}}
+        ]}, "finish_reason": null}]}));
+        assert!(acc.overflowed);
     }
 
     #[test]

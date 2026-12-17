@@ -517,7 +517,11 @@ pub async fn refresh(
     if !response.status().is_success() {
         anyhow::bail!("model catalog answered HTTP {}", response.status());
     }
-    let payload = response.text().await?;
+    let payload = crate::upstream::executor::read_response_text_capped(
+        response,
+        crate::upstream::executor::MAX_CATALOG_BODY_BYTES,
+    )
+    .await?;
     let (index, rows) = Index::from_models_dev(&payload).map_err(anyhow::Error::msg)?;
     save_disk(&cache_path(data_dir), &index)?;
     let fetched_at = load_disk(&cache_path(data_dir)).map(|(_, at)| at).unwrap_or(0);

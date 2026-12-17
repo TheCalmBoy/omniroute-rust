@@ -322,7 +322,9 @@ pub async fn discover_models(state: &Arc<AppState>, id: &str, base_url: &str) ->
         if !response.status().is_success() {
             return Err(ApiError::new(502, format!("{} model discovery returned HTTP {}", conn.provider, response.status().as_u16())));
         }
-        let text = response.text().await
+        let text = response
+            .text_capped(super::executor::MAX_CATALOG_BODY_BYTES)
+            .await
             .map_err(|_| ApiError::new(502, "Invalid subscription model discovery JSON"))?;
         let body: Value = serde_json::from_str(&text)
             .map_err(|_| ApiError::new(502, "Invalid subscription model discovery JSON"))?;
@@ -387,7 +389,9 @@ async fn discover_project(
     if !response.status().is_success() {
         return Err(ApiError::new(422, "Antigravity project discovery failed; configure projectId on this account"));
     }
-    let text = response.text().await
+    let text = response
+        .text_capped(super::executor::MAX_CONTROL_BODY_BYTES)
+        .await
         .map_err(|_| ApiError::new(502, "Invalid project discovery response"))?;
     let body: Value = serde_json::from_str(&text)
         .map_err(|_| ApiError::new(502, "Invalid project discovery response"))?;

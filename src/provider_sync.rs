@@ -131,12 +131,15 @@ async fn sync_one(
 
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp
+            .error_text()
+            .await
+            .map_err(|e| format!("body read failed: {e}"))?;
         return Err(format!("HTTP {status}: {}", text.chars().take(300).collect::<String>()));
     }
 
     let text = resp
-        .text()
+        .text_capped(crate::upstream::executor::MAX_CATALOG_BODY_BYTES)
         .await
         .map_err(|e| format!("body read failed: {e}"))?;
     let body: serde_json::Value =

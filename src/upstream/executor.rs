@@ -22,6 +22,102 @@ pub enum UpstreamError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Transport(String),
+    #[error("upstream body exceeded the {limit}-byte limit")]
+    BodyTooLarge { limit: usize },
+}
+
+/// Cap for a non-2xx diagnostic body. Error envelopes are small; anything
+/// past this is truncated with a marker (see `error_text`) rather than
+/// buffered whole, so a hostile or broken upstream cannot OOM the gateway
+/// with an error page.
+pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Cap for a buffered non-stream success body (chat JSON, model listings).
+/// Aligned with the inbound request cap; streaming bodies are not buffered
+/// and are bounded per SSE event instead (`crate::sse`).
+pub const MAX_SUCCESS_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Cap for catalog/discovery payloads (models.dev, provider listings).
+pub const MAX_CATALOG_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Cap for small JSON control payloads (OAuth tokens, usage, project ids).
+pub const MAX_CONTROL_BODY_BYTES: usize = 256 * 1024;
+
+/// Read a byte stream into memory, refusing past `limit` bytes. The check
+/// runs before each append, so retention stays within `limit` plus the one
+/// in-flight transport chunk; exceeding the cap is an error, never a
+/// silently truncated body a caller might parse as valid.
+async fn read_stream_capped(
+    mut stream: BoxStream<'static, std::io::Result<Bytes>>,
+    limit: usize,
+) -> Result<Bytes, UpstreamError> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > limit.saturating_sub(buf.len()) {
+            return Err(UpstreamError::BodyTooLarge { limit });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}
+
+/// Read a byte stream keeping at most `limit` bytes, for error diagnostics:
+/// the attempt has already failed on status, so a truncated diagnostic with
+/// an explicit marker is more useful than discarding the status. A read
+/// error still propagates — it is not an empty body.
+async fn read_stream_truncated(
+    mut stream: BoxStream<'static, std::io::Result<Bytes>>,
+    limit: usize,
+) -> Result<String, UpstreamError> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let room = limit.saturating_sub(buf.len());
+        if chunk.len() > room {
+            buf.extend_from_slice(&chunk[..room]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str(&format!(
+            "\n[truncated: upstream error body exceeded {limit} bytes]"
+        ));
+    }
+    Ok(text)
+}
+
+/// Bounded text read for a bare `reqwest::Response` (catalog, OAuth, usage
+/// and other fetches that bypass `UpstreamResponse`). Same contract as
+/// `UpstreamResponse::text_capped`: over-cap and read errors are errors.
+pub async fn read_response_text_capped(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<String, UpstreamError> {
+    if response.content_length().is_some_and(|len| len > limit as u64) {
+        return Err(UpstreamError::BodyTooLarge { limit });
+    }
+    let stream = Box::pin(
+        response
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.to_string()))),
+    );
+    let bytes = read_stream_capped(stream, limit).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Truncating variant of [`read_response_text_capped`] for error bodies.
+pub async fn read_response_error_text(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<String, UpstreamError> {
+    let stream = Box::pin(
+        response
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.to_string()))),
+    );
+    read_stream_truncated(stream, limit).await
 }
 
 // ---------- `_omnirouteForceResponsesUpstream` ----------
@@ -134,30 +230,17 @@ pub enum UpstreamBody {
 }
 
 impl UpstreamBody {
-    async fn text(self) -> Result<String, UpstreamError> {
-        match self {
-            Self::Transport(response) => Ok(response.text().await?),
-            Self::Stream(mut stream) => {
-                let mut buf = Vec::new();
-                while let Some(chunk) = stream.next().await {
-                    buf.extend_from_slice(&chunk?);
-                }
-                Ok(String::from_utf8_lossy(&buf).into_owned())
+    async fn bytes_capped(self, limit: usize) -> Result<Bytes, UpstreamError> {
+        if let Self::Transport(response) = &self {
+            if response.content_length().is_some_and(|len| len > limit as u64) {
+                return Err(UpstreamError::BodyTooLarge { limit });
             }
         }
+        read_stream_capped(self.bytes_stream(), limit).await
     }
 
-    async fn bytes(self) -> Result<Bytes, UpstreamError> {
-        match self {
-            Self::Transport(response) => Ok(response.bytes().await?),
-            Self::Stream(mut stream) => {
-                let mut buf = Vec::new();
-                while let Some(chunk) = stream.next().await {
-                    buf.extend_from_slice(&chunk?);
-                }
-                Ok(Bytes::from(buf))
-            }
-        }
+    async fn error_text(self, limit: usize) -> Result<String, UpstreamError> {
+        read_stream_truncated(self.bytes_stream(), limit).await
     }
 
     fn bytes_stream(self) -> BoxStream<'static, std::io::Result<Bytes>> {
@@ -213,10 +296,27 @@ impl UpstreamResponse {
         let status = self.status;
         let mut headers = self.headers.clone();
         let mut stream = self.bytes_stream();
+        // Inspect at most the first 512 bytes / first line. A single
+        // transport chunk can be far larger than that, so only the needed
+        // slice is copied into the prefix and the remainder is chained back
+        // untouched instead of being buffered whole.
         let mut prefix = Vec::new();
+        let mut rest: Option<Bytes> = None;
         while prefix.len() < 512 && !prefix.contains(&b'\n') {
             let Some(chunk) = stream.next().await else { break; };
-            prefix.extend_from_slice(&chunk?);
+            let chunk = chunk?;
+            let want = (512 - prefix.len()).min(
+                chunk
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .map(|pos| pos + 1)
+                    .unwrap_or(chunk.len()),
+            );
+            prefix.extend_from_slice(&chunk[..want]);
+            if want < chunk.len() {
+                rest = Some(chunk.slice(want..));
+                break;
+            }
         }
         let start = String::from_utf8_lossy(&prefix);
         let start = start.trim_start_matches('\u{feff}').trim_start();
@@ -224,18 +324,39 @@ impl UpstreamResponse {
             headers.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_static("text/event-stream"));
         }
         let first = futures::stream::once(async move { Ok(Bytes::from(prefix)) });
-        Ok(Self { status, headers, body: UpstreamBody::Stream(Box::pin(first.chain(stream))) })
+        let replay = match rest {
+            Some(bytes) => Box::pin(
+                first.chain(futures::stream::once(async move { Ok(bytes) })).chain(stream),
+            ) as BoxStream<'static, std::io::Result<Bytes>>,
+            None => Box::pin(first.chain(stream)),
+        };
+        Ok(Self { status, headers, body: UpstreamBody::Stream(replay) })
     }
 
     /// Read the whole body as text (lossy on invalid UTF-8, like reqwest's
-    /// `text` for the JSON/SSE payloads this gateway consumes).
+    /// `text` for the JSON/SSE payloads this gateway consumes), capped at
+    /// [`MAX_SUCCESS_BODY_BYTES`]. Over-cap is an error, not a truncation.
     pub async fn text(self) -> Result<String, UpstreamError> {
-        Ok(self.body.text().await?)
+        self.text_capped(MAX_SUCCESS_BODY_BYTES).await
     }
 
-    /// Read the whole body as bytes.
+    /// [`text`](Self::text) with an explicit cap for smaller payloads
+    /// (OAuth tokens, discovery listings).
+    pub async fn text_capped(self, limit: usize) -> Result<String, UpstreamError> {
+        let bytes = self.body.bytes_capped(limit).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Read a non-2xx diagnostic body, truncating past
+    /// [`MAX_ERROR_BODY_BYTES`] with an explicit marker. Read errors
+    /// propagate; they are never an empty body.
+    pub async fn error_text(self) -> Result<String, UpstreamError> {
+        self.body.error_text(MAX_ERROR_BODY_BYTES).await
+    }
+
+    /// Read the whole body as bytes, capped at [`MAX_SUCCESS_BODY_BYTES`].
     pub async fn bytes(self) -> Result<Bytes, UpstreamError> {
-        Ok(self.body.bytes().await?)
+        self.body.bytes_capped(MAX_SUCCESS_BODY_BYTES).await
     }
 
     /// Stream the body as byte chunks. Transport errors surface as
@@ -1886,5 +2007,72 @@ mod tests {
             with_forced_responses_upstream(&entry, "openai-compatible-acme", None, &plain, true),
             Some(Format::OpenAIResponses)
         );
+    }
+
+    fn stream_response(chunks: Vec<std::io::Result<Bytes>>) -> UpstreamResponse {
+        UpstreamResponse {
+            status: reqwest::StatusCode::OK,
+            headers: reqwest::header::HeaderMap::new(),
+            body: UpstreamBody::Stream(Box::pin(futures::stream::iter(chunks))),
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_success_body_is_an_error_not_a_truncation() {
+        // One chunk past the cap, and many chunks accumulating past it:
+        // both fail the attempt instead of buffering or truncating.
+        let resp = stream_response(vec![Ok(Bytes::from(vec![b'x'; 1025]))]);
+        let err = resp.text_capped(1024).await.unwrap_err();
+        assert!(matches!(err, UpstreamError::BodyTooLarge { limit: 1024 }), "{err}");
+
+        let resp = stream_response(vec![
+            Ok(Bytes::from(vec![b'x'; 600])),
+            Ok(Bytes::from(vec![b'x'; 600])),
+        ]);
+        assert!(matches!(
+            resp.bytes().await,
+            Ok(_) // under the real success cap: accumulation itself is fine
+        ));
+        let resp = stream_response(vec![
+            Ok(Bytes::from(vec![b'x'; 600])),
+            Ok(Bytes::from(vec![b'x'; 600])),
+        ]);
+        assert!(matches!(
+            resp.text_capped(1024).await.unwrap_err(),
+            UpstreamError::BodyTooLarge { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_error_body_truncates_with_a_marker() {
+        let resp = stream_response(vec![Ok(Bytes::from(vec![b'e'; MAX_ERROR_BODY_BYTES + 5000]))]);
+        let text = resp.error_text().await.unwrap();
+        assert!(text.len() < MAX_ERROR_BODY_BYTES + 100, "{}", text.len());
+        assert!(text.contains("[truncated: upstream error body exceeded"), "{text:.80}");
+    }
+
+    #[tokio::test]
+    async fn body_read_errors_propagate_instead_of_an_empty_body() {
+        let resp = stream_response(vec![
+            Ok(Bytes::from_static(b"partial")),
+            Err(std::io::Error::other("connection reset")),
+        ]);
+        assert!(resp.text().await.is_err());
+        let resp = stream_response(vec![Err(std::io::Error::other("connection reset"))]);
+        assert!(resp.error_text().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sniff_sse_replays_an_oversized_first_chunk_whole() {
+        let mut payload = b"data: {\"a\":1}\n\n".to_vec();
+        payload.extend(vec![b'x'; 100_000]);
+        let resp = stream_response(vec![Ok(Bytes::from(payload.clone()))]);
+        let sniffed = resp.sniff_sse().await.unwrap();
+        assert_eq!(
+            sniffed.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
+            "text/event-stream"
+        );
+        let body = sniffed.bytes().await.unwrap();
+        assert_eq!(&body[..], &payload[..], "every byte is retained exactly once");
     }
 }

@@ -250,7 +250,11 @@ pub async fn models(base: Option<String>, port: u16, api_key: Option<String>) ->
     }
     let resp = req.send().await.context("GET /v1/models")?;
     let status = resp.status();
-    let text = resp.text().await?;
+    let text = crate::upstream::executor::read_response_text_capped(
+        resp,
+        crate::upstream::executor::MAX_CATALOG_BODY_BYTES,
+    )
+    .await?;
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({"raw": text}));
     if crate::is_json_output() {
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -281,7 +285,11 @@ pub async fn providers(base: Option<String>, port: u16, api_key: Option<String>)
         req = req.bearer_auth(k);
     }
     let resp = req.send().await.context("GET /v1/providers")?;
-    let text = resp.text().await?;
+    let text = crate::upstream::executor::read_response_text_capped(
+        resp,
+        crate::upstream::executor::MAX_CATALOG_BODY_BYTES,
+    )
+    .await?;
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({}));
     if crate::is_json_output() {
         println!("{}", serde_json::to_string_pretty(&v)?);

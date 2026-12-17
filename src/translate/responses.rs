@@ -514,6 +514,8 @@ pub struct ResponsesToOpenaiStream {
     next_tool: i64,
     tool_indexes: std::collections::HashMap<String, i64>,
     has_tool: bool,
+    /// Set when distinct tool ids exceed the retention cap.
+    pub overflowed: bool,
 }
 
 impl ResponsesToOpenaiStream {
@@ -611,6 +613,10 @@ impl ResponsesToOpenaiStream {
                     .and_then(|v| v.as_str())
                     .unwrap_or(item_id.as_str())
                     .to_string();
+                if self.tool_indexes.len() >= MAX_STREAM_TOOLS * 2 {
+                    self.overflowed = true;
+                    return Vec::new();
+                }
                 let index = self.next_tool;
                 self.next_tool += 1;
                 self.tool_indexes.insert(item_id, index);
@@ -630,6 +636,12 @@ impl ResponsesToOpenaiStream {
                     .or_else(|| data.get("call_id"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                if !self.tool_indexes.contains_key(item_id)
+                    && self.tool_indexes.len() >= MAX_STREAM_TOOLS * 2
+                {
+                    self.overflowed = true;
+                    return Vec::new();
+                }
                 let index = *self
                     .tool_indexes
                     .entry(item_id.to_string())
@@ -701,7 +713,17 @@ pub struct ResponsesStreamState {
     tools: std::collections::BTreeMap<i64, ResponseToolStream>,
     usage: Option<Value>,
     finish_reason: Option<String>,
+    /// Bytes retained in text/reasoning/tool arguments for the terminal
+    /// frames; bounded so a long stream cannot grow this without limit.
+    retained: usize,
+    /// Set past the retention cap or tool-count cap; the pump fails the
+    /// turn instead of delivering a truncated terminal frame.
+    pub overflowed: bool,
 }
+
+/// Retention cap for one streamed reply's terminal-frame copy.
+pub const MAX_STREAM_RETAINED_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_STREAM_TOOLS: usize = 1024;
 
 impl ResponsesStreamState {
     /// Produce responses-format SSE event values for one openai chat chunk.
@@ -776,7 +798,12 @@ impl ResponsesStreamState {
                     }));
                     index
                 };
-                self.reasoning.push_str(reason);
+                if reason.len() > MAX_STREAM_RETAINED_BYTES.saturating_sub(self.retained) {
+                    self.overflowed = true;
+                } else {
+                    self.retained += reason.len();
+                    self.reasoning.push_str(reason);
+                }
                 out.push(json!({
                     "type": "response.reasoning_summary_text.delta",
                     "item_id": "rs_0",
@@ -810,7 +837,12 @@ impl ResponsesStreamState {
                         }));
                         index
                     };
-                    self.text.push_str(text);
+                    if text.len() > MAX_STREAM_RETAINED_BYTES.saturating_sub(self.retained) {
+                        self.overflowed = true;
+                    } else {
+                        self.retained += text.len();
+                        self.text.push_str(text);
+                    }
                     out.push(json!({
                         "type": "response.output_text.delta",
                         "item_id": "msg_0",
@@ -827,7 +859,10 @@ impl ResponsesStreamState {
             {
                 for tool_call in tool_calls {
                     let tool_index = tool_call.get("index").and_then(Value::as_i64).unwrap_or(0);
-                    if !self.tools.contains_key(&tool_index) {
+                    if !self.tools.contains_key(&tool_index) && self.tools.len() >= MAX_STREAM_TOOLS {
+                        self.overflowed = true;
+                    }
+                    if !self.tools.contains_key(&tool_index) && !self.overflowed {
                         let call_id = tool_call
                             .get("id")
                             .and_then(Value::as_str)
@@ -868,8 +903,19 @@ impl ResponsesStreamState {
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
                     {
+                        let retained = if arguments.len()
+                            > MAX_STREAM_RETAINED_BYTES.saturating_sub(self.retained)
+                        {
+                            self.overflowed = true;
+                            false
+                        } else {
+                            self.retained += arguments.len();
+                            true
+                        };
                         if let Some(tool) = self.tools.get_mut(&tool_index) {
-                            tool.arguments.push_str(arguments);
+                            if retained {
+                                tool.arguments.push_str(arguments);
+                            }
                             out.push(json!({
                                 "type": "response.function_call_arguments.delta",
                                 "item_id": tool.item_id,
@@ -1256,6 +1302,19 @@ mod tests {
             "he"
         );
         assert_eq!(evs.last().unwrap()["response"]["usage"]["input_tokens"], 2);
+    }
+
+    #[test]
+    fn responses_stream_retention_overflow_is_flagged() {
+        let mut st = ResponsesStreamState::default();
+        st.retained = MAX_STREAM_RETAINED_BYTES - 2;
+        let chunk = json!({
+            "id": "c1", "created": 5, "model": "m",
+            "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": null}]
+        });
+        st.translate_chunk(&chunk, false, "resp_1");
+        assert!(st.overflowed, "past-cap retention is flagged for the pump");
+        assert!(st.text.is_empty(), "the over-cap delta is not retained");
     }
 
     #[test]

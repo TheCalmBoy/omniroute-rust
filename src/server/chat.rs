@@ -306,10 +306,12 @@ async fn forward_single_provider(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("application/json")
                 .to_string();
-            let body = r.bytes().await.unwrap_or_default();
+            // Stream the body through: buffering it whole was unbounded,
+            // and a read error now surfaces to the client instead of an
+            // empty 200 body.
             let mut out = axum::http::Response::builder().status(status);
             out = out.header("content-type", ct);
-            out.body(axum::body::Body::from(body)).unwrap()
+            out.body(axum::body::Body::from_stream(r.bytes_stream())).unwrap()
         }
         Err(e) => ApiError::new(502, format!("network error: {e}")).into_response(),
     }
@@ -675,11 +677,10 @@ async fn forward_single_provider_owned(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("application/json")
                 .to_string();
-            let body = r.bytes().await.unwrap_or_default();
             axum::http::Response::builder()
                 .status(status)
                 .header("content-type", ct)
-                .body(axum::body::Body::from(body))
+                .body(axum::body::Body::from_stream(r.bytes_stream()))
                 .unwrap()
         }
         Err(e) => ApiError::new(502, format!("network error: {e}")).into_response(),

@@ -20,13 +20,31 @@ impl SseEvent {
     }
 }
 
+/// Largest single SSE line retained. A delta/tool-argument line is far
+/// smaller; past this the upstream is broken or hostile and the attempt
+/// fails instead of buffering without bound.
+pub const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Largest accumulated `data:` payload for one event (multi-line events
+/// included).
+pub const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// An upstream SSE stream exceeded a retention cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SseError {
+    #[error("upstream SSE line exceeded the {MAX_SSE_LINE_BYTES}-byte limit")]
+    LineTooLarge,
+    #[error("upstream SSE event exceeded the {MAX_SSE_EVENT_BYTES}-byte limit")]
+    EventTooLarge,
+}
+
 /// Incremental SSE parser over raw upstream bytes.
 #[derive(Default, Debug)]
 pub struct SseParser {
-    /// Raw bytes, not text: a multi-byte character split across two upstream
-    /// chunks must not be decoded until it is whole. Decoding each chunk with
-    /// `from_utf8_lossy` wrote U+FFFD in the middle of every CJK payload that
-    /// crossed a chunk boundary.
+    /// Raw bytes of the current partial line, not text: a multi-byte
+    /// character split across two upstream chunks must not be decoded
+    /// until it is whole. Decoding each chunk with `from_utf8_lossy`
+    /// wrote U+FFFD in the middle of every CJK payload that crossed a
+    /// chunk boundary. Bounded by [`MAX_SSE_LINE_BYTES`].
     buf: Vec<u8>,
     cur_event: Option<String>,
     cur_data: String,
@@ -35,15 +53,23 @@ pub struct SseParser {
 }
 
 impl SseParser {
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
-        self.buf.extend_from_slice(chunk);
+    /// Feed one transport chunk. The chunk is scanned line by line rather
+    /// than appended whole, so a chunk carrying many small events is fine
+    /// while a single line/event past the cap is an error the caller
+    /// turns into a failed attempt — never silent truncation.
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, SseError> {
         let mut events = Vec::new();
-        // Process one complete line at a time. Decoding is safe here because
-        // `0x0A` can never appear as a UTF-8 continuation byte, so every byte
-        // up to and including a newline ends on a character boundary — the
-        // incomplete tail stays as bytes until its continuation arrives.
-        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
-            let raw: Vec<u8> = self.buf.drain(..=pos).collect();
+        let mut rest = chunk;
+        while let Some(pos) = rest.iter().position(|b| *b == b'\n') {
+            let (line_bytes, tail) = rest.split_at(pos + 1);
+            if line_bytes.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.buf.len()) {
+                return Err(SseError::LineTooLarge);
+            }
+            self.buf.extend_from_slice(line_bytes);
+            let raw = std::mem::take(&mut self.buf);
+            // Decoding is safe here because `0x0A` can never appear as a
+            // UTF-8 continuation byte, so every byte up to and including
+            // a newline ends on a character boundary.
             let line: String = match std::str::from_utf8(&raw) {
                 Ok(text) => text.to_string(),
                 Err(_) => String::from_utf8_lossy(&raw).into_owned(),
@@ -61,6 +87,10 @@ impl SseParser {
                 }
             } else if let Some(v) = line.strip_prefix("data:") {
                 let v = v.strip_prefix(' ').unwrap_or(v);
+                let added = v.len() + usize::from(!self.cur_data.is_empty());
+                if added > MAX_SSE_EVENT_BYTES.saturating_sub(self.cur_data.len()) {
+                    return Err(SseError::EventTooLarge);
+                }
                 if !self.cur_data.is_empty() {
                     self.cur_data.push('\n');
                 }
@@ -68,11 +98,19 @@ impl SseParser {
                 self.saw_data = true;
             } else if let Some(v) = line.strip_prefix("event:") {
                 let v = v.strip_prefix(' ').unwrap_or(v);
+                if v.len() > MAX_SSE_EVENT_BYTES {
+                    return Err(SseError::EventTooLarge);
+                }
                 self.cur_event = Some(v.to_string());
             }
             // `id:` and comment lines (`: ...`) are ignored
+            rest = tail;
         }
-        events
+        if rest.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.buf.len()) {
+            return Err(SseError::LineTooLarge);
+        }
+        self.buf.extend_from_slice(rest);
+        Ok(events)
     }
 
     pub fn finish(&mut self) -> Option<SseEvent> {
@@ -112,7 +150,7 @@ mod tests {
     #[test]
     fn parses_simple_stream() {
         let mut p = SseParser::default();
-        let evs = p.feed(b"data: {\"a\":1}\n\ndata: {\"b\":2}\n\n");
+        let evs = p.feed(b"data: {\"a\":1}\n\ndata: {\"b\":2}\n\n").unwrap();
         assert_eq!(evs.len(), 2);
         assert_eq!(evs[0].data, "{\"a\":1}");
         assert_eq!(evs[1].data, "{\"b\":2}");
@@ -121,7 +159,7 @@ mod tests {
     #[test]
     fn parses_named_events_and_multiline_data() {
         let mut p = SseParser::default();
-        let evs = p.feed(b"event: message_start\ndata: {\"x\":\ndata:1}\n\n");
+        let evs = p.feed(b"event: message_start\ndata: {\"x\":\ndata:1}\n\n").unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].event.as_deref(), Some("message_start"));
         assert_eq!(evs[0].data, "{\"x\":\n1}");
@@ -130,9 +168,9 @@ mod tests {
     #[test]
     fn handles_chunk_boundaries() {
         let mut p = SseParser::default();
-        let e1 = p.feed(b"data: {\"a\":");
+        let e1 = p.feed(b"data: {\"a\":").unwrap();
         assert!(e1.is_empty());
-        let e2 = p.feed(b"1}\n\ndata: [DONE]\n\n");
+        let e2 = p.feed(b"1}\n\ndata: [DONE]\n\n").unwrap();
         assert_eq!(e2.len(), 2);
         assert_eq!(e2[0].data, "{\"a\":1}");
         assert_eq!(e2[1].data, "[DONE]");
@@ -141,7 +179,7 @@ mod tests {
     #[test]
     fn comments_and_ids_ignored() {
         let mut p = SseParser::default();
-        let evs = p.feed(b": keepalive\nid: 1\ndata: hi\n\n");
+        let evs = p.feed(b": keepalive\nid: 1\ndata: hi\n\n").unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].data, "hi");
         assert_eq!(evs[0].event, None);
@@ -150,9 +188,45 @@ mod tests {
     #[test]
     fn crlf_line_endings() {
         let mut p = SseParser::default();
-        let evs = p.feed(b"data: ok\r\n\r\n");
+        let evs = p.feed(b"data: ok\r\n\r\n").unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].data, "ok");
+    }
+
+
+    #[test]
+    fn an_oversized_line_is_an_error_not_unbounded_buffering() {
+        let mut p = SseParser::default();
+        // No newline at all: the partial line alone crosses the cap.
+        let chunk = vec![b'x'; MAX_SSE_LINE_BYTES + 1];
+        assert_eq!(p.feed(&chunk), Err(SseError::LineTooLarge));
+        // Split across chunks, the accumulation is still capped.
+        let mut p = SseParser::default();
+        let half = vec![b'x'; MAX_SSE_LINE_BYTES / 2 + 1];
+        assert!(p.feed(&half).is_ok());
+        assert_eq!(p.feed(&half), Err(SseError::LineTooLarge));
+    }
+
+    #[test]
+    fn an_oversized_multiline_event_is_an_error() {
+        // Each line is under the line cap; together they cross the event cap.
+        let line = format!("data: {}\n", "x".repeat(MAX_SSE_EVENT_BYTES / 2 - 10));
+        let mut p = SseParser::default();
+        assert!(p.feed(line.as_bytes()).is_ok());
+        assert!(p.feed(line.as_bytes()).is_ok());
+        assert_eq!(p.feed(line.as_bytes()), Err(SseError::EventTooLarge));
+    }
+
+    #[test]
+    fn one_chunk_of_many_small_events_is_not_capped_as_a_whole() {
+        let mut payload = String::new();
+        for i in 0..10_000 {
+            payload.push_str(&format!("data: {{\"i\":{i}}}\n\n"));
+        }
+        assert!(payload.len() > 100_000);
+        let mut p = SseParser::default();
+        let evs = p.feed(payload.as_bytes()).unwrap();
+        assert_eq!(evs.len(), 10_000);
     }
 
     #[test]
@@ -186,8 +260,8 @@ mod cross_chunk_utf8_tests {
         );
 
         let mut parser = SseParser::default();
-        let mut events = parser.feed(first);
-        events.extend(parser.feed(second));
+        let mut events = parser.feed(first).unwrap();
+        events.extend(parser.feed(second).unwrap());
         if let Some(done) = parser.finish() {
             events.push(done);
         }
@@ -202,7 +276,7 @@ mod cross_chunk_utf8_tests {
     #[test]
     fn whole_chunks_decode_normally() {
         let mut parser = SseParser::default();
-        let mut events = parser.feed("data: {\"a\":1}\n\n".as_bytes());
+        let mut events = parser.feed("data: {\"a\":1}\n\n".as_bytes()).unwrap();
         if let Some(done) = parser.finish() {
             events.push(done);
         }
