@@ -11,6 +11,7 @@
 <link rel="stylesheet" href="/dashboard/ui/ui.css">
 </head>
 <body>
+<a class="skip-link" href="#page">Skip to main content</a>
 <div id="app" style="display:none">
   <aside id="sidebar">
     <div class="sb-head">
@@ -31,8 +32,8 @@
       </svg></div>
       <div class="brand"><h1>OmniRoute</h1><span id="sidebar-ver">v</span></div>
     </div>
-    <div class="sb-search"><input type="search" id="nav-search" placeholder="Search" autocomplete="off"></div>
-    <nav id="sidebar-nav"></nav>
+    <div class="sb-search"><input type="search" id="nav-search" aria-label="Search navigation" placeholder="Search" autocomplete="off"></div>
+    <nav id="sidebar-nav" aria-label="Primary"></nav>
     <div class="sb-actions">
       <button id="svc-restart"><span class="material-symbols-outlined">restart_alt</span><span id="svc-restart-label">Restart</span></button>
       <button id="svc-stop"><span class="material-symbols-outlined">power_settings_new</span><span id="svc-stop-label">Stop</span></button>
@@ -68,7 +69,7 @@
       <button id="pw-change" class="mini">change now</button>
       <span id="pw-msg"></span>
     </div>
-    <main id="page"></main>
+    <main id="page" tabindex="-1"></main>
     <footer>OmniRoute · <a href="https://github.com/diegosouzapw/OmniRoute" target="_blank">upstream project</a> · PWA</footer>
   </div>
 </div>

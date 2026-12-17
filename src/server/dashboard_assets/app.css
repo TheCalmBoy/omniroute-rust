@@ -74,6 +74,14 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
+.skip-link {
+  position: fixed; left: 12px; top: -48px; z-index: 100;
+  padding: 8px 12px; border-radius: 6px;
+  background: var(--color-primary); color: var(--color-primary-ink);
+  font-size: 13px; font-weight: 650; text-decoration: none;
+  transition: top .12s ease;
+}
+.skip-link:focus-visible { top: 12px; outline: 2px solid var(--color-primary); outline-offset: 2px; }
 /* graph-paper wallpaper (globals.css body::before) */
 body::before {
   content: "";
@@ -298,6 +306,7 @@ button.mini:hover { background: var(--color-surface); border-color: rgba(255, 25
   border-radius: var(--radius);
 }
 footer { color: var(--color-text-muted); font-size: 12px; padding: 16px 22px 26px; }
+footer a { color: var(--color-primary); text-decoration: underline; text-underline-offset: 2px; }
 /* auth screen */
 #login-screen {
   position: fixed;
