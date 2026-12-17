@@ -1044,11 +1044,11 @@ fn build_tunnel_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
         .timeout(Duration::from_millis(request_timeout_ms));
     builder = match proxy.scheme {
         ProxyScheme::Socks5 | ProxyScheme::Socks5h => builder.proxy(
-            reqwest::Proxy::all(format!("socks5h://{}", proxy.authority()))
+            reqwest::Proxy::all(format!("socks5h://{}", proxy.authority_with_userinfo()))
                 .map_err(|e| format!("bad socks5 proxy: {e}"))?,
         ),
         ProxyScheme::Http | ProxyScheme::Https => builder.proxy(
-            reqwest::Proxy::all(format!("{}://{}", proxy.scheme.as_str(), proxy.authority()))
+            reqwest::Proxy::all(format!("{}://{}", proxy.scheme.as_str(), proxy.authority_with_userinfo()))
                 .map_err(|e| format!("bad http proxy: {e}"))?,
         ),
     };
@@ -2035,6 +2035,8 @@ struct ProxyUrl {
     scheme: ProxyScheme,
     host: String,
     port: u16,
+    username: String,
+    password: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2094,7 +2096,13 @@ impl ProxyUrl {
             .or_else(|| parsed.port_or_known_default())
             .or_else(|| scheme.default_port())
             .ok_or_else(|| "proxy URL has no port (socks5 needs an explicit one)".to_string())?;
-        Ok(Self { scheme, host, port })
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            username: parsed.username().to_string(),
+            password: parsed.password().map(str::to_string),
+        })
     }
 
     /// `host:port` with an IPv6 literal bracketed, as a tunnel expects.
@@ -2103,6 +2111,19 @@ impl ProxyUrl {
             format!("[{}]:{}", self.host, self.port)
         } else {
             format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// Authority with userinfo, for building the reqwest proxy. Dropping the
+    /// credentials here silently turned an authenticated exit into an
+    /// anonymous dial the proxy then refused.
+    fn authority_with_userinfo(&self) -> String {
+        if self.username.is_empty() && self.password.is_none() {
+            return self.authority();
+        }
+        match &self.password {
+            Some(password) => format!("{}:{}@{}", self.username, password, self.authority()),
+            None => format!("{}@{}", self.username, self.authority()),
         }
     }
 }

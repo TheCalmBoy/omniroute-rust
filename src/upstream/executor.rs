@@ -262,12 +262,14 @@ pub enum Exit {
     /// on the CfWorker path, where the request targets the worker relay and the
     /// real upstream origin rides in `CF_WORKER_TARGET_HEADER`.
     Pinned {
-        /// A clone of the pool's cached per-entry client (reqwest `Client` is
-        /// an `Arc`, so this shares the connection pool; it does not rebuild).
         client: Client,
         url_override: Option<String>,
-        /// Bucket key for the per-egress throttle (the exit's identity).
         egress_key: String,
+        /// HTTP(S) CONNECT proxy URL, when this exit tunnels. reqwest only
+        /// CONNECTs for https targets and sends absolute-form for http, so
+        /// an http target through a CONNECT proxy needs the manual tunnel
+        /// in `execute_via`.
+        tunnel_url: Option<String>,
     },
 }
 
@@ -388,6 +390,177 @@ fn add_opencode_headers(provider: &str, headers: &mut Vec<(String, String)>) {
     }
 }
 
+
+fn percent_decode(raw: &str) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// HTTP target through an HTTP CONNECT proxy. reqwest sends absolute-form
+/// for http targets instead of CONNECT, which CONNECT-only proxies refuse;
+/// tunnel explicitly, then speak HTTP/1.1 over the tunnel with hyper.
+async fn connect_tunnel_send(
+    proxy_url: &str,
+    target_url: &str,
+    method: Method,
+    headers: Vec<(String, String)>,
+    body: Option<Bytes>,
+    timeout_ms: u64,
+) -> Result<UpstreamResponse, UpstreamError> {
+    use http_body_util::{BodyExt as _, Full};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let proxy = reqwest::Url::parse(proxy_url)
+        .map_err(|e| UpstreamError::Transport(format!("invalid proxy URL: {e}")))?;
+    let target = reqwest::Url::parse(target_url)
+        .map_err(|e| UpstreamError::Transport(format!("invalid target URL: {e}")))?;
+    let proxy_host = proxy
+        .host_str()
+        .ok_or_else(|| UpstreamError::Transport("proxy URL has no host".into()))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let proxy_port = proxy
+        .port_or_known_default()
+        .ok_or_else(|| UpstreamError::Transport("proxy URL has no port".into()))?;
+    let target_host = target
+        .host_str()
+        .ok_or_else(|| UpstreamError::Transport("target URL has no host".into()))?
+        .to_string();
+    let target_port = target.port_or_known_default().unwrap_or(80);
+    let authority = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+    let work = async {
+        let mut stream = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port))
+            .await
+            .map_err(|e| UpstreamError::Transport(format!("proxy connect failed: {e}")))?;
+        let mut request = format!(
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
+        );
+        if !proxy.username().is_empty() || proxy.password().is_some() {
+            use base64::Engine as _;
+            let mut credentials = percent_decode(proxy.username());
+            credentials.push(b':');
+            credentials.extend(percent_decode(proxy.password().unwrap_or_default()));
+            request.push_str(&format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                base64::engine::general_purpose::STANDARD.encode(credentials)
+            ));
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        // Read the CONNECT response head; a tunnel has no body.
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if head.len() > 16 * 1024 {
+                return Err(UpstreamError::Transport(
+                    "proxy CONNECT response too large".into(),
+                ));
+            }
+            let read = stream.read(&mut byte).await?;
+            if read == 0 {
+                return Err(UpstreamError::Transport(
+                    "proxy closed during CONNECT".into(),
+                ));
+            }
+            head.push(byte[0]);
+        }
+        let status_line = String::from_utf8_lossy(&head)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if !(200..300).contains(&status) {
+            return Err(UpstreamError::Transport(format!(
+                "proxy CONNECT refused with HTTP {status}"
+            )));
+        }
+        let io = hyper_util::rt::TokioIo::new(stream);
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|e| UpstreamError::Transport(format!("tunnel handshake failed: {e}")))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let path = if target.query().is_some() {
+            format!("{}?{}", target.path(), target.query().unwrap_or_default())
+        } else if target.path().is_empty() {
+            "/".to_string()
+        } else {
+            target.path().to_string()
+        };
+        let mut builder = hyper::Request::builder()
+            .method(method.as_str())
+            .uri(path)
+            .header(hyper::header::HOST, &authority);
+        for (name, value) in &headers {
+            if name.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let request = builder
+            .body(Full::new(body.unwrap_or_default()))
+            .map_err(|e| UpstreamError::Transport(format!("tunnel request build failed: {e}")))?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|e| UpstreamError::Transport(format!("tunnel request failed: {e}")))?;
+        let status = reqwest::StatusCode::from_u16(response.status().as_u16())
+            .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
+        let mut response_headers = reqwest::header::HeaderMap::new();
+        for (name, value) in response.headers() {
+            if let (Ok(name), Ok(value)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()),
+                reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
+            ) {
+                response_headers.append(name, value);
+            }
+        }
+        let stream = response
+            .into_body()
+            .into_data_stream()
+            .map(|frame| {
+                frame
+                    .map(|bytes| bytes)
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            });
+        Ok(UpstreamResponse {
+            status,
+            headers: response_headers,
+            body: UpstreamBody::Stream(Box::pin(stream)),
+        })
+    };
+    tokio::time::timeout(timeout, work)
+        .await
+        .map_err(|_| UpstreamError::Transport("proxy CONNECT timed out".into()))?
+}
+
 impl UpstreamClient {
     pub fn new(config: &Config) -> Self {
         let http = Client::builder()
@@ -457,17 +630,25 @@ impl UpstreamClient {
         body: Option<Bytes>,
         timeout_ms: u64,
     ) -> Result<UpstreamResponse, UpstreamError> {
-        let (client, url) = match exit {
-            Exit::Direct => (self.http.clone(), target_url.to_string()),
+        let (client, url, tunnel_url) = match exit {
+            Exit::Direct => (self.http.clone(), target_url.to_string(), None),
             Exit::Pinned {
                 client,
                 url_override,
+                tunnel_url,
                 ..
             } => (
                 client.clone(),
                 url_override.unwrap_or_else(|| target_url.to_string()),
+                tunnel_url,
             ),
         };
+        if let Some(proxy_url) = tunnel_url.as_deref() {
+            if url.starts_with("http://") {
+                return connect_tunnel_send(proxy_url, &url, method, headers, body, timeout_ms)
+                    .await;
+            }
+        }
         self.send(client, &url, method, headers, body, timeout_ms)
             .await
     }
@@ -849,6 +1030,7 @@ mod egress_dispatch_tests {
                     client: pinned,
                     url_override: None,
                     egress_key: resolved.throttle_key(),
+                    tunnel_url: Some("http://user:pw@127.0.0.1:1".into()),
                 },
                 "http://example.invalid/v1",
                 Method::POST,
@@ -869,6 +1051,7 @@ mod egress_dispatch_tests {
                 err,
                 crate::upstream::executor::UpstreamError::Reqwest(_)
                     | crate::upstream::executor::UpstreamError::Io(_)
+                    | crate::upstream::executor::UpstreamError::Transport(_)
             ),
             "a pinned exit through a dead proxy must fail as a transport error, not resolve direct"
         );

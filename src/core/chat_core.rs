@@ -2586,6 +2586,13 @@ async fn try_free_lane_candidate(
                             "opencode free lane: egress failed; rotating to the next exit"
                         );
                         budget::refund(&credential.bucket);
+                        if let Some(label) = credential.egress.label() {
+                            budget::note_egress_failure(
+                                &label,
+                                now_ms(),
+                                limits.proxy_cooldown_ms,
+                            );
+                        }
                         tried.push(credential.bucket);
                         last_egress_error = Some(error);
                         continue;
@@ -3995,6 +4002,17 @@ async fn try_candidate(
         lane_session = Some(session);
     }
     let body_bytes = Bytes::from(upstream_body.to_string());
+    // A transport failure on a pinned free-lane exit is an egress verdict,
+    // not an upstream 502: the lane rotates to the next exit and refunds.
+    let egress_pinned = free_lane
+        && (ctx
+            .lane_egress
+            .as_ref()
+            .is_some_and(|egress| !egress.is_direct())
+            || account
+                .as_ref()
+                .and_then(|a| a.proxy_url.as_deref())
+                .is_some_and(|url| !url.trim().is_empty()));
     let dispatched = if crate::oauth::is_subscription_provider(&cand.provider) {
         let Some(account) = &account else {
             return TryResult::Next(ApiError::new(401, "Add an OAuth account for this subscription provider"));
@@ -4052,7 +4070,13 @@ async fn try_candidate(
     };
     let resp = match dispatched {
         Ok(r) => r,
-        Err(e) => return TryResult::Next(ApiError::new(502, format!("network error: {e}"))),
+        Err(e) => {
+            let mut error = ApiError::new(502, format!("network error: {e}"));
+            if egress_pinned {
+                error.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
+            }
+            return TryResult::Next(error);
+        }
     };
 
     let status = resp.status().as_u16();

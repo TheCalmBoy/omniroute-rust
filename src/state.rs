@@ -1128,6 +1128,10 @@ impl AppState {
                             client,
                             url_override,
                             egress_key: plan.egress_key(),
+                            tunnel_url: plan
+                                .proxy_url()
+                                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                                .map(str::to_string),
                         },
                         headers,
                     ));
@@ -1171,6 +1175,7 @@ impl AppState {
                     client,
                     url_override: Some(worker_url),
                     egress_key: resolved.throttle_key(),
+                    tunnel_url: None,
                 },
                 headers,
             ));
@@ -1184,6 +1189,9 @@ impl AppState {
                 client,
                 url_override: None,
                 egress_key: resolved.throttle_key(),
+                tunnel_url: (resolved.entry.kind
+                    == crate::upstream::egress::ProxyKind::Http)
+                    .then(|| resolved.entry.url.clone()),
             },
             headers,
         ))
