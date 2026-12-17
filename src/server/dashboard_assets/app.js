@@ -2610,81 +2610,6 @@ PAGES.freetiers = {
   },
 };
 
-// ── Monitoring: audit log ──
-PAGES.audit = {
-  title: 'Audit Log',
-  body: () => {
-    const aw = (k, fb) => T('auditLog.' + k) || fb;
-    const cw = (k, fb) => T('common.' + k) || fb;
-    return `
-    <h1>${esc(aw('title', 'Audit log'))}</h1>
-    <p class="muted small">${esc(aw('description', 'Management actions (login, keys, providers, password, service)'))}</p>
-    <table><thead><tr><th>${esc(aw('timestamp', 'time'))}</th><th>${esc(aw('action', 'action'))}</th><th>${esc(aw('details', 'detail'))}</th><th>${esc(cw('status', 'result'))}</th></tr></thead><tbody id="au-rows"></tbody></table>`;
-  },
-  after: async () => {
-    const aw = (k, fb) => T('auditLog.' + k) || fb;
-    const v = obj(await api('/v1/audit?limit=200').catch(() => null));
-    const audit = arr(v.audit).map(obj);
-    $('au-rows').innerHTML = audit.length
-      ? audit.map((a) => `<tr><td>${new Date(a.ts_ms).toLocaleString()}</td><td><b>${esc(a.action)}</b></td>
-          <td class="muted small">${esc(a.detail)}</td>
-          <td>${a.ok ? `<span class="s-ok">${esc(T('common.success') || 'ok')}</span>` : `<span class="s-err">${esc(aw('denied', 'denied'))}</span>`}</td></tr>`).join('')
-      : `<tr><td colspan="4" class="muted small">${esc(aw('noEntries', 'no management actions recorded yet'))}</td></tr>`;
-  },
-};
-
-// ── Monitoring: log export ──
-PAGES.logexport = {
-  title: 'Log Export',
-  body: () => {
-    const ew = (k, fb) => T('logExport.' + k) || fb;
-    const cw = (k, fb) => T('common.' + k) || fb;
-    return `
-    <h1>${esc(T('sidebar.logExport') || 'Log export')}</h1>
-    <p class="muted small">${esc(ew('description', 'Filter the request ring and download it'))}</p>
-    <div class="combo">
-      <label>${esc(cw('provider', 'provider'))}</label><input type="text" id="ex-provider" placeholder="(any)">
-      <label>${esc(ew('modelContains', 'model contains'))}</label><input type="text" id="ex-model" placeholder="(any)">
-      <label>${esc(ew('errorsOnly', 'errors only'))}</label><select id="ex-errors"><option value="false">${esc(T('common.no') || 'no')}</option><option value="true">${esc(T('common.yes') || 'yes')}</option></select>
-      <label>${esc(ew('format', 'format'))}</label><select id="ex-format"><option value="csv">csv</option><option value="json">json</option></select>
-      <div style="margin-top:10px"><button class="save" id="ex-download">${esc(cw('download', 'Download'))}</button>
-      <span id="ex-count" class="muted small" style="margin-left:10px"></span></div>
-    </div>
-    <h2>${esc(ew('preview', 'Preview'))}</h2>
-    <table><thead><tr><th>${esc(cw('time', 'time'))}</th><th>${esc(cw('model', 'model'))}</th><th>${esc(cw('provider', 'provider'))}</th><th>${esc(cw('status', 'status'))}</th><th>in/out</th></tr></thead><tbody id="ex-rows"></tbody></table>`;
-  },
-  after: async () => {
-    const ew = (k, fb) => T('logExport.' + k) || fb;
-    const qs = () => {
-      const p = [];
-      if ($('ex-provider').value) p.push('provider=' + encodeURIComponent($('ex-provider').value));
-      if ($('ex-model').value) p.push('model=' + encodeURIComponent($('ex-model').value));
-      if ($('ex-errors').value === 'true') p.push('errors=true');
-      return p.join('&');
-    };
-    const preview = async () => {
-      const v = await readLogs({ limit: 50, qs: qs() });
-      $('ex-count').textContent = ew('rowsPreview', '{n} rows (limit 50 preview)').replace('{n}', v.logs.length);
-      $('ex-rows').innerHTML = v.logs.map((l) => `<tr><td>${new Date(l.ts_ms).toLocaleTimeString()}</td><td>${esc(l.model)}</td>
-        <td>${esc(l.provider || '-')}</td><td>${statusBadge(l.status)}</td><td class="muted small">${l.prompt_tokens} / ${l.completion_tokens}</td></tr>`).join('');
-    };
-    ['ex-provider', 'ex-model', 'ex-errors'].forEach((id) => $(id).addEventListener('change', preview));
-    $('ex-download').addEventListener('click', async () => {
-      const url = '/v1/logs/export?limit=1000&format=' + $('ex-format').value + (qs() ? '&' + qs() : '') + '&durable=1';
-      const r = await fetch(url, { headers: { authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') } });
-      if (!r.ok) { toast(ew('exportFailed', 'export failed: HTTP {status}').replace('{status}', r.status), false); return; }
-      const blob = await r.blob();
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'omniroute-requests.' + $('ex-format').value;
-      a.click();
-      URL.revokeObjectURL(a.href);
-      toast(ew('exportDownloaded', 'export downloaded'));
-    });
-    preview();
-  },
-};
-
 // ── Tools: playground (real chat call through the gateway) ──
 // Migrated onto the shared primitives (ui/boot.js). The wire behaviour is
 // unchanged: GET /v1/models fills the picker, POST /v1/chat/completions
@@ -2959,59 +2884,6 @@ PAGES.playground = {
     });
 
     await loadModels();
-  },
-};
-
-// ── Tools: translator (format docs + live conversion check) ──
-PAGES.translator = {
-  title: 'Translator',
-  body: () => `
-    <h1>Translator</h1>
-    <p class="muted small">The gateway translates between wire formats automatically; the table below shows the matrix it serves</p>
-    <table><thead><tr><th>inbound</th><th>anthropic</th><th>openai</th><th>gemini</th><th>responses</th></tr></thead><tbody id="tr-rows"></tbody></table>
-    <h2>Probe</h2>
-    <div class="combo">
-      <label>send a claude-shaped request</label>
-      <div><button class="save" id="tr-probe">POST /v1/messages</button></div>
-      <pre id="tr-out" style="white-space:pre-wrap;font-size:12px;margin-top:10px">—</pre>
-    </div>`,
-  after: async () => {
-    const cells = ['✓', '✓', '✓', '✓'];
-    $('tr-rows').innerHTML = ['anthropic /v1/messages', 'openai /v1/chat/completions', 'gemini generateContent', 'openai /v1/responses']
-      .map((r) => `<tr><td>${esc(r)}</td>${cells.map((c) => `<td class="s-ok">${c}</td>`).join('')}</tr>`).join('');
-    $('tr-probe').addEventListener('click', async () => {
-      const model = obj(arr(obj(await api('/v1/models').catch(() => ({ data: [] }))).data)[0]).id || '';
-      const r = await fetch('/v1/messages', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') },
-        body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] }),
-      });
-      $('tr-out').textContent = `HTTP ${r.status}\n` + (await r.text()).slice(0, 1200);
-    });
-  },
-};
-
-// ── Tools: batch ──
-PAGES.batch = {
-  title: 'Batch',
-  body: () => {
-    const bw = (k, fb) => T('batch.' + k) || fb;
-    return `
-    <h1>${esc(bw('title', 'Batch'))}</h1>
-    <p class="muted small">${bw('description', 'Batch API passthrough: create with POST /v1/batches (provider chosen via the <code>x-omniroute-provider</code> header), then poll by id')}</p>
-    <div class="combo">
-      <label>${esc(bw('batchId', 'batch id'))}</label><input type="text" id="bt-id" placeholder="batch_...">
-      <div><button class="save" id="bt-get">${esc(bw('fetchStatus', 'Fetch status'))}</button></div>
-      <pre id="bt-out" style="white-space:pre-wrap;font-size:12px;margin-top:10px">—</pre>
-    </div>`;
-  },
-  after: async () => {
-    $('bt-get').addEventListener('click', async () => {
-      try {
-        const v = await api('/v1/batches/' + encodeURIComponent($('bt-id').value));
-        $('bt-out').textContent = JSON.stringify(v, null, 2);
-      } catch (e) { $('bt-out').textContent = String(e); }
-    });
   },
 };
 
@@ -3469,30 +3341,6 @@ PAGES.clicode = {
     };
     render();
   },
-};
-
-// ── Batch: files (Files API passthrough — no local file registry) ──
-PAGES.batchfiles = {
-  title: 'Batch Files',
-  body: () => `
-    <h1>Batch files</h1>
-    <p class="muted small">OpenAI-compatible Files API passthrough for batch inputs</p>
-    <div class="section-card">
-      <div class="section-head">
-        <span class="plogo" style="background:rgba(245,158,11,.16);color:#f59e0b"><span class="material-symbols-outlined">folder</span></span>
-        <div>
-          <h3>Files API passthrough</h3>
-          <div class="muted small">Uploads are proxied straight to the target provider</div>
-        </div>
-      </div>
-      <div class="info-strip">POST <code>/v1/files</code> (multipart, choose the provider with the <code>x-omniroute-provider</code> header). The Rust gateway keeps no local file registry, so there is no list to show here — query the provider's Files API for file status.</div>
-    </div>
-    <h2>Example</h2>
-    <div class="panel"><pre style="white-space:pre-wrap;margin:0;font-size:12px">curl ${esc(location.origin)}/v1/files \\
-  -H "Authorization: Bearer $OMNIROUTE_KEY" \\
-  -H "x-omniroute-provider: openai" \\
-  -F purpose=batch \\
-  -F file=@input.jsonl</pre></div>`,
 };
 
 // ── Help: changelog (no CHANGELOG.md is shipped in this repo — release notes
