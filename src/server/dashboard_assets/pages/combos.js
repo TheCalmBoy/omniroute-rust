@@ -20,13 +20,9 @@
     ['fill-first', 'Fill first', 'Keep draining the first healthy target until it cools down.'],
     ['weighted', 'Weighted', 'Share traffic by weight; the declared order breaks ties.'],
     ['random', 'Random', 'Pick a reachable target at random.'],
-    ['strict-random', 'Strict random', 'Random head, the rest of the chain keeps its order.'],
     ['least-used', 'Least used', 'Prefer the target with the fewest requests.'],
     ['p2c', 'Power of two', 'Sample two targets, take the faster one.'],
     ['cost-optimized', 'Cost optimised', 'Prefer the cheapest reachable target.'],
-    ['reset-aware', 'Reset aware', 'Prefer the quota window that resets soonest.'],
-    ['context-optimized', 'Context optimised', 'Prefer a target whose window fits the request.'],
-    ['context-relay', 'Context relay', 'Hand off context when the model switches.'],
     ['lkgp', 'Last known good', 'Stay on the provider that answered last.'],
     ['auto', 'Auto', 'Score every connected provider on every request.'],
   ];
@@ -47,6 +43,19 @@
   }
   const wait = (ms) => (ms >= 60000 ? `${Math.round(ms / 60000)}m` : ms >= 1000 ? `${Math.round(ms / 1000)}s` : `${Math.max(0, Math.round(ms))}ms`);
 
+  function cloneSchedule(s) {
+    if (!s || typeof s !== 'object') return null;
+    return {
+      timezone: String(s.timezone || ''),
+      ...(s.mode ? { mode: String(s.mode) } : {}),
+      windows: (Array.isArray(s.windows) ? s.windows : []).map((w) => ({
+        days: Array.isArray(w && w.days) ? w.days.filter((d) => ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].includes(d)) : [],
+        start: String((w && w.start) || '09:00'),
+        end: String((w && w.end) || '17:00'),
+      })),
+    };
+  }
+
   // Structured members are authoritative; older config combos only carry the
   // flat provider/model lists, so normalise both into one ordered shape.
   function targetsOf(combo) {
@@ -59,12 +68,14 @@
         quota: !!(t && t.fallback_only_on_quota_exhaustion),
         hidden: !!(t && t.hidden),
         label: (t && t.label) || '',
+        enabled: !t || t.enabled !== false,
+        schedule: cloneSchedule(t && t.schedule),
       })).filter((t) => t.target);
     }
     const flat = [];
     (combo.providers || []).forEach((p) => flat.push(String(p)));
     (combo.models || []).forEach((m) => flat.push(String(m)));
-    return flat.filter(Boolean).map((target) => ({ target, weight: 0, quota: false, hidden: false, label: '' }));
+    return flat.filter(Boolean).map((target) => ({ target, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }));
   }
 
   function healthOf(combo) {
@@ -143,6 +154,25 @@
         .cb-weight { justify-content: flex-start; }
         .cb-weight input { width: 64px; }
       }
+
+      /* combos editor (Preact) */
+      .cb-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--sp-3); }
+      .cb-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+      .cb-step { border-bottom: 1px solid var(--table-cell-border); padding: var(--sp-2); }
+      .cb-step.is-off .cb-target { color: var(--color-text-muted); }
+      .cb-step-head { display: flex; align-items: center; gap: var(--sp-2); min-height: 40px; flex-wrap: wrap; }
+      .cb-step-head .cb-target { flex: 1 1 180px; }
+      .cb-step-body { display: flex; flex-direction: column; gap: var(--sp-3); padding: var(--sp-3) var(--sp-2); }
+      .cb-flags { display: flex; flex-wrap: wrap; gap: var(--sp-4); align-items: center; }
+      .cb-schedule { display: flex; flex-direction: column; gap: var(--sp-2); }
+      .cb-window { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; }
+      .cb-days { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+      .cb-time { width: 96px; }
+      .cb-weightbar { margin: var(--sp-3) 0; }
+      .cb-checklist { list-style: none; margin: 0 0 var(--sp-3); padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-3); }
+      .cb-checklist .material-symbols-outlined { font-size: 16px; vertical-align: -3px; color: var(--color-primary); }
+      .cb-editor-foot { display: flex; gap: var(--sp-2); justify-content: flex-end; padding: var(--sp-3) 0; position: sticky; bottom: 0; background: var(--color-bg); }
+      @media (max-width: 560px) { .cb-step-head .cb-weight { order: 3; } }
 
       /* combos: preset catalog */
       .cb-tpl-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-2); }
@@ -387,318 +417,362 @@
     return wrap;
   }
 
-  // ── combo editor: name, strategy, ordered targets ───────────────────
-  function openEditor(existing) {
+  // ── combo editor (Preact, slice 5) ───────────────────────────────────
+  // Full-page editor mounted from this already-embedded classic file via
+  // dynamic import (same pattern as logs) — no new page file, so no
+  // dashboard.rs embed trap. Fixes the data-loss bugs from the audit:
+  // per-target label/enabled/schedule are read, editable, and sent back;
+  // unsupported strategies are no longer offered. Wire format unchanged:
+  // POST /v1/combos/managed with providers mirror + structured targets.
+  const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  let editorSeq = 0;
+
+  function editorTargets(existing) {
+    return targetsOf(existing).map((t) => ({ ...t, uid: ++editorSeq }));
+  }
+
+  async function openEditor(existing) {
     pageCss();
-    const st = {
-      id: existing && existing.id && !String(existing.id).startsWith('config:') ? existing.id : '',
+    const host = document.getElementById('cb-page') || document.getElementById('page');
+    if (!host) return;
+    host.innerHTML = '<div class="ui-page"><div class="ui-skel" style="height:22px;width:40%"></div></div>';
+    let kit, render;
+    try {
+      kit = await import('../ui/kit.js');
+      ({ render } = await import('preact'));
+    } catch (e) {
+      host.innerHTML = `<div class="ui-page"><div class="ui-error">Editor failed to load — ${esc((e && e.message) || e)}</div></div>`;
+      return;
+    }
+    const { html, useState, useRef, PageHeader, Card, Button, Badge, Empty, ErrorBox, Icon, ShareBar, SwitchField } = kit;
+    const isNew = !(existing && existing.id && !String(existing.id).startsWith('config:'));
+    const initial = {
+      id: isNew ? '' : existing.id,
       name: existing ? existing.name : '',
       strategy: (existing && existing.strategy) || 'priority',
       enabled: existing ? existing.enabled !== false : true,
       tags: existing ? [...(existing.tags || [])] : [],
       defModel: (existing && existing.default_model) || '',
-      targets: targetsOf(existing),
+      targets: editorTargets(existing),
     };
-
-    const options = (() => {
-      const groups = new Map();
-      C.models.forEach((id) => {
-        const cut = id.indexOf('/');
-        const provider = cut > 0 ? id.slice(0, cut) : id;
-        if (!groups.has(provider)) groups.set(provider, []);
-        groups.get(provider).push(id);
-      });
-      return [...groups.keys()].sort().map((p) => `<optgroup label="${esc(p)}">
-        ${groups.get(p).map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join('')}
-      </optgroup>`).join('');
+    const zones = (() => {
+      try { return Intl.supportedValuesOf('timeZone'); } catch (_) {
+        return ['UTC', 'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Chicago', 'America/Los_Angeles', 'Asia/Tehran', 'Asia/Dubai', 'Asia/Tokyo', 'Australia/Sydney'];
+      }
     })();
+    const localZone = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (_) { return 'UTC'; } })();
 
-    const bodyHtml = `
-      <div class="ui-field">
-        <label for="cb-f-name">Combo name</label>
-        <input class="ui-input" id="cb-f-name" value="${esc(st.name)}" placeholder="prod-coding" autocomplete="off" spellcheck="false">
-        <div class="ui-help">Letters, numbers and <code>- _ . /</code>. Callers send this as the model id.</div>
-      </div>
-      <div class="ui-field">
-        <label for="cb-f-strategy">Strategy</label>
-        <select class="ui-select" id="cb-f-strategy">
-          ${STRATEGIES.map(([id, label]) => `<option value="${id}"${id === st.strategy ? ' selected' : ''}>${esc(label)}</option>`).join('')}
-        </select>
-        <div class="ui-help" id="cb-f-strategy-help">${esc(stratDesc(st.strategy))}</div>
-      </div>
-      <details class="disclose" id="cb-f-adv" ${localStorage.getItem('combo.adv.open') === '1' ? 'open' : ''}>
-        <summary>
-          <span class="material-symbols-outlined chev" style="font-size:16px">chevron_right</span>
-          Advanced
-          <span class="hint" style="margin-left:auto">default model, tags</span>
-        </summary>
-        <div class="body">
-          <div class="ui-field">
-            <label for="cb-f-defmodel">Default model</label>
-            <select class="ui-select" id="cb-f-defmodel">
-              <option value="">First reachable target</option>
-              ${options}
-            </select>
-            <div class="ui-help">What a caller receives when it names the combo without picking a member.</div>
-          </div>
-          <div class="ui-field">
-            <label for="cb-f-tags">Tags</label>
-            <input class="ui-input" id="cb-f-tags" value="${esc(st.tags.join(', '))}" placeholder="prod, coding" spellcheck="false" autocomplete="off">
-            <div class="ui-help">Comma separated. Shown on the combo row to group related chains.</div>
-          </div>
-        </div>
-      </details>
-      <div class="cb-sect">
-        <div class="cb-sect-head">
-          <span class="ui-eyebrow">Ordered targets</span>
-          <span class="ui-small ui-muted" id="cb-f-count"></span>
-        </div>
-        <div class="ui-help">The first reachable target serves the request; the rest are fallbacks. Drag a row or use its arrows to reorder.</div>
-        <div class="cb-thead" aria-hidden="true"><span></span><span>Provider / model</span><span>Weight</span><span></span></div>
-        <ul class="cb-list" id="cb-f-targets" aria-label="Targets, in routing order"></ul>
-        <div class="cb-add">
-          <select class="ui-select" id="cb-f-add" aria-label="Add a target from the model catalogue">
-            <option value="">Add target…</option>
-            ${options}
-            <option value="__manual__">Manual model id…</option>
-          </select>
-          <button type="button" class="ui-btn ghost" id="cb-f-add-manual" hidden>Add</button>
-        </div>
-        <input class="ui-input" id="cb-f-manual" placeholder="provider/model or provider" aria-label="Manual target id" hidden>
-        <div class="ui-small" id="cb-f-err" role="alert" hidden></div>
-        <div class="sr-only" role="status" aria-live="polite" id="cb-f-live"></div>
-      </div>`;
-
-    const footHtml = `<button type="button" class="ui-btn ghost" data-close="1">Cancel</button>
-      <button type="button" class="ui-btn primary" id="cb-f-save">${st.id ? 'Save combo' : 'Create combo'}</button>`;
-
-    const wrap = openDrawer(st.id ? `Edit ${st.name}` : 'New combo', bodyHtml, footHtml);
-    const list = wrap.querySelector('#cb-f-targets');
-    const errBox = wrap.querySelector('#cb-f-err');
-    const live = wrap.querySelector('#cb-f-live');
-
-    const announce = (msg) => { if (live) live.textContent = msg; };
-    const showErr = (msg) => {
-      if (!errBox) return;
-      if (!msg) { errBox.hidden = true; errBox.textContent = ''; return; }
-      errBox.hidden = false;
-      errBox.style.color = 'var(--ui-err)';
-      errBox.textContent = msg;
-    };
-
-    function targetRow(t, i, n) {
-      return `<li class="cb-trow" data-i="${i}" draggable="true">
-        <span class="cb-grip" title="Drag to reorder step ${i + 1}">${ICON('drag_indicator')}<b class="cb-ord">${i + 1}</b></span>
-        <span class="cb-tmain">
-          <code class="cb-target" title="${esc(t.target)}">${esc(t.target)}</code>
-          <button type="button" class="cb-badge" data-act="quota" aria-pressed="${t.quota}" title="Only try this target after a sibling runs out of quota">Fallback</button>
-          <button type="button" class="cb-badge cb-badge-quiet" data-act="hidden" aria-pressed="${t.hidden}" title="Keep this target out of /v1/models; the chain still reaches it">Hidden</button>
-        </span>
-        <label class="cb-weight"><span class="sr-only">Weight for step ${i + 1}</span>
-          <input type="number" min="0" max="100" step="0.5" value="${Number(t.weight) || 0}" data-i="${i}" aria-label="Weight for step ${i + 1}"></label>
-        <span class="cb-tacts">
-          <button type="button" class="ui-iconbtn" data-act="up" aria-label="Move step ${i + 1} up" title="Move up" ${i === 0 ? 'disabled' : ''}>${ICON('arrow_upward')}</button>
-          <button type="button" class="ui-iconbtn" data-act="down" aria-label="Move step ${i + 1} down" title="Move down" ${i === n - 1 ? 'disabled' : ''}>${ICON('arrow_downward')}</button>
-          <button type="button" class="ui-iconbtn" data-act="rm" aria-label="Remove step ${i + 1}" title="Remove">${ICON('close')}</button>
-        </span>
-      </li>`;
-    }
-
-    function paint(focusIdx) {
-      if (!list) return;
-      list.innerHTML = st.targets.length
-        ? st.targets.map((t, i) => targetRow(t, i, st.targets.length)).join('')
-        : `<li class="cb-empty-row ui-small ui-muted">No targets yet — pick one from the catalogue below.</li>`;
-      const count = wrap.querySelector('#cb-f-count');
-      if (count) count.textContent = `${st.targets.length} target${st.targets.length === 1 ? '' : 's'}`;
-      if (typeof focusIdx === 'number' && st.targets.length) {
-        const row = list.querySelector(`[data-i="${Math.max(0, Math.min(focusIdx, st.targets.length - 1))}"]`);
-        if (row) {
-          const up = row.querySelector('[data-act="up"]:not(:disabled)');
-          const down = row.querySelector('[data-act="down"]:not(:disabled)');
-          const rm = row.querySelector('[data-act="rm"]');
-          (up || down || rm).focus();
-        }
-      }
-    }
-
-    function moveTo(from, insertAt) {
-      if (from === insertAt || from + 1 === insertAt) return;
-      const [item] = st.targets.splice(from, 1);
-      const at = insertAt > from ? insertAt - 1 : insertAt;
-      st.targets.splice(at, 0, item);
-      paint(at);
-      announce(`Step ${from + 1} moved to position ${at + 1} of ${st.targets.length}`);
-    }
-
-    paint();
-
-    const ac = drawerAbort.signal;
-    list.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-act]');
-      if (!btn || !list.contains(btn)) return;
-      const row = btn.closest('[data-i]');
-      const i = Number(row && row.dataset.i);
-      const t = st.targets[i];
-      if (!t) return;
-      const act = btn.dataset.act;
-      if (act === 'quota') { t.quota = !t.quota; paint(i); announce(`Step ${i + 1} ${t.quota ? 'now only tries after quota exhaustion' : 'no longer quota-gated'}`); }
-      else if (act === 'hidden') { t.hidden = !t.hidden; paint(i); }
-      else if (act === 'up') { if (i > 0) moveTo(i, i - 1); }
-      else if (act === 'down') { if (i < st.targets.length - 1) moveTo(i, i + 2); }
-      else if (act === 'rm') {
-        const label = t.target;
-        st.targets.splice(i, 1);
-        paint(Math.min(i, st.targets.length - 1));
-        announce(`${label} removed`);
-      }
-    }, { signal: ac });
-
-    list.addEventListener('change', (e) => {
-      const input = e.target.closest('input[type="number"]');
-      if (!input) return;
-      const i = Number(input.dataset.i);
-      const t = st.targets[i];
-      if (!t) return;
-      const v = Number(input.value);
-      t.weight = Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 0;
-    }, { signal: ac });
-
-    // Drag-reorder. The up/down buttons are the keyboard path; this is the
-    // pointer path, and it has to keep the numbering honest afterwards.
-    let dragFrom = null;
-    const clearOver = () => list.querySelectorAll('.is-over-above, .is-over-below').forEach((n) => n.classList.remove('is-over-above', 'is-over-below'));
-    list.addEventListener('dragstart', (e) => {
-      const row = e.target.closest('[data-i]');
-      if (!row) return;
-      dragFrom = Number(row.dataset.i);
-      row.classList.add('is-drag');
-      try { e.dataTransfer.setData('text/plain', String(dragFrom)); e.dataTransfer.effectAllowed = 'move'; } catch (_) { /* older engines */ }
-    }, { signal: ac });
-    list.addEventListener('dragover', (e) => {
-      if (dragFrom == null) return;
-      const row = e.target.closest('[data-i]');
-      if (!row) return;
-      e.preventDefault();
-      try { e.dataTransfer.dropEffect = 'move'; } catch (_) { /* ignore */ }
-      clearOver();
-      const r = row.getBoundingClientRect();
-      row.classList.add(e.clientY - r.top > r.height / 2 ? 'is-over-below' : 'is-over-above');
-    }, { signal: ac });
-    list.addEventListener('dragleave', (e) => { if (!list.contains(e.relatedTarget)) clearOver(); }, { signal: ac });
-    list.addEventListener('drop', (e) => {
-      if (dragFrom == null) return;
-      const row = e.target.closest('[data-i]');
-      if (!row) return;
-      e.preventDefault();
-      const over = Number(row.dataset.i);
-      const r = row.getBoundingClientRect();
-      const insertAt = over + (e.clientY - r.top > r.height / 2 ? 1 : 0);
-      const from = dragFrom;
-      dragFrom = null;
-      clearOver();
-      moveTo(from, insertAt);
-    }, { signal: ac });
-    list.addEventListener('dragend', () => {
-      dragFrom = null;
-      clearOver();
-      list.querySelectorAll('.is-drag').forEach((n) => n.classList.remove('is-drag'));
-    }, { signal: ac });
-
-    const addSel = wrap.querySelector('#cb-f-add');
-    const manual = wrap.querySelector('#cb-f-manual');
-    const addBtn = wrap.querySelector('#cb-f-add-manual');
-    const addTarget = (id) => {
-      if (st.targets.some((t) => t.target === id)) { showErr(`${id} is already a step.`); return; }
-      showErr('');
-      st.targets.push({ target: id, weight: 0, quota: false, hidden: false, label: '' });
-      paint(st.targets.length - 1);
-      announce(`${id} added as step ${st.targets.length}`);
-    };
-    addSel.addEventListener('change', () => {
-      const v = addSel.value;
-      if (!v) return;
-      if (v === '__manual__') {
-        manual.hidden = false;
-        addBtn.hidden = false;
-        addSel.value = '';
-        manual.focus();
-        return;
-      }
-      addTarget(v);
-      addSel.value = '';
-    }, { signal: ac });
-    addBtn.addEventListener('click', () => {
-      const v = manual.value.trim();
-      if (!v) return;
-      addTarget(v);
-      manual.value = '';
-      manual.hidden = true;
-      addBtn.hidden = true;
-    }, { signal: ac });
-
-    wrap.querySelector('#cb-f-strategy').addEventListener('change', (e) => {
-      st.strategy = e.target.value;
-      const help = wrap.querySelector('#cb-f-strategy-help');
-      if (help) help.textContent = stratDesc(st.strategy);
-    }, { signal: ac });
-    wrap.querySelector('#cb-f-name').addEventListener('input', (e) => { st.name = e.target.value; }, { signal: ac });
-
-    const adv = wrap.querySelector('#cb-f-adv');
-    if (adv) adv.addEventListener('toggle', () => {
-      try { localStorage.setItem('combo.adv.open', adv.open ? '1' : '0'); } catch (e) { /* private mode */ }
-    }, { signal: ac });
-    const defSel = wrap.querySelector('#cb-f-defmodel');
-    if (defSel) {
-      defSel.value = st.defModel;
-      defSel.addEventListener('change', (e) => { st.defModel = e.target.value; }, { signal: ac });
-    }
-    const tagsIn = wrap.querySelector('#cb-f-tags');
-    if (tagsIn) tagsIn.addEventListener('input', (e) => {
-      st.tags = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
-    }, { signal: ac });
-
-    const saveBtn = wrap.querySelector('#cb-f-save');
-    saveBtn.addEventListener('click', async () => {
-      const name = String(st.name || '').trim();
-      if (!/^[A-Za-z0-9_\-./]+$/.test(name)) { showErr('Use letters, numbers and - _ . / for the combo name.'); wrap.querySelector('#cb-f-name').focus(); return; }
-      if (!st.targets.length) { showErr('Add at least one target before saving.'); return; }
-      if (/^auto(\/|$)/.test(name)) { showErr('Names starting with auto are reserved by the built-in router.'); return; }
-      showErr('');
-      saveBtn.disabled = true;
-      saveBtn.textContent = 'Saving…';
-      const payload = {
-        id: st.id,
-        name,
-        strategy: st.strategy,
-        enabled: st.enabled,
-        tags: st.tags,
-        ...(st.defModel ? { default_model: st.defModel } : {}),
-        providers: st.targets.map((t) => t.target),
-        models: [],
-        targets: st.targets.map((t) => ({
-          target: t.target,
-          weight: Number(t.weight) || 0,
-          hidden: !!t.hidden,
-          fallback_only_on_quota_exhaustion: !!t.quota,
-          enabled: true,
-          ...(t.label ? { label: t.label } : {}),
-        })),
-      };
+    function scheduleActiveNow(s) {
+      if (!s) return true;
       try {
-        await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
-        toast(st.id ? `Combo ${name} saved` : `Combo ${name} created`);
-        closeDrawer();
-        loadCombos();
-      } catch (e) {
-        showErr((e && e.message) || 'Save failed');
-        saveBtn.disabled = false;
-        saveBtn.textContent = st.id ? 'Save combo' : 'Create combo';
-      }
-    }, { signal: ac });
+        const parts = new Intl.DateTimeFormat('en-US', { timeZone: s.timezone, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date());
+        const get = (t) => (parts.find((p) => p.type === t) || {}).value || '';
+        const today = get('weekday');
+        const time = `${get('hour').padStart(2, '0')}:${get('minute').padStart(2, '0')}`;
+        const yesterday = DAYS[(DAYS.indexOf(today) + 6) % 7];
+        return s.windows.some((w) => w.start < w.end
+          ? w.days.includes(today) && time >= w.start && time < w.end
+          : (w.days.includes(today) && time >= w.start) || (w.days.includes(yesterday) && time < w.end));
+      } catch (_) { return false; }
+    }
 
-    const nameInput = wrap.querySelector('#cb-f-name');
-    if (nameInput) { nameInput.focus(); nameInput.select(); }
+    function Editor() {
+      const [st, setSt] = useState(initial);
+      const [err, setErr] = useState('');
+      const [saving, setSaving] = useState(false);
+      const [addQ, setAddQ] = useState('');
+      const [openUid, setOpenUid] = useState(null);
+      const [test, setTest] = useState(null);
+      const [testing, setTesting] = useState(false);
+      const dragUid = useRef(null);
+      const patch = (p) => setSt((s) => ({ ...s, ...p }));
+      const patchTarget = (uid, p) => setSt((s) => ({ ...s, targets: s.targets.map((t) => (t.uid === uid ? { ...t, ...p } : t)) }));
+      const unsupported = !STRATEGIES.some(([id]) => id === st.strategy);
+      const weightTotal = st.targets.reduce((a, t) => a + (Number(t.weight) || 0), 0);
+      const enabledCount = st.targets.filter((t) => t.enabled !== false).length;
+      const activeNow = st.targets.filter((t) => t.enabled !== false && scheduleActiveNow(t.schedule)).length;
+
+      const validate = () => {
+        const name = st.name.trim();
+        if (!/^[A-Za-z0-9_\-./]+$/.test(name)) return 'Use letters, numbers and - _ . / for the combo name.';
+        if (name.length > 120) return 'Combo name is longer than 120 characters.';
+        if (/^(combo\/)?auto(\/|$)/.test(name)) return 'Names starting with auto are reserved by the built-in router.';
+        if (unsupported) return `Strategy “${st.strategy}” is not supported by this gateway (it silently routes as priority). Pick a supported strategy.`;
+        if (!st.targets.length) return 'Add at least one target before saving.';
+        if (st.targets.length > 64) return 'A combo accepts at most 64 steps.';
+        for (let i = 0; i < st.targets.length; i++) {
+          const t = st.targets[i];
+          if (!t.target.trim() || t.target.trim().length > 200) return `Step ${i + 1} target is empty or longer than 200 characters.`;
+          if (!(Number(t.weight) >= 0 && Number(t.weight) <= 100)) return `Step ${i + 1} weight must be between 0 and 100.`;
+          if ((t.label || '').length > 120) return `Step ${i + 1} label is longer than 120 characters.`;
+          if (t.schedule) {
+            const s = t.schedule;
+            if (!s.timezone.trim() || s.timezone.trim().length > 80) return `Step ${i + 1}: active hours need a time zone (max 80 characters).`;
+            try { new Intl.DateTimeFormat('en-US', { timeZone: s.timezone.trim() }); } catch (_) { return `Step ${i + 1}: unknown time zone “${s.timezone}”.`; }
+            if (!s.windows.length || s.windows.length > 32) return `Step ${i + 1}: active hours need 1–32 windows.`;
+            for (let j = 0; j < s.windows.length; j++) {
+              const w = s.windows[j];
+              if (!w.days.length) return `Step ${i + 1}, window ${j + 1} has no days.`;
+              if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(w.start)) return `Step ${i + 1}, window ${j + 1} start must be HH:mm.`;
+              if (w.end !== '24:00' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(w.end)) return `Step ${i + 1}, window ${j + 1} end must be HH:mm (or 24:00).`;
+              if (w.start === w.end) return `Step ${i + 1}, window ${j + 1} end must differ from start.`;
+            }
+          }
+        }
+        return '';
+      };
+
+      const save = async () => {
+        const problem = validate();
+        if (problem) { setErr(problem); return; }
+        setErr(''); setSaving(true);
+        const name = st.name.trim();
+        const payload = {
+          id: st.id,
+          name,
+          strategy: st.strategy,
+          enabled: st.enabled,
+          tags: st.tags,
+          ...(st.defModel ? { default_model: st.defModel } : {}),
+          providers: st.targets.map((t) => t.target.trim()),
+          models: [],
+          targets: st.targets.map((t) => ({
+            target: t.target.trim(),
+            weight: Number(t.weight) || 0,
+            hidden: !!t.hidden,
+            fallback_only_on_quota_exhaustion: !!t.quota,
+            enabled: t.enabled !== false,
+            ...(t.label && t.label.trim() ? { label: t.label.trim() } : {}),
+            ...(t.schedule ? { schedule: { timezone: t.schedule.timezone.trim(), ...(t.schedule.mode ? { mode: t.schedule.mode } : {}), windows: t.schedule.windows.map((w) => ({ days: [...w.days], start: w.start, end: w.end })) } } : {}),
+          })),
+        };
+        try {
+          await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+          toast(isNew ? `Combo ${name} created` : `Combo ${name} saved`);
+          setPage('combos');
+        } catch (e) {
+          setErr((e && e.message) || 'Save failed');
+          setSaving(false);
+        }
+      };
+
+      const runTest = async () => {
+        setTesting(true); setTest(null);
+        try {
+          const r = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: st.name.trim() }) });
+          setTest({ candidates: (r && r.candidates) || [] });
+        } catch (e) { setTest({ error: (e && e.message) || 'Resolve failed' }); }
+        setTesting(false);
+      };
+
+      const move = (uid, dir) => setSt((s) => {
+        const i = s.targets.findIndex((t) => t.uid === uid);
+        const j = i + dir;
+        if (i < 0 || j < 0 || j >= s.targets.length) return s;
+        const targets = [...s.targets];
+        [targets[i], targets[j]] = [targets[j], targets[i]];
+        return { ...s, targets };
+      });
+      const dropOn = (uid) => {
+        const from = dragUid.current;
+        dragUid.current = null;
+        if (from == null || from === uid) return;
+        setSt((s) => {
+          const targets = [...s.targets];
+          const fi = targets.findIndex((t) => t.uid === from);
+          const ti = targets.findIndex((t) => t.uid === uid);
+          if (fi < 0 || ti < 0) return s;
+          const [item] = targets.splice(fi, 1);
+          targets.splice(ti, 0, item);
+          return { ...s, targets };
+        });
+      };
+      const addTarget = () => {
+        const id = addQ.trim();
+        if (!id) return;
+        if (st.targets.some((t) => t.target === id)) { setErr(`${id} is already a step.`); return; }
+        setErr('');
+        const uid = ++editorSeq;
+        patch({ targets: [...st.targets, { uid, target: id, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }] });
+        setAddQ(''); setOpenUid(uid);
+      };
+
+      const groups = [['Deterministic', ['priority', 'failover', 'round-robin', 'fill-first', 'weighted']],
+        ['Smart', ['random', 'least-used', 'p2c', 'cost-optimized', 'lkgp', 'auto']]];
+      const checklist = [
+        ['Name valid and not reserved', /^[A-Za-z0-9_\-./]+$/.test(st.name.trim()) && !/^(combo\/)?auto(\/|$)/.test(st.name.trim())],
+        ['Supported strategy', !unsupported],
+        [`${enabledCount} enabled target${enabledCount === 1 ? '' : 's'}`, enabledCount > 0],
+        [`${activeNow} active right now (schedules applied)`, activeNow > 0],
+        ...(st.strategy === 'weighted' ? [[`Weights total ${weightTotal}${weightTotal === 100 ? '' : ' (not 100 — shares still normalise)'}`, weightTotal > 0]] : []),
+      ];
+
+      return html`
+      <div class="ui-page" id="cb-editor">
+        <${PageHeader} crumbs=${[{ label: 'Combos', href: '/dashboard/combos' }, { label: isNew ? 'New combo' : `Edit ${initial.name}` }]}
+          title=${isNew ? 'New combo' : `Edit ${initial.name}`}
+          sub="Ordered targets under one model id. Only settings the gateway honours are editable here."
+          actions=${html`
+            <${Button} variant="ghost" onClick=${() => setPage('combos')}>Cancel<//>
+            <${Button} variant="ghost" icon="bolt" disabled=${testing || !st.name.trim()} onClick=${runTest}>${testing ? 'Testing…' : 'Test cascade'}<//>
+            `} />
+        ${err ? html`<div class="ui-error" role="alert">${err}</div>` : null}
+        ${unsupported ? html`<div class="ui-error" role="alert">This combo uses “${st.strategy}”, which this gateway does not implement — it silently routes as priority. Pick a supported strategy before saving.</div>` : null}
+
+        <${Card} title="Basics">
+          <div class="cb-form-grid">
+            <div class="ui-field">
+              <label for="cb-f-name">Combo name</label>
+              <input class="ui-input" id="cb-f-name" value=${st.name} placeholder="prod-coding" autocomplete="off" spellcheck="false"
+                onInput=${(e) => patch({ name: e.currentTarget.value })} />
+              <span class="ui-help">Letters, numbers and <code>- _ . /</code>. Callers send this as the model id.</span>
+            </div>
+            <div class="ui-field">
+              <label for="cb-f-strategy">Strategy</label>
+              <select class="ui-select" id="cb-f-strategy" value=${st.strategy} onChange=${(e) => patch({ strategy: e.currentTarget.value })}>
+                ${unsupported ? html`<option value=${st.strategy} disabled>${st.strategy} (not supported)</option>` : null}
+                ${groups.map(([g, ids]) => html`<optgroup label=${g}>${ids.map((id) => html`<option value=${id}>${stratLabel(id)}</option>`)}</optgroup>`)}
+              </select>
+              <span class="ui-help">${stratDesc(st.strategy)}</span>
+            </div>
+            <div class="ui-field">
+              <label for="cb-f-tags">Tags</label>
+              <input class="ui-input" id="cb-f-tags" value=${st.tags.join(', ')} placeholder="prod, coding" autocomplete="off" spellcheck="false"
+                onInput=${(e) => patch({ tags: e.currentTarget.value.split(',').map((s) => s.trim()).filter(Boolean) })} />
+              <span class="ui-help">Comma separated, for grouping related chains.</span>
+            </div>
+            <div class="ui-field">
+              <label for="cb-f-defmodel">Default model</label>
+              <select class="ui-select" id="cb-f-defmodel" value=${st.defModel} onChange=${(e) => patch({ defModel: e.currentTarget.value })}>
+                <option value="">First reachable target</option>
+                ${[...new Set([...st.targets.map((t) => t.target), ...C.models])].map((id) => html`<option value=${id}>${id}</option>`)}
+              </select>
+              <span class="ui-help">What a caller receives when it names the combo without picking a member.</span>
+            </div>
+          </div>
+          <${SwitchField} id="cb-f-enabled" label="Combo enabled" checked=${st.enabled}
+            help="Disabled combos stay saved but are not routed to."
+            onChange=${(v) => patch({ enabled: v })} />
+        <//>
+
+        <${Card} title=${`Targets (${st.targets.length})`} sub="Drag to reorder, or use the arrows. Expand a step for label, flags and active hours.">
+          ${st.targets.length ? html`<ol class="cb-steps">
+            ${st.targets.map((t, i) => html`
+            <li class=${'cb-step' + (t.enabled === false ? ' is-off' : '')} key=${t.uid}
+              draggable="true"
+              onDragStart=${() => { dragUid.current = t.uid; }}
+              onDragOver=${(e) => e.preventDefault()}
+              onDrop=${(e) => { e.preventDefault(); dropOn(t.uid); }}>
+              <div class="cb-step-head">
+                <span class="cb-grip" title="Drag to reorder"><${Icon} name="drag_indicator" /><b class="cb-ord">${i + 1}</b></span>
+                <code class="cb-target" title=${t.target}>${t.label ? `${t.label} · ` : ''}${t.target}</code>
+                ${t.enabled === false ? html`<${Badge}>disabled<//>` : null}
+                ${t.schedule ? html`<${Badge} tone=${scheduleActiveNow(t.schedule) ? 'ok' : 'warn'}>schedule ${scheduleActiveNow(t.schedule) ? 'active' : 'inactive'}<//>` : null}
+                ${t.hidden ? html`<${Badge}>hidden<//>` : null}
+                ${t.quota ? html`<${Badge} tone="warn">quota-only<//>` : null}
+                <label class="cb-weight"><span class="sr-only">Weight for step ${i + 1}</span>
+                  <input type="number" min="0" max="100" step="0.5" value=${t.weight} aria-label=${`Weight for step ${i + 1}`}
+                    onInput=${(e) => patchTarget(t.uid, { weight: Number(e.currentTarget.value) })} /></label>
+                <span class="cb-tacts">
+                  <button type="button" class="ui-iconbtn" aria-label=${`Move step ${i + 1} up`} disabled=${i === 0} onClick=${() => move(t.uid, -1)}><${Icon} name="arrow_upward" /></button>
+                  <button type="button" class="ui-iconbtn" aria-label=${`Move step ${i + 1} down`} disabled=${i === st.targets.length - 1} onClick=${() => move(t.uid, 1)}><${Icon} name="arrow_downward" /></button>
+                  <button type="button" class="ui-iconbtn" aria-label=${`${openUid === t.uid ? 'Collapse' : 'Expand'} step ${i + 1} settings`} aria-expanded=${openUid === t.uid}
+                    onClick=${() => setOpenUid(openUid === t.uid ? null : t.uid)}><${Icon} name=${openUid === t.uid ? 'expand_less' : 'expand_more'} /></button>
+                  <button type="button" class="ui-iconbtn" aria-label=${`Remove step ${i + 1}`} onClick=${() => patch({ targets: st.targets.filter((x) => x.uid !== t.uid) })}><${Icon} name="close" /></button>
+                </span>
+              </div>
+              ${openUid === t.uid ? html`
+              <div class="cb-step-body">
+                <div class="cb-form-grid">
+                  <div class="ui-field">
+                    <label for=${`cb-label-${t.uid}`}>Label</label>
+                    <input class="ui-input" id=${`cb-label-${t.uid}`} value=${t.label || ''} maxlength="120" placeholder="Shown instead of the raw target"
+                      onInput=${(e) => patchTarget(t.uid, { label: e.currentTarget.value })} />
+                  </div>
+                  <div class="ui-field">
+                    <label for=${`cb-target-${t.uid}`}>Target</label>
+                    <input class="ui-input" id=${`cb-target-${t.uid}`} value=${t.target} spellcheck="false"
+                      onInput=${(e) => patchTarget(t.uid, { target: e.currentTarget.value })} />
+                    <span class="ui-help">provider or provider/model</span>
+                  </div>
+                </div>
+                <div class="cb-flags">
+                  <${SwitchField} id=${`cb-en-${t.uid}`} label="Step enabled" checked=${t.enabled !== false}
+                    onChange=${(v) => patchTarget(t.uid, { enabled: v })} />
+                  <label class="ui-check"><input type="checkbox" checked=${!!t.hidden}
+                    onChange=${(e) => patchTarget(t.uid, { hidden: e.currentTarget.checked })} /> Hidden from /v1/models</label>
+                  <label class="ui-check"><input type="checkbox" checked=${!!t.quota}
+                    onChange=${(e) => patchTarget(t.uid, { quota: e.currentTarget.checked })} /> Only after quota exhaustion</label>
+                  <label class="ui-check"><input type="checkbox" checked=${!!t.schedule}
+                    onChange=${(e) => patchTarget(t.uid, { schedule: e.currentTarget.checked ? { timezone: localZone, windows: [{ days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], start: '09:00', end: '17:00' }] } : null })} /> Active hours only</label>
+                </div>
+                ${t.schedule ? html`
+                <div class="cb-schedule">
+                  <div class="ui-field">
+                    <label for=${`cb-tz-${t.uid}`}>Time zone</label>
+                    <input class="ui-input" id=${`cb-tz-${t.uid}`} value=${t.schedule.timezone} list="cb-zones" spellcheck="false"
+                      onInput=${(e) => patchTarget(t.uid, { schedule: { ...t.schedule, timezone: e.currentTarget.value } })} />
+                    <datalist id="cb-zones">${zones.map((z) => html`<option value=${z}></option>`)}</datalist>
+                  </div>
+                  ${t.schedule.windows.map((w, wi) => html`
+                  <div class="cb-window" key=${wi}>
+                    <div class="cb-days" role="group" aria-label=${`Window ${wi + 1} days`}>
+                      ${DAYS.map((d) => html`<label class="ui-check cb-day"><input type="checkbox" checked=${w.days.includes(d)}
+                        onChange=${(e) => {
+                          const days = e.currentTarget.checked ? [...w.days, d] : w.days.filter((x) => x !== d);
+                          const windows = t.schedule.windows.map((x, xi) => (xi === wi ? { ...x, days: DAYS.filter((dd) => days.includes(dd)) } : x));
+                          patchTarget(t.uid, { schedule: { ...t.schedule, windows } });
+                        }} /> ${d}</label>`)}
+                    </div>
+                    <label>Start <input class="ui-input cb-time" value=${w.start} placeholder="09:00" aria-label=${`Window ${wi + 1} start`}
+                      onInput=${(e) => patchTarget(t.uid, { schedule: { ...t.schedule, windows: t.schedule.windows.map((x, xi) => (xi === wi ? { ...x, start: e.currentTarget.value } : x)) } })} /></label>
+                    <label>End <input class="ui-input cb-time" value=${w.end} placeholder="17:00 or 24:00" aria-label=${`Window ${wi + 1} end`}
+                      onInput=${(e) => patchTarget(t.uid, { schedule: { ...t.schedule, windows: t.schedule.windows.map((x, xi) => (xi === wi ? { ...x, end: e.currentTarget.value } : x)) } })} /></label>
+                    <button type="button" class="ui-iconbtn" aria-label=${`Remove window ${wi + 1}`}
+                      onClick=${() => patchTarget(t.uid, { schedule: { ...t.schedule, windows: t.schedule.windows.filter((_, xi) => xi !== wi) } })}><${Icon} name="close" /></button>
+                  </div>`)}
+                  <${Button} variant="ghost" icon="add" disabled=${t.schedule.windows.length >= 32}
+                    onClick=${() => patchTarget(t.uid, { schedule: { ...t.schedule, windows: [...t.schedule.windows, { days: ['Mon'], start: '09:00', end: '17:00' }] } })}>Add window<//>
+                  <span class="ui-help">Outside every window this step is skipped; overnight windows belong to the day they start.</span>
+                </div>` : null}
+              </div>` : null}
+            </li>`)}
+          </ol>` : html`<${Empty} icon="account_tree" text="No targets yet — add one below." />`}
+          ${st.strategy === 'weighted' && st.targets.length ? html`
+            <div class="cb-weightbar"><${ShareBar} label=${`Weight total ${weightTotal}`} value=${weightTotal} pct=${Math.min(100, weightTotal)} /></div>` : null}
+          <div class="cb-add">
+            <label class="sr-only" for="cb-add-q">Add a target</label>
+            <input class="ui-input" id="cb-add-q" value=${addQ} list="cb-models" placeholder="Search provider/model, or type a manual id…"
+              autocomplete="off" spellcheck="false"
+              onInput=${(e) => setAddQ(e.currentTarget.value)}
+              onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); addTarget(); } }} />
+            <datalist id="cb-models">${C.models.map((id) => html`<option value=${id}></option>`)}</datalist>
+            <${Button} variant="ghost" icon="add" onClick=${addTarget}>Add target<//>
+          </div>
+        <//>
+
+        <${Card} title="Review">
+          <ul class="cb-checklist">
+            ${checklist.map(([label, ok]) => html`<li><${Icon} name=${ok ? 'check_circle' : 'error'} /> ${label}</li>`)}
+          </ul>
+          ${test ? (test.error
+            ? html`<${ErrorBox} message=${`Resolve failed — ${test.error}`} />`
+            : html`<div class="ui-small ui-muted">Saved combo resolves to ${test.candidates.length} candidate${test.candidates.length === 1 ? '' : 's'}${isNew ? ' (test uses the saved combo, so create it first for a live chain)' : ''}:</div>
+              <ol class="cs-chain">${test.candidates.map((c, i) => html`<li class="cs-node"><span class="cs-ord">${i + 1}</span>
+                <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code></span>
+                <span class="cs-chips"><${Badge} tone=${c.available === false || c.modelBanned ? 'err' : 'ok'}>${c.available === false || c.modelBanned ? 'unavailable' : 'reachable'}<//></span></li>`)}</ol>`)
+            : html`<div class="ui-small ui-muted">Test cascade resolves the saved combo against live circuit state.</div>`}
+          <div class="ui-small ui-muted">Retries, failover-on-429, concurrency, stickiness and per-step timeouts need gateway support and are not shown as fake controls — flagged for eris in this PR.</div>
+        <//>
+        <div class="cb-editor-foot">
+          <${Button} variant="ghost" onClick=${() => setPage('combos')}>Cancel<//>
+          <${Button} variant="primary" disabled=${saving} onClick=${save}>${saving ? 'Saving…' : isNew ? 'Create combo' : 'Save combo'}<//>
+        </div>
+      </div>`;
+    }
+    render(html`<${Editor} />`, host);
+    const nameInput = host.querySelector('#cb-f-name');
+    if (nameInput) nameInput.focus();
   }
 
   // ── test cascade (read-only; keeps the legacy dry-run action) ─────────
@@ -904,6 +978,9 @@
               <button type="button" data-f="degraded" aria-pressed="false">Degraded</button>
             </div>
             <span class="ui-spacer"></span>
+            <button type="button" class="ui-btn ghost" id="cb-export">${ICON('download')}Export</button>
+            <button type="button" class="ui-btn ghost" id="cb-import">${ICON('upload')}Import</button>
+            <input type="file" id="cb-import-file" accept="application/json,.json" hidden aria-label="Import combos JSON">
             <button type="button" class="ui-btn primary" id="cb-new">${ICON('add')}New combo</button>
           </div>
           <div id="cb-body"></div>
@@ -1032,6 +1109,57 @@
 
         const newBtn = $('cb-new');
         if (newBtn) newBtn.addEventListener('click', () => openEditor(null));
+
+        const exportBtn = $('cb-export');
+        if (exportBtn) exportBtn.addEventListener('click', () => {
+          const data = { combos: C.combos.filter((c) => c.source !== 'config').map(({ source, ...rest }) => rest) };
+          const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = 'omniroute-combos.json';
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+          toast(`Exported ${data.combos.length} combo${data.combos.length === 1 ? '' : 's'}`);
+        });
+        const importBtn = $('cb-import');
+        const importFile = $('cb-import-file');
+        if (importBtn && importFile) {
+          importBtn.addEventListener('click', () => importFile.click());
+          importFile.addEventListener('change', async () => {
+            const file = importFile.files && importFile.files[0];
+            importFile.value = '';
+            if (!file) return;
+            try {
+              const parsed = JSON.parse(await file.text());
+              const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.combos) ? parsed.combos : [parsed]);
+              const existingNames = new Set(C.combos.map((c) => c.name));
+              let ok = 0; const failures = [];
+              for (const raw of list) {
+                if (!raw || typeof raw !== 'object' || !raw.name) { failures.push('entry without a name'); continue; }
+                let name = String(raw.name);
+                if (existingNames.has(name)) { let n = 1; while (existingNames.has(`${name}-import${n > 1 ? '-' + n : ''}`)) n++; name = `${name}-import${n > 1 ? '-' + n : ''}`; }
+                existingNames.add(name);
+                const targets = targetsOf(raw);
+                const payload = {
+                  id: '', name,
+                  strategy: STRATEGIES.some(([id]) => id === raw.strategy) ? raw.strategy : 'priority',
+                  enabled: raw.enabled !== false,
+                  tags: Array.isArray(raw.tags) ? raw.tags : [],
+                  ...(raw.default_model ? { default_model: raw.default_model } : {}),
+                  providers: targets.map((t) => t.target), models: [],
+                  targets: targets.map((t) => ({ target: t.target, weight: Number(t.weight) || 0, hidden: !!t.hidden,
+                    fallback_only_on_quota_exhaustion: !!t.quota, enabled: t.enabled !== false,
+                    ...(t.label ? { label: t.label } : {}), ...(t.schedule ? { schedule: t.schedule } : {}) })),
+                };
+                try { await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); ok++; }
+                catch (e) { failures.push(`${name}: ${(e && e.message) || 'failed'}`); }
+              }
+              toast(`Imported ${ok} combo${ok === 1 ? '' : 's'}${failures.length ? `, ${failures.length} failed` : ''}`, !failures.length);
+              if (failures.length) console.warn('combo import failures', failures);
+              loadCombos();
+            } catch (e) { toast(`Import failed — ${(e && e.message) || 'invalid JSON'}`, false); }
+          });
+        }
 
         syncFilter();
         loadCombos();
