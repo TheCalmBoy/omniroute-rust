@@ -1358,13 +1358,29 @@ PAGES.compression = {
       <div id="c-engines"></div>
     </section>
     <section class="section-card cp-card" id="cp-preview-card" aria-labelledby="cp-preview-h">
-      <h3 id="cp-preview-h">Preview size</h3>
-      <p class="muted small cp-note">Paste a prompt to estimate its size and see which mode would run.
-        This is a local estimate only — the gateway has no dry-run endpoint yet (flagged for eris),
-        so no transformed text is faked here.</p>
-      <div class="cp-field"><label for="cp-preview-text">Sample prompt</label>
-        <textarea id="cp-preview-text" rows="4" placeholder="Paste a prompt or tool output…"></textarea></div>
-      <p class="muted small" id="cp-preview-out" role="status">—</p>
+      <h3 id="cp-preview-h">Try it on a sample</h3>
+      <p class="muted small cp-note">See exactly what an engine does to a realistic conversation — prose, code,
+        tool output, old reasoning and history — using the settings currently on this page.
+        The transform runs on the gateway, never approximated in your browser.</p>
+      <div class="cp-field"><label for="cp-preview-engine">Engine to try</label>
+        <select id="cp-preview-engine">
+          <option value="lite">Lite — whitespace and formatting cleanup</option>
+          <option value="standard">Caveman — strips filler words from prose</option>
+          <option value="rtk">RTK — cuts command and test output to useful lines</option>
+          <option value="aggressive">Aggressive — summarises and ages old turns</option>
+          <option value="ultra">Ultra — drops low-scoring older content</option>
+          <option value="lrc">LRC — shrinks old history and tool results, reversibly</option>
+        </select>
+        <span class="muted small">Defaults to your preset's main engine. Brief: this only previews; nothing is saved or sent to a provider.</span></div>
+      <div class="cp-field"><label for="cp-preview-text">Sample conversation (edit freely)</label>
+        <textarea id="cp-preview-text" rows="12" spellcheck="false"></textarea>
+        <span class="muted small">Sections are labelled [system], [user], [assistant reasoning], [tool result] and [assistant] so every engine has something to work on. Your text stays on this gateway.</span></div>
+      <div class="cp-actions">
+        <button type="button" class="ui-btn primary" id="cp-preview-run">Run preview</button>
+        <button type="button" class="ui-btn ghost" id="cp-preview-reset">Restore sample</button>
+        <span class="muted small" id="cp-preview-out" role="status" aria-live="polite"></span>
+      </div>
+      <div id="cp-preview-result"></div>
     </section>
     <section class="section-card cp-card" id="cp-runtime-card" aria-labelledby="cp-runtime-h">
       <details>
@@ -1638,20 +1654,61 @@ PAGES.compression = {
       if ($('cp-rtk-lines')) $('cp-rtk-lines').value = c.rtk_max_lines ?? 120;
       $('cp-preserve').checked = c.preserve_system_prompt !== false;
       refreshPresetState();
+      const SAMPLE = [
+        '[system] You are a careful coding assistant. Always explain your reasoning briefly, cite file paths, and never invent APIs that do not exist in the codebase.',
+        '[user] The dashboard feels slow and the providers page only covers half my screen. Can you look into it please? It would be really great if you could also check the compression settings while you are there, because I honestly do not understand half of the options.',
+        '[assistant reasoning] The user is asking about two separate things. First, the providers page width: probably a max-width container somewhere in the CSS. Second, compression settings clarity. I should check the content max token, then look at how presets map to engines, then decide what to change. Let me start by reading the stylesheet and the providers page component.',
+        '[tool result] $ grep -rn max-width src/dashboard/ui.css\nsrc/dashboard/ui.css:67:  --ui-content-max: 1120px;\nsrc/dashboard/ui.css:92:  max-width: var(--ui-content-max);\n$ npm test\nPASS src/providers.test.js (14 tests)\nPASS src/compression.test.js (22 tests)\nTest Suites: 2 passed, 2 total\nTests: 36 passed, 36 total\nSnapshots: 0 total\nTime: 4.213 s',
+        '[assistant] Found it: every page is capped at 1120px, so on a wide monitor the providers grid stops halfway. I will raise the cap and let the grid fill the available width.',
+        '[user] Great, and what does the compression preset actually choose for tool descriptions?',
+        '[assistant reasoning] Need to check what the balanced profile sets for schema mode, reasoning trim and filter mode in the Rust preset function, then explain it in plain language without jargon.',
+        '[tool result] fn preset(profile) { conservative: schema=spec, reasoning=off, filter=light; balanced: schema=spec, reasoning=auto, filter=full; aggressive: schema=stub, reasoning=auto, filter=full; extreme: schema=prune, reasoning=on, filter=full }',
+        '[user] Thanks. Now fix both and show me a before/after example.',
+      ].join('\n\n');
       const pv = $('cp-preview-text');
       if (pv && !pv.dataset.wired) {
         pv.dataset.wired = '1';
-        pv.addEventListener('input', () => {
-          const text = pv.value;
-          const est = Math.ceil(text.length / 4);
-          const mode = activeMode || c.default_mode;
-          const auto = Number($('cp-auto-tokens').value) || 0;
-          const runs = !$('c-enabled').checked ? 'off (master switch)'
-            : auto > 0 && est >= auto ? $('cp-auto-mode').value + ' (auto-trigger)'
-            : mode + ' (active mode)';
-          $('cp-preview-out').textContent = text
-            ? `${text.length.toLocaleString()} chars ≈ ${est.toLocaleString()} tokens (chars/4 estimate) · would run: ${runs}`
-            : '—';
+        pv.value = SAMPLE;
+        const engSel = $('cp-preview-engine');
+        if (engSel && activeMode && activeMode !== 'off') engSel.value = activeMode;
+        $('cp-preview-reset').addEventListener('click', () => { pv.value = SAMPLE; $('cp-preview-result').innerHTML = ''; $('cp-preview-out').textContent = ''; });
+        $('cp-preview-run').addEventListener('click', async () => {
+          const out = $('cp-preview-out'); const host = $('cp-preview-result');
+          const engine = engSel.value;
+          const config = {
+            enabled: $('c-enabled').checked, default_mode: engine,
+            lrc_profile: ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced',
+            caveman_intensity: ($('cp-caveman') || {}).value || c.caveman_intensity || 'lite',
+            rtk_max_lines: Number(($('cp-rtk-lines') || {}).value) || c.rtk_max_lines || 120,
+            ultra_compression_rate: Number(($('cp-ultra-rate') || {}).value) || c.ultra_compression_rate || 0.5,
+            ultra_min_score: Number(($('cp-ultra-score') || {}).value) || c.ultra_min_score || 0.3,
+            min_message_length: Number($('cp-minlen').value) || 0,
+            preserve_system_prompt: $('cp-preserve').checked,
+          };
+          document.querySelectorAll('[data-lrc]').forEach((el) => { if (el.value !== 'preset' && el.value !== '') config[el.dataset.lrc] = el.type === 'number' ? Number(el.value) : el.value; });
+          document.querySelectorAll('[data-lrc-bool]').forEach((el) => { config[el.dataset.lrcBool] = el.checked; });
+          out.textContent = 'Running on the gateway…'; host.innerHTML = '';
+          try {
+            const r = await api('/v1/compression/preview', { method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ engine, config, sample: pv.value }) });
+            const before = String(r.before ?? pv.value); const after = String(r.after ?? '');
+            const bt = r.before_tokens ?? Math.ceil(before.length / 4);
+            const at = r.after_tokens ?? Math.ceil(after.length / 4);
+            const pct = bt ? Math.round((1 - at / bt) * 100) : 0;
+            out.textContent = `${engine}: ~${bt.toLocaleString()} → ~${at.toLocaleString()} tokens (${pct}% smaller)`;
+            host.innerHTML = `<div class="metric-grid cp-grid">
+              <div class="cp-field"><label>Before</label><textarea rows="12" readonly>${esc(before)}</textarea></div>
+              <div class="cp-field"><label>After — ${esc(engine)}</label><textarea rows="12" readonly>${esc(after)}</textarea></div></div>
+              ${arr(r.rules_fired).length ? `<p class="muted small">What changed: ${esc(arr(r.rules_fired).join(' · '))}</p>` : ''}`;
+          } catch (e) {
+            const msg = String((e && e.message) || e || '');
+            out.textContent = '';
+            host.innerHTML = `<div class="ui-error" role="alert"><b>Preview is not available on this gateway yet.</b>
+              The real transform needs a backend endpoint, so nothing is approximated here.
+              Asked of eris: <code>POST /v1/compression/preview</code> with <code>{engine, config, sample}</code>
+              returning <code>{before, after, before_tokens, after_tokens, rules_fired}</code> — dry-run only, no provider call, no persistence.
+              ${msg ? `<span class="muted small">(${esc(msg.slice(0, 120))})</span>` : ''}</div>`;
+          }
         });
       }
       $('c-values').innerHTML = Object.entries({
