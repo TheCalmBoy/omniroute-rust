@@ -305,8 +305,6 @@ button.mini:hover { background: var(--color-surface); border-color: rgba(255, 25
   padding: 11px 14px;
   border-radius: var(--radius);
 }
-footer { color: var(--color-text-muted); font-size: 12px; padding: 16px 22px 26px; }
-footer a { color: var(--color-primary); text-decoration: underline; text-underline-offset: 2px; }
 /* auth screen */
 #login-screen {
   position: fixed;
