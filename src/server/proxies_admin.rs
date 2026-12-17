@@ -83,7 +83,7 @@ impl ProxyKind {
 }
 
 /// One stored exit (parity: a `proxy_registry` row).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proxy {
     #[serde(default)]
     pub id: String,
@@ -116,6 +116,21 @@ pub struct Proxy {
 
 fn default_enabled() -> bool {
     true
+}
+
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Proxy")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &crate::upstream::egress::mask_proxy_url(&self.url))
+            .field("has_username", &self.username.is_some())
+            .field("has_password", &self.password.is_some())
+            .field("has_relay_token", &self.relay_token.is_some())
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Proxy {
@@ -1185,6 +1200,34 @@ pub async fn provider_proxy_put(
 #[cfg(test)]
 mod store_tests {
     use super::*;
+
+    #[test]
+    fn debug_output_never_carries_secrets() {
+        let mut proxy = record("proxy-a", ProxyKind::Http, "http://user:canary-pw@127.0.0.1:3128");
+        proxy.password = Some("canary-pw".into());
+        proxy.relay_token = Some("canary-relay".into());
+        let rendered = format!("{proxy:?}");
+        assert!(!rendered.contains("canary"), "{rendered}");
+
+        let account = crate::state::AccountCredential {
+            connection_id: "conn-a".into(),
+            name: "a".into(),
+            api_key: Some("canary-key".into()),
+            base_url: None,
+            api_type: None,
+            force_responses_upstream: None,
+            chat_path: None,
+            proxy_url: Some("http://user:canary-pw@127.0.0.1:3128".into()),
+        };
+        let rendered = format!("{account:?}");
+        assert!(!rendered.contains("canary"), "{rendered}");
+
+        let mut connection = crate::server::providers_admin::ProviderConnection::default();
+        connection.api_key = Some("canary-key".into());
+        connection.proxy_url = Some("socks5://user:canary-pw@127.0.0.1:1080".into());
+        let rendered = format!("{connection:?}");
+        assert!(!rendered.contains("canary"), "{rendered}");
+    }
 
     fn temp_store() -> (tempfile::TempDir, ProxyStore) {
         let dir = tempfile::tempdir().unwrap();

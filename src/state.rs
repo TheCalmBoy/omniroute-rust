@@ -17,7 +17,7 @@ use std::sync::RwLock;
 /// per-request decision (round-robin over accounts, skipping any account whose
 /// own cooldown is running). Each account keeps its own failure state so one
 /// exhausted key cannot park its siblings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AccountCredential {
     /// Managed connection id (`conn-…`). Empty for a config/env credential.
     pub connection_id: String,
@@ -38,6 +38,24 @@ pub struct AccountCredential {
     /// exit's upstream quota bucket. `None` keeps the direct dial this gateway
     /// has always used.
     pub proxy_url: Option<String>,
+}
+
+impl std::fmt::Debug for AccountCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountCredential")
+            .field("connection_id", &self.connection_id)
+            .field("name", &self.name)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("base_url", &self.base_url)
+            .field(
+                "proxy_url",
+                &self
+                    .proxy_url
+                    .as_deref()
+                    .map(crate::upstream::egress::mask_proxy_url),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl AccountCredential {

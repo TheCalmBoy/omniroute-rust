@@ -340,7 +340,7 @@ impl Health {
 }
 
 /// One member of the pool (parity: a `proxy_registry` row).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProxyEntry {
     /// Stable id (`proxy-…`). Survives pool reordering, so the `session`
     /// strategy never remaps a conversation after an operator reorders.
@@ -361,6 +361,19 @@ pub struct ProxyEntry {
     pub latency_ms: Option<u64>,
     /// When this entry last served a request (epoch ms; 0 = never).
     pub last_used_ms: u64,
+}
+
+impl std::fmt::Debug for ProxyEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyEntry")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("url", &mask_proxy_url(&self.url))
+            .field("label", &self.label)
+            .field("enabled", &self.enabled)
+            .field("health", &self.health)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProxyEntry {
@@ -2075,13 +2088,24 @@ mod pool_tests {
 }
 
 /// One parsed proxy endpoint. Kept private: the public vocabulary is [`Egress`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ProxyUrl {
     scheme: ProxyScheme,
     host: String,
     port: u16,
     username: String,
     password: Option<String>,
+}
+
+impl std::fmt::Debug for ProxyUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyUrl")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("has_password", &self.password.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

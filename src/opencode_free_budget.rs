@@ -528,7 +528,7 @@ fn set_exit_last_429(state: &mut State, egress: Option<&str>, last: Quota429) {
 // ---------------------------------------------------------------------------
 
 /// One credential a free-lane request may use, with its accounting bucket.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LaneCredential {
     /// Accounting bucket. Contains the egress dimension when the attempt leaves
     /// through a proxy (`credential\0scheme://host:port`); a direct dial keeps
@@ -543,6 +543,16 @@ pub struct LaneCredential {
     /// How this attempt leaves the host. One credential may appear several
     /// times in a list, once per available exit.
     pub egress: Egress,
+}
+
+impl std::fmt::Debug for LaneCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaneCredential")
+            .field("anonymous", &self.anonymous)
+            .field("account", &self.account)
+            .field("egress", &self.egress)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LaneCredential {
@@ -868,7 +878,6 @@ impl Drop for InFlightGuard {
 }
 
 /// Outcome of trying to reserve one credential for dispatch.
-#[derive(Debug)]
 pub enum Begin {
     /// Reserved; send the request with `credential.secret`. The credential is
     /// boxed because a rendered candidate is much larger than the other
@@ -879,6 +888,21 @@ pub enum Begin {
     Busy,
     /// Nothing may be dispatched: every bucket is exhausted or cooling.
     Exhausted(Exhaustion),
+}
+
+impl std::fmt::Debug for Begin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Begin::Ready(credential, _) => f
+                .debug_tuple("Ready")
+                .field(credential)
+                .finish_non_exhaustive(),
+            Begin::Busy => write!(f, "Busy"),
+            Begin::Exhausted(exhaustion) => {
+                f.debug_tuple("Exhausted").field(exhaustion).finish()
+            }
+        }
+    }
 }
 
 /// Why no credential is dispatchable, and when that is expected to change.

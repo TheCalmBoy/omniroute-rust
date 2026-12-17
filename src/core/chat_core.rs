@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 const MAX_VALIDATED_PATTERN_LENGTH: usize = 4096;
 
 /// Incoming request context after endpoint parsing.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ChatRequest {
     /// inbound wire format (derived from the request path)
     pub inbound_format: Format,
@@ -63,6 +63,19 @@ pub struct ChatRequest {
     pub api_key: Option<String>,
     /// `x-omniroute-compression` request header value (per-request override)
     pub compression_header: Option<String>,
+}
+
+impl std::fmt::Debug for ChatRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatRequest")
+            .field("inbound_format", &self.inbound_format)
+            .field("model_str", &self.model_str)
+            .field("stream", &self.stream)
+            .field("endpoint", &self.endpoint)
+            .field("requester", &self.requester)
+            .field("has_api_key", &self.api_key.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 pub fn client_ip_from_headers(headers: &HeaderMap, remote: std::net::SocketAddr) -> Option<String> {

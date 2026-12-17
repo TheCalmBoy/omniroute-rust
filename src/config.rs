@@ -62,7 +62,7 @@ pub const DISCONNECT_GRACE_MS: u64 = 10_000;
 /// upstream on a tight loop; `OMNIROUTE_PROVIDER_SYNC_TTL_SECONDS` overrides it.
 pub const DEFAULT_PROVIDER_SYNC_TTL_SECONDS: u64 = 4 * 3_600;
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Clone, Default, serde::Deserialize)]
 pub struct ProviderTuning {
     #[serde(default)]
     pub base_url: Option<String>,
@@ -357,7 +357,7 @@ struct TomlFile {
     opencode_free: OpenCodeFreeTuning,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ProviderCredentials {
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "apiKey")]
     pub api_key: Option<String>,
@@ -393,7 +393,31 @@ pub struct ProviderCredentials {
     pub requires_plain_string_content: bool,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for ProviderTuning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderTuning")
+            .field("base_url", &self.base_url)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("api_type", &self.api_type)
+            .field("models", &self.models)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ProviderCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderCredentials")
+            .field("has_api_key", &self.api_key.is_some())
+            .field("base_url", &self.base_url)
+            .field("api_type", &self.api_type)
+            .field("model_list", &self.model_list)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub struct Config {
     pub host: String,
     pub port: u16,
@@ -690,6 +714,20 @@ impl Default for Config {
             provider_sync_ttl_seconds: DEFAULT_PROVIDER_SYNC_TTL_SECONDS.max(1),
             log_level: "info".into(),
         }
+    }
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("data_dir", &self.data_dir)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("credential_providers", &self.credentials.len())
+            .field("tuning_providers", &self.tuning.len())
+            .field("combos", &self.combos.len())
+            .finish_non_exhaustive()
     }
 }
 

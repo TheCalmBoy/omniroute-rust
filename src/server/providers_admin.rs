@@ -24,7 +24,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ProviderConnection {
     /// Subscription OAuth credentials (34a3830). Default = no OAuth.
     #[serde(default)]
@@ -102,18 +102,48 @@ pub struct ProviderConnection {
     pub created_at_ms: u128,
 }
 
+impl std::fmt::Debug for ProviderConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConnection")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("name", &self.name)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("oauth", &self.oauth)
+            .field("base_url", &self.base_url)
+            .field(
+                "proxy_url",
+                &self
+                    .proxy_url
+                    .as_deref()
+                    .map(crate::upstream::egress::mask_proxy_url),
+            )
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
 fn default_enabled() -> bool {
     true
 }
 
 // ── custom headers ──────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionHeader {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub value: String,
+}
+
+impl std::fmt::Debug for ConnectionHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionHeader")
+            .field("name", &self.name)
+            .field("has_value", &!self.value.is_empty())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Reject a header *name* that could break out of the HTTP header block.
