@@ -2258,37 +2258,164 @@ PAGES.appearance = {
 };
 
 // ── Configuration: sidebar visibility ──
+// Migrated onto the shared primitives (ui/boot.js). Persistence is
+// unchanged: localStorage 'omniroute_hidden_nav' holds a JSON array of
+// hidden nav item ids, exactly as buildSidebar() reads it. Unknown ids in
+// a stored array are preserved on toggle; only "Show all" clears the list.
+// Home is always shown by buildSidebar(), so its toggle is disabled rather
+// than pretending to hide it.
 PAGES.sidebarsettings = {
   title: 'Settings · Sidebar',
   body: () => {
     const sw = (k, fb) => T('settings.' + k) || fb;
+    const prim = window.uiPrimitives;
     return `
-    <h1>${esc(T('sidebar.settingsSidebar') || 'Settings · Sidebar')}</h1>
-    <p class="muted small">${esc(sw('sidebarDesc', 'Sections and items shown in the navigation (persisted per browser)'))}</p>
-    <div id="sb-toggles"></div>`;
+    <div class="sv-page">
+    <div class="section-title">
+      <h2 style="margin:0">${esc(T('sidebar.settingsSidebar') || 'Settings · Sidebar')}</h2>
+      <span class="muted small" id="sv-summary" role="status" aria-live="polite">—</span>
+    </div>
+    <p class="muted small sv-intro">${esc(sw('sidebarDesc', 'Sections and items shown in the navigation (persisted per browser)'))}</p>
+    <div class="sv-toolbar" role="toolbar" aria-label="Sidebar visibility actions">
+      <div class="search-wrap sv-search-wrap"><span class="material-symbols-outlined" aria-hidden="true">search</span>
+        <input type="search" id="sv-filter" aria-label="Filter navigation items" placeholder="Filter items" autocomplete="off"></div>
+      <button type="button" class="ui-btn primary" id="sv-show-all"><span class="material-symbols-outlined" aria-hidden="true">visibility</span> Show all</button>
+    </div>
+    <div id="sv-toggles">${prim ? prim.stateLoading('Loading navigation items') : ''}</div>
+    </div>`;
   },
   after: async () => {
-    const hidden = new Set(arr((() => { try { return JSON.parse(localStorage.getItem('omniroute_hidden_nav') || '[]'); } catch { return []; } })()));
-    const rows = [];
-    NAV.forEach((sec) => {
-      if (sec.grp) return;
-      rows.push(`<div class="combo"><b>${esc(label(sec.k, sec.title) || '(top)')}</b><div style="margin-top:8px">`);
-      sec.items.forEach((it) => {
-        if (it.grp || !it.p || it.pending) return;
-        const on = !hidden.has(it.id);
-        rows.push(`<label style="display:inline-flex;align-items:center;gap:6px;min-width:230px;color:var(--color-text-main)">
-          <input type="checkbox" data-nav-id="${esc(it.id)}" ${on ? 'checked' : ''}> ${esc(label(it.k, it.label))}</label>`);
+    const prim = window.uiPrimitives;
+    const box = $('sv-toggles');
+    const summary = $('sv-summary');
+    const readHidden = () => {
+      // Throws only when storage itself is unavailable; malformed JSON
+      // (or a non-array payload) degrades to "nothing hidden", matching
+      // the hardening guards elsewhere.
+      let raw = null;
+      try { raw = localStorage.getItem('omniroute_hidden_nav'); }
+      catch (e) { throw e; }
+      try { return new Set(arr(JSON.parse(raw || '[]'))); } catch { return new Set(); }
+    };
+    const writeHidden = (set) => {
+      localStorage.setItem('omniroute_hidden_nav', JSON.stringify([...set]));
+    };
+    const notify = (msg) => { if (prim) prim.toast(msg); else toast(msg); };
+
+    const render = () => {
+      let hidden;
+      try {
+        hidden = readHidden();
+      } catch {
+        summary.textContent = 'unavailable';
+        box.innerHTML = prim
+          ? prim.stateError('Sidebar preferences unavailable — browser storage is blocked.', 'id="sv-retry"')
+          : '<div class="ui-error" role="alert">Sidebar preferences unavailable.</div>';
+        const retry = $('sv-retry');
+        if (retry) retry.addEventListener('click', render);
+        return;
+      }
+      const sections = [];
+      let total = 0;
+      let shown = 0;
+      NAV.forEach((sec) => {
+        if (sec.grp || sec.pending) return;
+        const items = sec.items.filter((it) => it.grp || (it.p && !it.pending));
+        if (!items.some((it) => !it.grp)) return;
+        const rows = [];
+        let secTotal = 0;
+        let secShown = 0;
+        items.forEach((it) => {
+          if (it.grp) {
+            rows.push(`<h3 class="sv-group">${esc(label(it.k, it.title) || it.title || '')}</h3>`);
+            return;
+          }
+          const always = it.id === 'home';
+          const on = always || !hidden.has(it.id);
+          secTotal += 1;
+          if (on) secShown += 1;
+          const name = label(it.k, it.label);
+          const sub = subLabel(it.k, it.sub) || it.sub || '';
+          const inputId = 'sv-nav-' + it.id;
+          rows.push(`<div class="sv-item" data-search="${esc((name + ' ' + sub + ' ' + it.id).toLowerCase())}">
+            <input type="checkbox" id="${esc(inputId)}" data-nav-id="${esc(it.id)}" ${on ? 'checked' : ''}${always ? ' disabled aria-describedby="' + esc(inputId) + '-note"' : ''}>
+            <label for="${esc(inputId)}">${esc(name)}${sub ? `<span class="muted small sv-sub">${esc(sub)}</span>` : ''}${always ? `<span class="muted small sv-sub" id="${esc(inputId)}-note">Always shown</span>` : ''}</label>
+          </div>`);
+        });
+        total += secTotal;
+        shown += secShown;
+        const secName = label(sec.k, sec.title) || 'Main';
+        sections.push(`<fieldset class="ui-card sv-card" data-section>
+          <legend class="sv-legend">${esc(secName)} <span class="muted small" data-sec-count>${secShown}/${secTotal} shown</span></legend>
+          <div class="sv-grid">${rows.join('')}</div>
+        </fieldset>`);
       });
-      rows.push('</div></div>');
+      box.innerHTML = sections.join('') +
+        `<div id="sv-empty" hidden>${prim ? prim.stateEmpty('search_off', 'No navigation items match the filter.', '<button type="button" class="ui-btn ghost" id="sv-clear-filter">Clear filter</button>') : ''}</div>`;
+      const updateSummary = () => {
+        summary.textContent = `${shown} of ${total} items shown${total - shown ? ` · ${total - shown} hidden` : ''}`;
+      };
+      updateSummary();
+
+      box.querySelectorAll('input[data-nav-id]').forEach((cb) => cb.addEventListener('change', () => {
+        try {
+          const h = readHidden();
+          if (cb.checked) h.delete(cb.dataset.navId); else h.add(cb.dataset.navId);
+          writeHidden(h);
+        } catch {
+          cb.checked = !cb.checked;
+          if (prim) prim.toast('sidebar preferences unavailable — browser storage is blocked', false);
+          else toast('sidebar preferences unavailable', false);
+          return;
+        }
+        shown += cb.checked ? 1 : -1;
+        const card = cb.closest('[data-section]');
+        if (card) {
+          const boxes = [...card.querySelectorAll('input[data-nav-id]')];
+          card.querySelector('[data-sec-count]').textContent =
+            `${boxes.filter((b) => b.checked).length}/${boxes.length} shown`;
+        }
+        updateSummary();
+        buildSidebar($('nav-search') ? $('nav-search').value : '');
+        notify('sidebar updated');
+      }));
+
+      const filter = $('sv-filter');
+      const applyFilter = () => {
+        const q = filter.value.toLowerCase().trim();
+        let anyVisible = false;
+        box.querySelectorAll('[data-section]').forEach((card) => {
+          let cardVisible = false;
+          card.querySelectorAll('.sv-item').forEach((row) => {
+            const match = !q || row.dataset.search.includes(q);
+            row.hidden = !match;
+            if (match) cardVisible = true;
+          });
+          card.querySelectorAll('.sv-group').forEach((g) => { g.hidden = !cardVisible; });
+          card.hidden = !cardVisible;
+          if (cardVisible) anyVisible = true;
+        });
+        $('sv-empty').hidden = anyVisible;
+      };
+      filter.addEventListener('input', applyFilter);
+      const clear = $('sv-clear-filter');
+      if (clear) clear.addEventListener('click', () => { filter.value = ''; applyFilter(); filter.focus(); });
+      if (filter.value) applyFilter();
+    };
+
+    $('sv-show-all').addEventListener('click', () => {
+      try {
+        writeHidden(new Set());
+      } catch {
+        if (prim) prim.toast('sidebar preferences unavailable — browser storage is blocked', false);
+        else toast('sidebar preferences unavailable', false);
+        return;
+      }
+      buildSidebar($('nav-search') ? $('nav-search').value : '');
+      render();
+      notify('sidebar updated');
     });
-    $('sb-toggles').innerHTML = rows.join('');
-    $('sb-toggles').querySelectorAll('input[data-nav-id]').forEach((cb) => cb.addEventListener('change', () => {
-      const h = new Set(arr((() => { try { return JSON.parse(localStorage.getItem('omniroute_hidden_nav') || '[]'); } catch { return []; } })()));
-      if (cb.checked) h.delete(cb.dataset.navId); else h.add(cb.dataset.navId);
-      localStorage.setItem('omniroute_hidden_nav', JSON.stringify([...h]));
-      buildSidebar($('nav-search').value);
-      toast('sidebar updated');
-    }));
+    render();
   },
 };
 
