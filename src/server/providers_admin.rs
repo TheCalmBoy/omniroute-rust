@@ -323,8 +323,14 @@ fn is_publicly_routable_ipv4(octets: [u8; 4]) -> bool {
         [10, _, _, _] => false,        // RFC1918
         [127, _, _, _] => false,       // loopback
         [169, 254, _, _] => false,     // link-local 169.254/16
+        [100, 64..=127, _, _] => false, // CGNAT shared address space
         [172, 16..=31, _, _] => false, // RFC1918
+        [192, 0, 0, _] => false,       // IETF protocol assignments
+        [192, 0, 2, _] => false,       // TEST-NET-1 documentation
         [192, 168, _, _] => false,     // RFC1918
+        [198, 18..=19, _, _] => false, // benchmarking
+        [198, 51, 100, _] => false,    // TEST-NET-2 documentation
+        [203, 0, 113, _] => false,     // TEST-NET-3 documentation
         [224..=255, _, _, _] => false, // multicast + reserved
         _ => true,
     }
@@ -332,10 +338,15 @@ fn is_publicly_routable_ipv4(octets: [u8; 4]) -> bool {
 
 /// `true` = the host is allowed under a public-only policy.
 fn classify_host(host: &str) -> bool {
-    let h = host.trim_matches(|c| c == '[' || c == ']');
-    if h.eq_ignore_ascii_case("localhost")
-        || h.ends_with(".localhost")
-        || h == "localhost.localdomain"
+    let h = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.');
+    let lower = h.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "localhost.localdomain"
+        || lower.ends_with(".local")
+        || lower.ends_with(".home.arpa")
     {
         return false;
     }
@@ -359,12 +370,30 @@ fn classify_host(host: &str) -> bool {
         }
         return true;
     }
-    // A bare-integer host ("2130706433" == 127.0.0.1) is a classic SSRF bypass
-    // spelling: refuse it rather than try to guess.
-    if !h.is_empty() && h.chars().all(|c| c.is_ascii_digit()) {
+    // Numeric host spellings are classic SSRF bypasses: a bare integer
+    // ("2130706433" == 127.0.0.1), hex ("0x7f000001", "0x7f.1"), and
+    // leading-zero octal ("0177.0.0.1") all parse as loopback in some
+    // resolvers while looking like names here. Refuse every all-numeric
+    // label form rather than guess which resolver wins. A percent-encoded
+    // host is the same trick in another alphabet.
+    if h.contains('%') {
         return false;
     }
-    !h.to_ascii_lowercase().ends_with(".internal")
+    let labels: Vec<&str> = h.split('.').collect();
+    let numeric_label = |label: &str| {
+        !label.is_empty()
+            && (label.chars().all(|c| c.is_ascii_digit())
+                || label
+                    .strip_prefix("0x")
+                    .or_else(|| label.strip_prefix("0X"))
+                    .is_some_and(|hex| {
+                        !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
+                    }))
+    };
+    if !labels.is_empty() && labels.iter().all(|label| numeric_label(label)) {
+        return false;
+    }
+    !lower.ends_with(".internal")
 }
 
 /// Validate a `base_url` before it is stored or used for egress.
@@ -385,6 +414,9 @@ pub fn validate_base_url(url: &str, policy: SsrfPolicy) -> Result<String, String
     if trimmed.len() > 2048 {
         return Err("base_url too long (max 2048 bytes)".into());
     }
+    if trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err("base_url must not contain whitespace".into());
+    }
     for ch in trimmed.chars() {
         match ch {
             '\r' | '\n' | '\0' => return Err("base_url must not contain CR/LF/NUL".into()),
@@ -404,6 +436,17 @@ pub fn validate_base_url(url: &str, policy: SsrfPolicy) -> Result<String, String
         return Err(format!(
             "base_url scheme must be http or https, got '{scheme}'"
         ));
+    }
+    // Credentials belong in the connection's key fields, never in the URL:
+    // userinfo is a host-confusion spelling ("https://api.example@evil/")
+    // and leaks into every log line that prints the base URL. A fragment is
+    // never sent upstream; its presence only smuggles a second meaning past
+    // string-based checks downstream.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("base_url must not contain credentials".into());
+    }
+    if parsed.fragment().is_some() {
+        return Err("base_url must not contain a fragment".into());
     }
     let host = parsed
         .host_str()
@@ -1449,6 +1492,49 @@ mod base_url_validation_tests {
                 "{bad:?} must still be rejected"
             );
         }
+    }
+
+    #[test]
+    fn base_url_rejects_smuggled_spellings() {
+        for bad in [
+            "https://api.example.com@evil.example/v1",
+            "https://user:pass@api.example.com/v1",
+            "https://api.example.com/v1#@evil.example/",
+            "https://api.example.com/v1#fragment",
+            "https://api.example.com /v1",
+            "https://api .example.com/v1",
+            "http://localhost./v1",
+            "http://printer.local/v1",
+            "http://router.home.arpa/v1",
+            "http://100.64.0.1/v1",
+            "http://198.18.0.1/v1",
+            "http://192.0.2.1/v1",
+            "http://0x7f000001/v1",
+            "http://0x7f.1/v1",
+            "http://0177.0.0.1/v1",
+            "http://127.1/v1",
+            "https://%31%32%37.0.0.1/v1",
+        ] {
+            for policy in [SsrfPolicy::PublicOnly, SsrfPolicy::AllowInternal] {
+                if policy == SsrfPolicy::AllowInternal
+                    && (bad.contains("localhost")
+                        || bad.contains(".local")
+                        || bad.contains("home.arpa")
+                        || bad.contains("100.64")
+                        || bad.contains("198.18")
+                        || bad.contains("192.0.2")
+                        || bad.contains("0x")
+                        || bad.contains("0177")
+                        || bad.contains("127.1")
+                        || bad.contains('%'))
+                {
+                    continue;
+                }
+                let r = validate_base_url(bad, policy);
+                assert!(r.is_err(), "{bad:?} must be rejected under {policy:?} (got {r:?})");
+            }
+        }
+        assert!(validate_base_url("https://api.example.com/v1?x=1", SsrfPolicy::PublicOnly).is_ok());
     }
 
     #[test]

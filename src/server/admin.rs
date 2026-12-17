@@ -801,6 +801,18 @@ pub fn apply_connection(
     // key to a third party they never configured. Blank still means "inherit
     // the registry default", which the request-time guard refuses for
     // compatible ids (see compat-base-url-required-guard).
+    // Shape rules hold for every stored base URL (http/https only, no
+    // embedded credentials, fragment, whitespace, or control chars) while
+    // internal hosts stay allowed: a local vLLM endpoint is a legitimate
+    // operator choice, and the probe path applies the public-only policy
+    // where a stored row could otherwise become an internal scanner.
+    if let Some(base) = conn.base_url.as_deref() {
+        crate::server::providers_admin::validate_base_url(
+            base,
+            crate::server::providers_admin::SsrfPolicy::AllowInternal,
+        )
+        .map_err(|e| format!("connection '{}' has an invalid baseUrl: {e}", conn.id))?;
+    }
     if crate::registry::is_compatible_id(&conn.provider) {
         if let Some(base) = conn.base_url.as_deref() {
             if !crate::config::is_usable_base_url(base) {
