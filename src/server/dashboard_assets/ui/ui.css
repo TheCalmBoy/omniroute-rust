@@ -6,6 +6,27 @@
    them. Everything here is prefixed `ui-` so it cannot collide with the
    legacy classes in app.css (.card, .chip, .btn) that pages still use while
    they are being migrated. If you need a new primitive, ask Lane 0.
+
+   ── design-system inventory (overhaul slice 1) ─────────────────────────
+   One dialect: pages consume these, per-page uiStyle() is only for truly
+   page-unique layout. Render helpers live in ui/boot.js as window.ui.*
+   (btn, badge, kpi, compactStat, shareBar, card, pageHead, toolbar,
+   segmented, search, field, switchField, tableWrap, fmtCompact/fmtExact);
+   dialog/toast/announce/states stay in window.uiPrimitives.
+
+   Tokens        --sp-1..6, --r-1..3, --fs-1..7, --ui-* below
+   Page          .ui-page .ui-phead .ui-crumbs .ui-section .ui-stack .ui-row
+   Buttons       .ui-btn (.primary/.ghost/.danger/.sm) .ui-iconbtn .ui-linkbtn
+   Card          .ui-card > .ui-card-head/.ui-card-body(.flush)/.ui-card-foot
+   Toolbar       .ui-toolbar(.standalone/.wrap) .ui-search .ui-seg
+   Table         .ui-table-wrap > .ui-tbl(.dense) th[aria-sort] .num
+   Forms         .ui-field .ui-input .ui-select .ui-textarea .ui-check
+                 .ui-switch .ui-help .ui-field-error
+   Badges        .ui-chip/.ui-badge (.ok/.warn/.err/.accent) .ui-status-dot
+   KPI / stats   .ui-kpi-grid > .ui-kpi, .ui-stat-grid > .ui-stat-section
+   Share bar     .ui-share > .ui-share-track > .ui-share-fill
+   States        .ui-empty .ui-error .ui-skel .ui-loading-rows
+   Dialog/toast  .ui-scrim .ui-drawer .ui-modal (uiPrimitives), #toast
    ───────────────────────────────────────────────────────────────────────── */
 
 :root {
@@ -17,10 +38,13 @@
   --sp-5: 24px;
   --sp-6: 32px;
 
-  /* radii: control / card / modal */
+  /* radii: control / card / modal. NOTE: shipped 9/14/18 vs UI-PLAN's
+     6/10/14 — flagged for Pedro (amend plan to shipped, recommended, or
+     change CSS); do not silently change either side. */
   --r-1: 9px;
   --r-2: 14px;
   --r-3: 18px;
+  --r-pill: 999px;
 
   /* type scale */
   --fs-1: 11px;
@@ -42,7 +66,21 @@
   /* layout */
   --ui-content-max: 1120px;
   --ui-row-h: 40px;
+  --ui-row-h-dense: 36px;
   --ui-toolbar-h: 44px;
+  --ui-control-h: 32px;
+  --ui-btn-h: 30px;
+  --ui-icon: 16px;
+  --ui-icon-nav: 18px;
+  --ui-page-pad: var(--sp-5);
+  --ui-focus-ring: 2px solid var(--color-primary);
+  /* chart series: copper, muted ink, err — max three, ever (one accent) */
+  --ui-chart-1: var(--color-primary);
+  --ui-chart-2: var(--color-text-muted);
+  --ui-chart-3: var(--ui-err);
+  --ui-chart-fill: var(--ci-color-accent-surface-subtle);
+  --ui-shadow-dialog: 0 18px 40px rgba(0, 0, 0, 0.35);
+  --ui-shadow-drawer: -18px 0 40px rgba(0, 0, 0, 0.35);
 }
 
 /* ── base ───────────────────────────────────────────────────────────────── */
@@ -565,10 +603,6 @@
   font-variant-numeric: tabular-nums;
 }
 .pv-tile-metrics dd.bad { color: var(--ui-err); }
-.pv-tile-foot {
-  display: flex; align-items: center; justify-content: space-between;
-  margin-top: auto; padding-top: 2px;
-}
 .pv-tile-err {
   font-size: 11px; line-height: 1.35; color: var(--ui-err);
   background: color-mix(in srgb, var(--ui-err) 10%, transparent);
@@ -695,3 +729,246 @@
   padding: 0; margin: -1px;
   overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
 }
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Design-system foundation (overhaul slice 1). Everything below extends
+   the primitives above into the one dialect pages consume; it does not
+   restyle existing pages. Charcoal/copper, one accent, borders not
+   shadows (dialogs excepted), spacing/type/radii tokens only.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* ── page template ──────────────────────────────────────────────────────── */
+
+.ui-section { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.ui-section > h2, .ui-section > h3 { margin: 0; font-size: var(--fs-4); font-weight: 650; letter-spacing: -0.01em; }
+.ui-stack { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.ui-row { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.ui-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-3); }
+@media (max-width: 720px) {
+  .ui-page { padding: var(--sp-4) var(--sp-4) 48px; }
+  .ui-grid-3 { grid-template-columns: 1fr; }
+  .ui-phead { flex-wrap: wrap; }
+  .ui-phead-actions { margin-left: 0; flex-wrap: wrap; }
+}
+.ui-phead h2 { margin: 0; font-size: var(--fs-6); font-weight: 650; letter-spacing: -0.01em; line-height: 1.25; }
+.ui-card-head h3 { margin: 0; font-size: var(--fs-4); font-weight: 650; }
+.ui-card-title { margin: 0; font-size: var(--fs-4); font-weight: 650; }
+.ui-card-sub { font-size: var(--fs-2); color: var(--color-text-muted); }
+
+/* ── buttons: one system ────────────────────────────────────────────────── */
+
+.ui-btn.sm { height: 26px; padding: 0 var(--sp-2); font-size: var(--fs-2); }
+.ui-btn:disabled, .ui-btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+.ui-btn.danger:hover:not(:disabled) { background: var(--ui-err-bg); }
+.ui-btn:focus-visible, .ui-iconbtn:focus-visible, .ui-seg button:focus-visible,
+.ui-linkbtn:focus-visible {
+  outline: var(--ui-focus-ring);
+  outline-offset: 2px;
+}
+.ui-iconbtn:disabled { opacity: 0.45; cursor: not-allowed; }
+.ui-linkbtn {
+  appearance: none; background: none; border: 0; padding: 0;
+  font: inherit; font-size: var(--fs-3);
+  color: var(--color-primary); cursor: pointer; text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.ui-linkbtn:hover { color: var(--color-primary-hover); }
+
+/* ── toolbar variants ───────────────────────────────────────────────────── */
+
+/* toolbar as its own bordered row, outside a card */
+.ui-toolbar.standalone {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--r-2);
+  padding: var(--sp-2) var(--sp-3);
+}
+/* opt-in wrap for narrow viewports; default stays one row */
+.ui-toolbar.wrap { flex-wrap: wrap; overflow: visible; }
+.ui-toolbar .ui-actions { margin-left: auto; display: flex; align-items: center; gap: var(--sp-2); }
+.ui-search:focus-within { border-color: var(--color-primary); }
+.ui-seg button:disabled { opacity: 0.45; cursor: not-allowed; }
+.ui-seg button:hover:not(:disabled):not([aria-pressed="true"]) { color: var(--color-text-main); }
+
+/* ── table: sortable, dense, sticky first column ────────────────────────── */
+
+.ui-tbl.dense tbody td { height: var(--ui-row-h-dense); }
+.ui-tbl caption { text-align: left; }
+.ui-tbl th .ui-sort {
+  appearance: none; background: none; border: 0; padding: 0;
+  font: inherit; color: inherit; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 4px;
+}
+.ui-tbl th .ui-sort:hover { color: var(--color-text-main); }
+.ui-tbl th .ui-sort:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2px; }
+.ui-tbl th[aria-sort] .ui-sort::after { content: "↕"; opacity: 0.45; font-size: 10px; }
+.ui-tbl th[aria-sort="ascending"] .ui-sort::after { content: "↑"; opacity: 1; color: var(--color-primary); }
+.ui-tbl th[aria-sort="descending"] .ui-sort::after { content: "↓"; opacity: 1; color: var(--color-primary); }
+.ui-tbl .num .ui-sort { flex-direction: row-reverse; }
+.ui-table-wrap.flush { border: 0; border-radius: 0; }
+.ui-table-wrap.sticky-first .ui-tbl th:first-child,
+.ui-table-wrap.sticky-first .ui-tbl td:first-child {
+  position: sticky; left: 0; z-index: 1;
+  background: var(--color-surface);
+}
+
+/* ── forms ──────────────────────────────────────────────────────────────── */
+
+.ui-input:focus, .ui-select:focus, .ui-textarea:focus {
+  border-color: var(--color-primary);
+  outline: var(--ui-focus-ring);
+  outline-offset: 0;
+}
+.ui-input:disabled, .ui-select:disabled, .ui-textarea:disabled { opacity: 0.5; cursor: not-allowed; }
+.ui-field .ui-field-error { font-size: var(--fs-2); color: var(--ui-err); }
+.ui-field [aria-invalid="true"] { border-color: var(--ui-err); }
+.ui-check {
+  display: inline-flex; align-items: center; gap: var(--sp-2);
+  font-size: var(--fs-3); cursor: pointer; min-height: 24px;
+}
+.ui-check input[type="checkbox"], .ui-check input[type="radio"] {
+  width: 16px; height: 16px; margin: 0; flex: 0 0 auto;
+  accent-color: var(--color-primary);
+}
+.ui-check input:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2px; }
+/* switch: a checkbox wearing a track; state stays in the native input */
+.ui-switch { position: relative; display: inline-flex; align-items: center; gap: var(--sp-2); cursor: pointer; min-height: 24px; font-size: var(--fs-3); }
+.ui-switch input {
+  appearance: none; -webkit-appearance: none;
+  width: 34px; height: 20px; margin: 0; flex: 0 0 auto;
+  border-radius: var(--r-pill);
+  background: var(--color-bg-alt);
+  border: 1px solid var(--color-border);
+  cursor: pointer; position: relative;
+  transition: background 120ms ease-out;
+}
+.ui-switch input::after {
+  content: ""; position: absolute; top: 2px; left: 2px;
+  width: 14px; height: 14px; border-radius: var(--r-pill);
+  background: var(--color-text-muted);
+  transition: transform 120ms ease-out, background 120ms ease-out;
+}
+.ui-switch input:checked { background: var(--ci-color-accent-surface-subtle); border-color: var(--color-primary); }
+.ui-switch input:checked::after { transform: translateX(14px); background: var(--color-primary); }
+.ui-switch input:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2px; }
+.ui-switch input:disabled { opacity: 0.45; cursor: not-allowed; }
+@media (prefers-reduced-motion: reduce) {
+  .ui-switch input, .ui-switch input::after { transition: none; }
+}
+
+/* ── badges / status ────────────────────────────────────────────────────── */
+
+/* .ui-badge is the canonical name; .ui-chip is the legacy alias, same rules */
+.ui-badge {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 20px; padding: 0 7px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-alt);
+  color: var(--color-text-muted);
+  font-size: var(--fs-1); white-space: nowrap;
+}
+.ui-badge.ok { color: var(--ui-ok); background: var(--ui-ok-bg); border-color: transparent; }
+.ui-badge.warn { color: var(--ui-warn); background: var(--ui-warn-bg); border-color: transparent; }
+.ui-badge.err { color: var(--ui-err); background: var(--ui-err-bg); border-color: transparent; }
+.ui-badge.accent { color: var(--color-primary); background: var(--ci-color-accent-surface-subtle); border-color: transparent; }
+.ui-badge .ui-dot, .ui-chip .ui-dot { width: 6px; height: 6px; border-radius: var(--r-pill); background: currentColor; }
+.ui-status-dot { display: inline-block; width: 8px; height: 8px; border-radius: var(--r-pill); background: var(--color-text-muted); flex: 0 0 auto; }
+.ui-status-dot.ok { background: var(--ui-ok); }
+.ui-status-dot.warn { background: var(--ui-warn); }
+.ui-status-dot.err { background: var(--ui-err); }
+.ui-status-dot.accent { background: var(--color-primary); }
+
+/* ── KPI / stat ─────────────────────────────────────────────────────────── */
+
+.ui-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--sp-3); }
+.ui-kpi {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--r-2);
+  padding: var(--sp-3) var(--sp-4);
+  display: flex; flex-direction: column; gap: 2px; min-width: 0;
+}
+.ui-kpi-label {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--color-text-muted);
+}
+.ui-kpi-label .material-symbols-outlined { font-size: 14px; }
+.ui-kpi-value {
+  font-size: var(--fs-7); font-weight: 650; letter-spacing: -0.01em; line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ui-kpi-value.err { color: var(--ui-err); }
+.ui-kpi-value.warn { color: var(--ui-warn); }
+.ui-kpi-sub { font-size: var(--fs-2); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+.ui-kpi-delta { font-size: var(--fs-2); font-variant-numeric: tabular-nums; }
+.ui-kpi-delta.up { color: var(--ui-ok); }
+.ui-kpi-delta.down { color: var(--ui-err); }
+.ui-kpi-delta.flat { color: var(--color-text-muted); }
+.ui-kpi-spark { margin-top: var(--sp-1); min-height: 24px; }
+.ui-kpi-spark svg { display: block; width: 100%; height: 24px; }
+
+/* compact labelled stat sections (usage highlights band) */
+.ui-stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: var(--sp-4); }
+.ui-stat-section { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.ui-stat-section > h3 {
+  margin: 0; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--color-text-muted); font-weight: 650;
+}
+.ui-stat-item { display: flex; align-items: baseline; gap: var(--sp-2); font-size: var(--fs-3); min-width: 0; }
+.ui-stat-item .material-symbols-outlined { font-size: var(--ui-icon); color: var(--color-text-muted); align-self: center; }
+.ui-stat-item .ui-stat-label { color: var(--color-text-muted); }
+.ui-stat-item .ui-stat-value {
+  margin-left: auto; font-weight: 600; text-align: right;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* ── share bar ──────────────────────────────────────────────────────────── */
+
+.ui-share { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.ui-share-head { display: flex; align-items: baseline; gap: var(--sp-2); font-size: var(--fs-3); }
+.ui-share-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-share-value { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--color-text-muted); white-space: nowrap; }
+.ui-share-track {
+  height: 6px; border-radius: var(--r-pill);
+  background: var(--color-bg-alt);
+  border: 1px solid var(--table-cell-border);
+  overflow: hidden;
+}
+.ui-share-fill { height: 100%; border-radius: var(--r-pill); background: var(--color-primary); min-width: 0; }
+.ui-share-fill.warn { background: var(--ui-warn); }
+.ui-share-fill.err { background: var(--ui-err); }
+.ui-share-fill.muted { background: var(--color-text-muted); }
+/* in-table share: bar under the value, no head row */
+.ui-share.inline { gap: 3px; }
+.ui-share.inline .ui-share-track { height: 4px; }
+
+/* ── states ─────────────────────────────────────────────────────────────── */
+
+.ui-empty-title { font-size: var(--fs-4); font-weight: 600; color: var(--color-text-main); }
+.ui-error { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
+.ui-error .ui-btn { margin-left: auto; }
+.ui-loading-rows { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3) 0; }
+.ui-loading-rows .ui-skel { height: 14px; }
+
+/* ── disclosure canonical name (legacy .disclose kept as alias) ─────────── */
+
+.ui-disclose { border: 1px solid var(--color-border); border-radius: var(--r-1); overflow: hidden; background: var(--color-bg-alt); }
+.ui-disclose > summary {
+  display: flex; align-items: center; gap: var(--sp-2);
+  padding: 9px 12px; cursor: pointer;
+  font-size: var(--fs-3); color: var(--color-text-muted);
+  list-style: none; user-select: none; min-height: 24px;
+}
+.ui-disclose > summary::-webkit-details-marker { display: none; }
+.ui-disclose > summary:hover { color: var(--color-text-main); }
+.ui-disclose > summary:focus-visible { outline: var(--ui-focus-ring); outline-offset: -2px; }
+.ui-disclose > summary .chev { transition: transform 160ms ease-out; }
+.ui-disclose[open] > summary .chev { transform: rotate(90deg); }
+.ui-disclose[open] > summary { border-bottom: 1px solid var(--table-cell-border); color: var(--color-text-main); }
+.ui-disclose .body { padding: var(--sp-3); display: flex; flex-direction: column; gap: var(--sp-2); }
+.ui-disclose .hint { font-size: var(--fs-2); color: var(--color-text-muted); }
+@media (prefers-reduced-motion: reduce) { .ui-disclose > summary .chev { transition: none; } }

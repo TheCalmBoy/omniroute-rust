@@ -702,7 +702,15 @@ const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 PAGES.limits = {
   title: 'Limits',
-  body: () => `
+  body: () => {
+    // Design-system helpers (ui/boot.js); literal fallbacks keep a cached
+    // shell without the newer boot.js rendering identically.
+    const U = window.ui || {};
+    const addBtn = U.btn ? U.btn('Add provider', { kind: 'primary', icon: 'add', id: 'lm-add-btn' })
+      : '<button type="button" class="ui-btn primary" id="lm-add-btn"><span class="material-symbols-outlined" aria-hidden="true">add</span> Add provider</button>';
+    const refreshBtn = U.btn ? U.btn('Refresh', { kind: 'ghost', icon: 'refresh', id: 'lm-refresh' })
+      : '<button type="button" class="ui-btn ghost" id="lm-refresh"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> Refresh</button>';
+    return `
     <div class="lm-page">
     <div class="section-title">
       <h2 style="margin:0">Quota limits</h2>
@@ -713,8 +721,8 @@ PAGES.limits = {
       <div class="search-wrap lm-add-wrap"><span class="material-symbols-outlined" aria-hidden="true">search</span>
         <input type="search" id="lm-add" list="lm-add-ids" aria-label="Provider id to add a row for" placeholder="Provider id to add a row for" autocomplete="off"></div>
       <datalist id="lm-add-ids"></datalist>
-      <button type="button" class="ui-btn primary" id="lm-add-btn"><span class="material-symbols-outlined" aria-hidden="true">add</span> Add provider</button>
-      <button type="button" class="ui-btn ghost" id="lm-refresh"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> Refresh</button>
+      ${addBtn}
+      ${refreshBtn}
     </div>
     <p class="muted small lm-intro">Providers with accounts already have a row; adding one is for a provider you have not connected yet.</p>
     <section aria-labelledby="lm-providers-h">
@@ -726,7 +734,8 @@ PAGES.limits = {
       <p class="muted small lm-intro">Live counters and the verdict the tracker gives right now. A limit that is not configured has no counter, so it reports 0 rather than invented traffic.</p>
       <div id="lm-accounts"></div>
     </section>
-    </div>`,
+    </div>`;
+  },
   after: async () => {
     let DOC = { provider_defaults: {}, windows: {}, accounts: {}, queue_wait_ms: 5000 };
     let USAGE = [];
@@ -1625,7 +1634,7 @@ PAGES.storage = {
           return `
           <tr data-snap="${esc(s.id)}">
             <th scope="row"><b>${esc(when)}</b></th>
-            <td><span class="ui-chip${s.mode === 'redacted' ? ' warn' : ''}">${esc(s.mode)}</span></td>
+            <td>${window.ui && window.ui.badge ? window.ui.badge(s.mode, s.mode === 'redacted' ? 'warn' : '') : `<span class="ui-chip${s.mode === 'redacted' ? ' warn' : ''}">${esc(s.mode)}</span>`}</td>
             <td class="num">${esc(s.documents)} docs</td>
             <td class="num">${esc(fmtBytes(s.bytes))}</td>
             <td><span class="muted small">${esc(s.app_version)}</span></td>
