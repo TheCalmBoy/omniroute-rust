@@ -623,6 +623,12 @@ impl ProviderConnectionStore {
         snapshot
             .into_iter()
             .map(|mut x| {
+                if mask {
+                    x.oauth.redact();
+                    if let Some(url) = x.proxy_url.take() {
+                        x.proxy_url = Some(crate::upstream::egress::mask_proxy_url(&url));
+                    }
+                }
                 if mask && x.api_key.is_some() {
                     x.api_key = Some(mask_key(x.api_key.as_deref().unwrap_or("")));
                 }

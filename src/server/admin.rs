@@ -1521,65 +1521,91 @@ pub async fn provider_connections_sync_models(
         )
         .into();
     };
-    let url = models_url_for(&base);
-    // headers mirror the chat path so auth behaves identically
-    let (_, hdrs) = match crate::upstream::executor::build_upstream_request(
-        &state.config,
-        &state.registry,
-        &entry,
-        &conn.provider,
-        "model",
-        false,
-        key,
-        Some(base),
-    ) {
-        Ok(v) => v,
-        Err(e) => return e.into(),
-    };
     let started = std::time::Instant::now();
-    let resp = match state
-        .upstream
-        .execute(&url, reqwest::Method::GET, hdrs, None, 30_000)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
+    let subscription = crate::oauth::is_subscription_provider(&conn.provider);
+    let body = if subscription {
+        match crate::upstream::subscription::discover_models(&state, &id, &base).await {
+            Ok(body) => body,
+            Err(e) => {
+                state.audit(
+                    "provider_connection.sync_models",
+                    format!("id={id} discovery failed"),
+                    false,
+                );
+                return axum::Json(serde_json::json!({
+                    "ok": false, "provider": conn.provider, "detail": e.message,
+                }))
+                .into_response();
+            }
+        }
+    } else {
+        let url = models_url_for(&base);
+        // headers mirror the chat path so auth behaves identically
+        let (_, hdrs) = match crate::upstream::executor::build_upstream_request(
+            &state.config,
+            &state.registry,
+            &entry,
+            &conn.provider,
+            "model",
+            false,
+            key,
+            Some(base),
+        ) {
+            Ok(v) => v,
+            Err(e) => return e.into(),
+        };
+        let resp = match state
+            .upstream
+            .execute(&url, reqwest::Method::GET, hdrs, None, 30_000)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                state.audit(
+                    "provider_connection.sync_models",
+                    format!("id={id} network: {e}"),
+                    false,
+                );
+                return (
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
+                        "detail": format!("network error: {e}")})),
+                )
+                    .into_response();
+            }
+        };
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
             state.audit(
                 "provider_connection.sync_models",
-                format!("id={id} network: {e}"),
+                format!("id={id} HTTP {status}"),
                 false,
             );
             return (
-                axum::http::StatusCode::BAD_GATEWAY,
+                axum::http::StatusCode::OK,
                 axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
-                    "detail": format!("network error: {e}")})),
+                    "status": status,
+                    "detail": text.chars().take(300).collect::<String>()})),
             )
                 .into_response();
         }
+        serde_json::from_str(&text).unwrap_or(serde_json::json!({}))
     };
-    let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
-    if !(200..300).contains(&status) {
-        state.audit(
-            "provider_connection.sync_models",
-            format!("id={id} HTTP {status}"),
-            false,
-        );
-        return (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
-                "status": status,
-                "detail": text.chars().take(300).collect::<String>()})),
-        )
-            .into_response();
-    }
-    let body: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({}));
-    let (mut models, metadata) = parse_models_list_with_metadata(entry.format, &body);
+    let format = if subscription {
+        crate::registry::Format::OpenAI
+    } else {
+        entry.format
+    };
+    let (mut models, metadata) = parse_models_list_with_metadata(format, &body);
     models.sort();
     models.dedup();
     models.truncate(500);
     let latency = started.elapsed().as_millis() as u64;
     let metadata_count = metadata.len();
+    // OAuth refresh may have rotated credentials while discovery was running;
+    // reload so persisting the catalog does not clobber the rotated tokens.
+    conn = state.provider_connections.get(&id).unwrap_or(conn);
     conn.synced_models = models.clone();
     conn.model_metadata = metadata;
     conn.synced_at_ms = crate::server::security::now_ms();

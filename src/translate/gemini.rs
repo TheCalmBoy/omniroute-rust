@@ -285,7 +285,7 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
                 decl["description"] = d.clone();
             }
             if let Some(p) = f.get("parameters").or_else(|| f.get("input_schema")) {
-                decl["parameters"] = crate::translate::helpers::coerce_tool_schema(p);
+                decl["parameters"] = sanitize_tool_schema(p);
             }
             declarations.push(decl);
         }

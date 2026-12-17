@@ -1163,6 +1163,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         }
                         _ => permit.release(0, 0),
                     };
+                    // Each sibling retry is a real upstream request, so it
+                    // must draw from the same global attempt budget the
+                    // candidate loop is bounded by; otherwise one candidate
+                    // could fan out to every account and overshoot the cap.
+                    if !first_try {
+                        extra_attempts += 1;
+                    }
+                    first_try = false;
                     // An upstream quota refusal answers *this credential*, not
                     // the model: each account carries its own subscription
                     // budget, so a spent sibling must not park an id the other
@@ -1199,7 +1207,6 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         || Instant::now() >= deadline {
                         break AttemptOutcome::Dispatched(account, out);
                     }
-                    first_try = false;
                     out
                 };
                 last_try = Some((account, result));
