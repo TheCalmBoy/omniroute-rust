@@ -1883,97 +1883,111 @@ PAGES.combohealth = {
   title: 'Combo Health',
   body: () => {
     const aw = (k, fb) => T('analytics.' + k) || fb;
+    const prim = window.uiPrimitives;
     return `
-    <h1>${esc(T('sidebar.analyticsComboHealth') || aw('comboHealthTitle', 'Combo Health'))}</h1>
-    <p class="muted small">${esc(aw('comboHealthSubtitle', 'Success rate and latency per routing chain, from the durable request history'))}</p>
-    <table><thead><tr><th>${esc(aw('comboHealthCombo', 'combo'))}</th><th>${esc(aw('comboHealthStrategy', 'strategy'))}</th><th>${esc(aw('comboHealthMembers', 'members'))}</th><th>${esc(aw('comboHealthRequests', 'requests'))}</th><th>${esc(aw('comboHealthErrors', 'errors'))}</th><th>${esc(aw('comboHealthSuccess', 'success'))}</th><th>${esc(aw('comboHealthAvgMs', 'avg ms'))}</th></tr></thead><tbody id="ch-rows"></tbody></table>
-
-    <div style="margin-top:26px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <label for="ch-select" style="margin:0">${esc(aw('comboHealthSelect', 'combo'))}</label>
-      <select id="ch-select" style="min-width:220px"></select>
-      <span id="ch-hint" class="muted small">${esc(aw('comboHealthSelectHint', 'pick a combo to break its traffic down'))}</span>
+    <div class="ch-page">
+    <div class="section-title">
+      <h2 style="margin:0">${esc(T('sidebar.analyticsComboHealth') || aw('comboHealthTitle', 'Combo Health'))}</h2>
+      <span class="muted small" id="ch-summary" role="status" aria-live="polite">—</span>
     </div>
-
-    <div id="ch-detail" hidden>
-      <div class="cards" id="ch-cards" style="margin-top:14px"></div>
-      <div id="ch-status"></div>
-      <div id="ch-bymodel"></div>
-      <div id="ch-recent"></div>
+    <p class="muted small ch-intro">${esc(aw('comboHealthSubtitle', 'Success rate and latency per routing chain, from the durable request history'))}</p>
+    <div class="ch-toolbar" role="toolbar" aria-label="${esc(aw('comboHealthTitle', 'Combo Health'))}">
+      <label for="ch-select">${esc(aw('comboHealthSelect', 'combo'))}</label>
+      <select id="ch-select" disabled></select>
+      <span id="ch-hint" class="muted small">${esc(aw('comboHealthSelectHint', 'pick a combo to break its traffic down'))}</span>
+      <button type="button" class="ui-btn primary" id="ch-refresh">${esc(T('common.refresh') || 'Refresh')}</button>
+    </div>
+    <div id="ch-state">${prim ? prim.stateLoading('Loading combo health') : ''}</div>
+    <div id="ch-content" hidden>
+      <section class="section-card ch-card" aria-labelledby="ch-overview-h">
+        <h3 id="ch-overview-h">${esc(aw('comboHealthOverview', 'All combos'))}</h3>
+        <div class="ch-tbl-wrap" tabindex="0" role="region" aria-label="${esc(aw('comboHealthOverview', 'All combos'))}">
+        <table class="ui-tbl"><caption class="ch-caption">${esc(aw('comboHealthSubtitle', 'Success rate and latency per routing chain, from the durable request history'))}</caption>
+        <thead><tr><th scope="col">${esc(aw('comboHealthCombo', 'combo'))}</th><th scope="col">${esc(aw('comboHealthStrategy', 'strategy'))}</th><th scope="col">${esc(aw('comboHealthMembers', 'members'))}</th><th scope="col" class="num">${esc(aw('comboHealthRequests', 'requests'))}</th><th scope="col" class="num">${esc(aw('comboHealthErrors', 'errors'))}</th><th scope="col" class="num">${esc(aw('comboHealthSuccess', 'success'))}</th><th scope="col" class="num">${esc(aw('comboHealthAvgMs', 'avg ms'))}</th></tr></thead>
+        <tbody id="ch-rows"></tbody></table>
+        </div>
+      </section>
+      <div id="ch-detail" hidden>
+        <section class="section-card ch-card" aria-labelledby="ch-detail-h">
+          <h3 id="ch-detail-h"></h3>
+          <dl class="metric-grid ch-grid" id="ch-cards"></dl>
+        </section>
+        <div id="ch-status"></div>
+        <div id="ch-bymodel"></div>
+        <div id="ch-recent"></div>
+      </div>
+    </div>
     </div>`;
   },
   after: async () => {
     const aw = (k, fb) => T('analytics.' + k) || fb;
     const lw = (k, fb) => T('logs.' + k) || fb;
     const cw = (k, fb) => T('common.' + k) || fb;
-    const v = await api('/v1/combo-health');
-    const combos = arr(obj(v).combos).map(obj);
-
-    $('ch-rows').innerHTML = combos.length
-      ? combos.map((c) => `<tr data-ch-pick="${esc(c.combo)}" style="cursor:pointer">
-          <td><b>${esc(c.combo)}</b></td><td><span class="badge">${esc(c.strategy)}</span></td>
-          <td class="muted small">${esc(arr(c.members).join(' → '))}</td>
-          <td>${c.requests}</td><td class="${c.errors ? 's-err' : ''}">${c.errors}</td>
-          <td class="${c.success_rate >= 99 ? 's-ok' : c.success_rate > 0 ? '' : 'muted'}">${c.success_rate}%</td>
-          <td>${c.avg_latency_ms}</td></tr>`).join('')
-      : `<tr><td colspan="7" class="muted small">${esc(T('combos.noCombosYet', 'no combos configured'))}</td></tr>`;
-
-    // ── per-combo breakdown: dropdown + KPI + model state + per-model counts
-    //    + recent requests for exactly that combo.
-    const sel = $('ch-select');
-    if (sel) {
-      sel.innerHTML = combos.map((c) => `<option value="${esc(c.combo)}">${esc(c.combo)}</option>`).join('');
-      sel.addEventListener('change', () => render(sel.value));
-      $('ch-rows').querySelectorAll('[data-ch-pick]').forEach((tr) => tr.addEventListener('click', () => {
-        sel.value = tr.dataset.chPick;
-        render(sel.value);
-      }));
-    }
-
-    // A rapid selection change starts a second render before the first has
-    // fetched /v1/logs: without this, the KPI cards could show combo B while
-    // "recent requests" still showed combo A. Only the newest render writes.
+    const prim = window.uiPrimitives;
+    const num = (v) => (Number.isFinite(+v) ? +v : 0);
+    let combos = [];
     let renderGen = 0;
+
+    const tblWrap = (label, head, rows) => `
+      <div class="ch-tbl-wrap" tabindex="0" role="region" aria-label="${esc(label)}">
+      <table class="ui-tbl"><caption class="ch-caption">${esc(label)}</caption>
+      <thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+    const th = (label, numeric) => `<th scope="col"${numeric ? ' class="num"' : ''}>${esc(label)}</th>`;
+
     async function render(name) {
       const mine = ++renderGen;
       const combo = combos.find((c) => c.combo === name);
       if (!combo || !$('ch-detail')) return;
       $('ch-detail').hidden = false;
       $('ch-hint').textContent = '';
+      $('ch-detail-h').textContent = combo.combo;
+      $('ch-rows').querySelectorAll('[data-ch-pick]').forEach((b) => {
+        const active = b.dataset.chPick === name;
+        b.toggleAttribute('aria-current', active);
+        if (active) b.setAttribute('aria-current', 'true');
+        b.closest('tr').classList.toggle('ch-selected', active);
+      });
 
       const reachable = combo.members_available == null ? null : combo.members_available;
       const status = arr(combo.model_status).map(obj);
       const nReach = reachable == null ? status.filter((m) => m.reachable).length : reachable;
-
-      $('ch-cards').innerHTML = `
-        <div class="card"><div class="n">${combo.requests}</div><div class="l">${esc(aw('comboHealthTotalRequests', 'combo requests'))}</div></div>
-        <div class="card"><div class="n">${arr(combo.by_model).length}</div><div class="l">${esc(aw('comboHealthRoutedModels', 'routed models'))}</div></div>
-        <div class="card"><div class="n">${nReach}/${status.length || nReach}</div><div class="l">${esc(aw('comboHealthMembersAvailable', 'reachable models'))}</div></div>
-        <div class="card"><div class="n">${combo.errors}</div><div class="l">${esc(aw('comboHealthErrors', 'errors'))}</div></div>
-        <div class="card"><div class="n">${combo.success_rate}%</div><div class="l">${esc(aw('comboHealthSuccess', 'success'))}</div></div>
-        <div class="card"><div class="n">${combo.avg_latency_ms}ms</div><div class="l">${esc(aw('comboHealthAvgMs', 'avg ms'))}</div></div>`;
+      const kpis = [
+        [num(combo.requests), aw('comboHealthTotalRequests', 'combo requests')],
+        [arr(combo.by_model).length, aw('comboHealthRoutedModels', 'routed models')],
+        [`${nReach}/${status.length || nReach}`, aw('comboHealthMembersAvailable', 'reachable models')],
+        [num(combo.errors), aw('comboHealthErrors', 'errors')],
+        [`${num(combo.success_rate)}%`, aw('comboHealthSuccess', 'success')],
+        [`${num(combo.avg_latency_ms)}ms`, aw('comboHealthAvgMs', 'avg ms')],
+      ];
+      $('ch-cards').innerHTML = kpis.map(([v, l]) =>
+        `<div><dt class="muted small">${esc(l)}</dt><dd class="ch-kpi">${esc(String(v))}</dd></div>`).join('');
 
       // model state — the answer to "can this combo still land anywhere"
       $('ch-status').innerHTML = status.length ? `
-        <h3 style="margin:18px 0 8px;font-size:14px">${esc(aw('comboHealthModelStatus', 'model status'))}</h3>
-        <table><thead><tr><th>${esc(aw('comboHealthModel', 'model'))}</th><th>${esc(aw('comboHealthState', 'state'))}</th><th>${esc(aw('comboHealthRemaining', 'retry in'))}</th></tr></thead><tbody>${status.map((m) => {
-          const cls = m.state === 'available' ? 's-ok' : m.state === 'cooldown' ? 'badge' : 's-err';
-          const rm = m.remaining_ms > 0 ? Math.ceil(m.remaining_ms / 1000) + 's' : '—';
-          return `<tr><td>${esc(m.model)}</td><td><span class="${cls}">${esc(m.state)}</span></td><td class="muted small">${rm}</td></tr>`;
-        }).join('')}</tbody></table>` : '';
+        <section class="section-card ch-card" aria-labelledby="ch-status-h">
+        <h3 id="ch-status-h">${esc(aw('comboHealthModelStatus', 'model status'))}</h3>
+        ${tblWrap(aw('comboHealthModelStatus', 'model status'),
+          th(aw('comboHealthModel', 'model')) + th(aw('comboHealthState', 'state')) + th(aw('comboHealthRemaining', 'retry in')),
+          status.map((m) => {
+            const cls = m.state === 'available' ? 's-ok' : m.state === 'cooldown' ? 'badge' : 's-err';
+            const rm = m.remaining_ms > 0 ? Math.ceil(m.remaining_ms / 1000) + 's' : '—';
+            return `<tr><td>${esc(m.model)}</td><td><span class="${cls}">${esc(m.state)}</span></td><td class="muted small">${rm}</td></tr>`;
+          }).join(''))}
+        </section>` : '';
 
-      // per routed model request counts
       const byModel = arr(combo.by_model).map(obj);
-      const maxN = Math.max(1, ...byModel.map((m) => m.requests));
+      const maxN = Math.max(1, ...byModel.map((m) => num(m.requests)));
       $('ch-bymodel').innerHTML = byModel.length ? `
-        <h3 style="margin:18px 0 8px;font-size:14px">${esc(aw('comboHealthByModel', 'requests by routed model'))}</h3>
-        <table><thead><tr><th>${esc(aw('comboHealthModel', 'model'))}</th><th>${esc(aw('comboHealthRequests', 'requests'))}</th><th>${esc(aw('comboHealthErrors', 'errors'))}</th><th>${esc(aw('comboHealthAvgMs', 'avg ms'))}</th></tr></thead><tbody>
-        ${byModel.map((m) => `<tr>
-          <td>${esc(m.model)}</td>
-          <td>${m.requests}<div style="background:var(--color-bg-alt);border-radius:4px;height:7px;width:150px;display:inline-block;vertical-align:middle;margin-left:8px">
-            <div style="height:7px;border-radius:4px;width:${Math.round((m.requests / maxN) * 100)}%;background:var(--color-accent)"></div></div></td>
-          <td class="${m.errors ? 's-err' : ''}">${m.errors}</td>
-          <td>${m.avg_latency_ms}</td></tr>`).join('')}
-        </tbody></table>` : '';
+        <section class="section-card ch-card" aria-labelledby="ch-bymodel-h">
+        <h3 id="ch-bymodel-h">${esc(aw('comboHealthByModel', 'requests by routed model'))}</h3>
+        ${tblWrap(aw('comboHealthByModel', 'requests by routed model'),
+          th(aw('comboHealthModel', 'model')) + th(aw('comboHealthRequests', 'requests'), 1) + th(aw('comboHealthErrors', 'errors'), 1) + th(aw('comboHealthAvgMs', 'avg ms'), 1),
+          byModel.map((m) => `<tr>
+            <td>${esc(m.model)}</td>
+            <td class="num">${num(m.requests)}<span class="ch-bar" aria-hidden="true"><span style="width:${Math.round((num(m.requests) / maxN) * 100)}%"></span></span></td>
+            <td class="num ${num(m.errors) ? 's-err' : ''}">${num(m.errors)}</td>
+            <td class="num">${num(m.avg_latency_ms)}</td></tr>`).join(''))}
+        </section>` : '';
 
       // recent requests for exactly this combo
       let recent = [];
@@ -1985,19 +1999,75 @@ PAGES.combohealth = {
         const logs = (await readLogs({ limit: 200, qs: 'combo=' + encodeURIComponent(name) })).logs;
         recent = logs.filter((l) => l.combo === name);
       } catch { recent = []; }
-      if (mine !== renderGen) return; // a newer selection superseded this one
+      if (mine !== renderGen || !$('ch-recent')) return; // a newer selection superseded this one
+      const recentLabel = aw('comboHealthRecentLog', 'recent requests');
       $('ch-recent').innerHTML = `
-        <h3 style="margin:18px 0 8px;font-size:14px">${esc(aw('comboHealthRecentLog', 'recent requests'))}</h3>
-        ${recent.length ? `<table><thead><tr><th>${esc(lw('time', 'time'))}</th><th>${esc(lw('model', 'model'))}</th><th>${esc(lw('provider', 'provider'))}</th><th>${esc(lw('account', 'account'))}</th><th>${esc(aw('comboHealthRequester', 'requester'))}</th><th>${esc(cw('status', 'status'))}</th><th>${esc(T('health.latency') || 'ms')}</th><th>${esc(T('cache.tokensSaved') || 'saved')}</th></tr></thead><tbody>
-        ${recent.map((l) => `<tr><td>${new Date(l.ts_ms).toLocaleTimeString()}</td>
-          <td>${esc(l.routed_model || l.model)}</td><td>${esc(l.provider || '-')}</td>
-          <td title="${esc(l.account || '')}">${esc(l.account || '-')}</td>
-          <td title="${esc(l.requester || '')}">${esc(l.requester || '-')}</td>
-          <td>${statusBadge(l.status)}</td><td>${l.latency_ms}</td><td>${l.tokens_saved || 0}</td></tr>`).join('')}
-        </tbody></table>` : `<p class="muted small">${esc(T('requestLogger.noLogs', 'no requests recorded yet'))}</p>`}`;
+        <section class="section-card ch-card" aria-labelledby="ch-recent-h">
+        <h3 id="ch-recent-h">${esc(recentLabel)}</h3>
+        ${recent.length ? tblWrap(recentLabel,
+          th(lw('time', 'time')) + th(lw('model', 'model')) + th(lw('provider', 'provider')) +
+          th(lw('account', 'account')) + th(aw('comboHealthRequester', 'requester')) +
+          th(cw('status', 'status')) + th(T('health.latency') || 'ms', 1) + th(T('cache.tokensSaved') || 'saved', 1),
+          recent.map((l) => `<tr><td>${new Date(l.ts_ms).toLocaleTimeString()}</td>
+            <td>${esc(l.routed_model || l.model)}</td><td>${esc(l.provider || '-')}</td>
+            <td title="${esc(l.account || '')}">${esc(l.account || '-')}</td>
+            <td title="${esc(l.requester || '')}">${esc(l.requester || '-')}</td>
+            <td>${statusBadge(l.status)}</td><td class="num">${num(l.latency_ms)}</td><td class="num">${num(l.tokens_saved)}</td></tr>`).join(''))
+        : (prim ? prim.stateEmpty('inbox', T('requestLogger.noLogs', 'no requests recorded yet')) : `<p class="muted small">${esc(T('requestLogger.noLogs', 'no requests recorded yet'))}</p>`)}
+        </section>`;
     }
 
-    if (combos.length) render(combos[0].combo);
+    async function load() {
+      const state = $('ch-state');
+      if (!state) return;
+      state.innerHTML = prim ? prim.stateLoading('Loading combo health') : '';
+      $('ch-content').hidden = true;
+      let v;
+      try {
+        v = await api('/v1/combo-health');
+      } catch (e) {
+        if (!$('ch-state')) return;
+        state.innerHTML = prim
+          ? prim.stateError('Could not load combo health. ' + (e && e.message ? e.message : ''), 'id="ch-retry"')
+          : '';
+        const retry = $('ch-retry');
+        if (retry) retry.addEventListener('click', load);
+        $('ch-summary').textContent = '—';
+        return;
+      }
+      if (!$('ch-state')) return;
+      combos = arr(obj(v).combos).map(obj);
+      const sel = $('ch-select');
+      sel.innerHTML = combos.map((c) => `<option value="${esc(c.combo)}">${esc(c.combo)}</option>`).join('');
+      sel.disabled = !combos.length;
+      $('ch-summary').textContent = combos.length
+        ? `${combos.length} ${aw('comboHealthCombo', 'combo')}${combos.length === 1 ? '' : 's'} · ${combos.reduce((a, c) => a + num(c.requests), 0)} ${aw('comboHealthRequests', 'requests')}`
+        : '—';
+      if (!combos.length) {
+        state.innerHTML = prim
+          ? prim.stateEmpty('monitor_heart', T('combos.noCombosYet', 'no combos configured'))
+          : `<p class="muted small">${esc(T('combos.noCombosYet', 'no combos configured'))}</p>`;
+        return;
+      }
+      state.innerHTML = '';
+      $('ch-content').hidden = false;
+      $('ch-rows').innerHTML = combos.map((c) => `<tr>
+          <td><button type="button" class="ch-pick" data-ch-pick="${esc(c.combo)}" aria-label="${esc(c.combo)} — ${esc(aw('comboHealthSelectHint', 'pick a combo to break its traffic down'))}">${esc(c.combo)}</button></td>
+          <td><span class="badge">${esc(c.strategy)}</span></td>
+          <td class="muted small">${esc(arr(c.members).join(' → '))}</td>
+          <td class="num">${num(c.requests)}</td><td class="num ${num(c.errors) ? 's-err' : ''}">${num(c.errors)}</td>
+          <td class="num ${num(c.success_rate) >= 99 ? 's-ok' : num(c.success_rate) > 0 ? '' : 'muted'}">${num(c.success_rate)}%</td>
+          <td class="num">${num(c.avg_latency_ms)}</td></tr>`).join('');
+      $('ch-rows').querySelectorAll('[data-ch-pick]').forEach((b) => b.addEventListener('click', () => {
+        sel.value = b.dataset.chPick;
+        render(sel.value);
+      }));
+      render(sel.value || combos[0].combo);
+    }
+
+    $('ch-select').addEventListener('change', (e) => render(e.target.value));
+    $('ch-refresh').addEventListener('click', load);
+    await load();
   },
 };
 

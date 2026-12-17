@@ -1223,3 +1223,29 @@ html[data-theme="light"] .st-page .ui-btn.danger, html[data-theme="light"] .st-p
   .cp-toolbar .ui-btn.primary { margin-left: 0; }
   .cp-page .engine-controls { flex: 1 1 100%; }
 }
+
+/* ── Combo health page: overview + per-combo breakdown ── */
+.ch-intro { margin: 8px 0 12px; max-width: 72ch; }
+.ch-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 12px 0 16px; }
+.ch-toolbar select { min-width: min(220px, 100%); min-height: 32px; }
+.ch-toolbar .ui-btn.primary { margin-left: auto; }
+.ch-card { margin-bottom: 16px; }
+.ch-card h3 { margin: 0 0 8px; font-size: 15px; font-weight: 650; }
+.ch-tbl-wrap { overflow-x: auto; }
+.ch-caption { text-align: left; color: var(--color-text-muted); font-size: 12px; padding: 0 0 8px; }
+.ch-pick { background: none; border: 0; padding: 4px 2px; min-height: 24px; font: inherit; font-weight: 650; color: var(--color-accent-light); text-decoration: underline; cursor: pointer; text-align: left; }
+.ch-selected td { background: rgba(229, 172, 130, 0.08); }
+.ch-grid { grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); margin: 0; }
+.ch-grid dd { margin: 0; }
+.ch-kpi { font-size: 21px; font-weight: 600; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.ch-bar { display: inline-block; vertical-align: middle; margin-left: 8px; width: 96px; height: 7px; border-radius: 4px; background: var(--color-bg-alt); overflow: hidden; }
+.ch-bar > span { display: block; height: 100%; border-radius: 4px; background: var(--color-primary); }
+.ch-page button:focus-visible, .ch-page select:focus-visible, .ch-tbl-wrap:focus-visible {
+  outline: 2px solid var(--color-primary); outline-offset: 2px;
+}
+@media (max-width: 480px) {
+  .ch-toolbar .ui-btn.primary { margin-left: 0; }
+  .ch-bar { display: none; }
+}
+.ch-page .s-err { color: #f87171; }
+html[data-theme="light"] .ch-page .s-err { color: var(--bad); }
