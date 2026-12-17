@@ -25,13 +25,19 @@
 //!  * a provider-level "free tier" marketing flag. Measured on the primary
 //!    catalog: only a small fraction of the cards that advertise `freeTier`
 //!    have any cost-0 model behind them. Free-ness is judged per model, so
-//!    [`Candidate::auto_free_eligible`] also requires a catalog `free_part` /
+//!    [`auto_free_eligible`] also requires a catalog `free_part` /
 //!    a `:free` model id or an explicit no-account offering.
 //!  * the upstream provider's identity. Where the catalog cannot name the
 //!    operator, or a sibling domain licenses prompt/response data, the row is
 //!    flagged [`Guard::unnamed_upstream`] and excluded from automatic routing
 //!    (`100milionseek.top`, whose sibling `devseek.space` licenses data, is the
 //!    catalog's own example).
+//!
+//! Verification also expires and paid verdicts stick: catalog verification is
+//! only honoured inside [`VERIFICATION_TTL_MS`], a 401/402/403 probe verdict
+//! excludes a candidate until a fresh probe replaces it (a catalog refresh
+//! never upgrades it), and the primary watchlist is applied to rows from
+//! both catalogs.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +51,23 @@ pub const SECONDARY_URL: &str =
 
 /// How long a single-token probe verdict stays fresh.
 pub const PROBE_TTL_MS: u128 = 7 * 24 * 60 * 60 * 1000;
+
+/// How long a catalog verification stays fresh. Same bound as a probe
+/// verdict: a catalog row verified longer ago than this no longer makes a
+/// candidate eligible, however recently the catalog file itself was fetched.
+pub const VERIFICATION_TTL_MS: u128 = PROBE_TTL_MS;
+
+/// Clock-skew allowance for verification timestamps dated slightly ahead of
+/// `now` (catalog dates are day-granular and may be in another timezone).
+const VERIFICATION_FUTURE_SKEW_MS: u128 = 24 * 60 * 60 * 1000;
+
+/// Is `at_ms` a verification timestamp still inside `ttl_ms` at `now_ms`?
+/// Timestamps far in the future are not fresh either: a bogus future date
+/// must not verify a candidate until that date plus the TTL.
+fn timestamp_fresh(at_ms: u128, now_ms: u128, ttl_ms: u128) -> bool {
+    at_ms <= now_ms.saturating_add(VERIFICATION_FUTURE_SKEW_MS)
+        && now_ms <= at_ms.saturating_add(ttl_ms)
+}
 
 /// File the merged candidates are persisted to, under the data dir.
 pub const DISCOVERED_FILE: &str = "discovered-providers.json";
@@ -86,11 +109,22 @@ impl Category {
     }
 
     fn from_primary(e: &PrimaryEntry) -> Self {
-        // An explicit no-account offering is the only unambiguous `Free`.
-        if e.no_account
-            && e.card_required != Some(true)
-            && !matches!(e.api.as_ref().and_then(|a| a.auth.as_deref()), Some("api-key"))
-        {
+        // An explicit no-account offering is the only unambiguous `Free`, and
+        // `no_account` alone does not prove one: the API must corroborate it
+        // by declaring that it needs no auth. A missing/other auth mode
+        // (api-key, oauth, bearer, …) contradicts the flag, so the row falls
+        // through to the allowance-based classification below.
+        let auth_none = e
+            .api
+            .as_ref()
+            .and_then(|a| a.auth.as_deref())
+            .is_some_and(|auth| {
+                matches!(
+                    auth.trim().to_ascii_lowercase().as_str(),
+                    "none" | "no-auth" | "no_auth" | "noauth" | "anonymous" | "public"
+                )
+            });
+        if e.no_account && e.card_required != Some(true) && auth_none {
             return Category::Free;
         }
         // A card or a paid account is required → the free part is an allowance
@@ -117,28 +151,100 @@ impl Category {
 
 /// Does the primary entry publish a concrete free allowance rather than a
 /// vague one? A per-model free marker (`:free` ids, a `free_part` of
-/// `"models"`) or an entry-level `remaining_free` both count; a quota row whose
-/// `unit` is literally `usage` with no amount does not.
+/// `"models"`), a positive entry-level `remaining_free`, or a positive quota
+/// row count. Presence alone does not: `remaining_free: false`/`0`, a quota
+/// amount of 0, and a model id merely containing the substring `free`
+/// (`freedom-model`, `carefree`) are not a free allowance.
 fn primary_publishes_free_allowance(e: &PrimaryEntry) -> bool {
-    if e.free_part.as_deref() == Some("models") {
+    if e.free_part
+        .as_deref()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("models"))
+    {
         return true;
     }
-    if e.remaining_free.is_some() {
+    if e.remaining_free.as_ref().is_some_and(remaining_free_positive) {
         return true;
     }
     if let Some(api) = &e.api {
-        if api
-            .model_ids
-            .iter()
-            .any(|id| id.ends_with(":free") || id.contains("free"))
-        {
+        if api.model_ids.iter().any(|id| model_id_marks_free(id)) {
             return true;
         }
     }
-    e.quotas
-        .iter()
-        .flatten()
-        .any(|q| q.amount.is_some() && matches!(q.unit.as_deref(), Some("requests") | Some("tokens") | Some("neurons")))
+    e.quotas.iter().flatten().any(|q| {
+        q.amount.is_some_and(|amount| amount > 0.0)
+            && q.unit.as_deref().is_some_and(|unit| {
+                matches!(
+                    unit.trim().to_ascii_lowercase().as_str(),
+                    "requests" | "tokens" | "neurons"
+                )
+            })
+            && !q.state.as_deref().is_some_and(quota_state_inactive)
+    })
+}
+
+/// A model id marks itself free only when `free` is a whole delimited
+/// segment (`m:free`, `m-free`, `free-m`, `free`), not a substring of a
+/// longer word.
+fn model_id_marks_free(id: &str) -> bool {
+    id.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|segment| segment.eq_ignore_ascii_case("free"))
+}
+
+/// Is a catalog `remaining_free` value an actual remaining allowance?
+/// `false`, `0`, `"0"`, `"false"`, empty and exhausted/no-account states are
+/// not; `true`, a positive number, or a descriptive non-empty string are.
+fn remaining_free_positive(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().is_some_and(|v| v > 0.0),
+        serde_json::Value::String(s) => {
+            let s = s.trim().to_ascii_lowercase();
+            if s.is_empty()
+                || matches!(
+                    s.as_str(),
+                    "false" | "no" | "none" | "null" | "exhausted" | "no_account"
+                        | "no-account" | "unavailable"
+                )
+            {
+                return false;
+            }
+            // A numeric string must be positive; descriptive prose counts.
+            s.parse::<f64>().map_or(true, |v| v > 0.0)
+        }
+        serde_json::Value::Array(items) => items.iter().any(remaining_free_positive),
+        serde_json::Value::Object(map) => {
+            // A structured allowance is judged by its amount-like fields
+            // when it has them (`{"amount": 0, "unit": "requests"}` is
+            // exhausted, not free); otherwise any positive value counts.
+            let mut saw_amount = false;
+            for key in ["amount", "remaining", "value", "count", "quota", "free"] {
+                if let Some(v) = map.get(key) {
+                    saw_amount = true;
+                    if remaining_free_positive(v) {
+                        return true;
+                    }
+                }
+            }
+            !saw_amount && map.values().any(remaining_free_positive)
+        }
+        serde_json::Value::Null => false,
+    }
+}
+
+/// Quota-row states that mean the allowance is not actually available.
+fn quota_state_inactive(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "exhausted"
+            | "inactive"
+            | "expired"
+            | "disabled"
+            | "unavailable"
+            | "no_account"
+            | "no-account"
+            | "none"
+            | "false"
+    )
 }
 
 // ── numeric quota fields ─────────────────────────────────────────────────────
@@ -286,8 +392,8 @@ pub enum VerifiedBy {
 pub enum ProbeVerdict {
     /// 200 — the endpoint answered an unauthenticated/cheap request for free.
     Free,
-    /// 402/403 — paywalled or the credential is invalid; excluded from
-    /// auto/free routing.
+    /// 401/402/403 — unauthenticated, paywalled, or the credential is
+    /// invalid; excluded from auto/free routing.
     PaidOrInvalid,
     /// 429 — rate limited, tells us nothing about cost; retry later.
     UnknownRetry,
@@ -299,7 +405,9 @@ impl ProbeVerdict {
     pub fn from_status(status: u16) -> Self {
         match status {
             200 => ProbeVerdict::Free,
-            402 | 403 => ProbeVerdict::PaidOrInvalid,
+            // 401 is a definitive "not free for this credential" answer, not
+            // an unknown: the upstream demands auth we do not have.
+            401..=403 => ProbeVerdict::PaidOrInvalid,
             429 => ProbeVerdict::UnknownRetry,
             _ => ProbeVerdict::UnknownError,
         }
@@ -316,6 +424,12 @@ impl ProbeVerdict {
 
     pub fn is_unknown(self) -> bool {
         matches!(self, ProbeVerdict::UnknownRetry | ProbeVerdict::UnknownError)
+    }
+
+    /// A definitive paid/invalid verdict. Sticky: it excludes the candidate
+    /// until a fresh probe replaces it, whatever the catalog claims.
+    pub fn is_excluding(self) -> bool {
+        matches!(self, ProbeVerdict::PaidOrInvalid)
     }
 }
 
@@ -447,8 +561,87 @@ pub struct ProbeRecord {
 
 impl ProbeRecord {
     pub fn fresh(&self, now_ms: u128) -> bool {
-        now_ms.saturating_sub(self.at_ms) <= PROBE_TTL_MS
+        timestamp_fresh(self.at_ms, now_ms, PROBE_TTL_MS)
     }
+}
+
+/// Parse a catalog verification date (`YYYY-MM-DD`, optionally followed by a
+/// `T`/space-separated `HH:MM[:SS]` time) to epoch milliseconds. Anything
+/// else is unparseable and therefore not a verification we can age-check.
+fn catalog_verified_ms(value: &str) -> Option<u128> {
+    let value = value.trim();
+    let (date, time) = match value.split_once(['T', ' ']) {
+        Some((d, t)) => (d, Some(t)),
+        None => (value, None),
+    };
+    let mut parts = date.split(['-', '/']);
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    if day == 0 || day > days_in_month {
+        return None;
+    }
+    // Days since the epoch (civil-from-days inverse, Howard Hinnant's
+    // algorithm), avoiding a date dependency for one field.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let mut ms = days as u128 * 24 * 60 * 60 * 1000;
+    if let Some(time) = time {
+        // Trailing zone designators are ignored: the resulting error is
+        // under a day and the freshness window already allows a day of skew.
+        let time = time.trim().trim_end_matches(['Z', 'z']);
+        let mut tparts = time.split(':');
+        let hour: u128 = tparts.next()?.parse().ok()?;
+        let minute: u128 = tparts.next().unwrap_or("0").parse().ok()?;
+        let second: u128 = tparts
+            .next()
+            .unwrap_or("0")
+            .split(['.', '+', '-'])
+            .next()?
+            .parse()
+            .ok()?;
+        if hour > 23 || minute > 59 || second > 60 {
+            return None;
+        }
+        ms += ((hour * 60 + minute) * 60 + second) * 1000;
+    }
+    Some(ms)
+}
+
+/// Is the candidate's catalog verification still inside the TTL? At least
+/// one verification timestamp must be present and fresh, and every present
+/// timestamp must be fresh: re-fetching the catalog refreshes
+/// `verified_at_ms`, so a stale `catalog_verified_at` still expires the row.
+fn catalog_verification_fresh(c: &Candidate, now_ms: u128) -> bool {
+    let fetched_fresh = c
+        .verified_at_ms
+        .map(|at| timestamp_fresh(at, now_ms, VERIFICATION_TTL_MS));
+    let catalog_fresh = c.catalog_verified_at.as_deref().map(|value| {
+        catalog_verified_ms(value)
+            .is_some_and(|at| timestamp_fresh(at, now_ms, VERIFICATION_TTL_MS))
+    });
+    matches!(
+        (fetched_fresh, catalog_fresh),
+        (Some(true), Some(true)) | (Some(true), None) | (None, Some(true))
+    )
 }
 
 /// Is this candidate ever allowed into automatic / free routing?
@@ -463,7 +656,12 @@ impl ProbeRecord {
 ///    watchlisted, not marketing-only free);
 ///  * the free-ness claim must be **verified** — either by our own probe
 ///    returning 200 within the TTL, or by the catalog (whose CI probe-verifies
-///    its entries). [`VerifiedBy::Unverified`] is never routable.
+///    its entries) within the same TTL. [`VerifiedBy::Unverified`] is never
+///    routable, and expired verification of either kind is not verification;
+///  * no paid/invalid probe verdict may be outstanding. A 401/402/403 verdict
+///    is sticky: catalog verification never upgrades it back to eligible,
+///    however fresh the catalog row is and however old the verdict gets.
+///    Only a fresh probe replacing `last_probe` can clear it.
 pub fn auto_free_eligible(c: &Candidate, now_ms: u128) -> bool {
     if !c.category.auto_free_capable() {
         return false;
@@ -471,14 +669,59 @@ pub fn auto_free_eligible(c: &Candidate, now_ms: u128) -> bool {
     if c.guard.blocked() {
         return false;
     }
+    if c.last_probe
+        .as_ref()
+        .is_some_and(|p| p.verdict.is_excluding())
+    {
+        return false;
+    }
     match c.verified_by {
         VerifiedBy::Probe => c
             .last_probe
             .as_ref()
             .is_some_and(|p| p.verdict.is_free() && p.fresh(now_ms)),
-        VerifiedBy::Catalog => true,
+        VerifiedBy::Catalog => catalog_verification_fresh(c, now_ms),
         VerifiedBy::Unverified => false,
     }
+}
+
+/// Record a fresh probe verdict on a candidate.
+///
+/// A definitive verdict (free or paid/invalid) replaces whatever came before
+/// — that is the only way a sticky paid verdict clears. An unknown verdict
+/// (429/5xx/transport) proves nothing, so it must not erase a still-fresh
+/// free verdict or a sticky paid one; otherwise it is recorded and the
+/// candidate's verification becomes the probe's.
+pub fn apply_probe_record(c: &mut Candidate, record: ProbeRecord, now_ms: u128) {
+    if record.verdict.is_unknown() {
+        let prior_stands = c.last_probe.as_ref().is_some_and(|p| {
+            p.verdict.is_excluding() || (p.verdict.is_free() && p.fresh(now_ms))
+        });
+        if prior_stands {
+            return;
+        }
+    }
+    c.verified_at_ms = Some(record.at_ms);
+    c.verified_by = VerifiedBy::Probe;
+    c.last_probe = Some(record);
+}
+
+/// Re-apply a probe verdict cached from a previous candidate file onto a
+/// freshly merged candidate.
+///
+/// A paid/invalid verdict is sticky across catalog refreshes: it keeps the
+/// candidate probe-verified (and therefore ineligible) until a fresh probe
+/// replaces it, even after the verdict itself ages past the probe TTL. A
+/// fresh free/unknown verdict likewise stands over the catalog claim; an
+/// expired free/unknown verdict leaves the merged catalog verification to
+/// speak for itself.
+fn apply_cached_probe(c: &mut Candidate, record: ProbeRecord, now_ms: u128) {
+    let stands = record.verdict.is_excluding() || record.fresh(now_ms);
+    if stands {
+        c.verified_at_ms = Some(record.at_ms);
+        c.verified_by = VerifiedBy::Probe;
+    }
+    c.last_probe = Some(record);
 }
 
 /// Candidates that may be shown to the operator as auto/free capable.
@@ -490,6 +733,30 @@ pub fn auto_free_candidates<'a>(candidates: &'a [Candidate], now_ms: u128) -> Ve
 }
 
 // ── merge + persist ──────────────────────────────────────────────────────────
+
+/// Is a row watchlisted by name or by any of its (already normalised)
+/// domains? Name matching is case-insensitive; a domain matches a watchlist
+/// domain when it is that domain or a subdomain of it (`api.watched.example`
+/// is still `watched.example`'s operator).
+fn is_watchlisted(
+    watch_domains: &BTreeSet<String>,
+    watch_names: &BTreeSet<String>,
+    name: &str,
+    domains: &[String],
+) -> bool {
+    if watch_names.contains(&name.trim().to_ascii_lowercase()) {
+        return true;
+    }
+    domains.iter().any(|domain| {
+        !domain.is_empty()
+            && watch_domains.iter().any(|watch| {
+                domain == watch
+                    || domain
+                        .strip_suffix(watch.as_str())
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+    })
+}
 
 /// Merge a freshly fetched primary catalog and an optional secondary into the
 /// candidate list, preserving probe verdicts already cached for surviving ids.
@@ -514,22 +781,55 @@ pub fn merge(primary: &PrimaryIndex, secondary: Option<&SecondaryIndex>) -> Vec<
         if entry.retired_on.is_some() {
             continue;
         }
-        let domain = domain_of(entry.url.as_deref().unwrap_or(""));
-        if watch_domains.contains(&domain) || watch_names.contains(&entry.name) {
+        // Watchlist matching is case-insensitive and covers every host the
+        // row publishes (site, API base, key page), not just the site URL:
+        // a rejected provider must not re-enter under a different front door.
+        let domains = [
+            domain_of(entry.url.as_deref().unwrap_or("")),
+            domain_of(
+                entry
+                    .api
+                    .as_ref()
+                    .and_then(|a| a.base_url.as_deref())
+                    .unwrap_or(""),
+            ),
+            domain_of(
+                entry
+                    .api
+                    .as_ref()
+                    .and_then(|a| a.key_url.as_deref())
+                    .unwrap_or(""),
+            ),
+        ];
+        if is_watchlisted(&watch_domains, &watch_names, &entry.name, &domains) {
             continue;
         }
         seen_ids.insert(entry.id.clone());
-        seen_domains.insert(domain);
-        seen_names.insert(entry.name.to_ascii_lowercase());
+        for domain in domains {
+            if !domain.is_empty() {
+                seen_domains.insert(domain);
+            }
+        }
+        seen_names.insert(entry.name.trim().to_ascii_lowercase());
 
         out.push(primary_candidate(entry, &watch_domains, now));
     }
 
     if let Some(sec) = secondary {
         for p in &sec.providers {
-            let name_key = p.name.to_ascii_lowercase();
+            let name_key = p.name.trim().to_ascii_lowercase();
             let domain = domain_of(&p.url);
             let api_domain = domain_of(&p.base_url);
+            // The secondary is cross-check only, but a watchlisted provider
+            // absent from the primary entries must not slip in through it.
+            if is_watchlisted(
+                &watch_domains,
+                &watch_names,
+                &p.name,
+                &[domain.clone(), api_domain.clone()],
+            ) {
+                continue;
+            }
             let known = seen_names.contains(&name_key)
                 || seen_domains.contains(&domain)
                 || seen_domains.contains(&api_domain);
@@ -538,6 +838,9 @@ pub fn merge(primary: &PrimaryIndex, secondary: Option<&SecondaryIndex>) -> Vec<
             }
             seen_names.insert(name_key);
             seen_domains.insert(domain);
+            if !api_domain.is_empty() {
+                seen_domains.insert(api_domain);
+            }
             out.push(secondary_candidate(p));
         }
     }
@@ -614,7 +917,7 @@ fn primary_candidate(e: &PrimaryEntry, watch_domains: &BTreeSet<String>, now: u1
     let advertises_free = matches!(
         e.category.as_deref(),
         Some("api-free-tier") | Some("aggregator") | Some("agent-cli") | Some("trial")
-    ) || e.remaining_free.is_some();
+    ) || e.remaining_free.as_ref().is_some_and(remaining_free_positive);
     let marketing_only = advertises_free && category == Category::Apikey;
 
     let guard = Guard {
@@ -624,7 +927,15 @@ fn primary_candidate(e: &PrimaryEntry, watch_domains: &BTreeSet<String>, now: u1
         free_tier_marketing_only: marketing_only,
     };
 
-    let verified_by = if e.last_verified.is_some() {
+    // Catalog verification expires: a `last_verified` date outside the TTL
+    // (or one we cannot parse and therefore cannot age-check) is not a
+    // verification, however recently this catalog file was fetched.
+    let verified_by = if e
+        .last_verified
+        .as_deref()
+        .and_then(catalog_verified_ms)
+        .is_some_and(|at| timestamp_fresh(at, now, VERIFICATION_TTL_MS))
+    {
         VerifiedBy::Catalog
     } else {
         VerifiedBy::Unverified
@@ -669,8 +980,8 @@ fn secondary_candidate(p: &SecondaryProvider) -> Candidate {
         id: slug(&p.name),
         name: p.name.clone(),
         category: Category::Apikey, // unknown shape → the safe bucket
-        url: Some(p.url.clone()),
-        api_base_url: Some(p.base_url.clone()),
+        url: Some(p.url.clone()).filter(|u| !u.trim().is_empty()),
+        api_base_url: Some(p.base_url.clone()).filter(|u| !u.trim().is_empty()),
         key_url: None,
         card_required: p.description.contains("card"),
         offering: Some(p.description.clone()),
@@ -755,13 +1066,12 @@ pub async fn refresh(data_dir: &std::path::Path) -> Result<Vec<Candidate>, Strin
             .iter()
             .filter_map(|c| c.last_probe.clone().map(|p| (c.id.clone(), p)))
             .collect();
+        let now = now_ms();
         for c in &mut candidates {
             if let Some(record) = prior.get(&c.id) {
-                c.last_probe = Some(record.clone());
-                if record.verdict.is_free() {
-                    c.verified_by = VerifiedBy::Probe;
-                    c.verified_at_ms = Some(record.at_ms);
-                }
+                // A cached paid verdict must survive the refresh as an
+                // exclusion, not be upgraded by the fresh catalog row.
+                apply_cached_probe(c, record.clone(), now);
             }
         }
     }
@@ -791,16 +1101,21 @@ pub struct PrimaryIndex {
 
 impl PrimaryIndex {
     pub fn watchlist_domains(&self) -> BTreeSet<String> {
+        // Normalise through `domain_of` so a watchlist entry written as a
+        // URL, with a port, userinfo, trailing dot, or upper case still
+        // matches the normalised domains of catalog rows.
         self.watchlist
             .iter()
-            .flat_map(|w| w.domains.iter().map(|d| d.trim().to_ascii_lowercase()))
+            .flat_map(|w| w.domains.iter().map(|d| domain_of(d)))
+            .filter(|d| !d.is_empty())
             .collect()
     }
 
     pub fn watchlist_names(&self) -> BTreeSet<String> {
         self.watchlist
             .iter()
-            .flat_map(|w| w.name.iter().map(|n| n.to_ascii_lowercase()))
+            .flat_map(|w| w.name.iter().map(|n| n.trim().to_ascii_lowercase()))
+            .filter(|n| !n.is_empty())
             .collect()
     }
 }
@@ -958,7 +1273,10 @@ pub struct WatchEntry {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SecondaryIndex {
-    #[serde(default)]
+    // The secondary catalog is camelCase (`baseUrl`, `lastUpdated`, …);
+    // without these aliases those fields silently land in `extra` and the
+    // API domain is never seen by dedupe or watchlist matching.
+    #[serde(default, alias = "lastUpdated")]
     pub last_updated: Option<String>,
     #[serde(default)]
     pub providers: Vec<SecondaryProvider>,
@@ -978,11 +1296,11 @@ pub struct SecondaryProvider {
     pub flag: Option<String>,
     #[serde(default)]
     pub url: String,
-    #[serde(default)]
+    #[serde(default, alias = "baseUrl")]
     pub base_url: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
+    #[serde(default, alias = "footnoteRef")]
     pub footnote_ref: Option<serde_json::Value>,
     #[serde(default)]
     pub models: Vec<SecondaryModel>,
@@ -998,9 +1316,9 @@ pub struct SecondaryModel {
     pub name: Option<String>,
     #[serde(default)]
     pub context: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "maxOutput")]
     pub max_output: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "rateLimit")]
     pub rate_limit: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -1024,7 +1342,7 @@ pub fn key_fingerprint(provider: &str, key: Option<&str>) -> String {
 /// read the status.
 ///
 ///  * `200` → [`ProbeVerdict::Free`] (verified, cache 7 days)
-///  * `402`/`403` → [`ProbeVerdict::PaidOrInvalid`] (excluded from auto/free)
+///  * `401`/`402`/`403` → [`ProbeVerdict::PaidOrInvalid`] (excluded from auto/free)
 ///  * `429` → [`ProbeVerdict::UnknownRetry`]
 ///  * `5xx` / timeout / transport error → [`ProbeVerdict::UnknownError`]
 pub async fn probe_once(
@@ -1138,16 +1456,28 @@ pub fn shares_registrable_suffix(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// Normalised host of a URL (or bare host): scheme, userinfo, port, path,
+/// query, fragment, a leading `*.`/`.` and trailing dots are stripped, and
+/// the result is lower-cased. Watchlist matching compares these forms, so
+/// `https://user:pass@Watched.Example.:8443/x` and `watched.example` agree.
 fn domain_of(url: &str) -> String {
-    let rest = url
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(url);
-    let host = rest
-        .split(['/', ':', '?', '#'])
-        .next()
-        .unwrap_or("");
-    host.trim().to_ascii_lowercase()
+    let rest = url.trim();
+    let rest = rest.split_once("://").map(|(_, r)| r).unwrap_or(rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Userinfo ends at the last '@'; what precedes it (possibly containing a
+    // ':' password separator) is not part of the host.
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        // IPv6 literal: the host runs to the closing bracket, port after it.
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 fn slug(name: &str) -> String {
@@ -1250,6 +1580,10 @@ mod tests {
     #[test]
     fn probe_verdict_maps_statuses() {
         assert_eq!(ProbeVerdict::from_status(200), ProbeVerdict::Free);
+        // 401 excludes: it is a definitive auth demand, not an unknown.
+        assert_eq!(ProbeVerdict::from_status(401), ProbeVerdict::PaidOrInvalid);
+        assert!(ProbeVerdict::from_status(401).is_excluding());
+        assert!(!ProbeVerdict::from_status(401).is_unknown());
         assert_eq!(ProbeVerdict::from_status(402), ProbeVerdict::PaidOrInvalid);
         assert_eq!(ProbeVerdict::from_status(403), ProbeVerdict::PaidOrInvalid);
         assert_eq!(ProbeVerdict::from_status(429), ProbeVerdict::UnknownRetry);
@@ -1299,7 +1633,12 @@ mod tests {
         let mut ok = base.clone();
         ok.category = Category::Free;
         ok.verified_by = VerifiedBy::Catalog;
+        ok.verified_at_ms = Some(now);
         assert!(auto_free_eligible(&ok, now));
+        // Catalog verification with no timestamp at all → no
+        let mut timeless = ok.clone();
+        timeless.verified_at_ms = None;
+        assert!(!auto_free_eligible(&timeless, now));
         // Probe-verified within TTL → yes
         let mut probed = base.clone();
         probed.last_probe = Some(ProbeRecord {
@@ -1508,6 +1847,278 @@ mod tests {
         assert_eq!(p.name, "Cohere");
         // the null-id placeholder row is dropped, the real one kept
         assert_eq!(p.models.iter().filter_map(|m| m.id.clone()).collect::<Vec<_>>(), vec!["command-a".to_string()]);
+    }
+
+    fn catalog_candidate(now: u128) -> Candidate {
+        Candidate {
+            id: "x".into(),
+            name: "X".into(),
+            category: Category::FreeTier,
+            url: Some("https://x.example".into()),
+            api_base_url: Some("https://api.x.example/v1".into()),
+            key_url: None,
+            card_required: false,
+            offering: None,
+            limits: None,
+            quota: Quota::default(),
+            trains_on_data: None,
+            models: vec!["m:free".into()],
+            sources: vec![],
+            source: Source::Primary,
+            catalog_verified_at: None,
+            catalog_probe: None,
+            verified_at_ms: Some(now),
+            verified_by: VerifiedBy::Catalog,
+            last_probe: None,
+            guard: Guard::default(),
+            enabled: false,
+        }
+    }
+
+    fn probe_record(status: u16, at_ms: u128) -> ProbeRecord {
+        ProbeRecord {
+            verdict: ProbeVerdict::from_status(status),
+            status: Some(status),
+            at_ms,
+            key_fingerprint: None,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn paid_verdict_is_sticky_against_catalog_until_a_fresh_probe_clears_it() {
+        let now = catalog_verified_ms("2026-12-17").unwrap();
+        for status in [401, 402, 403] {
+            // Even a verdict older than the probe TTL excludes, and a fresh
+            // catalog verification must not upgrade it back to eligible.
+            let mut c = catalog_candidate(now);
+            c.last_probe = Some(probe_record(status, now - PROBE_TTL_MS - 1));
+            assert!(!auto_free_eligible(&c, now), "status {status}");
+
+            // Re-applying the cached verdict across a catalog refresh keeps
+            // the exclusion (and marks the row probe-verified).
+            let mut refreshed = catalog_candidate(now);
+            apply_cached_probe(
+                &mut refreshed,
+                probe_record(status, now - PROBE_TTL_MS - 1),
+                now,
+            );
+            assert_eq!(refreshed.verified_by, VerifiedBy::Probe);
+            assert!(!auto_free_eligible(&refreshed, now), "status {status}");
+
+            // An unknown verdict proves nothing and must not erase it.
+            apply_probe_record(&mut refreshed, probe_record(429, now), now);
+            assert_eq!(
+                refreshed.last_probe.as_ref().unwrap().verdict,
+                ProbeVerdict::PaidOrInvalid
+            );
+            assert!(!auto_free_eligible(&refreshed, now), "status {status}");
+
+            // Only a fresh definitive probe clears it.
+            apply_probe_record(&mut refreshed, probe_record(200, now), now);
+            assert!(auto_free_eligible(&refreshed, now), "status {status}");
+
+            // And a fresh paid verdict replaces a free claim just as firmly.
+            apply_probe_record(&mut refreshed, probe_record(status, now), now);
+            assert!(!auto_free_eligible(&refreshed, now), "status {status}");
+        }
+    }
+
+    #[test]
+    fn catalog_verification_expires_after_the_ttl() {
+        assert_eq!(catalog_verified_ms("1970-01-01"), Some(0));
+        assert_eq!(catalog_verified_ms("1970-01-02"), Some(86_400_000));
+        assert!(catalog_verified_ms("2024-02-29").is_some());
+        assert_eq!(catalog_verified_ms("2023-02-29"), None);
+        assert_eq!(catalog_verified_ms("not a date"), None);
+        assert_eq!(catalog_verified_ms("2026-13-01"), None);
+
+        let verified = catalog_verified_ms("2026-12-10").unwrap();
+        let mut c = catalog_candidate(verified);
+        c.verified_at_ms = None;
+        c.catalog_verified_at = Some("2026-12-10".into());
+        assert!(auto_free_eligible(&c, verified + VERIFICATION_TTL_MS));
+        assert!(!auto_free_eligible(
+            &c,
+            verified + VERIFICATION_TTL_MS + 1
+        ));
+
+        // Re-fetching the catalog (fresh verified_at_ms) does not renew a
+        // stale catalog verification date.
+        let later = verified + VERIFICATION_TTL_MS + 1;
+        c.verified_at_ms = Some(later);
+        assert!(!auto_free_eligible(&c, later));
+
+        // Nor does a fresh catalog date renew an expired fetch timestamp.
+        let mut c = catalog_candidate(verified);
+        c.catalog_verified_at = Some("2026-12-10".into());
+        assert!(!auto_free_eligible(&c, later));
+
+        // An unparseable or far-future catalog date is not a verification.
+        let mut c = catalog_candidate(verified);
+        c.catalog_verified_at = Some("sometime".into());
+        assert!(!auto_free_eligible(&c, verified));
+        c.catalog_verified_at = Some("2027-06-01".into());
+        assert!(!auto_free_eligible(&c, verified));
+
+        // At merge time a stale/unparseable last_verified is Unverified,
+        // a fresh one is Catalog.
+        let e = entry(
+            r#"{"id":"o","name":"O","category":"api-free-tier","free_part":"models",
+                "url":"https://o.example","last_verified":"2026-12-10",
+                "api":{"auth":"api-key","model_ids":["m:free"]}}"#,
+        );
+        let fresh = primary_candidate(&e, &BTreeSet::new(), verified);
+        assert_eq!(fresh.verified_by, VerifiedBy::Catalog);
+        let stale = primary_candidate(&e, &BTreeSet::new(), later);
+        assert_eq!(stale.verified_by, VerifiedBy::Unverified);
+        assert!(!auto_free_eligible(&stale, later));
+    }
+
+    #[test]
+    fn free_allowance_false_positives_do_not_count() {
+        let tier = |json: &str| Category::from_primary(&entry(json));
+        let base = |extra: &str| {
+            format!(
+                r#"{{"id":"o","name":"O","category":"api-free-tier",
+                    "api":{{"auth":"api-key","model_ids":["gpt-5"]}}{extra}}}"#
+            )
+        };
+        // Model ids merely containing "free" are not a free allowance.
+        assert_eq!(
+            tier(r#"{"id":"o","name":"O","category":"api-free-tier",
+                "api":{"auth":"api-key","model_ids":["freedom-model","carefree","freeform"]}}"#),
+            Category::Apikey
+        );
+        // Delimited free markers still count.
+        for model in ["m:free", "m-free", "free-m", "free"] {
+            assert_eq!(
+                tier(&format!(
+                    r#"{{"id":"o","name":"O","category":"api-free-tier",
+                        "api":{{"auth":"api-key","model_ids":["{model}"]}}}}"#
+                )),
+                Category::FreeTier,
+                "{model}"
+            );
+        }
+        // remaining_free false/0 (in its shapes) is exhausted, not free.
+        for value in ["false", "0", "\"0\"", "\"false\"", "{\"amount\":0,\"unit\":\"requests\"}"] {
+            assert_eq!(
+                tier(&base(&format!(r#","remaining_free":{value}"#))),
+                Category::Apikey,
+                "{value}"
+            );
+        }
+        for value in ["true", "5", "\"50 requests/day\""] {
+            assert_eq!(
+                tier(&base(&format!(r#","remaining_free":{value}"#))),
+                Category::FreeTier,
+                "{value}"
+            );
+        }
+        // A quota amount of 0, or an inactive/no-account quota state, is not
+        // an allowance; a positive active quota is.
+        assert_eq!(
+            tier(&base(
+                r#","quotas":[{"amount":0,"unit":"requests","period":"day"}]"#
+            )),
+            Category::Apikey
+        );
+        assert_eq!(
+            tier(&base(
+                r#","quotas":[{"amount":50,"unit":"requests","period":"day","state":"no_account"}]"#
+            )),
+            Category::Apikey
+        );
+        assert_eq!(
+            tier(&base(
+                r#","quotas":[{"amount":50,"unit":"requests","period":"day"}]"#
+            )),
+            Category::FreeTier
+        );
+    }
+
+    #[test]
+    fn no_account_alone_does_not_count_as_free() {
+        // No API corroboration at all.
+        let bare = entry(
+            r#"{"id":"p","name":"P","no_account":true,"card_required":false,
+                "category":"api-free-tier"}"#,
+        );
+        assert_eq!(Category::from_primary(&bare), Category::Apikey);
+        // Contradicted by an auth mode: at best the published allowance.
+        let keyed = entry(
+            r#"{"id":"p","name":"P","no_account":true,"card_required":false,
+                "free_part":"models","category":"api-free-tier",
+                "api":{"auth":"api-key","model_ids":["m:free"]}}"#,
+        );
+        assert_eq!(Category::from_primary(&keyed), Category::FreeTier);
+        let oauth = entry(
+            r#"{"id":"p","name":"P","no_account":true,"card_required":false,
+                "category":"api-free-tier",
+                "api":{"auth":"oauth","model_ids":["m"]}}"#,
+        );
+        assert_eq!(Category::from_primary(&oauth), Category::Apikey);
+        // Corroborated no-auth still maps to Free (case-insensitively).
+        let corroborated = entry(
+            r#"{"id":"p","name":"P","no_account":true,"card_required":false,
+                "category":"api-free-tier",
+                "api":{"auth":"NONE","model_ids":["m"]}}"#,
+        );
+        assert_eq!(Category::from_primary(&corroborated), Category::Free);
+    }
+
+    #[test]
+    fn watchlist_matching_is_case_insensitive_and_covers_secondary() {
+        assert_eq!(
+            domain_of("https://user:pass@Watched.Example.:8443/path?q=1"),
+            "watched.example"
+        );
+        assert_eq!(domain_of("https://user@api.example.com"), "api.example.com");
+        assert_eq!(domain_of("Example.COM:443"), "example.com");
+        assert_eq!(domain_of("https://[::1]:8080/v1"), "::1");
+        assert_eq!(domain_of("*.watched.example."), "watched.example");
+
+        let primary: PrimaryIndex = serde_json::from_str(
+            r#"{
+              "entries": [
+                {"id":"by-name","name":"WATCHED","category":"api-free-tier",
+                 "free_part":"models","url":"https://clean.example",
+                 "api":{"auth":"api-key","model_ids":["m:free"]}},
+                {"id":"by-domain","name":"Other","category":"api-free-tier",
+                 "free_part":"models",
+                 "url":"https://user:pass@api.Watched.Example.:8443",
+                 "api":{"auth":"api-key","model_ids":["m:free"]}},
+                {"id":"by-api","name":"Third","category":"api-free-tier",
+                 "free_part":"models","url":"https://third.example",
+                 "api":{"auth":"api-key","base_url":"https://watched.example/v1",
+                        "model_ids":["m:free"]}},
+                {"id":"keep","name":"Keep","category":"api-free-tier",
+                 "free_part":"models","url":"https://notwatched.example",
+                 "api":{"auth":"api-key","model_ids":["m:free"]}}
+              ],
+              "watchlist": [{"domains":["https://Watched.Example./"],"name":"watched"}]
+            }"#,
+        )
+        .unwrap();
+        let secondary: SecondaryIndex = serde_json::from_str(
+            r#"{"providers":[
+              {"name":"Watched","url":"https://elsewhere.example",
+               "baseUrl":"https://api.elsewhere.example/v1","description":"free","models":[]},
+              {"name":"Sneaky","url":"https://sneaky.example",
+               "baseUrl":"https://user@api.watched.example.:443/v1",
+               "description":"free","models":[]},
+              {"name":"Only Secondary","url":"https://only.example",
+               "baseUrl":"https://api.only.example/v1","description":"free","models":[]}
+            ]}"#,
+        )
+        .unwrap();
+        let merged = merge(&primary, Some(&secondary));
+        let ids: Vec<&str> = merged.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["keep", "only-secondary"], "{ids:?}");
+        // The secondary's camelCase baseUrl is actually read, not dropped.
+        let sec = merged.iter().find(|c| c.id == "only-secondary").unwrap();
+        assert_eq!(sec.api_base_url.as_deref(), Some("https://api.only.example/v1"));
     }
 
     #[test]

@@ -13,8 +13,8 @@
 //! routable provider stays a hand action in the provider-connections admin.
 
 use crate::discovery::{
-    auto_free_eligible, cached_verdict, load, now_ms, persist, probe_once, refresh,
-    Candidate, ProbeRecord, VerifiedBy,
+    apply_probe_record, auto_free_eligible, cached_verdict, load, now_ms, persist, probe_once,
+    refresh, Candidate, ProbeRecord, VerifiedBy,
 };
 use crate::state::AppState;
 use axum::extract::State;
@@ -227,24 +227,11 @@ pub async fn probe(
         record.verdict.is_free(),
     );
 
-    // A free verdict is authoritative and sets `verified_by = Probe`. A paid or
-    // invalid verdict replaces any stale free claim for this key. An unknown
-    // verdict (429/5xx/timeout) must not mask a still-fresh free one: keep the
-    // prior `verified_by` in that case, otherwise record the probe.
-    let prior_free = candidates[index]
-        .last_probe
-        .as_ref()
-        .is_some_and(|p| p.verdict.is_free() && p.fresh(now));
-    let record_is_free = record.verdict.is_free();
-    let record_unknown = record.verdict.is_unknown();
-    candidates[index].last_probe = Some(record.clone());
-    if record_is_free {
-        candidates[index].verified_by = VerifiedBy::Probe;
-        candidates[index].verified_at_ms = Some(record.at_ms);
-    } else if !(record_unknown && prior_free) {
-        candidates[index].verified_by = VerifiedBy::Probe;
-        candidates[index].verified_at_ms = Some(record.at_ms);
-    }
+    // A definitive verdict (free or paid/invalid) is authoritative and sets
+    // `verified_by = Probe`; a paid verdict is sticky and only such a fresh
+    // probe clears it. An unknown verdict (429/5xx/timeout) must not mask a
+    // still-fresh free verdict or erase a sticky paid one.
+    apply_probe_record(&mut candidates[index], record.clone(), now);
     // Candidates stay candidates: a probe never flips `enabled`.
     candidates[index].enabled = false;
     if let Err(e) = persist(&data_dir, &candidates) {
