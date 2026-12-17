@@ -46,7 +46,11 @@
 .pq-group { border: 1px solid var(--color-border); border-radius: 6px; }
 .pq-group > summary { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px 12px; cursor: pointer; }
 .pq-group > summary:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
-.pq-group-body { display: grid; gap: var(--sp-3); padding: 0 12px 12px; }
+.pq-group-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px,100%),1fr)); gap: var(--sp-3); padding: 0 12px 12px; }
+.pq-acct-card { border: 1px solid var(--color-border); border-radius: 6px; padding: 10px 12px; display: grid; gap: 6px; align-content: start; min-width: 0; }
+.pq-agg { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px,100%),1fr)); gap: var(--sp-3); }
+.pq-agg-card { border: 1px solid var(--color-border); border-radius: 6px; padding: 10px 12px; display: grid; gap: 6px; }
+.pq-agg-card .pq-bar { margin-left: 0; width: 100%; height: 8px; }
 .pq-acct-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .pq-acct-tools .ui-search { flex: 1 1 220px; max-width: 340px; }
 .pq-density-compact .pq-group-body { gap: 6px; }
@@ -319,7 +323,7 @@
         <span class="ui-muted">${esc(resetText(w.resetsAtMs))}${w.status ? ' · ' + esc(w.status) : ''}</span></div>`).join('');
       const bal = a.balance != null ? `<span class="ui-chip">balance ${esc(a.balance)}${a.currency ? ' ' + esc(a.currency) : ''}</span>` : '';
       const manual = a.manualBalance != null ? `<span class="ui-chip">manual ${esc(a.manualBalance)}</span>` : '';
-      return `<div><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"><b>${esc(labelOf(a))}</b>
+      return `<div class="pq-acct-card"><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"><b>${esc(labelOf(a))}</b>
         <span class="ui-muted ui-small">${esc((a.providers || []).join(', '))}${a.source ? ' · ' + esc(a.source) : ''}${a.fetchedAtMs ? ' · read ' + esc(relTime(a.fetchedAtMs)) : ''}</span>${bal}${manual}</div>
         ${a.error ? `<div class="ui-error">${esc(a.error)}</div>` : wins || '<div class="ui-muted ui-small">No windows reported.</div>'}</div>`;
     };
@@ -347,6 +351,34 @@
       <div class="ui-card-head"><h2>Account quotas</h2><span class="ui-muted ui-small">per credential, upstream-reported · grouped by provider, critical first</span><span class="ui-spacer"></span>
       <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button><button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
       <div class="ui-card-body" style="display:grid;gap:var(--sp-3)">
+        ${(() => {
+          const byKind = new Map();
+          for (const a of filtered) for (const w of (a.windows || [])) {
+            if (w.remainingPercent == null) continue;
+            const k = w.kind || 'window';
+            if (!byKind.has(k)) byKind.set(k, []);
+            byKind.get(k).push(Number(w.remainingPercent));
+          }
+          const credits = filtered.reduce((sum, a) =>
+            sum + (Number(a.balance) || 0) + (Number(a.manualBalance) || 0), 0);
+          const cards = [...byKind.entries()].map(([kind, vals]) => {
+            const mean = vals.reduce((x, y) => x + y, 0) / vals.length;
+            const crit = vals.filter((v) => v <= 10).length;
+            return `<div class="pq-agg-card">
+              <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
+                <b>${esc(kind)}</b><span class="ui-muted ui-small">combined across ${vals.length} account${vals.length === 1 ? '' : 's'}</span>
+                ${crit ? `<span class="ui-chip err">${crit} critical</span>` : ''}
+                <span class="num" style="margin-left:auto"><b>${Math.round(mean)}% left</b></span></div>
+              <span class="pq-bar ${mean <= 10 ? 'critical' : mean <= 25 ? 'warning' : ''}"><span style="width:${Math.max(0, Math.min(100, mean))}%"></span></span>
+              <span class="ui-muted ui-small">Average remaining across reporting accounts — per-account detail below, critical first.</span>
+            </div>`;
+          });
+          if (credits > 0) cards.push(`<div class="pq-agg-card">
+            <div style="display:flex;gap:8px;align-items:baseline"><b>Credits / balance</b>
+            <span class="num" style="margin-left:auto"><b>${credits.toLocaleString('en-US', { maximumFractionDigits: 2 })}</b></span></div>
+            <span class="ui-muted ui-small">Sum of reported and manual balances across filtered accounts.</span></div>`);
+          return cards.length ? `<div class="pq-agg" aria-label="Combined quota across accounts">${cards.join('')}</div>` : '';
+        })()}
         <div class="pq-acct-tools">
           <label class="ui-search" for="pq-acct-q"><span class="material-symbols-outlined">search</span>
             <input id="pq-acct-q" type="search" placeholder="Search accounts" value="${esc(state.acctQ)}" autocomplete="off" spellcheck="false"></label>
