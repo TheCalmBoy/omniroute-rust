@@ -473,7 +473,7 @@ pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> 
         };
     }
 
-    let messages_key = body.get("messages").is_some();
+    let messages_key = body.get("messages").is_some_and(Value::is_array);
     if !messages_key {
         // responses/unknown shapes: engine no-op (documented divergence)
         return Applied {
@@ -539,7 +539,6 @@ pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> 
             if let Some(p) = request_profile {
                 let mut preset = lrc::LrcConfig::preset(p);
                 preset.dump = cfg.dump.clone();
-                preset.filter = cfg.filter.clone();
                 cfg = preset;
             }
             match lrc::apply(&body, &cfg) {
@@ -759,6 +758,30 @@ mod tests {
         let applied = apply(&body, &config(), Some("off"));
         assert_eq!(applied.body, body);
         assert!(applied.response_header.is_none());
+    }
+
+    #[test]
+    fn non_array_messages_is_skipped_not_replaced() {
+        let body = json!({"model": "m", "messages": "not-an-array"});
+        for mode in ["lite", "standard", "aggressive", "ultra", "rtk", "lrc"] {
+            let applied = apply(&body, &config(), Some(mode));
+            assert_eq!(applied.body, body, "mode {mode} must not rewrite shape");
+        }
+    }
+
+    #[test]
+    fn aggressive_preserves_system_prompt_when_configured() {
+        let system = "Please note that you should probably always remember that the database is the source of truth and however you proceed you must never drop the audit table.";
+        let body = json!({"messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": "thanks, sure, absolutely please go ahead and fix the login bug quickly, the session token expiry breaks the automated nightly tests every single time and it is really quite extremely annoying to deal with today"},
+            {"role": "user", "content": "live instruction"}
+        ]});
+        let mut c = config();
+        c.preserve_system_prompt = true;
+        c.aggressive_min_savings = 0.99;
+        let applied = apply(&body, &c, Some("aggressive"));
+        assert_eq!(applied.body["messages"][0]["content"], system);
     }
 
     // ---- post-translation stage (chatCore.ts:2650) --------------------------
