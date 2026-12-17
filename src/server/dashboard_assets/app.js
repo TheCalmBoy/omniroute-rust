@@ -2603,9 +2603,37 @@ PAGES.cachehealth = {
 // ── Tools: CLI Code (static parity of the original cli-code page — the
 // upstream CLI tool catalog, filtered to code tools with base-URL support;
 // detection/profile-sync hooks are upstream-only) ──
+// Migrated onto the shared primitives (ui/boot.js): one toolbar row with
+// filter + copy-base-URL as the sole primary, heading order h2 -> h3, one
+// copper accent for every tool icon, and loading / empty / error states.
+// The catalog is static, so there is no endpoint; copy failures surface as
+// an announced error toast. No keys are shown or copied here — only the
+// gateway base URL, exactly as the legacy page displayed it.
 PAGES.clicode = {
   title: 'CLI Code',
   body: () => {
+    const base = location.origin + '/v1';
+    const prim = window.uiPrimitives;
+    return `
+    <div class="cc-page">
+    <div class="section-title">
+      <h2 style="margin:0">CLI Code</h2>
+      <span class="muted small" id="cc-summary" role="status" aria-live="polite">—</span>
+    </div>
+    <p class="muted small cc-intro">Point any OpenAI- or Anthropic-compatible coding CLI at this gateway's base URL and authenticate with a key from the API Manager tab. Exact env vars differ per tool — each card below links the vendor docs.</p>
+    <div class="cc-toolbar" role="toolbar" aria-label="CLI code actions">
+      <div class="search-wrap cc-search-wrap"><span class="material-symbols-outlined" aria-hidden="true">search</span>
+        <input type="search" id="cc-filter" aria-label="Filter coding tools" placeholder="Filter tools" autocomplete="off"></div>
+      <code class="cc-base" id="cc-base">${esc(base)}</code>
+      <button type="button" class="ui-btn primary" id="cc-copy-base"><span class="material-symbols-outlined" aria-hidden="true">content_copy</span> Copy base URL</button>
+    </div>
+    <div id="cc-tools">${prim ? prim.stateLoading('Loading coding tools') : ''}</div>
+    </div>`;
+  },
+  after: async () => {
+    const prim = window.uiPrimitives;
+    const box = $('cc-tools');
+    const summary = $('cc-summary');
     const base = location.origin + '/v1';
     // code-category tools with baseUrlSupport !== 'none' (upstream CLI_TOOLS catalog)
     const tools = [
@@ -2619,33 +2647,94 @@ PAGES.clicode = {
       ['OpenCode', 'Anomaly', 'full', 'Terminal coding agent, multi-provider', 'https://github.com/anomalyco/opencode'],
       ['Qwen Code', 'Alibaba', 'full', 'OpenAI-compatible model provider via the gateway', 'https://qwenlm.github.io/qwen-code-docs/en/users/configuration/model-providers/'],
     ];
+    const notify = (msg, ok = true) => { if (prim) prim.toast(msg, ok); else toast(msg, ok); };
+
+    // Clipboard with a non-secure-context fallback (same pattern as
+    // pages/keys.js); failure is announced, never thrown into the console.
+    const copyBase = async () => {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(base);
+          notify('Base URL copied');
+          return;
+        }
+        throw new Error('no clipboard');
+      } catch (e) { /* denied or unavailable: try the legacy path */ }
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = base;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-1000px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (ok) { notify('Base URL copied'); return; }
+      } catch (e) { /* fall through to the error toast */ }
+      notify('Copy failed — select the base URL and copy it manually', false);
+      const code = $('cc-base');
+      if (code) {
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    };
+    $('cc-copy-base').addEventListener('click', copyBase);
+
     const card = ([name, vendor, support, desc, docs]) => `
-      <div class="section-card">
-        <div class="section-head">
-          <span class="plogo" style="background:rgba(229,172,130,.16);color:var(--color-accent-light)"><span class="material-symbols-outlined">terminal</span></span>
-          <div>
-            <h3>${esc(name)}</h3>
-            <div class="muted small">${esc(desc)}</div>
+      <article class="ui-card cc-card" data-search="${esc((name + ' ' + vendor + ' ' + support + ' ' + desc).toLowerCase())}">
+        <div class="ui-card-body cc-card-body">
+          <div class="cc-card-head">
+            <span class="plogo cc-icon"><span class="material-symbols-outlined" aria-hidden="true">terminal</span></span>
+            <div class="cc-card-title">
+              <h3>${esc(name)}</h3>
+              <div class="muted small">vendor: ${esc(vendor)}</div>
+            </div>
+            <span class="tag${support === 'full' ? '' : ' warn'}">base URL: ${esc(support)}</span>
           </div>
-          <span style="margin-left:auto;display:flex;gap:6px">
-            <span class="tag ${support === 'full' ? '' : 'warn'}">base URL: ${esc(support)}</span>
-            <a class="mini" href="${esc(docs)}" target="_blank" rel="noreferrer">docs ↗</a>
-          </span>
+          <p class="muted small cc-desc">${esc(desc)}</p>
+          <a class="ui-btn ghost cc-docs" href="${esc(docs)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(name)} docs (opens in new tab)">docs <span aria-hidden="true">↗</span></a>
         </div>
-        <div class="muted small">vendor: ${esc(vendor)}</div>
-      </div>`;
-    return `
-      <div class="section-card">
-        <div class="section-head">
-          <span class="plogo" style="background:rgba(56,211,159,.16);color:#38d39f"><span class="material-symbols-outlined">terminal</span></span>
-          <div>
-            <h3>Connect coding CLIs</h3>
-            <div class="muted small">Point any OpenAI- or Anthropic-compatible coding CLI at this gateway's base URL</div>
-          </div>
-        </div>
-        <div class="info-strip">Set the CLI's base URL to <code>${esc(base)}</code> and authenticate with a key from the API Manager tab. Exact env vars differ per tool — each card below links the vendor docs.</div>
-      </div>
-      ${tools.map(card).join('')}`;
+      </article>`;
+
+    const render = () => {
+      try {
+        box.innerHTML = `<div class="cc-grid">${tools.map(card).join('')}</div>` +
+          `<div id="cc-empty" hidden>${prim ? prim.stateEmpty('search_off', 'No coding tools match the filter.', '<button type="button" class="ui-btn ghost" id="cc-clear-filter">Clear filter</button>') : ''}</div>`;
+      } catch (e) {
+        summary.textContent = 'unavailable';
+        box.innerHTML = prim
+          ? prim.stateError('Coding tool catalog unavailable.', 'id="cc-retry"')
+          : '<div class="ui-error" role="alert">Coding tool catalog unavailable.</div>';
+        const retry = $('cc-retry');
+        if (retry) retry.addEventListener('click', render);
+        return;
+      }
+      const filter = $('cc-filter');
+      const applyFilter = () => {
+        const q = filter.value.toLowerCase().trim();
+        let visible = 0;
+        box.querySelectorAll('.cc-card').forEach((el) => {
+          const match = !q || el.dataset.search.includes(q);
+          el.hidden = !match;
+          if (match) visible += 1;
+        });
+        $('cc-empty').hidden = visible > 0;
+        summary.textContent = q
+          ? `${visible} of ${tools.length} tools match`
+          : `${tools.length} coding tools`;
+      };
+      filter.addEventListener('input', applyFilter);
+      const clear = $('cc-clear-filter');
+      if (clear) clear.addEventListener('click', () => { filter.value = ''; applyFilter(); filter.focus(); });
+      applyFilter();
+    };
+    render();
   },
 };
 

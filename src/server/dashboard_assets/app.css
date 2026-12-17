@@ -1170,3 +1170,26 @@ html[data-theme="light"] .st-page .ui-btn.danger, html[data-theme="light"] .st-p
 @media (max-width: 480px) {
   .sv-toolbar .ui-btn.primary { margin-left: 0; }
 }
+
+/* ── CLI Code page: static coding-tool catalog ── */
+.cc-intro { margin: 8px 0 12px; max-width: 72ch; }
+.cc-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 12px 0 16px; }
+.cc-search-wrap { flex: 1 1 220px; min-width: 0; }
+.cc-search-wrap input { width: 100%; min-width: 0; }
+.cc-base { background: var(--color-bg-alt); border: 1px solid var(--color-border); border-radius: var(--radius-control); padding: 6px 10px; font-size: 12.5px; overflow-wrap: anywhere; }
+.cc-toolbar .ui-btn.primary { margin-left: auto; }
+.cc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 12px; }
+.cc-card-body { display: flex; flex-direction: column; gap: 8px; height: 100%; box-sizing: border-box; }
+.cc-card-head { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.cc-icon { background: rgba(229, 172, 130, .16); color: var(--color-accent-light); }
+.cc-card-title { min-width: 0; flex: 1; }
+.cc-card-title h3 { margin: 0; font-size: 13.5px; font-weight: 650; overflow-wrap: anywhere; }
+.cc-desc { margin: 0; flex: 1; }
+.cc-docs { align-self: flex-start; text-decoration: none; min-height: 24px; }
+.cc-page button:focus-visible, .cc-page input:focus-visible, .cc-page a:focus-visible {
+  outline: 2px solid var(--color-primary); outline-offset: 2px;
+}
+@media (max-width: 480px) {
+  .cc-toolbar .ui-btn.primary { margin-left: 0; }
+  .cc-base { flex: 1 1 100%; }
+}
