@@ -5,7 +5,11 @@ Status: ready to dispatch. Lane 0 must land before lanes 1–6 start.
 ## Destination
 
 Every dashboard page is rebuilt in the fork's own stack — vanilla JS + CSS, embedded with
-`include_dir`, **no framework, no build step, no new runtime dependency** — carrying OmniRoute's
+`include_dir`, **no framework, no build step, no new runtime dependency** — with one
+owner-approved exception (Pedro, 2026-12-17): the home page (`pages/home.js`) keeps its
+Preact + htm implementation on `ui/kit.js`, vendored ESM builds resolved by the import map
+in `index.html`, still no build step. No other page may adopt a framework without a new
+owner decision. Carrying OmniRoute's
 *box composition and information hierarchy* in the fork's charcoal/copper palette. A page counts as
 done when it renders from the preview harness with realistic fixture data, at 1440×1000 and 390×844,
 with no console errors and no more than one toolbar row.
@@ -128,7 +132,8 @@ If a page needs a *new primitive* (not a page tweak), ask Lane 0 to add it to `u
 
 ## Non-goals
 
-No React/Vue/shadcn/Tailwind, no vendored CSS framework, no chart library, no API-layer rewrite,
+No React/Vue/shadcn/Tailwind, no vendored CSS framework, no chart library, no API-layer rewrite
+(Preact + htm on the home page only, per the owner exception above),
 no change to any Rust handler except where a page needs one field that already exists. Never touch
 the live instance on `:20128`.
 

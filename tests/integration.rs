@@ -3710,6 +3710,17 @@ async fn dashboard_shell_served() {
     let combos_js = r.text().await.unwrap();
     assert!(combos_js.contains("/v1/combos"), "combos page reads the combo store");
     assert!(combos_js.contains("/v1/models"), "combo editor searches the model catalogue");
+    // Preact home page (Pedro decision 2026-12-17: keep Preact, amend plan):
+    // index.html loads pages/home.js as a module importing ui/kit.js, which
+    // resolves preact/htm through the import map — every hop must be served,
+    // or production silently falls back to the legacy home renderer.
+    for asset in ["pages/home.js", "ui/kit.js", "vendor/preact.mjs", "vendor/hooks.mjs", "vendor/htm.mjs", "vendor/preact-htm.js"] {
+        let r = client.get(format!("{gw}/dashboard/{asset}")).send().await.unwrap();
+        assert!(r.status().is_success(), "{asset} served");
+    }
+    let r = client.get(format!("{gw}/dashboard/pages/home.js")).send().await.unwrap();
+    let home_js = r.text().await.unwrap();
+    assert!(home_js.contains("from '../ui/kit.js'"), "home page builds on the Preact kit");
     assert!(!js.contains("tBodies"), "tbody targets are written directly");
     // deterministic per-item icon accents (sidebarVisibility.ts port)
     assert!(js.contains("iconAccent"), "icon accent helper");
