@@ -158,6 +158,179 @@
     '<div class="ui-error" role="alert">' + escHtml(text || 'Something went wrong.') +
     ' <button type="button" class="ui-btn ghost" ' + (retryAttrs || '') + '>Retry</button></div>';
 
+  // ── design-system render helpers (window.ui) ───────────────────────────
+  // One dialect: pages render shared components through these instead of
+  // hand-rolling markup in per-page uiStyle() blocks. Every helper returns
+  // an HTML string with caller text escaped; only the documented options
+  // become attributes, so page code cannot inject arbitrary attrs through
+  // them. CSS lives in ui/ui.css (inventory in its header comment).
+  //   ui.btn(label, {kind, icon, id, cls, disabled, ariaLabel, title, attrs})
+  //   ui.badge(text, tone)            tone: ok|warn|err|accent|''
+  //   ui.kpi({label, value, sub, delta, deltaTone, icon, tone, spark, title})
+  //   ui.compactStat({label, value, icon})
+  //   ui.shareBar({label, value, pct, tone, inline})
+  //   ui.card({title, sub, actions, body, foot, cls, labelledBy})
+  //   ui.pageHead({title, sub, actions, crumbs})
+  //   ui.toolbar(innerHtml, {standalone, wrap, label})
+  //   ui.segmented([{value,label,pressed,disabled}], {label})
+  //   ui.search({id, label, placeholder, value})
+  //   ui.field({id, label, help, error, control})  control = input html
+  //   ui.switchField({id, label, checked, disabled, help})
+  //   ui.tableWrap(tableHtml, {label, dense, flush, stickyFirst})
+  //   ui.fmtCompact(n) / ui.fmtExact(n) / ui.fmtPct(x, digits)
+  const attr = (name, v) => (v == null || v === '' ? '' : ' ' + name + '="' + escHtml(v) + '"');
+  const iconHtml = (name) =>
+    name ? '<span class="material-symbols-outlined" aria-hidden="true">' + escHtml(name) + '</span>' : '';
+
+  function uiBtn(label, opts) {
+    const o = opts || {};
+    const kind = ['primary', 'ghost', 'danger'].includes(o.kind) ? ' ' + o.kind : '';
+    const cls = 'ui-btn' + kind + (o.sm ? ' sm' : '') + (o.cls ? ' ' + escHtml(o.cls) : '');
+    return '<button type="button" class="' + cls + '"' +
+      attr('id', o.id) + attr('aria-label', o.ariaLabel) + attr('title', o.title) +
+      (o.disabled ? ' disabled' : '') + (o.attrs || '') + '>' +
+      iconHtml(o.icon) + escHtml(label) + '</button>';
+  }
+
+  function uiBadge(text, tone, opts) {
+    const o = opts || {};
+    const t = ['ok', 'warn', 'err', 'accent'].includes(tone) ? ' ' + tone : '';
+    return '<span class="ui-badge' + t + '"' + attr('title', o.title) + '>' +
+      (o.dot ? '<span class="ui-dot" aria-hidden="true"></span>' : '') + escHtml(text) + '</span>';
+  }
+
+  function uiKpi(opts) {
+    const o = opts || {};
+    const tone = ['err', 'warn'].includes(o.tone) ? ' ' + o.tone : '';
+    const deltaTone = ['up', 'down', 'flat'].includes(o.deltaTone) ? o.deltaTone : 'flat';
+    return '<div class="ui-kpi">' +
+      '<div class="ui-kpi-label">' + iconHtml(o.icon) + escHtml(o.label || '') + '</div>' +
+      '<div class="ui-kpi-value' + tone + '"' + attr('title', o.title) + '>' + escHtml(o.value == null ? '—' : o.value) + '</div>' +
+      (o.sub ? '<div class="ui-kpi-sub">' + escHtml(o.sub) + '</div>' : '') +
+      (o.delta ? '<div class="ui-kpi-delta ' + deltaTone + '">' + escHtml(o.delta) + '</div>' : '') +
+      (o.spark ? '<div class="ui-kpi-spark" aria-hidden="true">' + o.spark + '</div>' : '') +
+      '</div>';
+  }
+
+  function uiCompactStat(opts) {
+    const o = opts || {};
+    return '<div class="ui-stat-item">' + iconHtml(o.icon) +
+      '<span class="ui-stat-label">' + escHtml(o.label || '') + '</span>' +
+      '<span class="ui-stat-value"' + attr('title', o.title) + '>' + escHtml(o.value == null ? '—' : o.value) + '</span></div>';
+  }
+
+  function uiShareBar(opts) {
+    const o = opts || {};
+    const pct = Math.max(0, Math.min(100, Number(o.pct) || 0));
+    const tone = ['warn', 'err', 'muted'].includes(o.tone) ? ' ' + o.tone : '';
+    const head = o.inline ? '' :
+      '<div class="ui-share-head"><span class="ui-share-label">' + escHtml(o.label || '') + '</span>' +
+      (o.value != null ? '<span class="ui-share-value">' + escHtml(o.value) + '</span>' : '') + '</div>';
+    return '<div class="ui-share' + (o.inline ? ' inline' : '') + '">' + head +
+      '<div class="ui-share-track" role="img" aria-label="' +
+      escHtml((o.label || 'share') + ' ' + pct.toFixed(1) + '%') + '">' +
+      '<div class="ui-share-fill' + tone + '" style="width:' + pct.toFixed(1) + '%"></div></div></div>';
+  }
+
+  function uiCard(opts) {
+    const o = opts || {};
+    const head = (o.title || o.actions)
+      ? '<div class="ui-card-head"><div><h2' + attr('id', o.labelledBy) + '>' + escHtml(o.title || '') + '</h2>' +
+        (o.sub ? '<div class="ui-card-sub">' + escHtml(o.sub) + '</div>' : '') + '</div>' +
+        (o.actions ? '<div class="ui-actions">' + o.actions + '</div>' : '') + '</div>'
+      : '';
+    return '<section class="ui-card' + (o.cls ? ' ' + escHtml(o.cls) : '') + '"' +
+      (o.labelledBy ? ' aria-labelledby="' + escHtml(o.labelledBy) + '"' : '') + '>' + head +
+      '<div class="ui-card-body' + (o.flush ? ' flush' : '') + '">' + (o.body || '') + '</div>' +
+      (o.foot ? '<div class="ui-card-foot">' + o.foot + '</div>' : '') + '</section>';
+  }
+
+  function uiPageHead(opts) {
+    const o = opts || {};
+    return '<div class="ui-phead"><div class="ui-phead-main">' +
+      (o.crumbs ? '<nav class="ui-crumbs" aria-label="Breadcrumb">' + o.crumbs + '</nav>' : '') +
+      '<h2>' + escHtml(o.title || '') + '</h2>' +
+      (o.sub ? '<div class="ui-phead-sub">' + escHtml(o.sub) + '</div>' : '') + '</div>' +
+      (o.actions ? '<div class="ui-phead-actions">' + o.actions + '</div>' : '') + '</div>';
+  }
+
+  function uiToolbar(inner, opts) {
+    const o = opts || {};
+    return '<div class="ui-toolbar' + (o.standalone ? ' standalone' : '') + (o.wrap ? ' wrap' : '') +
+      '" role="toolbar"' + attr('aria-label', o.label) + '>' + (inner || '') + '</div>';
+  }
+
+  function uiSegmented(items, opts) {
+    const o = opts || {};
+    const btns = (items || []).map((it) =>
+      '<button type="button" data-value="' + escHtml(it.value) + '" aria-pressed="' +
+      (it.pressed ? 'true' : 'false') + '"' + (it.disabled ? ' disabled' : '') + '>' +
+      escHtml(it.label) + '</button>').join('');
+    return '<div class="ui-seg" role="group"' + attr('aria-label', o.label) + '>' + btns + '</div>';
+  }
+
+  function uiSearch(opts) {
+    const o = opts || {};
+    return '<div class="ui-search">' + iconHtml('search') +
+      '<input type="search"' + attr('id', o.id) + attr('aria-label', o.label || 'Search') +
+      attr('placeholder', o.placeholder) + attr('value', o.value) + ' autocomplete="off"></div>';
+  }
+
+  function uiField(opts) {
+    const o = opts || {};
+    const helpId = o.help && o.id ? o.id + '-help' : null;
+    const errId = o.error && o.id ? o.id + '-error' : null;
+    return '<div class="ui-field">' +
+      (o.label ? '<label' + attr('for', o.id) + '>' + escHtml(o.label) + '</label>' : '') +
+      (o.control || '') +
+      (o.help ? '<span class="ui-help"' + attr('id', helpId) + '>' + escHtml(o.help) + '</span>' : '') +
+      (o.error ? '<span class="ui-field-error" role="alert"' + attr('id', errId) + '>' + escHtml(o.error) + '</span>' : '') +
+      '</div>';
+  }
+
+  function uiSwitchField(opts) {
+    const o = opts || {};
+    return '<label class="ui-switch"><input type="checkbox"' + attr('id', o.id) +
+      (o.checked ? ' checked' : '') + (o.disabled ? ' disabled' : '') + '> ' +
+      escHtml(o.label || '') + '</label>' +
+      (o.help ? '<span class="ui-help">' + escHtml(o.help) + '</span>' : '');
+  }
+
+  function uiTableWrap(tableHtml, opts) {
+    const o = opts || {};
+    return '<div class="ui-table-wrap' + (o.flush ? ' flush' : '') + (o.stickyFirst ? ' sticky-first' : '') +
+      '" tabindex="0" role="region" aria-label="' + escHtml(o.label || 'Table, scrollable') + '">' +
+      (tableHtml || '') + '</div>';
+  }
+
+  // Compact for scanning, exact on demand (title/exact mode) — never a
+  // rounded number with no way to see the real one.
+  function fmtCompact(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '—';
+    const abs = Math.abs(v);
+    if (abs >= 1e9) return (v / 1e9).toFixed(abs >= 1e10 ? 1 : 2).replace(/\.?0+$/, '') + 'B';
+    if (abs >= 1e6) return (v / 1e6).toFixed(abs >= 1e7 ? 1 : 2).replace(/\.?0+$/, '') + 'M';
+    if (abs >= 1e3) return (v / 1e3).toFixed(abs >= 1e4 ? 1 : 2).replace(/\.?0+$/, '') + 'k';
+    return String(Math.round(v));
+  }
+  const fmtExact = (n) => {
+    const v = Number(n);
+    return Number.isFinite(v) ? v.toLocaleString('en-US') : '—';
+  };
+  const fmtPct = (x, digits) => {
+    const v = Number(x);
+    return Number.isFinite(v) ? v.toFixed(digits == null ? 1 : digits) + '%' : '—';
+  };
+
+  window.ui = {
+    btn: uiBtn, badge: uiBadge, kpi: uiKpi, compactStat: uiCompactStat,
+    shareBar: uiShareBar, card: uiCard, pageHead: uiPageHead,
+    toolbar: uiToolbar, segmented: uiSegmented, search: uiSearch,
+    field: uiField, switchField: uiSwitchField, tableWrap: uiTableWrap,
+    fmtCompact, fmtExact, fmtPct, esc: escHtml, icon: iconHtml,
+  };
+
   window.uiPrimitives = {
     openDrawer: (opts) => openDialog({ ...(opts || {}), kind: 'drawer' }),
     openModal: (opts) => openDialog({ ...(opts || {}), kind: 'modal' }),
