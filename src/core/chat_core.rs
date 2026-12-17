@@ -4836,6 +4836,40 @@ impl UpstreamSource {
         }
     }
 
+    /// The upstream's own terminal marker for its wire format: `[DONE]`
+    /// (OpenAI), `message_stop` (Claude), `response.completed` and kin
+    /// (Responses). After it the reply is complete however long the
+    /// transport then hangs, so the pump/fold ends instead of waiting out
+    /// the idle timeout and reporting a spurious failure. Gemini has no
+    /// distinct marker — its final chunk is followed by close — so it
+    /// keeps EOF semantics.
+    fn is_terminal(&self, ev: &SseEvent) -> bool {
+        if ev.data.trim() == DONE_MARKER {
+            return true;
+        }
+        if !matches!(self, UpstreamSource::Claude(_) | UpstreamSource::Responses(_)) {
+            return false;
+        }
+        let kind = ev
+            .event
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                serde_json::from_str::<Value>(&ev.data)
+                    .ok()
+                    .and_then(|data| data.get("type").and_then(Value::as_str).map(str::to_string))
+            });
+        match self {
+            UpstreamSource::Claude(_) => kind.as_deref() == Some("message_stop"),
+            UpstreamSource::Responses(_) => matches!(
+                kind.as_deref(),
+                Some("response.completed" | "response.incomplete" | "response.failed")
+            ),
+            _ => false,
+        }
+    }
+
     fn translate(&mut self, ev: &SseEvent, model: &str) -> Vec<Value> {
         match self {
             UpstreamSource::Openai => {
@@ -4977,6 +5011,11 @@ fn stream_response_pump(
         // used to leave this at 200, so a stream that died halfway was logged
         // as a success and the combo-health page counted it as one.
         let mut upstream_status: u16 = 200;
+        // Readiness/idle expiry is a failure, not EOF: it must surface as
+        // a 504 error frame, never as the clean finish tail below. EOF
+        // without `[DONE]` keeps the old completion semantics (several
+        // providers simply close), and `[DONE]` ends the pump at once.
+        let mut timed_out = false;
 
         // The gap timer is created ONCE, outside the loop. Creating it inside
         // the iteration — as this did — restarted the window every time the
@@ -4995,6 +5034,8 @@ fn stream_response_pump(
             // Wait for upstream bytes. First byte honors the readiness
             // timeout; afterwards each gap honors the stream-idle timeout;
             // the heartbeat fires a keepalive comment when no bytes arrive.
+            // `None` is EOF; the gap arm sets `timed_out` before yielding
+            // `None` so expiry cannot masquerade as a clean close.
             let next: Option<Result<Bytes, io::Error>> = tokio::select! {
                 r = byte_stream.next() => match r {
                     None => None,
@@ -5013,15 +5054,20 @@ fn stream_response_pump(
                     // running underneath it.
                     continue;
                 }
-                _ = &mut gap_deadline => None,
+                _ = &mut gap_deadline => {
+                    timed_out = true;
+                    None
+                }
             };
             match next {
                 None => break,
                 Some(Ok(buf)) => {
-                    'events: for ev in parser.feed(&buf) {
-                        if ev.data.trim() == DONE_MARKER {
-                            break 'events;
-                        }
+                    for ev in parser.feed(&buf) {
+                        // The terminal marker (`[DONE]`, `message_stop`,
+                        // `response.completed`) is translated first, then
+                        // the pump finishes now instead of waiting out a
+                        // full idle window for a close that may never come.
+                        let terminal = up.is_terminal(&ev);
                         for chunk in up.translate(&ev, &model) {
                             let u = crate::state::usage_from_value(&chunk);
                             if !u.is_zero() {
@@ -5063,6 +5109,9 @@ fn stream_response_pump(
                                 }
                             }
                         }
+                        if terminal {
+                            break 'pump;
+                        }
                     }
                     got_first = true;
                     // Progress restarts the idle window, and the first byte
@@ -5078,6 +5127,71 @@ fn stream_response_pump(
                     break;
                 }
             }
+        }
+
+        // Readiness/idle expiry: the client already has 200 headers, so the
+        // honest signal is an SSE error frame and an aborted stream — no
+        // finish frames, no `[DONE]` — logged as the 504 it is. Sending the
+        // clean tail here is what turned a hung upstream into a successful
+        // truncated turn.
+        if timed_out {
+            let (code, message) = if got_first {
+                ("stream_idle_timeout", "upstream stream idle timeout")
+            } else {
+                ("stream_readiness_timeout", "upstream stream readiness timeout")
+            };
+            tracing::warn!(
+                model = %request_model, provider = %provider, stream = true,
+                saw_output, code, "upstream stream timed out; failing the turn"
+            );
+            upstream_status = 504;
+            let _ = tx
+                .send(Ok(frame_data(
+                    &json!({
+                        "error": {
+                            "message": message,
+                            "type": "upstream_error",
+                            "code": code
+                        }
+                    })
+                    .to_string(),
+                )))
+                .await;
+            if usage.prompt == 0 && usage.completion == 0 && saw_output {
+                usage.prompt = prompt_estimate;
+                usage.completion =
+                    crate::compression::estimate::estimate_tokens(&reply_text).max(0) as u64;
+            }
+            if let Some(permit) = &quota_permit {
+                permit.release(usage.prompt, usage.completion);
+            }
+            state_for_log.log_request(crate::state::RequestLogEntry {
+                ts_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0),
+                model: request_model,
+                combo,
+                combo_known: true,
+                routed_model: Some(format!("{provider}/{model}")),
+                provider: Some(provider),
+                account: account_label,
+                requester,
+                endpoint,
+                reasoning_effort,
+                client_ip,
+                status: upstream_status,
+                latency_ms: started.elapsed().as_millis() as u64,
+                tokens_saved,
+                compressed,
+                prompt_tokens: usage.prompt,
+                completion_tokens: usage.completion,
+                cache_read_tokens: usage.cache_read,
+                cache_write_tokens: usage.cache_write,
+                reasoning_tokens: usage.reasoning,
+                stream: true,
+            });
+            return;
         }
 
         // A stream that never produced output is a failed turn, not a
@@ -5239,19 +5353,38 @@ async fn accumulate_stream_json(
     let mut up = UpstreamSource::new(upstream_format, model.clone());
     let mut acc = CompletionAccumulator::default();
     let idle = Duration::from_millis(state.config.stream_idle_timeout_ms);
+    let readiness = Duration::from_millis(state.config.readiness_timeout_ms);
+    let mut got_first = false;
 
-    loop {
-        match tokio::time::timeout(idle, byte_stream.next()).await {
-            Err(_) => return Err(ApiError::new(504, "stream idle timeout")),
+    // Nothing is downstream yet on this path, so expiry is a plain 504 the
+    // combo can fall back from — first byte on the readiness budget, later
+    // gaps on the idle budget, exactly like the streaming pump. `[DONE]`
+    // ends the fold at once; waiting for EOF after it only adds a full
+    // idle timeout (then a spurious 504) to a completed reply.
+    'fold: loop {
+        let budget = if got_first { idle } else { readiness };
+        match tokio::time::timeout(budget, byte_stream.next()).await {
+            Err(_) => {
+                return Err(ApiError::new(
+                    504,
+                    if got_first {
+                        "stream idle timeout"
+                    } else {
+                        "stream readiness timeout"
+                    },
+                ))
+            }
             Ok(None) => break,
             Ok(Some(Err(e))) => return Err(ApiError::new(502, format!("stream read error: {e}"))),
             Ok(Some(Ok(buf))) => {
+                got_first = true;
                 for ev in parser.feed(&buf) {
-                    if ev.data.trim() == DONE_MARKER {
-                        break;
-                    }
+                    let terminal = up.is_terminal(&ev);
                     for chunk in up.translate(&ev, &model) {
                         acc.fold(&chunk);
+                    }
+                    if terminal {
+                        break 'fold;
                     }
                 }
             }
@@ -7795,6 +7928,53 @@ mod quota_dispatch_tests {
             .unwrap()
     }
 
+    const CONTENT_FRAME: &str = "data: {\"id\":\"chatcmpl-q\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n";
+
+    fn sse_response(frames: impl futures::Stream<Item = Result<Bytes, io::Error>> + Send + 'static)
+        -> axum::response::Response
+    {
+        axum::http::Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(frames))
+            .unwrap()
+    }
+
+    /// One content chunk, then silence: the idle timeout must fail the turn.
+    async fn lane_hang_after_output() -> axum::response::Response {
+        sse_response(stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((Ok::<_, io::Error>(Bytes::from(CONTENT_FRAME)), 1)),
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    None
+                }
+            }
+        }))
+    }
+
+    /// Headers, then silence: the readiness timeout must fail the turn.
+    async fn lane_hang_no_output() -> axum::response::Response {
+        sse_response(stream::unfold(0u8, |_step| async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            None::<(Result<Bytes, io::Error>, u8)>
+        }))
+    }
+
+    /// Content, `[DONE]`, then silence: completion must not wait for EOF.
+    async fn lane_done_then_hang() -> axum::response::Response {
+        sse_response(stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((Ok::<_, io::Error>(Bytes::from(CONTENT_FRAME)), 1)),
+                1 => Some((Ok(Bytes::from("data: [DONE]\n\n")), 2)),
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    None
+                }
+            }
+        }))
+    }
+
     async fn lane_fail(axum::extract::State(lanes): axum::extract::State<Arc<Lanes>>) -> axum::response::Response {
         lanes.fail.fetch_add(1, Ordering::SeqCst);
         (
@@ -7813,6 +7993,9 @@ mod quota_dispatch_tests {
             .route("/b/v1/chat/completions", axum::routing::post(lane_b))
             .route("/fail/v1/chat/completions", axum::routing::post(lane_fail))
             .route("/stream/v1/chat/completions", axum::routing::post(lane_stream))
+            .route("/hang-after/v1/chat/completions", axum::routing::post(lane_hang_after_output))
+            .route("/hang-none/v1/chat/completions", axum::routing::post(lane_hang_no_output))
+            .route("/done-hang/v1/chat/completions", axum::routing::post(lane_done_then_hang))
             .with_state(lanes.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -8312,6 +8495,148 @@ mod quota_dispatch_tests {
             "the stream's final usage is charged to the token budget"
         );
         assert_eq!(lanes.a.load(Ordering::SeqCst), 1);
+    }
+
+    /// State whose only account points at `lane`, with the stream timers
+    /// the test names. Mirrors are parked so the terminal verdict is the
+    /// lane's own.
+    async fn stream_state(
+        dir: &std::path::Path,
+        base: &str,
+        lane: &str,
+        idle_ms: u64,
+        readiness_ms: u64,
+    ) -> Arc<AppState> {
+        let mut cfg = quota_cfg(dir, base, vec![], false);
+        cfg.stream_idle_timeout_ms = idle_ms;
+        cfg.readiness_timeout_ms = readiness_ms;
+        cfg.heartbeat_ms = 60_000;
+        let state = state_for(cfg).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", base, lane)]);
+        park_free_lane_mirrors(&state);
+        state
+    }
+
+    async fn body_within(resp: axum::response::Response) -> String {
+        tokio::time::timeout(Duration::from_secs(5), body_text(resp))
+            .await
+            .expect("the stream must end promptly, not wait out a hang")
+    }
+
+    #[test]
+    fn terminal_markers_are_recognised_per_upstream_format() {
+        let ev = |event: Option<&str>, data: &str| SseEvent {
+            event: event.map(str::to_string),
+            data: data.to_string(),
+        };
+        let openai = UpstreamSource::new(ProvFormat::OpenAI, "m".into());
+        assert!(openai.is_terminal(&ev(None, "[DONE]")));
+        assert!(!openai.is_terminal(&ev(None, "{\"choices\":[]}")));
+        let claude = UpstreamSource::new(ProvFormat::Claude, "m".into());
+        assert!(claude.is_terminal(&ev(Some("message_stop"), "{\"type\":\"message_stop\"}")));
+        assert!(!claude.is_terminal(&ev(Some("ping"), "{\"type\":\"ping\"}")));
+        let responses = UpstreamSource::new(ProvFormat::OpenAIResponses, "m".into());
+        assert!(responses.is_terminal(&ev(None, "{\"type\":\"response.completed\"}")));
+        assert!(!responses.is_terminal(&ev(None, "{\"type\":\"response.created\"}")));
+    }
+
+    /// Idle expiry after real output is a failed turn: an SSE error frame
+    /// and no clean `[DONE]` finish, however good the prefix was.
+    #[tokio::test]
+    async fn stream_idle_timeout_after_output_is_an_error_not_a_clean_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _lanes) = spawn_lanes().await;
+        let state = stream_state(dir.path(), &base, "hang-after", 100, 30_000).await;
+        let mut request = req(&format!("{ALPHA}/m1"));
+        request.stream = true;
+        let resp = handle_chat(state, request).await;
+        assert_eq!(resp.status(), 200, "SSE headers precede the verdict");
+        let body = body_within(resp).await;
+        assert!(body.contains("ok"), "the delivered prefix stays: {body}");
+        assert!(
+            body.contains("stream_idle_timeout"),
+            "idle expiry surfaces as an error frame: {body}"
+        );
+        assert!(
+            !body.contains("[DONE]"),
+            "a timed-out stream must not close cleanly: {body}"
+        );
+    }
+
+    /// Readiness expiry before any byte is likewise an error frame, not an
+    /// empty-but-complete 200.
+    #[tokio::test]
+    async fn stream_readiness_timeout_is_an_error_not_an_empty_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _lanes) = spawn_lanes().await;
+        let state = stream_state(dir.path(), &base, "hang-none", 30_000, 100).await;
+        let mut request = req(&format!("{ALPHA}/m1"));
+        request.stream = true;
+        let resp = handle_chat(state, request).await;
+        let body = body_within(resp).await;
+        assert!(
+            body.contains("stream_readiness_timeout"),
+            "readiness expiry surfaces as an error frame: {body}"
+        );
+        assert!(!body.contains("[DONE]"), "no clean close on timeout: {body}");
+    }
+
+    /// `[DONE]` is terminal: an upstream that then hangs must not add a
+    /// full idle timeout to a completed streamed reply.
+    #[tokio::test]
+    async fn done_then_hang_finishes_promptly_when_streaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _lanes) = spawn_lanes().await;
+        let state = stream_state(dir.path(), &base, "done-hang", 30_000, 30_000).await;
+        let mut request = req(&format!("{ALPHA}/m1"));
+        request.stream = true;
+        let resp = handle_chat(state, request).await;
+        assert_eq!(resp.status(), 200);
+        let body = body_within(resp).await;
+        assert!(body.contains("ok"), "content arrives: {body}");
+        assert!(body.contains("[DONE]"), "the finish is forwarded: {body}");
+        assert!(!body.contains("timeout"), "no spurious timeout: {body}");
+    }
+
+    /// The folded (non-streaming client) path: `[DONE]`-then-hang returns
+    /// the completed JSON promptly instead of a spurious idle 504.
+    #[tokio::test]
+    async fn done_then_hang_finishes_promptly_when_folded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _lanes) = spawn_lanes().await;
+        let state = stream_state(dir.path(), &base, "done-hang", 30_000, 30_000).await;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_chat(state, req(&format!("{ALPHA}/m1"))),
+        )
+        .await
+        .expect("the fold must end at [DONE], not wait out the hang");
+        assert_eq!(resp.status(), 200);
+        let body = body_text(resp).await;
+        assert!(body.contains("ok"), "folded content arrives: {body}");
+    }
+
+    /// The folded path has nothing downstream yet, so idle expiry is a
+    /// plain 504 the terminal error passes through.
+    #[tokio::test]
+    async fn folded_stream_idle_timeout_is_a_504() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _lanes) = spawn_lanes().await;
+        let state = stream_state(dir.path(), &base, "hang-after", 100, 30_000).await;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_chat(state, req(&format!("{ALPHA}/m1"))),
+        )
+        .await
+        .expect("idle expiry must end the fold");
+        assert_eq!(resp.status(), 504, "idle expiry is a gateway timeout");
+        let body = body_text(resp).await;
+        assert!(body.contains("stream idle timeout"), "{body}");
+        assert!(body.contains("attempts: 1"), "{body}");
     }
 }
 
