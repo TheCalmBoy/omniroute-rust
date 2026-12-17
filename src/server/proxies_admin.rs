@@ -345,6 +345,12 @@ pub struct ProxyStore {
     inner: RwLock<StoreFile>,
     path: std::path::PathBuf,
     clients: RwLock<HashMap<String, reqwest::Client>>,
+    /// Set when the on-disk document could not be loaded. Surfaced on
+    /// `GET /v1/proxies` so a lost registry/chain is never silent.
+    load_error: Option<String>,
+    /// True when an unreadable original could not be quarantined: every
+    /// mutation is refused rather than overwriting it.
+    write_blocked: bool,
 }
 
 impl std::fmt::Debug for ProxyStore {
@@ -359,23 +365,134 @@ impl std::fmt::Debug for ProxyStore {
     }
 }
 
+fn parse_store_file(text: &str) -> Result<StoreFile, String> {
+    // A bare `[]` deserialises into the struct as all-defaults; the document
+    // is an object, and anything else is corruption, not an empty registry.
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if !value.is_object() {
+        return Err("proxy store document is not an object".to_string());
+    }
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+/// Move a corrupt store aside byte-for-byte, never clobbering an earlier
+/// quarantine. The file holds proxy credentials, so the quarantined copy is
+/// tightened to 0600 on unix.
+fn quarantine_corrupt(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let stamp = now_ms();
+    for attempt in 0..100 {
+        let suffix = if attempt == 0 {
+            format!("corrupt-{stamp}")
+        } else {
+            format!("corrupt-{stamp}-{attempt}")
+        };
+        let target = path.with_extension(format!("json.{suffix}"));
+        if target.exists() {
+            continue;
+        }
+        std::fs::rename(path, &target)
+            .map_err(|e| format!("could not move {} aside: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &target,
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
+        return Ok(target);
+    }
+    Err("no free quarantine file name".to_string())
+}
+
 impl ProxyStore {
     pub fn new(data_dir: &std::path::Path) -> Self {
         let path = data_dir.join(PROXY_STORE_FILE);
-        let file = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| match serde_json::from_str::<StoreFile>(&text) {
-                Ok(file) => Some(file),
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "ignoring unreadable proxy store");
-                    None
-                }
-            })
-            .unwrap_or_default();
+        // Missing is a legitimate first run. Anything else unreadable —
+        // corrupt, empty, wrong shape, permission error — must never be
+        // silently treated as empty and then overwritten by the first
+        // mutation: that destroys recoverable proxy credentials,
+        // assignments, and the upstream chain. Corrupt documents are
+        // quarantined byte-for-byte; if quarantine is impossible, writes
+        // are blocked until an operator repairs the file.
+        let (file, load_error, write_blocked) = match std::fs::read_to_string(&path) {
+            Ok(text) => match parse_store_file(&text) {
+                Ok(file) => (file, None, false),
+                Err(error) => match quarantine_corrupt(&path) {
+                    Ok(quarantined) => {
+                        tracing::error!(
+                            path = %path.display(),
+                            quarantined = %quarantined.display(),
+                            %error,
+                            "proxy store is corrupt; quarantined and starting empty"
+                        );
+                        (
+                            StoreFile::default(),
+                            Some(format!(
+                                "proxies.json was corrupt ({error}); original quarantined to {}",
+                                quarantined.display()
+                            )),
+                            false,
+                        )
+                    }
+                    Err(quarantine_error) => {
+                        tracing::error!(
+                            path = %path.display(),
+                            %error,
+                            %quarantine_error,
+                            "proxy store is corrupt and could not be quarantined; writes blocked"
+                        );
+                        (
+                            StoreFile::default(),
+                            Some(format!(
+                                "proxies.json is corrupt ({error}) and could not be quarantined ({quarantine_error}); proxy writes are blocked until it is repaired"
+                            )),
+                            true,
+                        )
+                    }
+                },
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (StoreFile::default(), None, false)
+            }
+            Err(error) => {
+                tracing::error!(
+                    path = %path.display(),
+                    %error,
+                    "proxy store could not be read; writes blocked"
+                );
+                (
+                    StoreFile::default(),
+                    Some(format!(
+                        "proxies.json could not be read ({error}); proxy writes are blocked until it is repaired"
+                    )),
+                    true,
+                )
+            }
+        };
         Self {
             inner: RwLock::new(file),
             path,
             clients: RwLock::new(HashMap::new()),
+            load_error,
+            write_blocked,
+        }
+    }
+
+    /// Why the on-disk document did not load, if it did not.
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    fn ensure_writable(&self) -> Result<(), String> {
+        if self.write_blocked {
+            Err(self
+                .load_error
+                .clone()
+                .unwrap_or_else(|| "proxy store is not writable".to_string()))
+        } else {
+            Ok(())
         }
     }
 
@@ -386,6 +503,10 @@ impl ProxyStore {
     /// Atomic, 0600 write. Credentials live in this file, so a rename is the
     /// only acceptable update path: a half-written store would lose them.
     fn persist(&self, file: &StoreFile) {
+        if self.write_blocked {
+            tracing::error!(path = %self.path.display(), "refusing to overwrite unreadable proxy store");
+            return;
+        }
         let payload = serde_json::to_string_pretty(file).unwrap_or_default();
         crate::server::providers_admin::write_private_json(&self.path, &payload);
         self.clients
@@ -417,6 +538,7 @@ impl ProxyStore {
     /// URL validated) before it is stored; a rejected record leaves the store
     /// untouched.
     pub fn upsert(&self, mut proxy: Proxy) -> Result<Proxy, String> {
+        self.ensure_writable()?;
         proxy.normalize()?;
         let mut file = self.snapshot();
         file.upsert(proxy.clone());
@@ -455,6 +577,9 @@ impl ProxyStore {
     /// Returns the providers that were unassigned and whether the global chain
     /// was disabled.
     pub fn remove(&self, id: &str) -> (bool, Vec<String>, bool) {
+        if self.ensure_writable().is_err() {
+            return (false, Vec::new(), false);
+        }
         let mut file = self.snapshot();
         let before = file.proxies.len();
         file.proxies.retain(|p| p.id != id);
@@ -492,6 +617,7 @@ impl ProxyStore {
     /// Assign (or, with `None`, clear) a provider's proxy. The proxy must exist,
     /// so an assignment can never be born dangling.
     pub fn set_provider_proxy(&self, provider: &str, proxy_id: Option<&str>) -> Result<(), String> {
+        self.ensure_writable()?;
         let provider = provider.trim();
         if provider.is_empty() {
             return Err("provider is required".to_string());
@@ -522,6 +648,7 @@ impl ProxyStore {
     /// id that does not exist, is refused: an enabled chain that resolves to
     /// nothing would fail every request closed with a confusing message.
     pub fn set_upstream(&self, chain: UpstreamChain) -> Result<UpstreamChain, String> {
+        self.ensure_writable()?;
         let mut file = self.snapshot();
         if chain.enabled {
             let id = chain
@@ -550,6 +677,9 @@ impl ProxyStore {
 
     /// Record a probe outcome on the stored row.
     pub fn record_probe(&self, id: &str, outcome: Result<u64, String>) -> Option<Proxy> {
+        if self.ensure_writable().is_err() {
+            return None;
+        }
         let mut file = self.snapshot();
         let position = file.proxies.iter().position(|p| p.id == id)?;
         let now_ms = now_ms();
@@ -794,6 +924,7 @@ pub async fn proxies_list(
         axum::http::StatusCode::OK,
         Json(serde_json::json!({
             "proxies": store.list_masked(),
+            "load_error": store.load_error(),
             "provider_assignments": store.provider_assignments(),
             "upstream": upstream_json(store),
         })),
@@ -1217,6 +1348,57 @@ mod store_tests {
         // The stored error must not carry the proxy credential.
         let error = row.last_error.unwrap();
         assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn a_corrupt_store_is_quarantined_not_overwritten() {
+        for corrupt in ["{not json canary-corrupt", "", "[]", "{\"proxies\":{}}"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(PROXY_STORE_FILE), corrupt).unwrap();
+            let store = ProxyStore::new(dir.path());
+            assert!(store.load_error().is_some(), "corrupt {corrupt:?} must surface");
+            assert!(store.all_unmasked().is_empty());
+            store
+                .upsert(record("proxy-new", ProxyKind::Http, "http://127.0.0.1:3128"))
+                .unwrap();
+            let quarantined: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+                .collect();
+            assert_eq!(quarantined.len(), 1, "original must be quarantined");
+            assert_eq!(
+                std::fs::read_to_string(quarantined[0].path()).unwrap(),
+                corrupt,
+                "quarantine must preserve the original bytes"
+            );
+            assert_eq!(ProxyStore::new(dir.path()).all_unmasked().len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_store_blocks_writes_instead_of_being_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the file belongs: present but unreadable, and
+        // not something quarantine may move aside.
+        std::fs::create_dir(dir.path().join(PROXY_STORE_FILE)).unwrap();
+        let store = ProxyStore::new(dir.path());
+        assert!(store.load_error().is_some());
+        assert!(store
+            .upsert(record("proxy-new", ProxyKind::Http, "http://127.0.0.1:3128"))
+            .is_err());
+        assert!(store.set_provider_proxy("openai", None).is_err());
+        assert!(store.set_upstream(UpstreamChain::default()).is_err());
+        assert!(dir.path().join(PROXY_STORE_FILE).is_dir(), "original untouched");
+    }
+
+    #[test]
+    fn a_missing_store_is_a_clean_first_run() {
+        let (_dir, store) = temp_store();
+        assert!(store.load_error().is_none());
+        store
+            .upsert(record("proxy-a", ProxyKind::Http, "http://127.0.0.1:3128"))
+            .unwrap();
     }
 }
 
