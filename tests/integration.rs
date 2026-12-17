@@ -2747,7 +2747,7 @@ async fn restricted_key_scopes_models_list_and_every_inference_endpoint() {
         Some("restricted"),
         vec!["openai-compatible-beta/mock-model".into()],
         vec![],
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state).await;
 
@@ -2813,7 +2813,7 @@ async fn restricted_key_combo_prefix_cannot_escalate_into_a_combo_grant() {
         Some("restricted"),
         vec!["openai-compatible-beta/mock-model".into()],
         vec![],
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state).await;
 
@@ -2839,7 +2839,7 @@ async fn scoping_patch_is_atomic_and_cannot_escalate_the_role() {
         Some("restricted"),
         vec!["openai-compatible-beta/mock-model".into()],
         vec![],
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state.clone()).await;
     let client = reqwest::Client::new();
@@ -2923,6 +2923,111 @@ async fn scoping_patch_is_atomic_and_cannot_escalate_the_role() {
     assert_eq!(r.status(), 403, "count_tokens honours the allow list");
 }
 
+/// Expiry is enforced, not just displayed: an expired key gets 401 on
+/// inference and on management (even as admin), POST honours expiresAtMs,
+/// a bare {expiresAtMs}/{name} PATCH actually applies, and a malformed
+/// expiresAtMs is a 400 rather than a silent clear.
+#[tokio::test]
+async fn expired_api_keys_are_refused_everywhere() {
+    let (mock_base, _seen) = spawn_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str()); }
+    unsafe { std::env::remove_var("OMNIROUTE_ADMIN_PASSWORD"); }
+    let state = Arc::new(AppState::build(test_config_for(dir.path(), &mock_base)));
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    let login = client
+        .post(format!("{gw}/v1/auth/login"))
+        .json(&json!({"password": "CHANGEME"}))
+        .send().await.unwrap()
+        .json::<Value>().await.unwrap();
+    let token = login["token"].as_str().unwrap().to_string();
+    let past_ms = 1_000u64; // 1970: expired under any clock
+
+    // POST honours expiresAtMs, and the born-expired key cannot infer.
+    let r = client
+        .post(format!("{gw}/v1/api-keys"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"name": "stillborn", "expiresAtMs": past_ms}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let born = r.json::<Value>().await.unwrap();
+    assert_eq!(born["api_key"]["expiresAtMs"], json!(past_ms));
+    assert_eq!(born["api_key"]["status"], "expired");
+    let born_key = born["api_key"]["key"].as_str().unwrap().to_string();
+    let born_id = born["api_key"]["id"].as_str().unwrap().to_string();
+    let status = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&born_key)
+        .json(&json!({"model": "openai-compatible-beta/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap().status();
+    assert_eq!(status, 401, "an expired key must not infer");
+    // Nor does its expiry reopen the gateway to keyless callers.
+    let status = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .json(&json!({"model": "openai-compatible-beta/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap().status();
+    assert_eq!(status, 401, "expiry must not reopen open access");
+
+    // An expired admin key loses management too.
+    let admin = state.api_keys.create(
+        "old-admin", "admin", None, Vec::new(), Vec::new(),
+        false, false, false, None, None, false, Some(past_ms as u128),
+    );
+    let status = client
+        .get(format!("{gw}/v1/api-keys"))
+        .bearer_auth(&admin.key)
+        .send().await.unwrap().status();
+    assert_eq!(status, 401, "an expired admin key must not manage");
+
+    // A bare {name, expiresAtMs} PATCH applies (it used to 200 as a no-op),
+    // and clearing the expiry revives the key.
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{born_id}"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"name": "revived", "expiresAtMs": null}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let row = state.api_keys.by_key(&born_key).unwrap();
+    assert_eq!(row.name, "revived");
+    assert_eq!(row.expires_at_ms, None);
+    let status = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&born_key)
+        .json(&json!({"model": "openai-compatible-beta/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap().status();
+    assert_eq!(status, 200, "clearing the expiry revives the key");
+
+    // A malformed expiresAtMs is refused, on PATCH and on POST, and the
+    // stored expiry survives the refused PATCH untouched.
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{born_id}"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"expiresAtMs": past_ms}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{born_id}"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"expiresAtMs": "never"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 400, "a string expiry must not silently clear");
+    assert_eq!(
+        state.api_keys.by_key(&born_key).unwrap().expires_at_ms,
+        Some(past_ms as u128),
+        "the refused PATCH left the expiry in place"
+    );
+    let r = client
+        .post(format!("{gw}/v1/api-keys"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"name": "bad", "expiresAtMs": -5}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 400, "a negative expiry is refused on create");
+}
+
 /// A restricted key's picker and its request path must agree: everything
 /// `/v1/models` lists is callable, and everything it hides is refused. Run
 /// against a deterministic provider so the property is about the allow list
@@ -2945,7 +3050,7 @@ async fn api_key_reveal_returns_the_full_secret_to_management_only() {
         None,
         Vec::new(),
         Vec::new(),
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state).await;
     let client = reqwest::Client::new();
@@ -3016,7 +3121,7 @@ async fn model_catalog_choices_lists_the_whole_catalogue_for_the_editor() {
         Some("restricted"),
         vec!["openai-compatible-beta/mock-model".into()],
         vec![],
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state).await;
     let client = reqwest::Client::new();
@@ -3092,7 +3197,7 @@ async fn restricted_key_picker_and_request_path_agree() {
         Some("restricted"),
         vec![allowed.clone()],
         vec![],
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state).await;
     let client = reqwest::Client::new();
@@ -3153,6 +3258,7 @@ async fn request_log_names_the_api_key_requester() {
         None,
         None,
         false,
+        None,
     );
     let app = omniroute_rust::server::build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

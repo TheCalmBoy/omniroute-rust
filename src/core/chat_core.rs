@@ -660,7 +660,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         .as_deref()
         .and_then(|key| state.api_keys.by_key(key))
         .filter(|entry| {
-            entry.enabled && entry.model_access_mode == "restricted" && entry.role != "admin"
+            entry.is_active_at(crate::server::security::now_ms())
+                && entry.model_access_mode == "restricted"
+                && entry.role != "admin"
         })
     {
         let (target, is_combo) = scope_target(&state, &req.model_str);

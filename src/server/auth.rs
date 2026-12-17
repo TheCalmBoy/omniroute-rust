@@ -33,7 +33,7 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
 pub fn inference_requester(state: &Arc<AppState>, headers: &HeaderMap) -> Option<String> {
     let key = bearer(headers)?;
     if let Some(entry) = state.api_keys.by_key(&key) {
-        if entry.enabled {
+        if entry.is_active_at(crate::server::security::now_ms()) {
             let name = entry.name.trim();
             return Some(if name.is_empty() { entry.id } else { name.to_string() });
         }
@@ -61,6 +61,9 @@ pub fn inference_allowed(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
         }
         return false;
     }
+    // Open access only when no key could authenticate anyway. An expired
+    // key still counts as configured: expiry must close access, never
+    // silently reopen the gateway to everyone.
     state.config.api_key.is_none() && state.api_keys.list().iter().all(|k| !k.enabled)
 }
 
@@ -71,7 +74,7 @@ pub fn inference_allowed(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
 pub fn model_access_entry(state: &Arc<AppState>, headers: &HeaderMap) -> Option<crate::server::security::ApiKeyEntry> {
     let key = bearer(headers)?;
     let entry = state.api_keys.by_key(&key)?;
-    if !entry.enabled {
+    if !entry.is_active_at(crate::server::security::now_ms()) {
         return None;
     }
     if entry.model_access_mode != "restricted" || entry.role == "admin" {
@@ -117,7 +120,7 @@ pub fn management_allowed(
             }
         }
         if let Some(e) = state.api_keys.by_key(&b) {
-            if e.enabled && e.role == "admin" {
+            if e.is_active_at(crate::server::security::now_ms()) && e.role == "admin" {
                 state.api_keys.touch(&b);
                 return Ok(());
             }
