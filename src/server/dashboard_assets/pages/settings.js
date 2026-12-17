@@ -431,3 +431,391 @@
   if (typeof window.registerPage === 'function') window.registerPage('settings', page);
   else if (typeof PAGES !== 'undefined') PAGES.settings = page;
 })();
+
+// ── Legacy batch 1: Health / Runtime / Resilience / Security ─────────────
+// Preact+htm on the shared kit (dynamic import, embedded files only — this
+// file is already in dashboard.rs, so no new-file embed trap). Replaces the
+// legacy app.js renderers: bare tables, h1s, unlabelled inputs, no states.
+// Endpoints preserved; extra returned fields now displayed (settings
+// timeouts/thinking, quotas lanes, stats failure rate, auth login_required).
+(function () {
+  'use strict';
+  const CSS = `
+.sys-page{display:grid;gap:var(--sp-4);padding:0 0 var(--sp-6)}
+.sys-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:var(--sp-3)}
+.sys-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:var(--sp-3)}
+.sys-facts{display:grid;grid-template-columns:minmax(140px,1fr) auto;gap:6px var(--sp-3);font-size:var(--fs-3)}
+.sys-facts dt{color:var(--color-text-muted)} .sys-facts dd{margin:0;font-weight:600;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.sys-form{display:grid;gap:var(--sp-3);max-width:460px}
+.sys-note{font-size:var(--fs-2);color:var(--color-text-muted)}
+.sys-note code{font-family:ui-monospace,monospace;color:var(--color-primary)}
+.sys-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
+.sys-search{flex:1 1 200px;max-width:340px;min-width:0}
+@media(max-width:700px){.sys-facts{grid-template-columns:1fr auto}}
+`;
+  if (typeof window.uiStyle === 'function') { try { window.uiStyle('system-pages', CSS); } catch (e) {} }
+
+  const N = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  const fmtDur = (s) => { s = Math.max(0, Math.round(N(s)));
+    if (s < 60) return s + 's'; const m = Math.floor(s / 60);
+    if (m < 60) return m + 'm'; const h = Math.floor(m / 60);
+    return h < 24 ? h + 'h ' + (m % 60) + 'm' : Math.floor(h / 24) + 'd ' + (h % 24) + 'h'; };
+  const fmtMs = (ms) => { ms = N(ms); if (!ms) return '—';
+    return ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + ' s'; };
+  const fmtKb = (kb) => { kb = N(kb); if (!kb) return '—';
+    return kb >= 1048576 ? (kb / 1048576).toFixed(2) + ' GB' : Math.round(kb / 1024) + ' MB'; };
+  const until = (ms) => { ms = N(ms); if (!ms) return '—';
+    const d = ms - Date.now(); return d <= 0 ? 'now' : 'in ' + fmtDur(d / 1000); };
+
+  async function mount(kind, host) {
+    let kit, render;
+    try { kit = await import('../ui/kit.js'); ({ render } = await import('preact')); }
+    catch (e) { host.innerHTML = '<div class="ui-error" role="alert">Could not load the page module. Reload to retry.</div>'; return; }
+    const { html, useState, useEffect, PageHeader, Card, Toolbar, Spacer, Search,
+      Button, Badge, Kpi, CompactStat, CompactStatSection, ShareBar, DataTable,
+      Empty, ErrorBox, Skeleton, Field, SwitchField, Icon,
+      fmtCompact, fmtExact, fmtPct } = kit;
+
+    function useLoad(loader) {
+      const [st, setSt] = useState({ loading: true, error: null, data: null });
+      const [nonce, setNonce] = useState(0);
+      useEffect(() => { let alive = true;
+        setSt((s) => ({ ...s, loading: true, error: null }));
+        loader().then((data) => { if (alive) setSt({ loading: false, error: null, data }); })
+          .catch((e) => { if (alive) setSt({ loading: false, error: (e && e.message) || String(e), data: null }); });
+        return () => { alive = false; };
+      }, [nonce]);
+      return { ...st, reload: () => setNonce((n) => n + 1) };
+    }
+    const Facts = ({ rows }) => html`<dl class="sys-facts">${rows.map(([k, v]) => html`
+      <dt key=${k}>${k}</dt><dd key=${k + 'v'}>${v == null || v === '' ? '—' : v}</dd>`)}</dl>`;
+    const Shell = ({ title, sub, actions, children }) => html`
+      <div class="ui-page sys-page">
+        <${PageHeader} title=${title} sub=${sub} actions=${actions} />
+        ${children}
+      </div>`;
+
+    function Health() {
+      const [auto, setAuto] = useState(false);
+      const load = useLoad(async () => {
+        const probes = await Promise.all(['healthz', 'readyz', 'livez'].map(async (p) => {
+          const t0 = performance.now();
+          try { const r = await fetch('/' + p);
+            return { probe: '/' + p, ok: r.ok, status: r.status, ms: performance.now() - t0 }; }
+          catch (e) { return { probe: '/' + p, ok: false, status: 0, ms: performance.now() - t0 }; }
+        }));
+        const [stats, comp, settings] = await Promise.all([
+          api('/v1/stats').catch(() => null),
+          api('/v1/compression').catch(() => null),
+          api('/v1/settings').catch(() => null),
+        ]);
+        return { probes, stats: obj(stats), comp: obj(comp), settings: obj(settings) };
+      });
+      useEffect(() => { if (!auto) return;
+        const id = setInterval(load.reload, 15000); return () => clearInterval(id);
+      }, [auto]);
+      const d = load.data || { probes: [], stats: {}, comp: {}, settings: {} };
+      const okCount = d.probes.filter((p) => p.ok).length;
+      const failRate = N(d.stats.requests) ? (N(d.stats.failures) / N(d.stats.requests)) * 100 : null;
+      return html`<${Shell} title="System health" sub="Probes, gateway process and effective modes"
+        actions=${html`<${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//>`}>
+        <${Toolbar} label="Health controls" standalone wrap>
+          <${SwitchField} id="sys-health-auto" label="Auto-refresh every 15s"
+            checked=${auto} onChange=${setAuto} />
+          <${Spacer} />
+          <span class="ui-small ui-muted" role="status">${load.loading ? 'Checking…' :
+            okCount + ' of ' + d.probes.length + ' probes ok'}</span>
+        <//>
+        ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
+        : load.loading && !load.data ? html`<${Skeleton} rows=${5} label="Loading health" />`
+        : html`
+          <div class="sys-kpis">
+            <${Kpi} icon="monitor_heart" label="Probes ok" value=${okCount + ' / ' + d.probes.length}
+              tone=${okCount === d.probes.length ? null : 'err'} sub="healthz · readyz · livez" />
+            <${Kpi} icon="schedule" label="Uptime" value=${fmtDur(d.stats.uptime_s)}
+              sub=${'pid ' + (d.stats.pid ?? '—')} />
+            <${Kpi} icon="memory" label="Gateway RSS" value=${fmtKb(d.stats.memory_kb)}
+              sub="resident set size" />
+            <${Kpi} icon="error" label="Failure rate" value=${failRate == null ? '—' : fmtPct(failRate, 2)}
+              tone=${failRate > 5 ? 'err' : failRate > 1 ? 'warn' : null}
+              sub=${fmtExact(d.stats.failures) + ' of ' + fmtExact(d.stats.requests) + ' requests'} />
+          </div>
+          <div class="sys-grid">
+            <${Card} title="Probes" sub="Unauthenticated liveness/readiness endpoints">
+              <${DataTable} caption="Health probes" wrapLabel="Health probes, scrollable"
+                cols=${[{ key: 'probe', label: 'Probe' }, { key: 'state', label: 'State' },
+                  { key: 'ms', label: 'Latency', align: 'right' }]}
+                rows=${d.probes} rowKey=${(r) => r.probe}
+                empty=${html`<${Empty} text="No probe results." />`}
+                render=${(r, c) => c.key === 'probe' ? html`<code>${r.probe}</code>`
+                  : c.key === 'state' ? html`<${Badge} status=${r.ok ? 'ok' : 'error'} dot>
+                      ${r.ok ? 'ok' : r.status ? 'HTTP ' + r.status : 'unreachable'}<//>`
+                  : fmtMs(r.ms)} />
+            <//>
+            <${Card} title="Effective modes" sub="What the gateway is actually running">
+              <${Facts} rows=${[
+                ['Compression', d.comp.enabled == null ? '—'
+                  : (d.comp.enabled ? 'on' : 'off') + ' · ' + (d.comp.default_mode || '—')],
+                ['Compression auto-trigger', d.comp.auto_trigger_tokens
+                  ? fmtExact(d.comp.auto_trigger_tokens) + ' tokens' : '—'],
+                ['Thinking mode', d.settings.thinking_mode],
+                ['Thinking budget', d.settings.thinking_budget ? fmtExact(d.settings.thinking_budget) : '—'],
+                ['Inference auth', d.settings.api_auth === 'key-required' ? 'API key required'
+                  : d.settings.api_auth === 'open' ? 'open (no key)' : d.settings.api_auth],
+                ['Providers with keys', fmtExact(d.stats.providers_with_keys)],
+                ['Routable models', fmtExact(d.stats.models)],
+              ]} />
+            <//>
+          </div>`}
+      <//>`;
+    }
+
+    function Runtime() {
+      const [every, setEvery] = useState('0');
+      const load = useLoad(() => Promise.all([
+        api('/v1/stats'), api('/v1/settings').catch(() => null),
+      ]).then(([stats, settings]) => ({ stats: obj(stats), settings: obj(settings) })));
+      useEffect(() => { const s = N(every); if (!s) return;
+        const id = setInterval(load.reload, s * 1000); return () => clearInterval(id);
+      }, [every]);
+      const d = load.data || { stats: {}, settings: {} };
+      const t = obj(d.settings.timeouts_ms);
+      const failRate = N(d.stats.requests) ? (N(d.stats.failures) / N(d.stats.requests)) * 100 : null;
+      return html`<${Shell} title="Runtime" sub="Gateway process, counters and configured timeouts"
+        actions=${html`<${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//>`}>
+        <${Toolbar} label="Runtime controls" standalone wrap>
+          <${Field} id="sys-rt-every" label="Auto-refresh">
+            <select class="ui-select" id="sys-rt-every" value=${every}
+              onChange=${(e) => setEvery(e.currentTarget.value)}>
+              <option value="0">Off</option><option value="5">Every 5s</option>
+              <option value="15">Every 15s</option><option value="60">Every 60s</option>
+            </select><//>
+          <${Spacer} />
+          <span class="ui-small ui-muted" role="status">${load.loading ? 'Loading…' : 'Counters since boot'}</span>
+        <//>
+        ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
+        : load.loading && !load.data ? html`<${Skeleton} rows=${5} label="Loading runtime" />`
+        : html`
+          <div class="sys-kpis">
+            <${Kpi} icon="schedule" label="Uptime" value=${fmtDur(d.stats.uptime_s)} sub=${'pid ' + (d.stats.pid ?? '—')} />
+            <${Kpi} icon="compare_arrows" label="Requests" value=${fmtCompact(d.stats.requests)}
+              title=${fmtExact(d.stats.requests)} sub="since boot" />
+            <${Kpi} icon="error" label="Failures" value=${fmtCompact(d.stats.failures)}
+              title=${fmtExact(d.stats.failures)} tone=${failRate > 5 ? 'err' : null}
+              sub=${failRate == null ? 'no requests yet' : fmtPct(failRate, 2) + ' of requests'} />
+            <${Kpi} icon="memory" label="Gateway RSS" value=${fmtKb(d.stats.memory_kb)} sub="resident set size" />
+            <${Kpi} icon="dns" label="Providers" value=${fmtExact(d.stats.providers_with_keys)} sub="with usable keys" />
+            <${Kpi} icon="model_training" label="Models" value=${fmtExact(d.stats.models)} sub="routable across providers" />
+          </div>
+          <div class="sys-grid">
+            <${Card} title="Rate limits" sub="Read from config; not editable here">
+              <${Facts} rows=${[
+                ['Requests / minute', fmtExact(d.settings.rate_rpm)],
+                ['Min interval', fmtMs(d.settings.rate_min_interval_ms)],
+                ['Max concurrent / provider', fmtExact(d.settings.rate_concurrent_requests)],
+                ['Max queue wait', fmtMs(d.settings.rate_max_wait_ms)],
+              ]} />
+            <//>
+            <${Card} title="Timeouts" sub="Effective upstream budgets from /v1/settings">
+              <${Facts} rows=${[
+                ['Request', fmtMs(t.request)], ['Connect', fmtMs(t.connect)],
+                ['Stream idle', fmtMs(t.stream_idle)], ['Stream readiness', fmtMs(t.stream_readiness)],
+                ['Readiness max', fmtMs(t.stream_readiness_max)], ['SSE heartbeat', fmtMs(t.sse_heartbeat)],
+                ['Disconnect grace', fmtMs(t.disconnect_grace)],
+              ]} />
+            <//>
+          </div>
+          <p class="sys-note">Backend gap flagged for eris: no CPU, heap breakdown, connection
+            pool or per-route latency in /v1/stats, so this page cannot show them honestly.</p>`}
+      <//>`;
+    }
+
+    function Resilience() {
+      const [q, setQ] = useState('');
+      const [onlyCool, setOnlyCool] = useState(false);
+      const [sort, setSort] = useState({ key: 'cooldownMs', dir: 'desc' });
+      const load = useLoad(() => Promise.all([
+        api('/v1/quotas'), api('/v1/settings').catch(() => null),
+      ]).then(([quotas, settings]) => ({ quotas: obj(quotas), settings: obj(settings) })));
+      const d = load.data || { quotas: {}, settings: {} };
+      const all = arr(d.quotas.quotas).map(obj);
+      const rows = all.filter((x) => (!onlyCool || N(x.cooldownMs) > 0) &&
+        (!q.trim() || String(x.provider || '').toLowerCase().includes(q.trim().toLowerCase())))
+        .sort((a, b) => { const k = sort.key;
+          const va = k === 'provider' ? String(a.provider || '') : N(a[k]);
+          const vb = k === 'provider' ? String(b.provider || '') : N(b[k]);
+          return (va < vb ? -1 : va > vb ? 1 : 0) * (sort.dir === 'asc' ? 1 : -1); });
+      const cooling = all.filter((x) => N(x.cooldownMs) > 0);
+      const inflight = all.reduce((s, x) => s + N(x.concurrent), 0);
+      const free = obj(d.quotas.opencodeFreeLane);
+      const sub = obj(d.quotas.opencodeSubscription);
+      const onSort = (key) => setSort((s) => ({ key, dir: s.key === key && s.dir === 'desc' ? 'asc' : 'desc' }));
+      return html`<${Shell} title="Resilience" sub="Cooldowns, in-flight load and rate-limit windows"
+        actions=${html`<${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//>`}>
+        <${Toolbar} label="Resilience controls" standalone wrap>
+          <div class="sys-search"><${Search} id="sys-rs-q" label="Filter providers"
+            placeholder="Filter providers…" value=${q} onInput=${setQ} /></div>
+          <${SwitchField} id="sys-rs-cool" label="Cooling down only"
+            checked=${onlyCool} onChange=${setOnlyCool} />
+          <${Spacer} />
+          <span class="ui-small ui-muted" role="status">${rows.length} of ${all.length} providers</span>
+        <//>
+        ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
+        : load.loading && !load.data ? html`<${Skeleton} rows=${6} label="Loading resilience" />`
+        : html`
+          <div class="sys-kpis">
+            <${Kpi} icon="ac_unit" label="Cooling down" value=${cooling.length}
+              tone=${cooling.length ? 'warn' : null} sub=${'of ' + all.length + ' providers'} />
+            <${Kpi} icon="hourglass_top" label="In-flight" value=${fmtExact(inflight)} sub="across providers" />
+            <${Kpi} icon="speed" label="Rate limit" value=${fmtExact(d.settings.rate_rpm) + ' rpm'}
+              sub=${'min interval ' + fmtMs(d.settings.rate_min_interval_ms)} />
+            <${Kpi} icon="queue" label="Queue wait cap" value=${fmtMs(d.settings.rate_max_wait_ms)}
+              sub=${'max concurrent ' + fmtExact(d.settings.rate_concurrent_requests) + ' / provider'} />
+          </div>
+          <${Card} title="Provider cooldowns" sub="Circuit state per provider; rpm budget is the backend default, not per-provider config">
+            <${DataTable} caption="Provider cooldowns" wrapLabel="Provider cooldowns, scrollable"
+              sort=${sort} onSort=${onSort}
+              cols=${[{ key: 'provider', label: 'Provider', sortable: true },
+                { key: 'cooldownMs', label: 'Cooldown', sortable: true, align: 'right' },
+                { key: 'concurrent', label: 'In-flight', sortable: true, align: 'right' },
+                { key: 'window', label: 'Window hits', sortable: true, align: 'right' }]}
+              rows=${rows} rowKey=${(r) => r.provider}
+              empty=${html`<${Empty} icon="ac_unit" title="Nothing matches"
+                text=${onlyCool ? 'No provider is cooling down.' : 'No providers reported.'} />`}
+              render=${(r, c) => c.key === 'provider' ? r.provider
+                : c.key === 'cooldownMs' ? (N(r.cooldownMs) > 0
+                    ? html`<${Badge} status="cooldown" dot>${fmtMs(r.cooldownMs)} left<//>`
+                    : html`<${Badge} status="ok" dot>ready<//>`)
+                : c.key === 'concurrent' ? fmtExact(r.concurrent)
+                : html`<span title=${fmtExact(r.rpmWindowHits) + ' of ' + fmtExact(r.rpmBudget)}>
+                    ${fmtExact(r.rpmWindowHits)} / ${fmtExact(r.rpmBudget)}</span>`} />
+          <//>
+          <div class="sys-grid">
+            <${Card} title="OpenCode free lane" sub="Anonymous lane state from /v1/quotas">
+              <${Facts} rows=${[
+                ['Status', free.status], ['Directory models', fmtExact(free.directoryIds)],
+                ['Successes', fmtExact(free.successes)], ['Failures', fmtExact(free.failures)],
+                ['Denied models', fmtExact(arr(free.denied).length)],
+                ['Verified models', fmtExact(arr(free.verified).length)],
+                ['Consent gate', free.consentGateUntilMs ? until(free.consentGateUntilMs) : 'open'],
+                ['Lane gate', free.laneGateUntilMs ? until(free.laneGateUntilMs) : 'open'],
+                ['Last refresh', free.lastRefreshMs ? new Date(N(free.lastRefreshMs)).toLocaleString() : '—'],
+              ]} />
+              ${free.lastError ? html`<p class="sys-note">Last error: ${String(free.lastError).slice(0, 200)}</p>` : null}
+            <//>
+            <${Card} title="OpenCode subscription" sub="Rolling / weekly / monthly usage">
+              ${d.quotas.opencodeSubscription ? html`
+                ${[['Rolling', sub.rolling], ['Weekly', sub.weekly], ['Monthly', sub.monthly]].map(([k, v]) =>
+                  v && typeof v === 'object' ? html`<${ShareBar} key=${k} label=${k}
+                    pct=${N(v.usedPercent ?? v.percent ?? v.used_percent)}
+                    value=${fmtPct(N(v.usedPercent ?? v.percent ?? v.used_percent)) + ' used'} />` : null)}
+                <${Facts} rows=${[
+                  ['Fresh', sub.fresh == null ? '—' : sub.fresh ? 'yes' : 'stale'],
+                  ['Gated for', sub.gatedForMs ? fmtMs(sub.gatedForMs) : '—'],
+                  ['Fetched', sub.fetchedAtMs ? new Date(N(sub.fetchedAtMs)).toLocaleString() : '—'],
+                ]} />`
+              : html`<${Empty} icon="subscriptions" text="No subscription usage reported." />`}
+            <//>
+          </div>
+          <p class="sys-note">Backend gap flagged for eris: circuit backoff level, failure
+            threshold, open-until and account-model cooldowns are collected but not returned.</p>`}
+      <//>`;
+    }
+
+    function Security() {
+      const [cur, setCur] = useState('');
+      const [next, setNext] = useState('');
+      const [show, setShow] = useState(false);
+      const [busy, setBusy] = useState(false);
+      const [msg, setMsg] = useState(null);
+      const load = useLoad(() => Promise.all([
+        api('/v1/auth/me'), api('/v1/settings').catch(() => null),
+      ]).then(([me, settings]) => ({ me: obj(me), settings: obj(settings) })));
+      const d = load.data || { me: {}, settings: {} };
+      const valid = cur.length > 0 && next.length >= 8 && next !== cur;
+      async function change() {
+        if (!valid || busy) return;
+        setBusy(true); setMsg(null);
+        try {
+          await api('/v1/auth/change-password', { method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ current_password: cur, new_password: next }) });
+          setCur(''); setNext('');
+          setMsg({ ok: true, text: 'Password updated.' });
+          try { toast('Password changed'); } catch (e) {}
+          load.reload();
+        } catch (e) {
+          setMsg({ ok: false, text: 'Failed — check the current password.' });
+        } finally { setBusy(false); }
+      }
+      return html`<${Shell} title="Security" sub="Admin password and authentication state"
+        actions=${html`<${Button} variant="ghost" icon="refresh" onClick=${load.reload}>Refresh<//>`}>
+        ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
+        : load.loading && !load.data ? html`<${Skeleton} rows=${5} label="Loading security" />`
+        : html`
+          ${d.me.using_default_password ? html`<div class="ui-error" role="alert">
+            <span>The default admin password is still active. Change it below.</span></div>` : null}
+          <div class="sys-grid">
+            <${Card} title="Admin password" sub="Applies immediately, no restart">
+              <form class="sys-form" onSubmit=${(e) => { e.preventDefault(); change(); }}>
+                <${Field} id="sys-sec-cur" label="Current password">
+                  <input class="ui-input" id="sys-sec-cur" type=${show ? 'text' : 'password'}
+                    autocomplete="current-password" value=${cur}
+                    onInput=${(e) => setCur(e.currentTarget.value)} /><//>
+                <${Field} id="sys-sec-new" label="New password"
+                  help="Minimum 8 characters; must differ from the current password."
+                  error=${next && next.length < 8 ? 'Too short — minimum 8 characters.'
+                    : next && next === cur ? 'Same as the current password.' : null}>
+                  <input class="ui-input" id="sys-sec-new" type=${show ? 'text' : 'password'}
+                    autocomplete="new-password" value=${next} aria-describedby="sys-sec-new-help"
+                    onInput=${(e) => setNext(e.currentTarget.value)} /><//>
+                <${SwitchField} id="sys-sec-show" label="Show passwords"
+                  checked=${show} onChange=${setShow} />
+                <div>
+                  <button type="submit" class="ui-btn primary" disabled=${!valid || busy || null}>
+                    <${Icon} name="lock_reset" />${busy ? 'Changing…' : 'Change password'}</button>
+                </div>
+                ${msg ? html`<p class="ui-small" role="status"
+                  style=${msg.ok ? 'color:var(--ui-ok)' : 'color:var(--ui-err)'}>${msg.text}</p>` : null}
+                <p class="sys-note">Forgot it? Run
+                  <code>omniroute reset-password --password '&lt;new&gt;'</code> on the host.</p>
+              </form>
+            <//>
+            <${Card} title="Authentication" sub="How this session and inference calls authenticate">
+              <${Facts} rows=${[
+                ['Authenticated', d.me.authenticated == null ? '—' : d.me.authenticated ? 'yes' : 'no'],
+                ['Session method', d.me.method],
+                ['Login required', d.me.login_required == null ? '—' : d.me.login_required ? 'yes' : 'no'],
+                ['Default password', d.me.using_default_password == null ? '—'
+                  : d.me.using_default_password ? 'still active' : 'changed'],
+                ['Inference auth', d.settings.api_auth === 'key-required' ? 'API key required'
+                  : d.settings.api_auth === 'open' ? 'open (no key)' : d.settings.api_auth],
+                ['Sessions & keys', 'API Keys page'],
+              ]} />
+              <p class="sys-note">Backend gap flagged for eris: no session list, last-login
+                or failed-attempt data is returned, so they cannot be shown here.</p>
+            <//>
+          </div>`}
+      <//>`;
+    }
+
+    const App = { health: Health, runtime: Runtime, resilience: Resilience, security: Security }[kind];
+    render(html`<${App} />`, host);
+  }
+
+  const page = (kind, title) => ({
+    title,
+    body() { return '<div id="sys-' + kind + '-root"><div class="ui-page">'
+      + '<div class="ui-skel" style="height:22px;width:40%"></div></div></div>'; },
+    after() { const host = document.getElementById('sys-' + kind + '-root');
+      if (host) mount(kind, host); },
+  });
+  const reg = (id, p) => { if (typeof window.registerPage === 'function') window.registerPage(id, p);
+    else if (typeof PAGES !== 'undefined') PAGES[id] = p; };
+  reg('health', page('health', 'System Health'));
+  reg('runtime', page('runtime', 'Runtime'));
+  reg('resilience', page('resilience', 'Settings · Resilience'));
+  reg('security', page('security', 'Settings · Security'));
+})();
