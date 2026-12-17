@@ -2330,7 +2330,15 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         host: "127.0.0.1".into(),
         port: 0,
         max_body_bytes: omniroute_rust::config::DEFAULT_MAX_BODY_BYTES,
-        data_dir: std::env::temp_dir().join(format!("omniroute-it-{}", std::process::id())),
+        data_dir: std::env::temp_dir().join(format!(
+            "omniroute-it-{}-{}",
+            std::process::id(),
+            {
+                static NEXT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+        )),
         api_key: Some("test-key".into()),
         request_timeout_ms: 600_000,
         connect_timeout_ms: 30_000,
