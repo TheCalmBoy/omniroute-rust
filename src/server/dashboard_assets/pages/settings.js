@@ -695,7 +695,7 @@
                     ${fmtExact(r.rpmWindowHits)} / ${fmtExact(r.rpmBudget)}</span>`} />
           <//>
           <div class="sys-grid">
-            <${Card} title="OpenCode free lane" sub="Anonymous lane state from /v1/quotas">
+            <${Card} title="Provider quota detail" sub="opencode · free lane (anonymous lane state)">
               <${Facts} rows=${[
                 ['Status', free.status], ['Directory models', fmtExact(free.directoryIds)],
                 ['Successes', fmtExact(free.successes)], ['Failures', fmtExact(free.failures)],
@@ -707,7 +707,7 @@
               ]} />
               ${free.lastError ? html`<p class="sys-note">Last error: ${String(free.lastError).slice(0, 200)}</p>` : null}
             <//>
-            <${Card} title="OpenCode subscription" sub="Rolling / weekly / monthly usage">
+            <${Card} title="Provider quota detail" sub="opencode · subscription (rolling / weekly / monthly)">
               ${d.quotas.opencodeSubscription ? html`
                 ${[['Rolling', sub.rolling], ['Weekly', sub.weekly], ['Monthly', sub.monthly]].map(([k, v]) =>
                   v && typeof v === 'object' ? html`<${ShareBar} key=${k} label=${k}
