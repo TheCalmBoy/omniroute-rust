@@ -218,12 +218,7 @@ const NAV = [
     { id: 'log-export', p: 'logexport', k: 'logExport', icon: 'cloud_upload', label: 'Log export', sub: 'Ship call logs out' },
   ]},
   { title: 'Analytics', k: 'analyticsSection', items: [
-    { id: 'analytics', p: 'usage', k: 'usage', icon: 'analytics', label: 'Usage', sub: 'Request analytics' },
-    { id: 'analytics-combo-health', p: 'combohealth', k: 'analyticsComboHealth', icon: 'monitor_heart', label: 'Combo Health', sub: 'Success & latency' },
-    { id: 'analytics-utilization', p: 'utilization', k: 'analyticsUtilization', icon: 'bar_chart', label: 'Utilization', sub: 'Rate-limit usage' },
-    { id: 'cache', p: 'cachehealth', k: 'cache', icon: 'cached', label: 'Cache Health', sub: 'Dedup effectiveness' },
-    { id: 'analytics-compression', p: 'compressionstats', k: 'analyticsCompression', icon: 'compress', label: 'Compression', sub: 'Tokens saved' },
-    { id: 'provider-stats', p: 'providerstats', k: 'providerStats', icon: 'speed', label: 'Provider Stats', sub: 'Health counters' },
+    { id: 'analytics', p: 'usage', k: 'usage', icon: 'analytics', label: 'Usage', sub: 'Analytics · providers · combos · cache' },
   ]},
   { title: 'Costs', k: 'costsSection', pending: true, items: [
     { id: 'costs-free-tiers', p: 'freetiers', k: 'costsFreeTiers', icon: 'request_quote', label: 'Free tiers', sub: 'Free-tier catalog', pending: true },
@@ -414,6 +409,29 @@ const ITEM_PATH = {
 function itemPath(id) {
   return ITEM_PATH[id] || ('/dashboard/' + id);
 }
+// Analytics consolidation: the five thin analytics pages are sections of
+// Usage now (in-page tabs), not sidebar entries. Old page ids and deep
+// links alias to the matching section so bookmarks keep working. Hidden-nav
+// ids for the removed entries stay harmless: sidebar settings preserves
+// unknown ids, and buildSidebar simply never matches them.
+const ANALYTICS_SECTION_BY_PAGE = {
+  combohealth: 'combos', providerstats: 'providers',
+  compressionstats: 'compression-cache', cachehealth: 'compression-cache',
+  utilization: 'utilization',
+};
+const ANALYTICS_SECTION_BY_PATH = {
+  '/dashboard/analytics/combo-health': 'combos',
+  '/dashboard/provider-stats': 'providers',
+  '/dashboard/analytics/compression': 'compression-cache',
+  '/dashboard/cache': 'compression-cache',
+  '/dashboard/analytics/utilization': 'utilization',
+};
+const ANALYTICS_SECTION_PATH = {
+  overview: '/dashboard/analytics', providers: '/dashboard/provider-stats',
+  combos: '/dashboard/analytics/combo-health',
+  'compression-cache': '/dashboard/analytics/compression',
+  utilization: '/dashboard/analytics/utilization',
+};
 
 // Reverse lookup: which nav item owns this path?
 function itemFromPath(pathname) {
@@ -481,6 +499,8 @@ function navItemFor(pageId, preferId) {
 // the item the user clicked, then the path is parsed back on refresh/deep link.
 function pageFromPath() {
   if (location.pathname === '/home' || location.pathname === '/dashboard' || location.pathname === '/dashboard/') return 'home';
+  const section = ANALYTICS_SECTION_BY_PATH[location.pathname.replace(/\/+$/, '')];
+  if (section) { window.__analyticsSection = section; return 'usage'; }
   const it = itemFromPath(location.pathname);
   if (it) return it.p;
   // Unknown route: the server already 404s unknown sections, so land on Home
@@ -496,7 +516,8 @@ function syncPath(id, itemId, { push = false } = {}) {
     const it = navItemFor(id, null);
     target = it ? it.id : id;
   }
-  const want = itemPath(target);
+  const want = (id === 'usage' && window.__analyticsSection && ANALYTICS_SECTION_PATH[window.__analyticsSection])
+    || itemPath(target);
   const current = itemFromPath(location.pathname);
   if (location.pathname !== want && !(current && current.id === target)) {
     if (push) history.pushState(null, '', want);
@@ -506,6 +527,10 @@ function syncPath(id, itemId, { push = false } = {}) {
 }
 
 function setPage(id, { sync = true, itemId = null, push = false } = {}) {
+  if (ANALYTICS_SECTION_BY_PAGE[id]) {
+    window.__analyticsSection = ANALYTICS_SECTION_BY_PAGE[id];
+    id = 'usage'; itemId = 'analytics';
+  }
   const p = PAGES[id];
   if (!p) return;
   if (itemId) CURRENT_ITEM = itemId;
@@ -2087,7 +2112,11 @@ PAGES.combohealth = {
         [`${num(combo.avg_latency_ms)}ms`, aw('comboHealthAvgMs', 'avg ms')],
       ];
       $('ch-cards').innerHTML = kpis.map(([v, l]) =>
-        `<div><dt class="muted small">${esc(l)}</dt><dd class="ch-kpi">${esc(String(v))}</dd></div>`).join('');
+        `<div><dt class="muted small">${esc(l)}</dt><dd class="ch-kpi">${esc(String(v))}</dd></div>`).join('')
+        + (arr(combo.resolved).length
+          ? `<div><dt class="muted small">${esc(aw('comboHealthResolved', 'resolved chain'))}</dt><dd class="muted small">${esc(arr(combo.resolved).join(' → '))}</dd></div>` : '')
+        + (combo.sampled != null
+          ? `<div><dt class="muted small">${esc(aw('comboHealthSampled', 'sampled requests'))}</dt><dd class="ch-kpi">${compactNum(combo.sampled)}</dd></div>` : '');
 
       // model state — the answer to "can this combo still land anywhere"
       $('ch-status').innerHTML = status.length ? `
@@ -2168,7 +2197,7 @@ PAGES.combohealth = {
       sel.innerHTML = combos.map((c) => `<option value="${esc(c.combo)}">${esc(c.combo)}</option>`).join('');
       sel.disabled = !combos.length;
       $('ch-summary').textContent = combos.length
-        ? `${combos.length} ${aw('comboHealthCombo', 'combo')}${combos.length === 1 ? '' : 's'} · ${combos.reduce((a, c) => a + num(c.requests), 0)} ${aw('comboHealthRequests', 'requests')}`
+        ? `${combos.length} ${aw('comboHealthCombo', 'combo')}${combos.length === 1 ? '' : 's'} · ${compactNum(combos.reduce((a, c) => a + num(c.requests), 0))} ${aw('comboHealthRequests', 'requests')}`
         : '—';
       if (!combos.length) {
         state.innerHTML = prim
@@ -2206,18 +2235,32 @@ PAGES.utilization = {
     return `
     <h1>${esc(T('sidebar.analyticsUtilization') || aw('utilization', 'Utilization'))}</h1>
     <p class="muted small">${esc(aw('utilizationSubtitle', 'Per-provider rate-limit window usage and concurrency'))}</p>
-    <table><thead><tr><th>${esc(T('logs.provider') || 'provider')}</th><th>${esc(aw('utilizationWindowHits', 'window hits'))}</th><th>${esc(aw('utilizationBudget', 'budget'))}</th><th>${esc(aw('utilizationUsed', 'used'))}</th><th>${esc(aw('utilizationInFlight', 'in-flight'))}</th></tr></thead><tbody id="ut-rows"></tbody></table>`;
+    <div class="ch-tbl-wrap" tabindex="0" role="region" aria-label="${esc(aw('utilization', 'Utilization'))}"><table class="ui-tbl"><thead><tr><th scope="col">${esc(T('logs.provider') || 'provider')}</th><th scope="col" class="num">${esc(aw('utilizationWindowHits', 'window hits'))}</th><th scope="col" class="num">${esc(aw('utilizationBudget', 'budget / min'))}</th><th scope="col">${esc(aw('utilizationUsed', 'used'))}</th><th scope="col" class="num">${esc(aw('utilizationInFlight', 'in-flight'))}</th><th scope="col" class="num">${esc(T('providers.cooldown') || 'cooldown')}</th></tr></thead><tbody id="ut-rows"></tbody></table></div>
+    <p class="muted small" id="ut-note"></p>`;
   },
   after: async () => {
-    const v = obj(await api('/v1/quotas').catch(() => null));
-    $('ut-rows').innerHTML = arr(v.quotas).map(obj).map((q) => {
+    const rowsEl = $('ut-rows'); if (!rowsEl) return;
+    let v;
+    try { v = obj(await api('/v1/quotas')); }
+    catch (e) {
+      rowsEl.innerHTML = `<tr><td colspan="6" class="s-err">${esc(T('common.unavailable') || 'unavailable')} — ${esc(e && e.message || '')}</td></tr>`;
+      return;
+    }
+    const quotas = arr(v.quotas).map(obj).sort((a, b) =>
+      ((b.rpmBudget ? b.rpmWindowHits / b.rpmBudget : 0) - (a.rpmBudget ? a.rpmWindowHits / a.rpmBudget : 0)));
+    rowsEl.innerHTML = quotas.length ? quotas.map((q) => {
       const pct = q.rpmBudget ? Math.min(100, Math.round((q.rpmWindowHits / q.rpmBudget) * 100)) : 0;
-      return `<tr><td>${esc(q.provider)}</td><td>${q.rpmWindowHits}</td><td>${q.rpmBudget}</td>
-        <td><div style="background:var(--color-bg-alt);border-radius:4px;height:7px;width:130px;display:inline-block;vertical-align:middle">
+      return `<tr><td>${esc(q.provider)}</td><td class="num" title="${q.rpmWindowHits}">${compactNum(q.rpmWindowHits)}</td><td class="num" title="${q.rpmBudget}">${compactNum(q.rpmBudget)}</td>
+        <td><div style="background:var(--color-bg-alt);border-radius:4px;height:7px;width:130px;display:inline-block;vertical-align:middle" role="img" aria-label="${pct}% of budget used">
           <div style="height:7px;border-radius:4px;width:${pct}%;background:${pct > 80 ? 'var(--bad)' : 'var(--color-accent)'}"></div></div>
         <span class="muted small"> ${pct}%</span></td>
-        <td>${q.concurrent}</td></tr>`;
-    }).join('');
+        <td class="num">${compactNum(q.concurrent)}</td>
+        <td class="num">${q.cooldownMs > 0 ? `<span class="s-err">${Math.ceil(q.cooldownMs / 1000)}s</span>` : '—'}</td></tr>`;
+    }).join('') : `<tr><td colspan="6" class="muted small">${esc(T('usage.noDataYet', 'no requests recorded yet'))}</td></tr>`;
+    const note = $('ut-note');
+    if (note) note.textContent = quotas.length
+      ? `${quotas.length} providers · ${compactNum(quotas.reduce((a, q) => a + (q.concurrent || 0), 0))} in-flight now · sorted by budget used`
+      : '';
   },
 };
 
@@ -2242,6 +2285,8 @@ PAGES.compressionstats = {
       [compressed.length, aw('compressionRequestsWith', 'requests with compression')],
       [logs.length, aw('compressionSampled', 'requests sampled')],
       [compactNum(saved), aw('compressionSaved', 'tokens saved')],
+      [compressed.length ? compactNum(Math.round(saved / compressed.length)) : '—', aw('compressionAvgSaved', 'avg saved / request')],
+      [logs.length ? Math.round((compressed.length / logs.length) * 100) + '%' : '—', aw('compressionShare', 'requests compressed')],
       [cfg.default_mode || '—', aw('compressionCurrentEngine', 'current default engine')],
     ].map(([n, l]) => `<div class="card"><div class="n">${esc(String(n))}</div><div class="l">${esc(l)}</div></div>`).join('');
     const byModel = {};
@@ -2259,9 +2304,12 @@ PAGES.providerstats = {
   title: 'Provider Stats',
   body: () => {
     const pw = (k, fb) => T('providerStats.' + k) || fb;
+    const aw2 = (k, fb) => T('analytics.' + k) || fb;
     return `
     <h1>${esc(T('sidebar.providerStats') || 'Provider Stats')}</h1>
-    <table><thead><tr><th>${esc(pw('provider', 'provider'))}</th><th>${esc(pw('format', 'format'))}</th><th>${esc(pw('requests', 'requests'))}</th><th>${esc(T('common.errors') || pw('success', 'errors'))}</th><th>${esc(pw('rate', 'success'))}</th><th>${esc(pw('avgLatency', 'avg ms'))}</th><th>${esc(pw('tokensIn', 'tokens in'))} / ${esc(pw('tokensOut', 'out'))}</th><th>${esc(T('providers.cooldown') || 'cooldown')}</th></tr></thead><tbody id="ps-rows"></tbody></table>`;
+    <p class="muted small">${esc(pw('subtitle', 'Latency, errors and tokens per provider, from the durable request history'))}</p>
+    <table><thead><tr><th>${esc(pw('provider', 'provider'))}</th><th>${esc(pw('format', 'format'))}</th><th>${esc(pw('requests', 'requests'))}</th><th>${esc(T('common.errors') || pw('success', 'errors'))}</th><th>${esc(pw('rate', 'success'))}</th><th>${esc(pw('avgLatency', 'avg ms'))}</th><th>${esc(pw('tokensIn', 'tokens in'))} / ${esc(pw('tokensOut', 'out'))}</th><th class="num">${esc(aw2('utilizationInFlight', 'in-flight'))}</th><th>${esc(T('providers.cooldown') || 'cooldown')}</th></tr></thead><tbody id="ps-rows"></tbody></table>
+    <p class="muted small" id="ps-note"></p>`;
   },
   after: async () => {
     const v = obj(await api('/v1/stats/providers').catch(() => null));
@@ -2270,12 +2318,17 @@ PAGES.providerstats = {
       ? providers.map((p) => `<tr>
           <td>${esc(p.provider)}${p.has_key ? '' : ` <span class="badge">${esc(T('common.noKey', 'no key'))}</span>`}</td>
           <td class="muted small">${esc(p.format)}</td><td title="${p.requests}">${compactNum(p.requests)}</td>
-          <td class="${p.errors ? 's-err' : ''}">${p.errors}</td>
+          <td class="num ${p.errors ? 's-err' : ''}" title="${p.errors}">${compactNum(p.errors)}</td>
           <td class="${p.success_rate >= 99 ? 's-ok' : ''}">${pctLabel(p.success_rate)}</td>
-          <td>${p.avg_latency_ms}</td>
+          <td class="num" title="${p.avg_latency_ms}ms">${compactNum(p.avg_latency_ms)}ms</td>
           <td class="muted small" title="${p.prompt_tokens} / ${p.completion_tokens}">${compactNum(p.prompt_tokens)} / ${compactNum(p.completion_tokens)}</td>
-          <td>${p.cooldown_ms > 0 ? `<span class="s-err">${p.cooldown_ms}ms</span>` : '0'}</td></tr>`).join('')
-      : `<tr><td colspan="8" class="muted small">${esc(T('providerStats.noProviderData', 'no requests recorded yet'))}</td></tr>`;
+          <td class="num">${compactNum(p.in_flight)}</td>
+          <td class="num">${p.cooldown_ms > 0 ? `<span class="s-err">${Math.ceil(p.cooldown_ms / 1000)}s</span>` : '—'}</td></tr>`).join('')
+      : `<tr><td colspan="9" class="muted small">${esc(T('providerStats.noProviderData', 'no requests recorded yet'))}</td></tr>`;
+    const note = $('ps-note');
+    if (note) note.textContent = providers.length
+      ? `${providers.length} providers${v.sampled != null ? ` · ${compactNum(v.sampled)} sampled requests` : ''} · ${compactNum(providers.reduce((a, p) => a + (p.in_flight || 0), 0))} in-flight now`
+      : '';
   },
 };
 
@@ -3374,13 +3427,18 @@ PAGES.cachehealth = {
     let v = await api('/v1/cache/health').catch(() => null);
     if (!v) { $('ch2-cards').innerHTML = `<div class="na-note">${esc(T('common.unavailable') || 'unavailable')}</div>`; return; }
     v = obj(v);
+    const hits = v.semanticCache?.hits ?? 0, misses = v.semanticCache?.misses ?? 0;
     $('ch2-cards').innerHTML = [
-      [v.semanticCache?.hits ?? 0, T('cache.cacheHits') || 'cache hits'],
-      [v.semanticCache?.misses ?? 0, T('cache.misses') || 'cache misses'],
-      [v.dedup?.requestsCompressed ?? 0, T('cache.requestsCompressed') || 'requests compressed'],
+      [compactNum(hits), T('cache.cacheHits') || 'cache hits'],
+      [compactNum(misses), T('cache.misses') || 'cache misses'],
+      [(hits + misses) ? Math.round((hits / (hits + misses)) * 100) + '%' : '—', T('cache.hitRate') || 'hit rate'],
+      [compactNum(v.dedup?.requestsCompressed ?? 0), T('cache.requestsCompressed') || 'requests compressed'],
       [compactNum(v.dedup?.tokensSaved ?? 0), T('cache.tokensSaved') || 'tokens saved by dedup'],
+      [v.semanticCache?.enabled ? compactNum(v.semanticCache?.entries ?? 0) : 'off', T('cache.entries') || 'semantic cache entries'],
     ].map(([n, l]) => `<div class="card"><div class="n">${esc(String(n))}</div><div class="l">${esc(l)}</div></div>`).join('');
-    $('ch2-note').textContent = (v.semanticCache?.reason || '') + (v.dedup ? ` · ${v.dedup.savedRatioPct ?? 0}% of sampled prompt tokens saved` : '');
+    $('ch2-note').textContent = (v.semanticCache?.reason || '')
+      + (v.dedup ? ` · ${v.dedup.savedRatioPct ?? 0}% of sampled prompt tokens saved` : '')
+      + (v.sampled != null ? ` · ${compactNum(v.sampled)} requests sampled` : '');
   },
 };
 
