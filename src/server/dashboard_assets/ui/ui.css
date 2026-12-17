@@ -306,6 +306,8 @@
 }
 .ui-tbl tbody tr:hover td { background: var(--table-row-hover); }
 .ui-tbl tbody tr:last-child td { border-bottom: 0; }
+.ui-th-sort { background:none;border:0;padding:0;font:inherit;color:inherit;cursor:pointer;min-height:24px; }
+.ui-th-sort:focus-visible { outline:var(--ui-focus-ring); outline-offset:2px; }
 .ui-tbl .num { text-align: right; font-variant-numeric: tabular-nums; }
 .ui-tbl .ui-row-actions { display: flex; justify-content: flex-end; gap: 2px; opacity: 0.55; }
 .ui-tbl tr:hover .ui-row-actions,
@@ -972,3 +974,47 @@
 .ui-disclose .body { padding: var(--sp-3); display: flex; flex-direction: column; gap: var(--sp-2); }
 .ui-disclose .hint { font-size: var(--fs-2); color: var(--color-text-muted); }
 @media (prefers-reduced-motion: reduce) { .ui-disclose > summary .chev { transition: none; } }
+
+/* dark-theme err text: #ef4444 on the 12% err tint over card is ~4.4:1;
+   lighten for text (fills/borders keep --ui-err), light theme already AA */
+.ui-badge.err, .ui-chip.err, .ui-error, .ui-btn.danger { color: #f87171; }
+html[data-theme="light"] .ui-badge.err, html[data-theme="light"] .ui-chip.err,
+html[data-theme="light"] .ui-error, html[data-theme="light"] .ui-btn.danger { color: var(--ui-err); }
+
+/* ── custom checkbox (design system) ───────────────────────────────────────
+   Native input semantics/keyboard kept; only the blue native rendering is
+   replaced. Switch/toggle-styled checkboxes keep their track rendering. */
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input) {
+  appearance: none; -webkit-appearance: none;
+  width: 18px; height: 18px; margin: 0; flex: 0 0 auto;
+  border: 1px solid var(--color-border); border-radius: 5px;
+  background: var(--color-bg-alt);
+  cursor: pointer; position: relative; vertical-align: middle;
+  transition: background 120ms ease-out, border-color 120ms ease-out;
+}
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):hover {
+  border-color: var(--color-primary);
+}
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):checked,
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate {
+  background: var(--color-primary); border-color: var(--color-primary);
+}
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):checked::after {
+  content: ""; position: absolute; left: 5px; top: 2px;
+  width: 5px; height: 9px;
+  border: solid var(--color-primary-ink); border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate::after {
+  content: ""; position: absolute; left: 3px; right: 3px; top: 7px; height: 2px;
+  background: var(--color-primary-ink); border-radius: 1px;
+}
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):focus-visible {
+  outline: var(--ui-focus-ring); outline-offset: 2px;
+}
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):disabled {
+  opacity: 0.45; cursor: not-allowed;
+}
+@media (prefers-reduced-motion: reduce) {
+  input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input) { transition: none; }
+}
