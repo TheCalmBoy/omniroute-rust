@@ -157,6 +157,9 @@ pub struct RequestLogEntry {
     /// true when the client asked for a stream
     #[serde(default)]
     pub stream: bool,
+    /// Why this account was selected (smart-selection reason code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_reason: Option<String>,
 }
 
 /// Cumulative counters for one `(combo, routed model)` pair.
@@ -362,6 +365,11 @@ pub struct AppState {
     /// Smart 429 handling: learned interval estimates, per-key+model
     /// cooldowns (persisted), pacing/selection state.
     pub ratelimit: crate::router::ratelimit::SmartRateLimiter,
+    /// Cache-aware affinity pins + selection stats (persisted, hash-keyed).
+    pub selection: crate::router::selection::SelectionStore,
+    /// Runtime selection config (dashboard settings group `selection`,
+    /// loaded at boot, refreshed on settings PATCH/POST).
+    pub selection_config: std::sync::RwLock<crate::router::selection::SelectionConfig>,
 }
 
 const MAX_AGGREGATES: usize = 4096;
@@ -555,6 +563,13 @@ impl AppState {
         let quota = crate::router::quota::QuotaTracker::load(&data_dir_for_stores);
         let ratelimit =
             crate::router::ratelimit::SmartRateLimiter::new(Some(&data_dir_for_stores));
+        let selection =
+            crate::router::selection::SelectionStore::new(Some(&data_dir_for_stores));
+        let selection_config = crate::server::settings_store::SettingsStore::new(
+            &data_dir_for_stores,
+        )
+        .load()
+        .selection;
         let aggregates_file = data_dir_for_stores.join("model-aggregates.json");
         let model_aggregates = load_model_aggregates(&aggregates_file, &history);
         let audit_dir = data_dir_for_stores.join("audit");
@@ -593,6 +608,8 @@ impl AppState {
             egress_throttles: std::sync::RwLock::new(egress_throttles),
             quota,
             ratelimit,
+            selection,
+            selection_config: std::sync::RwLock::new(selection_config),
         }
     }
 
@@ -981,6 +998,7 @@ impl AppState {
         self.maybe_save_aggregates(true);
         self.quota.flush_usage();
         self.ratelimit.flush(crate::router::quota::now_ms());
+        self.selection.flush(crate::router::quota::now_ms());
     }
 
     pub fn audit_snapshot(&self, limit: usize) -> Vec<AuditEntry> {
@@ -1603,6 +1621,7 @@ mod tests {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 stream: false,
+                selection_reason: None,
 
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
@@ -1648,6 +1667,7 @@ mod tests {
             prompt_tokens: 0,
             completion_tokens: 0,
             stream: false,
+            selection_reason: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
@@ -2081,6 +2101,7 @@ mod tests {
             prompt_tokens: 1,
             completion_tokens: 1,
             stream: false,
+            selection_reason: None,
 
             cache_read_tokens: 0,
             cache_write_tokens: 0,
@@ -2121,6 +2142,7 @@ mod tests {
             prompt_tokens: 0,
             completion_tokens: 0,
             stream: false,
+            selection_reason: None,
 
             cache_read_tokens: 0,
             cache_write_tokens: 0,

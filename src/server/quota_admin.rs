@@ -52,6 +52,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/v1/quota/limits", get(limits_get).put(limits_put))
         .route("/v1/quota/usage", get(usage_get))
         .route("/v1/quota/learned", get(learned_get))
+        .route("/v1/quota/selection", get(selection_get))
         .route("/v1/quota/reset", post(reset_post))
 }
 
@@ -596,6 +597,32 @@ pub async fn reset_post(
 // Tests
 // ---------------------------------------------------------------------------
 
+/// `GET /v1/quota/selection` — smart account-selection state: mode, pin
+/// count, affinity hit rate, estimated cache savings vs cold ingest, and
+/// per-reason selection counts. Dashboard panel is Eli's follow-up; the
+/// `selection` settings group (mode/TTL/thresholds/cache groups) is
+/// editable via PATCH /v1/settings.
+pub async fn selection_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let config = state
+        .selection_config
+        .read()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    let mut snapshot = state
+        .selection
+        .snapshot_json(&config, crate::router::quota::now_ms());
+    if let Some(map) = snapshot.as_object_mut() {
+        map.insert(
+            "generatedMs".into(),
+            json!(crate::router::quota::now_ms()),
+        );
+    }
+    (StatusCode::OK, Json(snapshot)).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,3 +803,4 @@ mod tests {
         assert!(rows[0]["retry_after_ms"].as_u64().unwrap() > 0);
     }
 }
+
