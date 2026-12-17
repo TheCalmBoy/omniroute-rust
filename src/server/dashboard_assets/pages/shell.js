@@ -59,7 +59,7 @@
     setJson(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
   };
 
-  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const navLabel = (it) => (typeof label === 'function' ? label(it.k, it.label) : it.label);
   const navSub = (it) => (typeof subLabel === 'function' ? subLabel(it.k, it.sub, it.subKey) || it.sub || '' : it.sub || '');
   const itemAccent = (id) => (typeof iconAccent === 'function' ? iconAccent(id) : 'currentColor');

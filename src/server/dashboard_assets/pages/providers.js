@@ -478,10 +478,9 @@
   // 4-up grid of provider tiles, and one stacked-card page per provider.
   // Colour comes from this fork's copper tokens, not upstream's lime.
 
-  // Stable per-provider hue: same id always gets the same colour, so the grid
-  // is scannable without shipping a logo pack. Saturation is kept moderate so
-  // eleven of these side by side don't turn into confetti.
-  const TINTS = ['#e5ac82', '#8fb8a3', '#9aa8d8', '#d79a9a', '#c9a86a', '#8fc0c6', '#b79ad4', '#a8c47a', '#d4a0c0', '#84a9c9'];
+  // One accent only (UI-PLAN): the old per-provider rainbow tints are gone,
+  // so every provider tile carries the same copper accent.
+  const TINTS = ['var(--color-primary)'];
   function tintFor(id, offset) {
     let h = 0;
     const s = String(id || '');
@@ -543,16 +542,16 @@
   }
 
   function availTile(p) {
-    const kinds = (p.serviceKinds || []).slice(0, 1).map((k) => KIND_LABEL[k] || k).join('');
+    const kinds = arr(p.serviceKinds).slice(0, 1).map((k) => KIND_LABEL[k] || k).join('');
     return `<article class="pv-tile pv-tile-add" data-act="addconn" data-provider="${esc(p.id)}" tabindex="0" role="button"
         aria-label="${'Add ' + esc(p.name || p.id)}">
       <div class="pv-tile-top">
-        <span class="pv-logo pv-logo-tile muted" style="--tint:${esc(p.color || 'currentColor')}">${icon(esc(p.icon || 'dns'))}</span>
+        <span class="pv-logo pv-logo-tile muted" style="--tint:${safeColor(p.color, 'currentColor')}">${icon(esc(p.icon || 'dns'))}</span>
         <div class="pv-tile-id"><h3 title="${esc(p.id)}">${esc(p.name || p.id)}</h3>
           ${kinds ? `<span class="ui-chip">${esc(kinds)}</span>` : ''}</div>
         <span class="ui-iconbtn" aria-hidden="true">${icon('add')}</span>
       </div>
-      <div class="pv-tile-foot"><span class="ui-small ui-muted">${(p.models || []).length || '—'} models</span>
+      <div class="pv-tile-foot"><span class="ui-small ui-muted">${arr(p.models).length || '—'} models</span>
         <span class="ui-small">Add</span></div>
     </article>`;
   }
@@ -612,7 +611,7 @@
     return `<div class="pv-detail" data-detail="${esc(g.id)}">
       <div class="pv-dhead">
         <nav class="pvd-crumb"><button class="pvd-back" data-nav="back">${icon('arrow_back')}All providers</button></nav>
-        <span class="pv-logo pv-logo-lg" style="--tint:${esc(p.color || 'currentColor')}">${icon(esc(p.icon || 'dns'))}</span>
+        <span class="pv-logo pv-logo-lg" style="--tint:${safeColor(p.color, 'currentColor')}">${icon(esc(p.icon || 'dns'))}</span>
         <div class="pv-dhead-id"><h1>${esc(p.name || g.id)}</h1>
           <div class="pv-sub">${esc(g.conns.length + (g.conns.length === 1 ? ' connection' : ' connections'))}${chips.length ? ' · ' : ''}${chips.join('')}</div></div>
         <div class="pv-dhead-acts">
