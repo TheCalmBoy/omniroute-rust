@@ -256,10 +256,46 @@ async fn subscription_fanout_obeys_global_attempt_budget_for_quota_and_auth() {
         mock.refusal_status.store(status, Ordering::SeqCst);
         let response = chat(state, "antigravity/gemini-3-flash", false).await;
         assert_eq!(response.status().as_u16(), status as u16);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains(&format!("attempts: {MAX_GLOBAL_ATTEMPTS}")),
+            "status {status}: terminal count is the real dispatch count: {body}"
+        );
         let count = mock.requests.lock().unwrap().len();
         assert_eq!(count, MAX_GLOBAL_ATTEMPTS, "status {status}: bounded sibling fanout");
         task.abort();
     }
+}
+
+#[tokio::test]
+async fn subscription_refresh_retries_draw_from_the_same_attempt_budget() {
+    use omniroute_rust::router::combo::MAX_GLOBAL_ATTEMPTS;
+    let (state, _dir, mock, task) = setup("antigravity", false).await;
+    let first = state.provider_connections.get("account").unwrap();
+    for index in 0..MAX_GLOBAL_ATTEMPTS + 5 {
+        let mut connection = first.clone();
+        connection.id = format!("refresh-sibling-{index}");
+        // Refresh tokens stay: each sibling's 401 earns one refresh retry,
+        // and that second dispatch must count against the same cap.
+        state.provider_connections.upsert(connection).unwrap();
+    }
+    omniroute_rust::server::admin::refresh_account_pool(&state, "antigravity");
+    mock.refusal_status.store(401, Ordering::SeqCst);
+    let response = chat(state, "antigravity/gemini-3-flash", false).await;
+    assert_eq!(response.status().as_u16(), 401);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains(&format!("attempts: {MAX_GLOBAL_ATTEMPTS}")),
+        "terminal count includes refresh retries: {body}"
+    );
+    assert_eq!(
+        mock.requests.lock().unwrap().len(),
+        MAX_GLOBAL_ATTEMPTS,
+        "refresh retries cannot double the sibling fan-out past the cap"
+    );
+    task.abort();
 }
 
 #[tokio::test]

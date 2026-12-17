@@ -7,7 +7,8 @@
 
 use crate::server::combos_admin::ComboTarget;
 use crate::state::AppState;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Hard limits (comboPredicates.ts).
 pub const MAX_COMBO_DEPTH: usize = 3;
@@ -18,6 +19,51 @@ pub const MAX_FALLBACK_WAIT_MS: u64 = 5_000;
 pub const COMBO_LOOP_SAFETY_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
 pub const COMBO_SAFETY_DRAIN_MS: u64 = 2_000;
 pub const UNAVAILABLE_LABEL_GRACE_MS: u64 = 60_000;
+
+/// The per-request global attempt budget: every actual upstream dispatch —
+/// a candidate's first try, a sibling-account retry, a free-lane credential
+/// rotation or warm-session retry, and a subscription refresh retry — takes
+/// one slot before it goes on the wire, so [`MAX_GLOBAL_ATTEMPTS`] bounds
+/// the real number of upstream calls one client request can fan out to and
+/// the terminal `attempts:` count is that same number. Candidates skipped
+/// by a local gate never take a slot: they never dispatched. Clones share
+/// one counter; the dispatch loops are sequential, the atomic only exists
+/// so the budget can ride in contexts that cross `await` points.
+#[derive(Debug, Clone)]
+pub struct AttemptBudget {
+    used: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+
+impl AttemptBudget {
+    pub fn new() -> Self {
+        Self::with_limit(MAX_GLOBAL_ATTEMPTS)
+    }
+
+    pub fn with_limit(limit: usize) -> Self {
+        Self { used: Arc::new(AtomicUsize::new(0)), limit }
+    }
+
+    /// Take one dispatch slot. `false` means the cap is spent and the
+    /// caller must not dispatch.
+    pub fn try_take(&self) -> bool {
+        self.used
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                (used < self.limit).then_some(used + 1)
+            })
+            .is_ok()
+    }
+
+    /// Dispatches taken so far — the accurate terminal attempt count.
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::SeqCst)
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.used() >= self.limit
+    }
+}
 
 /// Supported strategy ids (for /v1 + validation). `failover` is an accepted
 /// alias of `priority`.
@@ -1167,6 +1213,20 @@ mod load_order_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attempt_budget_caps_every_dispatch_and_counts_exactly() {
+        let budget = AttemptBudget::with_limit(3);
+        let sibling = budget.clone();
+        assert!(budget.try_take());
+        assert!(sibling.try_take(), "clones share one counter");
+        assert!(!budget.exhausted());
+        assert!(sibling.try_take());
+        assert!(budget.exhausted());
+        assert!(!budget.try_take(), "the cap is hard, not advisory");
+        assert_eq!(budget.used(), 3, "used is the exact dispatch count");
+        assert_eq!(AttemptBudget::new().used(), 0);
+    }
     use crate::config::ComboConfig;
     use crate::state::AppState;
 

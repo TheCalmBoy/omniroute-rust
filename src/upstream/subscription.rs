@@ -179,6 +179,19 @@ pub async fn execute(
     state: &Arc<AppState>, provider: &str, connection_id: &str, model: &str,
     base_url: &str, body: Value,
 ) -> Result<UpstreamResponse, ApiError> {
+    execute_with_budget(
+        state, provider, connection_id, model, base_url, body,
+        &crate::router::combo::AttemptBudget::new(),
+    ).await
+}
+
+/// [`execute`] drawing each dispatch — including the refresh retry after a
+/// 401 — from the caller's per-request attempt budget, so a sibling fan-out
+/// cannot double its upstream calls through token refreshes.
+pub async fn execute_with_budget(
+    state: &Arc<AppState>, provider: &str, connection_id: &str, model: &str,
+    base_url: &str, body: Value, budget: &crate::router::combo::AttemptBudget,
+) -> Result<UpstreamResponse, ApiError> {
     let mut oauth = state.oauth.credentials(state, connection_id, None).await?;
     for attempt in 0..2 {
         let conn = state.provider_connections.get(connection_id)
@@ -222,6 +235,16 @@ pub async fn execute(
             let version = std::env::var("ANTIGRAVITY_CLIENT_VERSION").unwrap_or_else(|_| "2.5.5".into());
             headers.push(("accept".into(), "text/event-stream".into()));
             headers.push(("user-agent".into(), format!("antigravity/ide/{version} darwin/arm64")));
+        }
+        if !budget.try_take() {
+            // The first dispatch is pre-checked by the caller, so reaching
+            // here spent means the refresh retry has no slot: keep the
+            // upstream's 401 verdict instead of inventing a gateway error.
+            return Err(if attempt == 0 {
+                ApiError::new(503, "global attempt budget exhausted")
+            } else {
+                ApiError::new(401, "OAuth account rejected; global attempt budget exhausted before refresh retry")
+            });
         }
         let response = dispatch(
             state, provider, connection_id, conn.proxy_url.as_deref(), &url,

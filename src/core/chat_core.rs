@@ -8,7 +8,7 @@
 use crate::errors::{has_terminal_quota_code, has_terminal_quota_text, ApiError, FailureKind};
 use crate::format::Format;
 use crate::registry::{Format as ProvFormat, RegistryEntry};
-use crate::router::combo::{self, MAX_GLOBAL_ATTEMPTS};
+use crate::router::combo::{self, AttemptBudget};
 use crate::router::quota::{Permit, Verdict};
 use crate::sse::{frame_data, frame_event, frame_keepalive, SseEvent, SseParser, DONE_MARKER};
 use crate::state::AppState;
@@ -851,7 +851,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // Operator-set in `quota-limits.json` (default 5s in `QuotaLimits`); read
     // once per request so a dashboard edit cannot change it mid-flight.
     let queue_wait_ms = state.quota.limits().queue_wait_ms;
-    let mut attempts = 0usize;
+    // One budget for the whole request: every dispatch below — candidate,
+    // sibling-account retry, free-lane rotation/warm retry, subscription
+    // refresh retry — takes a slot at the wire (see `AttemptBudget`), so
+    // the cap bounds real upstream calls and the terminal count is exact.
+    // A candidate a local gate skips takes no slot and is not an attempt.
+    let attempt_budget = AttemptBudget::new();
     // Set once a candidate actually reached the upstream. A candidate that the
     // quota gate skipped without dispatching must not be reported as a
     // dispatched failure (that is what decides 429 vs 503 below).
@@ -861,11 +866,6 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // "nothing could run" answer into a 429 with Retry-After instead of a bare
     // 503 (`comboAttemptLoop.ts:803-819@v3.8.55`).
     let mut quota_gate = QuotaDenial::default();
-    // Upstream requests issued beyond the candidate count (sibling retries of
-    // one candidate after a credential-scoped quota refusal). Folded into
-    // `attempts` both at the top of each candidate and once more when the pass
-    // loop ends, so the global cap bounds the real number of upstream calls.
-    let mut extra_attempts = 0usize;
     let mut last_err: Option<ApiError> = None;
     // Every upstream failure seen in this loop, used to pick the terminal
     // classification (see `terminal_error`).
@@ -898,11 +898,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         // that happens to list that provider.
         let mut probed_providers: Vec<String> = Vec::new();
         for cand in candidates.iter() {
-            // Sibling retries spent on earlier candidates count against the
-            // same cap as the candidates themselves.
-            attempts = attempts.saturating_add(extra_attempts);
-            extra_attempts = 0;
-            if attempts >= MAX_GLOBAL_ATTEMPTS || Instant::now() >= deadline {
+            if attempt_budget.exhausted() || Instant::now() >= deadline {
                 break 'passes;
             }
             // `fallbackOnlyOnQuotaExhaustion` (steps.ts@v3.8.55): a protected
@@ -1060,7 +1056,6 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     }
                 }
             }
-            attempts += 1;
             if probe {
                 tracing::warn!(provider = %cand.provider, model = %cand.model, "half-open probe of soft-skipped candidate");
             }
@@ -1093,15 +1088,13 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     started,
                     tokens_saved,
                     compressed_flag,
+                    &attempt_budget,
                 )
                 .await;
                 AttemptOutcome::Dispatched(account, result)
             } else {
             let mut accounts_left = state.accounts_for(&cand.provider).len().max(1);
             let mut tried_keys: Vec<String> = Vec::new();
-            // The candidate itself was already counted by `attempts += 1`
-            // above; only the sibling retries are extra upstream calls.
-            let mut first_try = true;
             // Non-streamed requests reserve their estimated tokens at
             // admission so a concurrent burst cannot all pass a token check
             // none of them has been charged for; settlement reconciles to
@@ -1161,6 +1154,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             lane_session: None,
                             lane_egress: None,
                             quota_permit: Some(permit.clone()),
+                            attempt_budget: attempt_budget.clone(),
                         },
                     )
                     .await;
@@ -1181,14 +1175,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         TryResult::Responded(_, None, _) => {}
                         _ => permit.release(0, 0),
                     };
-                    // Each sibling retry is a real upstream request, so it
-                    // must draw from the same global attempt budget the
-                    // candidate loop is bounded by; otherwise one candidate
-                    // could fan out to every account and overshoot the cap.
-                    if !first_try {
-                        extra_attempts += 1;
-                    }
-                    first_try = false;
+                    // Each sibling retry is a real upstream request and
+                    // took its own slot from `attempt_budget` at dispatch
+                    // time inside `try_candidate`; the check below stops
+                    // the fan-out once the global cap is spent.
                     // An upstream quota refusal answers *this credential*, not
                     // the model: each account carries its own subscription
                     // budget, so a spent sibling must not park an id the other
@@ -1221,7 +1211,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     );
                     accounts_left = accounts_left.saturating_sub(1);
                     if accounts_left == 0
-                        || attempts.saturating_add(extra_attempts) >= MAX_GLOBAL_ATTEMPTS
+                        || attempt_budget.exhausted()
                         || Instant::now() >= deadline {
                         break AttemptOutcome::Dispatched(account, out);
                     }
@@ -1461,13 +1451,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
 
     // all candidates exhausted → combo diagnostics error (parity:
     // errorResponseWithComboDiagnostics)
-    // Sibling retries of the last candidate fold here: the per-candidate fold
-    // only runs when another candidate starts, so the final retries would
-    // otherwise be missing from `attempts`.
-    attempts = attempts.saturating_add(extra_attempts);
+    // Exact upstream dispatch count: sibling retries, free-lane rotations
+    // and refresh retries each took a budget slot at the wire, and a
+    // locally gated candidate took none.
+    let attempts = attempt_budget.used();
     let terminal = terminal_error_for_lanes(&lanes, last_err);
-    // `attempts` counts candidates that reached the draw, so it cannot tell a
-    // quota-skipped candidate from a dispatched one; `dispatched_any` can.
+    // `dispatched_any` tracks whether any candidate produced a verdict
+    // (including a local free-lane quota verdict with no dispatch), which
+    // is what selects the terminal status below.
     // When nothing could even be dispatched, the honest upstream status is
     // "temporarily unavailable", not a bare bad gateway, and callers get a
     // Retry-After so they can wait for the cooldown instead of giving up.
@@ -2380,6 +2371,7 @@ fn is_opencode_free_lane(provider: &str, model: &str) -> bool {
 ///
 /// Returns the account behind the outcome so the caller can name the same
 /// circuit key in its success/failure bookkeeping.
+#[allow(clippy::too_many_arguments)]
 async fn try_free_lane_candidate(
     state: &Arc<AppState>,
     req: &ChatRequest,
@@ -2388,6 +2380,7 @@ async fn try_free_lane_candidate(
     started: Instant,
     tokens_saved: i64,
     compressed: bool,
+    attempt_budget: &AttemptBudget,
 ) -> (Option<crate::state::AccountCredential>, TryResult) {
     use crate::opencode_free_budget::{self as budget, Begin};
 
@@ -2412,9 +2405,22 @@ async fn try_free_lane_candidate(
     // A tunnel failure is retried on the next proxy exit, not reported as a
     // quota/deadline verdict; keep the last one in case the whole pool fails.
     let mut last_egress_error: Option<ApiError> = None;
+    // Last quota verdict, returned when the global attempt budget runs out
+    // mid-rotation: the cap must stop the fan-out without inventing a new
+    // verdict or losing the upstream's own.
+    let mut last_free_quota: Option<(ApiError, u128)> = None;
     let slot_deadline = Instant::now() + Duration::from_millis(budget::SLOT_WAIT_MS);
     let mut last_account: Option<crate::state::AccountCredential> = None;
     loop {
+        if attempt_budget.exhausted() {
+            if let Some((error, retry_after_ms)) = last_free_quota.take() {
+                return (last_account, TryResult::FreeQuota(error, retry_after_ms));
+            }
+            if let Some(error) = last_egress_error.take() {
+                return (last_account, TryResult::Next(error));
+            }
+            return (last_account, TryResult::Next(attempt_budget_error()));
+        }
         match budget::begin(&credentials, &limits, &tried, now_ms()) {
             Begin::Ready(credential, guard) => {
                 let circuit_key = credential
@@ -2441,6 +2447,7 @@ async fn try_free_lane_candidate(
                         lane_session: Some(lane_session.clone()),
                         lane_egress: Some(credential.egress.clone()),
                         quota_permit: None,
+                        attempt_budget: attempt_budget.clone(),
                     },
                 )
                 .await;
@@ -2453,6 +2460,7 @@ async fn try_free_lane_candidate(
                         // already-accepted (warm) session; only a 429 on that
                         // retry proves the quota itself is exhausted.
                         if state.config.opencode_free_session_fallback
+                            && !attempt_budget.exhausted()
                             && !warm_retried
                             && budget::classify_quota_429(retry_after_ms)
                                 == budget::QuotaClass::Daily
@@ -2501,6 +2509,7 @@ async fn try_free_lane_candidate(
                                     started,
                                     tokens_saved,
                                     compressed,
+                                    attempt_budget,
                                 )
                                 .await
                                 {
@@ -2573,6 +2582,7 @@ async fn try_free_lane_candidate(
                                 "opencode free lane: low-usage 429 — suspected session admission rather than quota exhaustion; short cooldown only"
                             );
                         }
+                        last_free_quota = Some((error.clone(), retry_after_ms));
                         tried.push(credential.bucket);
                         if outcome.egress_learned {
                             // A second account of the same model failed inside
@@ -2684,6 +2694,9 @@ async fn try_free_lane_candidate(
                         .into_iter()
                         .take(WARM_PROBE_ATTEMPTS)
                     {
+                        if attempt_budget.exhausted() {
+                            break;
+                        }
                         let Begin::Ready(probe_credential, probe_guard) =
                             budget::begin_warm_probe(&credentials, &limits, &tried, now_ms())
                         else {
@@ -2706,6 +2719,7 @@ async fn try_free_lane_candidate(
                             started,
                             tokens_saved,
                             compressed,
+                            attempt_budget,
                         )
                         .await;
                         match result {
@@ -2774,6 +2788,7 @@ async fn free_warm_retry(
     started: Instant,
     tokens_saved: i64,
     compressed: bool,
+    attempt_budget: &AttemptBudget,
 ) -> Option<(Option<crate::state::AccountCredential>, TryResult)> {
     let circuit_key = credential
         .account
@@ -2795,6 +2810,7 @@ async fn free_warm_retry(
             lane_session: Some(warm_session.to_string()),
             lane_egress: Some(credential.egress.clone()),
             quota_permit: None,
+            attempt_budget: attempt_budget.clone(),
         },
     )
     .await;
@@ -2806,6 +2822,15 @@ fn now_ms() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+/// The verdict when the request-wide attempt cap is spent before a
+/// dispatch could go on the wire. Callers pre-check the budget, so this is
+/// the backstop that keeps the cap hard even if a retry path forgets.
+fn attempt_budget_error() -> ApiError {
+    let mut error = ApiError::new(503, "global attempt budget exhausted");
+    error.code = "attempt_budget_exhausted".to_string();
+    error
 }
 
 /// Execute one candidate end-to-end: translate → upstream → translate back.
@@ -2829,6 +2854,9 @@ struct AttemptContext {
     /// token charge stay open until the pump settles the final usage.
     /// `None` on the free lane, whose budget reservations live elsewhere.
     quota_permit: Option<Arc<Permit>>,
+    /// The request-wide attempt budget; `try_candidate` takes a slot at
+    /// the actual dispatch so every retry path is bounded and counted.
+    attempt_budget: AttemptBudget,
 }
 
 /// Fields an OpenAI Chat message may carry to OpenCode Go.
@@ -4049,8 +4077,9 @@ async fn try_candidate(
         let base = account.base_url.clone()
             .or_else(|| state.base_url_for(&state.registry, &cand.provider))
             .unwrap_or_else(|| entry.base_url.clone());
-        match crate::upstream::subscription::execute(
+        match crate::upstream::subscription::execute_with_budget(
             state, &cand.provider, &account.connection_id, &cand.model, &base, upstream_body,
+            &ctx.attempt_budget,
         ).await {
             Ok(response) => Ok(response),
             Err(error) => return TryResult::Next(error),
@@ -4085,6 +4114,12 @@ async fn try_candidate(
             Ok(v) => v,
             Err(e) => return TryResult::Next(e),
         };
+        // The slot is taken here, at the wire: local refusals above
+        // (translation, egress resolution) never dispatched and must not
+        // consume the cap or inflate the terminal attempt count.
+        if !ctx.attempt_budget.try_take() {
+            return TryResult::Next(attempt_budget_error());
+        }
         state
             .upstream
             .execute_via(
@@ -8015,6 +8050,10 @@ mod quota_dispatch_tests {
             .unwrap();
         assert!(retry_after > 0, "retry_after must be positive");
         let body = body_text(resp).await;
+        assert!(
+            body.contains("attempts: 0"),
+            "a quota-gated candidate never dispatched, so it is not an attempt: {body}"
+        );
         assert!(body.contains("rpm"), "the body names the limit: {body}");
         assert!(body.contains("quota"), "the body names the refusal: {body}");
         assert_eq!(lanes.a.load(Ordering::SeqCst), 0, "nothing was dispatched");

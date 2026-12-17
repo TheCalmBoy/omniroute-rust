@@ -1866,6 +1866,13 @@ async fn opencode_free_lane_learns_the_egress_scope_and_stops_probing() {
         vec!["acct-a", "acct-b"],
         "the same candidate is retried on the sibling account first"
     );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("attempts: 2"),
+        "terminal count includes the sibling retry, not just the candidate: {body}"
+    );
     assert_eq!(body["error"]["type"], "rate_limit_error", "{body}");
 
     let token = management_token(&gw).await;
