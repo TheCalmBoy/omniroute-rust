@@ -50,7 +50,7 @@
 
   const SECTIONS = [
     {
-      id: 'compression', title: 'Compression defaults', path: 'compression_defaults',
+      id: 'compression', title: 'Compression defaults', path: 'compression_defaults', inert: true,
       blurb: 'Used by combos and providers that do not set their own.',
       fields: [
         { key: 'enabled', label: 'Compress by default', type: 'bool', help: 'Off means new combos send the request unchanged.' },
@@ -62,7 +62,7 @@
       ],
     },
     {
-      id: 'cache', title: 'Prompt cache', path: 'prompt_cache',
+      id: 'cache', title: 'Prompt cache', path: 'prompt_cache', inert: true,
       blurb: 'What the gateway keeps stable across requests so upstream caches still hit.',
       fields: [
         { key: 'strip_historical_reasoning', label: 'Strip historical reasoning', type: 'bool', help: 'Drops old thinking blocks from the prompt.' },
@@ -72,7 +72,7 @@
       ],
     },
     {
-      id: 'timeouts', title: 'Upstream timeouts', path: 'provider_defaults',
+      id: 'timeouts', title: 'Upstream timeouts', path: 'provider_defaults', inert: true,
       blurb: 'Per-connection defaults; a provider or connection can override any of these.',
       fields: [
         { key: 'request_timeout_ms', label: 'Request timeout', type: 'int', unit: 'ms', help: 'Total budget for one upstream request.' },
@@ -82,7 +82,7 @@
       ],
     },
     {
-      id: 'routing', title: 'Routing defaults', path: 'proxy_defaults',
+      id: 'routing', title: 'Routing defaults', path: 'proxy_defaults', inert: true,
       blurb: 'Applied when a combo or provider has no strategy of its own.',
       fields: [
         { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'How a combo picks its next connection.' },
@@ -91,7 +91,7 @@
       ],
     },
     {
-      id: 'logs', title: 'Log retention', path: 'log_retention',
+      id: 'logs', title: 'Log retention', path: 'log_retention', inert: true,
       blurb: 'How much request history the dashboard keeps on disk.',
       fields: [
         { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', help: 'Older entries are pruned.' },
@@ -99,7 +99,7 @@
       ],
     },
     {
-      id: 'ui', title: 'Dashboard preferences', path: 'ui',
+      id: 'ui', title: 'Dashboard preferences', path: 'ui', inert: true,
       blurb: 'Yours, not the gateway\'s: these change how this dashboard renders.',
       fields: [
         { key: 'theme', label: 'Theme', type: 'select', options: THEMES },
@@ -111,7 +111,7 @@
     },
   ];
 
-  const state = { loading: true, error: null, doc: null, draft: null, runtime: null, saving: false };
+  const state = { loading: true, error: null, doc: null, draft: null, runtime: null, saving: false, catalog: null, catalogError: null, catalogBusy: false };
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const icon = (name) => `<span class="material-symbols-outlined">${name}</span>`;
@@ -144,9 +144,9 @@
     return { patch: out, count };
   }
 
-  function ctl(f, path) {
+  function ctl(f, path, inert) {
     const v = at(state.draft, path);
-    const attrs = `data-path="${esc(path)}" data-type="${f.type}" aria-label="${esc(f.label)}"`;
+    const attrs = `data-path="${esc(path)}" data-type="${f.type}" aria-label="${esc(f.label)}"${inert ? ' disabled aria-disabled="true"' : ''}`;
     if (f.type === 'bool') {
       return `<label class="ui-toggle st-toggle"><input type="checkbox" ${attrs} ${v ? 'checked' : ''}><span></span></label>`;
     }
@@ -184,13 +184,50 @@
       const off = f.zeroMeansOff && (v === 0 || v === null) ? '<span class="st-off">off</span>' : '';
       return `<div class="st-row">
         <div class="st-row-label"><b>${esc(f.label)}</b>${f.help ? `<div class="ui-help">${esc(f.help)}</div>` : ''}</div>
-        <div class="st-row-ctl">${ctl(f, path)}${off}</div>
+        <div class="st-row-ctl">${ctl(f, path, sec.inert)}${off}</div>
       </div>`;
     }).join('');
-    return `<section class="ui-card st-sec" data-sec="${esc(sec.id)}">
-      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span></div>
+    return `<section class="ui-card st-sec${sec.inert ? ' st-inert' : ''}" data-sec="${esc(sec.id)}">
+      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}</div>
       <div class="st-rows">${rows}</div>
     </section>`;
+  }
+
+  function catalogHtml() {
+    const c = state.catalog;
+    let inner;
+    if (state.catalogError) inner = `<div class="ui-error" role="alert">${esc(state.catalogError)}</div>`;
+    else if (!c) inner = '<div class="ui-muted">Reading model catalog…</div>';
+    else {
+      const cached = c.cachedAtMs ? new Date(Number(c.cachedAtMs)).toLocaleString() : 'never';
+      inner = `<dl class="st-ro">
+        <div><dt>Models</dt><dd>${esc(c.models == null ? '—' : c.models)}</dd></div>
+        <div><dt>Auto-update</dt><dd>${c.autoUpdate ? 'on' : 'off'}</dd></div>
+        <div><dt>TTL</dt><dd>${esc(c.ttlHours == null ? '—' : c.ttlHours + ' h')}</dd></div>
+        <div><dt>Cached</dt><dd>${esc(cached)}</dd></div>
+      </dl>
+      <div class="st-ro-note">Capability metadata (context, vision, reasoning) for combos and model pickers.${c.url ? ' Source: <code>' + esc(c.url) + '</code>.' : ''}</div>`;
+    }
+    return `<section class="ui-card st-sec">
+      <div class="ui-card-head"><h2>Model catalog</h2><span class="st-sec-blurb">capability metadata freshness</span><span class="ui-spacer"></span>
+      <button class="ui-btn ghost" data-act="catalog-refresh" ${state.catalogBusy ? 'disabled' : ''}>${icon('refresh')}${state.catalogBusy ? 'Refreshing…' : 'Refresh now'}</button></div>
+      <div class="ui-card-body">${inner}</div></section>`;
+  }
+
+  async function loadCatalog() {
+    try { state.catalog = await api('/v1/model-catalog'); state.catalogError = null; }
+    catch (e) { state.catalogError = (e && e.message) || 'Could not read model catalog'; }
+    paint();
+  }
+
+  async function refreshCatalog() {
+    state.catalogBusy = true; paint();
+    try {
+      const r = await api('/v1/model-catalog/refresh', { method: 'POST' });
+      toast(r && r.ok ? 'Catalog refreshed · ' + (r.models || 0) + ' models' : ((r && r.detail) || 'Catalog refresh failed'), !!(r && r.ok));
+    } catch (e) { toast((e && e.message) || 'Catalog refresh failed', false); }
+    state.catalogBusy = false;
+    await loadCatalog();
   }
 
   function runtimeHtml() {
@@ -236,14 +273,17 @@
         <button class="ui-btn ghost" data-act="retry">${icon('refresh')}Try again</button>
       </div></div>`;
     }
-    return SECTIONS.map(sectionHtml).join('') + runtimeHtml();
+    const updated = state.doc && state.doc.updated_at_ms ? new Date(Number(state.doc.updated_at_ms)).toLocaleString() : null;
+    return `<section class="ui-card st-sec"><div class="ui-card-body">
+      <div role="note">The document sections below are <b>stored only — the gateway does not enforce them yet</b>, so their controls are disabled rather than pretending to work. Effective behaviour comes from the runtime limits card${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
+    </div></section>` + catalogHtml() + SECTIONS.map(sectionHtml).join('') + runtimeHtml();
   }
 
   function barHtml() {
     const d = state.doc ? diff() : { count: 0 };
     return `<div class="ui-card ui-toolbar" id="st-toolbar">
       <span class="ui-eyebrow">Settings</span>
-      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Everything matches the saved document'}</span>
+      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Stored document is read-only until the gateway enforces it'}</span>
       <span class="ui-spacer"></span>
       <button class="ui-btn ghost" data-act="revert" ${d.count && !state.saving ? '' : 'disabled'}>${icon('undo')}Revert</button>
       <button class="ui-btn primary" data-act="save" ${d.count && !state.saving ? '' : 'disabled'}>${icon(state.saving ? 'hourglass_empty' : 'save')}${state.saving ? 'Saving…' : 'Save changes'}</button>
@@ -320,6 +360,7 @@
       if (act === 'retry') { state.error = null; state.loading = true; paint(); load(); }
       if (act === 'revert') { state.draft = JSON.parse(JSON.stringify(state.doc)); paint(); }
       if (act === 'save') save();
+      if (act === 'catalog-refresh') refreshCatalog();
     });
   }
 
@@ -361,6 +402,7 @@
       state.error = (e && e.message) || 'Could not read settings';
     }
     paint();
+    loadCatalog();
   }
 
   async function save() {

@@ -72,7 +72,17 @@
 .pv-avail-foot { display: flex; align-items: center; gap: var(--sp-2); }
 .pv-mrow-model { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .pv-mrow-model .ui-mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pv-caps { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.pv-xrow { display: grid; grid-template-columns: minmax(110px,1fr) minmax(130px,1.2fr) auto; gap: 6px; align-items: center; margin-bottom: 6px; }
+.pv-verdict { border: 1px solid var(--color-border); border-radius: var(--r-2); padding: var(--sp-3); display: grid; gap: 6px; font-size: var(--fs-2); }
+@media (max-width: 560px) { .pv-xrow { grid-template-columns: 1fr; } }
 
+.pv-tile { transition: border-color .15s ease, transform .15s ease; }
+.pv-tile:hover { transform: translateY(-1px); }
+.pv-tile-meta { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.pv-active-filters { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 0 0 var(--sp-3); }
+.pv-advanced { border: 1px solid var(--color-border); border-radius: var(--r-2); padding: var(--sp-3); margin-top: var(--sp-2); }
+.pv-advanced summary { cursor: pointer; font-weight: 600; font-size: var(--fs-3); }
 @media (max-width: 860px) {
   #pv-toolbar { flex-wrap: wrap; }
   .pv-search { flex: 1 1 100%; max-width: none; }
@@ -372,7 +382,9 @@
       ? `<span class="ui-mono">${esc(c.api_key)}</span>`
       : (c.baseUrl ? '<span class="ui-small ui-muted">base URL only</span>' : '<span class="ui-muted">—</span>');
     return `<tr data-conn="${esc(c.id)}">
-      <td><span class="pv-name" title="${esc(c.name || c.id)}">${esc(c.name || c.id)}</span></td>
+      <td><span class="pv-name" title="${esc(c.name || c.id)}">${esc(c.name || c.id)}</span>
+        <div class="pv-tile-meta">${[c.proxyUrl ? chip('via proxy') : '', c.last_error ? chip('last error', 'err') : '', arr(c.models).length ? chip(arr(c.models).length + ' models') : '', c.syncedAtMs ? chip('synced ' + relTime(c.syncedAtMs)) : chip('never synced', 'warn')].filter(Boolean).join('')}</div>
+        ${c.last_error ? `<div class="ui-small" style="color:var(--ui-err)" title="${esc(c.last_error)}">${esc(String(c.last_error).slice(0, 90))}</div>` : ''}</td>
       <td class="pv-key">${key}</td>
       <td class="pv-col-status">${chip(st.label, st.cls, !!st.cls)}</td>
       <td class="num pv-col-num pv-hide-sm" title="Position in the provider's account pool">${idx + 1}</td>
@@ -519,6 +531,16 @@
     const synced = g.conns.map((c) => num(c.syncedAtMs)).filter(Boolean);
     const lastSync = synced.length ? relTime(Math.max.apply(null, synced)) : 'never';
     const host = String(g.p.baseUrl || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    const quota = state.quotas[g.id] || {};
+    const live = state.live.get(g.id) || {};
+    const egress = g.conns.filter((c) => c.proxyUrl).length;
+    const kinds = (g.p.serviceKinds || []).slice(0, 4).map((k) => chip(KIND_LABEL[k] || k)).join('');
+    const metaChips = [
+      quota.severity ? chip('quota ' + quota.severity + (quota.windowHits != null ? ' · ' + quota.windowHits + ' hits' : ''), quota.severity === 'critical' ? 'err' : quota.severity === 'warning' ? 'warn' : 'ok') : '',
+      live.inFlight ? chip(live.inFlight + ' in flight') : '',
+      egress ? chip(egress + ' via proxy') : '',
+      kinds,
+    ].filter(Boolean).join('');
     return `<article class="pv-tile" data-tile="${esc(g.id)}" tabindex="0" role="link"
         style="--tint:${tint}"
         aria-label="${esc(g.p.name || g.id)} — ${esc(statusLabel)}">
@@ -536,6 +558,7 @@
         <div><dt>Errors</dt><dd class="num ${st.err ? 'bad' : ''}">${st.err || 0}</dd></div>
         <div><dt>${cd > 0 ? 'Cooldown' : 'Last sync'}</dt><dd class="num">${cd > 0 ? esc(fmtDur(cd)) : esc(lastSync)}</dd></div>
       </dl>
+      ${metaChips ? `<div class="pv-tile-meta">${metaChips}</div>` : ''}
       ${lastErr ? `<div class="pv-tile-err" title="${esc(lastErr)}">${esc(lastErr)}</div>` : ''}
       <div class="pv-tile-foot">
         <span class="ui-small ui-muted">${esc(g.p.freeTier ? 'free tier' : 'paid')}</span>
@@ -639,7 +662,7 @@
         <div class="pv-block-head"><h2>Routing</h2></div>
         <div class="pvd-row"><div><b>Account strategy</b>
             <div class="ui-small ui-muted">How requests are spread across this provider's accounts.</div></div>
-          <select class="ui-select" data-field="strategy" data-provider="${esc(g.id)}">
+          <select class="ui-select" aria-label="Account strategy" data-field="strategy" data-provider="${esc(g.id)}">
             <option value="">Inherit global default</option>
             <option value="round_robin">Round robin</option>
             <option value="fill_first">Fill first</option>
@@ -647,7 +670,7 @@
           </select></div>
         <div class="pvd-row"><div><b>Retry delay</b>
             <div class="ui-small ui-muted">Wait before retrying this provider after a failure.</div></div>
-          <select class="ui-select" data-field="retry" data-provider="${esc(g.id)}">
+          <select class="ui-select" aria-label="Retry delay" data-field="retry" data-provider="${esc(g.id)}">
             <option value="">Auto</option><option value="1000">1 s</option>
             <option value="2000">2 s</option><option value="5000">5 s</option>
           </select></div>
@@ -693,7 +716,7 @@
 
         <details class="disclose pv-util" id="pv-proxies">
           <summary><span class="material-symbols-outlined chev" style="font-size:16px">chevron_right</span>
-            Distribute proxies <span class="hint">random pick from the pool, one per account</span></summary>
+            Distribute proxies <span class="hint">sticky per account until redistributed — not per-request rotation</span></summary>
           <div class="body">
             <label class="pv-check"><input type="checkbox" id="pv-proxy-pool" checked>Use the proxy pool</label>
             <div class="ui-small ui-muted" id="pv-proxy-poolinfo">Reading the pool…</div>
@@ -703,7 +726,7 @@
               <label class="pv-check"><input type="checkbox" id="pv-proxy-rotate" checked>One proxy per account (otherwise the same proxy for all)</label>
               <button class="ui-btn" data-act="pv-apply-proxies" data-provider="${esc(g.id)}">Distribute</button>
             </div>
-            <div class="ui-small ui-muted" id="pv-proxy-out" role="status"></div>
+            <div class="ui-small ui-muted">Each account keeps its assigned proxy for every request until you redistribute or edit it — assignment is sticky, not rotated per request.</div><div class="ui-small ui-muted" id="pv-proxy-out" role="status"></div>
           </div>
         </details>
         <table class="ui-tbl">
@@ -712,7 +735,7 @@
           <th class="num pv-col-sync pv-hide-sm">Last sync</th><th class="pv-col-acts"><span class="sr-only">Actions</span></th></tr></thead>
           <tbody id="pv-drows">${g.conns.map((c, i) => rowHtml(c, i, p)).join('')}</tbody>
         </table>
-        <div class="ui-card-foot"><span class="ui-small ui-muted">${g.conns.length} account${g.conns.length === 1 ? '' : 's'} · order is the failover order</span></div>
+        <div class="ui-card-foot"><span class="ui-small ui-muted">${g.conns.length} account${g.conns.length === 1 ? '' : 's'} · order is the failover order — first healthy account wins</span></div>
       </section>
 
       <section class="ui-card pv-block">
@@ -762,9 +785,10 @@
     if (state.f.flat) return flatCard(v.groups);
     const keyed = v.groups.filter((g) => !(g.p.serviceKinds || []).some((k) => /oauth/i.test(k)));
     const oauth = v.groups.filter((g) => (g.p.serviceKinds || []).some((k) => /oauth/i.test(k)));
+    const active = [state.f.cat, state.f.media, state.f.model.trim(), state.f.free ? 'free tier' : ''].filter(Boolean);
     return [
       legendHtml(v),
-      filterRowsHtml(),
+      active.length ? `<div class="pv-active-filters"><span class="ui-small ui-muted">Filters:</span>${active.map((x) => chip(x)).join('')}<button class="ui-btn ghost" data-act="clear-filters">Clear</button></div>` : '',
       sectionHtml('API Key Compatible Providers', keyed.length + ' / ' + providerTotal(v),
         'Providers you reach with a key you paste in. Same request shape as OpenAI or Anthropic.',
         keyed.map(tileHtml)),
@@ -1265,6 +1289,7 @@
           placeholder="${c && c.proxyUrl ? 'configured (' + esc(c.proxyUrl) + ') — leave blank to keep' : 'none — socks5://host:1080'}">
         <div class="ui-help">One proxy per account: every request on this credential leaves from that exit.</div></div>
       ${c && c.proxyUrl ? '<label class="pv-check"><input type="checkbox" id="pv-d-proxy-clear">Remove the proxy from this account</label>' : ''}
+      ${isEdit ? `<details class="pv-advanced"><summary>Advanced — headers, timeout, probe</summary><div id="pv-advanced" style="margin-top:var(--sp-3)"><div class="ui-help">Loading headers, timeout and probe…</div></div></details>` : ''}
       ${isEdit ? factsHtml(c, p) : ''}`;
     const foot = `<button class="ui-btn ghost" data-act="close">Cancel</button>
       <button class="ui-btn primary" data-act="conn-save">${isEdit ? 'Save changes' : 'Add connection'}</button>`;
@@ -1276,6 +1301,7 @@
         root.dataset.mode = isEdit ? 'edit' : 'add';
         if (isEdit) root.dataset.conn = c.id;
         root.dataset.provider = pid;
+        if (isEdit) loadAdvanced(root, c.id);
       },
     });
     if (scrim) syncKindFields(scrim);
@@ -1356,6 +1382,128 @@
     }
   }
 
+  // ── advanced: extras (headers/timeout) + probe verdict ─────────────────
+  // Extras PUT is replace-all and GET returns masked values, so a blank
+  // existing value can never be round-tripped: it would overwrite the real
+  // secret with its mask. Blank therefore means "keep" only by refusing to
+  // PUT until the operator re-enters the value or explicitly removes the
+  // row. A backend merge/preserve-masked guard would lift this (flagged).
+  let xState = { id: '', headers: [], timeoutMs: null, error: null, verdict: null, probing: false };
+
+  function advancedHtml() {
+    if (xState.error) return `<div class="ui-error" role="alert">${esc(xState.error)}</div>
+      <button class="ui-btn ghost" data-act="x-reload">${icon('refresh')}Retry</button>`;
+    const rows = xState.headers.map((h, i) => `<div class="pv-xrow" data-xrow="${i}">
+      <input class="ui-input" data-xname value="${esc(h.name)}" placeholder="Header name" spellcheck="false" aria-label="Header name ${i + 1}">
+      <input class="ui-input" data-xvalue type="password" autocomplete="off" spellcheck="false"
+        placeholder="${h.existing ? esc(h.masked) + ' — blank cannot keep on save' : 'value'}" aria-label="Header value ${i + 1}">
+      <label class="pv-check"><input type="checkbox" data-xremove>Remove</label>
+    </div>`).join('');
+    const v = xState.verdict;
+    const verdict = v ? `<div class="pv-verdict" role="status">
+      <div>${chip(v.reachable ? 'reachable' : 'unreachable', v.reachable ? 'ok' : 'err', true)}
+        <span class="ui-muted">${Number(v.latency_ms) || 0} ms · ${Number(v.model_count) || 0} models</span></div>
+      ${v.error ? `<div class="ui-error">${esc(v.error)}</div>` : ''}
+      ${(v.sample_models || []).length ? `<div class="ui-mono ui-small">${esc((v.sample_models || []).join(', '))}</div>` : ''}
+      ${v.chat ? `<div>Chat probe: ${chip(v.chat.ok ? 'ok' : 'failed', v.chat.ok ? 'ok' : 'err', true)}
+        <span class="ui-mono ui-small">${esc(v.chat.model || '')}</span>
+        <span class="ui-muted">${Number(v.chat.latency_ms) || 0} ms</span>
+        <div class="ui-small ui-muted">${esc(v.chat.detail || '')}</div></div>` : ''}
+    </div>` : '';
+    return `
+      <div class="ui-field"><label>Custom upstream headers</label>
+        <div id="pv-xrows">${rows || '<div class="ui-help">No custom headers.</div>'}</div>
+        <button class="ui-btn ghost" data-act="x-add">${icon('add')}Add header</button>
+        <div class="ui-help">Values are write-only and shown masked. The save API replaces the whole list and cannot preserve a masked value, so re-enter each kept header's value before saving, or tick Remove. Nothing is sent while a kept value is blank.</div></div>
+      <div class="ui-field"><label for="pv-x-timeout">Request timeout override</label>
+        <input class="ui-input" id="pv-x-timeout" type="number" min="0" step="500" value="${xState.timeoutMs == null ? '' : esc(xState.timeoutMs)}" placeholder="inherit global">
+        <div class="ui-help">Milliseconds; blank inherits the global ceiling (1s floor applies).</div></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="ui-btn ghost" data-act="x-sync">${icon('sync')}Sync models</button>
+        <button class="ui-btn ghost" data-act="x-save">${icon('save')}Save headers &amp; timeout</button>
+      </div>
+      <div class="ui-field" style="margin-top:var(--sp-3)"><label>Connection probe</label>
+        <label class="pv-check"><input type="checkbox" id="pv-x-chat">Also run a chat probe (costs one upstream completion)</label>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <button class="ui-btn ghost" data-act="x-probe" ${xState.probing ? 'disabled' : ''}>${icon('network_check')}${xState.probing ? 'Probing…' : 'Probe connection'}</button>
+        </div>
+        <div class="ui-help">Models listing first, then the optional chat verdict — distinguishes a dead base URL/key from broken chat.</div></div>
+      <div id="pv-x-verdict">${verdict}</div>`;
+  }
+
+  function paintAdvanced(root) {
+    const box = (root || document).querySelector('#pv-advanced');
+    if (box) box.innerHTML = advancedHtml();
+  }
+
+  async function loadAdvanced(root, id) {
+    xState = { id, headers: [], timeoutMs: null, error: null, verdict: null, probing: false };
+    try {
+      const v = await api('/v1/provider-connections/' + encodeURIComponent(id) + '/extras');
+      xState.headers = ((v && v.headers) || []).map((h) => ({ name: h.name || '', masked: h.value || '••••', existing: true }));
+      xState.timeoutMs = v && v.timeoutMs != null ? v.timeoutMs : null;
+    } catch (e) {
+      xState.error = (e && e.message) || 'Could not load connection extras';
+    }
+    paintAdvanced(root);
+  }
+
+  async function saveExtras(el, root) {
+    const rows = Array.from(root.querySelectorAll('[data-xrow]'));
+    const headers = [];
+    const keptBlank = [];
+    for (const row of rows) {
+      const i = Number(row.dataset.xrow);
+      const orig = xState.headers[i] || {};
+      if (row.querySelector('[data-xremove]').checked) continue;
+      const name = row.querySelector('[data-xname]').value.trim();
+      const value = row.querySelector('[data-xvalue]').value;
+      if (!name && !value) continue;
+      if (!name) { say('Every header needs a name', false); return; }
+      if (value.indexOf('••••') >= 0) { say('Refusing to save a masked value for ' + name, false); return; }
+      if (!value) { keptBlank.push(name); continue; }
+      headers.push({ name, value });
+    }
+    if (keptBlank.length) {
+      say('Re-enter the value for ' + keptBlank.join(', ') + ' or tick Remove — blank cannot keep a masked secret on a replace-all save', false);
+      return;
+    }
+    const tRaw = readVal(root, 'pv-x-timeout').trim();
+    const timeoutMs = tRaw === '' ? null : Math.max(0, Math.round(Number(tRaw) || 0)) || null;
+    el.disabled = true;
+    try {
+      const v = await api('/v1/provider-connections/' + encodeURIComponent(xState.id) + '/extras', {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ headers, timeoutMs }),
+      });
+      xState.headers = ((v && v.headers) || []).map((h) => ({ name: h.name || '', masked: h.value || '••••', existing: true }));
+      xState.timeoutMs = v && v.timeoutMs != null ? v.timeoutMs : null;
+      say('Headers and timeout saved');
+      paintAdvanced(root);
+    } catch (e) {
+      say((e && e.message) || 'Extras save failed', false);
+    } finally { el.disabled = false; }
+  }
+
+  async function probeConn(el, root) {
+    const chat = readChecked(root, 'pv-x-chat');
+    xState.probing = true; paintAdvanced(root);
+    try {
+      xState.verdict = await api('/v1/provider-connections/' + encodeURIComponent(xState.id) + '/probe', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chat }),
+      });
+    } catch (e) {
+      xState.verdict = { reachable: false, latency_ms: 0, model_count: 0, sample_models: [], error: (e && e.message) || 'Probe failed' };
+    } finally {
+      xState.probing = false;
+      // paintAdvanced would reset the chat checkbox; restore it.
+      paintAdvanced(root);
+      const box = root.querySelector('#pv-x-chat');
+      if (box) box.checked = chat;
+    }
+  }
+
   // ── per-connection models ────────────────────────────────────────────────
   let mState = { id: '', q: '', vis: 'all', view: null, error: null };
 
@@ -1382,8 +1530,15 @@
       const caps = c.capabilities || {};
       const ctx = Number(caps.contextWindow);
       const src = c.source === 'registry' ? 'built-in' : c.source;
+      const capChips = [
+        caps.maxOutputTokens ? 'out ' + (Number(caps.maxOutputTokens) >= 1000 ? Math.round(Number(caps.maxOutputTokens)/1000)+'K' : caps.maxOutputTokens) : '',
+        caps.supportsVision ? 'vision' : '', caps.supportsPdf ? 'pdf' : '',
+        caps.supportsReasoning ? 'reasoning' : '',
+        Array.isArray(caps.input) && caps.input.length ? caps.input.join('+') : '',
+        Array.isArray(caps.reasoningEfforts) && caps.reasoningEfforts.length ? 'effort ' + caps.reasoningEfforts.join('/') : '',
+      ].filter(Boolean).map((x) => chip(x)).join('');
       return `<tr>
-        <td><div class="pv-mrow-model"><span class="ui-mono" title="${esc(mState.view.provider + '/' + c.model)}">${esc(c.model)}</span></div></td>
+        <td><div class="pv-mrow-model"><span class="ui-mono" title="${esc(mState.view.provider + '/' + c.model)}">${esc(c.model)}</span></div>${capChips ? `<div class="pv-caps">${capChips}</div>` : ''}</td>
         <td class="pv-hide-sm">${chip(src)}</td>
         <td class="num pv-col-num pv-hide-sm" title="Context window">${ctx > 0 ? (ctx >= 1000 ? Math.round(ctx / 1000) + 'K' : String(ctx)) : '—'}</td>
         <td class="pv-col-status">${chip(c.hidden ? 'hidden' : 'routable', c.hidden ? '' : 'ok', !c.hidden)}</td>
@@ -1840,6 +1995,11 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   };
   drawerActs['i-go'] = (el, root) => doImport(el, root);
+  drawerActs['x-reload'] = (el, root) => loadAdvanced(root, xState.id);
+  drawerActs['x-add'] = (el, root) => { root.querySelectorAll('[data-xrow]').forEach((r)=>{const i=Number(r.dataset.xrow); if(xState.headers[i]) xState.headers[i].name=r.querySelector('[data-xname]').value;}); xState.headers.push({ name: '', masked: '', existing: false }); paintAdvanced(root); };
+  drawerActs['x-save'] = (el, root) => saveExtras(el, root);
+  drawerActs['x-probe'] = (el, root) => probeConn(el, root);
+  drawerActs['x-sync'] = () => syncModels(xState.id);
 
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
