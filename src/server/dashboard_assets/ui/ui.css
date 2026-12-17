@@ -498,8 +498,11 @@
 .ui-stack { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
 @media (max-width: 720px) {
   .ui-page { padding: var(--sp-4) var(--sp-4) 48px; }
-  .ui-phead { flex-wrap: wrap; }
-  .ui-phead-actions { margin-left: 0; flex-wrap: wrap; }
+  /* Stack, don't squeeze: side-by-side let long action rows crush the
+     title/intro column to zero width on phones (combo editor). */
+  .ui-phead { flex-direction: column; }
+  .ui-phead-main { width: 100%; }
+  .ui-phead-actions { margin-left: 0; flex-wrap: wrap; width: 100%; }
 }
 .ui-phead h2 { margin: 0; font-size: var(--fs-6); font-weight: 650; letter-spacing: -0.01em; line-height: 1.25; }
 .ui-card-head h3 { margin: 0; font-size: var(--fs-4); font-weight: 650; }

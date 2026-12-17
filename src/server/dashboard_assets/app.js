@@ -556,6 +556,10 @@ function wrapHostTabs(id) {
   if (!tabs || !page || page.__hostWrapped) return;
   page.__hostWrapped = true;
   const origBody = page.body.bind(page);
+  // Pages that repaint themselves in place (settings paint()) must render the
+  // inner body, not page.body() — the wrapped body includes the tab bar, so
+  // each repaint nested another copy of it.
+  page.__hostInnerBody = origBody;
   const origAfter = page.after ? page.after.bind(page) : null;
   const curTab = () => {
     const t = (window.__hostTab || {})[id];

@@ -367,7 +367,9 @@
   function paint() {
     const page_ = document.getElementById('st-page');
     if (!page_) return;
-    page_.outerHTML = page.body();
+    // Inner body only: page.body() is host-wrapped with the tab bar, and
+    // repainting with it nested a fresh tab row on every paint.
+    page_.outerHTML = (page.__hostInnerBody || page.body)();
     const fresh = document.getElementById('st-page');
     if (fresh) bind(fresh);
   }

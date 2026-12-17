@@ -33,7 +33,7 @@
 .pq-kpi.critical dd { color: var(--ui-err); }
 .pq-kpi.warning dd { color: var(--ui-warn); }
 .pq-kpi.healthy dd { color: var(--ui-ok); }
-.pq-bar { width: 74px; height: 5px; border-radius: 3px; background: var(--color-bg-alt); overflow: hidden; margin-left: auto; }
+.pq-bar { display: block; width: 74px; height: 5px; border-radius: 3px; background: var(--color-bg-alt); overflow: hidden; margin-left: auto; }
 .pq-bar > span { display: block; height: 100%; background: var(--color-primary); }
 .pq-bar.critical > span { background: var(--ui-err); }
 .pq-bar.warning > span { background: var(--ui-warn); }
