@@ -352,26 +352,29 @@
       <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button><button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
       <div class="ui-card-body" style="display:grid;gap:var(--sp-3)">
         ${(() => {
+          // Aggregate per provider + window only — never mean across providers.
           const byKind = new Map();
           for (const a of filtered) for (const w of (a.windows || [])) {
             if (w.remainingPercent == null) continue;
-            const k = w.kind || 'window';
+            const provider = (a.providers || [])[0] || 'unknown provider';
+            const k = provider + '\u0000' + (w.kind || 'window');
             if (!byKind.has(k)) byKind.set(k, []);
             byKind.get(k).push(Number(w.remainingPercent));
           }
-          const cards = [...byKind.entries()].map(([kind, vals]) => {
+          const cards = [...byKind.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([key, vals]) => {
+            const [provider, kind] = key.split('\u0000');
             const mean = vals.reduce((x, y) => x + y, 0) / vals.length;
             const crit = vals.filter((v) => v <= 10).length;
             return `<div class="pq-agg-card">
               <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
-                <b>${esc(kind)}</b><span class="ui-muted ui-small">combined across ${vals.length} account${vals.length === 1 ? '' : 's'}</span>
+                <b>${esc(provider)} · ${esc(kind)}</b><span class="ui-muted ui-small">combined across ${vals.length} account${vals.length === 1 ? '' : 's'}</span>
                 ${crit ? `<span class="ui-chip err">${crit} critical</span>` : ''}
                 <span class="num" style="margin-left:auto"><b>${Math.round(mean)}% left</b></span></div>
               <span class="pq-bar ${mean <= 10 ? 'critical' : mean <= 25 ? 'warning' : ''}"><span style="width:${Math.max(0, Math.min(100, mean))}%"></span></span>
               <span class="ui-muted ui-small">Average remaining across reporting accounts — per-account detail below, critical first.</span>
             </div>`;
           });
-          return cards.length ? `<div class="pq-agg" aria-label="Combined quota across accounts">${cards.join('')}</div>` : '';
+          return cards.length ? `<div class="pq-agg" aria-label="Combined quota per provider and window">${cards.join('')}</div>` : '';
         })()}
         <div class="pq-acct-tools">
           <label class="ui-search" for="pq-acct-q"><span class="material-symbols-outlined">search</span>
