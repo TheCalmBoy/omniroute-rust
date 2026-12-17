@@ -1090,7 +1090,24 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
 .lm-cell input.lm-time,
 .lm-cell input.lm-day,
 .lm-cell select.lm-wd { width: 100%; padding: 4px 6px; font-size: 11.5px; }
-.lm-edit-row > td { background: var(--color-bg-alt); padding: 12px 14px; }
-.lm-edit-head { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
-.lm-edit-head .row-actions { margin-left: auto; display: flex; gap: 8px; }
 .lm-table td:first-child, .lm-table th:first-child { padding-left: 4px; }
+.lm-table { min-width: 720px; }
+.lm-acc-actions { white-space: nowrap; }
+.lm-intro { margin: 8px 0 12px; max-width: 72ch; }
+.lm-h { margin: 24px 0 12px; font-size: 15px; }
+.lm-note { margin-bottom: 12px; }
+.lm-note .muted { margin-top: 4px; }
+.lm-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 12px 0 4px; }
+.lm-add-wrap { flex: 1 1 220px; min-width: 0; }
+.lm-add-wrap input { width: 100%; min-width: 0; }
+.lm-anchor-label { display: grid; gap: 4px; font-size: 11px; color: var(--color-text-muted); flex: 1 1 100%; }
+.lm-mode { min-height: 24px; }
+.lm-cell input.lm-num, .lm-cell input.lm-time, .lm-cell input.lm-day, .lm-cell select.lm-wd { min-height: 32px; box-sizing: border-box; }
+.lm-mode:focus-visible, .lm-cell input:focus-visible, .lm-cell select:focus-visible,
+.lm-toolbar button:focus-visible, .lm-toolbar input:focus-visible {
+  outline: 2px solid var(--color-primary); outline-offset: 2px;
+}
+.lm-drawer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0 4px; }
+.lm-grid-drawer { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 420px) { .lm-grid-drawer { grid-template-columns: minmax(0, 1fr); } }
+.lm-confirm-text { margin: 0; line-height: 1.5; }
