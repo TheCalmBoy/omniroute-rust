@@ -2,8 +2,15 @@
 //!
 //! This module answers two questions before a request is dispatched:
 //! "does this account still have budget?" ([`QuotaTracker::check`]) and
-//! "charge one request against it" ([`QuotaTracker::acquire`] -> [`Permit`],
-//! settled with `Permit::release`, which is where token usage lands).
+//! "charge one request against it" ([`QuotaTracker::acquire`] -> an owned
+//! `Arc<Permit>`, settled exactly once with `Permit::release`, which is where
+//! token usage lands). The permit is `'static`: a streaming response moves a
+//! clone into its pump, so the in-flight slot and the token charge stay open
+//! for the whole stream instead of being released when the headers arrive.
+//! Non-streamed requests additionally reserve their estimated tokens at
+//! admission ([`QuotaTracker::try_acquire_with_reservation`]) and settle the
+//! difference against actual usage, so a concurrent burst cannot all pass a
+//! token check that none of them has been charged for yet.
 //!
 //! Layout mirrors the operator's contract:
 //!
@@ -26,10 +33,17 @@
 //! * [`QuotaLimits`] holds provider defaults plus per-account overrides and is
 //!   persisted atomically to `$DATA_DIR/quota-limits.json`.
 //! * [`QuotaTracker`] keeps *bounded* counters per account: no event log, no
-//!   per-request timestamp vector. Rings of 60 one-second, 60 one-minute,
-//!   24 hourly and 7 daily buckets plus one monthly counter cover every
-//!   configured limit, separately for requests and tokens (each limit owns its
-//!   own ring, so request and token budgets cannot drift into each other).
+//!   per-request timestamp vector. Bucket rings (one bucket past the window
+//!   span, so an entry is never forgotten before its window has fully
+//!   elapsed — it may linger less than one bucket width past it) plus one
+//!   monthly counter cover every configured limit, separately for requests
+//!   and tokens (each limit owns its own ring, so request and token budgets
+//!   cannot drift into each other).
+//! * Permits are generation-stamped. A quota reset, or a limit shape change
+//!   (window mode/anchor removed or altered), bumps the account generation
+//!   and zeroes the in-flight count; a permit from the old generation then
+//!   settles as a no-op instead of decrementing the new generation's slots
+//!   or resurrecting its counters.
 //!
 //! Time is always injected (`now_ms: u64`) — nothing in the accounting path
 //! calls the clock itself, the same discipline as
@@ -39,11 +53,11 @@
 //!
 //! ```text
 //! limit       window    rolling storage            fixed storage
-//! rps/tps     1s        1 one-second bucket        1 bucket of 1s, anchored
-//! rpm/tpm     1m        60 one-second buckets      1 bucket of 60s
-//! rph/tph     1h        60 one-minute buckets      1 bucket of 3600s
-//! rpd/tpd     1d        24 hourly buckets          1 bucket of 1d
-//! rpw/tpw     7d        7 daily buckets            1 bucket of 7d
+//! rps/tps     1s        101 x 10ms buckets         1 bucket of 1s, anchored
+//! rpm/tpm     1m        601 x 100ms buckets        1 bucket of 60s
+//! rph/tph     1h        361 x 10s buckets          1 bucket of 3600s
+//! rpd/tpd     1d        145 x 10m buckets          1 bucket of 1d
+//! rpw/tpw     7d        169 x 1h buckets           1 bucket of 7d
 //! rp/tp_month 1 month   1 monthly counter          1 month cycle, day anchored
 //! ```
 //!
@@ -61,7 +75,8 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -258,32 +273,49 @@ pub enum Verdict {
     Busy { retry_after_ms: u64 },
 }
 
-/// A charged request. Settle it with [`Permit::release`] so token usage is
-/// recorded and the in-flight slot is returned. Dropping without releasing
-/// still returns the slot (zero tokens), so a cancelled request cannot wedge
-/// the account.
-pub struct Permit<'a> {
-    tracker: &'a QuotaTracker,
+/// A charged request, handed out as `Arc<Permit>`.
+///
+/// Settle it with [`Permit::release`] so token usage is recorded and the
+/// in-flight slot is returned. Settlement is exactly-once across every clone
+/// and every exit path: the first `release` wins, later ones are no-ops, and
+/// dropping the *last* clone without releasing still returns the slot (zero
+/// tokens, reservation refunded), so a cancelled request or an aborted
+/// stream pump cannot wedge the account. Cloning is how a streaming response
+/// keeps the slot for the pump's whole lifetime while the dispatcher that
+/// admitted it moves on: the dispatcher's clone dropping settles nothing
+/// while the pump's clone lives.
+pub struct Permit {
+    tracker: QuotaTracker,
     key: Option<String>,
+    /// Account generation at admission. A reset or limit shape change bumps
+    /// the generation; a permit stamped with an older one settles as a
+    /// no-op rather than decrementing the new generation's in-flight count
+    /// or charging its counters.
+    generation: u64,
     token_limits: Vec<Limiter>,
+    /// Tokens reserved against `token_limits` at admission (non-streamed
+    /// requests), and the bucket each reservation landed in, so settlement
+    /// can refund the reservation from its own bucket before charging the
+    /// actual usage to the settle-time bucket.
+    reserved_tokens: u64,
+    reserved_buckets: Vec<Option<i64>>,
     counted: bool,
-    released: bool,
+    released: AtomicBool,
 }
 
-impl Permit<'_> {
-    /// Record token usage and release the in-flight slot. Safe to call twice:
-    /// only the first call has any effect.
-    pub fn release(&mut self, tokens_in: u64, tokens_out: u64) {
+impl Permit {
+    /// Record token usage and release the in-flight slot. Safe to call
+    /// twice, and from any clone: only the first call has any effect.
+    pub fn release(&self, tokens_in: u64, tokens_out: u64) {
         let now = now_ms();
         self.release_at(now, tokens_in, tokens_out);
     }
 
     /// [`Permit::release`] with an injected timestamp.
-    pub fn release_at(&mut self, now_ms: u64, tokens_in: u64, tokens_out: u64) {
-        if self.released {
+    pub fn release_at(&self, now_ms: u64, tokens_in: u64, tokens_out: u64) {
+        if self.released.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.released = true;
         let Some(key) = self.key.as_deref() else {
             return;
         };
@@ -292,10 +324,32 @@ impl Permit<'_> {
         let Some(entry) = state.get_mut(key) else {
             return;
         };
-        if total > 0 {
-            for limiter in &self.token_limits {
-                let index = entry.ensure(limiter);
-                let counter = &mut entry.counters[index].1;
+        if entry.generation != self.generation {
+            // Reset or shape-changed under this permit: the slots and
+            // counters now in the entry belong to a newer generation.
+            return;
+        }
+        for (limiter, reserved_bucket) in self.token_limits.iter().zip(&self.reserved_buckets) {
+            // Never `ensure` here: recreating a pruned counter or resetting
+            // a shape-changed one from a stale permit would resurrect
+            // budgets the operator removed. A missing or reshaped counter
+            // simply does not take this settlement.
+            let Some((_, counter)) = entry
+                .counters
+                .iter_mut()
+                .find(|(name, _)| *name == limiter.name)
+            else {
+                continue;
+            };
+            if counter.shape != Shape::of(limiter) {
+                continue;
+            }
+            if self.reserved_tokens > 0 {
+                if let Some(bucket) = reserved_bucket {
+                    counter.ring.sub(*bucket, self.reserved_tokens);
+                }
+            }
+            if total > 0 {
                 let bucket = counter.key(now_ms);
                 counter.ring.add(bucket, total);
             }
@@ -304,11 +358,24 @@ impl Permit<'_> {
             entry.in_flight = entry.in_flight.saturating_sub(1);
         }
     }
+
+    fn untracked(tracker: QuotaTracker) -> Arc<Permit> {
+        Arc::new(Permit {
+            tracker,
+            key: None,
+            generation: 0,
+            token_limits: Vec::new(),
+            reserved_tokens: 0,
+            reserved_buckets: Vec::new(),
+            counted: false,
+            released: AtomicBool::new(false),
+        })
+    }
 }
 
-impl Drop for Permit<'_> {
+impl Drop for Permit {
     fn drop(&mut self) {
-        if !self.released {
+        if !self.released.load(Ordering::SeqCst) {
             let now = now_ms();
             self.release_at(now, 0, 0);
         }
@@ -319,16 +386,26 @@ impl Drop for Permit<'_> {
 // Tracker
 // ---------------------------------------------------------------------------
 
-pub struct QuotaTracker {
+struct TrackerInner {
     limits: RwLock<QuotaLimits>,
     state: Mutex<HashMap<String, AccountState>>,
+}
+
+/// Cloneable handle: clones share the same limits and counters, which is
+/// what lets an owned [`Permit`] settle from a spawned stream pump without
+/// borrowing the dispatcher's stack.
+#[derive(Clone)]
+pub struct QuotaTracker {
+    inner: Arc<TrackerInner>,
 }
 
 impl QuotaTracker {
     pub fn new(limits: QuotaLimits) -> Self {
         Self {
-            limits: RwLock::new(limits),
-            state: Mutex::new(HashMap::new()),
+            inner: Arc::new(TrackerInner {
+                limits: RwLock::new(limits),
+                state: Mutex::new(HashMap::new()),
+            }),
         }
     }
 
@@ -338,26 +415,34 @@ impl QuotaTracker {
     }
 
     pub fn limits(&self) -> QuotaLimits {
-        self.limits
+        self.inner
+            .limits
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
     pub fn set_limits(&self, limits: QuotaLimits) {
-        *self.limits.write().unwrap_or_else(|e| e.into_inner()) = limits;
+        *self.inner.limits.write().unwrap_or_else(|e| e.into_inner()) = limits;
     }
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
-        self.limits
+        self.inner
+            .limits
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .save(data_dir)
     }
 
     /// Decide whether a request may start right now.
+    ///
+    /// When several limits are violated at once the verdict names the one
+    /// that resets *last* and `retry_after_ms` is that maximum: waiting only
+    /// for the soonest reset would retry into a budget that is still spent.
+    /// (Across sibling accounts the soonest reset wins instead — any of them
+    /// can serve — but that aggregation is the caller's, not this verdict's.)
     pub fn check(&self, provider: &str, account_key: &str, now_ms: u64) -> Verdict {
-        let limits = self.limits.read().unwrap_or_else(|e| e.into_inner());
+        let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
         let Some(set) = limits.resolve(provider, account_key) else {
             return Verdict::Allowed;
         };
@@ -365,73 +450,51 @@ impl QuotaTracker {
         if limiters.is_empty() {
             return Verdict::Allowed;
         }
-        let capped = is_capped(&limiters);
         let mut state = self.lock_state();
         let entry = state
             .entry(state_key(provider, account_key))
             .or_default();
+        entry.active = true;
         entry.prune_to(&limiters);
-        if capped && entry.in_flight >= IN_FLIGHT_CAP {
-            return Verdict::Busy {
-                retry_after_ms: next_second_boundary(now_ms),
-            };
-        }
         for limiter in &limiters {
-            let index = entry.ensure(limiter);
-            let counter = &entry.counters[index].1;
-            if counter.used(now_ms) >= limiter.limit {
-                return Verdict::Exhausted {
-                    retry_after_ms: counter.retry_after(limiter, now_ms),
-                    limit: limiter.name,
-                };
-            }
+            entry.ensure(limiter);
         }
-        Verdict::Allowed
+        verdict_for(entry, &limiters, now_ms)
     }
 
-    /// Charge one request and hand back a [`Permit`] that must be released
-    /// with the response's token usage. Callers are expected to have seen
-    /// [`Verdict::Allowed`] first; `acquire` does not re-check.
-    pub fn acquire<'a>(
-        &'a self,
+    /// Charge one request and hand back an owned [`Permit`] that must be
+    /// released with the response's token usage. Callers are expected to
+    /// have seen [`Verdict::Allowed`] first; `acquire` does not re-check.
+    pub fn acquire(&self, provider: &str, account_key: &str, now_ms: u64) -> Arc<Permit> {
+        self.acquire_with_reservation(provider, account_key, now_ms, 0)
+    }
+
+    /// [`QuotaTracker::acquire`] with `reserved_tokens` charged against every
+    /// token limit at admission and reconciled to actual usage on release.
+    pub fn acquire_with_reservation(
+        &self,
         provider: &str,
         account_key: &str,
         now_ms: u64,
-    ) -> Permit<'a> {
-        let limits = self.limits.read().unwrap_or_else(|e| e.into_inner());
+        reserved_tokens: u64,
+    ) -> Arc<Permit> {
+        let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
         let Some(set) = limits.resolve(provider, account_key) else {
-            return Permit::untracked(self);
+            return Permit::untracked(self.clone());
         };
         let limiters = limiters_of(set);
         if limiters.is_empty() {
-            return Permit::untracked(self);
+            return Permit::untracked(self.clone());
         }
-        let capped = is_capped(&limiters);
         let key = state_key(provider, account_key);
         let mut state = self.lock_state();
         let entry = state.entry(key.clone()).or_default();
+        entry.active = true;
         entry.prune_to(&limiters);
         for limiter in &limiters {
-            if limiter.metric == Metric::Requests {
-                let index = entry.ensure(limiter);
-                let counter = &mut entry.counters[index].1;
-                let bucket = counter.key(now_ms);
-                counter.ring.add(bucket, 1);
-            }
+            entry.ensure(limiter);
         }
-        if capped {
-            entry.in_flight = entry.in_flight.saturating_add(1);
-        }
-        Permit {
-            tracker: self,
-            key: Some(key),
-            token_limits: limiters
-                .into_iter()
-                .filter(|l| l.metric == Metric::Tokens)
-                .collect(),
-            counted: capped,
-            released: false,
-        }
+        self.charge(entry, key, limiters, now_ms, reserved_tokens)
     }
 
     /// Check and charge in one step.
@@ -445,63 +508,99 @@ impl QuotaTracker {
     /// returns the refusal instead of a permit.
     ///
     /// Lock order is unchanged (`limits` read, then `state`), and no guard
-    /// escapes: the returned [`Permit`] owns no lock.
-    pub fn try_acquire<'a>(
-        &'a self,
+    /// escapes: the returned [`Permit`] owns a tracker clone, not a lock.
+    pub fn try_acquire(
+        &self,
         provider: &str,
         account_key: &str,
         now_ms: u64,
-    ) -> Result<Permit<'a>, Verdict> {
-        let limits = self.limits.read().unwrap_or_else(|e| e.into_inner());
+    ) -> Result<Arc<Permit>, Verdict> {
+        self.try_acquire_with_reservation(provider, account_key, now_ms, 0)
+    }
+
+    /// [`QuotaTracker::try_acquire`] with a token reservation.
+    ///
+    /// The reservation is *charged* at admission so concurrent requests see
+    /// it in the token counters and cannot all pass a check none of them has
+    /// paid for; it is not a fit test — a single request whose estimate
+    /// exceeds a whole window budget is still admitted once (as before) and
+    /// then blocks its successors until the window drains. Settlement
+    /// refunds the reservation and charges actual usage, exactly once.
+    pub fn try_acquire_with_reservation(
+        &self,
+        provider: &str,
+        account_key: &str,
+        now_ms: u64,
+        reserved_tokens: u64,
+    ) -> Result<Arc<Permit>, Verdict> {
+        let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
         let Some(set) = limits.resolve(provider, account_key) else {
-            return Ok(Permit::untracked(self));
+            return Ok(Permit::untracked(self.clone()));
         };
         let limiters = limiters_of(set);
         if limiters.is_empty() {
-            return Ok(Permit::untracked(self));
+            return Ok(Permit::untracked(self.clone()));
         }
-        let capped = is_capped(&limiters);
         let key = state_key(provider, account_key);
         let mut state = self.lock_state();
         let entry = state.entry(key.clone()).or_default();
+        entry.active = true;
         entry.prune_to(&limiters);
-        if capped && entry.in_flight >= IN_FLIGHT_CAP {
-            return Err(Verdict::Busy {
-                retry_after_ms: next_second_boundary(now_ms),
-            });
-        }
         for limiter in &limiters {
-            let index = entry.ensure(limiter);
-            let counter = &entry.counters[index].1;
-            if counter.used(now_ms) >= limiter.limit {
-                return Err(Verdict::Exhausted {
-                    retry_after_ms: counter.retry_after(limiter, now_ms),
-                    limit: limiter.name,
-                });
-            }
+            entry.ensure(limiter);
+        }
+        let verdict = verdict_for(entry, &limiters, now_ms);
+        if verdict != Verdict::Allowed {
+            return Err(verdict);
         }
         // Charged with the same guard that decided: no other request can slip
         // into the slot this call just admitted to.
+        Ok(self.charge(entry, key, limiters, now_ms, reserved_tokens))
+    }
+
+    /// Charge request counters, the token reservation and the in-flight slot
+    /// for an admitted request, stamping the permit with the account's
+    /// current generation (after any prune/shape-change bump above).
+    fn charge(
+        &self,
+        entry: &mut AccountState,
+        key: String,
+        limiters: Vec<Limiter>,
+        now_ms: u64,
+        reserved_tokens: u64,
+    ) -> Arc<Permit> {
+        let capped = is_capped(&limiters);
+        let mut token_limits = Vec::new();
+        let mut reserved_buckets = Vec::new();
         for limiter in &limiters {
-            if limiter.metric == Metric::Requests {
-                let index = entry.ensure(limiter);
-                let counter = &mut entry.counters[index].1;
-                let bucket = counter.key(now_ms);
-                counter.ring.add(bucket, 1);
+            let index = entry.ensure(limiter);
+            let counter = &mut entry.counters[index].1;
+            let bucket = counter.key(now_ms);
+            match limiter.metric {
+                Metric::Requests => counter.ring.add(bucket, 1),
+                Metric::Tokens => {
+                    if reserved_tokens > 0 {
+                        counter.ring.add(bucket, reserved_tokens);
+                        reserved_buckets.push(Some(bucket));
+                    } else {
+                        reserved_buckets.push(None);
+                    }
+                    token_limits.push(limiter.clone());
+                }
             }
         }
         if capped {
             entry.in_flight = entry.in_flight.saturating_add(1);
         }
-        Ok(Permit {
-            tracker: self,
+        Arc::new(Permit {
+            tracker: self.clone(),
             key: Some(key),
-            token_limits: limiters
-                .into_iter()
-                .filter(|l| l.metric == Metric::Tokens)
-                .collect(),
+            generation: entry.generation,
+            token_limits,
+            reserved_tokens,
+            reserved_buckets,
             counted: capped,
-            released: false,
+            released: AtomicBool::new(false),
         })
     }
 
@@ -520,22 +619,34 @@ impl QuotaTracker {
     /// zeroed without editing the limits file or restarting the gateway. Every
     /// counter the account had is discarded, so the next check starts from an
     /// empty budget. Returns how many accounts were cleared.
+    ///
+    /// The entry itself stays as a tombstone with a bumped generation: a
+    /// request still in flight from before the reset holds a permit stamped
+    /// with the old generation, and its settlement must not decrement the
+    /// fresh in-flight count or charge the fresh counters.
     pub fn reset(&self, provider: Option<&str>, account_key: Option<&str>) -> usize {
         let mut state = self.lock_state();
-        let before = state.len();
-        match provider {
-            None => state.clear(),
-            Some(provider) => match account_key {
-                Some(account_key) => {
-                    state.remove(&state_key(provider, account_key));
-                }
-                None => {
-                    let prefix = format!("{provider}\u{1f}");
-                    state.retain(|key, _| !key.starts_with(&prefix));
-                }
-            },
+        let mut cleared = 0;
+        for (key, entry) in state.iter_mut() {
+            let matches = match provider {
+                None => true,
+                Some(provider) => match account_key {
+                    Some(account_key) => key == &state_key(provider, account_key),
+                    None => key.starts_with(&format!("{provider}\u{1f}")),
+                },
+            };
+            if !matches {
+                continue;
+            }
+            if entry.active {
+                cleared += 1;
+            }
+            entry.counters.clear();
+            entry.in_flight = 0;
+            entry.generation = entry.generation.wrapping_add(1);
+            entry.active = false;
         }
-        before - state.len()
+        cleared
     }
 
     /// Usage recorded against one limit right now, or `None` when that limit
@@ -547,31 +658,55 @@ impl QuotaTracker {
         limit_name: &'static str,
         now_ms: u64,
     ) -> Option<u64> {
-        let limits = self.limits.read().unwrap_or_else(|e| e.into_inner());
+        let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
         let set = limits.resolve(provider, account_key)?;
         let limiters = limiters_of(set);
         let limiter = limiters.iter().find(|l| l.name == limit_name)?;
         let mut state = self.lock_state();
         let entry = state.entry(state_key(provider, account_key)).or_default();
+        entry.active = true;
         entry.prune_to(&limiters);
         let index = entry.ensure(limiter);
         Some(entry.counters[index].1.used(now_ms))
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, HashMap<String, AccountState>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
-impl<'a> Permit<'a> {
-    fn untracked(tracker: &'a QuotaTracker) -> Permit<'a> {
-        Permit {
-            tracker,
-            key: None,
-            token_limits: Vec::new(),
-            counted: false,
-            released: false,
+/// The verdict for one account: the maximum `retry_after_ms` across every
+/// violated limit (the in-flight cap included), naming the limit that
+/// resets last. Exhaustion outranks busy — queueing for a slot cannot help
+/// while a budget is spent — but the wait still covers the busy slot.
+fn verdict_for(entry: &AccountState, limiters: &[Limiter], now_ms: u64) -> Verdict {
+    let mut worst: Option<(u64, &'static str)> = None;
+    for limiter in limiters {
+        let Some((_, counter)) = entry.counters.iter().find(|(n, _)| *n == limiter.name)
+        else {
+            continue;
+        };
+        if counter.used(now_ms) >= limiter.limit {
+            let retry_after_ms = counter.retry_after(limiter, now_ms);
+            if worst.is_none_or(|(known, _)| retry_after_ms > known) {
+                worst = Some((retry_after_ms, limiter.name));
+            }
         }
+    }
+    let busy = is_capped(limiters) && entry.in_flight >= IN_FLIGHT_CAP;
+    match (worst, busy) {
+        (Some((retry_after_ms, limit)), true) => Verdict::Exhausted {
+            retry_after_ms: retry_after_ms.max(next_second_boundary(now_ms)),
+            limit,
+        },
+        (Some((retry_after_ms, limit)), false) => Verdict::Exhausted {
+            retry_after_ms,
+            limit,
+        },
+        (None, true) => Verdict::Busy {
+            retry_after_ms: next_second_boundary(now_ms),
+        },
+        (None, false) => Verdict::Allowed,
     }
 }
 
@@ -682,12 +817,19 @@ fn limiters_of(set: &LimitSet) -> Vec<Limiter> {
                 None,
             ),
             (window, WindowMode::Rolling) => {
+                // `span` is one bucket past the window width: an entry in
+                // bucket `k` is counted until bucket `k + span` starts, so
+                // it is never forgotten before its window has fully elapsed
+                // (the old exact-span rings forgot an entry up to one bucket
+                // width early — a whole day for the weekly limit). The price
+                // is lingering less than one bucket width past the window,
+                // which the fine basis keeps small.
                 let (basis_ms, span) = match window {
-                    Window::Second => (1_000, 1),
-                    Window::Minute => (1_000, 60),
-                    Window::Hour => (60_000, 60),
-                    Window::Day => (3_600_000, 24),
-                    Window::Week => (86_400_000, 7),
+                    Window::Second => (10, 101),
+                    Window::Minute => (100, 601),
+                    Window::Hour => (10_000, 361),
+                    Window::Day => (600_000, 145),
+                    Window::Week => (3_600_000, 169),
                     Window::Month => unreachable!("monthly handled above"),
                 };
                 (false, basis_ms, 0, span, None)
@@ -743,50 +885,24 @@ struct Bucket {
 /// memory per configured limit is constant and an account costs a few KiB no
 /// matter how much traffic it sees — the bounded-counter requirement.
 #[derive(Clone, Debug)]
-enum Ring {
-    One([Bucket; 1]),
-    Seven([Bucket; 7]),
-    TwentyFour([Bucket; 24]),
-    Sixty([Bucket; 60]),
+struct Ring {
+    buckets: Vec<Bucket>,
 }
 
 impl Ring {
     fn with_len(len: usize) -> Self {
-        match len {
-            1 => Ring::One([Bucket::default(); 1]),
-            7 => Ring::Seven([Bucket::default(); 7]),
-            24 => Ring::TwentyFour([Bucket::default(); 24]),
-            60 => Ring::Sixty([Bucket::default(); 60]),
-            _ => unreachable!("ring lengths are fixed by the limit windows"),
-        }
-    }
-
-    fn as_slice(&self) -> &[Bucket] {
-        match self {
-            Ring::One(b) => b,
-            Ring::Seven(b) => b,
-            Ring::TwentyFour(b) => b,
-            Ring::Sixty(b) => b,
-        }
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [Bucket] {
-        match self {
-            Ring::One(b) => b,
-            Ring::Seven(b) => b,
-            Ring::TwentyFour(b) => b,
-            Ring::Sixty(b) => b,
+        Self {
+            buckets: vec![Bucket::default(); len],
         }
     }
 
     fn len(&self) -> usize {
-        self.as_slice().len()
+        self.buckets.len()
     }
 
     /// Usage recorded in bucket `key`; 0 when the slot holds another era.
     fn get(&self, key: i64) -> u64 {
-        let slice = self.as_slice();
-        let slot = &slice[key.rem_euclid(slice.len() as i64) as usize];
+        let slot = &self.buckets[key.rem_euclid(self.len() as i64) as usize];
         if slot.key == key {
             slot.used
         } else {
@@ -795,13 +911,21 @@ impl Ring {
     }
 
     fn add(&mut self, key: i64, amount: u64) {
-        let len = self.len() as i64;
-        let index = key.rem_euclid(len) as usize;
-        let slice = self.as_mut_slice();
-        if slice[index].key != key {
-            slice[index] = Bucket { key, used: 0 };
+        let index = key.rem_euclid(self.len() as i64) as usize;
+        if self.buckets[index].key != key {
+            self.buckets[index] = Bucket { key, used: 0 };
         }
-        slice[index].used = slice[index].used.saturating_add(amount);
+        self.buckets[index].used = self.buckets[index].used.saturating_add(amount);
+    }
+
+    /// Remove a reservation from the bucket it landed in. A slot since
+    /// reused by a newer era no longer holds the reservation, so there is
+    /// nothing to refund.
+    fn sub(&mut self, key: i64, amount: u64) {
+        let index = key.rem_euclid(self.len() as i64) as usize;
+        if self.buckets[index].key == key {
+            self.buckets[index].used = self.buckets[index].used.saturating_sub(amount);
+        }
     }
 }
 
@@ -869,11 +993,16 @@ impl Counter {
                 .saturating_sub(now_ms)
                 .max(1);
         }
-        // Rolling: find the oldest bucket whose departure takes usage below the
-        // limit. Bucket `k` stops counting when the trailing window has moved
-        // past its end, i.e. at `anchor + (k + span) * basis`.
+        // Rolling: walk buckets oldest-first, cumulatively removing each
+        // bucket's usage, and stop at the first departure that takes usage
+        // below the limit — that is the earliest instant a retry can pass.
+        // (Newest-first, as this once read, reports the *latest* departure
+        // whenever removing the newest bucket alone would suffice.) Bucket
+        // `k` stops counting when bucket `k + span` starts, i.e. at
+        // `anchor + (k + span) * basis`, never before its entries have aged
+        // a full window.
         let mut remaining = self.used(now_ms);
-        for offset in 0..self.shape.span as i64 {
+        for offset in (0..self.shape.span as i64).rev() {
             remaining = remaining.saturating_sub(self.ring.get(key - offset));
             if remaining < limiter.limit {
                 return rolling_exit_ms(
@@ -898,21 +1027,45 @@ impl Counter {
 struct AccountState {
     counters: Vec<(&'static str, Counter)>,
     in_flight: u64,
+    /// Bumped by a reset or a limit shape change. Permits carry the
+    /// generation they were admitted under; a stale one settles as a no-op.
+    generation: u64,
+    /// False only for a reset tombstone nobody has touched since, so
+    /// `reset` counts cleared accounts the way removing the entry did.
+    active: bool,
 }
 
 impl AccountState {
-    /// Drop counters for limits that are no longer configured.
+    /// Start a new generation: stale permits stop settling against this
+    /// entry, and the in-flight count they would have decremented is
+    /// zeroed with them so it cannot leak.
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = 0;
+    }
+
+    /// Drop counters for limits that are no longer configured. Removing a
+    /// limit is a shape change: permits admitted under it must not settle
+    /// against the counters (or slot count) that replace it.
     fn prune_to(&mut self, limiters: &[Limiter]) {
+        let before = self.counters.len();
         self.counters
             .retain(|(name, _)| limiters.iter().any(|l| l.name == *name));
+        if self.counters.len() != before {
+            self.bump_generation();
+        }
     }
 
     /// Index of the counter for `limiter`, creating or resetting it as needed.
+    /// A shape change resets that counter and bumps the generation, so a
+    /// permit admitted under the old shape cannot decrement the new
+    /// generation's in-flight count or charge its counters.
     fn ensure(&mut self, limiter: &Limiter) -> usize {
         let shape = Shape::of(limiter);
         if let Some(index) = self.counters.iter().position(|(n, _)| *n == limiter.name) {
             if self.counters[index].1.shape != shape {
                 self.counters[index].1 = Counter::new(limiter);
+                self.bump_generation();
             }
             index
         } else {
@@ -1063,10 +1216,13 @@ mod tests {
             tracker.acquire(P, "acct", burst);
         }
 
+        // The burst bucket is counted for a full minute and then some: the
+        // ring holds one 100ms bucket past the window, so the retry wait is
+        // 60s plus that bucket rather than an early forget.
         assert_eq!(
             tracker.check(P, "acct", burst),
             Verdict::Exhausted {
-                retry_after_ms: 60_000,
+                retry_after_ms: 60_100,
                 limit: "rpm"
             }
         );
@@ -1080,8 +1236,13 @@ mod tests {
             tracker.check(P, "acct", ts(2026, 6, 15, 12, 1, 0)),
             Verdict::Exhausted { limit: "rpm", .. }
         ));
-        // Exactly 60s after the burst, the window has moved past it.
-        assert_eq!(tracker.check(P, "acct", burst + 60_000), Verdict::Allowed);
+        // Nor does the exact 60s mark forget the burst early...
+        assert!(matches!(
+            tracker.check(P, "acct", burst + 60_000),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+        // ...but one bucket width later the window has moved past it.
+        assert_eq!(tracker.check(P, "acct", burst + 60_100), Verdict::Allowed);
     }
 
     fn anchored_daily_set() -> LimitSet {
@@ -1270,7 +1431,7 @@ mod tests {
         set.tpm = Some(1_000);
         let tracker = tracker_for(set);
         let now = ts(2026, 6, 15, 12, 0, 0);
-        let mut permit = tracker.acquire(P, "acct", now);
+        let permit = tracker.acquire(P, "acct", now);
 
         assert_eq!(tracker.used(P, "acct", "tpm", now), Some(0));
         assert_eq!(tracker.check(P, "acct", now), Verdict::Allowed);
@@ -1280,7 +1441,7 @@ mod tests {
         assert_eq!(
             tracker.check(P, "acct", now),
             Verdict::Exhausted {
-                retry_after_ms: 60_000,
+                retry_after_ms: 60_100,
                 limit: "tpm"
             }
         );
@@ -1360,7 +1521,7 @@ mod tests {
         let tracker = tracker_for(set);
         let now = ts(2026, 6, 15, 12, 0, 0);
 
-        let mut permit = tracker.acquire(P, "acct", now);
+        let permit = tracker.acquire(P, "acct", now);
         assert_eq!(tracker.in_flight(P, "acct"), 1);
         permit.release_at(now, 500, 0);
         permit.release_at(now, 500, 0);
@@ -1481,7 +1642,7 @@ mod tests {
         assert_eq!(tracker.in_flight(P, "acct"), 0);
 
         // An exhausted request budget is reported as exhaustion, with the
-        // earliest reset, and likewise charges nothing.
+        // latest reset across violated limits, and likewise charges nothing.
         let mut rpm = LimitSet::default();
         rpm.rpm = Some(1);
         let tracker = tracker_for(rpm);
@@ -1497,5 +1658,255 @@ mod tests {
             _ => panic!("the spent minute budget must refuse the second request"),
         }
         assert_eq!(tracker.used(P, "acct", "rpm", t), Some(1));
+    }
+
+    /// The streaming shape: the dispatcher admits, clones the permit into
+    /// the pump and drops its own clone at the headers. The slot must stay
+    /// held — and the token charge stay open — until the pump settles with
+    /// the final usage, not come back when the response starts.
+    #[test]
+    fn stream_permit_holds_the_slot_until_the_pump_settles() {
+        let mut set = LimitSet::default();
+        set.rps = Some(10);
+        set.tpm = Some(1_000);
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+
+        let permit = tracker.try_acquire(P, "acct", now).expect("admitted");
+        let pump_permit = permit.clone();
+        drop(permit); // headers sent; the pump is still running
+        assert_eq!(tracker.in_flight(P, "acct"), 1, "slot held for the stream");
+        assert!(matches!(
+            tracker.check(P, "acct", now),
+            Verdict::Busy { .. }
+        ));
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(0));
+
+        pump_permit.release_at(now + 5_000, 300, 200);
+        assert_eq!(tracker.in_flight(P, "acct"), 0);
+        assert_eq!(
+            tracker.used(P, "acct", "tpm", now + 5_000),
+            Some(500),
+            "final stream usage is charged"
+        );
+        // Settling again (or dropping after settling) changes nothing.
+        pump_permit.release_at(now + 5_000, 300, 200);
+        drop(pump_permit);
+        assert_eq!(tracker.in_flight(P, "acct"), 0);
+        assert_eq!(tracker.used(P, "acct", "tpm", now + 5_000), Some(500));
+    }
+
+    /// Error/drop paths settle exactly once: an explicit zero-usage release
+    /// refunds the reservation, and dropping the last clone does the same
+    /// when no release ever ran (aborted pump, cancelled request).
+    #[test]
+    fn settle_once_on_error_and_on_last_drop() {
+        let mut set = LimitSet::default();
+        set.tps = Some(10_000);
+        set.tpm = Some(1_000);
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+
+        // Error path: released with zero usage, reservation refunded.
+        let permit = tracker
+            .try_acquire_with_reservation(P, "acct", now, 800)
+            .expect("admitted");
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(800));
+        permit.release_at(now, 0, 0);
+        permit.release_at(now, 500, 500); // second settle is a no-op
+        drop(permit);
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(0));
+        assert_eq!(tracker.in_flight(P, "acct"), 0);
+
+        // Drop path: one clone dropping settles nothing while another
+        // lives; the last drop refunds and returns the slot.
+        let permit = tracker
+            .try_acquire_with_reservation(P, "acct", now, 800)
+            .expect("admitted again");
+        let pump_permit = permit.clone();
+        drop(permit);
+        assert_eq!(tracker.in_flight(P, "acct"), 1);
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(800));
+        drop(pump_permit);
+        assert_eq!(tracker.in_flight(P, "acct"), 0);
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(0));
+    }
+
+    /// A non-streamed reservation is visible to concurrent admission and
+    /// reconciles to actual usage, even when settlement lands in a later
+    /// window than the reservation.
+    #[test]
+    fn reservation_charges_at_admission_and_settles_actual() {
+        let mut set = LimitSet::default();
+        set.tpm = Some(1_000);
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+
+        let first = tracker
+            .try_acquire_with_reservation(P, "acct", now, 800)
+            .expect("first admitted");
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(800));
+        let second = tracker
+            .try_acquire_with_reservation(P, "acct", now, 800)
+            .expect("second admitted against the remaining headroom check");
+        // Both reservations are charged, so a third request sees the budget
+        // as spent instead of passing a check nobody has paid for.
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(1_600));
+        assert!(matches!(
+            tracker.try_acquire_with_reservation(P, "acct", now, 1),
+            Err(Verdict::Exhausted { limit: "tpm", .. })
+        ));
+
+        first.release_at(now, 60, 40);
+        second.release_at(now, 0, 0);
+        assert_eq!(
+            tracker.used(P, "acct", "tpm", now),
+            Some(100),
+            "reservations reconcile to actual usage"
+        );
+
+        // Settlement in a later window refunds the reservation bucket
+        // instead of leaving a phantom charge behind it.
+        let later = tracker
+            .try_acquire_with_reservation(P, "acct", now, 500)
+            .expect("admitted");
+        later.release_at(now + 30_000, 10, 0);
+        assert_eq!(
+            tracker.used(P, "acct", "tpm", now + 30_000),
+            Some(110),
+            "the 500 reservation is refunded, leaving 100 + 10 actual"
+        );
+    }
+
+    /// Reset during an in-flight stream: the fresh generation admits its own
+    /// request, and the stale permit settling afterwards must neither
+    /// decrement the fresh slot count nor charge the fresh counters.
+    #[test]
+    fn reset_during_in_flight_cannot_steal_the_new_slot() {
+        let mut set = LimitSet::default();
+        set.rps = Some(10);
+        set.tpm = Some(1_000);
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+
+        let stale = tracker.try_acquire(P, "acct", now).expect("admitted");
+        assert_eq!(tracker.reset(Some(P), Some("acct")), 1);
+        assert_eq!(tracker.in_flight(P, "acct"), 0);
+
+        let fresh = tracker.try_acquire(P, "acct", now).expect("fresh admitted");
+        assert_eq!(tracker.in_flight(P, "acct"), 1);
+
+        stale.release_at(now, 900, 900);
+        drop(stale);
+        assert_eq!(
+            tracker.in_flight(P, "acct"),
+            1,
+            "stale settlement must not steal the fresh slot"
+        );
+        assert_eq!(
+            tracker.used(P, "acct", "tpm", now),
+            Some(0),
+            "stale usage must not charge the fresh counters"
+        );
+
+        fresh.release_at(now, 10, 5);
+        assert_eq!(tracker.in_flight(P, "acct"), 0);
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(15));
+    }
+
+    /// A limit shape change (here the TPM window mode) likewise starts a new
+    /// generation: the old permit cannot decrement or charge the new one,
+    /// and cannot reset the new counter back to its own shape.
+    #[test]
+    fn shape_change_during_in_flight_cannot_steal_the_new_slot() {
+        let mut set = LimitSet::default();
+        set.rps = Some(10);
+        set.tpm = Some(1_000);
+        let tracker = tracker_for(set.clone());
+        let now = ts(2026, 6, 15, 12, 0, 0);
+
+        let stale = tracker.try_acquire(P, "acct", now).expect("admitted");
+        set.windows.tpm = WindowMode::Fixed {
+            anchor_minute: 0,
+            anchor_weekday: None,
+        };
+        let mut limits = QuotaLimits::default();
+        limits.provider_defaults.insert(P.to_string(), set);
+        tracker.set_limits(limits);
+
+        let fresh = tracker.try_acquire(P, "acct", now).expect("fresh admitted");
+        assert_eq!(tracker.in_flight(P, "acct"), 1);
+        stale.release_at(now, 900, 900);
+        drop(stale);
+        assert_eq!(tracker.in_flight(P, "acct"), 1);
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(0));
+
+        fresh.release_at(now, 10, 0);
+        assert_eq!(tracker.in_flight(P, "acct"), 0);
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(10));
+    }
+
+    /// Entries near the end of a bucket must still count just before their
+    /// window fully elapses: the old exact-span ring forgot this burst a
+    /// second early.
+    #[test]
+    fn rolling_window_does_not_forget_entries_early() {
+        let mut set = LimitSet::default();
+        set.rpm = Some(1);
+        let tracker = tracker_for(set);
+        let burst = ts(2026, 6, 15, 12, 0, 30) + 999;
+        drop(tracker.acquire(P, "acct", burst));
+
+        // 59.001s later the entry is still inside its minute...
+        assert!(matches!(
+            tracker.check(P, "acct", burst + 59_001),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+        // ...and at exactly 60s it has only just aged out, so the bucket
+        // that holds it may linger one bucket width, never less.
+        assert!(matches!(
+            tracker.check(P, "acct", burst + 60_000),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+        assert_eq!(tracker.check(P, "acct", burst + 60_100), Verdict::Allowed);
+    }
+
+    /// Several violated limits: `retry_after_ms` is the maximum across
+    /// them and the named limit is the one resetting last, not whichever
+    /// limiter happens to be evaluated first.
+    #[test]
+    fn retry_after_is_the_max_across_violated_limits() {
+        let mut set = LimitSet::default();
+        set.rpm = Some(1);
+        set.rpd = Some(1);
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+        drop(tracker.acquire(P, "acct", now));
+
+        // rpm resets in ~60s, rpd in ~24h: the verdict must wait for rpd.
+        assert_eq!(
+            tracker.check(P, "acct", now),
+            Verdict::Exhausted {
+                retry_after_ms: 145 * 600_000,
+                limit: "rpd"
+            }
+        );
+        assert!(matches!(
+            tracker.try_acquire(P, "acct", now),
+            Err(Verdict::Exhausted { limit: "rpd", .. })
+        ));
+
+        // Busy plus exhausted: exhaustion is reported (queueing cannot help)
+        // with a wait covering both.
+        let mut set = LimitSet::default();
+        set.rps = Some(10);
+        set.rpm = Some(1);
+        let tracker = tracker_for(set);
+        let held = tracker.acquire(P, "acct", now);
+        assert!(matches!(
+            tracker.check(P, "acct", now),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+        drop(held);
     }
 }

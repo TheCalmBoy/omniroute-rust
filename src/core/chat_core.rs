@@ -1102,15 +1102,28 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // The candidate itself was already counted by `attempts += 1`
             // above; only the sibling retries are extra upstream calls.
             let mut first_try = true;
+            // Non-streamed requests reserve their estimated tokens at
+            // admission so a concurrent burst cannot all pass a token check
+            // none of them has been charged for; settlement reconciles to
+            // actual usage. A streamed request instead holds its permit in
+            // the pump and settles the final usage there.
+            let reserved_tokens = if req.stream {
+                0
+            } else {
+                (crate::compression::estimate_body_tokens(&req.body).max(0)
+                    + request_output_tokens(&req.body))
+                .max(0) as u64
+            };
             // The last upstream result, kept so a "no sibling left to draw"
             // exit reports it instead of pretending nothing was dispatched.
             let outcome = loop {
-                let (account, mut permit) = match admit_account(
+                let (account, permit) = match admit_account(
                     &state,
                     &cand.provider,
                     Some(&cand.model),
                     &mut tried_keys,
                     queue_wait_ms,
+                    reserved_tokens,
                 )
                 .await
                 {
@@ -1147,20 +1160,25 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             lane_credential: None,
                             lane_session: None,
                             lane_egress: None,
+                            quota_permit: Some(permit.clone()),
                         },
                     )
                     .await;
                     // Settle the quota permit with what this attempt measured.
-                    // A live stream reports usage only when its pump ends, so
-                    // it settles with zero tokens here — but the in-flight slot
-                    // comes back either way, or the account would look busy for
-                    // the rest of the process
+                    // A live stream (`usage == None`) is the exception: its
+                    // pump owns a clone of the permit and settles the final
+                    // usage when the stream ends, so the in-flight slot is
+                    // held for the whole stream instead of coming back at
+                    // the headers. Dropping this dispatcher's clone settles
+                    // nothing while the pump's clone lives, and settlement
+                    // is exactly-once across clones and drop paths
                     // (`quotaShareInflight.ts:31-40@v3.8.55`: every increment
                     // has a matching release).
                     match &out {
                         TryResult::Responded(_, Some(usage), _) => {
                             permit.release(usage.prompt, usage.completion)
                         }
+                        TryResult::Responded(_, None, _) => {}
                         _ => permit.release(0, 0),
                     };
                     // Each sibling retry is a real upstream request, so it
@@ -2193,10 +2211,11 @@ impl QuotaDenial {
 }
 
 /// Outcome of asking the quota tracker for one dispatchable account.
-enum Admit<'a> {
-    /// A charged [`Permit`] and the account that holds it (`None` = the
-    /// config/env credential). Release the permit with the attempt's usage.
-    Ready(Option<crate::state::AccountCredential>, Permit<'a>),
+enum Admit {
+    /// A charged permit and the account that holds it (`None` = the
+    /// config/env credential). Release the permit with the attempt's usage;
+    /// for a live stream, clone it into the pump instead.
+    Ready(Option<crate::state::AccountCredential>, Arc<Permit>),
     /// No account is left to draw: every one was tried already or is cooling
     /// this model. No quota verdict is implied.
     NoAccount,
@@ -2237,17 +2256,20 @@ fn quota_slice_after(waited_ms: u64, queue_wait_ms: u64) -> Option<u64> {
 /// equivalent of upstream's bounded wait ahead of an ALL_TARGETS_SKIPPED answer
 /// (`comboAttemptLoop.ts:679-683@v3.8.55`).
 ///
-/// The returned [`Permit`] borrows the tracker, so it must stay on this
-/// request's stack: it is not `'static` and cannot be moved into a spawned
-/// task. Dropping it unsettles (slot returned, zero tokens); the caller settles
-/// it explicitly with the attempt's measured usage.
-async fn admit_account<'a>(
-    state: &'a AppState,
+/// The returned permit is an owned `Arc<Permit>`: it can be cloned into a
+/// spawned stream pump, which then settles it with the stream's final usage.
+/// Dropping the last clone unsettles (slot returned, reservation refunded);
+/// the caller otherwise settles it explicitly with the attempt's measured
+/// usage. `reserved_tokens` is charged against the token limits at
+/// admission (non-streamed requests) and reconciled on settlement.
+async fn admit_account(
+    state: &AppState,
     provider: &str,
     model: Option<&str>,
     tried: &mut Vec<String>,
     queue_wait_ms: u64,
-) -> Admit<'a> {
+    reserved_tokens: u64,
+) -> Admit {
     let tracker = &state.quota;
     let mut waited_ms = 0u64;
     let mut denial = QuotaDenial::default();
@@ -2264,7 +2286,7 @@ async fn admit_account<'a>(
             // Atomic check+charge: a concurrent request cannot take the last
             // slot between the decision and the charge, so a hard RPS/TPS
             // in-flight cap is never exceeded by this path.
-            match tracker.try_acquire(provider, &key, now) {
+            match tracker.try_acquire_with_reservation(provider, &key, now, reserved_tokens) {
                 Ok(permit) => return Admit::Ready(None, permit),
                 Err(Verdict::Exhausted {
                     retry_after_ms,
@@ -2308,7 +2330,7 @@ async fn admit_account<'a>(
             // Atomic check+charge (see `QuotaTracker::try_acquire`): the
             // in-flight cap is a hard wall, so the decision and the charge must
             // not be separable by a concurrent request.
-            match tracker.try_acquire(provider, &key, now) {
+            match tracker.try_acquire_with_reservation(provider, &key, now, reserved_tokens) {
                 Ok(permit) => return Admit::Ready(Some(account), permit),
                 Err(Verdict::Exhausted {
                     retry_after_ms,
@@ -2418,6 +2440,7 @@ async fn try_free_lane_candidate(
                         lane_credential: Some(credential.secret.clone()),
                         lane_session: Some(lane_session.clone()),
                         lane_egress: Some(credential.egress.clone()),
+                        quota_permit: None,
                     },
                 )
                 .await;
@@ -2771,6 +2794,7 @@ async fn free_warm_retry(
             lane_credential: Some(credential.secret.clone()),
             lane_session: Some(warm_session.to_string()),
             lane_egress: Some(credential.egress.clone()),
+            quota_permit: None,
         },
     )
     .await;
@@ -2800,6 +2824,11 @@ struct AttemptContext {
     lane_session: Option<String>,
     /// Free-lane only: the egress this attempt must leave through.
     lane_egress: Option<crate::upstream::egress::Egress>,
+    /// Quota permit for this attempt, cloned into the stream pump when the
+    /// upstream answers with a live SSE stream so the in-flight slot and
+    /// token charge stay open until the pump settles the final usage.
+    /// `None` on the free lane, whose budget reservations live elsewhere.
+    quota_permit: Option<Arc<Permit>>,
 }
 
 /// Fields an OpenAI Chat message may carry to OpenCode Go.
@@ -4250,6 +4279,7 @@ async fn try_candidate(
                     req.reasoning_effort.clone(),
                     req.client_ip.clone(),
                     req.requester.clone(),
+                    ctx.quota_permit.clone(),
                 ),
                 None,
                 post_tx.clone(),
@@ -4878,6 +4908,12 @@ fn stream_response_pump(
     reasoning_effort: Option<String>,
     client_ip: Option<String>,
     requester: Option<String>,
+    // Quota permit for this stream: moved into the pump task, which settles
+    // it with the final usage on every exit path (completion, upstream
+    // error, client disconnect, empty stream). Holding it here is what keeps
+    // the account's in-flight slot occupied for the stream's whole duration.
+    // If the task is aborted, dropping the last clone settles it instead.
+    quota_permit: Option<Arc<Permit>>,
 ) -> axum::response::Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(32);
     let idle = Duration::from_millis(state.config.stream_idle_timeout_ms);
@@ -5033,6 +5069,9 @@ fn stream_response_pump(
                 )))
                 .await;
             let _ = tx.send(Ok(frame_data(DONE_MARKER))).await;
+            if let Some(permit) = &quota_permit {
+                permit.release(usage.prompt, 0);
+            }
             state_for_log.log_request(crate::state::RequestLogEntry {
                 ts_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -5099,6 +5138,15 @@ fn stream_response_pump(
         }
         for frame in down.finish() {
             let _ = tx.send(Ok(frame)).await;
+        }
+
+        // Settle the quota permit with the stream's final usage (measured,
+        // or the estimate filled in above when the upstream reported none).
+        // This tail is reached on completion, upstream error and client
+        // disconnect alike; settlement is exactly-once, so the slot returns
+        // here and nowhere earlier.
+        if let Some(permit) = &quota_permit {
+            permit.release(usage.prompt, usage.completion);
         }
 
         // Streams report usage only on their final chunk, so the entry is written
@@ -7678,6 +7726,40 @@ mod quota_dispatch_tests {
         axum::Json(ok_body()).into_response()
     }
 
+    /// A live SSE lane: one content chunk, a pause, then the usage chunk.
+    /// The pause is what lets a test observe the quota slot mid-stream.
+    async fn lane_stream(
+        axum::extract::State(lanes): axum::extract::State<Arc<Lanes>>,
+    ) -> axum::response::Response {
+        lanes.a.fetch_add(1, Ordering::SeqCst);
+        let frames = stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((
+                    Ok::<_, io::Error>(Bytes::from(
+                        "data: {\"id\":\"chatcmpl-q\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                    )),
+                    1,
+                )),
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    Some((
+                        Ok(Bytes::from(
+                            "data: {\"id\":\"chatcmpl-q\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m1\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":5,\"total_tokens\":8}}\n\n",
+                        )),
+                        2,
+                    ))
+                }
+                2 => Some((Ok(Bytes::from("data: [DONE]\n\n")), 3)),
+                _ => None,
+            }
+        });
+        axum::http::Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(frames))
+            .unwrap()
+    }
+
     async fn lane_fail(axum::extract::State(lanes): axum::extract::State<Arc<Lanes>>) -> axum::response::Response {
         lanes.fail.fetch_add(1, Ordering::SeqCst);
         (
@@ -7695,6 +7777,7 @@ mod quota_dispatch_tests {
             .route("/a/v1/chat/completions", axum::routing::post(lane_a))
             .route("/b/v1/chat/completions", axum::routing::post(lane_b))
             .route("/fail/v1/chat/completions", axum::routing::post(lane_fail))
+            .route("/stream/v1/chat/completions", axum::routing::post(lane_stream))
             .with_state(lanes.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -8141,6 +8224,55 @@ mod quota_dispatch_tests {
         assert!(body.contains("busy"), "the body explains the wait: {body}");
         assert_eq!(lanes.a.load(Ordering::SeqCst), 0);
         drop(held);
+    }
+
+    /// A live stream holds its quota in-flight slot until the pump ends and
+    /// settles the final usage there — the slot must not come back when the
+    /// response headers do, and the stream's tokens must be charged.
+    #[tokio::test]
+    async fn a_live_stream_holds_its_quota_slot_until_the_pump_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], false)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "stream")]);
+        let mut set = LimitSet::default();
+        set.rps = Some(1_000); // arms the in-flight cap
+        set.tpm = Some(1_000);
+        set_limits(&state, ALPHA, set, 0);
+        let key = key_of("conn-a");
+
+        let mut request = req(&format!("{ALPHA}/m1"));
+        request.stream = true;
+        let resp = handle_chat(state.clone(), request).await;
+        assert_eq!(resp.status(), 200);
+        // Headers are back but the upstream is still pausing mid-stream:
+        // the slot is the pump's now, not yet returned.
+        assert_eq!(
+            state.quota.in_flight(ALPHA, &key),
+            1,
+            "the in-flight slot is held for the whole stream"
+        );
+
+        let body = body_text(resp).await;
+        assert!(body.contains("ok"), "streamed content arrives: {body}");
+        // The pump settles as it finishes; give it a bounded moment.
+        for _ in 0..200 {
+            if state.quota.in_flight(ALPHA, &key) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.quota.in_flight(ALPHA, &key), 0, "slot returned at pump end");
+        assert_eq!(
+            state.quota.used(ALPHA, &key, "tpm", crate::router::quota::now_ms()),
+            Some(8),
+            "the stream's final usage is charged to the token budget"
+        );
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 1);
     }
 }
 
