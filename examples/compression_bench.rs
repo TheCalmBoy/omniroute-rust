@@ -281,6 +281,136 @@ fn scenario_prefix() -> Scenario {
     b.finish("system-tools-prefix", "huge system + 20 verbose tool schemas, short history", Some(tools))
 }
 
+fn scenario_agent_trace() -> Scenario {
+    let mut b = B::new();
+    b.msg("system", "You are a coding agent. Never force-push. Keep diffs minimal.".into());
+    b.msg("user", "Fix the parser crash and the flaky export, in that order.".into());
+    // unified diff tool result
+    let mut diff = String::from("$ git diff\n");
+    for f in 0..6 {
+        diff.push_str(&format!("diff --git a/src/mod{f}.rs b/src/mod{f}.rs\n--- a/src/mod{f}.rs\n+++ b/src/mod{f}.rs\n@@ -10,7 +10,7 @@ fn parse_{f}()\n"));
+        for i in 0..22 {
+            diff.push_str(&format!(" context line {i} in module {f} stays exactly the same as before\n"));
+            if i == 11 { diff.push_str(&format!("-    let limit_{f} = 100;\n+    let limit_{f} = 250; // raised for batch {f}\n")); }
+        }
+    }
+    let dc = b.can("diff", "+    let limit_3 = 250;");
+    diff.push_str(&format!("{dc}\n"));
+    b.tool_call("call_d1", "git_diff", json!({}), None);
+    b.tool_result("call_d1", diff);
+    // stack trace + repetitive log lines (Drain-shaped)
+    let mut log = String::new();
+    for i in 0..220 {
+        log.push_str(&format!("2026-12-18T0{}:{:02}:{:02}Z INFO worker-{} processed job {} in {}ms status=ok\n", i % 10, i % 60, (i * 7) % 60, i % 8, 90000 + i, 12 + (i % 40)));
+    }
+    let ec = b.can("err", "panicked at src/parser.rs:481:9: index out of bounds: the len is 17 but the index is 42");
+    log.push_str(&format!("thread 'main' {ec}\nstack backtrace:\n   0: rust_begin_unwind\n   1: core::panicking::panic_fmt\n   2: parser::parse_header at src/parser.rs:481\n   3: export::run at src/export.rs:97\n"));
+    let nc = b.can("num", "export wrote 0 rows because the filter excluded every record");
+    log.push_str(&format!("WARN {nc}\n"));
+    b.tool_call("call_l1", "run_shell", json!({"command":"./run_export --verbose"}), None);
+    b.tool_result("call_l1", log);
+    // CSV tabular
+    let mut csv = String::from("id,customer,region,total_eur,status,note\n");
+    for i in 0..140 {
+        csv.push_str(&format!("{},customer_{},{},{:.2},{},standard delivery no special handling\n", 50000 + i, i % 31, ["eu-west","us-east","ap-south"][i % 3], 10.0 + i as f64 * 1.37, ["paid","shipped","pending"][i % 3]));
+    }
+    let cc = b.can("csv", "50137,customer_13");
+    csv.push_str(&format!("{cc},eu-west,777.77,paid,chargeback case CB-99001\n"));
+    b.can("id", "CB-99001");
+    b.tool_call("call_c1", "db_query", json!({"query":"export csv"}), None);
+    b.tool_result("call_c1", csv);
+    // HTML boilerplate
+    let mut html = String::from("<html><head><title>Docs</title><style>body{margin:0}</style></head><body><nav>");
+    for i in 0..40 { html.push_str(&format!("<a href=\"/docs/page{i}\">Page {i}</a> | ")); }
+    html.push_str("</nav><main><h1>Retry policy</h1>");
+    for i in 0..30 { html.push_str(&format!("<p>Paragraph {i}: retries use exponential backoff with jitter and a cap.</p>")); }
+    let hc = b.can("fact", "the retry cap is 9 attempts, not 10");
+    html.push_str(&format!("<p>Note: {hc}.</p></main><footer>copyright example corp</footer></body></html>"));
+    b.tool_call("call_h1", "fetch_url", json!({"url":"https://example.invalid/docs"}), None);
+    b.tool_result("call_h1", html);
+    // repeated boilerplate blocks across turns
+    let boiler = format!("STANDARD DISCLAIMER: {}\n", prose(11, 6));
+    for t in 0..4 {
+        b.msg("assistant", format!("Update {t}: still investigating the export path.\n{boiler}"));
+        b.msg("user", format!("Acknowledged {t}, continue please and keep me posted on progress."));
+    }
+    let last = b.can("last", "LASTUSER-CANARY-trace5");
+    b.msg("user", format!("Now fix the parser first, then the export. Tag {last}."));
+    b.finish("agent-trace", "diff + repetitive logs/stack + CSV + HTML + boilerplate", Some(tools_schema(6, true)))
+}
+
+fn scenario_corrections() -> Scenario {
+    let mut b = B::new();
+    b.msg("system", "You are a planning assistant. Track corrections exactly; later instructions override earlier ones.".into());
+    let turns: Vec<(&str, &str, Option<(&str,&str)>)> = vec![
+        ("user", "Plan the launch for 2027-01-15 with a budget of 50000 euros and 12 engineers. The venue is Berlin.", Some(("num","budget of 50000 euros"))),
+        ("assistant", "Draft plan: launch 2027-01-15, Berlin, 12 engineers, budget 50000 euros. I will book the venue and catering this week.", None),
+        ("user", "Correction: the launch is NOT on 2027-01-15, it moved to 2027-02-03. Do not book anything before 2027-01-20.", Some(("neg","NOT on 2027-01-15"))),
+        ("assistant", "Updated: launch 2027-02-03, no bookings before 2027-01-20. Berlin venue still holds.", None),
+        ("user", "Also the budget is 42500 euros, not 50000, and we have 9 engineers, not 12. The venue changed to Munich.", Some(("num","budget is 42500 euros"))),
+        ("assistant", "Noted: 42500 euros, 9 engineers, Munich. Catering for 9 plus guests.", None),
+        ("user", "Persian note for the team: جلسه ساعت نه صبح برگزار می‌شود و گزارش نهایی باید تا پنجشنبه آماده باشد. Also German: Der Termin ist nicht am Montag, sondern am Dienstag um 14:30 Uhr.", Some(("multi","جلسه ساعت نه صبح"))),
+        ("assistant", "Verstanden: Dienstag 14:30 Uhr, nicht Montag. The report is due Thursday, meeting at nine in the morning.", Some(("neg","nicht am Montag"))),
+        ("user", "Order matters: first freeze the API, then migrate the database, only then enable the new billing. Never enable billing before the migration.", Some(("order","first freeze the API, then migrate the database"))),
+        ("assistant", "Sequence locked: API freeze, database migration, billing last. Billing must never precede migration.", None),
+        ("user", "The limit is at most 3 retries and at least 2 confirmations. Exactly 1 approver, never 0, never 2.", Some(("num","at most 3 retries and at least 2 confirmations"))),
+        ("assistant", "Rules recorded: retries <=3, confirmations >=2, approvers exactly 1.", None),
+    ];
+    for (role, text, can) in turns {
+        let mut t = format!("{text} {}", prose(text.len() % 7, 4));
+        if let Some((class, needle)) = can { b.can(class, needle); }
+        t.push_str(" Please keep all of these details in mind for the final summary.");
+        b.msg(role, t);
+    }
+    // nested JSON config with repeated sub-objects
+    let mut services = vec![];
+    for i in 0..36 {
+        services.push(json!({"name": format!("svc-{i}"), "replicas": 2, "resources": {"cpu": "500m", "memory": "512Mi", "limits": {"cpu": "1", "memory": "1Gi"}},
+            "env": [{"name":"LOG_LEVEL","value":"info"},{"name":"REGION","value":"eu-west"}],
+            "health": {"path": "/healthz", "interval_seconds": 30, "timeout_seconds": 5}}));
+    }
+    services[17]["name"] = json!("svc-kestrel-canary");
+    b.can("json", "svc-kestrel-canary");
+    services[17]["replicas"] = json!(7);
+    let pretty = serde_json::to_string_pretty(&json!({"services": services, "version": 3})).unwrap();
+    b.tool_call("call_s1", "read_file", json!({"path":"/srv/k8s/services.json"}), None);
+    b.tool_result("call_s1", pretty);
+    let last = b.can("last", "LASTUSER-CANARY-corr8");
+    b.msg("user", format!("Write the final plan with the corrected dates, budget, city and sequence. Tag {last}."));
+    b.finish("corrections-multilingual", "negations/corrections/order/numbers + fa/de + nested JSON", None)
+}
+
+fn scenario_code_multi() -> Scenario {
+    let mut b = B::new();
+    b.msg("system", "You are a polyglot code reviewer.".into());
+    let mut go = String::from("```go\npackage main\n\n");
+    for i in 0..24 {
+        go.push_str(&format!("func Handler{i}(w http.ResponseWriter, r *http.Request) {{\n\tif r.Method != http.MethodGet {{\n\t\thttp.Error(w, \"method\", 405)\n\t\treturn\n\t}}\n\tfmt.Fprintf(w, \"handler {i} ok\")\n}}\n\n"));
+    }
+    let gc = b.can("code", "const KestrelTimeoutMs = 3317");
+    go.push_str(&format!("{gc}\n```"));
+    b.msg("user", format!("Review this Go service please, carefully and in detail:\n{go}"));
+    let mut ts = String::from("$ cat app.ts\n");
+    for i in 0..60 {
+        ts.push_str(&format!("export async function fetchPage{i}(cursor: string): Promise<Page> {{\n  const res = await fetch(`/api/pages/${{cursor}}?n={i}`);\n  if (!res.ok) throw new Error(`page {i} failed: ${{res.status}}`);\n  return res.json() as Promise<Page>;\n}}\n\n"));
+    }
+    let tc = b.can("code", "export const PAGE_SIZE_K9 = 137;");
+    ts.push_str(&format!("{tc}\n"));
+    b.tool_call("call_t1", "read_file", json!({"path":"/srv/app.ts"}), None);
+    b.tool_result("call_t1", ts);
+    let mut sql = String::from("$ psql -c 'select ...'\n id | customer | total | status\n----+----------+-------+--------\n");
+    for i in 0..90 { sql.push_str(&format!(" {} | cust_{} | {}.00 | paid\n", 7000 + i, i % 19, 20 + i)); }
+    sql.push_str("(90 rows)\n");
+    let sc = b.can("num", "7089 | cust_13");
+    sql.push_str(&format!("{sc} | 999.00 | disputed\n"));
+    b.tool_call("call_q1", "db_query", json!({"query":"select"}), None);
+    b.tool_result("call_q1", sql);
+    b.msg("assistant", format!("Review notes so far. {}", prose(6, 5)));
+    let last = b.can("last", "LASTUSER-CANARY-multi3");
+    b.msg("user", format!("Which handler has the timeout bug? Tag {last}."));
+    b.finish("code-multi-lang", "Go user code + TS file read + SQL table output", Some(tools_schema(3, false)))
+}
+
 // ---------- pipelines ----------
 #[derive(Clone, Copy, PartialEq)]
 enum Stage { Lite, CavLite, CavFull, CavUltra, CavFullUA, CavUltraUA, Aggressive, Ultra, Ultra03, UltraMin6, Rtk, Rtk40,
@@ -440,7 +570,7 @@ fn valid_str(r: &Row) -> String {
 }
 
 fn main() {
-    let corpus = vec![scenario_chat(), scenario_code(), scenario_tools(), scenario_json(), scenario_rag(), scenario_prefix()];
+    let corpus = vec![scenario_chat(), scenario_code(), scenario_tools(), scenario_json(), scenario_rag(), scenario_prefix(), scenario_agent_trace(), scenario_corrections(), scenario_code_multi()];
     for sc in &corpus {
         let (h, t, _) = canary_hits(sc, &sc.body);
         assert_eq!(h, t, "canary missing in original {}", sc.name);
@@ -477,17 +607,35 @@ fn main() {
         ("lrc:extreme(header)", vec![LrcExtHeader]),
     ];
     let runs = 15;
-    println!("## Single engines (aggregate over 6 scenarios; latency = sum of per-scenario medians, {runs} runs, 2 warmup)\n");
-    println!("| engine | tokens | reduction % | canary % (hit/tot) | median ms (all 6) | 2nd-pass Δ% (idempotence) |");
+    println!("## Single engines (aggregate over {} scenarios; latency = sum of per-scenario medians, {runs} runs, 2 warmup)\n", corpus.len());
+    println!("| engine | tokens | reduction % | canary % (hit/tot) | median ms (all) | 2nd-pass Δ% | idempotent-exact | deterministic | prefix-stable |");
     println!("|---|---|---|---|---|---|");
     let mut single_rows = vec![];
     for (label, stages) in &singles {
         let r = eval(label, stages, &corpus, runs);
         let mut second = 0i64;
         for sc in &corpus { second += estimate_body_tokens(&run_pipeline(stages, &run_pipeline(stages, &sc.body))); }
-        println!("| {} | {} | {:.1} | {:.1} ({}/{}) | {:.2} | {:+.2} |", r.label, r.comp, pct(r.orig, r.comp),
+        let (mut idem, mut det, mut pref) = (0usize, 0usize, 0usize);
+        for sc in &corpus {
+            let once = run_pipeline(stages, &sc.body);
+            if run_pipeline(stages, &once) == once { idem += 1; }
+            if run_pipeline(stages, &sc.body) == once { det += 1; }
+            // cache-prefix stability: append a new turn; earlier compressed
+            // messages (all but last 2 of original) must not re-render.
+            let mut grown = sc.body.clone();
+            if let Some(ms) = grown.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                ms.push(json!({"role":"assistant","content":"ack, continuing with the next step of the plan now"}));
+                ms.push(json!({"role":"user","content":"next question please, same context as before"}));
+            }
+            let grown_out = run_pipeline(stages, &grown);
+            let (a, b2) = (msgs(&once), msgs(&grown_out));
+            let keep = a.len().saturating_sub(2);
+            if b2.len() >= keep && a[..keep] == b2[..keep] { pref += 1; }
+        }
+        println!("| {} | {} | {:.1} | {:.1} ({}/{}) | {:.2} | {:+.2} | {}/{} | {}/{} | {}/{} |", r.label, r.comp, pct(r.orig, r.comp),
             r.can_hit as f64 / r.can_tot as f64 * 100.0, r.can_hit, r.can_tot, r.med_ms,
-            if r.comp > 0 { (second - r.comp) as f64 / r.comp as f64 * 100.0 } else { 0.0 });
+            if r.comp > 0 { (second - r.comp) as f64 / r.comp as f64 * 100.0 } else { 0.0 },
+            idem, corpus.len(), det, corpus.len(), pref, corpus.len());
         single_rows.push(r);
     }
 
@@ -543,7 +691,7 @@ fn main() {
         ("lite -> lrc-extreme", vec![Lite, LrcExt]),
     ];
     println!("\n## Pipelines / combos (aggregate; order as written)\n");
-    println!("| pipeline | tokens | reduction % | canary % (hit/tot) | median ms (all 6) | validity |");
+    println!("| pipeline | tokens | reduction % | canary % (hit/tot) | median ms (all) | validity |");
     println!("|---|---|---|---|---|---|");
     for (label, stages) in &combos {
         let r = eval(label, stages, &corpus, runs);
