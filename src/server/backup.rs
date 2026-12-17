@@ -78,7 +78,8 @@ struct TrackedFile {
 const TRACKED: &[TrackedFile] = &[
     TrackedFile {
         name: "settings.json",
-        secret: false,
+        // proxy_defaults.egress_proxy_url may embed user:password@.
+        secret: true,
     },
     TrackedFile {
         name: "combos.json",
@@ -161,7 +162,16 @@ pub fn export(data_dir: &Path, redacted: bool) -> Result<Backup, String> {
     let mut files = Vec::with_capacity(TRACKED.len());
     for tracked in TRACKED {
         let path = data_dir.join(tracked.name);
-        let json = std::fs::read_to_string(&path).ok();
+        let json = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(format!(
+                    "{} could not be read ({e}); refusing to export an incomplete backup",
+                    tracked.name
+                ))
+            }
+        };
         let planned = match json {
             None => BackupFile {
                 name: tracked.name.to_string(),
@@ -170,7 +180,12 @@ pub fn export(data_dir: &Path, redacted: bool) -> Result<Backup, String> {
             },
             Some(text) if redacted && tracked.secret => BackupFile {
                 name: tracked.name.to_string(),
-                json: Some(redact_document(tracked.name, &text)),
+                json: Some(redact_document(tracked.name, &text).map_err(|e| {
+                    format!(
+                        "refusing redacted export of {}: {e}",
+                        tracked.name
+                    )
+                })?),
                 present: true,
             },
             Some(text) => {
@@ -206,118 +221,229 @@ pub fn export(data_dir: &Path, redacted: bool) -> Result<Backup, String> {
 /// Kept as a per-file match rather than a generic walk: each store's shape is
 /// known, and a generic "mask anything that looks like a key" pass would either
 /// miss fields or corrupt non-secret ones.
-fn redact_document(name: &str, text: &str) -> String {
+fn redact_document(name: &str, text: &str) -> Result<String, String> {
     match name {
+        "settings.json" => redact_settings(text),
         "provider-connections.json" => redact_connections(text),
         "provider-connection-extras.json" => redact_extras(text),
         "api-keys.json" => redact_api_keys(text),
         "dashboard-auth.json" => redact_dashboard_auth(text),
-        // `build()` only calls this for tracked `secret` files; anything else
-        // is a mistake worth surfacing rather than silently passing through.
-        other => {
-            debug_assert!(false, "redact_document called for untracked file {other}");
-            String::new()
-        }
+        other => Err(format!("no redactor for tracked file {other}")),
     }
 }
 
-/// `[{... "api_key": "sk-...", "proxy_url": "http://u:p@h" ...}]` → the same
-/// list with every credential masked.
-///
-/// The field names are the ones on
-/// [`crate::server::providers_admin::ProviderConnection`], including its
-/// camelCase aliases, so a hand-edited file that used the upstream spelling is
-/// masked too.
-fn redact_connections(text: &str) -> String {
-    let mut value: serde_json::Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(_) => return text.to_string(),
-    };
-    if let Some(rows) = value.as_array_mut() {
-        for row in rows {
-            let Some(object) = row.as_object_mut() else {
-                continue;
-            };
-            for field in ["api_key", "apiKey"] {
-                if let Some(Some(raw)) = object.get(field).map(|s| s.as_str().map(str::to_string)) {
-                    object.insert(field.to_string(), serde_json::json!(mask(&raw)));
+fn parse_redactable(text: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(text)
+        .map_err(|e| format!("document is not valid JSON ({e}); cannot redact safely"))
+}
+
+fn finish_redaction(value: &serde_json::Value) -> Result<String, String> {
+    serde_json::to_string_pretty(value)
+        .map_err(|e| format!("redacted document could not be serialised ({e})"))
+}
+
+fn mask_string_field(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<(), String> {
+    match object.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::String(raw)) => {
+            let masked = mask(raw);
+            object.insert(field.to_string(), serde_json::json!(masked));
+            Ok(())
+        }
+        Some(_) => Err(format!("field {field} is not a string; cannot redact safely")),
+    }
+}
+
+fn mask_proxy_field(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<(), String> {
+    match object.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::String(raw)) => {
+            let masked = crate::server::settings_store::mask_proxy_url(Some(raw))
+                .unwrap_or_default();
+            object.insert(field.to_string(), serde_json::json!(masked));
+            Ok(())
+        }
+        Some(_) => Err(format!("field {field} is not a string; cannot redact safely")),
+    }
+}
+
+/// Defence in depth for unknown/future fields in a secret document: mask any
+/// value whose key is credential-shaped, wherever it nests. Masking a
+/// same-named non-secret in a *redacted* export is acceptable; leaking one
+/// is not.
+fn redact_credential_shaped(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, slot) in object.iter_mut() {
+                let normalized: String = key
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
+                match normalized.as_str() {
+                    "apikey" | "accesstoken" | "refreshtoken" | "idtoken" | "password"
+                    | "passwordsha256" | "salt" | "secret" | "clientsecret" | "authorization"
+                    | "cookie" | "key" => {
+                        if let Some(raw) = slot.as_str() {
+                            *slot = serde_json::json!(mask(raw));
+                        } else if !slot.is_null() {
+                            *slot = serde_json::Value::Null;
+                        }
+                    }
+                    "proxyurl" | "egressproxyurl" => {
+                        if let Some(raw) = slot.as_str() {
+                            *slot = serde_json::json!(
+                                crate::server::settings_store::mask_proxy_url(Some(raw))
+                                    .unwrap_or_default()
+                            );
+                        } else if !slot.is_null() {
+                            *slot = serde_json::Value::Null;
+                        }
+                    }
+                    "providerspecificdata" => {
+                        *slot = serde_json::Value::Null;
+                    }
+                    _ => redact_credential_shaped(slot),
                 }
             }
-            // A per-connection proxy URL may embed `user:password@`; the egress
-            // layer treats that password as a credential.
-            for field in ["proxy_url", "proxyUrl"] {
-                if let Some(Some(raw)) = object.get(field).map(|s| s.as_str().map(str::to_string)) {
-                    let masked = crate::server::settings_store::mask_proxy_url(Some(&raw))
-                        .unwrap_or_default();
-                    object.insert(field.to_string(), serde_json::json!(masked));
+        }
+        serde_json::Value::Array(rows) => {
+            for row in rows {
+                redact_credential_shaped(row);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_settings(text: &str) -> Result<String, String> {
+    let mut value = parse_redactable(text)?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "settings document is not an object; cannot redact safely".to_string())?;
+    if let Some(proxy_defaults) = object.get_mut("proxy_defaults") {
+        let proxy_defaults = proxy_defaults.as_object_mut().ok_or_else(|| {
+            "settings proxy_defaults is not an object; cannot redact safely".to_string()
+        })?;
+        mask_proxy_field(proxy_defaults, "egress_proxy_url")?;
+        mask_proxy_field(proxy_defaults, "egressProxyUrl")?;
+    }
+    redact_credential_shaped(&mut value);
+    finish_redaction(&value)
+}
+
+fn redact_connections(text: &str) -> Result<String, String> {
+    let mut value = parse_redactable(text)?;
+    let rows = value.as_array_mut().ok_or_else(|| {
+        "provider connections document is not an array; cannot redact safely".to_string()
+    })?;
+    for row in rows {
+        let object = row.as_object_mut().ok_or_else(|| {
+            "provider connection row is not an object; cannot redact safely".to_string()
+        })?;
+        for field in ["api_key", "apiKey"] {
+            mask_string_field(object, field)?;
+        }
+        for field in ["proxy_url", "proxyUrl"] {
+            mask_proxy_field(object, field)?;
+        }
+        if let Some(oauth) = object.get_mut("oauth") {
+            if !oauth.is_null() {
+                let oauth = oauth.as_object_mut().ok_or_else(|| {
+                    "provider connection oauth is not an object; cannot redact safely"
+                        .to_string()
+                })?;
+                for field in [
+                    "access_token",
+                    "accessToken",
+                    "refresh_token",
+                    "refreshToken",
+                    "id_token",
+                    "idToken",
+                ] {
+                    mask_string_field(oauth, field)?;
+                }
+                for field in ["provider_specific_data", "providerSpecificData"] {
+                    if oauth.contains_key(field) {
+                        oauth.insert(field.to_string(), serde_json::Value::Null);
+                    }
                 }
             }
         }
     }
-    serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_string())
+    redact_credential_shaped(&mut value);
+    finish_redaction(&value)
 }
 
-/// A map of connection-id → [`ConnectionExtras`]. `headers` is a **list** of
-/// `{name, value}` pairs, and a header value routinely carries a credential
-/// (`x-api-key: ...`), so every value is masked while the names stay readable.
-fn redact_extras(text: &str) -> String {
-    let mut value: serde_json::Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(_) => return text.to_string(),
-    };
-    if let Some(object) = value.as_object_mut() {
-        for (_, extras) in object.iter_mut() {
-            let Some(headers) = extras.get_mut("headers").and_then(|h| h.as_array_mut()) else {
-                continue;
-            };
+fn redact_extras(text: &str) -> Result<String, String> {
+    let mut value = parse_redactable(text)?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        "connection extras document is not an object; cannot redact safely".to_string()
+    })?;
+    for (_, extras) in object.iter_mut() {
+        let extras = extras.as_object_mut().ok_or_else(|| {
+            "connection extras row is not an object; cannot redact safely".to_string()
+        })?;
+        if let Some(headers) = extras.get_mut("headers") {
+            let headers = headers.as_array_mut().ok_or_else(|| {
+                "connection extras headers is not an array; cannot redact safely".to_string()
+            })?;
             for header in headers {
-                if let Some(Some(raw)) = header.get("value").map(|v| v.as_str().map(str::to_string))
-                {
-                    header["value"] =
-                        serde_json::json!(crate::server::providers_admin::mask_header_value(&raw));
+                let header = header.as_object_mut().ok_or_else(|| {
+                    "connection extras header is not an object; cannot redact safely".to_string()
+                })?;
+                match header.get("value") {
+                    None | Some(serde_json::Value::Null) => {}
+                    Some(serde_json::Value::String(raw)) => {
+                        let masked =
+                            crate::server::providers_admin::mask_header_value(raw);
+                        header.insert("value".to_string(), serde_json::json!(masked));
+                    }
+                    Some(_) => {
+                        return Err(
+                            "connection extras header value is not a string; cannot redact safely"
+                                .to_string(),
+                        )
+                    }
                 }
             }
         }
     }
-    serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_string())
+    redact_credential_shaped(&mut value);
+    finish_redaction(&value)
 }
 
-/// `[{... "key": "k-..." ...}]` with every issued key masked.
-fn redact_api_keys(text: &str) -> String {
-    let mut value: serde_json::Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(_) => return text.to_string(),
-    };
-    if let Some(rows) = value.as_array_mut() {
-        for row in rows {
-            if let Some(slot) = row.get_mut("key") {
-                if let Some(raw) = slot.as_str() {
-                    *slot = serde_json::json!(mask(raw));
-                }
-            }
-        }
+fn redact_api_keys(text: &str) -> Result<String, String> {
+    let mut value = parse_redactable(text)?;
+    let rows = value.as_array_mut().ok_or_else(|| {
+        "api keys document is not an array; cannot redact safely".to_string()
+    })?;
+    for row in rows {
+        let object = row.as_object_mut().ok_or_else(|| {
+            "api key row is not an object; cannot redact safely".to_string()
+        })?;
+        mask_string_field(object, "key")?;
     }
-    serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_string())
+    redact_credential_shaped(&mut value);
+    finish_redaction(&value)
 }
 
-/// A password hash record. Both the hash and its salt are replaced: together
-/// they are a verifier for the admin password.
-fn redact_dashboard_auth(text: &str) -> String {
-    let mut value: serde_json::Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(_) => return text.to_string(),
-    };
-    if let Some(object) = value.as_object_mut() {
-        for field in ["password_sha256", "salt"] {
-            let slot = object
-                .get_mut(field)
-                .map(|s| s.as_str().map(str::to_string));
-            if let Some(Some(raw)) = slot {
-                object.insert(field.to_string(), serde_json::json!(mask(&raw)));
-            }
-        }
+fn redact_dashboard_auth(text: &str) -> Result<String, String> {
+    let mut value = parse_redactable(text)?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        "dashboard auth document is not an object; cannot redact safely".to_string()
+    })?;
+    for field in ["password_sha256", "salt"] {
+        mask_string_field(object, field)?;
     }
-    serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_string())
+    redact_credential_shaped(&mut value);
+    finish_redaction(&value)
 }
 
 /// Mask one credential the same way the API masks it.
@@ -679,10 +805,66 @@ mod backup_tests {
     fn non_secret_documents_are_untouched_by_redaction() {
         let dir = data_dir_with(&[("settings.json", SETTINGS_JSON), ("combos.json", "[]")]);
         let backup = export(dir.path(), true).unwrap();
-        assert_eq!(
-            backup.file("settings.json").unwrap().json.as_deref(),
-            Some(SETTINGS_JSON)
-        );
+        // settings.json is re-serialised so its egress proxy URL can be
+        // masked, but non-secret values survive; combos stay verbatim.
+        let settings: serde_json::Value = serde_json::from_str(
+            backup.file("settings.json").unwrap().json.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["updated_at_ms"], 5);
+        assert_eq!(backup.file("combos.json").unwrap().json.as_deref(), Some("[]"));
+    }
+
+    #[test]
+    fn redacted_export_masks_settings_egress_and_oauth_canaries() {
+        let settings = r#"{"proxy_defaults":{"egress_proxy_url":"http://user:canary-settings-pass@proxy.internal:8080"},"updated_at_ms":5}"#;
+        let connections = r#"[{"id":"c1","provider":"codex","api_key":"canary-api-key","oauth":{"access_token":"canary-access","refreshToken":"canary-refresh","id_token":"canary-id","expires_at":123,"project_id":"proj","provider_specific_data":{"nested":"canary-provider-data"}}}]"#;
+        let dir = data_dir_with(&[
+            ("settings.json", settings),
+            ("provider-connections.json", connections),
+        ]);
+        let backup = export(dir.path(), true).unwrap();
+        let blob = backup
+            .files
+            .iter()
+            .filter_map(|f| f.json.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for canary in [
+            "canary-settings-pass",
+            "canary-api-key",
+            "canary-access",
+            "canary-refresh",
+            "canary-id",
+            "canary-provider-data",
+        ] {
+            assert!(!blob.contains(canary), "{canary} leaked in redacted export");
+        }
+        assert!(blob.contains("user:****@proxy.internal:8080"));
+        assert!(blob.contains("\"expires_at\": 123"));
+        assert!(blob.contains("\"project_id\": \"proj\""));
+        // Full export remains verbatim.
+        let full = export(dir.path(), false).unwrap();
+        assert_eq!(full.file("settings.json").unwrap().json.as_deref(), Some(settings));
+    }
+
+    #[test]
+    fn redacted_export_fails_closed_on_corrupt_or_misshapen_secret_documents() {
+        for (name, text) in [
+            ("provider-connections.json", "[{\"api_key\":\"canary-truncated\""),
+            ("provider-connections.json", "{\"api_key\":\"canary-shape\"}"),
+            ("provider-connections.json", "[{\"api_key\":123}]"),
+            ("provider-connections.json", "[{\"oauth\":\"canary-oauth\"}]"),
+            ("provider-connection-extras.json", "[\"canary-extras\"]"),
+            ("api-keys.json", "{\"key\":\"canary-key\"}"),
+            ("dashboard-auth.json", "[\"canary-auth\"]"),
+            ("settings.json", "[\"canary-settings\"]"),
+        ] {
+            let dir = data_dir_with(&[(name, text)]);
+            let err = export(dir.path(), true).unwrap_err();
+            assert!(err.contains(name), "{name}: unexpected error {err}");
+            assert!(!err.contains("canary"), "error leaked canary: {err}");
+        }
     }
 
     #[test]
