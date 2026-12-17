@@ -271,7 +271,7 @@
         const used = Number(c.used) || 0;
         acctRows.push({ accounts: [{ account: c.label || c.id || 'free lane' }], providers: ['opencode'],
           source: 'free lane' + (c.exhausted ? ' · exhausted' : '') + (c.cooldownMs ? ' · cooldown ' + Math.ceil(c.cooldownMs / 1000) + 's' : ''),
-          windows: [{ kind: 'daily', used, limit: limit || null,
+          windows: [{ kind: 'daily', unit: 'requests', used, limit: limit || null,
             remaining: limit ? Math.max(0, limit - used) : null,
             remainingPercent: limit ? Math.max(0, Math.round((1 - used / limit) * 100)) : null,
             resetsAtMs: c.resetsAtMs || c.resetAtMs }] });
@@ -320,7 +320,7 @@
     const acctRowHtml = (a) => {
       const wins = (a.windows || []).map((w) => `<div class="pq-win"><span style="min-width:64px">${esc(w.kind || '')}</span>
         <span class="pq-bar ${w.remainingPercent != null && w.remainingPercent <= 10 ? 'critical' : w.remainingPercent != null && w.remainingPercent <= 25 ? 'warning' : ''}"><span style="width:${Math.max(0, Math.min(100, Number(w.remainingPercent) || 0))}%"></span></span>
-        <span class="num">${w.remainingPercent == null ? '—' : Math.round(w.remainingPercent) + '% left'}${w.limit != null ? ' · ' + esc(w.used) + '/' + esc(w.limit) + ' used · ' + esc(w.remaining) + ' left' : ' · percent only (upstream gives no counts)'}</span>
+        <span class="num">${w.remainingPercent == null ? '—' : Math.round(w.remainingPercent) + '% left'}${w.limit != null ? ' · ' + esc(w.used) + '/' + esc(w.limit) + ' ' + esc(w.unit || 'units') + ' used · ' + esc(w.remaining) + ' left' : ' · percent only (upstream gives no counts or unit)'}</span>
         <span class="ui-muted">${esc(resetText(w.resetsAtMs))}${w.status ? ' · ' + esc(w.status) : ''}</span></div>`).join('');
       const bal = a.balance != null ? `<span class="ui-chip">balance ${esc(a.balance)}${a.currency ? ' ' + esc(a.currency) : ''}</span>` : '';
       const manual = a.manualBalance != null ? `<span class="ui-chip">manual ${esc(a.manualBalance)}</span>` : '';
@@ -360,7 +360,7 @@
             const provider = (a.providers || [])[0] || 'unknown provider';
             const k = provider + '\u0000' + (w.kind || 'window');
             if (!byKind.has(k)) byKind.set(k, []);
-            byKind.get(k).push({ pct: Number(w.remainingPercent), used: w.used, limit: w.limit, remaining: w.remaining });
+            byKind.get(k).push({ pct: Number(w.remainingPercent), used: w.used, limit: w.limit, remaining: w.remaining, unit: w.unit });
           }
           const cards = [...byKind.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([key, vals]) => {
             const [provider, kind] = key.split('\u0000');
@@ -369,8 +369,8 @@
             const counted = vals.filter((v) => v.limit != null);
             const sums = counted.length ? ' · ' + counted.reduce((x, v) => x + Number(v.used || 0), 0)
               + '/' + counted.reduce((x, v) => x + Number(v.limit || 0), 0) + ' used · '
-              + counted.reduce((x, v) => x + Number(v.remaining || 0), 0) + ' left'
-              : ' · percent only (upstream gives no counts)';
+              + counted.reduce((x, v) => x + Number(v.remaining || 0), 0) + ' ' + (counted[0].unit || 'units') + ' left'
+              : ' · percent only (upstream gives no counts or unit; no learned limit to estimate from)';
             return `<div class="pq-agg-card">
               <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
                 <b>${esc(provider)} · ${esc(kind)}</b><span class="ui-muted ui-small">combined across ${vals.length} account${vals.length === 1 ? '' : 's'}</span>
