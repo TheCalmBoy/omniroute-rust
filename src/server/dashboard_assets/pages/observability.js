@@ -1417,14 +1417,30 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const wTokens = (U.data && U.data.weeklyTokens) || [];
     const wCounts = (U.data && U.data.weeklyCounts) || [];
     const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    const weekly = DAY_NAMES.map((day, i) => {
-      const w = pattern[i] || {};
-      const totalTokens = wTokens[i] != null ? N(wTokens[i]) : N(w.totalTokens);
-      const count = wCounts[i] != null ? N(wCounts[i]) : N(w.requests);
-      const avgTokens = w.avgTokens != null ? N(w.avgTokens)
-        : (count ? Math.round(totalTokens / count) : 0);
-      return { day: String(w.day || day).slice(0, 3), totalTokens, count, avgTokens };
+    // Backend arrays are Sun-first; pattern entries may carry day as a name
+    // ("Mon") or a number (1). Derive from dailyTrend when tokens are absent
+    // (older/demo payloads) so bars and averages are never silently zero.
+    const trendByDay = DAY_NAMES.map(() => ({ totalTokens: 0, count: 0 }));
+    for (const d of (U.data && U.data.dailyTrend || [])) {
+      const dt = new Date(String(d.date) + 'T00:00:00Z');
+      if (!Number.isFinite(dt.getTime())) continue;
+      const slot = trendByDay[dt.getUTCDay()];
+      slot.totalTokens += N(d.totalTokens);
+      slot.count += N(d.requests);
+    }
+    const byDay = DAY_NAMES.map((day, i) => {
+      const w = pattern.find((x) => x && (x.day === day || Number(x.day) === i)) || pattern[i] || {};
+      let totalTokens = wTokens[i] != null ? N(wTokens[i]) : N(w.totalTokens);
+      let count = wCounts[i] != null ? N(wCounts[i]) : N(w.requests);
+      if (!totalTokens && trendByDay[i].totalTokens) {
+        totalTokens = trendByDay[i].totalTokens;
+        if (!count) count = trendByDay[i].count;
+      }
+      const avgTokens = count ? Math.round(totalTokens / count)
+        : (w.avgTokens != null ? N(w.avgTokens) : 0);
+      return { day, totalTokens, count, avgTokens };
     });
+    const weekly = [1, 2, 3, 4, 5, 6, 0].map((i) => byDay[i]); // Mon..Sun
     const hasWeekly = weekly.some((w) => w.totalTokens > 0 || w.count > 0);
     const wMax = Math.max(1, ...weekly.map((w) => w.totalTokens));
     const wTotalTokens = weekly.reduce((a, w) => a + w.totalTokens, 0);
@@ -1580,7 +1596,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         { icon: 'star', label: 'Top model', value: topModel ? topModel.model : '—', title: topModel ? fmtTitle(topModel.requests) + ' requests' : '' },
         { icon: 'dns', label: 'Top provider', value: topProv ? topProv.provider : '—', title: topProv ? fmtTitle(topProv.requests) + ' requests' : '' },
         { icon: 'calendar_month', label: 'Busiest day', value: busiest ? busiest.date : '—', title: busiest ? fmtTitle(busiest.totalTokens) + ' tokens' : '' },
-        { icon: 'diversity_3', label: 'Provider diversity', value: diversity.toFixed(0) + '%' },
+        { icon: 'groups', label: 'Provider diversity', value: diversity.toFixed(0) + '%' },
         { icon: 'alt_route', label: 'Fallback rate', value: fallbackRate.toFixed(1) + '%', title: fmtTitle(fallback) + ' fallback/error requests' },
       ])}
     </div></div>`;
