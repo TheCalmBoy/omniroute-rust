@@ -2316,12 +2316,17 @@ async fn admit_account(
                 state.pick_account_excluding(provider, model, &exclude)
             };
             let Some(account) = drawn else { break };
+            // Exclusion lists speak circuit keys; the quota tracker speaks
+            // bare connection ids, the key the dashboard's overrides, usage,
+            // and reset use. Charging the circuit key here would put dispatch
+            // counters where no override or reset could ever reach them.
             let key = account.circuit_key(provider);
+            let quota_key = account.quota_key(provider);
             let now = crate::router::quota::now_ms();
             // Atomic check+charge (see `QuotaTracker::try_acquire`): the
             // in-flight cap is a hard wall, so the decision and the charge must
             // not be separable by a concurrent request.
-            match tracker.try_acquire_with_reservation(provider, &key, now, reserved_tokens) {
+            match tracker.try_acquire_with_reservation(provider, &quota_key, now, reserved_tokens) {
                 Ok(permit) => return Admit::Ready(Some(account), permit),
                 Err(Verdict::Exhausted {
                     retry_after_ms,
@@ -8412,7 +8417,7 @@ mod quota_dispatch_tests {
     }
 
     fn key_of(conn: &str) -> String {
-        format!("{ALPHA}#{conn}")
+        conn.to_string()
     }
 
     /// Park the free-lane mirrors of `m1`. The resolver mirrors a bare model
@@ -8527,6 +8532,48 @@ mod quota_dispatch_tests {
             0,
             "a refused request must not leak the in-flight slot"
         );
+    }
+
+    /// A per-account override (keyed by bare connection id, as the dashboard
+    /// writes it) governs dispatch admission, the usage counter the dashboard
+    /// reads is the one dispatch charges, and reset by connection id frees
+    /// the account again.
+    #[tokio::test]
+    async fn account_override_and_reset_act_on_dispatch_counters() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], false)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "a")]);
+        park_free_lane_mirrors(&state);
+        let mut limits = QuotaLimits::default();
+        let mut set = LimitSet::default();
+        set.rpm = Some(1);
+        limits.accounts.insert("conn-a".to_string(), set);
+        limits.queue_wait_ms = 0;
+        state.quota.set_limits(limits);
+
+        let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
+        assert_eq!(resp.status(), 200, "first request fits the override");
+        assert_eq!(
+            state
+                .quota
+                .used(ALPHA, "conn-a", "rpm", crate::router::quota::now_ms()),
+            Some(1),
+            "dispatch charges the counter the dashboard reads"
+        );
+
+        let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
+        assert_eq!(resp.status(), 429, "the override budget is spent");
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 1, "nothing more dispatched");
+
+        assert_eq!(state.quota.reset(Some(ALPHA), Some("conn-a")), 1);
+        let resp = handle_chat(state.clone(), req(&format!("{ALPHA}/m1"))).await;
+        assert_eq!(resp.status(), 200, "reset by connection id frees dispatch");
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 2);
     }
 
     /// Busy is a concurrency wall, not a reason to fail: the free sibling wins.

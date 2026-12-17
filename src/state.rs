@@ -52,6 +52,20 @@ impl AccountCredential {
         }
     }
 
+    /// Quota-tracker account key for this account: the bare connection id,
+    /// which is what the dashboard's per-account overrides, usage rows, and
+    /// reset all key on (the tracker already namespaces counters by
+    /// provider). An unmanaged credential has no connection id, so the
+    /// provider id stands in — the same key dispatch uses when no managed
+    /// accounts exist, so the two never share a counter.
+    pub fn quota_key(&self, provider: &str) -> String {
+        if self.connection_id.is_empty() {
+            provider.to_string()
+        } else {
+            self.connection_id.clone()
+        }
+    }
+
     /// How the dashboard/log should refer to this account.
     pub fn label(&self) -> String {
         if !self.name.is_empty() {
