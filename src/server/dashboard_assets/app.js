@@ -1,7 +1,25 @@
 /* omniroute-rust dashboard — sidebar mirroring the original
  * src/shared/constants/sidebarVisibility/sections.ts (v3.8.x). */
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// Payload guards: API responses are not trusted to match the documented
+// shape (the preview harness answers {} for unknown endpoints, and a
+// partial/error payload must render an empty state, not throw a TypeError
+// that blanks the page). arr()/obj() coerce anything unexpected to the
+// empty value the renderers already handle.
+const arr = (v) => (Array.isArray(v) ? v : []);
+const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+// Catalog colours land inside style="..." attributes, where esc() is not
+// enough: a value like `red;position:fixed;inset:0` would inject extra CSS
+// declarations. Only plain hex colours pass; anything else gets the accent.
+const safeColor = (v, fallback = 'var(--color-primary)') =>
+  (typeof v === 'string' && /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(v.trim()) ? v.trim() : fallback);
+// Catalog website URLs land in href="...", where esc() does not stop a
+// javascript: URL. Only http(s) links render.
+const safeHttpUrl = (v) => {
+  try { const u = new URL(String(v || '')); return (u.protocol === 'http:' || u.protocol === 'https:') ? u.href : ''; }
+  catch { return ''; }
+};
 
 // ── i18n: original messages pack lookup ──
 // BASE_PACK holds the English pack and acts as the fallback for every locale:
@@ -68,11 +86,12 @@ async function readLogs({ limit = 200, days = 1, qs = '' } = {}) {
   const extra = qs ? '&' + qs : '';
   try {
     const h = await api('/v1/history?limit=' + limit + '&days=' + days + extra);
-    const rows = h.entries || [];
+    const rows = arr(obj(h).entries);
     if (rows.length) return { logs: rows, source: 'durable', total: h.total ?? rows.length };
   } catch { /* fall through to the ring */ }
   const r = await api('/v1/logs?limit=' + limit + extra);
-  return { logs: r.logs || [], source: 'ring', total: (r.logs || []).length };
+  const rows = arr(obj(r).logs);
+  return { logs: rows, source: 'ring', total: rows.length };
 }
 
 async function api(path, opts = {}) {
@@ -100,33 +119,22 @@ async function api(path, opts = {}) {
 // catalog icon has no subset glyph (parity: ProviderIcon's textIcon fallback,
 // which never renders raw text). ──
 function provIcon(p, box = 34, font = 19) {
-  const color = esc((p && p.color) || '#888');
-  const bg = `color:${color};background:${color}15;border-radius:8px;width:${box}px;height:${box}px`;
+  const color = safeColor(p && p.color);
+  // Alpha suffix only works on a 6-digit hex; the var() fallback uses the
+  // shared accent-surface token instead.
+  const bg = /^#[0-9a-f]{6}$/i.test(color)
+    ? `color:${color};background:${color}15;border-radius:8px;width:${box}px;height:${box}px`
+    : `color:${color};background:var(--ci-color-accent-surface-subtle);border-radius:8px;width:${box}px;height:${box}px`;
   if (p && p.iconText) return `<span class="plogo2 icon-text" style="${bg}">${esc(p.iconText)}</span>`;
   return `<span class="plogo2" style="${bg}"><span class="material-symbols-outlined" style="font-size:${font}px">${esc((p && p.icon) || 'cloud')}</span></span>`;
 }
 
-// ── icon accents: port of getDeterministicIconAccent (sidebarVisibility.ts) ──
-function iconAccent(itemId) {
-  let hash = 0;
-  for (let i = 0; i < itemId.length; i += 1) hash = (hash * 31 + itemId.charCodeAt(i)) >>> 0;
-  const hue = hash % 360;
-  const saturation = 72;
-  const lightness = 56;
-  const chroma = (1 - Math.abs((2 * lightness) / 100 - 1)) * (saturation / 100);
-  const huePrime = hue / 60;
-  const x = chroma * (1 - Math.abs((huePrime % 2) - 1));
-  const match = lightness / 100 - chroma / 2;
-  const [red, green, blue] =
-    huePrime < 1 ? [chroma, x, 0]
-    : huePrime < 2 ? [x, chroma, 0]
-    : huePrime < 3 ? [0, chroma, x]
-    : huePrime < 4 ? [0, x, chroma]
-    : huePrime < 5 ? [x, 0, chroma]
-    : [chroma, 0, x];
-  return '#' + [red, green, blue]
-    .map((c) => Math.round((c + match) * 255).toString(16).padStart(2, '0').toUpperCase())
-    .join('');
+// ── icon accents: one accent only (UI-PLAN design contract). The old
+// deterministic rainbow hash gave every sidebar/combo/key icon its own hue,
+// which read as confetti and failed contrast in the light theme. The
+// signature stays so call sites do not change.
+function iconAccent(_itemId) {
+  return 'var(--color-primary)';
 }
 
 // ── accent theme ── apply the stored accent choice before paint so there is no flash.
@@ -597,11 +605,14 @@ PAGES.home = {
 
 function drawHomeProviders(providers, cw) {
   if (providers) {
-    const connected = providers.providers.filter((p) => p.connected === true);
+    const connected = arr(obj(providers).providers).filter((p) => obj(p).connected === true);
     const on = connected.filter((p) => p.cooldownMs === 0 && (p.hasKey || p.isLocal));
     const err = connected.filter((p) => p.cooldownMs > 0 || (!p.hasKey && !p.isLocal));
-    $('topo-count').textContent = `${on.length} ${cw('active', 'active')} · ${err.length} ${cw('errors', 'errors')}`;
+    const topoCount = $('topo-count');
+    if (!topoCount) return;
+    topoCount.textContent = `${on.length} ${cw('active', 'active')} · ${err.length} ${cw('errors', 'errors')}`;
     const list = $('home-providers');
+    if (!list) return;
     list.innerHTML = connected.length
       ? `<div class="topology-core"><span class="material-symbols-outlined">route</span><b>OmniRoute</b><span>${on.length} active</span></div><div class="topology-links">${connected.map((p) => {
           const ok = p.cooldownMs === 0 && (p.hasKey || p.isLocal);
@@ -621,16 +632,18 @@ function drawHomeProviders(providers, cw) {
 
 function drawHomeLogs(logs, cw) {
   const hw = (k, fb) => T('home.' + k) || fb;
+  const homeLogs = $('home-logs');
+  if (!homeLogs) return;
   if (!logs) {
     // A failed management fetch used to leave the tbody empty with no
     // explanation; surface it instead of looking like "no traffic".
-    $('home-logs').innerHTML = `<tr><td colspan="8" class="muted small">${esc(T('requestLogger.failedToLoadLogs') || 'failed to load logs')}</td></tr>`;
+    homeLogs.innerHTML = `<tr><td colspan="8" class="muted small">${esc(T('requestLogger.failedToLoadLogs') || 'failed to load logs')}</td></tr>`;
     return;
   }
   // The cell shows time-of-day only; hover reveals the full date.
   const timeCell = (ts) => `<td class="home-log-time" title="${esc(requestTime(ts, true))}">${esc(requestTime(ts))}</td>`;
-  const rows = (logs.logs || []).filter((l) => l.model !== 'connection-test').slice(0, 20);
-  $('home-logs').innerHTML = rows.length
+  const rows = arr(obj(logs).logs).filter((l) => obj(l).model !== 'connection-test').slice(0, 20);
+  homeLogs.innerHTML = rows.length
     ? rows.map((l) => `<tr>
         ${timeCell(l.ts_ms)}
         <td class="home-log-model" title="${esc(l.model)}">${esc(l.model)}</td>
@@ -751,21 +764,24 @@ PAGES.endpoints = {
   after: async () => {
     const cw = (k, fb) => T('common.' + k) || fb;
     const ew = (k, fb) => T('endpoints.' + k) || fb;
-    const v = await api('/v1/endpoints').catch(() => null);
+    let v = await api('/v1/endpoints').catch(() => null);
     if (!v) { $('ep-catalog').innerHTML = `<div class="na-note">${esc(T('endpoints.dataUnavailable') || 'endpoint data unavailable')}</div>`; return; }
-    $('ep-base').textContent = v.active.public;
-    $('ep-public').textContent = v.active.public;
-    $('ep-local').textContent = v.active.local;
-    $('ep-sid').textContent = '· ' + v.localServer.id.slice(0, 8);
-    $('ep-surl').textContent = v.localServer.url;
-    $('ep-test').href = v.active.public + '/models';
+    v = obj(v);
+    const active = obj(v.active);
+    const localServer = obj(v.localServer);
+    $('ep-base').textContent = active.public || '—';
+    $('ep-public').textContent = active.public || '—';
+    $('ep-local').textContent = active.local || '—';
+    $('ep-sid').textContent = '· ' + String(localServer.id || '').slice(0, 8);
+    $('ep-surl').textContent = localServer.url || '—';
+    $('ep-test').href = safeHttpUrl(active.public) ? safeHttpUrl(active.public).replace(/\/$/, '') + '/models' : '#';
     document.querySelectorAll('[data-copy-el]').forEach((b) => b.addEventListener('click', async (e) => {
       e.preventDefault();
       await navigator.clipboard.writeText($(b.dataset.copyEl).textContent);
       toast(cw('copied', 'copied'));
     }));
 
-    const tunnels = v.tunnels || [];
+    const tunnels = arr(v.tunnels);
     $('ep-tunnel-count').textContent = `${tunnels.filter((t) => t.state === 'enabled').length} / ${tunnels.length} ${ew('activeShort', 'active')}`;
     $('ep-tunnels').innerHTML = tunnels.map((t) => `
       <div class="endpoint-row">
@@ -793,7 +809,7 @@ PAGES.endpoints = {
       ['search', ew('groupSearch', 'Search & discovery'), ['search']],
       ['tools', ew('groupTools', 'Tools & management'), ['rerank', 'moderations', 'batches', 'files', 'models-list']],
     ];
-    const byId = Object.fromEntries((v.endpoints || []).map((e) => [e.id, e]));
+    const byId = Object.fromEntries(arr(v.endpoints).map((e) => [obj(e).id, obj(e)]));
     $('ep-catalog').innerHTML = GROUPS.map(([gid, label, ids]) => `
       <div class="section-title"><h3>${esc(label)}</h3></div>
       <div class="card-grid4">
@@ -815,8 +831,9 @@ PAGES.endpoints = {
       toast(cw('copied', 'copied'));
     }));
 
-    $('ep-vscode-note').textContent = v.vscodeAlias.implemented
-      ? ew('vscodeImplemented', 'alias active') : (v.vscodeAlias.reason || '');
+    const vscodeAlias = obj(v.vscodeAlias);
+    $('ep-vscode-note').textContent = vscodeAlias.implemented
+      ? ew('vscodeImplemented', 'alias active') : (vscodeAlias.reason || '');
 
     const protoNotes = {
       openai: '',
@@ -882,7 +899,7 @@ PAGES.apikeys = {
 
     const load = async () => {
       const v = await api('/v1/api-keys');
-      all = v.api_keys || [];
+      all = arr(obj(v).api_keys).map(obj);
       draw();
     };
     const cnt = (pred) => all.filter(pred).length;
@@ -890,7 +907,7 @@ PAGES.apikeys = {
       const q = ($('key-q').value || '').toLowerCase();
       const onlyEnabled = $('key-enabled-only').checked;
       const rows = all.filter((k) => {
-        if (q && !(k.name.toLowerCase().includes(q) || (k.key || '').toLowerCase().includes(q))) return false;
+        if (q && !(String(k.name || '').toLowerCase().includes(q) || String(k.key || '').toLowerCase().includes(q))) return false;
         if (onlyEnabled && k.status !== 'enabled') return false;
         if (status !== 'all' && k.status !== status) return false;
         if (type !== 'all' && (k.type || 'standard') !== type) return false;
@@ -898,7 +915,7 @@ PAGES.apikeys = {
       });
       const chips = (el, items, active, onPick) => {
         $(el).innerHTML = items.map(([id, label, n]) =>
-          `<button class="chip ${id === active ? 'active' : ''}" data-chip="${id}">${esc(label)} <b>${n}</b></button>`).join('');
+          `<button class="chip ${id === active ? 'active' : ''}" data-chip="${esc(id)}">${esc(label)} <b>${n}</b></button>`).join('');
         $(el).querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { onPick(b.dataset.chip); }));
       };
       chips('key-status-chips', [
@@ -923,24 +940,24 @@ PAGES.apikeys = {
       $('key-rows').innerHTML = rows.length ? rows.map((k) => {
         const created = new Date(k.created_at_ms || Date.now()).toLocaleDateString();
         const used = k.last_used_at_ms ? new Date(k.last_used_at_ms).toLocaleDateString() : aw('neverUsed', 'never used');
-        const perm = k.modelAccessMode === 'restricted' && (k.allowedModels || []).length
-          ? `${(k.allowedModels || []).length} ${cw('models', 'models')}`
+        const perm = k.modelAccessMode === 'restricted' && arr(k.allowedModels).length
+          ? `${arr(k.allowedModels).length} ${cw('models', 'models')}`
           : aw('allModels', 'All models');
         return `<tr>
           <td><span class="material-symbols-outlined" style="font-size:15px;color:${iconAccent(k.id)}">key</span> ${esc(k.name)}</td>
           <td><code class="masked" data-masked="${esc(k.key)}">${esc(k.key)}</code>
-            <button class="icon-btn" data-act="reveal" data-id="${k.id}" title="${esc(aw('reveal', 'unlock to show the full key'))}"><span class="material-symbols-outlined">lock</span></button></td>
+            <button class="icon-btn" data-act="reveal" data-id="${esc(k.id)}" title="${esc(aw('reveal', 'unlock to show the full key'))}"><span class="material-symbols-outlined">lock</span></button></td>
           <td><span class="perm-badge"><span class="material-symbols-outlined">lock_open</span>${esc(perm)}</span></td>
           <td><b>${k.total_requests || 0}</b> <span class="muted small">${cw('requests', 'requests')}</span>
               <div class="muted small">US$ ${(k.cost_usd || 0).toFixed(4)}</div>
               <div class="muted small">${esc(used)}</div></td>
           <td class="muted small">${created}</td>
           <td class="row-actions">
-            <button class="icon-btn" data-act="copy" data-id="${k.id}" title="${esc(cw('copy', 'copy'))}"><span class="material-symbols-outlined">content_copy</span></button>
-            <button class="icon-btn" data-act="rotate" data-id="${k.id}" title="${esc(T('apiManager.rotate') || 'rotate')}"><span class="material-symbols-outlined">refresh</span></button>
-            <button class="icon-btn" data-act="scope" data-id="${k.id}" data-name="${esc(k.name)}" data-mode="${esc(k.modelAccessMode || 'all')}" data-models="${esc((k.allowedModels || []).join(','))}" data-combos="${esc((k.allowedCombos || []).join(','))}" title="${esc(aw('editScope', 'Edit model access'))}"><span class="material-symbols-outlined">lock_person</span></button>
-            <button class="icon-btn" data-act="toggle" data-id="${k.id}" data-on="${k.enabled}" title="${esc((k.enabled ? T('common.disabled') : T('common.enabled')) || 'enable/disable')}"><span class="material-symbols-outlined">${k.enabled ? 'toggle_on' : 'toggle_off'}</span></button>
-            <button class="icon-btn danger" data-act="revoke" data-id="${k.id}" title="${esc(cw('delete', 'revoke'))}"><span class="material-symbols-outlined">delete</span></button>
+            <button class="icon-btn" data-act="copy" data-id="${esc(k.id)}" title="${esc(cw('copy', 'copy'))}"><span class="material-symbols-outlined">content_copy</span></button>
+            <button class="icon-btn" data-act="rotate" data-id="${esc(k.id)}" title="${esc(T('apiManager.rotate') || 'rotate')}"><span class="material-symbols-outlined">refresh</span></button>
+            <button class="icon-btn" data-act="scope" data-id="${esc(k.id)}" data-name="${esc(k.name)}" data-mode="${esc(k.modelAccessMode || 'all')}" data-models="${esc(arr(k.allowedModels).join(','))}" data-combos="${esc(arr(k.allowedCombos).join(','))}" title="${esc(aw('editScope', 'Edit model access'))}"><span class="material-symbols-outlined">lock_person</span></button>
+            <button class="icon-btn" data-act="toggle" data-id="${esc(k.id)}" data-on="${esc(k.enabled)}" title="${esc((k.enabled ? T('common.disabled') : T('common.enabled')) || 'enable/disable')}"><span class="material-symbols-outlined">${k.enabled ? 'toggle_on' : 'toggle_off'}</span></button>
+            <button class="icon-btn danger" data-act="revoke" data-id="${esc(k.id)}" title="${esc(cw('delete', 'revoke'))}"><span class="material-symbols-outlined">delete</span></button>
           </td></tr>`;
       }).join('') : `<tr><td colspan="6" class="muted small">${esc(cw('noData', 'no data'))}</td></tr>`;
 
@@ -995,22 +1012,22 @@ PAGES.apikeys = {
           // operator is choosing what the key may reach.
           const catalog = await api('/v1/model-catalog/choices').catch(() => ({ providers: [], combos: [] }));
           const knownModels = new Set();
-          (catalog.providers || []).forEach((p) => (p.models || []).forEach((m) => knownModels.add(p.provider + '/' + m)));
+          arr(obj(catalog).providers).forEach((p) => arr(obj(p).models).forEach((m) => knownModels.add(obj(p).provider + '/' + m)));
           // An entry already saved but no longer offered (disconnected provider,
           // hand-written bare id) must stay visible and selected, or saving would
           // silently drop it.
           const shownModels = [];
-          (catalog.providers || []).forEach((p) => {
-            (p.models || []).forEach((m) => shownModels.push({ group: p.provider, id: p.provider + '/' + m, connected: p.connected }));
+          arr(obj(catalog).providers).forEach((p) => {
+            arr(obj(p).models).forEach((m) => shownModels.push({ group: obj(p).provider, id: obj(p).provider + '/' + m, connected: obj(p).connected }));
           });
           allowedModels.filter((m) => !knownModels.has(m)).forEach((m) => {
             shownModels.push({ group: aw('scopeOther', 'Not currently offered'), id: m, connected: false, stale: true });
           });
-          const shownCombos = (catalog.combos || []).map((c) => c.name);
+          const shownCombos = arr(obj(catalog).combos).map((c) => obj(c).name);
           allowedCombos.filter((c) => !shownCombos.includes(c)).forEach((c) => shownCombos.push(c));
           const row = (value, checked, extra, kind) => `
             <label class="scope-row">
-              <input type="checkbox" class="scope-pick" data-kind="${kind}" value="${esc(value)}" ${checked ? 'checked' : ''}>
+              <input type="checkbox" class="scope-pick" data-kind="${esc(kind)}" value="${esc(value)}" ${checked ? 'checked' : ''}>
               <span>${esc(value)}</span>${extra || ''}
             </label>`;
           const grouped = {};
@@ -1216,15 +1233,15 @@ PAGES.providers = {
       ['compatible', '#f97316', pw('compatibleProviders', 'Compatible providers'), pw('compatibleProvidersDesc', 'OpenAI / Anthropic compatible endpoints you added yourself.')],
       ['oauth', '#60a5fa', pw('oauthProviders', 'OAuth providers'), pw('oauthProvidersDesc', 'Providers authenticated over OAuth — sign in once and OmniRoute handles token rotation.')],
       ['ide', '#06b6d4', pw('ideProviders', 'IDE Providers'), pw('ideProvidersDesc', "Editors with built-in AI subscription. Use the provider page to import credentials directly from the IDE's keychain.")],
-      ['webcookie', '#c084fc', pw('webCookieProviders', 'Web / Cookie providers'), pw('webCookieProvidersDesc', 'These providers use browser web sessions, cookies, or web tokens instead of API keys. Open a provider to add the required session credential.')],
+      ['webcookie', 'var(--color-primary)', pw('webCookieProviders', 'Web / Cookie providers'), pw('webCookieProvidersDesc', 'These providers use browser web sessions, cookies, or web tokens instead of API keys. Open a provider to add the required session credential.')],
       ['free', '#22c55e', pw('freeTierProviders', 'Free tier providers'), pw('freeAggregated', 'Providers with a free tier, aggregated across every section.')],
       ['apikey', '#f59e0b', pw('apiKeyProviders', 'API key providers'), pw('apiKeyProvidersDesc', 'Standard API-key providers. Add a key and OmniRoute routes, retries and rate-limits for you.')],
       ['no-auth', '#a8a29e', pw('noAuthProviders', 'No-auth providers'), pw('noAuthProvidersDesc', 'Providers that need no credentials.')],
-      ['upstream-proxy', '#818cf8', pw('upstreamProxyProviders', 'Upstream proxy providers'), pw('upstreamProxyProvidersDesc', 'Requests tunnelled through an upstream proxy.')],
+      ['upstream-proxy', 'var(--color-text-muted)', pw('upstreamProxyProviders', 'Upstream proxy providers'), pw('upstreamProxyProvidersDesc', 'Requests tunnelled through an upstream proxy.')],
       ['webfetch', '#f97316', pw('webFetchProvidersHeading', 'Web fetch providers'), pw('webFetchProvidersDesc', 'Providers that can fetch web content.')],
       ['aggregators', '#f59e0b', pw('aggregatorsGateways', 'Aggregators & gateways'), pw('aggregatorsGatewaysDesc', 'Multi-provider aggregators and AI gateways that expose dozens of underlying models behind one unified API.')],
       ['enterprise', '#f59e0b', pw('enterpriseCloud', 'Enterprise & cloud'), pw('enterpriseCloudDesc', 'Enterprise clouds (Azure, Bedrock, Vertex, …).')],
-      ['cloudagent', '#c4b5fd', pw('cloudAgentProviders', 'Cloud agent providers'), pw('cloudAgentProvidersDesc', 'Hosted agent runtimes.')],
+      ['cloudagent', 'var(--color-primary)', pw('cloudAgentProviders', 'Cloud agent providers'), pw('cloudAgentProvidersDesc', 'Hosted agent runtimes.')],
       ['local', '#10b981', pw('localProviders', 'Local / self-hosted providers'), pw('localProvidersDesc', 'Models served from your own machine.')],
       ['search', '#14b8a6', pw('searchProvidersHeading', 'Search providers'), pw('searchProvidersDesc', 'Web search and fetch providers.')],
       ['embedding', '#f59e0b', pw('embeddingRerankProviders', 'Embeddings & rerank'), pw('embeddingRerankProvidersDesc', 'Embedding and rerank providers.')],
@@ -1238,15 +1255,15 @@ PAGES.providers = {
       ['ide', '#06b6d4', pw('categoryIde', 'IDE')],
       ['free', '#22c55e', pw('freeTier', 'Free Tier')],
       ['no-auth', '#a8a29e', pw('noAuthLabel', 'No Auth')],
-      ['upstream-proxy', '#818cf8', pw('upstreamProxyLabel', 'Upstream proxy')],
+      ['upstream-proxy', 'var(--color-text-muted)', pw('upstreamProxyLabel', 'Upstream proxy')],
       ['apikey', '#f59e0b', pw('apiKeyLabel', 'API key')],
       ['compatible', '#f97316', pw('compatibleLabel', 'Compatible')],
-      ['webcookie', '#c084fc', pw('categoryWebCookie', 'Web Cookie')],
+      ['webcookie', 'var(--color-primary)', pw('categoryWebCookie', 'Web Cookie')],
       ['search', '#14b8a6', pw('categorySearch', 'Search')],
       ['webfetch', '#f97316', pw('webFetch', 'Web fetch')],
       ['audio', '#fb7185', pw('categoryAudio', 'Audio')],
       ['local', '#10b981', pw('categoryLocal', 'Local')],
-      ['cloudagent', '#c4b5fd', pw('categoryCloudAgent', 'Cloud Agent')],
+      ['cloudagent', 'var(--color-primary)', pw('categoryCloudAgent', 'Cloud Agent')],
     ];
     const MEDIA_CHIPS = [
       ['image', 'image', pw('serviceKindImage', 'Image')],
@@ -1277,7 +1294,7 @@ PAGES.providers = {
     };
     const inSection = (p, sec) => {
       if (sec === 'free') return !!p.freeTier;
-      if (sec === 'webfetch') return (p.serviceKinds || []).includes('webFetch');
+      if (sec === 'webfetch') return arr(p.serviceKinds).includes('webFetch');
       return secOf(p) === sec;
     };
     const showSection = (sec) => {
@@ -1287,7 +1304,7 @@ PAGES.providers = {
     };
     // Parity: ProviderCard isLlmProvider predicate.
     const isLlm = (p, authType) => {
-      const kinds = p.serviceKinds || [];
+      const kinds = arr(p.serviceKinds);
       return kinds.includes('llm')
         || (kinds.length === 0 && !['search', 'audio', 'cloud-agent', 'cloudagent', 'upstream-proxy', 'no-auth', 'noauth'].includes(authType || secOf(p)));
     };
@@ -1299,7 +1316,7 @@ PAGES.providers = {
       video: pw('serviceKindVideo', 'Video'), music: pw('serviceKindMusic', 'Music'),
     }[k] || k);
     const mediaHit = (p, mk) => {
-      const kinds = p.serviceKinds || [];
+      const kinds = arr(p.serviceKinds);
       if (mk === 'image') return kinds.includes('image') || kinds.includes('imageToText');
       if (mk === 'embedding') return kinds.includes('embedding');
       return kinds.includes(mk);
@@ -1321,7 +1338,7 @@ PAGES.providers = {
     // dot) / capabilities (service-kind chips + compatible badges) / footer
     // (connection status + toggle + test). The whole card opens the detail
     // view (parity: /dashboard/providers/[id]).
-    const DOT_OF = { compatible: '#f97316', oauth: '#60a5fa', apikey: '#f59e0b', 'no-auth': '#a8a29e', 'web-cookie': '#c084fc', search: '#14b8a6', audio: '#fb7185', local: '#10b981', 'upstream-proxy': '#818cf8', 'cloud-agent': '#c4b5fd' };
+    const DOT_OF = { compatible: '#f97316', oauth: '#60a5fa', apikey: '#f59e0b', 'no-auth': '#a8a29e', 'web-cookie': 'var(--color-primary)', search: '#14b8a6', audio: '#fb7185', local: '#10b981', 'upstream-proxy': 'var(--color-text-muted)', 'cloud-agent': 'var(--color-primary)' };
     const card = (p, authType) => {
       const st = p.stats || { total: 0, connected: 0, error: 0 };
       const total = Number(st.total || 0);
@@ -1329,7 +1346,7 @@ PAGES.providers = {
       const err = Number(st.error || 0);
       const allDisabled = !!st.allDisabled;
       const at = authType || secOf(p);
-      const kinds = (p.serviceKinds || []);
+      const kinds = arr(p.serviceKinds);
       const llm = isLlm(p, at);
       const hl = lastHighlight === p.id ? ' id="pv-highlight" style="outline:2px solid var(--color-primary)"' : '';
       const status = allDisabled
@@ -1385,8 +1402,8 @@ PAGES.providers = {
       const qm = ($('pv-qm').value || '').toLowerCase().trim();
       if (q && !(p.name + ' ' + p.id + ' ' + (p.alias || '')).toLowerCase().includes(q)) return false;
       if (qm) {
-        const models = (p.models || []).join(' ').toLowerCase();
-        const kinds = (p.serviceKinds || []).join(' ').toLowerCase();
+        const models = arr(p.models).join(' ').toLowerCase();
+        const kinds = arr(p.serviceKinds).join(' ').toLowerCase();
         if (!models.includes(qm) && !kinds.includes(qm) && !p.id.includes(qm)) return false;
       }
       if (mediaKind && !mediaHit(p, mediaKind)) return false;
@@ -1460,7 +1477,7 @@ PAGES.providers = {
         <button class="mini" id="pv-detail-back" style="margin-bottom:8px"><span class="material-symbols-outlined" style="font-size:14px;vertical-align:-3px">arrow_back</span> ${esc(pw('backToProviders', 'Back to providers'))}</button>
         <div class="muted small">${esc(pw('breadcrumb', 'Dashboard'))} / ${esc(pw('providers', 'Providers'))} / ${esc(entry.name)}</div>
         <h1 style="display:flex;align-items:center;gap:10px;margin:8px 0 2px">${provIcon(entry, 38, 21)}${esc(entry.name)}</h1>
-        <p class="muted small">${conns.length} ${esc(pw('connectionsCount', 'connections'))}${entry.website ? ` · <a href="${esc(entry.website)}" target="_blank" rel="noreferrer">${esc(entry.website.replace('https://', '').split('/')[0])}</a>` : ''}</p>
+        <p class="muted small">${conns.length} ${esc(pw('connectionsCount', 'connections'))}${safeHttpUrl(entry.website) ? ` · <a href="${esc(safeHttpUrl(entry.website))}" target="_blank" rel="noreferrer">${esc(String(entry.website).replace('https://', '').split('/')[0])}</a>` : ''}</p>
         ${entry.freeTier ? `<p><span class="tag">${esc(cw('free', 'free'))}</span> <span class="muted small">${esc(entry.freeNote || '')}</span></p>` : ''}
         ${entry.risk ? `<div class="na-note">${esc(pw('riskNotice.oauth', 'Check the provider terms before heavy use.'))}</div>` : ''}
         <div class="section-card">
@@ -1682,7 +1699,7 @@ PAGES.providers = {
             </div>`;
           }).join('')}
           <div class="mcard-grid" id="pv-m-grid"></div>`;
-        const colorOf = () => '#c4b5fd';
+        const colorOf = () => 'var(--color-primary)';
         const drawCards = () => {
           const q = mQuery.toLowerCase().trim();
           const list = cards.filter((c) =>
@@ -1909,7 +1926,7 @@ PAGES.providers = {
         const c = countCfg(pool);
         const cfg = c.configured + extraCfg, total = c.total + extraTotal;
         const active = (id === 'free' && freeOnly) || (!freeOnly && cat === id);
-        return `<button class="chip ${active ? 'active' : ''}" data-cat="${id === null ? '' : id}">
+        return `<button class="chip ${active ? 'active' : ''}" data-cat="${esc(id === null ? '' : id)}">
           ${color ? `<span class="cdot" style="background:${color}"></span>` : ''}${esc(label)} <b>${cfg}/${total}</b></button>`;
       }).join('');
       $('pv-cats').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
@@ -1920,7 +1937,7 @@ PAGES.providers = {
       }));
       // media chips (parity: SERVICE_KIND_CHIPS + clear)
       $('pv-media').innerHTML = `<span class="muted small" style="align-self:center">${esc(pw('filterByMedia', 'Media'))}</span>` + MEDIA_CHIPS.map(([k, icon, label]) =>
-        `<button class="chip ${mediaKind === k ? 'active' : ''}" data-media="${k}"><span class="material-symbols-outlined" style="font-size:14px">${icon}</span>${esc(label)}</button>`).join('')
+        `<button class="chip ${mediaKind === k ? 'active' : ''}" data-media="${esc(k)}"><span class="material-symbols-outlined" style="font-size:14px">${icon}</span>${esc(label)}</button>`).join('')
         + (mediaKind ? `<button class="chip" data-media="">${esc(pw('clearMediaFilter', 'Clear'))}</button>` : '');
       $('pv-media').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
         mediaKind = b.dataset.media || null;
@@ -1963,7 +1980,7 @@ PAGES.providers = {
         const c = countCfg(poolAll);
         const llmHead = secId === 'apikey' ? `<div class="subgroup">${esc(pw('llmProviders', 'LLM providers'))}</div>` : '';
         const testBtn = ['oauth', 'ide', 'webcookie', 'free', 'apikey', 'no-auth', 'upstream-proxy', 'cloudagent', 'local', 'search', 'audio'].includes(secId)
-          ? `<button class="mini" data-testsec="${secId}"><span class="material-symbols-outlined" style="font-size:14px;vertical-align:-3px">play_arrow</span> ${testingMode === secId ? esc(pw('testing', 'Testing…')) : esc(pw('testAll', 'Test all'))}</button>` : '';
+          ? `<button class="mini" data-testsec="${esc(secId)}"><span class="material-symbols-outlined" style="font-size:14px;vertical-align:-3px">play_arrow</span> ${testingMode === secId ? esc(pw('testing', 'Testing…')) : esc(pw('testAll', 'Test all'))}</button>` : '';
         out.push(`<div class="section-title"><h3>${esc(secTitle)}
             <span class="dotmark" style="background:${secColor}"></span> <span class="tag">${c.configured}/${c.total}</span></h3>
             <div class="row-actions">${testBtn}</div></div>
@@ -2138,9 +2155,9 @@ PAGES.providers = {
         api('/v1/provider-catalog').catch(() => ({ providers: [], compatibleNodes: [] })),
         api('/v1/provider-connections').catch(() => ({ connections: [] })),
       ]);
-      catalog = c.providers || [];
-      compatibleNodes = c.compatibleNodes || [];
-      connections = conn.connections || [];
+      catalog = arr(obj(c).providers).map(obj);
+      compatibleNodes = arr(obj(c).compatibleNodes).map(obj);
+      connections = arr(obj(conn).connections).map(obj);
     };
     const load = async () => {
       // restore filters from URL (parity: useProviderUrlFilters)
@@ -2320,22 +2337,22 @@ PAGES.combos = {
         api('/v1/models').catch(() => ({ data: [] })),
         api('/v1/provider-connections').catch(() => ({ connections: [] })),
       ]);
-      combos = c.combos || [];
+      combos = arr(obj(c).combos).map(obj);
       metrics = {};
-      (health && health.combos || []).forEach((h) => { metrics[h.combo] = h; });
+      arr(obj(health).combos).forEach((h) => { metrics[obj(h).combo] = obj(h); });
       accountCounts = new Map();
       hiddenByProvider = new Map();
-      (managed.connections || []).forEach((connection) => {
+      arr(obj(managed).connections).forEach((raw) => { const connection = obj(raw);
         accountCounts.set(connection.provider, (accountCounts.get(connection.provider) || 0) + 1);
         const hidden = hiddenByProvider.get(connection.provider) || new Set();
-        (connection.hiddenModels || []).forEach((model) => hidden.add(model));
+        arr(connection.hiddenModels).forEach((model) => hidden.add(model));
         hiddenByProvider.set(connection.provider, hidden);
       });
       // The original builder includes dynamic provider nodes and every
       // dashboard-managed connection, not only the static catalog. Keep one
       // provider option per id while retaining the operator's display name.
-      const providers = new Map((cat.providers || []).map((p) => [p.id, { ...p, models: [...(p.models || [])] }]));
-      (cat.compatibleNodes || []).forEach((p) => {
+      const providers = new Map(arr(obj(cat).providers).map((raw) => { const p = obj(raw); return [p.id, { ...p, models: [...arr(p.models)] }]; }));
+      arr(obj(cat).compatibleNodes).forEach((raw) => { const p = obj(raw);
         if (!providers.has(p.id)) {
           providers.set(p.id, {
             id: p.id,
@@ -2349,20 +2366,20 @@ PAGES.combos = {
           });
         }
       });
-      (managed.connections || []).forEach((c) => {
+      arr(obj(managed).connections).forEach((raw) => { const c = obj(raw);
         const p = providers.get(c.provider);
-        const models = visibleProviderModels(c.provider, [...(c.models || []), ...(c.syncedModels || [])]);
+        const models = visibleProviderModels(c.provider, [...arr(c.models), ...arr(c.syncedModels)]);
         if (p) {
           // A synced upstream list is authoritative: the built-in catalog seeds
           // would only duplicate the synced ids, so they are dropped here.
-          const seeded = c.syncedAtMs > 0 ? [] : (p.models || []);
+          const seeded = c.syncedAtMs > 0 ? [] : arr(p.models);
           p.models = [...new Set([...seeded, ...models])].filter((model) => !isHiddenModel(c.provider, model));
           return;
         }
         providers.set(c.provider, {
           id: c.provider,
           name: c.name || c.provider,
-          category: c.provider.startsWith('openai-compatible-') || c.provider.startsWith('anthropic-compatible-') ? 'compatible' : 'apikey',
+          category: String(c.provider || '').startsWith('openai-compatible-') || String(c.provider || '').startsWith('anthropic-compatible-') ? 'compatible' : 'apikey',
           serviceKinds: ['llm'],
           color: '#10A37F',
           icon: 'extension',
@@ -2375,12 +2392,12 @@ PAGES.combos = {
       const catalogModels = catalog.flatMap((provider) =>
         visibleProviderModels(provider.id, provider.models).map((model) => `${provider.id}/${model}`)
       );
-      const managedModels = (managed.connections || []).flatMap((connection) => [
-        ...(connection.models || []),
-        ...(connection.syncedModels || []),
-      ].filter((model) => !isHiddenModel(connection.provider, model)).map((model) => `${connection.provider}/${model}`));
+      const managedModels = arr(obj(managed).connections).flatMap((raw) => { const connection = obj(raw); return [
+        ...arr(connection.models),
+        ...arr(connection.syncedModels),
+      ].filter((model) => !isHiddenModel(connection.provider, model)).map((model) => `${connection.provider}/${model}`); });
       modelIndex = [...new Set([
-        ...(models.data || []).map((m) => m.id).filter((id) => !isHiddenModelId(id)),
+        ...arr(obj(models).data).map((m) => obj(m).id).filter((id) => !isHiddenModelId(id)),
         ...catalogModels,
         ...managedModels,
       ])];
@@ -2391,7 +2408,7 @@ PAGES.combos = {
     // ── auto-routing catalog (parity: AutoComboCatalog) ──
     const drawAuto = (presets) => {
       const box = $('cb-auto-list');
-      const list = (presets && presets.templates) || [];
+      const list = arr(obj(presets).templates).map(obj);
       $('cb-auto-count').textContent = kw('autoCatalogTemplateCount', '{count} templates').replace('{count}', (presets && presets.total) || list.length);
       box.innerHTML = list.length ? list.map((t) => `
         <div class="tpl-card">
@@ -2400,7 +2417,7 @@ PAGES.combos = {
             <span class="tpl-strategy">${esc(strategyLabel(t.strategy || 'weighted'))}</span>
           </div>
           <b class="tpl-title">${esc(t.title || t.id)}</b>
-          <div class="tpl-tags">${(t.tags || []).map((tag, j) => `<span class="tpl-tag ${j === 0 ? 'lead' : ''}">${esc(tag)}</span>`).join('')}</div>
+          <div class="tpl-tags">${arr(t.tags).map((tag, j) => `<span class="tpl-tag ${j === 0 ? 'lead' : ''}">${esc(tag)}</span>`).join('')}</div>
           ${t.prompt ? `<div class="tpl-prompt">${esc(t.prompt)}</div>` : ''}
           <button class="icon-btn tpl-copy" data-dup="${esc(t.id)}" data-strat="${esc(t.strategy || 'weighted')}" title="${esc(kw('duplicateAutoComboTitle', 'Create a static combo from {name}').replace('{name}', t.id))}">
             <span class="material-symbols-outlined">content_copy</span></button>
@@ -2413,7 +2430,7 @@ PAGES.combos = {
         let chain = [];
         try {
           const r = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: name }) });
-          chain = r.candidates || [];
+          chain = arr(obj(r).candidates).map(obj);
         } catch {}
         if (!chain.length) { alert(kw('duplicateAutoComboFailedPrefix', 'Failed to duplicate auto-combo:') + ' ' + kw('duplicateAutoComboUnknownError', 'Unknown error')); return; }
         const providers = [...new Set(chain.map((c) => c.model ? c.provider + '/' + c.model : c.provider))];
@@ -2461,23 +2478,23 @@ PAGES.combos = {
       }
       $('cb-rows').innerHTML = list.map((c) => {
         const m = metrics[c.name];
-        const provs = c.providers || [];
+        const provs = arr(c.providers);
         const isCfg = c.source === 'config';
         return `
         <div class="section-card combo-row" data-id="${esc(c.id)}" style="padding:12px 14px">
           <div style="display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap">
-            <span class="plogo2" style="color:${iconAccent(c.name)};background:${iconAccent(c.name)}15;border-radius:8px;width:34px;height:34px"><span class="material-symbols-outlined">layers</span></span>
+            <span class="plogo2" style="color:${iconAccent(c.name)};background:var(--ci-color-accent-surface-subtle);border-radius:8px;width:34px;height:34px"><span class="material-symbols-outlined">layers</span></span>
             <div style="flex:1;min-width:200px">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                 <code style="font-weight:600">${esc(c.name)}</code>
                 <span class="tag info" title="${esc(strategyDesc(c.strategy))}">${esc(strategyLabel(c.strategy))}</span>
-                ${(c.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}
+                ${arr(c.tags).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}
                 ${isCfg ? `<span class="tag" title="${esc(cw('readOnly', 'config (read-only)'))}">${esc(cw('readOnly', 'config (read-only)'))}</span>` : ''}
                 <button class="icon-btn" data-act="copy" title="${esc(kw('copyComboName', 'Copy combo name'))}"><span class="material-symbols-outlined" style="font-size:14px">content_copy</span></button>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
                 ${provs.length ? provs.slice(0, 3).map((p, i) => {
-                  const sm = (c.targets || []).find((t) => t.target === p) || {};
+                  const sm = arr(c.targets).map(obj).find((t) => t.target === p) || {};
                   const flags = [sm.fallback_only_on_quota_exhaustion ? kw('stepQuota', 'quota-only') : '', sm.hidden ? kw('stepHidden', 'hidden') : '', sm.weight ? 'w' + sm.weight : ''].filter(Boolean).join(' · ');
                   return `<code class="muted small" style="background:var(--color-bg-alt);padding:2px 6px;border-radius:4px" title="${esc(p + (flags ? ' · ' + flags : ''))}">${esc(sm.label || p)}${flags ? ' · ' + esc(flags) : ''}${i < Math.min(3, provs.length) - 1 ? ' →' : ''}</code>`;
                 }).join('') : `<span class="muted small">${esc(kw('noModels', 'No models'))}</span>`}
@@ -2532,7 +2549,7 @@ PAGES.combos = {
       try {
         r = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: combo.name, execute: true }) });
       } catch (e) { toast(kw('testFailed', 'Test request failed') + ': ' + e.message, false); return; }
-      const candidates = r.candidates || [];
+      const candidates = arr(obj(r).candidates).map(obj);
       $('modal-card').innerHTML = `
         <h2 style="text-transform:none;letter-spacing:0;font-size:15px;color:var(--color-text-main)">${esc(kw('testResults', 'Test Results — {name}').replace('{name}', combo.name))}</h2>
         <div class="muted small" style="margin-bottom:8px">${esc(kw('resolvedBy', 'Resolved by:'))} ${esc(combo.strategy || 'priority')}</div>
@@ -2552,7 +2569,7 @@ PAGES.combos = {
       CURRENT_PAGE = 'combodetail';
       document.body.classList.add('page-wide');
       const m = metrics[combo.name];
-      const provs = combo.providers || [];
+      const provs = arr(combo.providers);
       $('page-title').textContent = combo.name;
       $('page-sub').textContent = T('comboControl.title') || 'Combo Control Center';
       $('page-icon').textContent = 'monitoring';
@@ -2606,7 +2623,7 @@ PAGES.combos = {
         box.innerHTML = `<span class="muted small">${esc(T('common.loading') || '…')}</span>`;
         try {
           const r = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: combo.name }) });
-          const chain = r.candidates || [];
+          const chain = arr(obj(r).candidates).map(obj);
           box.innerHTML = chain.length ? chain.map((c, i) => `
             <div class="endpoint-row"><b>${i + 1}</b>
               <div style="flex:1;min-width:0"><b>${esc(c.provider)}</b> <span class="muted small">${esc(c.model || '')}</span></div>
@@ -2628,12 +2645,12 @@ PAGES.combos = {
         id: (existing && existing.id) || '',
         name: (existing && existing.name) || '',
         strategy: (existing && existing.strategy) || 'priority',
-        providers: [...((existing && existing.providers) || [])],
-        models: [...((existing && existing.models) || [])],
+        providers: [...arr(obj(existing).providers)],
+        models: [...arr(obj(existing).models)],
         // Per-step metadata, index-aligned with `providers` (the v3.8.55 step
         // object): weight, label, hidden and the quota-only reserve gate.
-        meta: ((existing && existing.providers) || []).map((spec) => {
-          const t = ((existing && existing.targets) || []).find((x) => x.target === spec) || {};
+        meta: arr(obj(existing).providers).map((spec) => {
+          const t = arr(obj(existing).targets).map(obj).find((x) => x.target === spec) || {};
           return {
             weight: t.weight || 0,
             label: t.label || '',
@@ -2641,7 +2658,7 @@ PAGES.combos = {
             quota: !!t.fallback_only_on_quota_exhaustion,
           };
         }),
-        tags: [...((existing && existing.tags) || [])],
+        tags: [...arr(obj(existing).tags)],
         enabled: existing ? existing.enabled !== false : true,
       };
       let stage = 'basics';
@@ -2683,7 +2700,7 @@ PAGES.combos = {
             ${stages().map((s, i) => {
               const meta = stageMeta(s);
               const state = i < idx ? kw('builderStageVisited', 'Stage completed') : i === idx ? kw('builderStageCurrent', 'Current stage') : kw('builderStagePending', 'Pending');
-              return `<button class="chip ${s === stage ? 'active' : ''}" data-stage="${s}" title="${esc(meta.desc + ' · ' + state)}">${esc(meta.label)}</button>`;
+              return `<button class="chip ${s === stage ? 'active' : ''}" data-stage="${esc(s)}" title="${esc(meta.desc + ' · ' + state)}">${esc(meta.label)}</button>`;
             }).join('')}
           </div>
           <div id="cb-stage-body"></div>
@@ -2758,7 +2775,7 @@ PAGES.combos = {
             <div class="muted small" style="margin-top:12px"><b>${esc(kw('templatesTitle', 'Quick templates'))}</b> — ${esc(kw('templatesDescription', 'Apply a starting profile, then adjust models and config.'))}</div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
               ${[['priority', 'templateHighAvailability', 'templateHighAvailabilityDesc'], ['cost-optimized', 'templateCostSaver', 'templateCostSaverDesc'], ['least-used', 'templateBalanced', 'templateBalancedDesc']].map(([sid, lk, dk]) => `
-                <button class="mini" data-tpl="${sid}" title="${esc(kw(dk, ''))}">${esc(kw(lk, sid))}</button>`).join('')}
+                <button class="mini" data-tpl="${esc(sid)}" title="${esc(kw(dk, ''))}">${esc(kw(lk, sid))}</button>`).join('')}
             </div>`;
           $('cb-b-name').addEventListener('input', () => { st.name = $('cb-b-name').value; });
           body.querySelectorAll('[data-tpl]').forEach((b) => b.addEventListener('click', () => { st.strategy = b.dataset.tpl; stage = 'steps'; draw(); }));
@@ -2929,7 +2946,7 @@ PAGES.combos = {
                   : `<button class="mini" data-cadd="${esc(id)}">+ ${esc(kw('builderGlobalAdd', 'Add'))}</button>`}</div>`).join('');
             const namedRows = named.filter((c) => match(c.name)).map((c) => {
               const self = st.name && c.name === st.name;
-              const count = (c.providers || []).length;
+              const count = arr(c.providers).length;
               return `
               <div class="endpoint-row"><code style="flex:1;min-width:0">${esc(c.name)}</code>
                 <span class="muted small">${esc(strategyLabel(c.strategy))} · ${count} ${esc(kw('steps', 'steps'))}${c.source === 'config' ? ' · ' + esc(cw('readOnly', 'config (read-only)')) : ''}</span>
@@ -3211,8 +3228,8 @@ PAGES.quota = {
     const load = async () => {
       const v = await api('/v1/provider-quotas').catch(() => null);
       if (!v) { $('pq-accounts').innerHTML = '<div class="na-note">quota data unavailable</div>'; return; }
-      accounts = v.accounts || [];
-      summary = v.summary || {};
+      accounts = arr(obj(v).accounts).map(obj);
+      summary = obj(obj(v).summary);
       draw();
     };
     document.querySelectorAll('[data-kind]').forEach((b) => b.addEventListener('click', () => {
@@ -3292,7 +3309,7 @@ PAGES.quota = {
     const loadUsage = async () => {
       try {
         const v = await api('/v1/account-quotas');
-        renderUsage(v.groups || []);
+        renderUsage(arr(obj(v).groups).map(obj));
       } catch {
         const box = $('pq-usage-groups');
         if (box) box.innerHTML = `<div class="na-note">${esc(qw('usageUnavailable', 'usage data unavailable'))}</div>`;
@@ -3303,7 +3320,7 @@ PAGES.quota = {
       btn.disabled = true;
       try {
         const r = await api('/v1/opencode-usage/refresh', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
-        renderUsage((r && r.groups) || []);
+        renderUsage(arr(obj(r).groups).map(obj));
         toast(cw('saved', 'saved'));
       } catch {
         toast(qw('usageUnavailable', 'usage data unavailable'), false);
@@ -3402,12 +3419,12 @@ PAGES.limits = {
         }
       }
       return `
-        <div class="lm-cell${fixed ? ' is-fixed' : ''}" data-f="${f}" data-kind="${kind}" data-label="${label}">
+        <div class="lm-cell${fixed ? ' is-fixed' : ''}" data-f="${esc(f)}" data-kind="${esc(kind)}" data-label="${esc(label)}">
           <div class="lm-cell-head">
             <span class="lm-k">${label}</span>
-            <button class="lm-mode" data-mode="${mode}" title="rolling = trailing window ending now; fixed = calendar bucket">${mode}</button>
+            <button class="lm-mode" data-mode="${esc(mode)}" title="rolling = trailing window ending now; fixed = calendar bucket">${mode}</button>
           </div>
-          <input type="number" class="lm-num" min="0" step="1" inputmode="numeric" placeholder="∞" value="${value}">
+          <input type="number" class="lm-num" min="0" step="1" inputmode="numeric" placeholder="∞" value="${esc(value)}">
           <div class="lm-fixed${fixed ? '' : ' hidden'}">${anchorInput}</div>
         </div>`;
     }).join('');
@@ -3451,19 +3468,19 @@ PAGES.limits = {
 
     const reloadUsage = async () => {
       const use = await api('/v1/quota/usage').catch(() => null);
-      USAGE = (use && use.accounts) || [];
+      USAGE = arr(obj(use).accounts).map(obj);
     };
 
     // Replace-all save: rebuild the document from state, let the caller mutate
     // the row it owns, PUT, then adopt the server's own view of the result.
     const putDoc = async (mutate) => {
       const next = {
-        provider_defaults: JSON.parse(JSON.stringify(DOC.provider_defaults || {})),
-        windows: JSON.parse(JSON.stringify(DOC.windows || {})),
+        provider_defaults: JSON.parse(JSON.stringify(obj(DOC.provider_defaults))),
+        windows: JSON.parse(JSON.stringify(obj(DOC.windows))),
         accounts: {},
         queue_wait_ms: DOC.queue_wait_ms || 5000,
       };
-      Object.entries(DOC.accounts || {}).forEach(([conn, a]) => {
+      Object.entries(obj(DOC.accounts)).forEach(([conn, raw]) => { const a = obj(raw);
         // Omitted means "inherits"; an empty override means "unlimited here".
         if (a.inherits) return;
         next.accounts[conn] = { provider: a.provider || '', limits: a.limits || {}, windows: a.windows || null };
@@ -3476,7 +3493,7 @@ PAGES.limits = {
         toast(String((err && err.message) || err), false);
         return false;
       }
-      DOC = saved;
+      DOC = obj(saved); DOC.provider_defaults = obj(DOC.provider_defaults); DOC.windows = obj(DOC.windows); DOC.accounts = obj(DOC.accounts);
       await reloadUsage();
       drawProviders();
       drawAccounts();
@@ -3487,8 +3504,8 @@ PAGES.limits = {
     const providerIds = () => {
       const out = [];
       const push = (p) => { if (p && !out.includes(p)) out.push(p); };
-      Object.keys(DOC.provider_defaults || {}).forEach(push);
-      Object.values(DOC.accounts || {}).forEach((a) => push(a.provider));
+      Object.keys(obj(DOC.provider_defaults)).forEach(push);
+      Object.values(obj(DOC.accounts)).forEach((a) => push(obj(a).provider));
       USAGE.forEach((u) => push(u.provider));
       ADDED.forEach(push);
       return out.sort();
@@ -3507,15 +3524,15 @@ PAGES.limits = {
     const drawProviders = () => {
       const box = $('lm-providers');
       const ids = providerIds();
-      const configured = Object.keys(DOC.provider_defaults || {}).length;
-      const overrides = Object.values(DOC.accounts || {}).filter((a) => !a.inherits).length;
+      const configured = Object.keys(obj(DOC.provider_defaults)).length;
+      const overrides = Object.values(obj(DOC.accounts)).filter((a) => !obj(a).inherits).length;
       $('lm-summary').textContent = `${configured} provider ${configured === 1 ? 'default' : 'defaults'} · ${overrides} account ${overrides === 1 ? 'override' : 'overrides'} · queue wait ${DOC.queue_wait_ms == null ? 5000 : DOC.queue_wait_ms} ms`;
       const note = configured === 0
         ? `<div class="na-note" style="margin-bottom:12px"><b>No limits configured — every account is unlimited</b><div class="muted small" style="margin-top:4px">A provider row with blank inputs means the same thing: no budget. Nothing is charged against a window until a number is saved.</div></div>`
         : '';
       box.innerHTML = note + (ids.length ? ids.map((p) => {
-        const set = DOC.provider_defaults[p] || null;
-        const win = DOC.windows[p] || null;
+        const set = obj(DOC.provider_defaults)[p] || null;
+        const win = obj(DOC.windows)[p] || null;
         const rows = USAGE.filter((u) => u.provider === p);
         const perMin = rows.reduce((n, u) => n + ((u.requests && u.requests.m) || 0), 0);
         const tokMin = rows.reduce((n, u) => n + ((u.tokens && u.tokens.m) || 0), 0);
@@ -3538,9 +3555,9 @@ PAGES.limits = {
 
     const drawAccounts = () => {
       const box = $('lm-accounts');
-      const conns = Object.keys(DOC.accounts || {}).sort((a, b) => {
-        const pa = DOC.accounts[a].provider || '~';
-        const pb = DOC.accounts[b].provider || '~';
+      const conns = Object.keys(obj(DOC.accounts)).sort((a, b) => {
+        const pa = obj(obj(DOC.accounts)[a]).provider || '~';
+        const pb = obj(obj(DOC.accounts)[b]).provider || '~';
         return pa === pb ? a.localeCompare(b) : pa.localeCompare(pb);
       });
       if (!conns.length) {
@@ -3550,11 +3567,11 @@ PAGES.limits = {
       box.innerHTML = `<table class="lm-table"><thead><tr>
         <th>Provider</th><th>Account</th><th>Limits</th><th>Req/min</th><th>Tok/min</th><th>Req/month</th><th>Verdict</th><th></th>
       </tr></thead><tbody>${conns.map((conn) => {
-        const a = DOC.accounts[conn];
+        const a = obj(obj(DOC.accounts)[conn]);
         const u = usageOf(conn);
         const own = !a.inherits;
         const open = OPEN.has(conn);
-        const dflt = DOC.provider_defaults[a.provider] || null;
+        const dflt = obj(DOC.provider_defaults)[a.provider] || null;
         return `
         <tr class="lm-acc-row" data-conn="${esc(conn)}">
           <td>${a.provider ? esc(a.provider) : '<span class="muted small">unknown</span>'}</td>
@@ -3594,7 +3611,7 @@ PAGES.limits = {
         $('lm-accounts').innerHTML = '';
         return;
       }
-      DOC = lim;
+      DOC = obj(lim); DOC.provider_defaults = obj(DOC.provider_defaults); DOC.windows = obj(DOC.windows); DOC.accounts = obj(DOC.accounts);
       await reloadUsage();
       drawProviders();
       drawAccounts();
@@ -3645,7 +3662,7 @@ PAGES.limits = {
       const editRow = row && row.nextElementSibling;
       const conn = row && row.dataset.conn;
       if (!conn || !editRow) return;
-      const a = DOC.accounts[conn];
+      const a = obj(DOC.accounts)[conn];
       if (!a) return;
       if (btn.dataset.act === 'edit') {
         const open = !OPEN.has(conn);
@@ -3655,9 +3672,9 @@ PAGES.limits = {
         return;
       }
       if (btn.dataset.act === 'copy') {
-        const dflt = DOC.provider_defaults[a.provider];
+        const dflt = obj(DOC.provider_defaults)[a.provider];
         if (!dflt) return;
-        editRow.querySelector('.lm-grid').innerHTML = gridHTML(dflt, DOC.windows[a.provider] || null);
+        editRow.querySelector('.lm-grid').innerHTML = gridHTML(dflt, obj(DOC.windows)[a.provider] || null);
         toast('copied — Save to make it this account\'s override');
         return;
       }
@@ -3767,7 +3784,7 @@ PAGES.usage = {
     const uw = (k, fb) => T('analytics.' + k) || fb;
     const A = await api('/v1/usage/analytics').catch(() => null);
     if (!A) { $('ua-kpi').innerHTML = '<div class="na-note">analytics unavailable</div>'; return; }
-    const s = A.summary || {};
+    const s = obj(obj(A).summary);
     const fmt = (n) => {
       const v = Number(n || 0);
       return v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'K' : String(v);
@@ -3792,9 +3809,9 @@ PAGES.usage = {
         [uw('successRate', 'Success rate'), `${s.successRatePct || 0}%`],
       ]],
       [uw('highlights', 'Highlights'), [
-        [uw('topModel', 'Top model'), (A.byModel || [])[0] ? A.byModel[0].model : '—'],
-        [uw('topProvider', 'Top provider'), (A.byProvider || [])[0] ? A.byProvider[0].provider : '—'],
-        [uw('busiestDay', 'Busiest day'), Object.entries(A.activityMap || {}).sort((a, b) => b[1] - a[1])[0]?.[0] || '—'],
+        [uw('topModel', 'Top model'), obj(arr(obj(A).byModel)[0]).model || '—'],
+        [uw('topProvider', 'Top provider'), obj(arr(obj(A).byProvider)[0]).provider || '—'],
+        [uw('busiestDay', 'Busiest day'), Object.entries(obj(obj(A).activityMap)).sort((a, b) => b[1] - a[1])[0]?.[0] || '—'],
         [uw('fallbackRate', 'Fallback rate'), `${s.totalRequests ? (((s.fallbackCount || 0) / s.totalRequests) * 100).toFixed(1) : '0.0'}%`],
       ]],
     ];
@@ -3802,7 +3819,7 @@ PAGES.usage = {
       <h4 class="metric-group">${esc(title)}</h4>
       <div class="metric-grid">${items.map(([k, v]) => `<div><span class="muted small">${esc(k)}</span><b>${esc(String(v))}</b></div>`).join('')}</div>`).join('');
 
-    const act = A.activityMap || {};
+    const act = obj(obj(A).activityMap);
     const entries = Object.entries(act).sort((a, b) => a[0].localeCompare(b[0]));
     const max = entries.reduce((m, [, v]) => Math.max(m, v), 0) || 1;
     $('ua-heatmap').innerHTML = entries.map(([d, v]) => {
@@ -3815,7 +3832,7 @@ PAGES.usage = {
       $('ua-busiest-day').textContent = new Date(busiest[0] + 'T00:00:00Z').toLocaleDateString(undefined, { weekday: 'long' });
       $('ua-busiest-val').textContent = `${busiest[0]} · ${fmt(busiest[1])} ${cw('tokensShort', 'tokens')}`;
     }
-    const wt = A.weeklyTokens || [];
+    const wt = arr(obj(A).weeklyTokens);
     const wmax = Math.max(1, ...wt);
     const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     $('ua-weekly').innerHTML = wt.map((v, i) => `
@@ -3897,8 +3914,8 @@ PAGES.health = {
       try { const r = await fetch('/' + probe); rows.push([probe, r.ok ? '<span class="s-ok">ok</span>' : '<span class="s-err">HTTP ' + r.status + '</span>']); }
       catch { rows.push([probe, `<span class="s-err">${esc(hw('unreachable', 'unreachable'))}</span>`]); }
     }
-    const c = await api('/v1/compression');
-    rows.push([hw('compressionEngine', 'compression engine'), `<span class="badge">${esc(c.default_mode)}</span> enabled=${esc(c.enabled)}`]);
+    const c = obj(await api('/v1/compression').catch(() => null));
+    rows.push([hw('compressionEngine', 'compression engine'), `<span class="badge">${esc(c.default_mode || '—')}</span> enabled=${esc(c.enabled)}`]);
     rows.push([hw('authMode', 'auth mode'), 'session + managed keys']);
     $('health-rows').innerHTML = rows.map(([p, s]) => `<tr><td>${esc(p)}</td><td>${s}</td></tr>`).join('');
   },
@@ -3915,7 +3932,7 @@ PAGES.runtime = {
   after: async () => {
     const cw = (k, fb) => T('common.' + k) || fb;
     const rw = (k, fb) => T('runtime.' + k) || fb;
-    const v = await api('/v1/stats');
+    const v = obj(await api('/v1/stats').catch(() => null));
     $('rt-rows').innerHTML = [
       ['pid', v.pid], [cw('uptime', 'uptime'), fmtUptime(v.uptime_s ?? 0)], [cw('requests', 'requests'), v.requests],
       [cw('errors', 'failures'), v.failures], [T('health.memoryRss') || 'gateway RSS', fmtKb(v.memory_kb ?? 0)],
@@ -3932,7 +3949,7 @@ PAGES.compression = {
     return `
     <div class="section-card">
       <div class="section-head">
-        <span class="plogo" style="background:rgba(99,102,241,.16);color:var(--color-accent-light)"><span class="material-symbols-outlined">compress</span></span>
+        <span class="plogo" style="background:rgba(229,172,130,.16);color:var(--color-accent-light)"><span class="material-symbols-outlined">compress</span></span>
         <div>
           <h3>${esc(pw('contextSettings', 'Prompt compression'))}</h3>
           <div class="muted small">${esc(pw('contextSettingsSubtitle', 'Compress prompts before they reach the provider to cut token usage'))}</div>
@@ -3973,7 +3990,7 @@ PAGES.compression = {
   },
   after: async () => {
     const cw = (k, fb) => T('common.' + k) || fb;
-    const c = await api('/v1/compression');
+    const c = obj(await api('/v1/compression').catch(() => null));
     const ENGINES = [
       ['session-dedup', 'SESSION-DEDUP', T('compression.sessionDedup') || 'Cross-turn block deduplication', 'safe', false],
       ['ccr', 'CCR', T('compression.ccr') || 'Content-addressed retrieval markers', 'safe', false],
@@ -3996,12 +4013,12 @@ PAGES.compression = {
           <div class="muted small">${esc(desc)}</div>
           <div class="engine-badges">
             ${safety ? `<span class="tag">${esc(cw('safeDefault', 'safe default'))}</span>` : ''}
-            <a class="muted small" href="#" data-detail="${id}">${esc(cw('details', 'details'))}</a>
+            <a class="muted small" href="#" data-detail="${esc(id)}">${esc(cw('details', 'details'))}</a>
           </div>
         </div>
         <div class="engine-controls">
-          ${hasIntensity ? `<select data-intensity="${id}">${['minimal', 'standard', 'aggressive'].map((x) => `<option ${x === (c.rtk_intensity || 'standard') ? 'selected' : ''}>${x}</option>`).join('')}</select>` : ''}
-          <label class="switch"><input type="checkbox" data-engine="${id}" ${active && ['lite', 'caveman'].includes(id) ? 'checked' : ''}><span></span></label>
+          ${hasIntensity ? `<select data-intensity="${esc(id)}">${['minimal', 'standard', 'aggressive'].map((x) => `<option ${x === (c.rtk_intensity || 'standard') ? 'selected' : ''}>${x}</option>`).join('')}</select>` : ''}
+          <label class="switch"><input type="checkbox" data-engine="${esc(id)}" ${active && ['lite', 'caveman'].includes(id) ? 'checked' : ''}><span></span></label>
         </div>
       </div>`).join('');
     $('c-engines').querySelectorAll('[data-detail]').forEach((a) => a.addEventListener('click', (e) => {
@@ -4014,7 +4031,7 @@ PAGES.compression = {
       auto_trigger_mode: c.auto_trigger_mode,
       caveman_intensity: c.caveman_intensity,
       preserve_system_prompt: c.preserve_system_prompt,
-      compress_roles: (c.compress_roles || []).join(','),
+      compress_roles: arr(c.compress_roles).join(','),
       min_message_length: c.min_message_length,
       ultra_compression_rate: c.ultra_compression_rate,
       ultra_min_score: c.ultra_min_score,
@@ -4155,12 +4172,12 @@ PAGES.settings = {
   },
   after: async () => {
     const sw = (k, fb) => T('settings.' + k) || fb;
-    const s = await api('/v1/settings');
-    const pd = s.provider_defaults || {};
-    const pc = s.prompt_cache || {};
-    const px = s.proxy_defaults || {};
-    const lr = s.log_retention || {};
-    const ui = s.ui || {};
+    const s = obj(await api('/v1/settings').catch(() => null));
+    const pd = obj(s.provider_defaults);
+    const pc = obj(s.prompt_cache);
+    const px = obj(s.proxy_defaults);
+    const lr = obj(s.log_retention);
+    const ui = obj(s.ui);
 
     $('st-req').value = pd.request_timeout_ms ?? '';
     $('st-con').value = pd.connect_timeout_ms ?? '';
@@ -4375,7 +4392,7 @@ PAGES.storage = {
       const box = $('st2-snap-list');
       try {
         const v = await api('/v1/backup');
-        const rows = (v.snapshots || []).map((s) => `
+        const rows = arr(obj(v).snapshots).map(obj).map((s) => `
           <tr data-snap="${esc(s.id)}" style="cursor:pointer">
             <td><b>${esc(fmtWhen(s.created_at_ms))}</b></td>
             <td><span class="badge">${esc(s.mode)}</span></td>
@@ -4446,13 +4463,13 @@ PAGES.storage = {
     const loadStatus = async () => {
       try {
         const v = await api('/v1/backup');
-        const s = v.snapshots || [];
+        const s = arr(obj(v).snapshots);
         $('st2-status').innerHTML = `
           <div class="cards">
             <div class="card"><div class="k">${esc(sw('snapshots', 'Snapshots'))}</div><div class="v">${s.length}</div></div>
-            <div class="card"><div class="k">${esc(sw('stored', 'Stored'))}</div><div class="v">${fmtBytes(v.total_bytes || 0)}</div></div>
-            <div class="card"><div class="k">${esc(sw('dataDir', 'data dir'))}</div><div class="v" style="font-size:11px">${esc(v.data_dir)}</div></div>
-            <div class="card"><div class="k">${esc(sw('formatVersion', 'format'))}</div><div class="v">v${v.format_version}</div></div>
+            <div class="card"><div class="k">${esc(sw('stored', 'Stored'))}</div><div class="v">${fmtBytes(obj(v).total_bytes || 0)}</div></div>
+            <div class="card"><div class="k">${esc(sw('dataDir', 'data dir'))}</div><div class="v" style="font-size:11px">${esc(obj(v).data_dir)}</div></div>
+            <div class="card"><div class="k">${esc(sw('formatVersion', 'format'))}</div><div class="v">v${esc(obj(v).format_version)}</div></div>
           </div>`;
       } catch (e) {
         $('st2-status').innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
@@ -4496,7 +4513,7 @@ PAGES.storage = {
       $('st2-actions').hidden = false;
       try {
         const j = JSON.parse(text);
-        const docs = j.documents || [];
+        const docs = arr(obj(j).documents).map(obj);
         const present = docs.filter((d) => d.present !== false);
         $('st2-summary').innerHTML = `
           <div><b>${esc(name)}</b> <span class="muted small">${esc(fmtWhen(j.created_at_ms || 0))} · ${esc(j.format_version ? 'v' + j.format_version : '?')} · ${present.length} ${esc(cw('documents', 'documents'))}</span></div>
@@ -4626,12 +4643,12 @@ PAGES.combohealth = {
     const lw = (k, fb) => T('logs.' + k) || fb;
     const cw = (k, fb) => T('common.' + k) || fb;
     const v = await api('/v1/combo-health');
-    const combos = v.combos || [];
+    const combos = arr(obj(v).combos).map(obj);
 
     $('ch-rows').innerHTML = combos.length
       ? combos.map((c) => `<tr data-ch-pick="${esc(c.combo)}" style="cursor:pointer">
           <td><b>${esc(c.combo)}</b></td><td><span class="badge">${esc(c.strategy)}</span></td>
-          <td class="muted small">${esc((c.members || []).join(' → '))}</td>
+          <td class="muted small">${esc(arr(c.members).join(' → '))}</td>
           <td>${c.requests}</td><td class="${c.errors ? 's-err' : ''}">${c.errors}</td>
           <td class="${c.success_rate >= 99 ? 's-ok' : c.success_rate > 0 ? '' : 'muted'}">${c.success_rate}%</td>
           <td>${c.avg_latency_ms}</td></tr>`).join('')
@@ -4661,12 +4678,12 @@ PAGES.combohealth = {
       $('ch-hint').textContent = '';
 
       const reachable = combo.members_available == null ? null : combo.members_available;
-      const status = combo.model_status || [];
+      const status = arr(combo.model_status).map(obj);
       const nReach = reachable == null ? status.filter((m) => m.reachable).length : reachable;
 
       $('ch-cards').innerHTML = `
         <div class="card"><div class="n">${combo.requests}</div><div class="l">${esc(aw('comboHealthTotalRequests', 'combo requests'))}</div></div>
-        <div class="card"><div class="n">${(combo.by_model || []).length}</div><div class="l">${esc(aw('comboHealthRoutedModels', 'routed models'))}</div></div>
+        <div class="card"><div class="n">${arr(combo.by_model).length}</div><div class="l">${esc(aw('comboHealthRoutedModels', 'routed models'))}</div></div>
         <div class="card"><div class="n">${nReach}/${status.length || nReach}</div><div class="l">${esc(aw('comboHealthMembersAvailable', 'reachable models'))}</div></div>
         <div class="card"><div class="n">${combo.errors}</div><div class="l">${esc(aw('comboHealthErrors', 'errors'))}</div></div>
         <div class="card"><div class="n">${combo.success_rate}%</div><div class="l">${esc(aw('comboHealthSuccess', 'success'))}</div></div>
@@ -4682,7 +4699,7 @@ PAGES.combohealth = {
         }).join('')}</tbody></table>` : '';
 
       // per routed model request counts
-      const byModel = combo.by_model || [];
+      const byModel = arr(combo.by_model).map(obj);
       const maxN = Math.max(1, ...byModel.map((m) => m.requests));
       $('ch-bymodel').innerHTML = byModel.length ? `
         <h3 style="margin:18px 0 8px;font-size:14px">${esc(aw('comboHealthByModel', 'requests by routed model'))}</h3>
@@ -4732,8 +4749,8 @@ PAGES.utilization = {
     <table><thead><tr><th>${esc(T('logs.provider') || 'provider')}</th><th>${esc(aw('utilizationWindowHits', 'window hits'))}</th><th>${esc(aw('utilizationBudget', 'budget'))}</th><th>${esc(aw('utilizationUsed', 'used'))}</th><th>${esc(aw('utilizationInFlight', 'in-flight'))}</th></tr></thead><tbody id="ut-rows"></tbody></table>`;
   },
   after: async () => {
-    const v = await api('/v1/quotas');
-    $('ut-rows').innerHTML = v.quotas.map((q) => {
+    const v = obj(await api('/v1/quotas').catch(() => null));
+    $('ut-rows').innerHTML = arr(v.quotas).map(obj).map((q) => {
       const pct = q.rpmBudget ? Math.min(100, Math.round((q.rpmWindowHits / q.rpmBudget) * 100)) : 0;
       return `<tr><td>${esc(q.provider)}</td><td>${q.rpmWindowHits}</td><td>${q.rpmBudget}</td>
         <td><div style="background:var(--color-bg-alt);border-radius:4px;height:7px;width:130px;display:inline-block;vertical-align:middle">
@@ -4760,12 +4777,12 @@ PAGES.compressionstats = {
     const logs = (await readLogs({ limit: 500 })).logs;
     const compressed = logs.filter((l) => l.compressed);
     const saved = logs.reduce((a, l) => a + (l.tokens_saved || 0), 0);
-    const cfg = await api('/v1/compression').catch(() => null);
+    const cfg = obj(await api('/v1/compression').catch(() => null));
     $('cs-cards').innerHTML = [
       [compressed.length, aw('compressionRequestsWith', 'requests with compression')],
       [logs.length, aw('compressionSampled', 'requests sampled')],
       [saved, aw('compressionSaved', 'tokens saved')],
-      [cfg ? cfg.default_mode : '—', aw('compressionCurrentEngine', 'current default engine')],
+      [cfg.default_mode || '—', aw('compressionCurrentEngine', 'current default engine')],
     ].map(([n, l]) => `<div class="card"><div class="n">${esc(String(n))}</div><div class="l">${esc(l)}</div></div>`).join('');
     $('cs-rows').innerHTML = compressed.length
       ? compressed.slice(0, 50).map((l) => `<tr><td>${esc(l.model)}</td><td>1</td><td>${l.tokens_saved || 0}</td></tr>`).join('')
@@ -4783,9 +4800,10 @@ PAGES.providerstats = {
     <table><thead><tr><th>${esc(pw('provider', 'provider'))}</th><th>${esc(pw('format', 'format'))}</th><th>${esc(pw('requests', 'requests'))}</th><th>${esc(T('common.errors') || pw('success', 'errors'))}</th><th>${esc(pw('rate', 'success'))}</th><th>${esc(pw('avgLatency', 'avg ms'))}</th><th>${esc(pw('tokensIn', 'tokens in'))} / ${esc(pw('tokensOut', 'out'))}</th><th>${esc(T('providers.cooldown') || 'cooldown')}</th></tr></thead><tbody id="ps-rows"></tbody></table>`;
   },
   after: async () => {
-    const v = await api('/v1/stats/providers');
-    $('ps-rows').innerHTML = v.providers.length
-      ? v.providers.map((p) => `<tr>
+    const v = obj(await api('/v1/stats/providers').catch(() => null));
+    const providers = arr(v.providers).map(obj);
+    $('ps-rows').innerHTML = providers.length
+      ? providers.map((p) => `<tr>
           <td>${esc(p.provider)}${p.has_key ? '' : ` <span class="badge">${esc(T('common.noKey', 'no key'))}</span>`}</td>
           <td class="muted small">${esc(p.format)}</td><td>${p.requests}</td>
           <td class="${p.errors ? 's-err' : ''}">${p.errors}</td>
@@ -4818,14 +4836,14 @@ PAGES.freetiers = {
     const pw = (k, fb) => T('providers.' + k) || fb;
     const cw = (k, fb) => T('common.' + k) || fb;
     const v = await api('/v1/free-tiers').catch(() => ({ summary: {}, tiers: [] }));
-    const tiers = v.tiers || [];
-    const s = v.summary || {};
+    const tiers = arr(obj(v).tiers).map(obj);
+    const s = obj(obj(v).summary);
     let cat = 'all';
     const draw = () => {
       const q = ($('ft-q').value || '').toLowerCase().trim();
-      const cats = ['all', ...Object.keys(s.byCategory || {})];
+      const cats = ['all', ...Object.keys(obj(s.byCategory))];
       $('ft-cats').innerHTML = cats.map((c) => {
-        const n = c === 'all' ? tiers.length : (s.byCategory || {})[c];
+        const n = c === 'all' ? tiers.length : obj(s.byCategory)[c];
         return `<button class="chip ${c === cat ? 'active' : ''}" data-cat="${esc(c)}">${esc(c)} <b>${n}</b></button>`;
       }).join('');
       $('ft-cats').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { cat = b.dataset.cat; draw(); }));
@@ -4841,11 +4859,11 @@ PAGES.freetiers = {
           </div>
           <div class="muted small">${esc(t.freeNote || T('common.freeTierLabel') || 'Free tier available — see the provider site for current quotas.')}</div>
           <div class="pcard2-tags"><span class="tag info">${esc(t.category || 'apikey')}</span>
-            ${(t.models || []).length ? `<span class="tag">${t.models.length} ${esc(cw('models', 'models'))}</span>` : ''}</div>
+            ${arr(t.models).length ? `<span class="tag">${arr(t.models).length} ${esc(cw('models', 'models'))}</span>` : ''}</div>
           <div class="pcard2-foot">
             <span class="small ${t.connected ? 's-ok' : 'muted'}">${t.connected ? esc(pw('connected', 'connected')) : esc(pw('notConnected', 'not connected'))}</span>
             <span style="margin-left:auto;display:flex;gap:6px">
-              ${t.website ? `<a class="mini" href="${esc(t.website)}" target="_blank" rel="noreferrer">${esc(pw('siteLabel', 'site'))}</a>` : ''}
+              ${safeHttpUrl(t.website) ? `<a class="mini" href="${esc(safeHttpUrl(t.website))}" target="_blank" rel="noreferrer">${esc(pw('siteLabel', 'site'))}</a>` : ''}
               <button class="mini" data-open="${esc(t.provider)}">${esc(pw('openInProviders', 'open in Providers'))}</button>
             </span>
           </div>
@@ -4877,9 +4895,10 @@ PAGES.audit = {
   },
   after: async () => {
     const aw = (k, fb) => T('auditLog.' + k) || fb;
-    const v = await api('/v1/audit?limit=200');
-    $('au-rows').innerHTML = v.audit.length
-      ? v.audit.map((a) => `<tr><td>${new Date(a.ts_ms).toLocaleString()}</td><td><b>${esc(a.action)}</b></td>
+    const v = obj(await api('/v1/audit?limit=200').catch(() => null));
+    const audit = arr(v.audit).map(obj);
+    $('au-rows').innerHTML = audit.length
+      ? audit.map((a) => `<tr><td>${new Date(a.ts_ms).toLocaleString()}</td><td><b>${esc(a.action)}</b></td>
           <td class="muted small">${esc(a.detail)}</td>
           <td>${a.ok ? `<span class="s-ok">${esc(T('common.success') || 'ok')}</span>` : `<span class="s-err">${esc(aw('denied', 'denied'))}</span>`}</td></tr>`).join('')
       : `<tr><td colspan="4" class="muted small">${esc(aw('noEntries', 'no management actions recorded yet'))}</td></tr>`;
@@ -4961,7 +4980,7 @@ PAGES.playground = {
   after: async () => {
     const gw = (k, fb) => T('playground.' + k) || fb;
     const models = await api('/v1/models').catch(() => ({ data: [] }));
-    $('pg-model').innerHTML = (models.data || []).map((m) => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('') || `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
+    $('pg-model').innerHTML = arr(obj(models).data).map((m) => `<option value="${esc(obj(m).id)}">${esc(obj(m).id)}</option>`).join('') || `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
     $('pg-prompt').value = 'Reply with exactly: pong';
     $('pg-send').addEventListener('click', async () => {
       const body = {
@@ -5017,7 +5036,7 @@ PAGES.translator = {
     $('tr-rows').innerHTML = ['anthropic /v1/messages', 'openai /v1/chat/completions', 'gemini generateContent', 'openai /v1/responses']
       .map((r) => `<tr><td>${esc(r)}</td>${cells.map((c) => `<td class="s-ok">${c}</td>`).join('')}</tr>`).join('');
     $('tr-probe').addEventListener('click', async () => {
-      const model = (await api('/v1/models').catch(() => ({ data: [] }))).data?.[0]?.id || '';
+      const model = obj(arr(obj(await api('/v1/models').catch(() => ({ data: [] }))).data)[0]).id || '';
       const r = await fetch('/v1/messages', {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') },
@@ -5077,7 +5096,7 @@ PAGES.appearance = {
       $('ap-theme').value = document.documentElement.dataset.theme;
     });
     const langs = await (await fetch('/dashboard/languages.json')).json();
-    $('ap-locale').innerHTML = langs.map((l) => `<option value="${esc(l.code)}">${esc(l.flag || '')} ${esc(l.native || l.name)}</option>`).join('');
+    $('ap-locale').innerHTML = arr(langs).map((l) => `<option value="${esc(obj(l).code)}">${esc(obj(l).flag || '')} ${esc(obj(l).native || obj(l).name)}</option>`).join('');
     $('ap-locale').value = localStorage.getItem('omniroute_locale') || 'en';
     $('ap-locale').addEventListener('change', async () => {
       await loadPack($('ap-locale').value);
@@ -5100,7 +5119,7 @@ PAGES.sidebarsettings = {
     <div id="sb-toggles"></div>`;
   },
   after: async () => {
-    const hidden = new Set(JSON.parse(localStorage.getItem('omniroute_hidden_nav') || '[]'));
+    const hidden = new Set(arr((() => { try { return JSON.parse(localStorage.getItem('omniroute_hidden_nav') || '[]'); } catch { return []; } })()));
     const rows = [];
     NAV.forEach((sec) => {
       if (sec.grp) return;
@@ -5115,7 +5134,7 @@ PAGES.sidebarsettings = {
     });
     $('sb-toggles').innerHTML = rows.join('');
     $('sb-toggles').querySelectorAll('input[data-nav-id]').forEach((cb) => cb.addEventListener('change', () => {
-      const h = new Set(JSON.parse(localStorage.getItem('omniroute_hidden_nav') || '[]'));
+      const h = new Set(arr((() => { try { return JSON.parse(localStorage.getItem('omniroute_hidden_nav') || '[]'); } catch { return []; } })()));
       if (cb.checked) h.delete(cb.dataset.navId); else h.add(cb.dataset.navId);
       localStorage.setItem('omniroute_hidden_nav', JSON.stringify([...h]));
       buildSidebar($('nav-search').value);
@@ -5138,11 +5157,11 @@ PAGES.resilience = {
   },
   after: async () => {
     const sw = (k, fb) => T('settings.' + k) || fb;
-    const q = await api('/v1/quotas');
-    $('rs-rows').innerHTML = q.quotas.map((x) => `<tr><td>${esc(x.provider)}</td>
+    const q = obj(await api('/v1/quotas').catch(() => null));
+    $('rs-rows').innerHTML = arr(q.quotas).map(obj).map((x) => `<tr><td>${esc(x.provider)}</td>
       <td>${x.cooldownMs > 0 ? `<span class="s-err">${x.cooldownMs}ms</span>` : '<span class="s-ok">0</span>'}</td>
       <td>${x.concurrent}</td><td>${x.rpmWindowHits}/${x.rpmBudget}</td></tr>`).join('');
-    const s = await api('/v1/settings');
+    const s = obj(await api('/v1/settings').catch(() => null));
     $('rs-limits').innerHTML = [
       [sw('requestsPerMinute', 'requests per minute'), s.rate_rpm],
       [sw('minIntervalMs', 'min interval ms'), s.rate_min_interval_ms],
@@ -5171,7 +5190,8 @@ PAGES.security = {
   },
   after: async () => {
     const sw = (k, fb) => T('settings.' + k) || fb;
-    const [me, s] = await Promise.all([api('/v1/auth/me'), api('/v1/settings')]);
+    const [meRaw, sRaw] = await Promise.all([api('/v1/auth/me').catch(() => null), api('/v1/settings').catch(() => null)]);
+    const me = obj(meRaw); const s = obj(sRaw);
     $('sec-rows').innerHTML = [
       [sw('authenticated', 'authenticated'), String(me.authenticated)],
       [sw('sessionMethod', 'session method'), me.method],
@@ -5255,7 +5275,7 @@ PAGES.combostudio = {
     };
     const load = async () => {
       const v = await api('/v1/combo-studio').catch(() => ({ combos: [] }));
-      draw(v.combos || []);
+      draw(arr(obj(v).combos).map(obj));
     };
     $('cs-run').addEventListener('click', async () => {
       const pick = $('cs-model').value;
@@ -5293,18 +5313,19 @@ PAGES.embeddedservices = {
   },
   after: async () => {
     const ew = (k, fb) => T('embeddedServices.' + k) || fb;
-    const v = await api('/v1/embedded-services').catch(() => null);
+    let v = await api('/v1/embedded-services').catch(() => null);
     if (!v) { $('es-local').innerHTML = `<div class="na-note">${esc(T('common.unavailable') || 'unavailable')}</div>`; return; }
-    $('es-local').innerHTML = (v.localProviders || []).length
-      ? v.localProviders.map((p) => `<div class="pcard">
-          <div class="pcard-head"><span class="plogo" style="background:${esc(p.id)}22;color:#38d39f"><span class="material-symbols-outlined">memory</span></span>
+    v = obj(v);
+    $('es-local').innerHTML = arr(v.localProviders).length
+      ? arr(v.localProviders).map(obj).map((p) => `<div class="pcard">
+          <div class="pcard-head"><span class="plogo" style="background:var(--ci-color-accent-surface-subtle);color:var(--color-primary)"><span class="material-symbols-outlined">memory</span></span>
             <div class="pcard-name">${esc(p.id)}</div>
             <div class="pcard-flags"><span class="dot ${p.cooldownMs > 0 ? '' : 'ok'}"></span></div></div>
           <div class="chain">${esc(p.baseUrl || ew('registryDefault', 'registry default'))}</div>
           <div class="pcard-foot"><span class="muted small">${p.hasKey ? esc(ew('keySet', 'key set')) : esc(T('common.noKey') || 'no key')} · ${p.inFlight} ${esc(T('common.inFlight') || 'in-flight')}</span></div>
         </div>`).join('')
       : `<div class="na-note">${esc(ew('noLocalProviders', 'no local providers registered — add ollama/lmstudio to your config'))}</div>`;
-    $('es-exec').innerHTML = (v.bundledExecutors || []).map((e) => `<tr>
+    $('es-exec').innerHTML = arr(v.bundledExecutors).map(obj).map((e) => `<tr>
       <td>${esc(e.id)}</td><td class="muted small">${esc(e.description)}</td>
       <td>${e.available ? `<span class="s-ok">${esc(ew('available', 'available'))}</span>` : `<span class="muted small">${esc(e.reason || T('common.unavailable') || 'not available')}</span>`}</td></tr>`).join('');
   },
@@ -5324,12 +5345,13 @@ PAGES.quotashare = {
   },
   after: async () => {
     const sw = (k, fb) => T('quotaShare.' + k) || fb;
-    const v = await api('/v1/quota-share').catch(() => null);
+    let v = await api('/v1/quota-share').catch(() => null);
     if (!v) { $('qs-rows').innerHTML = `<tr><td colspan="7" class="muted small">${esc(T('common.unavailable') || 'unavailable')}</td></tr>`; return; }
+    v = obj(v);
     $('qs-cards').innerHTML = [
-      [v.totalKeys, T('apiManager.registeredKeys') || 'registered keys'], [v.enabledKeys, T('apiManager.enabledKeys') || 'enabled keys'], [(v.shares || []).length, sw('sharedProviders', 'shared providers')],
+      [v.totalKeys, T('apiManager.registeredKeys') || 'registered keys'], [v.enabledKeys, T('apiManager.enabledKeys') || 'enabled keys'], [arr(v.shares).length, sw('sharedProviders', 'shared providers')],
     ].map(([n, l]) => `<div class="card"><div class="n">${n}</div><div class="l">${esc(l)}</div></div>`).join('');
-    $('qs-rows').innerHTML = (v.shares || []).length ? v.shares.map((s) => `<tr>
+    $('qs-rows').innerHTML = arr(v.shares).length ? arr(v.shares).map(obj).map((s) => `<tr>
       <td>${esc(s.provider)}</td><td>${s.sharedRpm}</td><td>${s.keysInPool}</td><td>${s.perKeyRpm}</td>
       <td>${s.windowHits}</td><td>${s.inFlight}/${s.concurrent}</td><td><span class="tag">${esc(s.tier)}</span></td></tr>`).join('')
       : `<tr><td colspan="7" class="muted small">${esc(sw('noOverridesYet', 'no quota overrides yet — set one on the Provider quota page'))}</td></tr>`;
@@ -5350,12 +5372,12 @@ PAGES.routingtrace = {
   after: async () => {
     const rw = (k, fb) => T('radarPage.' + k) || fb;
     const v = await api('/v1/routing/trace?limit=100').catch(() => ({ traces: [] }));
-    $('rt2-rows').innerHTML = (v.traces || []).length ? v.traces.map((t) => `<tr>
+    $('rt2-rows').innerHTML = arr(obj(v).traces).length ? arr(obj(v).traces).map(obj).map((t) => `<tr>
       <td>${new Date(t.ts_ms).toLocaleTimeString()}</td>
       <td>${esc(t.model)}</td>
       <td>${esc(t.provider || '-')}${t.fallback ? ` <span class="tag warn">${esc(rw('fallback', 'fallback'))}</span>` : ''}</td>
       <td>${t.served_position ? t.served_position + '/' + t.chain_len : '—'}</td>
-      <td class="muted small">${esc((t.candidate_chain || []).map((c) => c.provider).join(' → ') || rw('direct', 'direct'))}</td>
+      <td class="muted small">${esc(arr(t.candidate_chain).map((c) => obj(c).provider).join(' → ') || rw('direct', 'direct'))}</td>
       <td>${statusBadge(t.status)}</td><td>${t.latency_ms}</td></tr>`).join('')
       : `<tr><td colspan="7" class="muted small">${esc(T('usage.noDataYet', 'no requests recorded yet'))}</td></tr>`;
   },
@@ -5373,8 +5395,9 @@ PAGES.cachehealth = {
     <div id="ch2-note" class="na-note" style="margin-top:12px"></div>`;
   },
   after: async () => {
-    const v = await api('/v1/cache/health').catch(() => null);
+    let v = await api('/v1/cache/health').catch(() => null);
     if (!v) { $('ch2-cards').innerHTML = `<div class="na-note">${esc(T('common.unavailable') || 'unavailable')}</div>`; return; }
+    v = obj(v);
     $('ch2-cards').innerHTML = [
       [v.semanticCache?.hits ?? 0, T('cache.cacheHits') || 'cache hits'],
       [v.semanticCache?.misses ?? 0, T('cache.misses') || 'cache misses'],
@@ -5408,7 +5431,7 @@ PAGES.clicode = {
     const card = ([name, vendor, support, desc, docs]) => `
       <div class="section-card">
         <div class="section-head">
-          <span class="plogo" style="background:rgba(99,102,241,.16);color:var(--color-accent-light)"><span class="material-symbols-outlined">terminal</span></span>
+          <span class="plogo" style="background:rgba(229,172,130,.16);color:var(--color-accent-light)"><span class="material-symbols-outlined">terminal</span></span>
           <div>
             <h3>${esc(name)}</h3>
             <div class="muted small">${esc(desc)}</div>
@@ -5466,7 +5489,7 @@ PAGES.changelog = {
   body: () => `
     <div class="section-card">
       <div class="section-head">
-        <span class="plogo" style="background:rgba(99,102,241,.16);color:var(--color-accent-light)"><span class="material-symbols-outlined">campaign</span></span>
+        <span class="plogo" style="background:rgba(229,172,130,.16);color:var(--color-accent-light)"><span class="material-symbols-outlined">campaign</span></span>
         <div>
           <h3>Changelog</h3>
           <div class="muted small">Release notes</div>
