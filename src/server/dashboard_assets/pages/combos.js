@@ -13,22 +13,24 @@
   'use strict';
 
   // ── vocabulary ──────────────────────────────────────────────────────
-  // Descriptions match src/router/combo.rs order_candidates exactly —
-  // including where a strategy is currently just an alias of priority.
+  // Descriptions match src/router/combo.rs order_candidates exactly.
+  // Redundant strategies (failover = priority alias; fill-first/auto =
+  // declared order today) are not offered; existing combos using them get
+  // a migration warning. New strategies are Rust-core work — flagged for
+  // eris, never faked as frontend-only names the backend ignores.
   const STRATEGIES = [
     ['priority', 'Priority', 'Declared order: first reachable target serves, the rest are fallbacks. Best when you have a clear favourite.'],
-    ['failover', 'Failover', 'Currently identical to Priority (alias in the router). Kept for config compatibility.'],
     ['round-robin', 'Round robin', 'Rotates the head of the chain each request, spreading load evenly. Note: the cursor is shared across combos.'],
-    ['fill-first', 'Fill first', 'Declared order like Priority; in practice drains the first target until it cools down or fails.'],
     ['weighted', 'Weighted', 'Picks the head by weight (90/10 = canary); remaining targets keep declared order as fallbacks.'],
     ['random', 'Random', 'Shuffles the chain each request. Even spread, no memory.'],
     ['least-used', 'Least busy', 'Fewest in-flight requests right now first — live load, not historical totals.'],
     ['p2c', 'Power of two', 'Samples two targets at random and puts the less busy one first. Cheap load balancing.'],
     ['cost-optimized', 'Cheapest first', 'Sorts by a coarse provider cost tier (local < budget < premium), not real per-model prices.'],
     ['lkgp', 'Last known good', 'Provider that succeeded most recently goes first; never-succeeded providers go last.'],
-    ['auto', 'Auto', 'Declared order for combo targets today (scored auto-routing lives in the auto/* templates, not this strategy).'],
   ];
-  const stratLabel = (id) => { const f = STRATEGIES.find((s) => s[0] === id); return f ? f[1] : (id || 'priority'); };
+  const REDUNDANT = { failover: 'Priority', 'fill-first': 'Priority', auto: 'Priority' };
+  const stratLabel = (id) => { const f = STRATEGIES.find((s) => s[0] === id);
+    return f ? f[1] : REDUNDANT[id] ? `${id} (redundant — use ${REDUNDANT[id]})` : (id || 'priority'); };
   const stratDesc = (id) => { const f = STRATEGIES.find((s) => s[0] === id); return f ? f[2] : ''; };
 
   const ICON = (name, style) => `<span class="material-symbols-outlined" aria-hidden="true"${style ? ` style="${style}"` : ''}>${name}</span>`;
@@ -581,7 +583,9 @@
         if (!/^[A-Za-z0-9_\-./]+$/.test(name)) return 'Use letters, numbers and - _ . / for the combo name.';
         if (name.length > 120) return 'Combo name is longer than 120 characters.';
         if (/^(combo\/)?auto(\/|$)/.test(name)) return 'Names starting with auto are reserved by the built-in router.';
-        if (unsupported) return `Strategy “${st.strategy}” is not supported by this gateway (it silently routes as priority). Pick a supported strategy.`;
+        if (unsupported) return REDUNDANT[st.strategy]
+          ? `Strategy “${st.strategy}” is redundant (it routes exactly like Priority) and was removed. Switch to Priority to save.`
+          : `Strategy “${st.strategy}” is not supported by this gateway (it silently routes as priority). Pick a supported strategy.`;
         if (!st.targets.length) return 'Add at least one target before saving.';
         const seen = new Set();
         for (const t of st.targets) {
@@ -715,8 +719,7 @@
       };
       const addMeta = modelMetaOf(addQ);
 
-      const groups = [['Deterministic', ['priority', 'failover', 'round-robin', 'fill-first', 'weighted']],
-        ['Smart', ['random', 'least-used', 'p2c', 'cost-optimized', 'lkgp', 'auto']]];
+
       const checklist = [
         ['Name valid and not reserved', /^[A-Za-z0-9_\-./]+$/.test(st.name.trim()) && !/^(combo\/)?auto(\/|$)/.test(st.name.trim())],
         ['Supported strategy', !unsupported],
@@ -744,7 +747,12 @@
             <${Button} variant="ghost" onClick=${() => setPage('combos')}>Back to combos anyway<//>
           </div>
         </div>` : null}
-        ${unsupported ? html`<div class="ui-error" role="alert">This combo uses “${st.strategy}”, which this gateway does not implement — it silently routes as priority. Pick a supported strategy before saving.</div>` : null}
+        ${unsupported ? html`<div class="ui-error" role="alert">
+          ${REDUNDANT[st.strategy]
+            ? `This combo uses “${st.strategy}”, which routes exactly like Priority and was removed from the picker. Switch to Priority — behaviour does not change.`
+            : `This combo uses “${st.strategy}”, which this gateway does not implement — it silently routes as priority. Pick a supported strategy before saving.`}
+          <${Button} variant="ghost" sm onClick=${() => patch({ strategy: 'priority' })}>Switch to Priority<//>
+        </div>` : null}
 
         <${Card} title="Basics">
           <div class="cb-form-grid">
@@ -756,7 +764,7 @@
             </div>
             <div class="ui-field cb-strategy-field">
               <span id="cb-f-strategy-label">Strategy — how the head of the chain is picked</span>
-              ${unsupported ? html`<div class="ui-error" role="alert">“${st.strategy}” is not supported; pick one below.</div>` : null}
+              ${unsupported ? html`<div class="ui-error" role="alert">“${st.strategy}” ${REDUNDANT[st.strategy] ? 'is redundant (same as Priority)' : 'is not supported'}; pick one below.</div>` : null}
               <div class="cb-strategies" role="radiogroup" aria-labelledby="cb-f-strategy-label">
                 ${STRATEGIES.map(([id, label, desc]) => html`
                 <label class=${'cb-strategy' + (st.strategy === id ? ' is-on' : '')} key=${id}>
@@ -923,7 +931,7 @@
                 <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code></span>
                 <span class="cs-chips"><${Badge} tone=${c.available === false || c.modelBanned ? 'err' : 'ok'}>${c.available === false || c.modelBanned ? 'unavailable' : 'reachable'}<//></span></li>`)}</ol>`)
             : html`<div class="ui-small ui-muted">Test cascade resolves the saved combo against live circuit state.</div>`}
-          <div class="ui-small ui-muted">Retries, failover-on-429, concurrency, stickiness and per-step timeouts need gateway support and are not shown as fake controls — flagged for eris in this PR.</div>
+          <div class="ui-small ui-muted">More strategies (strict-random, context-optimized, reset-aware/headroom quota-aware, latency-aware p2c, real-price cost) and runtime controls (retries, failover-on-429, concurrency, stickiness, per-step timeouts) need gateway support and are not shown as fake controls — flagged for eris in this PR, prioritised.</div>
         <//>
         <div class="cb-editor-foot">
           <${Button} variant="ghost" onClick=${() => setPage('combos')}>Cancel<//>
