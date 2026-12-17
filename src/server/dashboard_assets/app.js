@@ -732,6 +732,10 @@ const LIMIT_FIELDS = [
 ];
 // 0 = Sunday .. 6 = Saturday, the engine's anchorWeekday.
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+// Backend success_rate is percent (0-100); some payloads carry a 0-1 fraction.
+const pctLabel = (v) => { const n = Number(v) || 0; return (n > 0 && n <= 1 ? n * 100 : n).toFixed(1).replace(/\.0$/, '') + '%'; };
+const compactNum = (v) => { const n = Number(v) || 0;
+  return Math.abs(n) >= 1000 ? n.toLocaleString('en-US', { notation: 'compact', maximumFractionDigits: 1 }) : String(n); };
 
 PAGES.limits = {
   title: 'Limits',
@@ -2076,10 +2080,10 @@ PAGES.combohealth = {
       const nReach = reachable == null ? status.filter((m) => m.reachable).length : reachable;
       const kpis = [
         [num(combo.requests), aw('comboHealthTotalRequests', 'combo requests')],
-        [arr(combo.by_model).length, aw('comboHealthRoutedModels', 'routed models')],
+        [arr(combo.by_model).length || arr(combo.resolved).length || arr(combo.members).length, aw('comboHealthRoutedModels', 'routed models')],
         [`${nReach}/${status.length || nReach}`, aw('comboHealthMembersAvailable', 'reachable models')],
         [num(combo.errors), aw('comboHealthErrors', 'errors')],
-        [`${num(combo.success_rate)}%`, aw('comboHealthSuccess', 'success')],
+        [pctLabel(combo.success_rate), aw('comboHealthSuccess', 'success')],
         [`${num(combo.avg_latency_ms)}ms`, aw('comboHealthAvgMs', 'avg ms')],
       ];
       $('ch-cards').innerHTML = kpis.map(([v, l]) =>
@@ -2179,7 +2183,7 @@ PAGES.combohealth = {
           <td><span class="badge">${esc(c.strategy)}</span></td>
           <td class="muted small">${esc(arr(c.members).join(' → '))}</td>
           <td class="num">${num(c.requests)}</td><td class="num ${num(c.errors) ? 's-err' : ''}">${num(c.errors)}</td>
-          <td class="num ${num(c.success_rate) >= 99 ? 's-ok' : num(c.success_rate) > 0 ? '' : 'muted'}">${num(c.success_rate)}%</td>
+          <td class="num ${num(c.success_rate) >= 99 ? 's-ok' : num(c.success_rate) > 0 ? '' : 'muted'}">${pctLabel(c.success_rate)}</td>
           <td class="num">${num(c.avg_latency_ms)}</td></tr>`).join('');
       $('ch-rows').querySelectorAll('[data-ch-pick]').forEach((b) => b.addEventListener('click', () => {
         sel.value = b.dataset.chPick;
@@ -2226,7 +2230,7 @@ PAGES.compressionstats = {
     <h1>${esc(T('sidebar.analyticsCompression') || aw('compressionAnalyticsTitle', 'Compression'))}</h1>
     <p class="muted small">${esc(aw('compressionSubtitle', 'Tokens saved by the compression engines over the request ring'))}</p>
     <div class="cards" id="cs-cards"></div>
-    <table><thead><tr><th>${esc(aw('compressionEngineCol', 'engine'))}</th><th>${esc(aw('compressionAnalyticsTotalRequests', 'requests'))}</th><th>${esc(aw('compressionSaved', 'saved'))}</th></tr></thead><tbody id="cs-rows"></tbody></table>`;
+    <table><thead><tr><th>${esc(aw('compressionEngineCol', 'model'))}</th><th>${esc(aw('compressionAnalyticsTotalRequests', 'requests'))}</th><th>${esc(aw('compressionSaved', 'saved'))}</th></tr></thead><tbody id="cs-rows"></tbody></table>`;
   },
   after: async () => {
     const aw = (k, fb) => T('analytics.' + k) || fb;
@@ -2237,11 +2241,15 @@ PAGES.compressionstats = {
     $('cs-cards').innerHTML = [
       [compressed.length, aw('compressionRequestsWith', 'requests with compression')],
       [logs.length, aw('compressionSampled', 'requests sampled')],
-      [saved, aw('compressionSaved', 'tokens saved')],
+      [compactNum(saved), aw('compressionSaved', 'tokens saved')],
       [cfg.default_mode || '—', aw('compressionCurrentEngine', 'current default engine')],
     ].map(([n, l]) => `<div class="card"><div class="n">${esc(String(n))}</div><div class="l">${esc(l)}</div></div>`).join('');
+    const byModel = {};
+    compressed.forEach((l) => { const m = l.routed_model || l.model || '(unknown)';
+      byModel[m] = byModel[m] || { n: 0, saved: 0 }; byModel[m].n += 1; byModel[m].saved += l.tokens_saved || 0; });
     $('cs-rows').innerHTML = compressed.length
-      ? compressed.slice(0, 50).map((l) => `<tr><td>${esc(l.model)}</td><td>1</td><td>${l.tokens_saved || 0}</td></tr>`).join('')
+      ? Object.entries(byModel).sort((a, b) => b[1].saved - a[1].saved)
+          .map(([m, v]) => `<tr><td>${esc(m)}</td><td title="${v.n}">${compactNum(v.n)}</td><td title="${v.saved}">${compactNum(v.saved)}</td></tr>`).join('')
       : `<tr><td colspan="3" class="muted small">${esc(aw('compressionNoCompressed', 'no compressed requests yet'))}</td></tr>`;
   },
 };
@@ -2261,11 +2269,11 @@ PAGES.providerstats = {
     $('ps-rows').innerHTML = providers.length
       ? providers.map((p) => `<tr>
           <td>${esc(p.provider)}${p.has_key ? '' : ` <span class="badge">${esc(T('common.noKey', 'no key'))}</span>`}</td>
-          <td class="muted small">${esc(p.format)}</td><td>${p.requests}</td>
+          <td class="muted small">${esc(p.format)}</td><td title="${p.requests}">${compactNum(p.requests)}</td>
           <td class="${p.errors ? 's-err' : ''}">${p.errors}</td>
-          <td class="${p.success_rate >= 99 ? 's-ok' : ''}">${p.success_rate}%</td>
+          <td class="${p.success_rate >= 99 ? 's-ok' : ''}">${pctLabel(p.success_rate)}</td>
           <td>${p.avg_latency_ms}</td>
-          <td class="muted small">${p.prompt_tokens} / ${p.completion_tokens}</td>
+          <td class="muted small" title="${p.prompt_tokens} / ${p.completion_tokens}">${compactNum(p.prompt_tokens)} / ${compactNum(p.completion_tokens)}</td>
           <td>${p.cooldown_ms > 0 ? `<span class="s-err">${p.cooldown_ms}ms</span>` : '0'}</td></tr>`).join('')
       : `<tr><td colspan="8" class="muted small">${esc(T('providerStats.noProviderData', 'no requests recorded yet'))}</td></tr>`;
   },
@@ -3370,9 +3378,9 @@ PAGES.cachehealth = {
       [v.semanticCache?.hits ?? 0, T('cache.cacheHits') || 'cache hits'],
       [v.semanticCache?.misses ?? 0, T('cache.misses') || 'cache misses'],
       [v.dedup?.requestsCompressed ?? 0, T('cache.requestsCompressed') || 'requests compressed'],
-      [`${v.dedup?.savedRatioPct ?? 0}%`, T('cache.tokensSaved') || 'prompt tokens saved'],
+      [compactNum(v.dedup?.tokensSaved ?? 0), T('cache.tokensSaved') || 'tokens saved by dedup'],
     ].map(([n, l]) => `<div class="card"><div class="n">${esc(String(n))}</div><div class="l">${esc(l)}</div></div>`).join('');
-    $('ch2-note').textContent = (v.semanticCache?.reason || '') + (v.dedup ? ` · ${v.dedup.tokensSaved} tokens saved by compression` : '');
+    $('ch2-note').textContent = (v.semanticCache?.reason || '') + (v.dedup ? ` · ${v.dedup.savedRatioPct ?? 0}% of sampled prompt tokens saved` : '');
   },
 };
 
