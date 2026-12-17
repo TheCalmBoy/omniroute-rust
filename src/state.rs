@@ -314,7 +314,7 @@ pub struct AppState {
     /// fail-closed: an unavailable *required* or *pooled* exit returns
     /// `503 EGRESS_ERROR_CODE` rather than silently dialling direct.
     pub proxy_pool: std::sync::RwLock<ProxyPool>,
-    /// Per-egress throttle for free lanes: the bucket key is the exit address,
+    /// Per-egress throttle: the bucket key is the exit address,
     /// not the credential (parity: `opencodeEgressThrottle.ts`).
     pub egress_throttles: std::sync::RwLock<EgressThrottles>,
     /// Operator-configured per-account budgets (requests/tokens over rolling or
@@ -1000,15 +1000,22 @@ impl AppState {
         self.config.base_url_for(registry, provider)
     }
 
-    /// Resolve the egress for one dispatch (three tiers, fail-closed).
+    /// Resolve the pool egress for one dispatch (fail-closed).
     ///
     /// `required_proxy_url` is the account's own `proxy_url` (a raw URL), which
     /// is a **hard pin**: when it is set and cannot be dialled, the request is
     /// refused with `503 EGRESS_ERROR_CODE` instead of falling back to a direct
     /// dial from this host's real IP.
     ///
-    /// Returns `Ok(None)` only on tier 3 (no pin, no pool assignment), which is
-    /// where the caller's ordinary direct client still applies.
+    /// A [`ResolvedEgress`](crate::upstream::egress::ResolvedEgress) cannot
+    /// express the composed plan tiers (account/provider layer plus the
+    /// gateway-wide chain, relay rewrites included), so when a plan applies
+    /// this refuses rather than handing back an exit that bypasses the
+    /// chain. Dispatch code must use [`Self::exit_for_egress`], which
+    /// resolves every tier into the one [`Exit`](crate::upstream::executor::Exit).
+    ///
+    /// Returns `Ok(None)` only when no pin, plan or pool assignment applies,
+    /// which is where the caller's ordinary direct client still applies.
     pub fn resolve_egress(
         &self,
         provider: &str,
@@ -1016,6 +1023,19 @@ impl AppState {
         required_proxy_url: Option<&str>,
         correlation_id: Option<&str>,
     ) -> Result<Option<crate::upstream::egress::ResolvedEgress>, ApiError> {
+        match crate::upstream::egress::EgressPlan::resolve_parts(
+            &self.proxies,
+            provider,
+            required_proxy_url,
+        ) {
+            Ok(plan) if plan.is_direct() => {}
+            Ok(_) => {
+                return Err(egress_unavailable(
+                    "a composed egress plan applies; dispatch through exit_for_egress",
+                ))
+            }
+            Err(reason) => return Err(egress_unavailable(&reason)),
+        }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -1054,16 +1074,18 @@ impl AppState {
     }
 
     /// Resolve the exit for one dispatch and build the [`Exit`] the executor
-    /// needs, in a single pass over the pool.
+    /// needs. This is the one egress resolution every dispatch lane shares.
     ///
-    /// This exists because building the exit needs `&mut pool` (the per-entry
-    /// `Client` is cached inside it, and reqwest cannot set a proxy per
-    /// request), while the caller only has `&AppState`. Splitting it into
-    /// resolve-then-build would release and retake the lock and could hand back
-    /// a client for an entry another thread just removed.
+    /// Precedence: the account's own `proxy_url` pin, else the provider-level
+    /// assignment, as the plan's layer — with the gateway-wide upstream chain
+    /// composed underneath either (a pin does not bypass the chain; two
+    /// tunnels, or two relays, refuse instead of silently dropping a hop).
+    /// Only a direct plan falls through to the proxy pool roster. Clients
+    /// come from the bounded per-plan / per-entry caches, never built fresh
+    /// per request (reqwest cannot set a proxy per request).
     ///
-    /// Fail-closed: any unresolvable *required* or pool egress is an error here.
-    /// The caller maps it to `EGRESS_ERROR_CODE`; it must never dial directly.
+    /// Fail-closed: any unresolvable *required*, plan or pool egress is an
+    /// error here (`503 EGRESS_ERROR_CODE`); it must never dial directly.
     pub fn exit_for_egress(
         &self,
         provider: &str,
@@ -1078,76 +1100,54 @@ impl AppState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let mut pool = self.proxy_pool.write().unwrap_or_else(|e| e.into_inner());
 
-        // Tier 1: the account's own proxy_url wins and is registered as a pinned
-        // entry so the pool builds (and caches) the single client that dials it.
-        let pinned_id = match required_proxy_url.map(str::trim).filter(|u| !u.is_empty()) {
-            Some(url) => match pool.adopt_required_url(connection_id, url) {
-                Some(id) => Some(id),
-                None => {
-                    return Err(egress_unavailable(&format!(
-                        "connection '{}' has an unusable proxy_url",
-                        if connection_id.is_empty() {
-                            "default"
-                        } else {
-                            connection_id
-                        }
-                    )))
-                }
-            },
-            None => None,
-        };
-
-        // Tier 2/3: the provider-level assignment, then the gateway-wide
-        // upstream chain. Both live in the proxy store and neither is a pool
-        // membership question. A tier that is configured but cannot be built
-        // fails the request closed — it never degrades to a direct dial.
-        if pinned_id.is_none() {
-            match crate::upstream::egress::EgressPlan::resolve_parts(&self.proxies, provider, None) {
-                Ok(plan) if !plan.is_direct() => {
-                    let client = self
-                        .proxies
-                        .client_for(
-                            &plan,
-                            self.config.connect_timeout_ms,
-                            self.config.request_timeout_ms,
-                        )
-                        .map_err(|e| egress_unavailable(&e))?;
-                    let relayed = plan
-                        .relay_url_for(target_url)
-                        .map_err(|e| egress_unavailable(&e))?;
-                    headers.extend(plan.headers());
-                    let url_override = if relayed == target_url {
-                        None
-                    } else {
-                        Some(relayed)
-                    };
-                    return Ok((
-                        Exit::Pinned {
-                            client,
-                            url_override,
-                            egress_key: plan.egress_key(),
-                            tunnel_url: plan
-                                .proxy_url()
-                                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                                .map(str::to_string),
-                        },
-                        headers,
-                    ));
-                }
-                Ok(_) => {}
-                Err(reason) => return Err(egress_unavailable(&reason)),
+        // Plan tiers: account pin > provider assignment, composed with the
+        // global chain. A tier that is configured but cannot be built fails
+        // the request closed — it never degrades to a direct dial.
+        match crate::upstream::egress::EgressPlan::resolve_parts(
+            &self.proxies,
+            provider,
+            required_proxy_url,
+        ) {
+            Ok(plan) if !plan.is_direct() => {
+                let client = self
+                    .proxies
+                    .client_for(
+                        &plan,
+                        self.config.connect_timeout_ms,
+                        self.config.request_timeout_ms,
+                    )
+                    .map_err(|e| egress_unavailable(&e))?;
+                let relayed = plan
+                    .relay_url_for(target_url)
+                    .map_err(|e| egress_unavailable(&e))?;
+                headers.extend(plan.headers());
+                let url_override = if relayed == target_url {
+                    None
+                } else {
+                    Some(relayed)
+                };
+                return Ok((
+                    Exit::Pinned {
+                        client,
+                        url_override,
+                        egress_key: plan.throttle_key(),
+                        tunnel_url: plan
+                            .proxy_url()
+                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                            .map(str::to_string),
+                    },
+                    headers,
+                ));
             }
+            Ok(_) => {}
+            Err(reason) => return Err(egress_unavailable(&reason)),
         }
 
-        let resolved = match pool.resolve(
-            provider,
-            connection_id,
-            pinned_id.as_deref(),
-            correlation_id,
-            now_ms,
-        ) {
+        // Direct plan: the pool roster (per-scope rotation) is the last tier
+        // before the ordinary direct dial.
+        let mut pool = self.proxy_pool.write().unwrap_or_else(|e| e.into_inner());
+        let resolved = match pool.resolve(provider, connection_id, None, correlation_id, now_ms) {
             Ok(Some(r)) => r,
             // No egress applies: the ordinary direct dial.
             Ok(None) => return Ok((Exit::Direct, headers)),
@@ -1207,7 +1207,7 @@ impl AppState {
         }
     }
 
-    /// Milliseconds until this egress bucket admits the next free-lane request
+    /// Milliseconds until this egress bucket admits the next request
     /// (0 = now). Keyed on the exit address, not the credential.
     pub fn egress_next_slot_ms(&self, egress_key: &str) -> u64 {
         let now_ms = std::time::SystemTime::now()
@@ -1220,7 +1220,7 @@ impl AppState {
             .next_slot_ms(egress_key, now_ms)
     }
 
-    /// Record one free-lane request against its egress bucket.
+    /// Record one request against its egress bucket.
     pub fn record_egress_hit(&self, egress_key: &str) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1230,6 +1230,41 @@ impl AppState {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .record(egress_key, now_ms);
+    }
+
+    /// Queue for a slot in this egress bucket, recording the hit atomically
+    /// with the grant so concurrent waiters cannot all pass on one slot.
+    /// Returns false when no slot opened within `max_wait` (nothing is
+    /// recorded then). Keyed on the exit, so every credential sharing the
+    /// egress shares the bucket.
+    pub async fn wait_egress_slot(&self, egress_key: &str, max_wait: std::time::Duration) -> bool {
+        // A bucket releases within its 60s window; waiting longer only
+        // queues behind newer arrivals, and an unbounded config value
+        // must not overflow the deadline.
+        let max_wait = max_wait.min(std::time::Duration::from_secs(65));
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let wait_ms = {
+                let mut throttles = self.egress_throttles.write().unwrap_or_else(|e| e.into_inner());
+                let wait_ms = throttles.next_slot_ms(egress_key, now_ms);
+                if wait_ms == 0 {
+                    throttles.record(egress_key, now_ms);
+                }
+                wait_ms
+            };
+            if wait_ms == 0 {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms).min(remaining)).await;
+        }
     }
 }
 
@@ -1786,5 +1821,123 @@ mod tests {
         let remaining = state.accounts_for("opencode-go");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].label(), "primary");
+    }
+
+    fn proxy_record(
+        id: &str,
+        kind: crate::server::proxies_admin::ProxyKind,
+        url: &str,
+    ) -> crate::server::proxies_admin::Proxy {
+        crate::server::proxies_admin::Proxy {
+            id: id.into(),
+            name: id.into(),
+            kind,
+            url: url.into(),
+            username: None,
+            password: None,
+            relay_token: None,
+            enabled: true,
+            last_ok_ms: None,
+            last_error: None,
+            latency_ms: None,
+        }
+    }
+
+    /// An account pin composes with the global chain instead of bypassing
+    /// it: a relay chain rewrites the target and adds its auth header while
+    /// the pin remains the tunnel, and the client comes from the bounded
+    /// cache, built once.
+    #[test]
+    fn an_account_pin_composes_with_the_global_chain() {
+        use crate::server::proxies_admin::{ProxyKind, UpstreamChain};
+        use crate::upstream::executor::Exit;
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let mut relay = proxy_record("chain-relay", ProxyKind::CfRelay, "https://relay.example");
+        relay.relay_token = Some("relay-test-token".into());
+        state.proxies.upsert(relay).unwrap();
+        state
+            .proxies
+            .set_upstream(UpstreamChain {
+                enabled: true,
+                proxy_id: Some("chain-relay".into()),
+            })
+            .unwrap();
+
+        for _ in 0..2 {
+            let (exit, headers) = state
+                .exit_for_egress(
+                    "codex",
+                    "conn-1",
+                    Some("http://127.0.0.1:3128"),
+                    "https://api.example/responses",
+                    None,
+                    Vec::new(),
+                )
+                .unwrap();
+            match exit {
+                Exit::Pinned {
+                    url_override,
+                    egress_key,
+                    tunnel_url,
+                    ..
+                } => {
+                    assert_eq!(
+                        url_override.as_deref(),
+                        Some("https://relay.example/https/api.example/responses"),
+                        "the chain relay rewrite must apply on top of the pin"
+                    );
+                    assert_eq!(tunnel_url.as_deref(), Some("http://127.0.0.1:3128"));
+                    assert_eq!(egress_key, "https://r***.example:443");
+                }
+                Exit::Direct => panic!("a pin plus chain must never resolve direct"),
+            }
+            assert!(headers
+                .iter()
+                .any(|(k, v)| k == "x-relay-auth" && v == "relay-test-token"));
+        }
+        assert_eq!(
+            state.proxies.client_count(),
+            1,
+            "the pinned client is cached and reused, never rebuilt per dispatch"
+        );
+    }
+
+    /// Two tunnels cannot compose in one client, so a tunnel pin under a
+    /// tunnel chain fails closed instead of silently dropping the chain
+    /// (the old pin path) or the pin.
+    #[test]
+    fn a_tunnel_pin_under_a_tunnel_chain_fails_closed() {
+        use crate::server::proxies_admin::{ProxyKind, UpstreamChain};
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state
+            .proxies
+            .upsert(proxy_record(
+                "chain-tunnel",
+                ProxyKind::Http,
+                "http://127.0.0.1:3129",
+            ))
+            .unwrap();
+        state
+            .proxies
+            .set_upstream(UpstreamChain {
+                enabled: true,
+                proxy_id: Some("chain-tunnel".into()),
+            })
+            .unwrap();
+        let err = match state.exit_for_egress(
+            "codex",
+            "conn-1",
+            Some("http://127.0.0.1:3128"),
+            "https://api.example/responses",
+            None,
+            Vec::new(),
+        ) {
+            Ok(_) => panic!("two tunnels must not resolve to an exit"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, crate::upstream::egress::EGRESS_ERROR_CODE);
     }
 }

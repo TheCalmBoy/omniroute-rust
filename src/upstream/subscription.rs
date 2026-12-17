@@ -1,6 +1,12 @@
-//! Subscription-only provider request shaping. Responses and Gemini SSE are
-//! left streaming; the normal gateway pipeline translates them for all clients.
+//! Subscription-only provider request shaping and dispatch. Responses and
+//! Gemini SSE are left streaming; the normal gateway pipeline translates
+//! them for all clients. Every subscription request — chat, model/project
+//! discovery and OAuth refresh — leaves through the same egress dispatch
+//! as the other lanes (`exit_for_egress` -> `execute_via`), so account
+//! pins, provider assignments, the global chain, relay rewrites,
+//! fail-closed egress and the per-egress throttle all apply here too.
 use crate::{errors::ApiError, oauth::OAuthCredentials, state::AppState};
+use bytes::Bytes;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use super::executor::UpstreamResponse;
@@ -128,6 +134,47 @@ pub fn shape_antigravity(body: &mut Value, model: &str, oauth: &OAuthCredentials
     Ok(())
 }
 
+/// The one subscription dispatch: resolve the exit (account pin > provider
+/// assignment, composed with the global chain, then the pool roster),
+/// queue on that exit's throttle bucket, and send through the cached
+/// client for the exit. A configured egress that cannot be built fails
+/// closed here; nothing dials direct around it, and no fresh
+/// `reqwest::Client` is built per request.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch(
+    state: &Arc<AppState>,
+    provider: &str,
+    connection_id: &str,
+    pinned_proxy: Option<&str>,
+    url: &str,
+    method: reqwest::Method,
+    headers: Vec<(String, String)>,
+    body: Option<Bytes>,
+    timeout_ms: u64,
+    network_error: &str,
+) -> Result<UpstreamResponse, ApiError> {
+    let (exit, headers) =
+        state.exit_for_egress(provider, connection_id, pinned_proxy, url, None, headers)?;
+    if let Some(key) = exit.throttle_key().map(str::to_string) {
+        let max_wait = std::time::Duration::from_millis(state.config.rate_max_wait_ms);
+        if !state.wait_egress_slot(&key, max_wait).await {
+            return Err(ApiError::new(
+                429,
+                "egress throttle wait exceeded; retry later",
+            ));
+        }
+    }
+    state
+        .upstream
+        .execute_via(exit, url, method, headers, body, timeout_ms)
+        .await
+        .map_err(|_| ApiError::new(502, network_error.to_string()))
+}
+
+fn bearer_headers(token: &str) -> Vec<(String, String)> {
+    vec![("authorization".into(), format!("Bearer {token}"))]
+}
+
 pub async fn execute(
     state: &Arc<AppState>, provider: &str, connection_id: &str, model: &str,
     base_url: &str, body: Value,
@@ -150,34 +197,43 @@ pub async fn execute(
             format!("{base}/v1internal:streamGenerateContent?alt=sse")
         };
         let token = oauth.access_token.as_deref().ok_or_else(|| ApiError::new(401, "Missing OAuth access token"))?;
-        let client = state.upstream.oauth_client(conn.proxy_url.as_deref())?;
-        let mut req = client.post(&url).bearer_auth(token).json(&request)
-            .timeout(std::time::Duration::from_millis(state.config.request_timeout_ms));
+        let mut headers = bearer_headers(token);
+        headers.push(("content-type".into(), "application/json".into()));
         if provider == "codex" {
             let version = std::env::var("CODEX_CLIENT_VERSION").unwrap_or_else(|_| "0.165.0".into());
-            req = req.header("accept", "text/event-stream")
-                .header("originator", "codex_cli_rs")
-                .header("version", &version)
-                .header("user-agent", format!("codex_cli_rs/{version}"));
-            if let Some(workspace) = oauth.metadata_str("workspaceId") { req = req.header("chatgpt-account-id", workspace); }
-            if let Some(session) = request.get("prompt_cache_key").and_then(Value::as_str) { req = req.header("session_id", session); }
+            headers.push(("accept".into(), "text/event-stream".into()));
+            headers.push(("originator".into(), "codex_cli_rs".into()));
+            headers.push(("version".into(), version.clone()));
+            headers.push(("user-agent".into(), format!("codex_cli_rs/{version}")));
+            if let Some(workspace) = oauth.metadata_str("workspaceId") {
+                headers.push(("chatgpt-account-id".into(), workspace.to_string()));
+            }
+            if let Some(session) = request.get("prompt_cache_key").and_then(Value::as_str) {
+                headers.push(("session_id".into(), session.to_string()));
+            }
         } else if oauth.metadata_str("clientProfile") == Some("cli") {
             let version = std::env::var("ANTIGRAVITY_CLI_VERSION").unwrap_or_else(|_| "1.3.4".into());
             let os = if cfg!(target_os = "windows") { "windows" } else { std::env::consts::OS };
             let arch = if cfg!(target_arch = "x86_64") { "amd64" } else { std::env::consts::ARCH };
             // The official Go CLI negotiates SSE by ?alt=sse, not Accept.
-            req = req.header("user-agent", format!("antigravity/cli/{version} (aidev_client; os_type={os}; arch={arch}; auth_method=oauth)"));
+            headers.push(("user-agent".into(),
+                format!("antigravity/cli/{version} (aidev_client; os_type={os}; arch={arch}; auth_method=oauth)")));
         } else {
             let version = std::env::var("ANTIGRAVITY_CLIENT_VERSION").unwrap_or_else(|_| "2.5.5".into());
-            req = req.header("accept", "text/event-stream")
-                .header("user-agent", format!("antigravity/ide/{version} darwin/arm64"));
+            headers.push(("accept".into(), "text/event-stream".into()));
+            headers.push(("user-agent".into(), format!("antigravity/ide/{version} darwin/arm64")));
         }
-        let response = req.send().await.map_err(|_| ApiError::new(502, "Subscription upstream network error"))?;
+        let response = dispatch(
+            state, provider, connection_id, conn.proxy_url.as_deref(), &url,
+            reqwest::Method::POST, headers,
+            Some(Bytes::from(request.to_string())),
+            state.config.request_timeout_ms,
+            "Subscription upstream network error",
+        ).await?;
         if response.status().as_u16() == 401 && attempt == 0 {
             oauth = state.oauth.credentials(state, connection_id, Some(token)).await?;
             continue;
         }
-        let response = UpstreamResponse::from_reqwest(response);
         if response.status().is_success() {
             return response.sniff_sse().await
                 .map_err(|_| ApiError::new(502, "Subscription upstream read error"));
@@ -197,38 +253,45 @@ pub async fn discover_models(state: &Arc<AppState>, id: &str, base_url: &str) ->
         let base = base_url.trim_end_matches('/');
         let token = oauth.access_token.as_deref()
             .ok_or_else(|| ApiError::new(401, "Missing OAuth access token"))?;
-        let client = state.upstream.oauth_client(conn.proxy_url.as_deref())?;
-        let request = if conn.provider == "codex" {
+        let mut headers = bearer_headers(token);
+        headers.push(("accept".into(), "application/json".into()));
+        let (method, url, body) = if conn.provider == "codex" {
             let base = base.strip_suffix("/responses").unwrap_or(base);
             let version = std::env::var("CODEX_CLIENT_VERSION").unwrap_or_else(|_| "0.165.0".into());
-            let mut request = client.get(format!("{base}/models"))
-                .query(&[("client_version", &version)])
-                .header("originator", "codex_cli_rs")
-                .header("version", &version)
-                .header("user-agent", format!("codex_cli_rs/{version}"));
+            let mut url = reqwest::Url::parse(&format!("{base}/models"))
+                .map_err(|_| ApiError::new(502, "Invalid subscription discovery URL"))?;
+            url.query_pairs_mut().append_pair("client_version", &version);
+            headers.push(("originator".into(), "codex_cli_rs".into()));
+            headers.push(("version".into(), version.clone()));
+            headers.push(("user-agent".into(), format!("codex_cli_rs/{version}")));
             if let Some(workspace) = oauth.metadata_str("workspaceId") {
-                request = request.header("chatgpt-account-id", workspace);
+                headers.push(("chatgpt-account-id".into(), workspace.to_string()));
             }
-            request
+            (reqwest::Method::GET, url.to_string(), None)
         } else {
             let project = oauth.project_id.as_deref().or_else(|| oauth.metadata_str("projectId"))
                 .filter(|p| !p.trim().is_empty() && *p != "__REQUIRES_GCP_PROJECT__");
-            let mut request = client.post(format!("{base}/v1internal:fetchAvailableModels"))
-                .json(&project.map(|p| json!({"project":p})).unwrap_or_else(|| json!({})));
+            let body = project.map(|p| json!({"project":p})).unwrap_or_else(|| json!({}));
+            headers.push(("content-type".into(), "application/json".into()));
             if oauth.metadata_str("clientProfile") == Some("cli") {
                 let version = std::env::var("ANTIGRAVITY_CLI_VERSION").unwrap_or_else(|_| "1.3.4".into());
                 let os = if cfg!(target_os = "windows") { "windows" } else { std::env::consts::OS };
                 let arch = if cfg!(target_arch = "x86_64") { "amd64" } else { std::env::consts::ARCH };
-                request = request.header("user-agent", format!("antigravity/cli/{version} (aidev_client; os_type={os}; arch={arch}; auth_method=oauth)"));
+                headers.push(("user-agent".into(),
+                    format!("antigravity/cli/{version} (aidev_client; os_type={os}; arch={arch}; auth_method=oauth)")));
             } else {
                 let version = std::env::var("ANTIGRAVITY_CLIENT_VERSION").unwrap_or_else(|_| "2.5.5".into());
-                request = request.header("user-agent", format!("antigravity/ide/{version} darwin/arm64"));
+                headers.push(("user-agent".into(), format!("antigravity/ide/{version} darwin/arm64")));
             }
-            request
+            (reqwest::Method::POST,
+             format!("{base}/v1internal:fetchAvailableModels"),
+             Some(Bytes::from(body.to_string())))
         };
-        let response = request.bearer_auth(token).header("accept", "application/json")
-            .timeout(std::time::Duration::from_secs(30)).send().await
-            .map_err(|_| ApiError::new(502, "Subscription model discovery network error"))?;
+        let response = dispatch(
+            state, &conn.provider, id, conn.proxy_url.as_deref(), &url,
+            method, headers, body, 30_000,
+            "Subscription model discovery network error",
+        ).await?;
         if response.status().as_u16() == 401 && attempt == 0 {
             oauth = state.oauth.credentials(state, id, Some(token)).await?;
             continue;
@@ -236,7 +299,9 @@ pub async fn discover_models(state: &Arc<AppState>, id: &str, base_url: &str) ->
         if !response.status().is_success() {
             return Err(ApiError::new(502, format!("{} model discovery returned HTTP {}", conn.provider, response.status().as_u16())));
         }
-        let body: Value = response.json().await
+        let text = response.text().await
+            .map_err(|_| ApiError::new(502, "Invalid subscription model discovery JSON"))?;
+        let body: Value = serde_json::from_str(&text)
             .map_err(|_| ApiError::new(502, "Invalid subscription model discovery JSON"))?;
         return normalize_discovery_models(&conn.provider, &body);
     }
@@ -283,16 +348,26 @@ async fn discover_project(
     let platform = if cfg!(target_os = "windows") { 5 } else if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") { 2 } else { 1 }
     } else if cfg!(target_arch = "aarch64") { 4 } else { 3 };
-    let response = state.upstream.oauth_client(proxy)?.post(format!("{base}/v1internal:loadCodeAssist"))
-        .bearer_auth(oauth.access_token.as_deref().unwrap_or_default())
-        .header("user-agent", "google-api-nodejs-client/10.3.0")
-        .header("x-goog-api-client", "gl-node/22.21.1")
-        .json(&json!({"metadata":{"ideType":9,"platform":platform,"pluginType":2}}))
-        .send().await.map_err(|_| ApiError::new(502, "Antigravity project discovery unavailable"))?;
+    let mut headers = bearer_headers(oauth.access_token.as_deref().unwrap_or_default());
+    headers.push(("content-type".into(), "application/json".into()));
+    headers.push(("user-agent".into(), "google-api-nodejs-client/10.3.0".into()));
+    headers.push(("x-goog-api-client".into(), "gl-node/22.21.1".into()));
+    let body = json!({"metadata":{"ideType":9,"platform":platform,"pluginType":2}});
+    let response = dispatch(
+        state, "antigravity", id, proxy,
+        &format!("{base}/v1internal:loadCodeAssist"),
+        reqwest::Method::POST, headers,
+        Some(Bytes::from(body.to_string())),
+        state.config.request_timeout_ms,
+        "Antigravity project discovery unavailable",
+    ).await?;
     if !response.status().is_success() {
         return Err(ApiError::new(422, "Antigravity project discovery failed; configure projectId on this account"));
     }
-    let body: Value = response.json().await.map_err(|_| ApiError::new(502, "Invalid project discovery response"))?;
+    let text = response.text().await
+        .map_err(|_| ApiError::new(502, "Invalid project discovery response"))?;
+    let body: Value = serde_json::from_str(&text)
+        .map_err(|_| ApiError::new(502, "Invalid project discovery response"))?;
     let project = body.get("cloudaicompanionProject").and_then(|p| p.as_str().or_else(|| p.get("id").and_then(Value::as_str)))
         .filter(|s| !s.trim().is_empty() && *s != "__REQUIRES_GCP_PROJECT__")
         .ok_or_else(|| ApiError::new(422, "Antigravity requires a Cloud Code project ID; configure projectId on this account"))?;

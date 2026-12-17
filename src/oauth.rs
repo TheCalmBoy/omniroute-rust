@@ -150,16 +150,30 @@ impl OAuthRuntime {
         // Only explicitly configured account metadata can replace a token URL;
         // request bodies cannot redirect refresh credentials.
         let endpoint = oauth.metadata_str("tokenUrl").unwrap_or(endpoint);
-        let response = state.upstream.oauth_client(conn.proxy_url.as_deref())?
-            .post(endpoint).header("accept", "application/json").form(&form).send().await
-            .map_err(|_| ApiError::new(502, "OAuth token endpoint unavailable"))?;
+        // Refresh is subscription traffic: it leaves through the same
+        // egress dispatch (pin/assignment/chain/relay, fail-closed,
+        // per-egress throttle, cached clients) as the chat request it
+        // unblocks, never around it.
+        let response = crate::upstream::subscription::dispatch(
+            state, &conn.provider, id, conn.proxy_url.as_deref(), endpoint,
+            reqwest::Method::POST,
+            vec![
+                ("accept".into(), "application/json".into()),
+                ("content-type".into(), "application/x-www-form-urlencoded".into()),
+            ],
+            Some(bytes::Bytes::from(form_body(&form))),
+            state.config.request_timeout_ms,
+            "OAuth token endpoint unavailable",
+        ).await?;
         let status = response.status();
         if !status.is_success() {
             // Do not surface the server body: it may echo refresh credentials.
             return Err(ApiError::new(if status.as_u16() == 429 { 429 } else if status.is_server_error() { 502 } else { 401 },
                 "OAuth refresh rejected; reconnect the account if the problem persists"));
         }
-        let tokens: Value = response.json().await
+        let text = response.text().await
+            .map_err(|_| ApiError::new(502, "Invalid OAuth token response"))?;
+        let tokens: Value = serde_json::from_str(&text)
             .map_err(|_| ApiError::new(502, "Invalid OAuth token response"))?;
         oauth.access_token = Some(tokens.get("access_token").and_then(Value::as_str)
             .filter(|s| !s.is_empty()).ok_or_else(|| ApiError::new(502, "OAuth response missing access token"))?.to_string());
@@ -181,5 +195,45 @@ impl OAuthRuntime {
             }
         }
         Ok(oauth)
+    }
+}
+
+/// `application/x-www-form-urlencoded` body, as reqwest's `.form()` built
+/// it before refresh moved onto the shared dispatch (which takes bytes).
+fn form_body(form: &[(&str, String)]) -> String {
+    fn encode(value: &str, out: &mut String) {
+        for byte in value.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                    out.push(byte as char)
+                }
+                b' ' => out.push('+'),
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+    }
+    let mut body = String::new();
+    for (index, (key, value)) in form.iter().enumerate() {
+        if index > 0 {
+            body.push('&');
+        }
+        encode(key, &mut body);
+        body.push('=');
+        encode(value, &mut body);
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::form_body;
+
+    #[test]
+    fn form_body_percent_encodes_credentials() {
+        let body = form_body(&[
+            ("grant_type", "refresh_token".to_string()),
+            ("refresh_token", "a+b/c=d e&f".to_string()),
+        ]);
+        assert_eq!(body, "grant_type=refresh_token&refresh_token=a%2Bb%2Fc%3Dd+e%26f");
     }
 }

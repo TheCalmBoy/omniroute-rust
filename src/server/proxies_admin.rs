@@ -778,13 +778,22 @@ impl ProxyStore {
         Ok(outcome)
     }
 
-    /// The `Client` for a plan, built once and reused.
+    /// Number of cached plan clients (observable for tests/status).
+    pub fn client_count(&self) -> usize {
+        self.clients.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The `Client` for a plan, built once and reused. Account pins key
+    /// into this cache too, so it is capped: a full cache is cleared
+    /// rather than grown without bound by churning pin URLs (the next
+    /// dispatch rebuilds the one client it needs).
     pub fn client_for(
         &self,
         plan: &crate::upstream::egress::EgressPlan,
         connect_timeout_ms: u64,
         request_timeout_ms: u64,
     ) -> Result<reqwest::Client, String> {
+        const MAX_CLIENTS: usize = 256;
         let key = plan.client_cache_key();
         if let Some(client) = self
             .clients
@@ -795,10 +804,11 @@ impl ProxyStore {
             return Ok(client.clone());
         }
         let client = plan.build_client(connect_timeout_ms, request_timeout_ms)?;
-        self.clients
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, client.clone());
+        let mut clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        if clients.len() >= MAX_CLIENTS && !clients.contains_key(&key) {
+            clients.clear();
+        }
+        clients.insert(key, client.clone());
         Ok(client)
     }
 }
@@ -1427,5 +1437,27 @@ mod store_tests {
         assert!(!err.is_empty());
         assert!(store.all_unmasked().is_empty());
     }
-}
 
+    /// Account pins key into the plan client cache, so churning pin URLs
+    /// must not grow it without bound; the same plan reuses one client.
+    #[test]
+    fn the_plan_client_cache_is_bounded_and_reused() {
+        let (_dir, store) = temp_store();
+        for port in 0..300u32 {
+            let url = format!("http://127.0.0.1:{}", 20_000 + port);
+            let plan = crate::upstream::egress::EgressPlan::resolve_parts(
+                &store,
+                "codex",
+                Some(&url),
+            )
+            .unwrap();
+            store.client_for(&plan, 1_000, 5_000).unwrap();
+            store.client_for(&plan, 1_000, 5_000).unwrap();
+        }
+        assert!(
+            store.client_count() <= 256,
+            "cache must stay bounded, got {}",
+            store.client_count()
+        );
+    }
+}

@@ -500,14 +500,38 @@ pub struct EgressThrottles {
     limits: EgressThrottle,
 }
 
+/// Cap on distinct egress buckets kept at once, so churning account pins
+/// cannot grow the throttle map without bound.
+const MAX_THROTTLE_BUCKETS: usize = 1024;
+
 impl EgressThrottles {
     pub fn new(rpm: u32, min_interval_ms: u64) -> Self {
         Self { windows: HashMap::new(), limits: EgressThrottle { rpm, min_interval_ms } }
     }
 
+    fn bucket(&mut self, egress_key: &str, now_ms: u64) -> &mut EgressWindow {
+        if !self.windows.contains_key(egress_key)
+            && self.windows.len() >= MAX_THROTTLE_BUCKETS
+        {
+            // Drop buckets whose window has fully aged out; only a map full
+            // of live buckets (pathological pin churn) resets wholesale.
+            self.windows.retain(|_, window| {
+                window
+                    .hits
+                    .back()
+                    .is_some_and(|last| now_ms.saturating_sub(*last) < 60_000)
+            });
+            if self.windows.len() >= MAX_THROTTLE_BUCKETS {
+                self.windows.clear();
+            }
+        }
+        self.windows.entry(egress_key.to_string()).or_default()
+    }
+
     /// Milliseconds until this egress bucket admits the next request.
     pub fn next_slot_ms(&mut self, egress_key: &str, now_ms: u64) -> u64 {
-        let bucket = self.windows.entry(egress_key.to_string()).or_default();
+        let limits = self.limits;
+        let bucket = self.bucket(egress_key, now_ms);
         // Prune hits older than 60s.
         while let Some(front) = bucket.hits.front().copied() {
             if now_ms.saturating_sub(front) >= 60_000 {
@@ -516,15 +540,15 @@ impl EgressThrottles {
                 break;
             }
         }
-        if bucket.hits.len() >= self.limits.rpm as usize {
+        if bucket.hits.len() >= limits.rpm as usize {
             let oldest = bucket.hits.front().copied().unwrap_or(now_ms);
             let release = 60_000u64.saturating_sub(now_ms.saturating_sub(oldest));
             return release;
         }
         if let Some(last) = bucket.hits.back().copied() {
             let since = now_ms.saturating_sub(last);
-            if since < self.limits.min_interval_ms {
-                return self.limits.min_interval_ms - since;
+            if since < limits.min_interval_ms {
+                return limits.min_interval_ms - since;
             }
         }
         0
@@ -532,11 +556,7 @@ impl EgressThrottles {
 
     /// Record a hit against this egress bucket.
     pub fn record(&mut self, egress_key: &str, now_ms: u64) {
-        self.windows
-            .entry(egress_key.to_string())
-            .or_default()
-            .hits
-            .push_back(now_ms);
+        self.bucket(egress_key, now_ms).hits.push_back(now_ms);
     }
 
     /// True when this egress is below its RPM budget and past the minimum
@@ -1347,13 +1367,27 @@ impl EgressPlan {
         }
     }
 
-    /// Identity of the exit for logs, throttling and the admin view.
+    /// Identity of the exit for logs and the admin view (masked).
     pub fn egress_key(&self) -> String {
         self.upstream
             .as_ref()
             .or(self.layer.as_ref())
             .map(|hop| hop.masked().to_string())
             .unwrap_or_else(|| "direct".to_string())
+    }
+
+    /// Bucket key for the per-egress throttle. Unlike [`Self::egress_key`]
+    /// this is not masked: two exits that mask to the same label must not
+    /// share a bucket. It still never carries userinfo — a tunnel keys on
+    /// `scheme://authority`, a relay on its masked origin.
+    pub fn throttle_key(&self) -> String {
+        match self.upstream.as_ref().or(self.layer.as_ref()) {
+            Some(Hop::Tunnel { egress, .. }) => {
+                egress.label().unwrap_or_else(|| "direct".to_string())
+            }
+            Some(Hop::Relay { masked, .. }) => masked.clone(),
+            None => "direct".to_string(),
+        }
     }
 
     /// Cache key for the plan's `Client`: only the tunnel URL changes the
@@ -1423,13 +1457,22 @@ impl EgressPlan {
             .connect_timeout(Duration::from_millis(connect_timeout_ms))
             .timeout(Duration::from_millis(request_timeout_ms));
         if let Some(url) = plan.proxy_url() {
-            let proxy = reqwest::Proxy::all(url).map_err(|error| {
-                let hint = if url.starts_with("socks") {
-                    " (this build has no reqwest 'socks' feature, so socks5 exits are refused)"
-                } else {
-                    ""
-                };
-                format!("proxy {} unusable: {error}{hint}", mask_proxy_url(url))
+            // Rebuild the dial URL from the parsed authority, like the
+            // pool's tunnel builder: a stored pin may carry a path or
+            // percent-encoded userinfo that reqwest's proxy parser would
+            // reject or misread. The configured scheme contract is
+            // proxy-side DNS for both socks5 and socks5h (see `Egress`);
+            // reqwest spells that `socks5h`.
+            let parsed = ProxyUrl::parse(url)
+                .map_err(|e| format!("proxy {} unusable: {e}", mask_proxy_url(url)))?;
+            let scheme = match parsed.scheme {
+                ProxyScheme::Socks5 | ProxyScheme::Socks5h => "socks5h",
+                ProxyScheme::Http => "http",
+                ProxyScheme::Https => "https",
+            };
+            let dial_url = format!("{scheme}://{}", parsed.authority_with_userinfo());
+            let proxy = reqwest::Proxy::all(&dial_url).map_err(|error| {
+                format!("proxy {} unusable: {error}", mask_proxy_url(url))
             })?;
             builder = builder.proxy(proxy);
         }

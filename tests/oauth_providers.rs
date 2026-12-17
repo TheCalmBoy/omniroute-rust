@@ -84,6 +84,11 @@ fn test_oauth_runtime() -> omniroute_rust::oauth::OAuthRuntime {
     })
 }
 async fn setup(provider: &str, expired: bool) -> (Arc<AppState>, tempfile::TempDir, Mock, tokio::task::JoinHandle<()>) {
+    setup_with(provider, expired, |_| {}).await
+}
+
+async fn setup_with(provider: &str, expired: bool, configure: impl FnOnce(&mut AppState))
+    -> (Arc<AppState>, tempfile::TempDir, Mock, tokio::task::JoinHandle<()>) {
     let mock = Mock::default();
     let app = Router::new().route("/token", post(token)).route("/responses",post(codex))
         .route("/v1internal:streamGenerateContent",post(antigravity))
@@ -95,6 +100,7 @@ async fn setup(provider: &str, expired: bool) -> (Arc<AppState>, tempfile::TempD
     let dir = tempfile::tempdir().unwrap();
     let mut state = AppState::for_tests(vec![],Some(dir.path().to_path_buf()));
     state.oauth = test_oauth_runtime();
+    configure(&mut state);
     let state = Arc::new(state);
     state.provider_connections.upsert(ProviderConnection {
         id:"account".into(), provider:provider.into(), enabled:true, base_url:Some(base.clone()),
@@ -439,5 +445,182 @@ async fn antigravity_wraps_gemini_request_and_requires_project() {
     assert_eq!(branded["request"]["contents"][0]["parts"][0]["text"], user_text);
     let mut body=json!({"contents":[]});
     assert_eq!(omniroute_rust::upstream::subscription::shape_antigravity(&mut body,"gemini-3-flash",&OAuthCredentials::default(),"account").unwrap_err().status,422);
+    task.abort();
+}
+
+#[derive(Clone, Default)]
+struct RelayMock {
+    requests: Arc<std::sync::Mutex<Vec<(String, HeaderMap)>>>,
+}
+
+async fn relay(
+    State(mock): State<RelayMock>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let path = uri.path().to_string();
+    mock.requests.lock().unwrap().push((path.clone(), headers));
+    if path.ends_with("/models") {
+        return Json(json!({"models":[{"slug":"gpt-5.4"}]})).into_response();
+    }
+    let events = [
+        json!({"type":"response.created","response":{"id":"resp_relay","model":"gpt-5.4"}}),
+        json!({"type":"response.output_text.delta","delta":"hello"}),
+        json!({"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}),
+    ];
+    let chunks = events
+        .iter()
+        .map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()))
+        .collect::<String>();
+    ([("content-type", "text/event-stream")], chunks).into_response()
+}
+
+async fn spawn_relay() -> (String, RelayMock, tokio::task::JoinHandle<()>) {
+    let mock = RelayMock::default();
+    let app = Router::new()
+        .route("/{*path}", axum::routing::any(relay))
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    (base, mock, task)
+}
+
+fn install_chain_relay(state: &AppState, relay_url: &str) {
+    use omniroute_rust::server::proxies_admin::{Proxy, ProxyKind, UpstreamChain};
+    state
+        .proxies
+        .upsert(Proxy {
+            id: "chain-relay".into(),
+            name: "chain-relay".into(),
+            kind: ProxyKind::CfRelay,
+            url: relay_url.into(),
+            username: None,
+            password: None,
+            relay_token: Some("relay-test-token".into()),
+            enabled: true,
+            last_ok_ms: None,
+            last_error: None,
+            latency_ms: None,
+        })
+        .unwrap();
+    state
+        .proxies
+        .set_upstream(UpstreamChain {
+            enabled: true,
+            proxy_id: Some("chain-relay".into()),
+        })
+        .unwrap();
+}
+
+/// Subscription chat and discovery must leave through the configured
+/// egress chain (relay rewrite + relay auth), not dial the upstream
+/// directly around it.
+#[tokio::test]
+async fn subscription_dispatch_honours_the_global_chain_relay() {
+    let (state, _dir, mock, task) = setup("codex", false).await;
+    let (relay_url, relay_mock, relay_task) = spawn_relay().await;
+    install_chain_relay(&state, &relay_url);
+
+    let response = chat(state.clone(), "codex/gpt-5.4", false).await;
+    assert_eq!(response.status(), 200);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    assert!(String::from_utf8(bytes.to_vec()).unwrap().contains("hello"));
+    assert!(
+        mock.requests.lock().unwrap().is_empty(),
+        "the upstream must not be dialled directly around the chain"
+    );
+    {
+        let requests = relay_mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let (path, headers) = &requests[0];
+        assert!(path.starts_with("/http/127.0.0.1:"), "relay rewrite path: {path}");
+        assert!(path.ends_with("/responses"), "relay rewrite path: {path}");
+        assert_eq!(headers["x-relay-auth"], "relay-test-token");
+        assert_eq!(headers["originator"], "codex_cli_rs");
+        assert!(headers["authorization"].to_str().unwrap().starts_with("Bearer "));
+    }
+
+    // Discovery takes the same exit.
+    let base = state.provider_connections.get("account").unwrap().base_url.unwrap();
+    let catalog = omniroute_rust::upstream::subscription::discover_models(&state, "account", &base)
+        .await
+        .unwrap();
+    assert_eq!(catalog["data"][0]["id"], "gpt-5.4");
+    assert!(mock.requests.lock().unwrap().is_empty());
+    let requests = relay_mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].0.ends_with("/models"), "discovery path: {}", requests[1].0);
+    relay_task.abort();
+    task.abort();
+}
+
+/// A configured egress that cannot serve fails the subscription request
+/// closed: neither a disabled provider assignment nor an unusable account
+/// pin may degrade to a direct dial.
+#[tokio::test]
+async fn subscription_dispatch_fails_closed_on_unusable_egress() {
+    use omniroute_rust::server::proxies_admin::{Proxy, ProxyKind};
+    let (state, _dir, mock, task) = setup("codex", false).await;
+    state
+        .proxies
+        .upsert(Proxy {
+            id: "disabled-proxy".into(),
+            name: "disabled-proxy".into(),
+            kind: ProxyKind::Http,
+            url: "http://127.0.0.1:3128".into(),
+            username: None,
+            password: None,
+            relay_token: None,
+            enabled: false,
+            last_ok_ms: None,
+            last_error: None,
+            latency_ms: None,
+        })
+        .unwrap();
+    state.proxies.set_provider_proxy("codex", Some("disabled-proxy")).unwrap();
+    let response = chat(state, "codex/gpt-5.4", false).await;
+    assert_eq!(response.status(), 503, "disabled assignment must fail closed");
+    assert!(mock.requests.lock().unwrap().is_empty());
+    task.abort();
+
+    let (state, _dir, mock, task) = setup("codex", false).await;
+    let mut connection = state.provider_connections.get("account").unwrap();
+    connection.proxy_url = Some("ftp://127.0.0.1:21".into());
+    state.provider_connections.upsert(connection).unwrap();
+    omniroute_rust::server::admin::refresh_account_pool(&state, "codex");
+    let response = chat(state, "codex/gpt-5.4", false).await;
+    assert_eq!(response.status(), 503, "unusable account pin must fail closed");
+    assert!(mock.requests.lock().unwrap().is_empty());
+    task.abort();
+}
+
+/// The per-egress throttle bucket applies to subscription dispatch: with
+/// the provider rate gate off, a second request through the same relay
+/// exit is spaced by the egress bucket's minimum interval.
+#[tokio::test]
+async fn subscription_dispatch_queues_on_the_egress_throttle() {
+    let (state, _dir, mock, task) = setup_with("codex", false, |state| {
+        state.config.rate_auto_enable_api_key_providers = false;
+    })
+    .await;
+    let (relay_url, relay_mock, relay_task) = spawn_relay().await;
+    install_chain_relay(&state, &relay_url);
+
+    let response = chat(state.clone(), "codex/gpt-5.4", false).await;
+    assert_eq!(response.status(), 200);
+    let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+
+    let started = std::time::Instant::now();
+    let response = chat(state, "codex/gpt-5.4", false).await;
+    let elapsed = started.elapsed();
+    assert_eq!(response.status(), 200);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(200),
+        "second dispatch through one egress must wait out the throttle interval, took {elapsed:?}"
+    );
+    assert_eq!(relay_mock.requests.lock().unwrap().len(), 2);
+    assert!(mock.requests.lock().unwrap().is_empty());
+    relay_task.abort();
     task.abort();
 }
