@@ -29,6 +29,7 @@ const PAGE_COMBOS_JS: &str = include_str!("dashboard_assets/pages/combos.js");
 const PAGE_KEYS_JS: &str = include_str!("dashboard_assets/pages/keys.js");
 const PAGE_OBSERVABILITY_JS: &str = include_str!("dashboard_assets/pages/observability.js");
 const PAGE_SHELL_JS: &str = include_str!("dashboard_assets/pages/shell.js");
+const PAGE_HOME_JS: &str = include_str!("dashboard_assets/pages/home.js");
 
 // Vendored, unmodified ESM builds: Preact 11.3.0 (MIT), preact/hooks, htm 3.1.1
 // (Apache-2.0). 12.1 + 3.5 + 1.2 KB raw, ~7.2 KB gzipped together. They are
@@ -179,6 +180,7 @@ pub async fn asset(Path(path): Path<String>) -> axum::response::Response {
         "pages/keys.js" => ("application/javascript; charset=utf-8", PAGE_KEYS_JS),
         "pages/observability.js" => ("application/javascript; charset=utf-8", PAGE_OBSERVABILITY_JS),
         "pages/shell.js" => ("application/javascript; charset=utf-8", PAGE_SHELL_JS),
+        "pages/home.js" => ("application/javascript; charset=utf-8", PAGE_HOME_JS),
         "vendor/preact.mjs" => ("application/javascript; charset=utf-8", VENDOR_PREACT),
         "vendor/hooks.mjs" => ("application/javascript; charset=utf-8", VENDOR_HOOKS),
         "vendor/htm.mjs" => ("application/javascript; charset=utf-8", VENDOR_HTM),
