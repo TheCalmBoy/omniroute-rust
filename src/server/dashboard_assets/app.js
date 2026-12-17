@@ -267,7 +267,10 @@ function buildSidebar(filter) {
     const isExp = q ? true : (sec.hideTitle ? true : expanded.has(si));
     if (sec.title) {
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className = 'grp-toggle';
+      btn.setAttribute('aria-expanded', isExp ? 'true' : 'false');
+      btn.setAttribute('aria-controls', 'grp-items-' + si);
       btn.innerHTML = `<span class="dotmark"></span><span>${esc(label(sec.k, sec.title))}</span><span class="material-symbols-outlined">${isExp ? 'keyboard_arrow_up' : 'keyboard_arrow_down'}</span>`;
       btn.addEventListener('click', () => {
         if (isExp) expanded.delete(si); else expanded.add(si);
@@ -277,6 +280,7 @@ function buildSidebar(filter) {
       nav.appendChild(btn);
     }
     const wrap = document.createElement('div');
+    wrap.id = 'grp-items-' + si;
     wrap.className = 'grp-items' + (isExp ? '' : ' collapsed');
     for (const it of items) {
       if (it.grp) {
@@ -288,18 +292,22 @@ function buildSidebar(filter) {
         continue;
       }
       const a = document.createElement('a');
-      if (it.href) { a.target = '_blank'; a.href = it.href; }
+      if (it.href) { a.target = '_blank'; a.rel = 'noopener noreferrer'; a.href = it.href; }
       else { a.href = itemPath(it.id); a.dataset.page = it.p; a.dataset.itemId = it.id; }
       const l = label(it.k, it.label);
       const sub = subLabel(it.k, it.sub) || it.sub;
       const icon = it.icon ? `<span class="material-symbols-outlined" style="color:${iconAccent(it.id)}">${esc(it.icon)}</span>` : '';
       a.innerHTML = icon + `<span class="txt"><div>${esc(l)}</div>` + (it.href ? '' : `<span>${esc(sub)}</span>`) + '</span>';
       if (!it.href) {
-        if (CURRENT_ITEM ? it.id === CURRENT_ITEM : it.p === CURRENT_PAGE) a.classList.add('active');
+        if (CURRENT_ITEM ? it.id === CURRENT_ITEM : it.p === CURRENT_PAGE) {
+          a.classList.add('active');
+          a.setAttribute('aria-current', 'page');
+        }
         a.addEventListener('click', (e) => {
           e.preventDefault();
-          nav.querySelectorAll('a').forEach((x) => x.classList.remove('active'));
+          nav.querySelectorAll('a').forEach((x) => { x.classList.remove('active'); x.removeAttribute('aria-current'); });
           a.classList.add('active');
+          a.setAttribute('aria-current', 'page');
           CURRENT_ITEM = it.id;
           setPage(it.p, { itemId: it.id, push: true });
         });
@@ -367,7 +375,6 @@ const ITEM_PATH = {
   'settings-resilience': '/dashboard/settings/resilience',
   'settings-security': '/dashboard/settings/security',
   'settings-sidebar': '/dashboard/settings/sidebar',
-  'resilience-connections': '/dashboard/resilience/connections',
   changelog: '/dashboard/changelog',
 };
 // Path for a nav item, falling back to `/dashboard/<id>`.

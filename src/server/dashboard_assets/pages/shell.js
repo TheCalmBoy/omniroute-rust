@@ -82,11 +82,11 @@ main#page { background: var(--color-bg); }
 
 /* ── 2. sidebar rows: wrapper + pin affordance ───────────────────────────── */
 #sidebar-nav .shell-row { display: flex; align-items: center; position: relative; }
-#sidebar-nav .shell-row > a { flex: 1 1 auto; min-width: 0; padding-right: 30px; }
+#sidebar-nav .shell-row > a { flex: 1 1 auto; min-width: 0; padding-right: 32px; }
 #sidebar-nav .shell-pin {
   position: absolute; right: 14px; top: 50%; transform: translateY(-50%);
   display: inline-flex; align-items: center; justify-content: center;
-  width: 22px; height: 22px; padding: 0;
+  width: 24px; height: 24px; padding: 0;
   background: none; border: 0; border-radius: 5px; cursor: pointer;
   color: var(--color-text-muted); opacity: 0;
   transition: opacity .12s ease;
@@ -300,6 +300,8 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
       '<span class="material-symbols-outlined" aria-hidden="true">keyboard_arrow_down</span>';
     const body = D.createElement('div');
     body.className = 'shell-grp-body';
+    body.id = 'shell-compression-items';
+    head.setAttribute('aria-controls', body.id);
 
     const activeInside = links.some((a) => a.classList.contains('active'));
     let open = LS.get(KEY.compression, '') === '1';
@@ -440,6 +442,70 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     nav.querySelectorAll('a[data-item-id] > .material-symbols-outlined').forEach((i) => i.setAttribute('aria-hidden', 'true'));
   }
 
+
+  // ── roving tabindex: one Tab stop for the whole sidebar ──────────────────
+  // Before this, every nav link, pin button and section toggle was its own
+  // Tab stop (82 in the sidebar alone). Now Tab lands once (on the active
+  // item), ArrowUp/ArrowDown/Home/End move within the nav, ArrowRight moves
+  // from a link to its pin button and ArrowLeft returns. Pin buttons are
+  // never Tab stops. This is the WAI-ARIA navigation pattern for a large
+  // link list; every destination stays reachable and in DOM order.
+  const ROVING_SEL = '.grp-toggle, .shell-grp-head, a[data-item-id], a[data-pin-item], a[target="_blank"]';
+  function rovingItems(nav) {
+    return Array.from(nav.querySelectorAll(ROVING_SEL))
+      .filter((el) => el.getClientRects().length > 0);
+  }
+  function applyRoving(nav) {
+    const items = rovingItems(nav);
+    if (!items.length) return;
+    const focused = items.indexOf(D.activeElement);
+    let active = items.findIndex((el) => el.classList.contains('active') && !el.dataset.pinItem);
+    if (active < 0) active = items.findIndex((el) => el.classList.contains('active'));
+    const stop = focused >= 0 ? focused : (active >= 0 ? active : 0);
+    items.forEach((el, i) => { el.tabIndex = i === stop ? 0 : -1; });
+    nav.querySelectorAll('.shell-pin').forEach((btn) => { btn.tabIndex = -1; });
+  }
+  function wireSidebarKeys() {
+    const nav = D.getElementById('sidebar-nav');
+    if (!nav || nav.dataset.rovingWired) return;
+    nav.dataset.rovingWired = '1';
+    nav.addEventListener('keydown', (e) => {
+      const t = e.target;
+      if (t.classList && t.classList.contains('shell-pin')) {
+        if (e.key === 'ArrowLeft' || e.key === 'Escape') {
+          const a = t.parentElement && t.parentElement.querySelector('a');
+          if (a) { e.preventDefault(); a.focus(); }
+        }
+        return;
+      }
+      const items = rovingItems(nav);
+      const i = items.indexOf(t);
+      if (i < 0) return;
+      let next = null;
+      if (e.key === 'ArrowDown') next = items[Math.min(items.length - 1, i + 1)];
+      else if (e.key === 'ArrowUp') next = items[Math.max(0, i - 1)];
+      else if (e.key === 'Home') next = items[0];
+      else if (e.key === 'End') next = items[items.length - 1];
+      else if (e.key === 'ArrowRight') {
+        const pin = t.parentElement && t.parentElement.querySelector('.shell-pin');
+        if (pin) { e.preventDefault(); pin.focus(); }
+        return;
+      } else if (e.key.length === 1 && /[a-z0-9]/i.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // typeahead: next item whose label starts with the typed character
+        const ch = e.key.toLowerCase();
+        for (let n = 1; n <= items.length; n++) {
+          const cand = items[(i + n) % items.length];
+          const nameEl = cand.querySelector('.txt > div, .shell-grp-title') || cand;
+          const name = (nameEl.textContent || '').trim().toLowerCase();
+          if (name.startsWith(ch)) { next = cand; break; }
+        }
+        if (!next) return;
+      } else return;
+      if (next && next !== t) { e.preventDefault(); next.focus(); }
+    });
+    nav.addEventListener('focusin', () => applyRoving(nav));
+  }
+
   function decorateSidebar() {
     const nav = D.getElementById('sidebar-nav');
     if (!nav) return;
@@ -451,6 +517,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     syncPinButtons(nav);
     syncPinnedActive(nav);
     sectionAria(nav);
+    applyRoving(nav);
   }
 
   // ── breadcrumbs → .ui-crumbs ─────────────────────────────────────────────
@@ -763,7 +830,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     qn.setAttribute('aria-keyshortcuts', 'Control+K Meta+K');
     qn.setAttribute('aria-haspopup', 'dialog');
     qn.setAttribute('aria-expanded', 'false');
-    qn.setAttribute('aria-label', 'Open command palette (Ctrl K)');
+    qn.setAttribute('aria-label', 'Quick navigation — open command palette (Ctrl K)');
     qn.title = 'Command palette — Ctrl K';
     let kbd = qn.querySelector('kbd');
     if (!kbd) { kbd = D.createElement('kbd'); qn.appendChild(kbd); }
@@ -885,6 +952,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     initSidebarState();
     ensurePalette();
     wireKeys();
+    wireSidebarKeys();
     observe();
     decorateSidebar();
     decoratePage();
