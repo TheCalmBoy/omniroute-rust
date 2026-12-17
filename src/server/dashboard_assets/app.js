@@ -700,27 +700,30 @@ const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 PAGES.limits = {
   title: 'Limits',
   body: () => `
+    <div class="lm-page">
     <div class="section-title">
       <h2 style="margin:0">Quota limits</h2>
-      <span class="muted small" id="lm-summary">—</span>
-      <div class="row-actions">
-        <button class="mini" id="lm-refresh"><span class="material-symbols-outlined" style="font-size:15px;vertical-align:-3px">refresh</span> Refresh</button>
-      </div>
+      <span class="muted small" id="lm-summary" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small" style="margin:2px 0 0">Provider defaults apply to every account that has no override of its own. A blank input means no limit on that window; <b>rolling</b> is a trailing window ending now, <b>fixed</b> snaps to a calendar bucket at the given UTC start. Monthly buckets anchor on a day of month (1–28).</p>
-    <div class="filter-card">
-      <div class="filter-row">
-        <div class="search-wrap"><span class="material-symbols-outlined">search</span>
-          <input type="search" id="lm-add" list="lm-add-ids" placeholder="Provider id to add a row for" autocomplete="off"></div>
-        <datalist id="lm-add-ids"></datalist>
-        <button class="mini" id="lm-add-btn"><span class="material-symbols-outlined" style="font-size:15px;vertical-align:-3px">add</span> Add provider</button>
-        <span class="muted small">Providers with accounts already have a row; this adds one for a provider you have not connected yet.</span>
-      </div>
+    <p class="muted small lm-intro">Provider defaults apply to every account that has no override of its own. A blank input means no limit on that window; <b>rolling</b> is a trailing window ending now, <b>fixed</b> snaps to a calendar bucket at the given UTC start. Monthly buckets anchor on a day of month (1–28).</p>
+    <div class="lm-toolbar" role="toolbar" aria-label="Quota limits actions">
+      <div class="search-wrap lm-add-wrap"><span class="material-symbols-outlined" aria-hidden="true">search</span>
+        <input type="search" id="lm-add" list="lm-add-ids" aria-label="Provider id to add a row for" placeholder="Provider id to add a row for" autocomplete="off"></div>
+      <datalist id="lm-add-ids"></datalist>
+      <button type="button" class="ui-btn primary" id="lm-add-btn"><span class="material-symbols-outlined" aria-hidden="true">add</span> Add provider</button>
+      <button type="button" class="ui-btn ghost" id="lm-refresh"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> Refresh</button>
     </div>
-    <div id="lm-providers"><div class="na-note">loading…</div></div>
-    <h2 style="margin-top:24px">Accounts</h2>
-    <p class="muted small" style="margin:2px 0 10px">Live counters from <code>/v1/quota/usage</code> and the verdict the tracker gives right now. A limit that is not configured has no counter, so it reports 0 rather than invented traffic.</p>
-    <div id="lm-accounts"><div class="na-note">loading…</div></div>`,
+    <p class="muted small lm-intro">Providers with accounts already have a row; adding one is for a provider you have not connected yet.</p>
+    <section aria-labelledby="lm-providers-h">
+      <h3 id="lm-providers-h" class="lm-h">Provider defaults</h3>
+      <div id="lm-providers"></div>
+    </section>
+    <section aria-labelledby="lm-accounts-h">
+      <h3 id="lm-accounts-h" class="lm-h">Accounts</h3>
+      <p class="muted small lm-intro">Live counters and the verdict the tracker gives right now. A limit that is not configured has no counter, so it reports 0 rather than invented traffic.</p>
+      <div id="lm-accounts"></div>
+    </section>
+    </div>`,
   after: async () => {
     let DOC = { provider_defaults: {}, windows: {}, accounts: {}, queue_wait_ms: 5000 };
     let USAGE = [];
@@ -728,7 +731,14 @@ PAGES.limits = {
     // saved blank is dropped by the server (nothing to enforce), so keeping it
     // here is what lets "blank input = no limit" stay visible after a save.
     const ADDED = [];
-    const OPEN = new Set();
+    // Shared primitives (ui/boot.js). Fallbacks keep the page working if a
+    // cached shell ever loads app.js without the newer boot.js.
+    const prim = window.uiPrimitives || {};
+    const say = (msg, ok) => (prim.toast ? prim.toast(msg, ok !== false) : toast(msg, ok !== false));
+    const loadingHTML = (label) => (prim.stateLoading ? prim.stateLoading(label) : '<div class="na-note">loading…</div>');
+    const emptyHTML = (icon, text) => (prim.stateEmpty ? prim.stateEmpty(icon, text) : '<div class="na-note">' + esc(text) + '</div>');
+    const errorHTML = (text) => (prim.stateError ? prim.stateError(text, 'data-act="retry"') : '<div class="na-note">' + esc(text) + '</div>');
+    const idPart = (v) => String(v == null ? '' : v).replace(/[^A-Za-z0-9_-]+/g, '-');
 
     const hhmm = (m) => {
       const n = Number.isFinite(Number(m)) ? ((Number(m) % 1440) + 1440) % 1440 : 540;
@@ -745,7 +755,7 @@ PAGES.limits = {
     // engine actually reads: minutes-of-day for s/m/h/d/w buckets, a day of
     // month for monthly ones (anchorMinute.clamp(1,28) in router/quota.rs), and
     // a weekday picker for the weekly pair only.
-    const gridHTML = (set, windows) => LIMIT_FIELDS.map(([f, label, kind]) => {
+    const gridHTML = (set, windows, idPrefix) => LIMIT_FIELDS.map(([f, label, kind]) => {
       const win = windows && windows[f] ? windows[f] : null;
       // `typeof` guard: a rolling window is the string "rolling", and
       // `"rolling".fixed` is String.prototype.fixed — a truthy function that
@@ -754,22 +764,24 @@ PAGES.limits = {
       const mode = fixed ? 'fixed' : 'rolling';
       const value = set && set[f] != null ? String(set[f]) : '';
       const anchor = fixed && fixed.anchorMinute != null ? Number(fixed.anchorMinute) : 540;
+      const numId = 'lm-' + idPart(idPrefix) + '-' + f;
       let anchorInput = '';
       if (kind === 'month') {
-        anchorInput = `<input type="number" class="lm-anchor lm-day" min="1" max="28" value="${Math.min(28, Math.max(1, anchor))}" title="day of month (UTC, 1-28)">`;
+        anchorInput = `<label class="lm-anchor-label">Day of month (UTC)<input type="number" class="lm-anchor lm-day" min="1" max="28" value="${Math.min(28, Math.max(1, anchor))}"></label>`;
       } else {
-        anchorInput = `<input type="time" class="lm-anchor lm-time" value="${hhmm(anchor)}" title="bucket start (UTC)">`;
+        anchorInput = `<label class="lm-anchor-label">Bucket start (UTC)<input type="time" class="lm-anchor lm-time" value="${hhmm(anchor)}"></label>`;
         if (kind === 'week') {
-          anchorInput += `<select class="lm-anchor lm-wd" title="weekday the bucket starts on">${WEEKDAYS.map((d, i) => `<option value="${i}"${fixed && Number(fixed.anchorWeekday) === i ? ' selected' : ''}>${d}</option>`).join('')}</select>`;
+          anchorInput += `<label class="lm-anchor-label">Weekday<select class="lm-anchor lm-wd">${WEEKDAYS.map((d, i) => `<option value="${i}"${fixed && Number(fixed.anchorWeekday) === i ? ' selected' : ''}>${d}</option>`).join('')}</select></label>`;
         }
       }
       return `
         <div class="lm-cell${fixed ? ' is-fixed' : ''}" data-f="${esc(f)}" data-kind="${esc(kind)}" data-label="${esc(label)}">
           <div class="lm-cell-head">
-            <span class="lm-k">${label}</span>
-            <button class="lm-mode" data-mode="${esc(mode)}" title="rolling = trailing window ending now; fixed = calendar bucket">${mode}</button>
+            <label class="lm-k" for="${esc(numId)}">${label}</label>
+            <button type="button" class="lm-mode" data-mode="${esc(mode)}" aria-pressed="${fixed ? 'true' : 'false'}" aria-label="${esc(label)} window mode: ${esc(mode)}. Activate to switch to ${fixed ? 'rolling' : 'fixed'}." title="rolling = trailing window ending now; fixed = calendar bucket">${mode}</button>
           </div>
-          <input type="number" class="lm-num" min="0" step="1" inputmode="numeric" placeholder="∞" value="${esc(value)}">
+          <input type="number" id="${esc(numId)}" class="lm-num" min="0" step="1" inputmode="numeric" placeholder="∞" aria-describedby="${esc(numId)}-help" value="${esc(value)}">
+          <span class="sr-only" id="${esc(numId)}-help">Blank means no limit on this window.</span>
           <div class="lm-fixed${fixed ? '' : ' hidden'}">${anchorInput}</div>
         </div>`;
     }).join('');
@@ -806,6 +818,9 @@ PAGES.limits = {
       const on = btn.dataset.mode !== 'fixed';
       btn.dataset.mode = on ? 'fixed' : 'rolling';
       btn.textContent = btn.dataset.mode;
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      const cellLabel = btn.closest('.lm-cell').dataset.label;
+      btn.setAttribute('aria-label', cellLabel + ' window mode: ' + btn.dataset.mode + '. Activate to switch to ' + (on ? 'rolling' : 'fixed') + '.');
       const cell = btn.closest('.lm-cell');
       cell.classList.toggle('is-fixed', on);
       cell.querySelector('.lm-fixed').classList.toggle('hidden', !on);
@@ -835,7 +850,7 @@ PAGES.limits = {
       try {
         saved = await api('/v1/quota/limits', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(next) });
       } catch (err) {
-        toast(String((err && err.message) || err), false);
+        say(String((err && err.message) || err), false);
         return false;
       }
       DOC = obj(saved); DOC.provider_defaults = obj(DOC.provider_defaults); DOC.windows = obj(DOC.windows); DOC.accounts = obj(DOC.accounts);
@@ -863,7 +878,7 @@ PAGES.limits = {
       const text = v.startsWith('exhausted:') ? 'exhausted: ' + v.slice('exhausted:'.length) : v;
       const wait = Number(u.retry_after_ms || 0);
       const title = wait > 0 ? ` title="retry after ${(wait / 1000).toFixed(wait % 1000 ? 1 : 0)}s"` : '';
-      return `<span class="status-pill ${cls}"${title}><i></i>${esc(text)}</span>`;
+      return `<span class="status-pill ${cls}"${title}><i aria-hidden="true"></i>${esc(text)}</span>`;
     };
 
     const drawProviders = () => {
@@ -873,7 +888,7 @@ PAGES.limits = {
       const overrides = Object.values(obj(DOC.accounts)).filter((a) => !obj(a).inherits).length;
       $('lm-summary').textContent = `${configured} provider ${configured === 1 ? 'default' : 'defaults'} · ${overrides} account ${overrides === 1 ? 'override' : 'overrides'} · queue wait ${DOC.queue_wait_ms == null ? 5000 : DOC.queue_wait_ms} ms`;
       const note = configured === 0
-        ? `<div class="na-note" style="margin-bottom:12px"><b>No limits configured — every account is unlimited</b><div class="muted small" style="margin-top:4px">A provider row with blank inputs means the same thing: no budget. Nothing is charged against a window until a number is saved.</div></div>`
+        ? `<div class="na-note lm-note"><b>No limits configured — every account is unlimited</b><div class="muted small">A provider row with blank inputs means the same thing: no budget. Nothing is charged against a window until a number is saved.</div></div>`
         : '';
       box.innerHTML = note + (ids.length ? ids.map((p) => {
         const set = obj(DOC.provider_defaults)[p] || null;
@@ -882,20 +897,20 @@ PAGES.limits = {
         const perMin = rows.reduce((n, u) => n + ((u.requests && u.requests.m) || 0), 0);
         const tokMin = rows.reduce((n, u) => n + ((u.tokens && u.tokens.m) || 0), 0);
         return `
-        <div class="lm-row" data-provider="${esc(p)}">
+        <article class="lm-row" data-provider="${esc(p)}" aria-label="${esc(p)} provider default limits">
           <div class="lm-row-head">
-            <span class="material-symbols-outlined" style="color:${iconAccent(p)}">dns</span>
+            <span class="material-symbols-outlined" aria-hidden="true" style="color:${iconAccent(p)}">dns</span>
             <b>${esc(p)}</b>
             ${hasBudget(set) ? '<span class="tag">default</span>' : '<span class="muted small">unconfigured</span>'}
             <span class="muted small">${rows.length} ${rows.length === 1 ? 'account' : 'accounts'} · ${perMin} req/min · ${tokMin} tok/min</span>
             <div class="row-actions">
-              <button class="mini" data-act="reset-provider" title="zero this provider's recorded counters"><span class="material-symbols-outlined" style="font-size:14px;vertical-align:-2px">restart_alt</span> Reset counters</button>
-              <button class="save" data-act="save-provider">Save</button>
+              <button type="button" class="ui-btn ghost" data-act="reset-provider" aria-label="Reset counters for ${esc(p)}"><span class="material-symbols-outlined" aria-hidden="true">restart_alt</span> Reset counters</button>
+              <button type="button" class="ui-btn" data-act="save-provider" aria-label="Save ${esc(p)} provider default limits">Save</button>
             </div>
           </div>
-          <div class="lm-grid">${gridHTML(set, win)}</div>
-        </div>`;
-      }).join('') : `<div class="na-note">No provider accounts yet — add a provider above to give its accounts a budget, or connect one under Providers first.</div>`);
+          <div class="lm-grid">${gridHTML(set, win, 'provider-' + p)}</div>
+        </article>`;
+      }).join('') : emptyHTML('dns', 'No provider accounts yet — add a provider above to give its accounts a budget, or connect one under Providers first.'));
     };
 
     const drawAccounts = () => {
@@ -906,54 +921,120 @@ PAGES.limits = {
         return pa === pb ? a.localeCompare(b) : pa.localeCompare(pb);
       });
       if (!conns.length) {
-        box.innerHTML = '<div class="na-note">No provider accounts yet — the provider defaults above apply as soon as one is connected.</div>';
+        box.innerHTML = emptyHTML('account_circle', 'No provider accounts yet — the provider defaults above apply as soon as one is connected.');
         return;
       }
-      box.innerHTML = `<table class="lm-table"><thead><tr>
-        <th>Provider</th><th>Account</th><th>Limits</th><th>Req/min</th><th>Tok/min</th><th>Req/month</th><th>Verdict</th><th></th>
+      box.innerHTML = `<div class="ui-table-wrap" tabindex="0" role="region" aria-label="Account limits table, scrollable">
+      <table class="lm-table ui-tbl"><caption class="sr-only">Per-account quota limits, live counters and verdicts</caption><thead><tr>
+        <th scope="col">Provider</th><th scope="col">Account</th><th scope="col">Limits</th><th scope="col" class="num">Req/min</th><th scope="col" class="num">Tok/min</th><th scope="col" class="num">Req/month</th><th scope="col">Verdict</th><th scope="col"><span class="sr-only">Actions</span></th>
       </tr></thead><tbody>${conns.map((conn) => {
         const a = obj(obj(DOC.accounts)[conn]);
         const u = usageOf(conn);
         const own = !a.inherits;
-        const open = OPEN.has(conn);
-        const dflt = obj(DOC.provider_defaults)[a.provider] || null;
+        const name = a.name || conn;
         return `
         <tr class="lm-acc-row" data-conn="${esc(conn)}">
           <td>${a.provider ? esc(a.provider) : '<span class="muted small">unknown</span>'}</td>
-          <td><b>${esc(a.name || conn)}</b><div class="muted small">${esc(conn)}</div></td>
+          <th scope="row"><b>${esc(name)}</b><div class="muted small">${esc(conn)}</div></th>
           <td>${own ? '<span class="tag warn">override</span>' : '<span class="tag">inherits</span>'}</td>
-          <td>${u ? (u.requests && u.requests.m) || 0 : '—'}</td>
-          <td>${u ? (u.tokens && u.tokens.m) || 0 : '—'}</td>
-          <td>${u ? (u.requests && u.requests.month) || 0 : '—'}</td>
+          <td class="num">${u ? (u.requests && u.requests.m) || 0 : '—'}</td>
+          <td class="num">${u ? (u.tokens && u.tokens.m) || 0 : '—'}</td>
+          <td class="num">${u ? (u.requests && u.requests.month) || 0 : '—'}</td>
           <td>${verdictChip(u)}</td>
-          <td class="row-actions" style="white-space:nowrap">
-            <button class="mini" data-act="edit">${open ? 'Close' : 'Edit'}</button>
-            <button class="mini" data-act="reset" title="zero this account's recorded counters">Reset</button>
+          <td class="row-actions lm-acc-actions">
+            <button type="button" class="ui-btn ghost" data-act="edit" aria-label="Edit limits for ${esc(name)}">Edit</button>
+            <button type="button" class="ui-btn ghost" data-act="reset" aria-label="Reset counters for ${esc(name)}">Reset</button>
           </td>
-        </tr>
-        <tr class="lm-edit-row${open ? '' : ' hidden'}" data-conn="${esc(conn)}"><td colspan="8">
-          <div class="lm-edit">
-            <div class="lm-edit-head">
-              <div>${own
-                ? `<b>Own limits</b> <span class="muted small">an override replaces ${esc(a.provider || 'the provider')}'s default wholesale — a field left blank here means this account is unlimited on that window, not inherited</span>`
-                : `<b>Inheriting</b> <span class="muted small">no override — this account follows ${esc(a.provider || 'the provider')}'s default; fill anything in and Save to create one</span>`}</div>
-              <div class="row-actions">
-                <button class="mini" data-act="copy"${hasBudget(dflt) ? '' : ' disabled title="the provider has no default to copy"'}>Copy from provider default</button>
-                <button class="mini" data-act="clear"${own ? '' : ' disabled title="this account already inherits"'}>Inherit provider default</button>
-                <button class="save" data-act="save-account">Save</button>
-              </div>
-            </div>
-            <div class="lm-grid">${gridHTML(a.limits, a.windows)}</div>
+        </tr>`;
+      }).join('')}</tbody></table></div>`;
+    };
+
+    // Confirm through the shared modal primitive; falls back to confirm()
+    // only if a cached shell predates uiPrimitives.
+    const confirmAction = (title, text, actionLabel) => new Promise((resolve) => {
+      if (!prim.openModal) { resolve(window.confirm(text)); return; }
+      let settled = false;
+      const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+      const dlg = prim.openModal({
+        title,
+        body: `<p class="lm-confirm-text">${esc(text)}</p>`,
+        foot: `<button type="button" class="ui-btn ghost" data-confirm="cancel">Cancel</button>
+               <button type="button" class="ui-btn danger" data-confirm="ok">${esc(actionLabel)}</button>`,
+        initialFocus: '[data-confirm="cancel"]',
+        onClose: () => done(false),
+        mount: (root) => {
+          root.querySelector('[data-confirm="cancel"]').addEventListener('click', () => prim.closeDialog());
+          root.querySelector('[data-confirm="ok"]').addEventListener('click', () => { done(true); prim.closeDialog(); });
+        },
+      });
+      return dlg;
+    });
+
+    // Account override editor in the shared drawer primitive, replacing the
+    // legacy inline edit row (which expanded an 8-column table cell and was
+    // unusable at 390px).
+    const openAccountDrawer = (conn) => {
+      const a = obj(obj(DOC.accounts)[conn]);
+      if (!a || !prim.openDrawer) return;
+      const own = !a.inherits;
+      const dflt = obj(DOC.provider_defaults)[a.provider] || null;
+      const name = a.name || conn;
+      prim.openDrawer({
+        title: 'Limits — ' + name,
+        body: `
+          <p class="muted small lm-intro">${own
+            ? `<b>Own limits.</b> An override replaces ${esc(a.provider || 'the provider')}'s default wholesale — a field left blank here means this account is unlimited on that window, not inherited.`
+            : `<b>Inheriting.</b> No override — this account follows ${esc(a.provider || 'the provider')}'s default; fill anything in and Save to create one.`}</p>
+          <div class="lm-drawer-actions">
+            <button type="button" class="ui-btn ghost" data-act="copy"${hasBudget(dflt) ? '' : ' disabled title="the provider has no default to copy"'}>Copy from provider default</button>
+            <button type="button" class="ui-btn ghost" data-act="clear"${own ? '' : ' disabled title="this account already inherits"'}>Inherit provider default</button>
           </div>
-        </td></tr>`;
-      }).join('')}</tbody></table>`;
+          <div class="lm-grid lm-grid-drawer">${gridHTML(a.limits, a.windows, 'account-' + conn)}</div>`,
+        foot: `<button type="button" class="ui-btn ghost" data-act="cancel">Cancel</button>
+               <button type="button" class="ui-btn primary" data-act="save-account">Save</button>`,
+        initialFocus: '.lm-grid .lm-num',
+        mount: (root) => {
+          root.addEventListener('click', async (e) => {
+            const modeBtn = e.target.closest('.lm-mode');
+            if (modeBtn) { toggleMode(modeBtn); return; }
+            const btn = e.target.closest('[data-act]');
+            if (!btn || btn.disabled) return;
+            if (btn.dataset.act === 'cancel') { prim.closeDialog(); return; }
+            if (btn.dataset.act === 'copy') {
+              if (!dflt) return;
+              root.querySelector('.lm-grid').innerHTML = gridHTML(dflt, obj(DOC.windows)[a.provider] || null, 'account-' + conn);
+              say('copied — Save to make it this account\'s override');
+              return;
+            }
+            if (btn.dataset.act === 'clear') {
+              if (!(await confirmAction('Inherit provider default?', 'Remove this account\'s override and go back to the provider default?', 'Inherit default'))) return;
+              const ok = await putDoc((next) => { delete next.accounts[conn]; });
+              if (ok) { prim.closeDialog(); say('override removed — back to the provider default'); }
+              return;
+            }
+            if (btn.dataset.act === 'save-account') {
+              const { set, windows, bad } = collect(root);
+              if (bad.length) { say('not a whole number: ' + bad.join(', '), false); return; }
+              btn.disabled = true;
+              const ok = await putDoc((next) => {
+                next.accounts[conn] = { provider: a.provider || '', limits: set, windows: Object.keys(windows).length ? windows : null };
+              });
+              btn.disabled = false;
+              if (ok) { prim.closeDialog(); say(`saved ${name}`); }
+            }
+          });
+        },
+      });
     };
 
     const refresh = async () => {
+      $('lm-providers').innerHTML = loadingHTML('Loading provider defaults');
+      $('lm-accounts').innerHTML = loadingHTML('Loading accounts');
       const lim = await api('/v1/quota/limits').catch(() => null);
       if (!lim) {
-        $('lm-providers').innerHTML = '<div class="na-note">quota limits unavailable — check the dashboard session</div>';
+        $('lm-providers').innerHTML = errorHTML('Quota limits unavailable — check the dashboard session.');
         $('lm-accounts').innerHTML = '';
+        $('lm-summary').textContent = 'unavailable';
         return;
       }
       DOC = obj(lim); DOC.provider_defaults = obj(DOC.provider_defaults); DOC.windows = obj(DOC.windows); DOC.accounts = obj(DOC.accounts);
@@ -973,81 +1054,60 @@ PAGES.limits = {
       const provider = row.dataset.provider;
       const act = btn.dataset.act;
       if (act === 'reset-provider') {
+        if (!(await confirmAction('Reset counters?', `Zero the recorded quota counters for ${provider}? Limits themselves are unchanged.`, 'Reset counters'))) return;
         btn.disabled = true;
         try {
           const r = await api('/v1/quota/reset', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ provider }) });
-          toast(`reset ${r.reset == null ? 0 : r.reset} counter${r.reset === 1 ? '' : 's'} for ${provider}`);
+          say(`reset ${r.reset == null ? 0 : r.reset} counter${r.reset === 1 ? '' : 's'} for ${provider}`);
           await reloadUsage();
           drawProviders();
           drawAccounts();
-        } catch (err) { toast(String((err && err.message) || err), false); }
+        } catch (err) { say(String((err && err.message) || err), false); }
         finally { btn.disabled = false; }
         return;
       }
       if (act === 'save-provider') {
         const { set, windows, bad } = collect(row);
-        if (bad.length) { toast('not a whole number: ' + bad.join(', '), false); return; }
+        if (bad.length) { say('not a whole number: ' + bad.join(', '), false); return; }
         const ok = await putDoc((next) => {
           if (Object.keys(set).length) next.provider_defaults[provider] = set;
           else delete next.provider_defaults[provider];
           if (Object.keys(windows).length) next.windows[provider] = windows;
           else delete next.windows[provider];
         });
-        if (ok) toast(`saved ${provider}${Object.keys(set).length ? '' : ' — no limits, unlimited'}`);
+        if (ok) say(`saved ${provider}${Object.keys(set).length ? '' : ' — no limits, unlimited'}`);
       }
     });
 
     // ── account rows ──
     $('lm-accounts').addEventListener('click', async (e) => {
-      const modeBtn = e.target.closest('.lm-mode');
-      if (modeBtn) { toggleMode(modeBtn); return; }
       const btn = e.target.closest('[data-act]');
       if (!btn || btn.disabled) return;
+      if (btn.dataset.act === 'retry') { refresh(); return; }
       const row = btn.closest('tr');
-      const editRow = row && row.nextElementSibling;
       const conn = row && row.dataset.conn;
-      if (!conn || !editRow) return;
+      if (!conn) return;
       const a = obj(DOC.accounts)[conn];
       if (!a) return;
-      if (btn.dataset.act === 'edit') {
-        const open = !OPEN.has(conn);
-        if (open) OPEN.add(conn); else OPEN.delete(conn);
-        editRow.classList.toggle('hidden', !open);
-        btn.textContent = open ? 'Close' : 'Edit';
-        return;
-      }
-      if (btn.dataset.act === 'copy') {
-        const dflt = obj(DOC.provider_defaults)[a.provider];
-        if (!dflt) return;
-        editRow.querySelector('.lm-grid').innerHTML = gridHTML(dflt, obj(DOC.windows)[a.provider] || null);
-        toast('copied — Save to make it this account\'s override');
-        return;
-      }
-      if (btn.dataset.act === 'clear') {
-        const ok = await putDoc((next) => { delete next.accounts[conn]; });
-        if (ok) toast('override removed — back to the provider default');
-        return;
-      }
+      if (btn.dataset.act === 'edit') { openAccountDrawer(conn); return; }
       if (btn.dataset.act === 'reset') {
+        const name = a.name || conn;
+        if (!(await confirmAction('Reset counters?', `Zero the recorded quota counters for ${name}? Limits themselves are unchanged.`, 'Reset counters'))) return;
         btn.disabled = true;
         try {
           const r = await api('/v1/quota/reset', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ connection_id: conn }) });
-          toast(`reset ${r.reset == null ? 0 : r.reset} counter${r.reset === 1 ? '' : 's'}`);
+          say(`reset ${r.reset == null ? 0 : r.reset} counter${r.reset === 1 ? '' : 's'}`);
           await reloadUsage();
           drawProviders();
           drawAccounts();
-        } catch (err) { toast(String((err && err.message) || err), false); }
+        } catch (err) { say(String((err && err.message) || err), false); }
         finally { btn.disabled = false; }
-        return;
       }
-      if (btn.dataset.act === 'save-account') {
-        const { set, windows, bad } = collect(editRow);
-        if (bad.length) { toast('not a whole number: ' + bad.join(', '), false); return; }
-        const ok = await putDoc((next) => {
-          next.accounts[conn] = { provider: a.provider || '', limits: set, windows: Object.keys(windows).length ? windows : null };
-        });
-        if (ok) toast(`saved ${a.name || conn}`);
-      }
+    });
+    // Retry button in the providers error state.
+    $('lm-providers').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act="retry"]');
+      if (btn) refresh();
     });
 
     // ── chrome ──
@@ -1058,6 +1118,9 @@ PAGES.limits = {
       if (!ADDED.includes(id)) ADDED.push(id);
       $('lm-add').value = '';
       drawProviders();
+      say('added a blank row for ' + id);
+      const row = document.querySelector('.lm-row[data-provider="' + CSS.escape(id) + '"] .lm-num');
+      if (row) row.focus();
     };
     $('lm-add-btn').addEventListener('click', addProvider);
     $('lm-add').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addProvider(); } });
