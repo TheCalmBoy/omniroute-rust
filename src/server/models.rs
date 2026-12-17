@@ -457,7 +457,7 @@ pub async fn model_catalog_refresh(State(state): State<Arc<AppState>>, headers: 
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let client = reqwest::Client::new();
+    let client = crate::model_catalog::client_for(&state.config.model_catalog_url);
     match crate::model_catalog::refresh(&client, &state.config.model_catalog_url, &state.config.data_dir).await {
         Ok((rows, fetched_at)) => (
             axum::http::StatusCode::OK,

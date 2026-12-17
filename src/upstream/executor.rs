@@ -682,9 +682,39 @@ async fn connect_tunnel_send(
         .map_err(|_| UpstreamError::Transport("proxy CONNECT timed out".into()))?
 }
 
+/// Redirect policy for credentialed upstream dispatch. Requests carry API
+/// keys in provider-specific headers (`x-api-key`, `x-goog-api-key`, …) that
+/// reqwest does not strip on cross-host redirects the way it strips
+/// `Authorization`, so a redirect may only stay on the exact origin it
+/// started from — same scheme, host, and port, at most five hops. A
+/// cross-origin or downgrading redirect is refused rather than followed
+/// with the credential attached.
+pub(crate) fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > 5 {
+            return attempt.error("too many upstream redirects");
+        }
+        let Some(first) = attempt.previous().first() else {
+            return attempt.follow();
+        };
+        let url = attempt.url();
+        let same_origin = url.scheme() == first.scheme()
+            && url.host_str() == first.host_str()
+            && url.port_or_known_default() == first.port_or_known_default()
+            && url.username().is_empty()
+            && url.password().is_none();
+        if same_origin {
+            attempt.follow()
+        } else {
+            attempt.error("upstream redirect to a different origin refused")
+        }
+    })
+}
+
 impl UpstreamClient {
     pub fn new(config: &Config) -> Self {
         let http = Client::builder()
+            .redirect(same_origin_redirect_policy())
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
             .timeout(Duration::from_millis(config.request_timeout_ms))
             .build()
@@ -1081,6 +1111,62 @@ mod egress_dispatch_tests {
         }
         let _ = &mut c;
         c
+    }
+
+    /// Credentialed dispatch follows a same-origin redirect but refuses a
+    /// cross-origin one, so provider auth headers never ride to a second
+    /// host.
+    #[tokio::test]
+    async fn redirects_stay_on_the_starting_origin() {
+        use std::io::{Read, Write};
+        fn spawn(handler: impl Fn(&str, u16) -> String + Send + 'static) -> u16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().take(4) {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut buffer = [0u8; 4096];
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    let _ = stream.write_all(handler(&request, port).as_bytes());
+                }
+            });
+            port
+        }
+        let other = spawn(|_, _| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+        });
+        let origin = spawn(move |request, port| {
+            if request.contains("/same") {
+                format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{port}/landed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else if request.contains("/cross") {
+                format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{other}/landed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+            }
+        });
+        let client = UpstreamClient::new(&test_config());
+        let landed = client
+            .execute(
+                &format!("http://127.0.0.1:{origin}/same"),
+                Method::GET,
+                vec![("x-api-key".into(), "test-key".into())],
+                None,
+                5_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(landed.status, 200, "same-origin redirect is followed");
+        let refused = client
+            .execute(
+                &format!("http://127.0.0.1:{origin}/cross"),
+                Method::GET,
+                vec![("x-api-key".into(), "test-key".into())],
+                None,
+                5_000,
+            )
+            .await;
+        assert!(refused.is_err(), "cross-origin redirect must be refused");
     }
 
     /// A direct exit dispatches from the ordinary client, unchanged.

@@ -212,8 +212,33 @@ pub async fn probe(
         .map(str::to_string)
         .unwrap_or_else(|| candidate.models.first().cloned().unwrap_or_else(|| "default".into()));
 
+    // The endpoint is catalog-supplied data, not operator configuration: a
+    // poisoned catalog row must not turn this probe into an internal port
+    // scan or harvest the operator's key at an arbitrary host. Public hosts
+    // only, https whenever a key is sent, and no redirects — the verdict
+    // must be the endpoint's own answer, and a redirect must never carry
+    // the bearer key to a second host.
+    if let Err(e) = crate::server::providers_admin::validate_base_url(
+        &endpoint,
+        crate::server::providers_admin::SsrfPolicy::PublicOnly,
+    ) {
+        return crate::errors::ApiError::new(
+            400,
+            format!("candidate `{id}` endpoint rejected: {e}"),
+        )
+        .into();
+    }
+    if key.is_some() && !endpoint.trim_start().to_ascii_lowercase().starts_with("https://") {
+        return crate::errors::ApiError::new(
+            400,
+            "refusing to send an api_key to a non-https candidate endpoint",
+        )
+        .into();
+    }
+
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(c) => c,

@@ -460,6 +460,28 @@ pub fn validate_base_url(url: &str, policy: SsrfPolicy) -> Result<String, String
     Ok(trimmed.to_string())
 }
 
+/// Redirect policy for credential-free catalog fetches: at most three hops,
+/// http/https only, and every hop must stay on a publicly routable host, so
+/// a compromised or MITM'd catalog cannot bounce the gateway at an internal
+/// service. (reqwest already strips sensitive headers cross-host; these
+/// fetches carry no credentials at all.)
+pub fn public_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > 3 {
+            return attempt.error("too many catalog redirects");
+        }
+        let url = attempt.url();
+        let scheme_ok = matches!(url.scheme(), "http" | "https");
+        let host_ok = url.host_str().is_some_and(classify_host);
+        let userinfo_free = url.username().is_empty() && url.password().is_none();
+        if scheme_ok && host_ok && userinfo_free {
+            attempt.follow()
+        } else {
+            attempt.error("catalog redirect to a non-public target refused")
+        }
+    })
+}
+
 /// Validate the per-account egress URL. Delegates to
 /// `crate::upstream::egress::validate_proxy_url`, which owns the proxy rules
 /// (scheme + explicit port); this wrapper adds the control-char guard and keeps

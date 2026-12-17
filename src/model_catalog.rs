@@ -529,11 +529,33 @@ pub async fn refresh(
     Ok((rows, fetched_at))
 }
 
+/// Client for a catalog URL: public URLs get the public-only redirect
+/// policy; an explicitly configured local mirror keeps default redirects,
+/// since the operator chose that target deliberately.
+pub fn client_for(url: &str) -> reqwest::Client {
+    let public = crate::server::providers_admin::validate_base_url(
+        url,
+        crate::server::providers_admin::SsrfPolicy::PublicOnly,
+    )
+    .is_ok();
+    if public {
+        reqwest::Client::builder()
+            .redirect(crate::server::providers_admin::public_redirect_policy())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    } else {
+        reqwest::Client::new()
+    }
+}
+
 /// Background refresher: refreshes when the cached snapshot is stale, then
 /// re-checks hourly. Failures are logged and retried on the next tick; the
 /// previous index stays in place.
 pub fn spawn_background(data_dir: std::path::PathBuf, ttl_hours: u64, url: String) {
-    let client = reqwest::Client::new();
+    // A public catalog URL gets the public-only redirect policy; an
+    // explicitly configured local mirror keeps default redirects, since the
+    // operator chose that target deliberately.
+    let client = client_for(&url);
     tokio::spawn(async move {
         let mut first = true;
         loop {

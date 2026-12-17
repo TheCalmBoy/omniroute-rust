@@ -511,6 +511,7 @@ pub fn gate_has_known_reset(now: u128) -> bool {
 pub fn spawn_background(state: Arc<crate::state::AppState>, ttl_seconds: u64) {
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
+            .redirect(crate::upstream::executor::same_origin_redirect_policy())
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
         {

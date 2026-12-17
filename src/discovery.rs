@@ -1038,6 +1038,7 @@ pub fn load(data_dir: &std::path::Path) -> Vec<Candidate> {
 pub async fn refresh(data_dir: &std::path::Path) -> Result<Vec<Candidate>, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(crate::server::providers_admin::public_redirect_policy())
         .build()
         .map_err(|e| e.to_string())?;
     let primary_response = client

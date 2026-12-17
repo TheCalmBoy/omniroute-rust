@@ -1060,6 +1060,7 @@ fn build_tunnel_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
     }
     let proxy = ProxyUrl::parse(&entry.url)?;
     let mut builder = Client::builder()
+        .redirect(crate::upstream::executor::same_origin_redirect_policy())
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .timeout(Duration::from_millis(request_timeout_ms));
     builder = match proxy.scheme {
@@ -1090,6 +1091,7 @@ fn build_worker_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
         return Err("cf worker origin has no host".to_string());
     }
     Client::builder()
+        .redirect(crate::upstream::executor::same_origin_redirect_policy())
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .timeout(Duration::from_millis(request_timeout_ms))
         .build()
