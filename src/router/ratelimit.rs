@@ -555,12 +555,31 @@ struct Cooldown {
 struct UsageEvent {
     at_ms: u64,
     tokens: u64,
+    /// Requests this entry represents: 1 live, more after a restart
+    /// restores an aggregated bucket.
+    count: u64,
+}
+
+/// Persisted usage bucket: events aggregated at a resolution that coarsens
+/// with age (1s under 2m, 1m under 2h, 1h beyond), so a month of history
+/// per key is ~800 buckets worst case, not one row per request. `at_ms`
+/// is the bucket's last instant, so restored usage lingers at most one
+/// resolution step past its window — conservative for pacing, never early.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct UsageBucket {
+    at_ms: u64,
+    count: u64,
+    tokens: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Persisted {
     estimates: HashMap<String, ModelEstimate>,
     cooldowns: HashMap<String, Cooldown>,
+    /// Per key+model aggregated usage, so pacing/estimation are not blind
+    /// for the first window after a restart. Absent in older files.
+    #[serde(default)]
+    usage: HashMap<String, Vec<UsageBucket>>,
 }
 
 #[derive(Default)]
@@ -597,13 +616,83 @@ fn cooldown_key(provider: &str, model: &str, account: &str) -> String {
     format!("{provider}\u{1f}{model}\u{1f}{account}")
 }
 
+/// Aggregate live events into persisted buckets (see [`UsageBucket`]).
+fn aggregate_usage(events: &VecDeque<UsageEvent>, now_ms: u64) -> Vec<UsageBucket> {
+    let mut out: Vec<UsageBucket> = Vec::new();
+    for event in events {
+        let age = now_ms.saturating_sub(event.at_ms);
+        if age > USAGE_RETENTION_MS {
+            continue;
+        }
+        let resolution = if age < 120_000 {
+            1_000
+        } else if age < 7_200_000 {
+            60_000
+        } else {
+            3_600_000
+        };
+        let bucket_at = (event.at_ms / resolution + 1) * resolution - 1;
+        match out.last_mut() {
+            Some(last) if last.at_ms == bucket_at => {
+                last.count = last.count.saturating_add(event.count);
+                last.tokens = last.tokens.saturating_add(event.tokens);
+            }
+            _ => out.push(UsageBucket {
+                at_ms: bucket_at.min(now_ms.max(event.at_ms)),
+                count: event.count,
+                tokens: event.tokens,
+            }),
+        }
+    }
+    out
+}
+
+/// Restore persisted usage buckets as aggregated events. Expired buckets
+/// are dropped; future-dated ones (clock skew / moved clock) are clamped
+/// when within a minute, discarded beyond that, so a bad clock cannot
+/// pin a key as saturated for a month.
+fn restore_usage(inner: &mut Inner, usage: HashMap<String, Vec<UsageBucket>>, now_ms: u64) {
+    for (key, buckets) in usage.into_iter().take(MAX_USAGE_KEYS) {
+        let mut parts = key.split('\u{1f}');
+        let (Some(p), Some(m), Some(a)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let key = (p.to_string(), m.to_string(), a.to_string());
+        let mut events: VecDeque<UsageEvent> = buckets
+            .into_iter()
+            .filter_map(|bucket| {
+                if bucket.count == 0 || bucket.at_ms <= now_ms.saturating_sub(USAGE_RETENTION_MS) {
+                    return None;
+                }
+                let at_ms = if bucket.at_ms > now_ms {
+                    if bucket.at_ms - now_ms > 60_000 {
+                        return None;
+                    }
+                    now_ms
+                } else {
+                    bucket.at_ms
+                };
+                Some(UsageEvent { at_ms, tokens: bucket.tokens, count: bucket.count })
+            })
+            .collect();
+        events.make_contiguous().sort_by_key(|e| e.at_ms);
+        if let Some(last) = events.back() {
+            inner.last_used_ms.insert(key.clone(), last.at_ms);
+        }
+        if !events.is_empty() {
+            inner.usage.insert(key, events);
+        }
+    }
+}
+
 impl SmartRateLimiter {
     pub fn new(data_dir: Option<&Path>) -> Self {
         let path = data_dir.map(|dir| dir.join(FILE_NAME));
         let mut inner = Inner::default();
         if let Some(path) = &path {
             if let Ok(text) = std::fs::read_to_string(path) {
-                if let Ok(persisted) = serde_json::from_str::<Persisted>(&text) {
+                match serde_json::from_str::<Persisted>(&text) {
+                    Ok(persisted) => {
                     for (key, estimate) in persisted.estimates {
                         if let Some((provider, model)) = key.split_once('\u{1f}') {
                             inner
@@ -622,6 +711,22 @@ impl SmartRateLimiter {
                             );
                         }
                     }
+                    restore_usage(&mut inner, persisted.usage, crate::router::quota::now_ms());
+                    }
+                    Err(error) => {
+                        // Fail open (fresh estimates beat a gateway that
+                        // will not start) but keep the evidence.
+                        let quarantine = path.with_extension(format!(
+                            "json.corrupt-{}",
+                            crate::router::quota::now_ms()
+                        ));
+                        let _ = std::fs::rename(path, &quarantine);
+                        tracing::warn!(
+                            %error,
+                            quarantined = %quarantine.display(),
+                            "learned rate-limit state corrupt; quarantined, starting fresh"
+                        );
+                    }
                 }
             }
         }
@@ -632,9 +737,9 @@ impl SmartRateLimiter {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Persist estimates+cooldowns atomically (tmp + rename), throttled.
-    /// Usage events are deliberately not persisted: they rebuild within
-    /// one window, and cooldowns/bounds are the state that must survive.
+    /// Persist estimates+cooldowns+aggregated usage atomically (tmp +
+    /// rename), throttled to one write per SAVE_THROTTLE_MS of activity —
+    /// never per request. Usage buckets make pacing restart-safe.
     fn maybe_save(&self, inner: &mut Inner, now_ms: u64, force: bool) {
         if !inner.dirty {
             return;
@@ -657,6 +762,14 @@ impl SmartRateLimiter {
                 .iter()
                 .map(|((p, m, a), c)| (cooldown_key(p, m, a), c.clone()))
                 .collect(),
+            usage: inner
+                .usage
+                .iter()
+                .filter_map(|((p, m, a), events)| {
+                    let buckets = aggregate_usage(events, now_ms);
+                    (!buckets.is_empty()).then(|| (cooldown_key(p, m, a), buckets))
+                })
+                .collect(),
         };
         let Ok(text) = serde_json::to_string(&persisted) else { return };
         let tmp = path.with_extension("json.tmp");
@@ -664,6 +777,13 @@ impl SmartRateLimiter {
             inner.dirty = false;
             inner.last_save_ms = now_ms;
         }
+    }
+
+    /// Force-persist now (shutdown / operator action), bypassing throttle.
+    pub fn flush(&self, now_ms: u64) {
+        let mut inner = self.lock();
+        inner.dirty = true;
+        self.maybe_save(&mut inner, now_ms, true);
     }
 
     /// Window usage snapshot for one key+model across every dimension.
@@ -681,7 +801,7 @@ impl SmartRateLimiter {
             for dim in Dimension::all() {
                 if age < dim.window_ms() {
                     *out.get_mut(&dim).unwrap() +=
-                        if dim.is_tokens() { event.tokens } else { 1 };
+                        if dim.is_tokens() { event.tokens } else { event.count };
                 }
             }
         }
@@ -764,7 +884,7 @@ impl SmartRateLimiter {
             .usage
             .entry(key.clone())
             .or_default()
-            .push_back(UsageEvent { at_ms: now_ms, tokens });
+            .push_back(UsageEvent { at_ms: now_ms, tokens, count: 1 });
         Self::prune_usage(&mut inner, &key, now_ms);
         inner.last_used_ms.insert(key.clone(), now_ms);
         let usage = Self::snapshot(&inner, &key, now_ms);
@@ -1483,5 +1603,45 @@ mod tests {
         assert!(rpm.lower <= RPM, "rpm lower must not exceed truth: {rpm:?}");
         let tpm = tpm.expect("tpm interval learned");
         assert!(tpm.lower <= TPM && tpm.upper.is_some_and(|u| u >= TPM), "tpm interval must contain truth: {tpm:?}");
+    }
+    #[test]
+    fn usage_survives_restart_and_pacing_stays_armed() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::router::quota::now_ms();
+        {
+            let limiter = SmartRateLimiter::new(Some(dir.path()));
+            for i in 0..60 {
+                limiter.record_success("p", "m", "a", 10, None, now + i);
+            }
+            limiter.record_rate_limited("p", "m", "a", 10, &signal(Some(Dimension::Rpm)), now + 100);
+            // Clear cooldown via reset of another account scope is not
+            // possible; instead age past it by using a second key whose
+            // usage we then check after restart.
+            for i in 0..57 {
+                limiter.record_success("p", "m", "b", 10, None, now + i);
+            }
+            limiter.flush(now + 200);
+        }
+        let limiter = SmartRateLimiter::new(Some(dir.path()));
+        // Key b's 57 requests this minute survived: pacing (95% of the
+        // proven 60) still blocks, instead of a blind first window.
+        assert!(limiter
+            .pacing_block_ms("p", "m", "b", 10, |_| None, now + 300)
+            .is_some());
+        assert!(limiter.last_used_ms("p", "m", "b") >= now);
+    }
+
+    #[test]
+    fn corrupt_learned_file_is_quarantined_and_fails_open() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE_NAME), "{nope").unwrap();
+        let limiter = SmartRateLimiter::new(Some(dir.path()));
+        assert_eq!(limiter.cooldown_remaining_ms("p", "m", "a", 1), 0);
+        assert!(!dir.path().join(FILE_NAME).exists());
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
+        assert!(quarantined);
     }
 }
