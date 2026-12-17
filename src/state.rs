@@ -354,6 +354,9 @@ pub struct AppState {
     /// file means no limits, which makes every account `Allowed` and leaves the
     /// dispatch path unchanged.
     pub quota: crate::router::quota::QuotaTracker,
+    /// Smart 429 handling: learned interval estimates, per-key+model
+    /// cooldowns (persisted), pacing/selection state.
+    pub ratelimit: crate::router::ratelimit::SmartRateLimiter,
 }
 
 impl AppState {
@@ -458,6 +461,8 @@ impl AppState {
         // installation without one keeps the tracker inert (every check returns
         // `Allowed`).
         let quota = crate::router::quota::QuotaTracker::load(&data_dir_for_stores);
+        let ratelimit =
+            crate::router::ratelimit::SmartRateLimiter::new(Some(&data_dir_for_stores));
         Self {
             config,
             registry,
@@ -488,6 +493,7 @@ impl AppState {
             proxy_pool: std::sync::RwLock::new(proxy_pool),
             egress_throttles: std::sync::RwLock::new(egress_throttles),
             quota,
+            ratelimit,
         }
     }
 
@@ -917,6 +923,12 @@ impl AppState {
     /// Rotation is process-wide (`account_cursor`), which matches how the
     /// combo `RR_COUNTER` behaves: even spreading across accounts for
     /// consecutive requests, without adding a lock per request.
+    /// Advance the shared account rotation cursor (selection tiebreak).
+    pub fn next_account_cursor(&self) -> u64 {
+        self.account_cursor
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn pick_account(&self, provider: &str) -> Option<AccountCredential> {
         self.pick_account_for_model(provider, None)
     }

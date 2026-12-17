@@ -118,6 +118,9 @@ fn reasoning_effort_from_body(body: &Value) -> Option<String> {
 struct PostTx {
     tokens_saved: i64,
     header: Option<String>,
+    /// Rate-limit signal from the successful upstream response headers
+    /// (limit pinning for the estimator), when present.
+    rate_limit: Option<crate::router::ratelimit::RateLimitSignal>,
 }
 
 /// Result of one candidate attempt.
@@ -1203,13 +1206,19 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         break AttemptOutcome::Dispatched(account, out);
                     };
                     let subscription = crate::oauth::is_subscription_provider(&cand.provider);
-                    let quota_retry = is_account_quota_refusal(cand, err)
-                        || (subscription && err.status == 429);
+                    // A 429 answers this key, not the model: with a pool of
+                    // keys the same candidate retries on a sibling instead
+                    // of walking the chain (smart 429 handling).
+                    let quota_retry = err.status == 429;
                     let auth_retry = subscription && matches!(err.status, 401 | 403);
                     if !quota_retry && !auth_retry {
                         break AttemptOutcome::Dispatched(account, out);
                     }
                     if quota_retry {
+                        record_rate_limited(
+                            &state, &cand.provider, &cand.model, &account, err,
+                            reserved_tokens.max(1),
+                        );
                         state.circuits.record_account_model_failure(
                             &cand.provider, &cand.model, &circuit_key,
                             FailureKind::RateLimit, entry.is_local,
@@ -1286,6 +1295,31 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             match result {
                 TryResult::Responded(resp, usage, post) => {
                     state.circuits.record_success(&circuit_key);
+                    // Smart 429 learning: observed window usage raises the
+                    // proven lower bounds pooled across keys. A live stream
+                    // reports usage at pump end; estimate it here so the
+                    // request still counts toward the windows.
+                    {
+                        let account_key = account
+                            .as_ref()
+                            .map(|a| a.quota_key(&cand.provider))
+                            .unwrap_or_else(|| cand.provider.clone());
+                        let tokens = usage
+                            .map(|u| u.prompt.saturating_add(u.completion))
+                            .unwrap_or_else(|| {
+                                (crate::compression::estimate_body_tokens(&req.body).max(0)
+                                    + request_output_tokens(&req.body))
+                                .max(0) as u64
+                            });
+                        state.ratelimit.record_success(
+                            &cand.provider,
+                            &cand.model,
+                            &account_key,
+                            tokens,
+                            post.rate_limit.as_ref(),
+                            crate::router::quota::now_ms(),
+                        );
+                    }
                     // A live SSE stream reports its usage only at the end, so the pump
                     // writes that entry itself (usage == None).
                     if let Some(u) = usage {
@@ -2114,20 +2148,6 @@ fn quota_refusal(result: &TryResult) -> Option<&ApiError> {
     }
 }
 
-/// Is this refusal a *credential*-level quota verdict rather than a verdict
-/// about the model?
-///
-/// A subscription tier bills each API key its own rolling/weekly/monthly
-/// windows, and the upstream answers the key that is spent — not the model.
-/// Treating that as a model verdict takes an id offline while sibling keys of
-/// the same provider still hold dozens of percent of their budget, which is
-/// exactly how a tier with four healthy accounts came to report "usage limit
-/// reached". Payment and auth answers stay candidate-level: those belong to the
-/// account too, but retrying them would only repeat the same refusal.
-fn is_account_quota_refusal(cand: &combo::Candidate, err: &ApiError) -> bool {
-    err.status == 429 && subscription_gated(&cand.provider, &cand.model)
-}
-
 /// Does the Go subscription-quota gate cover this model?
 ///
 /// The paid ids draw against the subscription; the tier also re-exports
@@ -2249,6 +2269,67 @@ fn quota_slice_after(waited_ms: u64, queue_wait_ms: u64) -> Option<u64> {
     Some((queue_wait_ms - waited_ms).min(QUOTA_QUEUE_SLICE_MS).max(1))
 }
 
+/// Operator-configured cap for one dimension, if any. Estimates never
+/// raise these; they only pace below them.
+fn user_limit_of(
+    set: &Option<crate::router::quota::LimitSet>,
+    dim: crate::router::ratelimit::Dimension,
+) -> Option<u64> {
+    use crate::router::ratelimit::Dimension::*;
+    let set = set.as_ref()?;
+    match dim {
+        Rps => set.rps,
+        Tps => set.tps,
+        Rpm => set.rpm,
+        Tpm => set.tpm,
+        Rph => set.rph,
+        Tph => set.tph,
+        Rpd => set.rpd,
+        Tpd => set.tpd,
+        Rpw => set.rpw,
+        Tpw => set.tpw,
+        RpMonth => set.rp_month,
+        TpMonth => set.tp_month,
+    }
+    .filter(|limit| *limit > 0)
+}
+
+fn resolved_limit_set(
+    state: &AppState,
+    provider: &str,
+    account_key: &str,
+) -> Option<crate::router::quota::LimitSet> {
+    state
+        .quota
+        .limits()
+        .resolve(provider, account_key)
+        .cloned()
+}
+
+/// Record a 429 into the smart rate limiter (cooldown + interval bound).
+fn record_rate_limited(
+    state: &AppState,
+    provider: &str,
+    model: &str,
+    account: &Option<crate::state::AccountCredential>,
+    err: &ApiError,
+    est_tokens: u64,
+) {
+    let account_key = account
+        .as_ref()
+        .map(|a| a.quota_key(provider))
+        .unwrap_or_else(|| provider.to_string());
+    let signal = err.rate_limit.clone().unwrap_or_default();
+    state.ratelimit.record_rate_limited(
+        provider,
+        model,
+        &account_key,
+        est_tokens,
+        &signal,
+        crate::router::quota::now_ms(),
+    );
+}
+
 /// Admit one account of `provider` for dispatch, honouring the quota tracker.
 ///
 /// Ordering rule: a free account with quota always wins over waiting. An
@@ -2277,6 +2358,7 @@ async fn admit_account(
     let tracker = &state.quota;
     let mut waited_ms = 0u64;
     let mut denial = QuotaDenial::default();
+    let model_name = model.unwrap_or("");
     // No managed accounts: the config/env credential is the whole pool. Its
     // key is the provider id, exactly what `circuit_key` gives an unmanaged
     // credential, so config/env and managed counters never mix.
@@ -2287,6 +2369,30 @@ async fn admit_account(
         }
         loop {
             let now = crate::router::quota::now_ms();
+            // Smart 429 gate: authoritative/adaptive cooldown or pacing.
+            let cooling = state
+                .ratelimit
+                .cooldown_remaining_ms(provider, model_name, &key, now);
+            if cooling > 0 {
+                denial.note_exhausted(cooling, "learned-rate-limit");
+                return Admit::Denied(denial);
+            }
+            let limits = resolved_limit_set(state, provider, &key);
+            if let Some(wait) = state.ratelimit.pacing_block_ms(
+                provider,
+                model_name,
+                &key,
+                reserved_tokens.max(1),
+                |dim| user_limit_of(&limits, dim),
+                now,
+            ) {
+                denial.note_exhausted(wait, "learned-rate-limit");
+                return Admit::Denied(denial);
+            }
+            if !state.ratelimit.try_claim_probe(provider, model_name, &key, now) {
+                denial.note_exhausted(1_000, "learned-rate-limit");
+                return Admit::Denied(denial);
+            }
             // Atomic check+charge: a concurrent request cannot take the last
             // slot between the decision and the charge, so a hard RPS/TPS
             // in-flight cap is never exceeded by this path.
@@ -2320,22 +2426,80 @@ async fn admit_account(
         let mut saw_busy = false;
         let mut busy_here: Vec<String> = Vec::new();
         loop {
-            let mut exclude = tried.clone();
-            exclude.extend(exhausted.iter().cloned());
-            exclude.extend(busy_here.iter().cloned());
-            let drawn = if exclude.is_empty() {
-                state.pick_account_for_model(provider, model)
-            } else {
-                state.pick_account_excluding(provider, model, &exclude)
+            let now = crate::router::quota::now_ms();
+            // Smart selection among the pool: skip tried/exhausted/busy,
+            // circuit-cooling, rate-limit-cooling and paced keys; prefer
+            // most headroom, then least recently used, rotation tiebreak.
+            let accounts = state.accounts_for(provider);
+            let offset = state.next_account_cursor() as usize;
+            let mut best: Option<(f64, std::cmp::Reverse<u64>, usize, usize)> = None;
+            let mut soonest_block: Option<u64> = None;
+            for (index, account) in accounts.iter().enumerate() {
+                let key = account.circuit_key(provider);
+                if tried.contains(&key) || exhausted.contains(&key) || busy_here.contains(&key) {
+                    continue;
+                }
+                if state.circuits.cooldown_remaining_ms(&key) > 0 {
+                    continue;
+                }
+                if let Some(m) = model {
+                    if state
+                        .circuits
+                        .account_model_cooldown_remaining_ms(provider, m, &key)
+                        > 0
+                    {
+                        continue;
+                    }
+                }
+                let quota_key = account.quota_key(provider);
+                let cooling = state
+                    .ratelimit
+                    .cooldown_remaining_ms(provider, model_name, &quota_key, now);
+                if cooling > 0 {
+                    soonest_block = Some(soonest_block.map_or(cooling, |k: u64| k.min(cooling)));
+                    continue;
+                }
+                let limits = resolved_limit_set(state, provider, &quota_key);
+                let (block, headroom) = state.ratelimit.assess(
+                    provider,
+                    model_name,
+                    &quota_key,
+                    reserved_tokens.max(1),
+                    |dim| user_limit_of(&limits, dim),
+                    now,
+                );
+                if let Some(wait) = block {
+                    soonest_block = Some(soonest_block.map_or(wait, |k: u64| k.min(wait)));
+                    continue;
+                }
+                let last_used = state.ratelimit.last_used_ms(provider, model_name, &quota_key);
+                let rotation = (index + accounts.len() - offset % accounts.len().max(1))
+                    % accounts.len().max(1);
+                let rank = (headroom, std::cmp::Reverse(last_used), usize::MAX - rotation, index);
+                if best.is_none_or(|known| rank > known) {
+                    best = Some(rank);
+                }
+            }
+            let Some((_, _, _, index)) = best else {
+                if let Some(wait) = soonest_block {
+                    denial.note_exhausted(wait, "learned-rate-limit");
+                }
+                break;
             };
-            let Some(account) = drawn else { break };
+            let account = accounts[index].clone();
             // Exclusion lists speak circuit keys; the quota tracker speaks
             // bare connection ids, the key the dashboard's overrides, usage,
             // and reset use. Charging the circuit key here would put dispatch
             // counters where no override or reset could ever reach them.
             let key = account.circuit_key(provider);
             let quota_key = account.quota_key(provider);
-            let now = crate::router::quota::now_ms();
+            if !state
+                .ratelimit
+                .try_claim_probe(provider, model_name, &quota_key, now)
+            {
+                exhausted.push(key);
+                continue;
+            }
             // Atomic check+charge (see `QuotaTracker::try_acquire`): the
             // in-flight cap is a hard wall, so the decision and the charge must
             // not be separable by a concurrent request.
@@ -4182,6 +4346,25 @@ async fn try_candidate(
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .and_then(crate::opencode_free_budget::parse_retry_after_ms);
+        // Authoritative rate-limit signal (headers first; body merged in
+        // below once read). Carried on the ApiError for cooldown/estimation.
+        let header_signal = {
+            let pairs: Vec<(String, String)> = resp
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| {
+                    value.to_str().ok().map(|v| (name.to_string(), v.to_string()))
+                })
+                .collect();
+            let refs: Vec<(&str, &str)> =
+                pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+            crate::router::ratelimit::parse_signal(
+                refs,
+                None,
+                "",
+                crate::router::quota::now_ms(),
+            )
+        };
         // Bounded diagnostic: an oversized error body truncates with a
         // marker, and a read error fails the attempt — it is never an
         // empty body that would misclassify the upstream's verdict.
@@ -4196,6 +4379,29 @@ async fn try_candidate(
             }
         };
         let body_json = serde_json::from_str::<Value>(&text).ok();
+        let rate_signal = {
+            let mut merged = crate::router::ratelimit::parse_signal(
+                [],
+                body_json.as_ref(),
+                &text,
+                crate::router::quota::now_ms(),
+            );
+            if merged.retry_after_ms.is_none() {
+                merged.retry_after_ms = header_signal.retry_after_ms;
+            }
+            if merged.reset_at_ms.is_none() {
+                merged.reset_at_ms = header_signal.reset_at_ms;
+            }
+            if merged.dimension.is_none() {
+                merged.dimension = header_signal.dimension;
+                merged.limit = merged.limit.or(header_signal.limit);
+                merged.remaining = header_signal.remaining;
+            }
+            if merged.source.is_empty() {
+                merged.source = header_signal.source.clone();
+            }
+            (!merged.is_empty()).then_some(merged)
+        };
         // Learn from the lane: a region block, a delisted id or a per-IP 429
         // is a statement about the model (or this egress), so the roster
         // drops it for a bounded window.
@@ -4211,14 +4417,13 @@ async fn try_candidate(
         // Free-quota 429: report it with its cooldown so the caller can cool
         // the credential and try a sibling account instead of a sibling model.
         if free_lane && crate::opencode_free::is_free_usage_limit(status, &text) {
-            return TryResult::FreeQuota(
-                crate::upstream::executor::upstream_error_with_text(
-                    status,
-                    body_json,
-                    Some(&text),
-                ),
-                retry_after_ms.unwrap_or(0),
+            let mut error = crate::upstream::executor::upstream_error_with_text(
+                status,
+                body_json,
+                Some(&text),
             );
+            error.rate_limit = rate_signal;
+            return TryResult::FreeQuota(error, retry_after_ms.unwrap_or(0));
         }
         // An OpenCode tier's gate refusal is a statement about the lane, not
         // about this caller's credentials: forward it as a retryable
@@ -4306,11 +4511,13 @@ async fn try_candidate(
                 ));
             }
         }
-        return TryResult::Next(crate::upstream::executor::upstream_error_with_text(
+        let mut error = crate::upstream::executor::upstream_error_with_text(
             status,
             body_json,
             Some(&text),
-        ));
+        );
+        error.rate_limit = rate_signal;
+        return TryResult::Next(error);
     }
 
     if crate::opencode_free::is_opencode_tier(&cand.provider) {
@@ -4326,6 +4533,26 @@ async fn try_candidate(
         // Only a 2xx makes a session warm: a refused session must never be
         // recommended for reuse.
         crate::opencode_free::note_session_success(&cand.provider, session);
+    }
+    {
+        let pairs: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                value.to_str().ok().map(|v| (name.to_string(), v.to_string()))
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> =
+            pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        let signal = crate::router::ratelimit::parse_signal(
+            refs,
+            None,
+            "",
+            crate::router::quota::now_ms(),
+        );
+        if !signal.is_empty() {
+            post_tx.rate_limit = Some(signal);
+        }
     }
     let content_type = resp
         .headers()
@@ -6554,6 +6781,7 @@ mod tests {
                         message: "upstream refused".to_string(),
                         etype: type_field.to_string(),
                         code: code_field.to_string(),
+                        rate_limit: None,
                     },
                 )];
                 let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
@@ -6584,6 +6812,7 @@ mod tests {
                     message: "upstream refused".to_string(),
                     etype: etype.to_string(),
                     code: code.to_string(),
+                    rate_limit: None,
                 },
             )];
             let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
@@ -6607,6 +6836,7 @@ mod tests {
                     message: "upstream refused".to_string(),
                     etype: "insufficient_quota".to_string(),
                     code: "credits_exhausted".to_string(),
+                    rate_limit: None,
                 },
             )];
             let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
@@ -6627,6 +6857,7 @@ mod tests {
             message: "upstream refused".to_string(),
             etype: "insufficient_quota".to_string(),
             code: "credits_exhausted".to_string(),
+            rate_limit: None,
         };
         let cases: Vec<Vec<(String, ApiError)>> = vec![
             vec![
@@ -6662,6 +6893,7 @@ mod tests {
                 message: "upstream refused the request".to_string(),
                 etype: "rate_limit_error".to_string(),
                 code: "credits_exhausted".to_string(),
+                rate_limit: None,
             },
         )];
         let chosen = terminal_error_for_lanes(&neutral, None).unwrap();
@@ -6679,6 +6911,7 @@ mod tests {
                 message: "upstream refused the request".to_string(),
                 etype: "AUTHZ_INSUFFICIENT_BALANCE".to_string(),
                 code: "rate_limit_exceeded".to_string(),
+                rate_limit: None,
             },
         )];
         let chosen = terminal_error_for_lanes(&neutral_type, None).unwrap();
@@ -6697,6 +6930,7 @@ mod tests {
                 message: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_per_day, limit: 10".to_string(),
                 etype: "rate_limit_error".to_string(),
                 code: "rate_limit_exceeded".to_string(),
+                rate_limit: None,
             },
         )];
         let chosen = terminal_error_for_lanes(&daily, None).unwrap();
@@ -6713,6 +6947,7 @@ mod tests {
                 message: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 60".to_string(),
                 etype: "rate_limit_error".to_string(),
                 code: "credits_exhausted".to_string(),
+                rate_limit: None,
             },
         )];
         let chosen = terminal_error_for_lanes(&minute, None).unwrap();
