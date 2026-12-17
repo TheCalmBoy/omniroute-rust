@@ -524,22 +524,43 @@
   });
 
   // ── page module ───────────────────────────────────────────────────────────
+  // One Quota page, three tabs (IA dedupe): Provider quota = live rate-window
+  // state + cutoffs; Limits = budgets you configure; Sharing = how a
+  // provider budget splits across API keys. Old pages alias here.
+  const QTABS = [
+    ['overview', 'Provider quota', 'Live rate-window state and cutoffs'],
+    ['limits', 'Limits', 'Budgets you configure per provider/account'],
+    ['share', 'Sharing', 'How each budget splits across API keys'],
+  ];
+  let qtab = 'overview';
   const page = {
-    title: 'Provider quota',
+    title: 'Quota',
     body() {
       injectCss();
       closeDrawer();
+      qtab = QTABS.some(([id]) => id === window.__quotaTab) ? window.__quotaTab : 'overview';
+      return `<div class="ui-page" id="pq-page">
+        <div class="ui-phead">
+          <div class="ui-phead-main">
+            <h1>Quota</h1>
+            <div class="ui-phead-sub">Provider quota is the live state; Limits are the budgets you set; Sharing is how a budget splits across keys.</div>
+          </div>
+        </div>
+        <div class="ui-tabs" role="tablist" aria-label="Quota sections">
+          ${QTABS.map(([id, label, sub]) => `<button type="button" role="tab" id="pq-tab-${id}"
+            aria-selected="${qtab === id}" aria-controls="pq-section" data-qtab="${id}"
+            title="${esc(sub)}">${esc(label)}</button>`).join('')}
+        </div>
+        <div id="pq-section" role="tabpanel" aria-labelledby="pq-tab-${qtab}"></div>
+      </div>`;
+    },
+    overviewHtml() {
       const sevBtn = (id, label) =>
         `<button data-act="sev" data-sev="${esc(id)}" aria-pressed="${state.severity === id ? 'true' : 'false'}">${esc(label)}</button>`;
       const tierBtn = (id, label) =>
         `<button data-act="tier" data-tier="${esc(id)}" aria-pressed="${state.tier === id ? 'true' : 'false'}">${esc(label)}</button>`;
-      return `<div class="ui-page" id="pq-page">
-        <div class="ui-phead">
-          <div class="ui-phead-main">
-            <h1>Provider quota</h1>
-            <div class="ui-phead-sub" id="pq-sub">${esc(subLine())}</div>
-          </div>
-        </div>
+      return `
+        <div class="ui-small ui-muted" id="pq-sub" role="status">${esc(subLine())}</div>
         <div class="ui-card ui-toolbar" id="pq-toolbar">
           <label class="ui-search pq-search" for="pq-q">
             <span class="material-symbols-outlined">search</span>
@@ -557,20 +578,51 @@
         </div>
         <div id="pq-kpis">${state.loading || state.error ? '' : kpiHtml()}</div>
         <div id="pq-list">${listHtml()}</div>
-        <div id="pq-detail">${detailHtml()}</div>
-      </div>`;
+        <div id="pq-detail">${detailHtml()}</div>`;
     },
     async after() {
       const root = document.getElementById('pq-page');
-      if (!root) return;
-      bind(root);
-      if (state.loading || state.error || !state.accounts.length) {
-        state.loading = true;
-        paint();
-        await load(); loadDetail();
-      } else { loadDetail();
-        paint();
-      }
+      const section = document.getElementById('pq-section');
+      if (!root || !section) return;
+      const renderTab = async () => {
+        root.querySelectorAll('[data-qtab]').forEach((b) => {
+          b.setAttribute('aria-selected', String(b.dataset.qtab === qtab));
+        });
+        section.setAttribute('aria-labelledby', 'pq-tab-' + qtab);
+        window.__quotaTab = qtab;
+        if (qtab === 'limits' && PAGES.limits) {
+          section.innerHTML = PAGES.limits.body();
+          await PAGES.limits.after();
+          return;
+        }
+        if (qtab === 'share' && PAGES.quotashare) {
+          section.innerHTML = PAGES.quotashare.body();
+          await PAGES.quotashare.after();
+          return;
+        }
+        section.innerHTML = page.overviewHtml();
+        bind(root);
+        if (state.loading || state.error || !state.accounts.length) {
+          state.loading = true;
+          paint();
+          await load(); loadDetail();
+        } else { loadDetail(); paint(); }
+      };
+      root.querySelectorAll('[data-qtab]').forEach((b) => {
+        b.addEventListener('click', () => { qtab = b.dataset.qtab; renderTab(); });
+        b.addEventListener('keydown', (e) => {
+          const ids = QTABS.map(([id]) => id);
+          const i = ids.indexOf(qtab);
+          let next = null;
+          if (e.key === 'ArrowRight') next = ids[(i + 1) % ids.length];
+          if (e.key === 'ArrowLeft') next = ids[(i - 1 + ids.length) % ids.length];
+          if (e.key === 'Home') next = ids[0];
+          if (e.key === 'End') next = ids[ids.length - 1];
+          if (next) { e.preventDefault(); qtab = next; renderTab();
+            const btn = document.getElementById('pq-tab-' + next); if (btn) btn.focus(); }
+        });
+      });
+      await renderTab();
     },
   };
 

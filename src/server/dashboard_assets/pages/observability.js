@@ -869,22 +869,57 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     render(html`<${LogsApp} />`, host);
   }
 
+  // One Logs page: Requests (the ring; Activity/Traffic inspector were the
+  // same page) and Export (formerly its own sidebar entry).
   PAGES.logs = {
     title: 'Logs',
     body() {
       ensureStyle();
-      return '<div id="ui-logs-root"></div>';
+      const tab = window.__logsTab === 'export' ? 'export' : 'requests';
+      return '<div class="ui-page"><div class="ui-tabs" role="tablist" aria-label="Logs sections">' +
+        '<button type="button" role="tab" id="lg-tab-requests" aria-selected="' + (tab === 'requests') +
+        '" aria-controls="lg-section" data-lgtab="requests">Requests</button>' +
+        '<button type="button" role="tab" id="lg-tab-export" aria-selected="' + (tab === 'export') +
+        '" aria-controls="lg-section" data-lgtab="export">Export</button></div>' +
+        '<div id="lg-section" role="tabpanel" aria-labelledby="lg-tab-' + tab + '">' +
+        '<div id="ui-logs-root"></div></div></div>';
     },
     async after() {
       ensureStyle();
-      const host = document.getElementById('ui-logs-root');
-      if (!host) return;
-      try {
-        await mountLogs(host);
-      } catch (e) {
-        host.innerHTML = '<div class="ui-page lg"><div class="ui-error" role="alert">' +
-          'Could not load the logs page — ' + esc((e && e.message) || e) + '</div></div>';
-      }
+      const section = document.getElementById('lg-section');
+      if (!section) return;
+      let tab = window.__logsTab === 'export' ? 'export' : 'requests';
+      const renderTab = async () => {
+        window.__logsTab = tab;
+        document.querySelectorAll('[data-lgtab]').forEach((b) =>
+          b.setAttribute('aria-selected', String(b.dataset.lgtab === tab)));
+        section.setAttribute('aria-labelledby', 'lg-tab-' + tab);
+        if (tab === 'export' && PAGES.logexport) {
+          section.innerHTML = PAGES.logexport.body();
+          await PAGES.logexport.after();
+          return;
+        }
+        section.innerHTML = '<div id="ui-logs-root"></div>';
+        const host = document.getElementById('ui-logs-root');
+        try {
+          await mountLogs(host);
+        } catch (e) {
+          host.innerHTML = '<div class="ui-page lg"><div class="ui-error" role="alert">' +
+            'Could not load the logs page — ' + esc((e && e.message) || e) + '</div></div>';
+        }
+      };
+      document.querySelectorAll('[data-lgtab]').forEach((b) => {
+        b.addEventListener('click', () => { tab = b.dataset.lgtab; renderTab(); });
+        b.addEventListener('keydown', (e) => {
+          if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+          e.preventDefault();
+          tab = tab === 'requests' ? 'export' : 'requests';
+          renderTab();
+          const btn = document.getElementById('lg-tab-' + tab);
+          if (btn) btn.focus();
+        });
+      });
+      await renderTab();
     },
   };
 

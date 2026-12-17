@@ -353,6 +353,7 @@ footer a { color: var(--color-primary); text-decoration: underline; text-underli
   transition: opacity 0.25s;
   z-index: 70;
   max-width: 60vw;
+  pointer-events: none; /* invisible box must not block drawer footers */
 }
 #modal {
   position: fixed;
@@ -1280,3 +1281,12 @@ html[data-theme="light"] .ch-page .s-err { color: var(--bad); }
 }
 
 .lm-defaults{margin:12px 0}.lm-defaults>summary{cursor:pointer;padding:8px 0}.lm-defaults>summary:focus-visible{outline:2px solid var(--color-primary);outline-offset:2px}
+.cp-presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 10px; margin-bottom: 12px; }
+.cp-preset { display: flex; gap: 10px; align-items: flex-start; color: var(--color-text-main); font: inherit; text-align: left; border: 1px solid var(--color-border);
+  border-radius: var(--radius-control); padding: 12px; cursor: pointer; background: var(--color-bg-alt); }
+.cp-preset:hover { border-color: var(--color-text-muted); }
+.cp-preset.is-on { border-color: var(--color-primary); box-shadow: 0 0 0 1px var(--color-primary); }
+.cp-preset input { margin-top: 2px; flex: none; }
+.cp-preset-main { display: grid; gap: 4px; min-width: 0; }
+
+.lb3-note a { text-decoration: underline; }
