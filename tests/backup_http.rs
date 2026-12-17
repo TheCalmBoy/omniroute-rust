@@ -167,8 +167,8 @@ async fn unauthenticated_access_is_refused() {
     assert_eq!(s, 401, "anonymous list must be 401, not 403: {b}");
 }
 
-/// The boundary: a session can do everything; an admin API key can manage
-/// snapshots and read settings, but cannot read or replace the documents.
+/// The boundary: a session can do everything; an admin API key cannot touch
+/// the backup surface at all, but still reads settings.
 #[tokio::test]
 async fn api_key_can_manage_but_cannot_read_or_restore() {
     let dir = tempfile::tempdir().unwrap();
@@ -202,9 +202,8 @@ async fn api_key_can_manage_but_cannot_read_or_restore() {
         (status, b)
     }
 
-    // Management surface: list + create snapshots is fine for an admin key.
     let (s, _) = get_status(&c, &base, "/v1/backup", key).await;
-    assert_eq!(s, 200, "an admin key should list snapshots: {s}");
+    assert_eq!(s, 403, "an admin key must not list snapshots: {s}");
     let (s, b) = {
         let r = c
             .put(format!("{base}/v1/backup"))
@@ -216,9 +215,21 @@ async fn api_key_can_manage_but_cannot_read_or_restore() {
         let b = r.text().await.unwrap();
         (status, b)
     };
-    assert_eq!(s, 201, "an admin key should create snapshots: {b}");
+    assert_eq!(s, 403, "an admin key must not create snapshots: {b}");
 
-    // But the operator-only surface is closed to it.
+    // Delete is operator-only too.
+    let (s, b) = {
+        let r = c
+            .delete(format!("{base}/v1/backup/omniroute-backup-fake.json"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let b = r.text().await.unwrap();
+        (status, b)
+    };
+    assert_eq!(s, 403, "an admin key must not delete snapshots: {b}");
     let (s, b) = get_status(&c, &base, "/v1/backup/export", key).await;
     assert_eq!(s, 403, "an admin key must not export a backup: {b}");
     let (s, b) = {

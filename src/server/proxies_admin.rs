@@ -365,6 +365,10 @@ impl std::fmt::Debug for ProxyStore {
     }
 }
 
+pub(crate) fn validate_store_document(text: &str) -> Result<(), String> {
+    parse_store_file(text).map(|_| ())
+}
+
 fn parse_store_file(text: &str) -> Result<StoreFile, String> {
     // A bare `[]` deserialises into the struct as all-defaults; the document
     // is an object, and anything else is corruption, not an empty registry.

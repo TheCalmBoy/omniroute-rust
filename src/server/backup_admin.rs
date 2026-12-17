@@ -7,17 +7,13 @@
 //!
 //! # Auth split
 //!
-//! Three operations touch the real deployment's state, so they are gated by
-//! `require_operator`: a **session token** or the local-dev default when nothing
-//! is configured. An admin **API key is deliberately rejected** on export and
-//! restore. Upstream makes the same choice — its `requireOperatorCredential`
-//! accepts a dashboard session or a CLI token, and its comment on the DB-backup
-//! route says restoring replaces the live database wholesale, so `oma_` tokens
-//! and API keys get 403. API keys are meant to call the gateway, not to reach
-//! in and replace its configuration.
-//!
-//! Listing and creating snapshots are lower-stakes and follow upstream's
-//! management-only gate (`isAuthenticated`).
+//! Every operation is gated by `require_operator`: a **session token** or
+//! the local-dev default when nothing is configured. An admin **API key is
+//! deliberately rejected** on the whole surface — listing reveals snapshot
+//! metadata, creating with `full=1` writes every credential to disk, and
+//! deleting destroys recovery points, so none of them are lower-stakes than
+//! export/restore. API keys are meant to call the gateway, not to reach in
+//! and replace or destroy its configuration.
 
 use crate::errors::ApiError;
 use crate::server::backup::{self, Backup, RestoreReport, FORMAT_VERSION};
@@ -336,13 +332,6 @@ fn require_operator(
     ))
 }
 
-fn require_auth(
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-) -> Result<(), ApiError> {
-    crate::server::auth::require_management(state, headers)
-}
-
 // ── handlers ──────────────────────────────────────────────────────────────
 
 /// `GET /v1/backup` — list stored snapshots.
@@ -350,7 +339,7 @@ pub async fn list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<SnapshotList>, ApiError> {
-    require_auth(&state, &headers)?;
+    require_operator(&state, &headers)?;
     let snapshots = list_snapshots(&state.config.data_dir);
     let total_bytes: u64 = snapshots.iter().map(|s| s.bytes).sum();
     Ok(Json(SnapshotList {
@@ -367,7 +356,7 @@ pub async fn create(
     headers: HeaderMap,
     Query(q): Query<FullQuery>,
 ) -> Result<(StatusCode, Json<Snapshot>), ApiError> {
-    require_auth(&state, &headers)?;
+    require_operator(&state, &headers)?;
     let full = q.full()?;
     let backup = backup::export(&state.config.data_dir, !full)
         .map_err(bad_request)?;
@@ -529,7 +518,7 @@ pub async fn delete_snapshot(
     AxPath(id): AxPath<String>,
     Query(_q): Query<DeleteQuery>,
 ) -> Result<StatusCode, ApiError> {
-    require_auth(&state, &headers)?;
+    require_operator(&state, &headers)?;
     let id = sanitize_id(&id)?;
     let path = snapshot_path(&state.config.data_dir, &id);
     std::fs::remove_file(&path).map_err(|e| {

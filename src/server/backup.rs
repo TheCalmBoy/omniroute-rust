@@ -14,6 +14,9 @@
 //! | `provider-connection-extras.json` | [`ProviderConnectionStore`] | header/timeout sidecar |
 //! | `api-keys.json` | [`ApiKeyStore`] | dashboard-issued API keys |
 //! | `dashboard-auth.json` | [`AuthStore`] | admin password hash + salt |
+//! | `proxies.json` | proxy store | proxy registry, assignments, chain |
+//! | `quota-limits.json` | quota tracker | provider/account budgets |
+//! | `custom-system-prompt.txt` | app state | gateway-wide system prompt |
 //!
 //! Deliberately **not** included: `omniroute.toml` (a hand-authored config file,
 //! not state the dashboard owns), logs, request history, and anything the
@@ -67,11 +70,10 @@ use std::path::Path;
 /// masks them and a restore from a redacted backup would destroy the real
 /// values, so the manifest records which mode produced it.
 struct TrackedFile {
-    /// File name under `$DATA_DIR`.
     name: &'static str,
-    /// Does this document hold credentials that must be masked on redacted
-    /// export?
     secret: bool,
+    /// Plain-text document (not JSON): copied verbatim in both modes.
+    text: bool,
 }
 
 /// Every document a backup covers, in a stable order.
@@ -80,30 +82,52 @@ const TRACKED: &[TrackedFile] = &[
         name: "settings.json",
         // proxy_defaults.egress_proxy_url may embed user:password@.
         secret: true,
+        text: false,
     },
     TrackedFile {
         name: "combos.json",
         secret: false,
+        text: false,
     },
     TrackedFile {
         name: "quotas.json",
         secret: false,
+        text: false,
     },
     TrackedFile {
         name: "provider-connections.json",
         secret: true,
+        text: false,
     },
     TrackedFile {
         name: "provider-connection-extras.json",
         secret: true,
+        text: false,
     },
     TrackedFile {
         name: "api-keys.json",
         secret: true,
+        text: false,
     },
     TrackedFile {
         name: "dashboard-auth.json",
         secret: true,
+        text: false,
+    },
+    TrackedFile {
+        name: "proxies.json",
+        secret: true,
+        text: false,
+    },
+    TrackedFile {
+        name: "quota-limits.json",
+        secret: false,
+        text: false,
+    },
+    TrackedFile {
+        name: "custom-system-prompt.txt",
+        secret: false,
+        text: true,
     },
 ];
 
@@ -189,14 +213,14 @@ pub fn export(data_dir: &Path, redacted: bool) -> Result<Backup, String> {
                 present: true,
             },
             Some(text) => {
-                // Validate the JSON parses so a corrupt live file cannot make
-                // an unrestorable backup that only fails much later.
-                serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
-                    format!(
-                        "{} is not valid JSON ({e}); refusing to export a broken backup",
-                        tracked.name
-                    )
-                })?;
+                if !tracked.text {
+                    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+                        format!(
+                            "{} is not valid JSON ({e}); refusing to export a broken backup",
+                            tracked.name
+                        )
+                    })?;
+                }
                 BackupFile {
                     name: tracked.name.to_string(),
                     json: Some(text),
@@ -228,6 +252,7 @@ fn redact_document(name: &str, text: &str) -> Result<String, String> {
         "provider-connection-extras.json" => redact_extras(text),
         "api-keys.json" => redact_api_keys(text),
         "dashboard-auth.json" => redact_dashboard_auth(text),
+        "proxies.json" => redact_proxies(text),
         other => Err(format!("no redactor for tracked file {other}")),
     }
 }
@@ -289,7 +314,7 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
                 match normalized.as_str() {
                     "apikey" | "accesstoken" | "refreshtoken" | "idtoken" | "password"
                     | "passwordsha256" | "salt" | "secret" | "clientsecret" | "authorization"
-                    | "cookie" | "key" => {
+                    | "cookie" | "key" | "relaytoken" | "username" => {
                         if let Some(raw) = slot.as_str() {
                             *slot = serde_json::json!(mask(raw));
                         } else if !slot.is_null() {
@@ -419,6 +444,29 @@ fn redact_extras(text: &str) -> Result<String, String> {
     finish_redaction(&value)
 }
 
+fn redact_proxies(text: &str) -> Result<String, String> {
+    let mut value = parse_redactable(text)?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        "proxies document is not an object; cannot redact safely".to_string()
+    })?;
+    if let Some(proxies) = object.get_mut("proxies") {
+        let rows = proxies.as_array_mut().ok_or_else(|| {
+            "proxies list is not an array; cannot redact safely".to_string()
+        })?;
+        for row in rows {
+            let row = row.as_object_mut().ok_or_else(|| {
+                "proxy row is not an object; cannot redact safely".to_string()
+            })?;
+            mask_proxy_field(row, "url")?;
+            for field in ["username", "password", "relay_token", "relayToken"] {
+                mask_string_field(row, field)?;
+            }
+        }
+    }
+    redact_credential_shaped(&mut value);
+    finish_redaction(&value)
+}
+
 fn redact_api_keys(text: &str) -> Result<String, String> {
     let mut value = parse_redactable(text)?;
     let rows = value.as_array_mut().ok_or_else(|| {
@@ -495,6 +543,8 @@ pub fn restore(
         return Err(format!("unknown backup mode \"{}\"", backup.mode));
     }
 
+    reject_unknown_entries(backup)?;
+
     // ── validate everything before writing anything ──────────────────────
     let mut plan: Vec<(&'static str, String)> = Vec::new();
     let mut skipped_absent = Vec::new();
@@ -540,6 +590,25 @@ pub fn restore(
 ///
 /// This is the safety net that a verbatim export needs: the bytes are not
 /// re-serialised on the way out, so they are checked here on the way in.
+fn reject_unknown_entries(backup: &Backup) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for entry in &backup.files {
+        if !TRACKED.iter().any(|t| t.name == entry.name) {
+            return Err(format!(
+                "backup contains unknown document \"{}\"; refusing to silently ignore it",
+                entry.name
+            ));
+        }
+        if !seen.insert(entry.name.as_str()) {
+            return Err(format!(
+                "backup contains duplicate document \"{}\"",
+                entry.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_document(name: &str, text: &str) -> Result<(), String> {
     match name {
         "settings.json" => {
@@ -580,6 +649,14 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                 .map(|_| ())
                 .map_err(|e| format!("invalid dashboard auth document: {e}"))
         }
+        "proxies.json" => crate::server::proxies_admin::validate_store_document(text)
+            .map_err(|e| format!("invalid proxies document: {e}")),
+        "quota-limits.json" => {
+            serde_json::from_str::<crate::router::quota::QuotaLimits>(text)
+                .map(|_| ())
+                .map_err(|e| format!("invalid quota limits document: {e}"))
+        }
+        "custom-system-prompt.txt" => Ok(()),
         other => Err(format!("unknown tracked file \"{other}\"")),
     }
 }
@@ -687,6 +764,7 @@ pub fn parse_upload(bytes: &[u8]) -> Result<Backup, String> {
     }
     let backup: Backup =
         serde_json::from_slice(bytes).map_err(|e| format!("not a valid backup document: {e}"))?;
+    reject_unknown_entries(&backup)?;
     Ok(backup)
 }
 
@@ -1038,11 +1116,48 @@ mod backup_tests {
             }],
         };
         let dir = tempfile::tempdir().unwrap();
-        // The unknown name is not in TRACKED, so the plan ignores it rather
-        // than writing outside the data directory.
-        let report = restore(dir.path(), &backup, false).unwrap();
-        assert!(report.written.is_empty());
-        assert!(report.skipped_absent.contains(&"settings.json".to_string()));
+        let err = restore(dir.path(), &backup, false).unwrap_err();
+        assert!(err.contains("unknown document"), "{err}");
+        assert!(!dir.path().join("settings.json").exists());
+    }
+
+    #[test]
+    fn backup_covers_proxies_quota_limits_and_custom_prompt() {
+        let proxies = r#"{"proxies":[{"id":"p1","kind":"http","url":"http://user:canary-proxy-pass@proxy.internal:3128","username":"canary-user","password":"canary-pass","relay_token":"canary-relay","enabled":true}],"provider_proxies":{"openai":"p1"},"upstream":{"enabled":true,"proxy_id":"p1"}}"#;
+        let dir = data_dir_with(&[
+            ("proxies.json", proxies),
+            ("quota-limits.json", r#"{"providerDefaults":{},"accounts":{},"queueWaitMs":5000}"#),
+            ("custom-system-prompt.txt", "be terse"),
+        ]);
+        let redacted = export(dir.path(), true).unwrap();
+        let blob = redacted
+            .files
+            .iter()
+            .filter_map(|f| f.json.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for canary in ["canary-proxy-pass", "canary-user", "canary-pass", "canary-relay"] {
+            assert!(!blob.contains(canary), "{canary} leaked");
+        }
+        assert!(blob.contains("be terse"));
+        assert!(redacted.file("quota-limits.json").unwrap().present);
+        let full = export(dir.path(), false).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        restore(target.path(), &full, false).unwrap();
+        for name in ["proxies.json", "quota-limits.json", "custom-system-prompt.txt"] {
+            assert_eq!(
+                std::fs::read_to_string(target.path().join(name)).unwrap(),
+                std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                "{name} round trip"
+            );
+        }
+        // Unknown entries are rejected at parse time too, not ignored.
+        let upload = serde_json::json!({
+            "format_version": 1, "mode": "full", "created_at_ms": 1,
+            "app_version": "t",
+            "files": [{"name": "mystery.json", "present": true, "json": "{}"}]
+        });
+        assert!(parse_upload(upload.to_string().as_bytes()).is_err());
     }
 
     #[test]
