@@ -271,7 +271,8 @@
         const used = Number(c.used) || 0;
         acctRows.push({ accounts: [{ account: c.label || c.id || 'free lane' }], providers: ['opencode'],
           source: 'free lane' + (c.exhausted ? ' · exhausted' : '') + (c.cooldownMs ? ' · cooldown ' + Math.ceil(c.cooldownMs / 1000) + 's' : ''),
-          windows: [{ kind: used + '/' + (limit || '—'),
+          windows: [{ kind: 'daily', used, limit: limit || null,
+            remaining: limit ? Math.max(0, limit - used) : null,
             remainingPercent: limit ? Math.max(0, Math.round((1 - used / limit) * 100)) : null,
             resetsAtMs: c.resetsAtMs || c.resetAtMs }] });
       });
@@ -319,7 +320,7 @@
     const acctRowHtml = (a) => {
       const wins = (a.windows || []).map((w) => `<div class="pq-win"><span style="min-width:64px">${esc(w.kind || '')}</span>
         <span class="pq-bar ${w.remainingPercent != null && w.remainingPercent <= 10 ? 'critical' : w.remainingPercent != null && w.remainingPercent <= 25 ? 'warning' : ''}"><span style="width:${Math.max(0, Math.min(100, Number(w.remainingPercent) || 0))}%"></span></span>
-        <span class="num">${w.remainingPercent == null ? '—' : Math.round(w.remainingPercent) + '% left'}</span>
+        <span class="num">${w.remainingPercent == null ? '—' : Math.round(w.remainingPercent) + '% left'}${w.limit != null ? ' · ' + esc(w.used) + '/' + esc(w.limit) + ' used · ' + esc(w.remaining) + ' left' : ' · percent only (upstream gives no counts)'}</span>
         <span class="ui-muted">${esc(resetText(w.resetsAtMs))}${w.status ? ' · ' + esc(w.status) : ''}</span></div>`).join('');
       const bal = a.balance != null ? `<span class="ui-chip">balance ${esc(a.balance)}${a.currency ? ' ' + esc(a.currency) : ''}</span>` : '';
       const manual = a.manualBalance != null ? `<span class="ui-chip">manual ${esc(a.manualBalance)}</span>` : '';
@@ -359,17 +360,22 @@
             const provider = (a.providers || [])[0] || 'unknown provider';
             const k = provider + '\u0000' + (w.kind || 'window');
             if (!byKind.has(k)) byKind.set(k, []);
-            byKind.get(k).push(Number(w.remainingPercent));
+            byKind.get(k).push({ pct: Number(w.remainingPercent), used: w.used, limit: w.limit, remaining: w.remaining });
           }
           const cards = [...byKind.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([key, vals]) => {
             const [provider, kind] = key.split('\u0000');
-            const mean = vals.reduce((x, y) => x + y, 0) / vals.length;
-            const crit = vals.filter((v) => v <= 10).length;
+            const mean = vals.reduce((x, y) => x + y.pct, 0) / vals.length;
+            const crit = vals.filter((v) => v.pct <= 10).length;
+            const counted = vals.filter((v) => v.limit != null);
+            const sums = counted.length ? ' · ' + counted.reduce((x, v) => x + Number(v.used || 0), 0)
+              + '/' + counted.reduce((x, v) => x + Number(v.limit || 0), 0) + ' used · '
+              + counted.reduce((x, v) => x + Number(v.remaining || 0), 0) + ' left'
+              : ' · percent only (upstream gives no counts)';
             return `<div class="pq-agg-card">
               <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
                 <b>${esc(provider)} · ${esc(kind)}</b><span class="ui-muted ui-small">combined across ${vals.length} account${vals.length === 1 ? '' : 's'}</span>
                 ${crit ? `<span class="ui-chip err">${crit} critical</span>` : ''}
-                <span class="num" style="margin-left:auto"><b>${Math.round(mean)}% left</b></span></div>
+                <span class="num" style="margin-left:auto"><b>${Math.round(mean)}% left${esc(sums)}</b></span></div>
               <span class="pq-bar ${mean <= 10 ? 'critical' : mean <= 25 ? 'warning' : ''}"><span style="width:${Math.max(0, Math.min(100, mean))}%"></span></span>
               <span class="ui-muted ui-small">Average remaining across reporting accounts — per-account detail below, critical first.</span>
             </div>`;
