@@ -20,6 +20,39 @@ const safeHttpUrl = (v) => {
   try { const u = new URL(String(v || '')); return (u.protocol === 'http:' || u.protocol === 'https:') ? u.href : ''; }
   catch { return ''; }
 };
+// Server/upstream error text is operator-useful but untrusted: it can echo
+// filesystem paths, IPs, or credential-shaped strings. Scrub those shapes
+// before any detail string reaches the page (esc() still applies on top).
+const scrubDetail = (v) => String(v ?? '')
+  .replace(/\bBearer\s+\S+/gi, 'Bearer ••••')
+  .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, 'sk-••••')
+  .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '•••.•••.•••.•••')
+  .replace(/[A-Za-z]:\\(?:[^\\\s]+\\)+[^\\\s]*/g, '•••')
+  .replace(/(?:\/[\w.@~-]+){2,}/g, '/•••');
+// ApiError renders {error:{message,type,code}}; some handlers return
+// {detail}/{message}. Pull whichever detail exists instead of "HTTP 400".
+const errorDetailFrom = (j, status) => {
+  const o = obj(j);
+  const detail = obj(o.error).message || o.detail || o.message || (typeof o.error === 'string' ? o.error : '');
+  const clean = scrubDetail(detail).trim();
+  return clean ? `${clean} (HTTP ${status})` : `HTTP ${status}`;
+};
+// Like api(), but preserves the server's error detail. api() throws only
+// "path: HTTP n", which discards exactly the reason an operator needs.
+async function apiDetailed(path, opts = {}) {
+  const token = localStorage.getItem('omniroute_session');
+  const headers = Object.assign({}, opts.headers || {});
+  if (token && !headers.authorization) headers.authorization = 'Bearer ' + token;
+  const r = await fetch(path, { ...opts, headers });
+  const text = await r.text().catch(() => '');
+  let j = null;
+  try { j = text ? JSON.parse(text) : null; } catch { /* plain-text body */ }
+  if (!r.ok) {
+    if (r.status === 401) showLogin(true);
+    throw new Error(j ? errorDetailFrom(j, r.status) : scrubDetail(text).trim().slice(0, 300) || ('HTTP ' + r.status));
+  }
+  return j;
+}
 
 // ── i18n: original messages pack lookup ──
 // BASE_PACK holds the English pack and acts as the fallback for every locale:
@@ -690,12 +723,12 @@ function requestTime(ts, withDate = false) {
 //     default wholesale), so an inheriting account must be left out of the PUT
 //     or saving any other row would pin it to an empty, unlimited override.
 const LIMIT_FIELDS = [
-  ['rps', 'RPS', 'second'], ['tps', 'TPS', 'second'],
-  ['rpm', 'RPM', 'minute'], ['tpm', 'TPM', 'minute'],
-  ['rph', 'RPH', 'hour'], ['tph', 'TPH', 'hour'],
-  ['rpd', 'RPD', 'day'], ['tpd', 'TPD', 'day'],
-  ['rpw', 'RPW', 'week'], ['tpw', 'TPW', 'week'],
-  ['rpMonth', 'RPMONTH', 'month'], ['tpMonth', 'TPMONTH', 'month'],
+  ['rps', 'Requests / sec', 'second'], ['tps', 'Tokens / sec', 'second'],
+  ['rpm', 'Requests / min', 'minute'], ['tpm', 'Tokens / min', 'minute'],
+  ['rph', 'Requests / hour', 'hour'], ['tph', 'Tokens / hour', 'hour'],
+  ['rpd', 'Requests / day', 'day'], ['tpd', 'Tokens / day', 'day'],
+  ['rpw', 'Requests / week', 'week'], ['tpw', 'Tokens / week', 'week'],
+  ['rpMonth', 'Requests / month', 'month'], ['tpMonth', 'Tokens / month', 'month'],
 ];
 // 0 = Sunday .. 6 = Saturday, the engine's anchorWeekday.
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -725,10 +758,10 @@ PAGES.limits = {
       ${refreshBtn}
     </div>
     <p class="muted small lm-intro">Providers with accounts already have a row; adding one is for a provider you have not connected yet.</p>
-    <section aria-labelledby="lm-providers-h">
-      <h3 id="lm-providers-h" class="lm-h">Provider defaults</h3>
+    <details class="lm-defaults">
+      <summary id="lm-providers-h" class="lm-h">Provider defaults <span class="muted small">— collapsed; expand to edit per-provider budgets</span></summary>
       <div id="lm-providers"></div>
-    </section>
+    </details>
     <section aria-labelledby="lm-accounts-h">
       <h3 id="lm-accounts-h" class="lm-h">Accounts</h3>
       <p class="muted small lm-intro">Live counters and the verdict the tracker gives right now. A limit that is not configured has no counter, so it reports 0 rather than invented traffic.</p>
@@ -792,7 +825,7 @@ PAGES.limits = {
             <label class="lm-k" for="${esc(numId)}">${label}</label>
             <button type="button" class="lm-mode" data-mode="${esc(mode)}" aria-pressed="${fixed ? 'true' : 'false'}" aria-label="${esc(label)} window mode: ${esc(mode)}. Activate to switch to ${fixed ? 'rolling' : 'fixed'}." title="rolling = trailing window ending now; fixed = calendar bucket">${mode}</button>
           </div>
-          <input type="number" id="${esc(numId)}" class="lm-num" min="0" step="1" inputmode="numeric" placeholder="∞" aria-describedby="${esc(numId)}-help" value="${esc(value)}">
+          <input type="number" id="${esc(numId)}" class="lm-num" min="0" step="1" inputmode="numeric" placeholder="No limit" aria-describedby="${esc(numId)}-help" value="${esc(value)}">
           <span class="sr-only" id="${esc(numId)}-help">Blank means no limit on this window.</span>
           <div class="lm-fixed${fixed ? '' : ' hidden'}">${anchorInput}</div>
         </div>`;
@@ -913,7 +946,8 @@ PAGES.limits = {
           <div class="lm-row-head">
             <span class="material-symbols-outlined" aria-hidden="true" style="color:${iconAccent(p)}">dns</span>
             <b>${esc(p)}</b>
-            ${hasBudget(set) ? '<span class="tag">default</span>' : '<span class="muted small">unconfigured</span>'}
+            ${hasBudget(set) ? '<span class="tag">default</span>' : '<span class="muted small">unconfigured — no limit</span>'}
+            ${hasBudget(set) ? `<span class="muted small">${LIMIT_FIELDS.filter(([f]) => set[f] != null).map(([f, label]) => `${esc(label)} ${Number(set[f]).toLocaleString('en-US')}`).join(' · ')}</span>` : ''}
             <span class="muted small">${rows.length} ${rows.length === 1 ? 'account' : 'accounts'} · ${perMin} req/min · ${tokMin} tok/min</span>
             <div class="row-actions">
               <button type="button" class="ui-btn ghost" data-act="reset-provider" aria-label="Reset counters for ${esc(p)}"><span class="material-symbols-outlined" aria-hidden="true">restart_alt</span> Reset counters</button>
@@ -1501,6 +1535,7 @@ PAGES.storage = {
     </div>
 
     <div id="st2-status"></div>
+    <div id="st2-result" aria-live="polite"></div>
 
     <section class="ui-card st-card" aria-labelledby="st2-export-h">
       <div class="ui-card-head"><h2 id="st2-export-h">${esc(sw('exportBackup', 'Export'))}</h2></div>
@@ -1617,12 +1652,65 @@ PAGES.storage = {
 
     const authHeader = () => ({ authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') });
 
+    // fetch() variant that keeps the server's error detail ({error:{message}})
+    // instead of collapsing every failure to a bare "HTTP n".
+    const fetchChecked = async (url, opts = {}) => {
+      const r = await fetch(url, opts);
+      if (!r.ok) {
+        let j = null;
+        try { j = await r.clone().json(); } catch { /* non-JSON error body */ }
+        throw new Error(errorDetailFrom(j, r.status));
+      }
+      return r;
+    };
+
+    // Restore/dry-run truth from backup_admin: a real restore returns
+    // {ok, restart_required, report:{written[], skipped_absent[], unchanged[]}};
+    // a dry run returns {dry_run, would_restore|mode, format_version?,
+    // created_at_ms, documents} (upload) or {dry_run, id, mode, ...} (saved).
+    // Render whichever arrived — never invent fields the payload lacks.
+    const docNames = (v) => arr(v).map((x) => String(x)).filter(Boolean);
+    const reportSummary = (j) => {
+      const rep = obj(obj(j).report);
+      return `${docNames(rep.written).length} written · ${docNames(rep.skipped_absent).length} skipped (absent) · ${docNames(rep.unchanged).length} unchanged`;
+    };
+    const showBackupResult = (title, j, dry) => {
+      const box = $('st2-result');
+      if (!box) return;
+      const o = obj(j);
+      let rows = '';
+      if (dry || o.dry_run) {
+        const mode = o.would_restore || o.mode;
+        const facts = [
+          mode ? `${sw('importSummaryMode', 'mode')}: ${mode}` : '',
+          o.format_version != null ? `format v${o.format_version}` : '',
+          o.created_at_ms ? `${sw('when', 'when')}: ${fmtWhen(o.created_at_ms)}` : '',
+          o.documents != null ? `${o.documents} ${cw('documents', 'documents')}` : '',
+        ].filter(Boolean);
+        rows = `<p class="muted small st-note">${esc(sw('dryRunNote', 'Preview only — nothing was written.'))}</p>`
+          + (facts.length ? `<p class="small">${esc(facts.join(' · '))}</p>` : '');
+      } else {
+        const rep = obj(o.report);
+        const group = (label, names) => `
+          <div class="small"><b>${esc(label)} (${names.length})</b>${names.length
+            ? `<ul class="small st-doc-list">${names.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>`
+            : ` <span class="muted">—</span>`}</div>`;
+        rows = group(sw('restoreWritten', 'written'), docNames(rep.written))
+          + group(sw('restoreSkippedAbsent', 'skipped (absent in backup)'), docNames(rep.skipped_absent))
+          + group(sw('restoreUnchanged', 'unchanged'), docNames(rep.unchanged))
+          + (o.restart_required ? `<p class="muted small st-note">${esc(sw('restartRequired', 'Restore applied. Restart the service for running connections to pick up the new configuration.'))}</p>` : '');
+      }
+      box.innerHTML = `<section class="ui-card st-card" aria-label="${esc(title)}">
+        <div class="ui-card-head"><h2>${esc(title)}</h2></div>
+        <div class="ui-card-body">${rows}</div></section>`;
+    };
+
     // ── snapshot list ──
     const loadSnapshots = async () => {
       const box = $('st2-snap-list');
       box.innerHTML = loadingHTML(sw('storageLoading', 'loading…'));
       try {
-        const v = await api('/v1/backup');
+        const v = await apiDetailed('/v1/backup');
         const snaps = arr(obj(v).snapshots).map(obj);
         if (!snaps.length) {
           box.innerHTML = emptyHTML('backup', sw('noSnapshots', 'no snapshots yet'));
@@ -1632,7 +1720,7 @@ PAGES.storage = {
           const when = fmtWhen(s.created_at_ms);
           const label = s.id || when;
           return `
-          <tr data-snap="${esc(s.id)}">
+          <tr data-snap="${esc(s.id)}" data-mode="${esc(s.mode)}" data-redacted="${s.redacted ? '1' : '0'}">
             <th scope="row"><b>${esc(when)}</b></th>
             <td>${window.ui && window.ui.badge ? window.ui.badge(s.mode, s.mode === 'redacted' ? 'warn' : '') : `<span class="ui-chip${s.mode === 'redacted' ? ' warn' : ''}">${esc(s.mode)}</span>`}</td>
             <td class="num">${esc(s.documents)} docs</td>
@@ -1660,21 +1748,23 @@ PAGES.storage = {
                 if (act === 'delete') {
                   if (!(await confirmAction(cw('delete', 'Delete'), cw('confirmDeleteSnapshot', 'Delete this snapshot? This cannot be undone.'), cw('delete', 'Delete')))) return;
                   b.disabled = true;
-                  const r = await fetch('/v1/backup/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeader() });
-                  if (!r.ok) throw new Error('HTTP ' + r.status);
+                  await fetchChecked('/v1/backup/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeader() });
                   msg('ok', sw('snapshotDeleted', 'snapshot deleted'));
                   await loadSnapshots();
+                  await loadStatus();
                   return;
                 }
-                if (act === 'restore' && !allowRedacted) {
+                // Only a redacted snapshot needs the opt-in; a full one
+                // restores without it (the server refuses redacted
+                // restores unless allow_redacted=1 is sent).
+                if (act === 'restore' && tr.dataset.redacted === '1' && !allowRedacted) {
                   msg('err', sw('allowRedactedNeeded', 'tick "allow restoring redacted backups" to restore a redacted file'));
                   return;
                 }
                 if (act === 'restore' && !(await confirmAction(sw('restore', 'Restore'), sw('confirmRestoreSnapshot', 'Restore this snapshot over the live documents? This rewrites current state.'), sw('restore', 'Restore')))) return;
                 b.disabled = true;
                 if (act === 'download') {
-                  const r = await fetch('/v1/backup/' + encodeURIComponent(id), { headers: authHeader() });
-                  if (!r.ok) throw new Error('HTTP ' + r.status);
+                  const r = await fetchChecked('/v1/backup/' + encodeURIComponent(id), { headers: authHeader() });
                   const blob = await r.blob();
                   const a = document.createElement('a');
                   a.href = URL.createObjectURL(blob);
@@ -1684,14 +1774,18 @@ PAGES.storage = {
                   b.disabled = false;
                   return;
                 }
-                const q = act === 'restore-dry' ? '?dry_run=1' : '';
-                const r = await fetch('/v1/backup/' + encodeURIComponent(id) + '/restore' + q, {
+                const dry = act === 'restore-dry';
+                const q = dry ? '?dry_run=1' : (allowRedacted ? '?allow_redacted=1' : '');
+                const r = await fetchChecked('/v1/backup/' + encodeURIComponent(id) + '/restore' + q, {
                   method: 'POST', headers: authHeader(),
                 });
-                if (!r.ok) throw new Error('HTTP ' + r.status);
-                const j = await r.json();
-                if (j.restart_required) $('st2-restart').hidden = false;
-                msg('ok', act === 'restore-dry' ? sw('dryRunOk', 'preview — nothing was written') : sw('restored', 'restored'));
+                const j = await r.json().catch(() => ({}));
+                if (obj(j).restart_required) $('st2-restart').hidden = false;
+                showBackupResult(dry ? sw('dryRunResult', 'Restore preview') : sw('restoreResult', 'Restore report'), j, dry);
+                msg('ok', dry
+                  ? `${sw('dryRunOk', 'preview — nothing was written')}${obj(j).documents != null ? ` · ${obj(j).documents} ${cw('documents', 'documents')}` : ''}${obj(j).mode ? ` · ${obj(j).mode}` : ''}`
+                  : `${sw('restored', 'restored')} — ${reportSummary(j)}`);
+                if (!dry) await loadSnapshots();
               } catch (err) {
                 msg('err', String(err.message || err));
               } finally {
@@ -1713,14 +1807,16 @@ PAGES.storage = {
       const box = $('st2-status');
       box.innerHTML = loadingHTML(sw('storageLoading', 'loading…'));
       try {
-        const v = await api('/v1/backup');
-        const s = arr(obj(v).snapshots);
-        $('st2-summary-line').textContent = `${s.length} ${sw('snapshots', 'Snapshots')} · ${fmtBytes(obj(v).total_bytes || 0)}`;
+        const v = await apiDetailed('/v1/backup');
+        const s = arr(obj(v).snapshots).map(obj);
+        const redacted = s.filter((x) => x.redacted || x.mode === 'redacted').length;
+        $('st2-summary-line').textContent = `${s.length} ${sw('snapshots', 'Snapshots')} · ${fmtBytes(obj(v).total_bytes || 0)}${obj(v).format_version != null ? ` · format v${obj(v).format_version}` : ''}`;
         box.innerHTML = `
           <dl class="st-stats">
             <div class="st-stat"><dt>${esc(sw('snapshots', 'Snapshots'))}</dt><dd>${s.length}</dd></div>
             <div class="st-stat"><dt>${esc(sw('stored', 'Stored'))}</dt><dd>${fmtBytes(obj(v).total_bytes || 0)}</dd></div>
-            <div class="st-stat"><dt>${esc(sw('dataDir', 'data dir'))}</dt><dd class="st-stat-path" title="${esc(obj(v).data_dir)}">${esc(obj(v).data_dir)}</dd></div>
+            <div class="st-stat"><dt>${esc(sw('snapshotModes', 'full / redacted'))}</dt><dd>${s.length - redacted} / ${redacted}</dd></div>
+            <div class="st-stat"><dt>${esc(sw('dataDir', 'data dir'))}</dt><dd class="st-stat-path" aria-label="${esc(sw('dataDirHidden', 'configured data directory, path hidden'))}">••••</dd></div>
             <div class="st-stat"><dt>${esc(sw('formatVersion', 'format'))}</dt><dd>v${esc(obj(v).format_version)}</dd></div>
           </dl>`;
       } catch (e) {
@@ -1733,8 +1829,7 @@ PAGES.storage = {
     });
 
     const download = async (url, name) => {
-      const r = await fetch(url, { headers: authHeader() });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const r = await fetchChecked(url, { headers: authHeader() });
       const blob = await r.blob();
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -1778,9 +1873,17 @@ PAGES.storage = {
       try {
         const j = JSON.parse(text);
         const docs = arr(obj(j).documents).map(obj);
-        const present = docs.filter((d) => d.present !== false);
+        const present = docs.filter((d) => d.present);
+        const absent = docs.length - present.length;
+        const facts = [
+          fmtWhen(j.created_at_ms || 0),
+          j.format_version ? 'format v' + j.format_version : '',
+          j.app_version ? 'app ' + j.app_version : '',
+          `${present.length} ${cw('documents', 'documents')}${absent ? ` (${absent} absent)` : ''}`,
+          j.total_bytes != null ? fmtBytes(j.total_bytes) : '',
+        ].filter(Boolean);
         $('st2-summary').innerHTML = `
-          <div><b>${esc(name)}</b> <span class="muted small">${esc(fmtWhen(j.created_at_ms || 0))} · ${esc(j.format_version ? 'v' + j.format_version : '?')} · ${present.length} ${esc(cw('documents', 'documents'))}</span></div>
+          <div><b>${esc(name)}</b> <span class="muted small">${esc(facts.join(' · '))}</span></div>
           <div class="small muted st-summary-mode">
             ${esc(sw('importSummaryMode', 'mode'))}: <span class="ui-chip${j.mode === 'redacted' ? ' warn' : ''}">${esc(j.mode)}</span>${j.mode === 'redacted' ? ' — redacted, will be refused unless allowed' : ''}
           </div>
@@ -1797,12 +1900,12 @@ PAGES.storage = {
       if (!f) return;
       const text = await f.text();
       clearRestore();
+      if ($('st2-result')) $('st2-result').innerHTML = '';
       $('st2-summary').innerHTML = loadingHTML(sw('inspecting', 'Inspecting backup file'));
       try {
-        const r = await fetch('/v1/backup/inspect', {
+        const r = await fetchChecked('/v1/backup/inspect', {
           method: 'POST', headers: { ...authHeader(), 'content-type': 'application/json' }, body: text,
         });
-        if (!r.ok) throw new Error('HTTP ' + r.status);
         const j = await r.json();
         showSummary(f.name, JSON.stringify(j), text);
       } catch (e) {
@@ -1815,17 +1918,21 @@ PAGES.storage = {
       if (!pending) return;
       if (btn) btn.disabled = true;
       try {
-        const r = await fetch('/v1/backup/restore?dry_run=' + (dry ? '1' : '0') + '&allow_redacted=' + (allowRedacted ? '1' : '0'), {
+        const r = await fetchChecked('/v1/backup/restore?dry_run=' + (dry ? '1' : '0') + '&allow_redacted=' + (allowRedacted ? '1' : '0'), {
           method: 'POST', headers: { ...authHeader(), 'content-type': 'application/json' }, body: pending.value,
         });
         const j = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(j.error?.message || ('HTTP ' + r.status));
-        if (dry) { msg('ok', sw('dryRunOk', 'preview — nothing was written')); return; }
+        showBackupResult(dry ? sw('dryRunResult', 'Restore preview') : sw('restoreResult', 'Restore report'), j, dry);
+        if (dry) {
+          msg('ok', `${sw('dryRunOk', 'preview — nothing was written')}${obj(j).documents != null ? ` · ${obj(j).documents} ${cw('documents', 'documents')}` : ''}${obj(j).would_restore ? ` · ${obj(j).would_restore}` : ''}`);
+          return;
+        }
         $('st2-restart').hidden = false;
         $('st2-actions').hidden = true;
         clearRestore();
-        msg('ok', sw('restored', 'restored — restart to apply'));
+        msg('ok', `${sw('restored', 'restored — restart to apply')} · ${reportSummary(j)}`);
         await loadSnapshots();
+        await loadStatus();
       } catch (e) {
         msg('err', String(e.message || e));
       } finally {
@@ -1866,8 +1973,15 @@ PAGES.storage = {
       const btn = $('st2-snap-create');
       btn.disabled = true;
       try {
-        const snap = await api('/v1/backup', { method: 'PUT' });
-        msg('ok', sw('snapshotCreated', 'snapshot created') + (snap && snap.id ? ': ' + snap.id : ''));
+        const snap = obj(await apiDetailed('/v1/backup', { method: 'PUT' }));
+        const facts = [
+          snap.mode || '',
+          snap.documents != null ? `${snap.documents} ${cw('documents', 'documents')}` : '',
+          snap.bytes != null ? fmtBytes(snap.bytes) : '',
+          snap.app_version ? 'app ' + snap.app_version : '',
+          snap.created_at_ms ? fmtWhen(snap.created_at_ms) : '',
+        ].filter(Boolean);
+        msg('ok', sw('snapshotCreated', 'snapshot created') + (facts.length ? ' — ' + facts.join(' · ') : ''));
         await loadSnapshots();
         await loadStatus();
       } catch (e) {
@@ -1876,7 +1990,7 @@ PAGES.storage = {
         btn.disabled = false;
       }
     });
-    $('st2-snap-refresh').addEventListener('click', loadSnapshots);
+    $('st2-snap-refresh').addEventListener('click', async () => { await loadSnapshots(); await loadStatus(); });
     await loadSnapshots();
     await loadStatus();
   },
@@ -2172,11 +2286,265 @@ PAGES.freetiers = {
       <div class="chip-row" id="ft-cats" style="margin-top:0"></div>
     </div></div>
     <div id="ft-summary" class="muted small" style="margin:10px 0"></div>
-    <div id="ft-grid" class="card-grid4"><span class="muted">${esc(cw('loading', 'loading…'))}</span></div>`;
+    <div id="ft-grid" class="card-grid4"><span class="muted">${esc(cw('loading', 'loading…'))}</span></div>
+    <section class="section-card" aria-labelledby="ft-disc-h" style="margin-top:18px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <h2 id="ft-disc-h" style="margin:0">${esc(pw('discoveredCandidates', 'Discovered candidates'))}</h2>
+        <span class="muted small" id="ft-disc-summary" role="status" aria-live="polite">—</span>
+        <span style="margin-left:auto">
+          <button type="button" class="ui-btn ghost" id="ft-disc-refresh" aria-label="${esc(pw('refreshDiscovery', 'Refresh discovered candidates from catalogs'))}"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> ${esc(cw('refresh', 'Refresh'))}</button>
+        </span>
+      </div>
+      <p class="muted small">${esc(pw('discoveredNote', 'Free providers found in external catalogs. Candidates only — never auto-enabled; probe one, then create a provider connection to use it. Refresh re-pulls the catalogs.'))}</p>
+      <div id="ft-disc-note" aria-live="polite"></div>
+      <div id="ft-disc"><span class="muted">${esc(cw('loading', 'loading…'))}</span></div>
+    </section>`;
   },
   after: async () => {
     const pw = (k, fb) => T('providers.' + k) || fb;
     const cw = (k, fb) => T('common.' + k) || fb;
+
+    // ── discovered candidates (/v1/discovery/candidates + /probe) ──
+    // Independent of the catalog grid above: a discovery failure must not
+    // blank the free-tiers page, and vice versa.
+    const prim = window.uiPrimitives || {};
+    const discBox = $('ft-disc');
+    let candidates = [];
+    let discMeta = {};
+    let discBusy = false;
+    const discLoading = (label) => (prim.stateLoading ? prim.stateLoading(label) : `<div class="na-note" role="status">${esc(label)}</div>`);
+    const discEmpty = (text) => (prim.stateEmpty ? prim.stateEmpty('travel_explore', text) : `<div class="na-note">${esc(text)}</div>`);
+    const discError = (text) => (prim.stateError
+      ? prim.stateError(text, 'data-disc-retry="1"')
+      : `<div class="na-note" role="alert">${esc(text)} <button type="button" class="ui-btn ghost" data-disc-retry="1">Retry</button></div>`);
+    const fmtWhenDisc = (ms) => {
+      const n = Number(ms);
+      return Number.isFinite(n) && n > 0 ? new Date(n).toLocaleString() : '';
+    };
+    const chip = (text, tone) => `<span class="ui-chip${tone ? ' ' + tone : ''}">${esc(text)}</span>`;
+    // Link labels show the host only (paths/IPs stay out of the rendered
+    // text); the href itself is the catalog URL, http(s)-checked.
+    const hostLabel = (url) => {
+      try {
+        const h = new URL(url).hostname;
+        return /^(?:\d{1,3}\.){3}\d{1,3}$/.test(h) ? '•••.•••.•••.•••' : h;
+      } catch { return ''; }
+    };
+    const extLink = (url, label) => {
+      const href = safeHttpUrl(url);
+      return href ? `<a class="mini" href="${esc(href)}" target="_blank" rel="noreferrer" aria-label="${esc(label)} (${esc(hostLabel(href))})">${esc(label)}</a>` : '';
+    };
+    const quotaText = (q) => {
+      const o = obj(q);
+      const parts = [
+        ['rpm', 'req/min'], ['rpd', 'req/day'], ['tpm', 'tok/min'],
+        ['tpd', 'tok/day'], ['monthly_token_budget', 'tok/month'],
+      ].filter(([k]) => o[k] != null && Number.isFinite(Number(o[k])))
+        .map(([k, unit]) => `${Number(o[k]).toLocaleString('en-US')} ${unit}`);
+      return parts.length ? parts.join(' · ') : '—';
+    };
+    const verdictTone = (v) => (v === 'free' ? 'ok' : v === 'paid_or_invalid' ? 'err' : 'warn');
+
+    const drawDiscovery = () => {
+      if (!discBox || $('ft-disc') !== discBox) return;
+      const summary = $('ft-disc-summary');
+      if (summary) {
+        summary.textContent = `${discMeta.total ?? candidates.length} candidates · ${discMeta.auto_free_eligible ?? candidates.filter((c) => c.auto_free_eligible).length} auto-free eligible`;
+      }
+      const note = $('ft-disc-note');
+      if (note) {
+        note.innerHTML = discMeta.refresh_error
+          ? `<div class="ui-error" role="alert">${esc(pw('discoveryRefreshFailed', 'Catalog refresh failed — showing the last saved list.'))} ${esc(scrubDetail(discMeta.refresh_error))}</div>`
+          : (discMeta.refreshed ? `<p class="muted small" role="status">${esc(pw('discoveryRefreshed', 'Catalogs refreshed.'))}</p>` : '');
+      }
+      if (!candidates.length) {
+        discBox.innerHTML = discEmpty(pw('noCandidates', 'No discovered candidates yet — Refresh pulls the external catalogs.'));
+        return;
+      }
+      const rows = candidates.map((c, i) => {
+        const guard = obj(c.guard);
+        const reasons = arr(guard.reasons).map(String).filter(Boolean);
+        const probe = obj(c.last_probe);
+        const models = arr(c.models).map(String).filter(Boolean);
+        const sources = arr(c.sources).map(String).filter(Boolean);
+        const verifiedBits = [
+          c.verified_by ? `verified: ${c.verified_by}` : '',
+          fmtWhenDisc(c.verified_at_ms),
+          c.catalog_verified_at ? `catalog: ${c.catalog_verified_at}` : '',
+        ].filter(Boolean);
+        return `<tr>
+          <th scope="row"><b>${esc(c.name || c.id)}</b> ${chip(c.category || '—', 'accent')}
+            ${c.offering ? `<div class="muted small">${esc(c.offering)}</div>` : ''}
+            ${c.limits ? `<div class="muted small">${esc(c.limits)}</div>` : ''}
+            ${verifiedBits.length ? `<div class="muted small">${esc(verifiedBits.join(' · '))}</div>` : ''}
+          </th>
+          <td>${guard.blocked ? chip('guard blocked', 'err') : chip('guard clear', 'ok')}
+            ${reasons.length ? `<div class="small">${reasons.map((r) => esc(r)).join('<br>')}</div>` : ''}</td>
+          <td><div class="small">trains on data: ${c.trains_on_data == null ? chip('unknown', 'warn') : c.trains_on_data ? chip('yes', 'err') : chip('no', 'ok')}</div>
+            <div class="small">card required: ${c.card_required ? chip('yes', 'warn') : chip('no', 'ok')}</div></td>
+          <td class="small">${esc(quotaText(c.quota))}</td>
+          <td class="small">${models.length
+            ? `<details><summary aria-label="${esc(models.length + ' models for ' + (c.name || c.id))}">${models.length} ${esc(cw('models', 'models'))}</summary><ul class="st-doc-list">${models.slice(0, 12).map((m) => `<li>${esc(m)}</li>`).join('')}${models.length > 12 ? `<li class="muted">+${models.length - 12} more</li>` : ''}</ul></details>`
+            : '—'}</td>
+          <td><div>${c.auto_free_eligible ? chip('auto-free eligible', 'ok') : chip('not auto-free eligible', '')}</div>
+            <div>${c.enabled ? chip('enabled', 'ok') : chip('disabled', '')}</div>
+            ${c.source ? `<div class="muted small">source: ${esc(c.source)}${sources.length ? ` (${sources.length})` : ''}</div>` : ''}</td>
+          <td class="small">${c.last_probe
+            ? `${chip(probe.verdict || 'unknown', verdictTone(probe.verdict))}${probe.status != null ? ` <span class="muted">HTTP ${esc(probe.status)}</span>` : ''}${fmtWhenDisc(probe.at_ms) ? `<div class="muted">${esc(fmtWhenDisc(probe.at_ms))}</div>` : ''}${probe.detail ? `<div class="muted" title="${esc(scrubDetail(probe.detail))}">${esc(scrubDetail(probe.detail).slice(0, 120))}</div>` : ''}`
+            : '<span class="muted">not probed</span>'}</td>
+          <td><div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${extLink(c.key_url, pw('getKey', 'get key'))}
+            ${extLink(c.url, pw('siteLabel', 'site'))}
+            ${extLink(c.api_base_url, 'API')}
+            ${sources.slice(0, 2).map((s, n) => extLink(s, 'source ' + (n + 1))).join('')}
+          </div></td>
+          <td><button type="button" class="ui-btn ghost" data-disc-probe="${i}" aria-label="${esc(pw('probeCandidate', 'Probe'))} ${esc(c.name || c.id)}">${esc(pw('probe', 'Probe'))}</button></td>
+        </tr>`;
+      }).join('');
+      discBox.innerHTML = `<div class="ui-table-wrap" tabindex="0" role="region" aria-label="${esc(pw('candidatesTable', 'Discovered candidates table, scrollable'))}">
+        <table class="ui-tbl"><caption class="sr-only">${esc(pw('discoveredCandidates', 'Discovered candidates'))}</caption>
+        <thead><tr>
+          <th scope="col">candidate</th><th scope="col">guard</th><th scope="col">data / card</th>
+          <th scope="col">quota</th><th scope="col">models</th><th scope="col">eligibility</th>
+          <th scope="col">last probe</th><th scope="col">links</th>
+          <th scope="col"><span class="sr-only">actions</span></th>
+        </tr></thead><tbody>${rows}</tbody></table></div>`;
+    };
+
+    const loadDiscovery = async (refresh) => {
+      if (discBusy || !discBox) return;
+      discBusy = true;
+      const btn = $('ft-disc-refresh');
+      if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
+      if (!candidates.length) discBox.innerHTML = discLoading(pw('loadingCandidates', 'Loading discovered candidates'));
+      else if ($('ft-disc-summary')) $('ft-disc-summary').textContent = pw('refreshingDiscovery', 'Refreshing catalogs…');
+      try {
+        const j = obj(await apiDetailed('/v1/discovery/candidates' + (refresh ? '?refresh=1' : '')));
+        if ($('ft-disc') !== discBox) return;
+        candidates = arr(j.candidates).map(obj);
+        discMeta = j;
+        drawDiscovery();
+      } catch (e) {
+        if ($('ft-disc') !== discBox) return;
+        if ($('ft-disc-summary')) $('ft-disc-summary').textContent = pw('discoveryUnavailable', 'discovery unavailable');
+        discBox.innerHTML = discError(`${pw('candidatesFailed', 'Could not load discovered candidates.')} ${e && e.message ? e.message : ''}`);
+      } finally {
+        discBusy = false;
+        const b = $('ft-disc-refresh');
+        if (b && $('ft-disc') === discBox) { b.disabled = false; b.removeAttribute('aria-busy'); }
+      }
+    };
+
+    // Probe dialog: optional write-only API key (password input, cleared
+    // before the request is even sent, never stored/logged/echoed) and an
+    // optional model. The server records the verdict; it never enables.
+    const openProbe = (c) => {
+      const models = arr(c.models).map(String).filter(Boolean);
+      const body = `
+        <p class="muted small">${esc(pw('probeNote', 'Sends one 1-token chat request to this candidate and records whether it answers for free. Probing never enables the candidate.'))}</p>
+        <div class="ui-field">
+          <label for="ft-probe-model">${esc(pw('probeModel', 'model (optional)'))}</label>
+          <input type="text" id="ft-probe-model" list="ft-probe-models" value="${esc(models[0] || '')}" autocomplete="off" aria-describedby="ft-probe-model-help">
+          <datalist id="ft-probe-models">${models.map((m) => `<option value="${esc(m)}"></option>`).join('')}</datalist>
+          <span class="ui-help" id="ft-probe-model-help">${esc(pw('probeModelHelp', 'Defaults to the first listed model.'))}</span>
+        </div>
+        <div class="ui-field">
+          <label for="ft-probe-key">${esc(pw('probeKey', 'API key (optional)'))}</label>
+          <input type="password" id="ft-probe-key" autocomplete="off" aria-describedby="ft-probe-key-help">
+          <span class="ui-help" id="ft-probe-key-help">${esc(pw('probeKeyHelp', 'Leave blank to probe unauthenticated. The key is sent only to this candidate (https only), never stored, logged, or shown back.'))}</span>
+        </div>
+        <div id="ft-probe-result" aria-live="polite"></div>`;
+      const foot = `<button type="button" class="ui-btn ghost" data-probe-act="cancel">${esc(cw('cancel', 'Cancel'))}</button>
+        <button type="button" class="ui-btn primary" data-probe-act="run">${esc(pw('probe', 'Probe'))}</button>`;
+      let rootEl = null;
+      let legacyModal = false;
+      const clearKey = () => { const k = rootEl && rootEl.querySelector('#ft-probe-key'); if (k) k.value = ''; };
+      const close = () => {
+        clearKey();
+        if (legacyModal) { if ($('modal')) $('modal').style.display = 'none'; }
+        else if (prim.closeDialog) prim.closeDialog();
+      };
+      const mount = (root) => {
+        rootEl = root;
+        root.querySelector('[data-probe-act="cancel"]').addEventListener('click', close);
+        root.querySelector('[data-probe-act="run"]').addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          const keyInput = root.querySelector('#ft-probe-key');
+          const modelInput = root.querySelector('#ft-probe-model');
+          const result = root.querySelector('#ft-probe-result');
+          let key = keyInput.value.trim();
+          const model = modelInput.value.trim();
+          keyInput.value = '';
+          btn.disabled = true;
+          result.innerHTML = discLoading(pw('probing', 'Probing candidate'));
+          const scrubKey = (s) => scrubDetail(key ? String(s ?? '').split(key).join('••••') : s);
+          try {
+            const payload = { id: c.id };
+            if (key) payload.api_key = key;
+            if (model) payload.model = model;
+            const j = obj(await apiDetailed('/v1/discovery/probe', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(payload),
+            }));
+            const probe = obj(j.probe);
+            result.innerHTML = `<div class="small" role="status">
+              ${chip(probe.verdict || 'unknown', verdictTone(probe.verdict))}
+              ${probe.status != null ? `<span class="muted">HTTP ${esc(probe.status)}</span>` : ''}
+              <div>${j.auto_free_eligible ? chip('auto-free eligible', 'ok') : chip('not auto-free eligible', '')}
+              ${j.cached ? chip('cached verdict', '') : ''}</div>
+              ${probe.detail ? `<div class="muted">${esc(scrubKey(probe.detail))}</div>` : ''}
+              ${j.note ? `<div class="muted">${esc(scrubKey(j.note))}</div>` : ''}
+            </div>`;
+            // Reflect the persisted verdict in the table behind the dialog.
+            c.last_probe = probe;
+            if (typeof j.auto_free_eligible === 'boolean') c.auto_free_eligible = j.auto_free_eligible;
+            // Only a definitive verdict sets verified_by=probe server-side;
+            // an unknown one must not mask the previous verification.
+            if (probe.verdict === 'free' || probe.verdict === 'paid_or_invalid') {
+              c.verified_by = 'probe';
+              c.verified_at_ms = probe.at_ms || Date.now();
+            }
+            drawDiscovery();
+          } catch (err) {
+            result.innerHTML = `<div class="ui-error" role="alert">${esc(pw('probeFailed', 'Probe failed.'))} ${esc(scrubKey(err && err.message ? err.message : err))}</div>`;
+          } finally {
+            key = '';
+            clearKey();
+            btn.disabled = false;
+          }
+        });
+      };
+      if (prim.openModal) {
+        prim.openModal({
+          title: `${pw('probe', 'Probe')} — ${c.name || c.id}`,
+          body, foot,
+          initialFocus: '#ft-probe-model',
+          onClose: clearKey,
+          mount,
+        });
+      } else if ($('modal') && $('modal-card')) {
+        legacyModal = true;
+        // Legacy modal shell (same pattern as the language picker).
+        $('modal-card').innerHTML = `<h2 style="text-transform:none;letter-spacing:0;font-size:15px">${esc(pw('probe', 'Probe'))} — ${esc(c.name || c.id)}</h2>${body}<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">${foot}</div>`;
+        $('modal').style.display = 'flex';
+        mount($('modal-card'));
+        const m = $('modal-card').querySelector('#ft-probe-model');
+        if (m) m.focus();
+      }
+    };
+
+    if (discBox) {
+      discBox.addEventListener('click', (e) => {
+        if (e.target.closest('[data-disc-retry]')) { loadDiscovery(false); return; }
+        const b = e.target.closest('[data-disc-probe]');
+        if (b && candidates[Number(b.dataset.discProbe)]) openProbe(candidates[Number(b.dataset.discProbe)]);
+      });
+      const refreshBtn = $('ft-disc-refresh');
+      if (refreshBtn) refreshBtn.addEventListener('click', () => loadDiscovery(true));
+      loadDiscovery(false);
+    }
+
     const v = await api('/v1/free-tiers').catch(() => ({ summary: {}, tiers: [] }));
     const tiers = arr(obj(v).tiers).map(obj);
     const s = obj(obj(v).summary);
@@ -2331,6 +2699,7 @@ PAGES.playground = {
       <select id="pg-comp"><option value="">default</option><option value="off">off</option><option value="standard">standard</option><option value="aggressive">aggressive</option><option value="ultra">ultra</option><option value="rtk">rtk</option></select>
       <button type="button" class="ui-btn primary" id="pg-send" disabled><span class="material-symbols-outlined" aria-hidden="true">send</span> ${esc(gw('send', 'Send'))}</button>
     </div>
+    <p class="muted small pg-caps" id="pg-caps" aria-live="polite" aria-label="${esc(gw('modelCapabilities', 'Selected model capabilities'))}"></p>
     <section class="section-card pg-card" aria-labelledby="pg-request-h">
       <h3 id="pg-request-h">${esc(gw('request', 'Request'))}</h3>
       <div class="pg-field">
@@ -2377,6 +2746,46 @@ PAGES.playground = {
       out.setAttribute('aria-busy', on ? 'true' : 'false');
     }
 
+    // Capability line for the selected model, from the full /v1/models row
+    // (models.rs): contextLength/contextWindow, maxOutputTokens/maxTokens,
+    // supportsReasoning + thinkingLevels/reasoningEfforts + compat,
+    // supportsVision/supportsPdf, modalities/input, free/freeLane, isCombo.
+    // Only fields actually present render — combos lack free/freeLane/api,
+    // plain models lack isCombo.
+    function capabilityText(m) {
+      if (!m) return '';
+      const parts = [];
+      const num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v).toLocaleString('en-US') : '');
+      const ctx = num(m.contextLength ?? m.contextWindow);
+      if (ctx) parts.push(`context ${ctx}`);
+      const maxOut = num(m.maxOutputTokens ?? m.maxTokens);
+      if (maxOut) parts.push(`max output ${maxOut}`);
+      const reasoning = m.supportsReasoning ?? m.reasoning ?? m.supportsThinking;
+      if (typeof reasoning === 'boolean') {
+        const efforts = arr(m.thinkingLevels).map(String).filter(Boolean);
+        const effortKeys = efforts.length ? efforts : Object.keys(obj(m.reasoningEfforts));
+        const compat = obj(m.compat);
+        parts.push(reasoning
+          ? `reasoning${effortKeys.length ? ' (' + effortKeys.join('/') + ')' : ''}${compat.thinkingFormat ? ' · ' + compat.thinkingFormat : ''}`
+          : 'no reasoning');
+      }
+      if (typeof m.supportsVision === 'boolean') parts.push(m.supportsVision ? 'vision' : 'no vision');
+      if (typeof m.supportsPdf === 'boolean') parts.push(m.supportsPdf ? 'pdf' : 'no pdf');
+      const mods = arr(m.modalities).length ? arr(m.modalities) : arr(m.input);
+      if (mods.length) parts.push('input: ' + mods.map(String).join('+'));
+      if (m.free || m.freeLane) parts.push('free lane');
+      if (m.isCombo) parts.push('combo');
+      if (m.api) parts.push(String(m.api) + ' format');
+      return parts.join(' · ');
+    }
+    function drawCaps() {
+      const el = $('pg-caps');
+      if (!el) return;
+      const row = models.find((m) => m.id === modelSel.value) || null;
+      el.textContent = row ? capabilityText(row) : '';
+    }
+    modelSel.addEventListener('change', drawCaps);
+
     async function loadModels() {
       const state = $('pg-state');
       if (!state) return;
@@ -2390,6 +2799,7 @@ PAGES.playground = {
         if (!$('pg-state')) return;
         models = [];
         modelSel.innerHTML = `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
+        drawCaps();
         $('pg-summary').textContent = '—';
         state.innerHTML = prim
           ? prim.stateError('Could not load models. ' + (e && e.message ? e.message : ''), 'id="pg-retry"')
@@ -2399,10 +2809,13 @@ PAGES.playground = {
         return;
       }
       if (!$('pg-state')) return;
-      models = arr(obj(v).data).map((m) => obj(m).id).filter(Boolean);
-      modelSel.innerHTML = models.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join('')
+      // Keep the full rows: the capability line reads context/reasoning/
+      // vision/modalities off the selected row, not just its id.
+      models = arr(obj(v).data).map(obj).filter((m) => m.id);
+      modelSel.innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('')
         || `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
       modelSel.disabled = !models.length;
+      drawCaps();
       sendBtn.disabled = busy || !models.length;
       $('pg-summary').textContent = models.length
         ? `${models.length} ${gw('model', 'model')}${models.length === 1 ? '' : 's'}`

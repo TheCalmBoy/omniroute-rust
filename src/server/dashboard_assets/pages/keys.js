@@ -85,9 +85,18 @@
 .keys-tblwrap { overflow-x: auto; }
 /* fixed columns keep the masked key, which grows on reveal, in the widest slot */
 .keys-tbl thead th:nth-child(1) { width: 240px; }
-.keys-tbl thead th:nth-child(3) { width: 132px; }
-.keys-tbl thead th:nth-child(4) { width: 108px; }
-.keys-tbl thead th:nth-child(5) { width: 158px; }
+.keys-tbl thead th:nth-child(3) { width: 118px; }
+.keys-tbl thead th:nth-child(4) { width: 100px; }
+.keys-tbl thead th:nth-child(5) { width: 168px; }
+.keys-tbl thead th:nth-child(6) { width: 150px; }
+.keys-expires { white-space: nowrap; }
+.keys-expires .is-expired { color: var(--ui-err); font-weight: 600; }
+.keys-expires .is-soon { color: var(--ui-warn); }
+.keys-expiry-row { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
+.keys-expiry-row .ui-input { flex: 1 1 220px; max-width: 300px; min-width: 0; }
+.keys-expiry-bar { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap;
+  padding: var(--sp-2) var(--sp-4); border-bottom: 1px solid var(--table-cell-border); }
+.keys-expiry-bar .ui-input { flex: 0 1 240px; min-width: 0; }
 .keys-tbl th.keys-a { width: 140px; }
 .keys-tbl td.keys-a { text-align: right; }
 .keys-tbl td.keys-name-c { max-width: 240px; }
@@ -346,7 +355,7 @@
   .keys-tbl tbody td { height: auto; padding: 2px 0; border: 0; }
   .keys-tbl td.keys-a { text-align: left; padding-top: var(--sp-2); }
   .keys-tbl td.keys-name-c { max-width: none; }
-  .keys-tbl td.keys-created, .keys-tbl td.keys-used { display: inline-flex; margin-right: var(--sp-3); }
+  .keys-tbl td.keys-created, .keys-tbl td.keys-used, .keys-tbl td.keys-expires { display: inline-flex; margin-right: var(--sp-3); }
   .keys-tbl td.keys-created { align-items: center; gap: 4px; }
   .keys-cell-lbl { display: inline; color: var(--color-text-muted); font-size: var(--fs-1); }
   .keys-actions { opacity: 1; justify-content: flex-start; }
@@ -415,6 +424,105 @@
   }
 
   const fmtInt = (n) => Number(n || 0).toLocaleString();
+
+  // ── key expiry (expiresAtMs; null/0 = never) ───────────────────────────
+  const expiryMs = (k) => {
+    const v = Number(k && k.expiresAtMs);
+    return Number.isFinite(v) && v > 0 ? v : null;
+  };
+
+  function fmtDateTime(ms) {
+    const d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return '—';
+    return fmtDate(ms) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  // "in 12d" / "in 3h" / "expired 2d ago" — coarse on purpose.
+  function fmtExpiryRel(ms) {
+    const diff = Number(ms) - Date.now();
+    const abs = Math.abs(diff);
+    const unit = abs < 3600e3 ? [Math.max(1, Math.round(abs / 60e3)), 'm']
+      : abs < 86400e3 ? [Math.round(abs / 3600e3), 'h']
+      : abs < 86400e3 * 60 ? [Math.round(abs / 86400e3), 'd']
+      : [Math.round(abs / (86400e3 * 30.44)), 'mo'];
+    return diff <= 0
+      ? aw('expiredAgo', 'expired') + ' ' + unit[0] + unit[1] + ' ago'
+      : 'in ' + unit[0] + unit[1];
+  }
+
+  function expiryCell(k) {
+    const ms = expiryMs(k);
+    if (!ms) return `<span class="ui-muted">${esc(aw('neverExpires', 'never'))}</span>`;
+    const expired = ms <= Date.now();
+    const soon = !expired && ms - Date.now() < 7 * 86400e3;
+    const cls = expired ? 'is-expired' : (soon ? 'is-soon' : '');
+    return `<span class="ui-num ${cls}" title="${esc(fmtDateTime(ms))}">${esc(fmtDate(ms))}</span>`
+      + ` <small class="ui-muted ${cls}">· ${esc(fmtExpiryRel(ms))}</small>`;
+  }
+
+  function expirySummary(k) {
+    const ms = expiryMs(k);
+    return ms
+      ? aw('expires', 'Expires') + ' ' + fmtDateTime(ms) + ' (' + fmtExpiryRel(ms) + ')'
+      : aw('neverExpiresLong', 'No expiry — this key does not expire.');
+  }
+
+  // datetime-local value in local time (toISOString would shift by the zone).
+  function toLocalInput(ms) {
+    const d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return '';
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())
+      + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  // Editor markup shared by create + edit. `prefix` namespaces the ids.
+  function expiryFieldHtml(prefix, ms) {
+    const none = !ms;
+    return `<div class="keys-expiry-row">
+        <input class="ui-input" type="datetime-local" id="${prefix}-expiry"
+               value="${ms ? esc(toLocalInput(ms)) : ''}"${none ? ' disabled' : ''}
+               aria-label="${esc(aw('expiry', 'Expiry date and time'))}">
+        <label class="ui-check" for="${prefix}-noexpiry">
+          <input type="checkbox" id="${prefix}-noexpiry"${none ? ' checked' : ''}>
+          ${esc(aw('noExpiry', 'No expiry'))}
+        </label>
+        <button type="button" class="ui-btn ghost" id="${prefix}-expiry-clear">${esc(aw('clear', 'Clear'))}</button>
+      </div>
+      <span class="ui-help" id="${prefix}-expiry-help">${esc(aw('expiryHelp', 'After this time the key is expired. Leave “No expiry” ticked for a key that never expires.'))}</span>`;
+  }
+
+  // Wire an expiryFieldHtml block; returns a getter yielding epoch ms, or
+  // null for no-expiry. Throws (with a displayable message) on a half-set
+  // value, so a save can never silently drop an intended expiry.
+  function wireExpiry(root, prefix) {
+    const input = qs(root, '#' + prefix + '-expiry');
+    const none = qs(root, '#' + prefix + '-noexpiry');
+    const clear = qs(root, '#' + prefix + '-expiry-clear');
+    const sync = () => { if (input && none) input.disabled = none.checked; };
+    if (none) none.addEventListener('change', () => {
+      sync();
+      if (!none.checked && input && !input.value) {
+        input.value = toLocalInput(Date.now() + 30 * 86400e3);
+      }
+      if (!none.checked && input) { try { input.focus(); } catch (e) {} }
+    });
+    if (input) input.addEventListener('change', () => {
+      if (input.value && none) { none.checked = false; sync(); }
+    });
+    if (clear) clear.addEventListener('click', () => {
+      if (input) input.value = '';
+      if (none) none.checked = true;
+      sync();
+    });
+    sync();
+    return () => {
+      if (!input || (none && none.checked)) return null;
+      if (!input.value) throw new Error(aw('expiryPick', 'Pick an expiry date, or tick “No expiry”.'));
+      const ms = new Date(input.value).getTime();
+      if (!Number.isFinite(ms) || ms <= 0) throw new Error(aw('expiryInvalid', 'That expiry date is not valid.'));
+      return ms;
+    };
+  }
 
   // Clipboard with a non-secure-context fallback; never throws into the console.
   async function copyText(text, okMsg) {
@@ -549,6 +657,11 @@
          </label>
          <span class="keys-count" id="ks-count" role="status"></span>
          <button type="button" class="ui-btn ghost" id="ks-clear">${esc(aw('clearAll', 'Clear'))}</button>
+       </div>
+       <div class="keys-expiry-bar">
+         <span class="ui-eyebrow">${esc(aw('expiry', 'Expiry'))}</span>
+         ${expiryFieldHtml('ks', opts.expiresAtMs || null)}
+         <span class="ui-small ui-muted" role="status">${esc(expirySummary({ expiresAtMs: opts.expiresAtMs }))}</span>
        </div>
        <div class="keys-cols" id="ks-cols">
          <div class="keys-col">
@@ -793,15 +906,24 @@
         applyFilter();
       });
 
+      const readExpiry = wireExpiry(m, 'ks');
+
       qs(m, '#ks-cancel').addEventListener('click', closeDialog);
       qs(m, '#ks-save').addEventListener('click', async () => {
         const saveBtn = qs(m, '#ks-save');
         saveBtn.disabled = true;
         try {
+          const expiresAtMs = readExpiry();
+          if (expiresAtMs && expiresAtMs <= Date.now()
+              && !confirm(aw('expiryPastConfirm', 'That expiry is in the past — the key will be expired immediately. Save anyway?'))) {
+            saveBtn.disabled = false;
+            return;
+          }
           await opts.onSave({
             mode,
             models: Array.from(selModels).sort(),
             combos: Array.from(selCombos).sort(),
+            expiresAtMs,
           });
           closeDialog();
         } catch (e) {
@@ -888,6 +1010,7 @@
       </td>
       <td>${scopeChip(k)}</td>
       <td class="keys-created ui-muted ui-small"><span class="keys-cell-lbl">${esc(cw('created', 'created'))}</span> <span class="ui-num">${esc(fmtDate(k.created_at_ms))}</span></td>
+      <td class="keys-expires ui-small"><span class="keys-cell-lbl">${esc(aw('expires', 'expires'))}</span> ${expiryCell(k)}</td>
       <td class="keys-used">
         <span class="ui-num"><span class="keys-cell-lbl">${esc(aw('lastUsed', 'last used'))}</span> ${esc(fmtAgo(k.last_used_at_ms))}</span>
         <small class="ui-num"> · ${fmtInt(k.total_requests)} ${esc(aw('reqShort', 'req'))}</small>
@@ -918,6 +1041,7 @@
          <td><span class="ui-skel" style="width:${55 + ((i * 11) % 30)}%"></span></td>
          <td><span class="ui-skel" style="width:60%"></span></td>
          <td><span class="ui-skel" style="width:70%"></span></td>
+         <td><span class="ui-skel" style="width:65%"></span></td>
          <td><span class="ui-skel" style="width:50%"></span></td>
          <td></td>
        </tr>`).join('');
@@ -988,6 +1112,7 @@
                 <th>${esc(aw('keyColumn', 'Key'))}</th>
                 <th>${esc(aw('permissions', 'Access'))}</th>
                 <th>${esc(cw('created', 'Created'))}</th>
+                <th>${esc(aw('expires', 'Expires'))}</th>
                 <th>${esc(aw('lastUsed', 'Last used'))}</th>
                 <th class="keys-a"><span class="sr-only">${esc(cw('actions', 'Actions'))}</span></th>
               </tr>
@@ -1076,7 +1201,7 @@
       syncChrome();
       if (loadError) {
         tbody.innerHTML =
-          `<tr><td colspan="6" class="ui-statecell">
+          `<tr><td colspan="7" class="ui-statecell">
              <div class="ui-error" style="margin:12px">
                ${esc(aw('loadFailed', 'Could not load API keys'))} — ${esc(errText(loadError))}.
                <button type="button" class="ui-btn ghost" id="keys-retry" style="margin-left:8px">${esc(aw('retry', 'Retry'))}</button>
@@ -1088,7 +1213,7 @@
       }
       if (!all.length) {
         tbody.innerHTML =
-          `<tr><td colspan="6" class="ui-statecell">
+          `<tr><td colspan="7" class="ui-statecell">
              <div class="ui-empty">
                ${ICON('vpn_key')}
                <div>${esc(aw('emptyKeys', 'No API keys yet. Create one for each client that calls this gateway.'))}</div>
@@ -1103,7 +1228,7 @@
       const rows = visible();
       if (!rows.length) {
         tbody.innerHTML =
-          `<tr><td colspan="6" class="ui-statecell">
+          `<tr><td colspan="7" class="ui-statecell">
              <div class="ui-empty">
                ${ICON('search')}
                <div>${esc(aw('noMatch', 'No keys match this search or filter.'))}</div>
@@ -1283,17 +1408,24 @@
         mode: scopeMode(k),
         models: allowedModels(k),
         combos: allowedCombos(k),
+        expiresAtMs: expiryMs(k),
         catalog: catalogCache,
         loadCatalog: () => loadCatalog(false),
-        onSave: async ({ mode, models, combos }) => {
-          await patchKey(k.id, { model_access_mode: mode, allowed_models: models, allowed_combos: combos });
+        onSave: async ({ mode, models, combos, expiresAtMs }) => {
+          // expiresAtMs must ride with the scoping fields: the PATCH handler
+          // only applies update_fields (name/type/expiresAtMs) when a scoping
+          // field is present. null clears the expiry server-side.
+          await patchKey(k.id, {
+            model_access_mode: mode, allowed_models: models, allowed_combos: combos,
+            expiresAtMs: expiresAtMs == null ? null : expiresAtMs,
+          });
           toast(cw('saved', 'saved'));
           await load();
         },
       });
     }
 
-    function showSecret({ title, secret, id, canScope }) {
+    function showSecret({ title, secret, id, canScope, note }) {
       openDialog({
         title: title,
         width: 560,
@@ -1305,6 +1437,7 @@
               <button type="button" class="ui-btn ghost" id="sec-copy">${ICON('content_copy')}${esc(cw('copy', 'Copy'))}</button>
             </div>
             <p class="ui-muted ui-small">${esc(aw('secretUsage', 'Send it as Authorization: Bearer <key> to any /v1 endpoint.'))}</p>
+            ${note ? `<p class="ui-small" role="status">${esc(note)}</p>` : ''}
           </div>`,
         foot: `${canScope ? `<button type="button" class="ui-btn ghost" id="sec-scope">${esc(aw('editScope', 'Edit model access'))}</button>` : ''}
                <span class="ui-spacer"></span>
@@ -1356,12 +1489,17 @@
               </div>
               <span class="ui-help" id="kc-mode-help">${esc(aw('createScopeHelp', 'Restricted keys start empty — pick their models right after creating.'))}</span>
             </div>
+            <div class="ui-field">
+              <span>${esc(aw('expiry', 'Expiry'))}</span>
+              ${expiryFieldHtml('kc', null)}
+            </div>
           </div>`,
         foot: `<span class="ui-spacer"></span>
                <button type="button" class="ui-btn ghost" data-cancel>${esc(cw('cancel', 'Cancel'))}</button>
                <button type="button" class="ui-btn primary" id="kc-create">${esc(aw('create', 'Create key'))}</button>`,
         mount: (m) => {
           const nameEl = qs(m, '#kc-name');
+          const readExpiry = wireExpiry(m, 'kc');
           const sync = () => {
             qsa(m, '#kc-role button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.role === role)));
             qsa(m, '#kc-mode button').forEach((b) => {
@@ -1388,6 +1526,10 @@
           qs(m, '#kc-create').addEventListener('click', async () => {
             const btn = qs(m, '#kc-create');
             const name = (nameEl.value || '').trim() || 'default';
+            let expiresAtMs;
+            try { expiresAtMs = readExpiry(); } catch (e) { toast(errText(e), false); return; }
+            if (expiresAtMs && expiresAtMs <= Date.now()
+                && !confirm(aw('expiryPastConfirm', 'That expiry is in the past — the key will be expired immediately. Create anyway?'))) return;
             btn.disabled = true;
             try {
               const v = await api('/v1/api-keys', {
@@ -1404,6 +1546,26 @@
               });
               const created = (v && v.api_key) || null;
               if (!created || !created.key) throw new Error('the key was not returned');
+              // POST /v1/api-keys ignores expiresAtMs (create stores none), so
+              // set it with a follow-up scoping PATCH — the only PATCH shape
+              // that applies update_fields. A failure here must not swallow
+              // the one-time secret: surface it in the secret dialog instead.
+              let note = expiresAtMs
+                ? expirySummary({ expiresAtMs })
+                : aw('neverExpiresLong', 'No expiry — this key does not expire.');
+              if (expiresAtMs) {
+                try {
+                  await patchKey(created.id, {
+                    model_access_mode: mode, allowed_models: [], allowed_combos: [],
+                    expiresAtMs,
+                  });
+                } catch (e) {
+                  note = aw('expirySetFailed', 'Key created, but its expiry could not be set')
+                    + ' (' + errText(e) + '). '
+                    + aw('expirySetFailedHint', 'Set it from Edit model access on the key row.');
+                  toast(note, false);
+                }
+              }
               closeDialog();
               toast(aw('created', 'key created'));
               await load();
@@ -1412,6 +1574,7 @@
                 secret: created.key,
                 id: created.id,
                 canScope: scopeMode(created) === 'restricted',
+                note,
               });
             } catch (e) {
               btn.disabled = false;

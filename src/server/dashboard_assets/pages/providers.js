@@ -66,6 +66,9 @@
 .pv-facts dt { color: var(--color-text-muted); }
 .pv-facts dd { margin: 0; color: var(--color-text-main); overflow-wrap: anywhere; }
 .pv-empty-actions { display: flex; gap: var(--sp-2); justify-content: center; margin-top: var(--sp-1); }
+.pv-import-errors { margin: var(--sp-2) 0 0; padding-left: 18px; display: grid; gap: 3px;
+  max-height: 220px; overflow: auto; overflow-wrap: anywhere; }
+.pv-import-errors .pv-err-idx { color: var(--ui-err); font-weight: 600; white-space: nowrap; }
 .pv-avail-foot { display: flex; align-items: center; gap: var(--sp-2); }
 .pv-mrow-model { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .pv-mrow-model .ui-mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -649,9 +652,9 @@
             <option value="2000">2 s</option><option value="5000">5 s</option>
           </select></div>
         <div class="pvd-row"><div><b>Egress proxy</b>
-            <div class="ui-small ui-muted">Requests for this provider leave through this pool entry, or directly. Manage the pool on the Proxies page.</div></div>
+            <div class="ui-small ui-muted">Requests for this provider leave through this pool entry, or inherit the global upstream chain. Manage the pool and the chain on the Proxies page.</div></div>
           <select class="ui-select" id="pvd-proxy" data-provider="${esc(g.id)}" aria-label="Egress proxy for ${esc(g.id)}">
-            <option value="">None — direct</option>
+            <option value="">None — inherit global</option>
           </select></div>
         <div class="pvd-row" style="border-bottom:0;padding-top:0">
           <span class="ui-small ui-muted" id="pvd-proxy-out" role="status">Reading the pool…</span></div>
@@ -829,6 +832,19 @@
     return visibleGroups().groups.find((g) => g.id === id) || null;
   }
 
+  // Import responses carry errors[] as {index, error} per rejected entry;
+  // render every one (entry number + raw 0-based index) instead of reducing
+  // the batch to a count. Messages may echo pasted input — always esc().
+  function importErrorsHtml(errs) {
+    if (!errs || !errs.length) return '';
+    const rows = errs.map((e) => {
+      const idx = e && Number.isFinite(Number(e.index)) ? Number(e.index) : null;
+      const msg = (e && (e.error || e.message)) || 'rejected';
+      return `<li>${idx === null ? '' : `<span class="pv-err-idx">Entry ${idx + 1} (index ${idx}):</span> `}${esc(msg)}</li>`;
+    }).join('');
+    return `<ul class="pv-import-errors ui-small" role="alert">${rows}</ul>`;
+  }
+
   async function batchAddAccounts(g, root) {
     const out = root.querySelector('#pv-batch-out');
     const keys = String((root.querySelector('#pv-batch-keys') || {}).value || '')
@@ -849,8 +865,9 @@
       const added = num(res && res.imported);
       const errs = (res && res.errors) || [];
       if (out) {
-        out.textContent = added + ' added'
-          + (errs.length ? ' · ' + errs.length + ' rejected: ' + ((errs[0] && errs[0].error) || '') : '');
+        out.innerHTML = esc(added + ' added'
+          + (errs.length ? ' · ' + errs.length + ' rejected' : ''))
+          + importErrorsHtml(errs);
       }
       if (added) refresh();
     } catch (e) {
@@ -932,10 +949,20 @@
         api('/v1/providers/' + encodeURIComponent(provider) + '/proxy'),
       ]);
       const list = (pool && pool.proxies) || [];
-      sel.innerHTML = ['<option value="">None — direct</option>'].concat(list.map((p) =>
+      // GET /v1/proxies embeds the global chain, so the empty option can say
+      // what "none" actually inherits instead of claiming direct.
+      const up = (pool && pool.upstream) || null;
+      const upName = up && up.proxy ? (up.proxy.name || up.proxy.id) : null;
+      const inheritLabel = up && up.enabled
+        ? 'None — inherit global chain' + (upName ? ' (' + upName + ')' : '')
+        : 'None — inherit global (chain off — direct)';
+      const inheritNote = up && up.enabled
+        ? 'No provider proxy — requests inherit the global upstream chain' + (upName ? ' via ' + upName : '') + '.'
+        : 'No provider proxy — the global chain is off, so requests go direct.';
+      sel.innerHTML = [`<option value="">${esc(inheritLabel)}</option>`].concat(list.map((p) =>
         `<option value="${esc(p.id)}"${p.enabled === false ? ' disabled' : ''}>${esc(p.name || p.id)} · ${esc(p.kind)}${p.enabled === false ? ' (disabled)' : ''}</option>`)).join('');
       sel.value = (cur && cur.proxy_id) || '';
-      if (out) out.textContent = sel.value ? '' : 'No proxy assigned — requests go direct.';
+      if (out) out.textContent = sel.value ? '' : inheritNote;
       sel.addEventListener('change', async () => {
         sel.disabled = true;
         if (out) out.textContent = 'Saving…';
@@ -944,7 +971,7 @@
             method: 'PUT', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ proxy_id: sel.value || null }),
           });
-          if (out) out.textContent = sel.value ? 'Saved.' : 'Proxy cleared — requests go direct.';
+          if (out) out.textContent = sel.value ? 'Saved.' : 'Proxy cleared — ' + inheritNote;
           toast(sel.value ? 'Proxy assigned' : 'Proxy cleared');
         } catch (e) {
           if (out) out.textContent = (e && e.message) || 'Assignment failed';
@@ -1535,7 +1562,8 @@
           <textarea class="ui-textarea" id="pv-i-json" rows="10" spellcheck="false" placeholder='[{"provider":"openai","name":"main","api_key":"sk-..."}]'></textarea></div>
         <div style="display:flex;gap:8px">
           <button class="ui-btn ghost" data-act="i-template">${icon('download')}Template</button>
-        </div>`,
+        </div>
+        <div class="ui-small" id="pv-i-out" role="status"></div>`,
       foot: `<button class="ui-btn ghost" data-act="close">Cancel</button>
         <button class="ui-btn primary" data-act="i-go">Import</button>`,
       mount: (root) => {
@@ -1557,16 +1585,31 @@
     const list = Array.isArray(parsed) ? parsed : (parsed && parsed.connections);
     if (!Array.isArray(list) || !list.length) { say('No connections in that JSON', false); return; }
     el.disabled = true;
+    const out = root.querySelector('#pv-i-out');
+    if (out) out.textContent = 'Importing ' + list.length + '…';
     try {
       const r = await api('/v1/provider-connections/import', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ connections: list }),
       });
       const errs = (r && r.errors) || [];
-      say((r && r.imported ? r.imported : 0) + ' imported' + (errs.length ? ', ' + errs.length + ' errors' : ''), !errs.length);
-      closeDrawer();
-      await refresh();
+      const imported = (r && r.imported) || 0;
+      say(imported + ' imported' + (errs.length ? ', ' + errs.length + ' errors' : ''), !errs.length);
+      if (errs.length) {
+        // Keep the drawer open with the full per-entry list; the pasted JSON
+        // stays put so the operator can fix the rejected entries and retry.
+        if (out) {
+          out.innerHTML = esc(imported + ' imported · ' + errs.length
+            + ' rejected — fix these entries and import again:')
+            + importErrorsHtml(errs);
+        }
+        await refresh();
+      } else {
+        closeDrawer();
+        await refresh();
+      }
     } catch (e) {
+      if (out) out.textContent = 'Import failed: ' + ((e && e.message) || 'unknown error');
       say((e && e.message) || 'Import failed', false);
     } finally {
       el.disabled = false;

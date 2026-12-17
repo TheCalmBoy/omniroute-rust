@@ -8,8 +8,11 @@
  * Endpoints, and the fields each one really returns:
  *   GET /v1/history?limit&days        { days, limit, total, returned, writer, entries[] }
  *   GET /v1/logs?limit                { logs[] }
- *   GET /v1/usage/analytics           { summary, dailyTrend[], byModel[], byProvider[],
- *                                       activityMap{}, weeklyPattern[], errorBreakdown[], … }
+ *   GET /v1/usage/analytics           { summary{successRatePct, avgLatencyMs, firstRequest,
+ *                                       lastRequest, …}, dailyTrend[], byModel[]/byProvider[]
+ *                                       {…, lastUsed}, byServiceTier[], activityMap{},
+ *                                       weeklyPattern[]/weeklyTokens[]/weeklyCounts[],
+ *                                       errorBreakdown[{errorType, count}] }
  *   GET /v1/stats/providers           { providers[], sampled }
  *   GET /v1/stats                     { pid, uptime_s, requests, failures, … }
  * Request rows are state::RequestLogEntry: ts_ms, model, combo, combo_known,
@@ -178,6 +181,14 @@ html[data-theme="light"] .lg-counters .err { color: var(--ui-err); }
 .ua-week .l3 { background: color-mix(in srgb, var(--color-primary) 70%, var(--color-bg-alt)); }
 .ua-week .l4 { background: var(--color-primary); }
 .ua-week span { font-size: var(--fs-1); color: var(--color-text-muted); }
+.ua-week .wv { display: block; color: var(--color-text-main); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ua-week .wn { display: block; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ua-week-note { margin-top: var(--sp-2); }
+.ua-tier-note { padding: var(--sp-3) var(--sp-4); font-size: var(--fs-2); color: var(--color-text-muted); line-height: 1.55; }
+.ua-tier-note b { color: var(--color-text-main); font-weight: 600; }
+.ua-last { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ua-last small { display: block; color: var(--color-text-muted); font-size: var(--fs-1); }
+@media (max-width: 560px) { .ua-week .wn { display: none; } }
 .ua-err-num { color: color-mix(in srgb, var(--ui-err) 55%, white); font-weight: 600; }
 .ua-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: hidden; }
@@ -875,7 +886,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     data: null, provs: null, stats: null, rows: [],
     days: [], loading: true, error: null, seq: 0,
     range: 'all', fmt: 'compact', on: { requests: true, totalTokens: true, errs: true },
-    sort: { provider: ['requests', -1], model: ['requests', -1], key: ['requests', -1] },
+    sort: { provider: ['requests', -1], model: ['requests', -1], key: ['requests', -1], error: ['count', -1], tier: ['requests', -1] },
     wired: false, resizeT: null,
   };
 
@@ -971,6 +982,23 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const aria = cur === key ? ` aria-sort="${dir < 0 ? 'descending' : 'ascending'}"` : '';
     return `<th${num ? ' class="num"' : ''}${aria}><button type="button" class="ui-sort" data-sort="${table}:${key}">${esc(label)}</button></th>`;
   }
+  /* Analytics timestamps are ISO strings (iso_from_ms); sample rows carry
+     ts_ms. Normalise both to ms so last-used sorts and ages the same way. */
+  const msOf = (v) => {
+    if (v == null || v === '') return 0;
+    const n = typeof v === 'number' ? v : Date.parse(String(v));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const stampLabel = (v) => {
+    const ms = msOf(v);
+    return ms ? stampOf(ms).slice(0, 16) + ' UTC' : '—';
+  };
+  function lastUsedCell(v) {
+    const ms = msOf(v);
+    if (!ms) return '<span class="ui-muted">never</span>';
+    return `<span class="ua-last" title="${esc(stampOf(ms))} UTC">${esc(agoOf(ms))}<small>${esc(dayOf(ms))}</small></span>`;
+  }
+
   function tblWrap(html, label) {
     return uiH() ? uiH().tableWrap(html, { label }) : `<div class="ua-tbl-wrap">${html}</div>`;
   }
@@ -1128,15 +1156,17 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const prov = new Map(), model = new Map();
     for (const r of sample) {
       const p = providerOf(r), m = modelOf(r);
-      if (!prov.has(p)) prov.set(p, { provider: p, requests: 0, errors: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, lat: 0 });
+      if (!prov.has(p)) prov.set(p, { provider: p, requests: 0, errors: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, lat: 0, lastUsedMs: 0 });
       const a = prov.get(p);
       a.requests++; if (N(r.status) >= 400) a.errors++;
       a.promptTokens += N(r.prompt_tokens); a.completionTokens += N(r.completion_tokens);
       a.totalTokens += N(r.prompt_tokens) + N(r.completion_tokens); a.lat += N(r.latency_ms);
-      if (!model.has(m)) model.set(m, { model: m, provider: p, requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, lat: 0 });
+      a.lastUsedMs = Math.max(a.lastUsedMs, N(r.ts_ms));
+      if (!model.has(m)) model.set(m, { model: m, provider: p, requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, lat: 0, lastUsedMs: 0 });
       const b = model.get(m);
       b.requests++; b.promptTokens += N(r.prompt_tokens); b.completionTokens += N(r.completion_tokens);
       b.totalTokens += N(r.prompt_tokens) + N(r.completion_tokens); b.lat += N(r.latency_ms);
+      b.lastUsedMs = Math.max(b.lastUsedMs, N(r.ts_ms));
     }
     const fin = (rows) => rows.map((r) => ({ ...r, avgLatencyMs: r.requests ? r.lat / r.requests : 0 }));
     return { providers: fin([...prov.values()]), models: fin([...model.values()]) };
@@ -1144,6 +1174,11 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
 
   function providerRows(agg) {
     const circuit = new Map(((U.provs && U.provs.providers) || []).map((p) => [p.provider, p]));
+    /* /v1/stats/providers shadows byProvider for the All window but carries
+       no lastUsed — merge it back from the analytics rows (sample as fallback). */
+    const analyticsLast = new Map(((U.data && U.data.byProvider) || [])
+      .map((p) => [p.provider, msOf(p.lastUsed)]));
+    const sampleLast = new Map((agg.providers || []).map((p) => [p.provider, N(p.lastUsedMs)]));
     let rows;
     if (U.range === 'all' && U.provs && (U.provs.providers || []).length) {
       rows = U.provs.providers.map((r) => ({
@@ -1157,11 +1192,16 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         provider: p.provider, requests: N(p.requests), errors: null,
         avgLatencyMs: N(p.avgLatencyMs), promptTokens: N(p.promptTokens),
         completionTokens: N(p.completionTokens), totalTokens: N(p.totalTokens),
+        lastUsedMs: msOf(p.lastUsed),
       }));
     } else {
       rows = agg.providers;
     }
-    return rows.map((r) => ({ ...r, circuit: circuit.get(r.provider) || null }));
+    return rows.map((r) => ({
+      ...r,
+      lastUsedMs: N(r.lastUsedMs) || (U.range === 'all' ? analyticsLast.get(r.provider) : 0) || sampleLast.get(r.provider) || 0,
+      circuit: circuit.get(r.provider) || null,
+    }));
   }
 
   function providerTable(agg) {
@@ -1169,7 +1209,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined">dns</span><div>No provider has served a request in this window.</div></div>`;
     const total = Math.max(1, rows.reduce((s, r) => s + N(r.requests), 0));
     const html = `<table class="ui-tbl"><caption class="ua-sr">Usage by provider</caption>
-      <thead><tr>${sortTh('provider', 'provider', 'Provider')}${sortTh('provider', 'requests', 'Requests', 1)}<th class="num">Share</th>${sortTh('provider', 'errors', 'Errors', 1)}${sortTh('provider', 'avgLatencyMs', 'Avg latency', 1)}${sortTh('provider', 'totalTokens', 'Tokens in / out', 1)}<th>Circuit</th></tr></thead>
+      <thead><tr>${sortTh('provider', 'provider', 'Provider')}${sortTh('provider', 'requests', 'Requests', 1)}<th class="num">Share</th>${sortTh('provider', 'errors', 'Errors', 1)}${sortTh('provider', 'avgLatencyMs', 'Avg latency', 1)}${sortTh('provider', 'totalTokens', 'Tokens in / out', 1)}${sortTh('provider', 'lastUsedMs', 'Last used', 1)}<th>Circuit</th></tr></thead>
       <tbody>${rows.map((r) => {
         const c = r.circuit, cool = c ? N(c.cooldown_ms) : 0;
         const chip = !c ? '<span class="ui-muted">—</span>'
@@ -1183,6 +1223,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           <td class="num">${r.errors == null ? '—' : r.errors ? `<span class="ua-err-num">${fmtN(r.errors)}</span>` : '<span class="ui-muted">0</span>'}</td>
           <td class="num">${nMs(r.avgLatencyMs)}</td>
           <td class="num" title="${fmtTitle(r.promptTokens)} in · ${fmtTitle(r.completionTokens)} out">${fmtN(r.promptTokens)} <span class="ui-muted">/</span> ${fmtN(r.completionTokens)}</td>
+          <td class="num">${lastUsedCell(r.lastUsedMs)}</td>
           <td>${chip}${c && N(c.in_flight) ? ` <span class="ui-muted ui-small">${N(c.in_flight)} in flight</span>` : ''}</td></tr>`;
       }).join('')}</tbody></table>`;
     return tblWrap(html, 'Usage by provider, scrollable');
@@ -1195,11 +1236,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       promptTokens: N(m.promptTokens), completionTokens: N(m.completionTokens),
       totalTokens: N(m.totalTokens) || N(m.promptTokens) + N(m.completionTokens),
       avgLatencyMs: N(m.avgLatencyMs),
+      lastUsedMs: N(m.lastUsedMs) || msOf(m.lastUsed),
     })), 'model');
     if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined">model_training</span><div>No model usage in this window.</div></div>`;
     const total = Math.max(1, rows.reduce((s, r) => s + N(r.totalTokens), 0));
     const html = `<table class="ui-tbl"><caption class="ua-sr">Usage by model</caption>
-      <thead><tr>${sortTh('model', 'model', 'Model')}${sortTh('model', 'provider', 'Provider')}${sortTh('model', 'requests', 'Requests', 1)}${sortTh('model', 'promptTokens', 'Input', 1)}${sortTh('model', 'completionTokens', 'Output', 1)}${sortTh('model', 'totalTokens', 'Total', 1)}<th class="num">Share</th>${sortTh('model', 'avgLatencyMs', 'Avg latency', 1)}</tr></thead>
+      <thead><tr>${sortTh('model', 'model', 'Model')}${sortTh('model', 'provider', 'Provider')}${sortTh('model', 'requests', 'Requests', 1)}${sortTh('model', 'promptTokens', 'Input', 1)}${sortTh('model', 'completionTokens', 'Output', 1)}${sortTh('model', 'totalTokens', 'Total', 1)}<th class="num">Share</th>${sortTh('model', 'avgLatencyMs', 'Avg latency', 1)}${sortTh('model', 'lastUsedMs', 'Last used', 1)}</tr></thead>
       <tbody>${rows.map((r) => {
         const share = (N(r.totalTokens) / total) * 100;
         return `<tr><td><b>${esc(r.model)}</b></td><td>${esc(r.provider || '—')}</td>
@@ -1208,7 +1250,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           <td class="num" title="${fmtTitle(r.completionTokens)}">${fmtN(r.completionTokens)}</td>
           <td class="num" title="${fmtTitle(r.totalTokens)}">${fmtN(r.totalTokens)}</td>
           <td class="num">${uiH() ? uiH().shareBar({ label: r.model + ' token share', pct: share, inline: true }) : ''}<span class="ui-small ui-muted">${share.toFixed(1)}%</span></td>
-          <td class="num">${r.avgLatencyMs ? nMs(r.avgLatencyMs) : '—'}</td></tr>`;
+          <td class="num">${r.avgLatencyMs ? nMs(r.avgLatencyMs) : '—'}</td>
+          <td class="num">${lastUsedCell(r.lastUsedMs)}</td></tr>`;
       }).join('')}</tbody></table>`;
     return tblWrap(html, 'Usage by model, scrollable');
   }
@@ -1226,6 +1269,74 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         <td class="num">${r.cost > 0 ? '$' + r.cost.toFixed(2) : '<span class="ui-muted">not tracked</span>'}</td>
         <td>${r.lastUsed ? esc(String(r.lastUsed).slice(0, 10)) : '<span class="ui-muted">never</span>'}</td></tr>`).join('')}</tbody></table>`;
     return tblWrap(html, 'Usage by API key, scrollable');
+  }
+
+  /* errorBreakdown: [{ errorType: 'http_429' | 'unclassified', count }] over
+     the analytics window (not the 1D/7D sample), so label it as such. */
+  function errorCard() {
+    const raw = ((U.data && U.data.errorBreakdown) || []).filter((e) => e && N(e.count) > 0);
+    const totalErrs = raw.reduce((a, e) => a + N(e.count), 0);
+    const totalReqs = N(U.data && U.data.summary && U.data.summary.totalRequests);
+    const labelOf = (t) => {
+      const m = /^http_(\d{3})$/.exec(String(t || ''));
+      if (m) return 'HTTP ' + m[1] + (STATUS_TEXT[N(m[1])] ? ' · ' + STATUS_TEXT[N(m[1])] : '');
+      return t === 'unclassified' ? 'Unclassified (non-4xx)' : String(t || 'unknown');
+    };
+    if (!raw.length) {
+      return cardHtml('Errors by type', 'Analytics window · not range-scoped',
+        `<div class="ua-pad"><div class="ui-empty"><span class="material-symbols-outlined">check_circle</span><div>No errors in the analytics window.</div></div></div>`);
+    }
+    const rows = sortRows(raw.map((e) => ({
+      errorType: String(e.errorType || 'unknown'), count: N(e.count),
+      share: totalErrs ? (N(e.count) / totalErrs) * 100 : 0,
+      ofReqs: totalReqs ? (N(e.count) / totalReqs) * 100 : null,
+    })), 'error');
+    const html = `<table class="ui-tbl"><caption class="ua-sr">Errors by type, analytics window</caption>
+      <thead><tr>${sortTh('error', 'errorType', 'Error type')}${sortTh('error', 'count', 'Count', 1)}${sortTh('error', 'share', 'Share of errors', 1)}<th class="num">Of requests</th></tr></thead>
+      <tbody>${rows.map((r) => `<tr>
+        <td><b>${esc(labelOf(r.errorType))}</b> <span class="ui-muted ui-small ui-mono">${esc(r.errorType)}</span></td>
+        <td class="num" title="${fmtTitle(r.count)}"><span class="ua-err-num">${fmtN(r.count)}</span></td>
+        <td class="num">${uiH() ? uiH().shareBar({ label: labelOf(r.errorType) + ' share of errors', pct: r.share, inline: true }) : ''}<span class="ui-small ui-muted">${r.share.toFixed(1)}%</span></td>
+        <td class="num">${r.ofReqs == null ? '—' : r.ofReqs.toFixed(2) + '%'}</td>
+      </tr>`).join('')}</tbody></table>`;
+    return cardHtml('Errors by type',
+      `${fmtN(totalErrs)} errors · analytics window · not range-scoped`,
+      tblWrap(html, 'Errors by type, scrollable'));
+  }
+
+  /* byServiceTier is currently one hard-coded standard/0 row in the backend.
+     Show that honestly instead of inventing a tier split or savings figure;
+     if real tiers ever arrive, render them as a table. */
+  function serviceTierCard() {
+    const rows = ((U.data && U.data.byServiceTier) || []).filter((t) => t && typeof t === 'object');
+    const nameOf = (t) => String(t.label || t.serviceTier || 'unknown');
+    const anySavings = rows.some((t) => N(t.savings) > 0 || N(t.usageSavingsTokens) > 0);
+    const onlyStandard = rows.length <= 1 &&
+      rows.every((t) => String(t.serviceTier || t.label || 'standard').toLowerCase() === 'standard');
+    if (!rows.length || (onlyStandard && !anySavings)) {
+      const reqs = rows.length ? N(rows[0].requests) : 0;
+      return cardHtml('Service tier', 'Analytics window',
+        `<div class="ua-tier-note"><b>Not tracked.</b> The gateway reports a single
+          “standard” bucket${reqs ? ` (${fmtN(reqs)} requests)` : ''} with no per-tier
+          breakdown, so there is no tier split or savings figure to show.</div>`);
+    }
+    const total = Math.max(1, rows.reduce((a, t) => a + N(t.requests), 0));
+    const sorted = sortRows(rows.map((t) => ({
+      name: nameOf(t), requests: N(t.requests),
+      share: (N(t.requests) / total) * 100,
+      savings: N(t.savings), savedTokens: N(t.usageSavingsTokens),
+    })), 'tier');
+    const html = `<table class="ui-tbl"><caption class="ua-sr">Usage by service tier, analytics window</caption>
+      <thead><tr>${sortTh('tier', 'name', 'Tier')}${sortTh('tier', 'requests', 'Requests', 1)}<th class="num">Share</th>${anySavings ? `${sortTh('tier', 'savings', 'Savings', 1)}${sortTh('tier', 'savedTokens', 'Tokens saved', 1)}` : ''}</tr></thead>
+      <tbody>${sorted.map((r) => `<tr>
+        <td><b>${esc(r.name)}</b></td>
+        <td class="num" title="${fmtTitle(r.requests)}">${fmtN(r.requests)}</td>
+        <td class="num">${uiH() ? uiH().shareBar({ label: r.name + ' share', pct: r.share, inline: true }) : ''}<span class="ui-small ui-muted">${r.share.toFixed(1)}%</span></td>
+        ${anySavings ? `<td class="num">${r.savings > 0 ? '$' + r.savings.toFixed(2) : '—'}</td><td class="num">${r.savedTokens > 0 ? fmtN(r.savedTokens) : '—'}</td>` : ''}
+      </tr>`).join('')}</tbody></table>`;
+    return cardHtml('Service tier', 'Analytics window · not range-scoped',
+      tblWrap(html, 'Usage by service tier, scrollable'),
+      anySavings ? '' : 'Savings are not tracked by the gateway.');
   }
 
   function heatLevel(v, max) {
@@ -1248,8 +1359,24 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const cells = new Array(pad).fill(null).concat(recent);
     const max = Math.max(1, ...recent.map((e) => e.tokens));
     const busiest = recent.reduce((m, e) => (e.tokens > m.tokens ? e : m), recent[0]);
-    const weekly = (U.data && U.data.weeklyPattern) || [];
-    const wMax = Math.max(1, ...weekly.map((w) => N(w.totalTokens) || N(w.requests) || N(w.avgTokens)));
+    /* weeklyPattern[{day, avgTokens, totalTokens}] plus the parallel
+       weeklyTokens[] / weeklyCounts[] arrays (Sun-first, analytics window). */
+    const pattern = (U.data && U.data.weeklyPattern) || [];
+    const wTokens = (U.data && U.data.weeklyTokens) || [];
+    const wCounts = (U.data && U.data.weeklyCounts) || [];
+    const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const weekly = DAY_NAMES.map((day, i) => {
+      const w = pattern[i] || {};
+      const totalTokens = wTokens[i] != null ? N(wTokens[i]) : N(w.totalTokens);
+      const count = wCounts[i] != null ? N(wCounts[i]) : N(w.requests);
+      const avgTokens = w.avgTokens != null ? N(w.avgTokens)
+        : (count ? Math.round(totalTokens / count) : 0);
+      return { day: String(w.day || day).slice(0, 3), totalTokens, count, avgTokens };
+    });
+    const hasWeekly = weekly.some((w) => w.totalTokens > 0 || w.count > 0);
+    const wMax = Math.max(1, ...weekly.map((w) => w.totalTokens));
+    const wTotalTokens = weekly.reduce((a, w) => a + w.totalTokens, 0);
+    const wTotalCount = weekly.reduce((a, w) => a + w.count, 0);
     const body = `<div class="ua-pad">
       <div class="ua-heat-wrap" tabindex="0" role="region" aria-label="Activity heatmap, tokens per day, scrollable">
         <div class="ua-heat">${cells.map((e) => e
@@ -1257,10 +1384,14 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           : '<span></span>').join('')}</div>
       </div>
       <div class="ui-small ui-muted" style="margin-top:8px">Most active day: <b>${esc(busiest.date)}</b> · ${fmtN(busiest.tokens)} tokens</div>
-      ${weekly.length ? `<div class="ua-week" style="margin-top:12px" role="img" aria-label="Weekly pattern by weekday">${weekly.map((w) => {
-        const v = N(w.totalTokens) || N(w.requests) || N(w.avgTokens);
-        return `<div><div class="sq ${heatLevel(v, wMax)}" title="${esc(w.day)} · ${fmtTitle(v)}"></div><span>${esc(['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][N(w.day)] && String(w.day).length === 1 ? ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][N(w.day)] : String(w.day).slice(0, 3))}</span></div>`;
-      }).join('')}</div>` : ''}
+      ${hasWeekly ? `<div class="ua-week" style="margin-top:12px" role="group" aria-label="Weekly pattern by weekday, analytics window">${weekly.map((w) => `
+        <div title="${esc(w.day)} · ${fmtTitle(w.totalTokens)} tokens · ${fmtTitle(w.count)} requests · ${fmtTitle(w.avgTokens)} avg tokens/request">
+          <div class="sq ${heatLevel(w.totalTokens, wMax)}"></div>
+          <span>${esc(w.day)}</span>
+          <span class="wv">${w.count ? fmtN(w.avgTokens) + ' avg' : '—'}</span>
+          <span class="wn">${w.count ? fmtN(w.count) + ' req' : 'no requests'}</span>
+        </div>`).join('')}</div>
+      <div class="ui-small ui-muted ua-week-note">Weekday pattern (analytics window): ${fmtN(wTotalTokens)} tokens over ${fmtN(wTotalCount)} requests${wTotalCount ? ` · ${fmtN(Math.round(wTotalTokens / wTotalCount))} avg tokens/request` : ''}. Cell shading is total tokens; “avg” is tokens per request that weekday.</div>` : ''}
     </div>`;
     return cardHtml('Activity', 'Tokens per day · copper scale', body);
   }
@@ -1382,8 +1513,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         { icon: 'model_training', label: 'Models', value: nInt(ranged ? agg.models.length : s.uniqueModels) },
         { icon: 'key', label: 'API keys (enabled)', value: nInt(s.uniqueApiKeys != null ? s.uniqueApiKeys : (A.byApiKey || []).length) },
         { icon: 'receipt_long', label: 'Requests', value: fmtN(reqs), title: fmtTitle(reqs) },
+        { icon: 'schedule', label: 'First request (analytics)', value: stampLabel(s.firstRequest), title: s.firstRequest ? String(s.firstRequest) : 'no requests in the analytics window' },
+        { icon: 'schedule', label: 'Last request (analytics)', value: stampLabel(s.lastRequest), title: s.lastRequest ? String(s.lastRequest) : 'no requests in the analytics window' },
       ])}
       ${statSection('Performance', [
+        { icon: 'check_circle', label: 'Success rate (analytics)', value: s.successRatePct != null && N(s.totalRequests) ? N(s.successRatePct).toFixed(1) + '%' : '—', title: s.successfulRequests != null ? fmtTitle(s.successfulRequests) + ' of ' + fmtTitle(s.totalRequests) + ' requests succeeded' : '' },
+        { icon: 'timer', label: 'Avg latency (analytics)', value: s.avgLatencyMs != null && N(s.totalRequests) ? nMs(s.avgLatencyMs) : '—', title: 'mean latency over the analytics window' },
         { icon: 'token', label: 'Avg tokens / request', value: reqs ? fmtN(Math.round(toks / reqs)) : '—' },
         { icon: 'swap_horiz', label: 'Input / output', value: io ? io.toFixed(1) + '×' : '—' },
         { icon: 'speed', label: 'Latency p50 · p95', value: st.n ? nMs(st.p50) + ' · ' + nMs(st.p95) : '—', title: st.n ? 'from ' + nInt(st.n) + ' sampled requests' : '' },
@@ -1409,11 +1544,17 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         ${kpiCard('Cached input', cache ? fmtN(cache) : '—', cache ? (prompt ? (cache / prompt * 100).toFixed(0) + '% of input · sample' : 'sample') : 'not reported in sample', null, { icon: 'cached', title: cache ? fmtTitle(cache) : 'cache tokens are not in the analytics aggregate yet' })}
         ${kpiCard('Output', fmtN(completion), io ? 'I/O ' + io.toFixed(1) + '×' : '—', spark('completionTokens'), { icon: 'output', title: fmtTitle(completion) })}
         ${kpiCard('Est. cost', cost > 0 ? '$' + cost.toFixed(2) : '—', cost > 0 ? 'reported by gateway' : 'not tracked · no price table', spark('cost'), { icon: 'payments', title: cost > 0 ? 'gateway-reported cost' : 'totalCost is 0 in the backend; cost is not priced yet' })}
-        ${kpiCard('Error rate', reqs ? errRate.toFixed(1) + '%' : '—', fmtN(errs) + ' errors', U.perDay.map((d) => d.errs), { icon: 'error', err: errRate > 0, title: fmtTitle(errs) + ' errors' })}
+        ${kpiCard('Error rate', reqs ? errRate.toFixed(1) + '%' : '—',
+          fmtN(errs) + ' errors' + (!ranged && s.successRatePct != null && N(s.totalRequests)
+            ? ' · ' + N(s.successRatePct).toFixed(1) + '% success' : ''),
+          U.perDay.map((d) => d.errs),
+          { icon: 'error', err: errRate > 0, title: fmtTitle(errs) + ' errors' +
+            (!ranged && s.successfulRequests != null ? ' · ' + fmtTitle(s.successfulRequests) + ' successful' : '') })}
       </div>
       ${cardHtml('At a glance', windowLabel, statsBody)}
       <div class="ua-two">${heatmapCard()}${shareCard(agg)}</div>
       <div id="ua-chart-card">${chartCard()}${srTable}</div>
+      <div class="ua-two">${errorCard()}${serviceTierCard()}</div>
       ${cardHtml('By provider', ranged ? 'Client-filtered sample' : 'Analytics window', providerTable(agg),
           U.provs && N(U.provs.sampled) ? `${nInt(U.provs.sampled)} sampled requests for circuit state` : '')}
       ${cardHtml('By model', ranged ? 'Client-filtered sample' : 'Analytics window', modelTable(agg))}
@@ -1456,7 +1597,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     if (t.dataset.sort) {
       const [table, key] = t.dataset.sort.split(':');
       const cur = U.sort[table] || [key, -1];
-      U.sort[table] = cur[0] === key ? [key, -cur[1]] : [key, key === 'provider' || key === 'model' || key === 'name' ? 1 : -1];
+      U.sort[table] = cur[0] === key ? [key, -cur[1]] : [key, ['provider', 'model', 'name', 'errorType'].includes(key) ? 1 : -1];
       paintUsage();
       const btn = document.querySelector(`#ua-page [data-sort="${t.dataset.sort}"]`);
       if (btn) btn.focus();

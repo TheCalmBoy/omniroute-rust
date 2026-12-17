@@ -10,7 +10,8 @@
 //   GET    /v1/proxies                     masked pool + provider_assignments + upstream
 //   POST   /v1/proxies                     {name, kind, url, username?, password?, relay_token?, enabled}
 //   PATCH  /v1/proxies/{id}                partial; null clears a credential
-//   DELETE /v1/proxies/{id}
+//   DELETE /v1/proxies/{id}                {deleted, unassigned_providers, upstream_disabled}
+//   PUT    /v1/proxies/upstream            {enabled, proxy_id} global chain (GET shape embedded above)
 //   POST   /v1/proxies/{id}/test           probe; persists last_ok_ms / latency_ms / last_error
 //   GET|PUT /v1/providers/{provider}/proxy provider-level assignment (owned by the provider page)
 //
@@ -44,6 +45,15 @@
 .px-check input[type="checkbox"] { accent-color: var(--color-primary); }
 .px-switch-row { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-3); color: var(--color-text-main); }
 .px-switch-row .ui-help { margin-left: auto; }
+.px-banner { display: flex; gap: var(--sp-2); align-items: flex-start; padding: var(--sp-3) var(--sp-4); }
+.px-banner .material-symbols-outlined { color: var(--ui-err); flex: none; }
+.px-banner-detail { overflow-wrap: anywhere; }
+.px-up-body { display: grid; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4); }
+.px-up-row { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
+.px-up-row .ui-select { flex: 1 1 260px; max-width: 420px; min-width: 0; }
+.px-up-limits { margin: 0; padding-left: 18px; display: grid; gap: 2px; }
+.px-up-current { overflow-wrap: anywhere; }
+.px-del-list { margin: var(--sp-2) 0 0; padding-left: 18px; display: grid; gap: 2px; overflow-wrap: anywhere; }
 
 @media (max-width: 860px) {
   #px-toolbar { flex-wrap: wrap; }
@@ -90,6 +100,10 @@
     error: null,
     proxies: [],
     assignments: {},
+    upstream: null, // {enabled, proxy_id, proxy(masked)|null, limits[]}
+    loadError: null,
+    upDraft: null, // unsaved {enabled, proxy_id}; survives list repaints
+    upSaving: false,
     q: '',
     kind: '', // '' = All
     testing: new Set(),
@@ -109,6 +123,28 @@
   function absTime(ms) {
     if (!num(ms)) return 'never';
     try { return new Date(num(ms)).toLocaleString(); } catch (e) { return String(ms); }
+  }
+
+  // load_error can embed a quarantined-file path; keep the filename, mute
+  // the directory so the banner never prints a local filesystem layout.
+  function mutePaths(text) {
+    return String(text || '').replace(/(\/[\w.\-~]+)+\/?/g, (m) => {
+      const parts = m.split('/').filter(Boolean);
+      return parts.length ? '…/' + parts[parts.length - 1] : m;
+    });
+  }
+
+  function upstreamDraft() {
+    if (!state.upDraft) {
+      const up = state.upstream || {};
+      state.upDraft = { enabled: !!up.enabled, proxy_id: up.proxy_id || '' };
+    }
+    return state.upDraft;
+  }
+  function upstreamDirty() {
+    const up = state.upstream || {};
+    const d = upstreamDraft();
+    return d.enabled !== !!up.enabled || (d.proxy_id || '') !== (up.proxy_id || '');
   }
 
   // ── derivation ────────────────────────────────────────────────────────────
@@ -219,8 +255,10 @@
       ? `<div class="ui-small ui-muted">${esc(creds.join(' · '))} set</div>`
       : '';
     const users = usedBy(p.id);
-    const usedCell = users.length
-      ? `<span title="${esc(users.join(', '))}">${esc(users.slice(0, 2).join(', '))}${users.length > 2 ? ' +' + (users.length - 2) : ''}</span>`
+    const isUpstream = !!(state.upstream && state.upstream.proxy_id === p.id);
+    const usedParts = users.slice(0, 2).concat(isUpstream ? ['global chain'] : []);
+    const usedCell = usedParts.length
+      ? `<span title="${esc(users.concat(isUpstream ? ['global upstream chain'] : []).join(', '))}">${esc(usedParts.join(', '))}${users.length > 2 ? ' +' + (users.length - 2) : ''}</span>`
       : '<span class="ui-muted">—</span>';
     return `<tr data-proxy="${esc(p.id)}">
       <td><span class="px-name" title="${esc(p.id)}">${esc(p.name || p.id)}</span></td>
@@ -255,6 +293,64 @@
     </section>`;
   }
 
+  function loadErrorBanner() {
+    if (!state.loadError) return '';
+    return `<section class="ui-card" role="alert" aria-label="Proxy store load error">
+      <div class="px-banner">${icon('error')}
+        <div><b>Proxy store failed to load</b> — the pool below may be incomplete, and writes may be blocked until the store is repaired.
+          <div class="ui-small ui-muted px-banner-detail">${esc(mutePaths(state.loadError))}</div>
+        </div>
+      </div>
+    </section>`;
+  }
+
+  function upstreamCard() {
+    const up = state.upstream || { enabled: false, proxy_id: null, proxy: null, limits: [] };
+    const draft = upstreamDraft();
+    const dirty = upstreamDirty();
+    const cur = up.proxy || null;
+    const missing = !!(up.proxy_id && !cur);
+    const options = ['<option value="">No proxy selected</option>'].concat(state.proxies.map((px) => {
+      const dis = px.enabled === false && draft.proxy_id !== px.id;
+      return `<option value="${esc(px.id)}"${draft.proxy_id === px.id ? ' selected' : ''}${dis ? ' disabled' : ''}>${esc(px.name || px.id)} · ${esc(KIND_LABEL[px.kind] || px.kind || '')}${px.enabled === false ? ' (disabled)' : ''}</option>`;
+    })).join('');
+    const limits = Array.isArray(up.limits) ? up.limits.filter(Boolean) : [];
+    const saveBlocked = state.upSaving || !dirty || (draft.enabled && !draft.proxy_id);
+    const status = state.upSaving ? 'Saving…'
+      : draft.enabled && !draft.proxy_id ? 'Pick a proxy before enabling the chain.'
+      : dirty ? 'Unsaved changes.'
+      : up.enabled
+        ? 'On — traffic without a more specific proxy leaves through the chain exit.'
+        : 'Off — traffic without a more specific proxy goes direct.';
+    return `<section class="ui-card" aria-label="Global upstream chain">
+      <div class="pv-ghead" style="padding:var(--sp-2) var(--sp-4);border-bottom:1px solid var(--table-cell-border)">
+        <span class="pv-logo">${icon('hub')}</span>
+        <h2 style="margin:0;font-size:var(--fs-4);font-weight:650">Global upstream chain</h2>
+        <div class="pv-chips">${up.enabled ? chip('enabled', 'ok', true) : chip('disabled')}${missing ? chip('proxy missing', 'err', true) : ''}</div>
+      </div>
+      <div class="px-up-body">
+        <div class="ui-small ui-muted">The gateway-wide fallback exit. Precedence: an account's own proxy, then the provider's assigned proxy, then this chain, then direct. Enabling it reroutes every request that has no more specific proxy.</div>
+        <div class="ui-small px-up-current" role="status">${up.enabled
+          ? (cur
+            ? `Currently exiting via <b>${esc(cur.name || cur.id)}</b> · ${esc(KIND_LABEL[cur.kind] || cur.kind || '')} · <span class="ui-mono">${esc(cur.url || '—')}</span>`
+            : `<span style="color:var(--ui-err)">Enabled, but its proxy (${esc(up.proxy_id || 'none')}) no longer exists — requests relying on the chain fail closed.</span>`)
+          : (cur
+            ? `Stored exit (chain off): <b>${esc(cur.name || cur.id)}</b> · <span class="ui-mono">${esc(cur.url || '—')}</span>`
+            : 'No chain exit stored.')}</div>
+        <div class="px-up-row">
+          <label class="px-check" for="px-up-enabled"><input type="checkbox" id="px-up-enabled"${draft.enabled ? ' checked' : ''}>Enabled</label>
+          <label class="sr-only" for="px-up-proxy">Chain proxy</label>
+          <select class="ui-select" id="px-up-proxy" ${state.proxies.length ? '' : 'disabled'}>${options}</select>
+          <button class="ui-btn primary" data-act="upstream-save" ${saveBlocked ? 'disabled' : ''}>${icon('save')}Save chain</button>
+          <button class="ui-btn ghost" data-act="upstream-reset" ${dirty ? '' : 'disabled'}>Reset</button>
+        </div>
+        <div class="ui-small ui-muted" id="px-up-status" role="status">${esc(status)}${state.proxies.length ? '' : ' Add a proxy below before enabling the chain.'}</div>
+        ${limits.length ? `<div><div class="ui-eyebrow">Chain limits</div>
+          <ul class="px-up-limits ui-small ui-muted">${limits.map((l) => `<li>${esc(l)}</li>`).join('')}</ul></div>` : ''}
+      </div>
+    </section>`;
+  }
+
   function assignmentsCard() {
     const list = assignmentsList();
     const rows = list.map((a) => `<tr>
@@ -274,21 +370,22 @@
       ${list.length
         ? `<table class="ui-tbl"><thead><tr><th>Provider</th><th>Proxy</th><th class="px-col-kind">State</th></tr></thead><tbody>${rows}</tbody></table>`
         : `<div class="ui-small ui-muted px-assign-empty">No provider is assigned a proxy yet.</div>`}
-      <div class="ui-small ui-muted px-assign-note">Assignment happens on the provider page — this list is read-only.</div>
+      <div class="ui-small ui-muted px-assign-note">Assignment happens on the provider page — this list is read-only. Providers not listed here inherit the global upstream chain${state.upstream && state.upstream.enabled ? ' (currently on)' : ' (currently off, so direct)'}.</div>
     </section>`;
   }
 
   function listHtml() {
     if (state.loading) return skeleton();
     if (state.error) return errorState();
+    const head = loadErrorBanner() + upstreamCard();
     const rows = visibleProxies();
     if (!state.proxies.length) {
-      return emptyState('none') + assignmentsCard();
+      return head + emptyState('none') + assignmentsCard();
     }
     if (!rows.length) {
-      return emptyState('filtered') + assignmentsCard();
+      return head + emptyState('filtered') + assignmentsCard();
     }
-    return poolCard(rows) + assignmentsCard();
+    return head + poolCard(rows) + assignmentsCard();
   }
 
   function subLine() {
@@ -303,6 +400,11 @@
     if (failed) parts.push(failed + ' probe' + (failed === 1 ? '' : 's') + ' failed');
     const n = Object.keys(state.assignments || {}).length;
     if (n) parts.push(n + (n === 1 ? ' provider' : ' providers') + ' assigned');
+    if (state.upstream && state.upstream.enabled) {
+      const cur = state.upstream.proxy;
+      parts.push('global chain on' + (cur ? ' via ' + (cur.name || cur.id) : ' (proxy missing)'));
+    }
+    if (state.loadError) parts.push('store load error');
     return parts.join(' · ');
   }
 
@@ -331,6 +433,9 @@
       const res = await api('/v1/proxies');
       state.proxies = pickProxies(res);
       state.assignments = (res && res.provider_assignments) || {};
+      state.upstream = (res && res.upstream) || null;
+      state.loadError = (res && res.load_error) || null;
+      if (!upstreamDirty()) state.upDraft = null; // resync; keep unsaved edits
     } catch (e) {
       state.error = (e && e.message) || String(e);
     }
@@ -598,6 +703,57 @@
     }
   }
 
+  // Reflect draft validity without a full repaint (which would drop focus
+  // from the checkbox/select the operator is using).
+  function syncUpstreamCard() {
+    const draft = upstreamDraft();
+    const dirty = upstreamDirty();
+    const save = document.querySelector('[data-act="upstream-save"]');
+    if (save) save.disabled = state.upSaving || !dirty || (draft.enabled && !draft.proxy_id);
+    const reset = document.querySelector('[data-act="upstream-reset"]');
+    if (reset) reset.disabled = state.upSaving || !dirty;
+    const status = document.getElementById('px-up-status');
+    if (status) {
+      status.textContent = state.upSaving ? 'Saving…'
+        : draft.enabled && !draft.proxy_id ? 'Pick a proxy before enabling the chain.'
+        : dirty ? 'Unsaved changes — Save chain applies them.'
+        : 'No unsaved changes.';
+    }
+  }
+
+  async function saveUpstream() {
+    const up = state.upstream || {};
+    const draft = upstreamDraft();
+    if (state.upSaving || !upstreamDirty()) return;
+    if (draft.enabled && !draft.proxy_id) { say('Pick a proxy before enabling the chain', false); return; }
+    const px = state.proxies.find((x) => x.id === draft.proxy_id);
+    const exitName = px ? (px.name || px.id) : draft.proxy_id;
+    if (draft.enabled && !up.enabled) {
+      if (!window.confirm('Enable the global upstream chain via "' + exitName + '"? This reroutes all traffic that has no account- or provider-level proxy through that exit.')) return;
+    } else if (draft.enabled && up.enabled && draft.proxy_id !== (up.proxy_id || '')) {
+      if (!window.confirm('Switch the global upstream chain exit to "' + exitName + '"? All traffic relying on the chain moves to that exit immediately.')) return;
+    }
+    state.upSaving = true;
+    syncUpstreamCard();
+    try {
+      const res = await api('/v1/proxies/upstream', {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: !!draft.enabled, proxy_id: draft.proxy_id || null }),
+      });
+      state.upstream = res || state.upstream;
+      state.upDraft = null;
+      say(draft.enabled ? 'Global upstream chain enabled' : 'Global upstream chain saved (off)');
+      await refresh();
+    } catch (e) {
+      say((e && e.message) || 'Chain save failed', false);
+      const status = document.getElementById('px-up-status');
+      if (status) status.textContent = 'Save failed: ' + ((e && e.message) || 'unknown error');
+    } finally {
+      state.upSaving = false;
+      syncUpstreamCard();
+    }
+  }
+
   // ── actions ───────────────────────────────────────────────────────────────
   async function testProxy(id) {
     if (state.testing.has(id)) return;
@@ -643,6 +799,8 @@
     add: () => openProxyDrawer(null),
     batch: () => openBatchDrawer(),
     'test-all': () => testAll(),
+    'upstream-save': () => saveUpstream(),
+    'upstream-reset': () => { state.upDraft = null; paint(); },
     'clear-filters': () => {
       state.q = '';
       state.kind = '';
@@ -667,12 +825,35 @@
     del: async (el) => {
       const p = state.proxies.find((x) => x.id === el.dataset.id);
       if (!p) return;
-      if (!window.confirm('Delete the proxy "' + (p.name || p.id) + '"? Providers using it are unassigned.')) return;
+      const wasChain = !!(state.upstream && state.upstream.proxy_id === p.id);
+      const chainWasOn = wasChain && !!state.upstream.enabled;
+      if (!window.confirm('Delete the proxy "' + (p.name || p.id) + '"? Providers using it are unassigned'
+        + (wasChain ? ' and the global upstream chain is ' + (chainWasOn ? 'disabled' : 'cleared') : '') + '.')) return;
       try {
-        await api('/v1/proxies/' + encodeURIComponent(p.id), { method: 'DELETE' });
-        say('Proxy deleted');
-      } catch (e) { say((e && e.message) || 'Delete failed', false); }
-      await refresh();
+        const res = await api('/v1/proxies/' + encodeURIComponent(p.id), { method: 'DELETE' });
+        const unassigned = (res && Array.isArray(res.unassigned_providers)) ? res.unassigned_providers : [];
+        const chainOff = !!(res && res.upstream_disabled);
+        if (chainOff) state.upDraft = null;
+        const bits = [];
+        if (unassigned.length) bits.push(unassigned.length + ' provider' + (unassigned.length === 1 ? '' : 's') + ' unassigned');
+        if (chainOff) bits.push(chainWasOn ? 'global chain disabled' : 'global chain selection cleared');
+        say('Proxy deleted' + (bits.length ? ' — ' + bits.join(' · ') : ''));
+        await refresh();
+        if (unassigned.length || chainOff) {
+          openDrawer({
+            title: 'Proxy deleted',
+            body: `<div class="ui-small">“${esc(p.name || p.id)}” was removed.${chainOff
+              ? (chainWasOn
+                ? ' The <b>global upstream chain was disabled</b> — traffic without a more specific proxy now goes direct.'
+                : ' The stored global-chain exit was cleared (the chain was already off).')
+              : ''}</div>
+              ${unassigned.length ? `<div class="ui-eyebrow" style="margin-top:var(--sp-3)">Providers unassigned (${unassigned.length})</div>
+              <div class="ui-small ui-muted">These now inherit the global chain${state.upstream && state.upstream.enabled ? ' (on)' : ' (off — direct)'}:</div>
+              <ul class="px-del-list ui-small">${unassigned.map((name) => `<li>${esc(name)}</li>`).join('')}</ul>` : ''}`,
+            foot: '<button class="ui-btn primary" data-act="close">Done</button>',
+          });
+        }
+      } catch (e) { say((e && e.message) || 'Delete failed', false); await refresh(); }
     },
   };
 
@@ -691,6 +872,13 @@
       if (!fn) return;
       e.preventDefault();
       fn(el, e);
+    });
+
+    root.addEventListener('change', (e) => {
+      const el = e.target;
+      if (!el) return;
+      if (el.id === 'px-up-enabled') { upstreamDraft().enabled = !!el.checked; syncUpstreamCard(); }
+      if (el.id === 'px-up-proxy') { upstreamDraft().proxy_id = el.value || ''; syncUpstreamCard(); }
     });
 
     root.addEventListener('input', (e) => {
