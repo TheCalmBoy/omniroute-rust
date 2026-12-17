@@ -1009,6 +1009,13 @@ html[data-theme="light"] .ch-page .s-err { color: var(--bad); }
 .cp-preset.is-on { border-color: var(--color-primary); box-shadow: 0 0 0 1px var(--color-primary); }
 .cp-preset input { margin-top: 2px; flex: none; }
 .cp-preset-main { display: grid; gap: 4px; min-width: 0; }
+.cp-preset-custom { flex-direction: column; }
+.cp-preset-apply { display: flex; gap: 10px; align-items: flex-start; color: inherit; font: inherit; text-align: left;
+  background: none; border: 0; padding: 0; cursor: pointer; width: 100%; }
+.cp-custom-preset { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 12px; }
+.cp-custom-preset label { font-weight: 550; }
+.cp-custom-preset input { min-height: 36px; }
+.cp-custom-preset .muted { flex: 1 1 260px; }
 
 .lb3-note a { text-decoration: underline; }
 #cb-foot {
