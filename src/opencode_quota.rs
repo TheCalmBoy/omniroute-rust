@@ -323,10 +323,13 @@ pub async fn fetch_probe(
     base: &str,
     key: &str,
 ) -> Result<Usage, String> {
+    if !crate::config::is_usable_api_key(key) {
+        return Err("no credential for the usage endpoint".to_string());
+    }
     let url = probe.usage_url(base);
     let response = client
         .get(&url)
-        .header("authorization", format!("Bearer {key}"))
+        .header("authorization", format!("Bearer {}", key.trim()))
         .header("accept", "application/json")
         .header("user-agent", "omniroute-rust")
         .timeout(std::time::Duration::from_secs(20))
@@ -397,10 +400,13 @@ pub fn parse_iso_ms(value: &str) -> Option<u128> {
 
 /// GET the usage endpoint with a bearer key.
 pub async fn fetch(client: &reqwest::Client, provider: &str, base: &str, key: &str) -> Result<Usage, String> {
+    if !crate::config::is_usable_api_key(key) {
+        return Err("no credential for the usage endpoint".to_string());
+    }
     let url = usage_url(base);
     let response = client
         .get(&url)
-        .header("authorization", format!("Bearer {key}"))
+        .header("authorization", format!("Bearer {}", key.trim()))
         .header("accept", "application/json")
         .header("user-agent", "opencode/latest/2.0.29/cli")
         .timeout(std::time::Duration::from_secs(20))
@@ -576,7 +582,7 @@ pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarge
             .base_url
             .clone()
             .filter(|b| !b.trim().is_empty())
-            .or_else(|| state.base_url_for(&state.registry, &conn.provider))
+            .or_else(|| state.config.base_url_for(&state.registry, &conn.provider))
             .unwrap_or_else(|| "https://opencode.ai/zen/go/v1".to_string());
         // The OpenCode lane keeps its dedicated request path (the free lane is
         // fingerprint-sensitive), so it is flagged as "no probe" here.

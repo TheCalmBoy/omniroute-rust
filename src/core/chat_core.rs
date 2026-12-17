@@ -4022,11 +4022,22 @@ async fn try_candidate(
         upstream_stream,
         key_override,
         match &account {
+            // An account attempt uses its own base or the provider
+            // config/registry default — never the overlay base, which
+            // names a sibling account.
             Some(a) => a
                 .base_url
                 .clone()
                 .filter(|b| !b.trim().is_empty())
-                .or_else(|| state.base_url_for(&state.registry, &cand.provider)),
+                .or_else(|| {
+                    // Compatible-family registry base names a sibling
+                    // connection; only the account's own base may serve.
+                    if wire_entry.is_compatible {
+                        None
+                    } else {
+                        state.config.base_url_for(&state.registry, &cand.provider)
+                    }
+                }),
             None => state.base_url_for(&state.registry, &cand.provider),
         },
     ) {
@@ -4075,7 +4086,8 @@ async fn try_candidate(
             return TryResult::Next(ApiError::new(401, "Add an OAuth account for this subscription provider"));
         };
         let base = account.base_url.clone()
-            .or_else(|| state.base_url_for(&state.registry, &cand.provider))
+            .filter(|b| !b.trim().is_empty())
+            .or_else(|| state.config.base_url_for(&state.registry, &cand.provider))
             .unwrap_or_else(|| entry.base_url.clone());
         match crate::upstream::subscription::execute_with_budget(
             state, &cand.provider, &account.connection_id, &cand.model, &base, upstream_body,

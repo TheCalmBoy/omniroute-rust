@@ -820,7 +820,56 @@ pub fn require_compatible_base_url(provider: &str, base: Option<&str>) -> Result
     Ok(())
 }
 
+/// Header names that carry a credential. `extra_headers` may not set
+/// them: the resolved key (or its deliberate absence) owns auth, so a
+/// static `Authorization: Bearer` extra can never duplicate or shadow it.
+pub(crate) fn is_auth_header_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "x-api-key" | "x-goog-api-key" | "key"
+    )
+}
+
+/// Emit the one credential header for `entry`, if any. `AuthHeader::None`
+/// (local/anonymous lanes) emits nothing even when a key was resolved —
+/// sending it anyway leaked a paid key onto a no-auth endpoint. A blank
+/// or placeholder key is no key: never `Bearer ` with an empty token.
+pub(crate) fn push_auth_header(
+    headers: &mut Vec<(String, String)>,
+    auth_header: AuthHeader,
+    key: Option<&str>,
+) {
+    let Some(key) = key.filter(|k| crate::config::is_usable_api_key(k)) else {
+        return;
+    };
+    let key = key.trim();
+    match auth_header {
+        AuthHeader::None => {}
+        AuthHeader::Bearer => headers.push(("authorization".into(), format!("Bearer {key}"))),
+        AuthHeader::XApiKey => headers.push(("x-api-key".into(), key.to_string())),
+        AuthHeader::Key => headers.push(("Key".into(), key.to_string())),
+        AuthHeader::XGoogApiKey => headers.push(("x-goog-api-key".into(), key.to_string())),
+    }
+}
+
+/// Append registry extra headers, dropping any credential header (see
+/// [`is_auth_header_name`]) and exact-name duplicates of headers already
+/// present, so auth can never appear twice on the wire.
+fn push_extra_headers(headers: &mut Vec<(String, String)>, entry: &RegistryEntry) {
+    for (k, v) in &entry.extra_headers {
+        if is_auth_header_name(k)
+            || headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(k))
+        {
+            continue;
+        }
+        headers.push((k.clone(), v.clone()));
+    }
+}
+
 /// Resolve the upstream URL + auth headers for (provider, model, stream).
+///
+/// `key_override` is the attempt's already-resolved credential (see the
+/// no-fallback note at its use); `None` sends no credential header.
 #[allow(clippy::too_many_arguments)]
 pub fn build_upstream_request(
     cfg: &Config,
@@ -834,9 +883,19 @@ pub fn build_upstream_request(
 ) -> Result<(String, Vec<(String, String)>), ApiError> {
     // Managed dashboard connections (key/base stored per provider) win over
     // static config; blanks never shadow the registry defaults.
+    // A compatible-family attempt must carry its own connection's base:
+    // the registry entry's base is whichever sibling connection registered
+    // last, and sending this account's key there crosses accounts. Static
+    // providers keep the config/registry default base.
     let resolved_base = base_override
         .filter(|b| !b.trim().is_empty())
-        .or_else(|| cfg.base_url_for(reg, provider));
+        .or_else(|| {
+            if entry.is_compatible {
+                None
+            } else {
+                cfg.base_url_for(reg, provider)
+            }
+        });
     // `requireCompatibleBaseUrl` parity (#13452): a `*-compatible-*` connection
     // with no `baseUrl` fails here rather than reach the public OpenAI/Anthropic
     // API carrying its own stored key. Statically registered non-compatible
@@ -855,27 +914,21 @@ pub fn build_upstream_request(
     };
     let base = base.trim_end_matches('/');
 
-    let key = key_override
-        .filter(|k| !k.is_empty())
-        .or_else(|| cfg.api_key_for(provider));
+    // The caller resolved this attempt's credential: a managed account's
+    // own key, the free lane's `public`/keyed choice, or — only when no
+    // account exists — the provider config key. `None`/blank here means
+    // this account deliberately has no key; falling back to the provider
+    // config/overlay key would spend another account's paid credential
+    // on a free/anonymous attempt, so there is no fallback.
+    let key = key_override.filter(|k| crate::config::is_usable_api_key(k));
 
     let mut headers: Vec<(String, String)> = Vec::new();
     match entry.format {
         Format::Claude => {
             headers.push(("content-type".into(), "application/json".into()));
             headers.push(("accept".into(), "application/json".into()));
-            if let Some(k) = key {
-                match entry.auth_header {
-                    AuthHeader::XApiKey => headers.push(("x-api-key".into(), k)),
-                    AuthHeader::Bearer => {
-                        headers.push(("authorization".into(), format!("Bearer {k}")))
-                    }
-                    _ => headers.push(("authorization".into(), format!("Bearer {k}"))),
-                }
-            }
-            for (k, v) in &entry.extra_headers {
-                headers.push((k.clone(), v.clone()));
-            }
+            push_auth_header(&mut headers, entry.auth_header, key.as_deref());
+            push_extra_headers(&mut headers, entry);
             // A sanitized custom chat path wins over the derived default.
             // `None` and the empty path are different cases: `None` keeps the
             // Claude-format `/messages` default, while an explicitly empty
@@ -902,12 +955,8 @@ pub fn build_upstream_request(
         }
         Format::Gemini => {
             headers.push(("content-type".into(), "application/json".into()));
-            if let Some(k) = key {
-                headers.push(("x-goog-api-key".into(), k));
-            }
-            for (k, v) in &entry.extra_headers {
-                headers.push((k.clone(), v.clone()));
-            }
+            push_auth_header(&mut headers, entry.auth_header, key.as_deref());
+            push_extra_headers(&mut headers, entry);
             let action = if stream {
                 "streamGenerateContent?alt=sse"
             } else {
@@ -918,17 +967,8 @@ pub fn build_upstream_request(
         }
         Format::OpenAI | Format::OpenAIResponses => {
             headers.push(("content-type".into(), "application/json".into()));
-            if let Some(k) = key {
-                if entry.auth_header == AuthHeader::Bearer || entry.auth_header == AuthHeader::None
-                {
-                    headers.push(("authorization".into(), format!("Bearer {k}")));
-                } else {
-                    headers.push(("x-api-key".into(), k));
-                }
-            }
-            for (k, v) in &entry.extra_headers {
-                headers.push((k.clone(), v.clone()));
-            }
+            push_auth_header(&mut headers, entry.auth_header, key.as_deref());
+            push_extra_headers(&mut headers, entry);
             add_opencode_headers(provider, &mut headers);
             // The `openai-compatible-*` family carries a resolved apiType that
             // selects the full media/custom-json URL matrix. Static OpenAI
@@ -1310,7 +1350,7 @@ mod tests {
             "m",
             false,
             Some("sk-x".into()),
-            None,
+            Some(local.base_url.clone()),
         )
         .unwrap();
         assert_eq!(url, "http://127.0.0.1:9999/v1/chat/completions");
@@ -1344,7 +1384,7 @@ mod tests {
         let reg = Registry::new(static_registry());
         let e = reg.get("openai").unwrap();
         let (url, headers) =
-            build_upstream_request(&c, &reg, &e, "openai", "gpt-4o", false, None, None).unwrap();
+            build_upstream_request(&c, &reg, &e, "openai", "gpt-4o", false, Some("sk-oai".into()), None).unwrap();
         assert_eq!(url, "https://api.openai.com/v1/chat/completions");
         assert!(headers
             .iter()
@@ -1363,7 +1403,7 @@ mod tests {
             "anthropic",
             "claude-sonnet-4-5",
             true,
-            None,
+            Some("sk-ant".into()),
             None,
         )
         .unwrap();
@@ -1384,7 +1424,7 @@ mod tests {
         let reg = Registry::new(static_registry());
         let e = reg.get("gemini").unwrap();
         let (url, headers) =
-            build_upstream_request(&c, &reg, &e, "gemini", "gemini-2.5-flash", true, None, None)
+            build_upstream_request(&c, &reg, &e, "gemini", "gemini-2.5-flash", true, Some("g-key".into()), None)
                 .unwrap();
         assert_eq!(
             url,
@@ -1428,7 +1468,7 @@ mod tests {
             "m",
             false,
             None,
-            None,
+            Some(e.base_url.clone()),
         )
         .unwrap();
         assert_eq!(
@@ -1461,7 +1501,7 @@ mod tests {
             "m",
             false,
             None,
-            None,
+            Some(e.base_url.clone()),
         )
         .unwrap();
         assert_eq!(url, "https://gateway.example/api/v1/chat/completions");
@@ -1484,7 +1524,7 @@ mod tests {
             "m",
             false,
             None,
-            None,
+            Some(e.base_url.clone()),
         )
         .unwrap();
         assert_eq!(url, "https://gateway.example/api/v1/chat/completions");
@@ -1506,7 +1546,7 @@ mod tests {
             "m",
             false,
             None,
-            None,
+            Some(e.base_url.clone()),
         )
         .unwrap();
         assert_eq!(url, "https://gateway.example/api/v1/chat/completions");
@@ -1532,7 +1572,7 @@ mod tests {
             "m",
             false,
             None,
-            None,
+            Some(e.base_url.clone()),
         )
         .unwrap();
         assert_eq!(url, "https://proxy.example/v1/messages");
@@ -1561,7 +1601,7 @@ mod tests {
             "m",
             false,
             None,
-            None,
+            Some(e.base_url.clone()),
         )
         .unwrap();
         assert!(url.starts_with("https://cc-relay.example/chat_completion"));
@@ -1635,7 +1675,9 @@ mod tests {
         assert!(headers
             .iter()
             .any(|(k, v)| k == "authorization" && v == "Bearer sk-managed"));
-        // blank overrides never shadow the registry defaults
+        // A blank key override is a keyless account, not a cue to borrow
+        // the provider config key (`sk-oai` in `cfg()`): no auth header.
+        // A blank base still falls through to the registry default.
         let (url, headers) = build_upstream_request(
             &c,
             &reg,
@@ -1648,9 +1690,113 @@ mod tests {
         )
         .unwrap();
         assert_eq!(url, "https://api.openai.com/v1/chat/completions");
-        assert!(headers
-            .iter()
-            .any(|(k, v)| k == "authorization" && v == "Bearer sk-oai"));
+        assert!(
+            !headers.iter().any(|(k, _)| k == "authorization"),
+            "keyless attempt must not borrow the config key: {headers:?}"
+        );
+    }
+
+    #[test]
+    fn keyless_attempt_never_borrows_the_provider_config_key() {
+        // cfg() carries sk-oai/sk-ant/g-key config credentials. An attempt
+        // resolved with no key (free/anonymous/keyless account) must send
+        // no credential on any wire format.
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        for (provider, model) in [
+            ("openai", "gpt-4o"),
+            ("anthropic", "claude-sonnet-4-5"),
+            ("gemini", "gemini-2.5-flash"),
+        ] {
+            let e = reg.get(provider).unwrap();
+            for key in [None, Some(String::new()), Some("   ".to_string())] {
+                let (_, headers) =
+                    build_upstream_request(&c, &reg, &e, provider, model, false, key, None)
+                        .unwrap();
+                assert!(
+                    !headers.iter().any(|(k, v)| is_auth_header_name(k)
+                        || v.contains("sk-oai") || v.contains("sk-ant") || v.contains("g-key")),
+                    "{provider} keyless attempt leaked a credential: {headers:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auth_header_none_sends_no_key_and_no_empty_bearer() {
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        // A no-auth entry given a resolved key still sends nothing.
+        let mut e = (*reg.get("openai").unwrap()).clone();
+        e.auth_header = AuthHeader::None;
+        let (_, headers) = build_upstream_request(
+            &c, &reg, &e, "openai", "gpt-4o", false, Some("sk-paid".into()), None,
+        )
+        .unwrap();
+        assert!(!headers.iter().any(|(k, _)| is_auth_header_name(k)), "{headers:?}");
+        // Claude/Gemini wires honour None too.
+        for provider in ["anthropic", "gemini"] {
+            let mut e = (*reg.get(provider).unwrap()).clone();
+            e.auth_header = AuthHeader::None;
+            let (_, headers) = build_upstream_request(
+                &c, &reg, &e, provider, "m", false, Some("sk-paid".into()), None,
+            )
+            .unwrap();
+            assert!(!headers.iter().any(|(k, _)| is_auth_header_name(k)), "{provider}: {headers:?}");
+        }
+        // Blank/placeholder keys never become `Bearer `.
+        let e = reg.get("openai").unwrap();
+        for key in ["", "  ", "your-api-key", "changeme"] {
+            let (_, headers) = build_upstream_request(
+                &c, &reg, &e, "openai", "gpt-4o", false, Some(key.into()), None,
+            )
+            .unwrap();
+            assert!(!headers.iter().any(|(k, _)| k == "authorization"), "{key:?}: {headers:?}");
+        }
+    }
+
+    #[test]
+    fn exactly_one_authorization_header_with_a_key() {
+        // ollama-cloud carried a static `Authorization: Bearer` extra that
+        // duplicated the real key with an empty token.
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        let e = reg.get("ollama-cloud").unwrap();
+        let (_, headers) = build_upstream_request(
+            &c, &reg, &e, "ollama-cloud", "gpt-oss:120b", false,
+            Some("sk-cloud".into()), None,
+        )
+        .unwrap();
+        let auth: Vec<_> = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).collect();
+        assert_eq!(auth.len(), 1, "{headers:?}");
+        assert_eq!(auth[0].1, "Bearer sk-cloud");
+        // Even a hostile extra_headers auth entry cannot duplicate it.
+        let mut e = (*e).clone();
+        e.extra_headers.push(("Authorization".into(), "Bearer".into()));
+        e.extra_headers.push(("x-api-key".into(), "sk-other".into()));
+        let (_, headers) = build_upstream_request(
+            &c, &reg, &e, "ollama-cloud", "gpt-oss:120b", false,
+            Some("sk-cloud".into()), None,
+        )
+        .unwrap();
+        assert_eq!(headers.iter().filter(|(k, _)| is_auth_header_name(k)).count(), 1, "{headers:?}");
+    }
+
+    #[test]
+    fn opencode_free_public_credential_is_preserved() {
+        // The free lane's literal `public` credential is load-bearing
+        // fingerprint, not a placeholder: exactly one Bearer public.
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        let e = reg.get("opencode").unwrap();
+        let (_, headers) = build_upstream_request(
+            &c, &reg, &e, "opencode", "deepseek-v4.1-flash-free", true,
+            Some("public".into()), None,
+        )
+        .unwrap();
+        let auth: Vec<_> = headers.iter().filter(|(k, _)| k == "authorization").collect();
+        assert_eq!(auth.len(), 1, "{headers:?}");
+        assert_eq!(auth[0].1, "Bearer public");
     }
 
     #[test]
@@ -1971,7 +2117,7 @@ mod tests {
             "acme-1",
             false,
             Some("sk-test".into()),
-            None,
+            Some("https://acme.test/v1".into()),
         )
         .unwrap();
         assert_eq!(url, "https://acme.test/v1/responses");

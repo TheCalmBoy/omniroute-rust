@@ -808,7 +808,11 @@ impl AppState {
             .get(provider)
         {
             if c.enabled != Some(false) {
-                if let Some(k) = c.api_key.clone().filter(|k| !k.is_empty()) {
+                if let Some(k) = c
+                    .api_key
+                    .clone()
+                    .filter(|k| crate::config::is_usable_api_key(k))
+                {
                     return Some(k);
                 }
             }
@@ -821,6 +825,35 @@ impl AppState {
     /// Called after any connection create/update/delete so requests see the new
     /// roster immediately instead of at the next restart.
     pub fn refresh_account_pool(&self, provider: &str, accounts: Vec<AccountCredential>) {
+        // Keep the provider-level overlay in lockstep with the pool: it is
+        // the fallback credential for account-less routes, so a deleted or
+        // disabled account must not keep supplying its key through it, and
+        // the overlay must name a current account, never a stale one.
+        {
+            let mut overlays = self
+                .credentials_overlay
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            match accounts.first() {
+                Some(account) => {
+                    overlays.insert(
+                        provider.to_string(),
+                        crate::config::ProviderCredentials {
+                            api_key: account.api_key.clone(),
+                            base_url: account.base_url.clone(),
+                            api_type: account.api_type.clone(),
+                            force_responses_upstream: account.force_responses_upstream,
+                            chat_path: account.chat_path.clone(),
+                            enabled: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                }
+                None => {
+                    overlays.remove(provider);
+                }
+            }
+        }
         let mut pools = self
             .account_pools
             .write()
@@ -1821,6 +1854,17 @@ mod tests {
         let remaining = state.accounts_for("opencode-go");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].label(), "primary");
+        // The provider-level overlay follows the pool: it names the
+        // remaining account, and emptying the pool removes it so a
+        // deleted account's key cannot keep serving account-less routes.
+        assert_eq!(state.api_key_for("opencode-go").as_deref(), Some("key-a"));
+        state.refresh_account_pool("opencode-go", Vec::new());
+        assert!(state
+            .credentials_overlay
+            .read()
+            .unwrap()
+            .get("opencode-go")
+            .is_none());
     }
 
     fn proxy_record(

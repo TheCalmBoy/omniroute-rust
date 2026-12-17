@@ -239,17 +239,20 @@ fn auth_headers_for(
 ) -> Vec<(String, String)> {
     let mut req_headers: Vec<(String, String)> =
         vec![("content-type".into(), "application/json".into())];
-    if let Some(k) = state.api_key_for(provider) {
-        match entry.auth_header {
-            crate::registry::AuthHeader::XApiKey => req_headers.push(("x-api-key".into(), k)),
-            crate::registry::AuthHeader::Key => req_headers.push(("Key".into(), k)),
-            crate::registry::AuthHeader::XGoogApiKey => {
-                req_headers.push(("x-goog-api-key".into(), k))
-            }
-            _ => req_headers.push(("authorization".into(), format!("Bearer {k}"))),
-        }
-    }
+    // Provider-level credential for passthrough routes (no account is
+    // selected here). `AuthHeader::None` still sends nothing, and a
+    // blank key never becomes an empty Bearer.
+    crate::upstream::executor::push_auth_header(
+        &mut req_headers,
+        entry.auth_header,
+        state.api_key_for(provider).as_deref(),
+    );
     for (k, v) in &entry.extra_headers {
+        if crate::upstream::executor::is_auth_header_name(k)
+            || req_headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(k))
+        {
+            continue;
+        }
         req_headers.push((k.clone(), v.clone()));
     }
     req_headers

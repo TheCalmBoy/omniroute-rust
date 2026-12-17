@@ -941,10 +941,11 @@ fn probe_model(
         .unwrap_or_else(|| "gpt-4o-mini".to_string())
 }
 
-/// Credentials a probe must use: the tested connection's own key/base first
-/// (blanks ignored), then the live overlay, then static config. Without this
-/// the probe would test the registry default instead of what the user saved
-/// (e.g. an openrouter key with no base URL override).
+/// Credentials a probe must use: the tested connection's own key, and its
+/// own base or the provider default base. The key never falls back to the
+/// overlay/config credential — probing a keyless/free connection with
+/// another account's paid key would report that account's verdict (and
+/// spend its quota) for this connection.
 pub(crate) fn connection_probe_creds(
     state: &Arc<AppState>,
     conn: &crate::server::providers_admin::ProviderConnection,
@@ -952,13 +953,24 @@ pub(crate) fn connection_probe_creds(
     let key = conn
         .api_key
         .clone()
-        .filter(|k| !k.is_empty())
-        .or_else(|| state.api_key_for(&conn.provider));
+        .filter(|k| crate::config::is_usable_api_key(k));
+    // Own base or provider config/registry default, never the overlay
+    // base naming a sibling account.
     let base = conn
         .base_url
         .clone()
         .filter(|b| !b.trim().is_empty())
-        .or_else(|| state.base_url_for(&state.registry, &conn.provider));
+        .or_else(|| {
+            let compatible = state
+                .registry
+                .get(&conn.provider)
+                .is_some_and(|e| e.is_compatible);
+            if compatible {
+                None
+            } else {
+                state.config.base_url_for(&state.registry, &conn.provider)
+            }
+        });
     (key, base)
 }
 
@@ -2020,6 +2032,45 @@ mod tests {
             Some("sk-or-live"),
             "managed key resolves through the overlay"
         );
+    }
+
+    #[test]
+    fn probe_creds_never_borrow_another_accounts_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let mut keyed = ProviderConnection {
+            oauth: Default::default(),
+            id: "c1".into(),
+            provider: "openrouter".into(),
+            name: "paid".into(),
+            api_key: Some("sk-paid".into()),
+            base_url: None,
+            api_type: None,
+            force_responses_upstream: None,
+            chat_path: None,
+            proxy_url: None,
+            model_list: Vec::new(),
+            synced_models: Vec::new(),
+            model_metadata: std::collections::HashMap::new(),
+            synced_at_ms: 0,
+            hidden_models: Vec::new(),
+            enabled: true,
+            created_at_ms: 0,
+            requires_plain_string_content: false,
+        };
+        apply_connection(&state, &mut keyed).unwrap();
+        assert_eq!(state.api_key_for("openrouter").as_deref(), Some("sk-paid"));
+        // A keyless/free connection for the same provider probes keyless.
+        let mut keyless = keyed.clone();
+        keyless.id = "c2".into();
+        keyless.api_key = None;
+        let (key, _base) = connection_probe_creds(&state, &keyless);
+        assert_eq!(key, None, "probe must not borrow the paid account's key");
+        let (key, _base) = connection_probe_creds(&state, &keyed);
+        assert_eq!(key.as_deref(), Some("sk-paid"), "own key still resolves");
     }
 
     #[test]

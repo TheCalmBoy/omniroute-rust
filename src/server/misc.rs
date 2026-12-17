@@ -73,13 +73,16 @@ pub async fn combos_test(
             // fallback below is a single probe, not an account to rotate over.
             let accounts = siblings.len();
             if siblings.is_empty() {
+                // No managed account: the synthetic probe represents the
+                // provider's config/env credential explicitly, so probe
+                // resolution never has to fall back across accounts.
                 siblings.push(crate::server::providers_admin::ProviderConnection {
                     oauth: Default::default(),
                     id: format!("probe-{}", candidate.provider),
                     provider: candidate.provider.clone(),
                     name: candidate.provider.clone(),
-                    api_key: None,
-                    base_url: None,
+                    api_key: state.api_key_for(&candidate.provider),
+                    base_url: state.base_url_for(&state.registry, &candidate.provider),
                     api_type: None,
                     force_responses_upstream: None,
                     chat_path: None,

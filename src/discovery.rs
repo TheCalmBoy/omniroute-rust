@@ -1374,8 +1374,8 @@ pub async fn probe_once(
         .post(&url)
         .timeout(std::time::Duration::from_secs(15))
         .json(&body);
-    if let Some(k) = key {
-        req = req.bearer_auth(k);
+    if let Some(k) = key.filter(|k| crate::config::is_usable_api_key(k)) {
+        req = req.bearer_auth(k.trim());
     }
     match req.send().await {
         Ok(resp) => {

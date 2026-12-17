@@ -2507,15 +2507,16 @@ pub fn static_registry() -> Vec<RegistryEntry> {
         v.push(e);
     }
 
-    let mut e = entry(
+    // No static Authorization extra: the resolved key emits the single
+    // Bearer header. A bare `Authorization: Bearer` extra duplicated it
+    // with an empty token on every keyed request.
+    let e = entry(
         "ollama-cloud",
         Format::OpenAI,
         "https://ollama.com/v1",
         AuthHeader::Bearer,
         &["gpt-oss:120b", "qwen3-coder:480b", "deepseek-v3.1:671b"],
     );
-    e.extra_headers
-        .push(("Authorization".into(), "Bearer".into()));
     v.push(e);
 
     v

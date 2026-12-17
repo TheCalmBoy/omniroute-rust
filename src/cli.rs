@@ -245,8 +245,11 @@ pub async fn models(base: Option<String>, port: u16, api_key: Option<String>) ->
     let url = format!("{}/v1/models", base_url(base, port));
     let client = reqwest::Client::new();
     let mut req = client.get(&url).timeout(Duration::from_secs(10));
-    if let Some(k) = api_key.or_else(|| std::env::var("OMNIROUTE_API_KEY").ok()) {
-        req = req.bearer_auth(k);
+    if let Some(k) = api_key
+        .or_else(|| std::env::var("OMNIROUTE_API_KEY").ok())
+        .filter(|k| crate::config::is_usable_api_key(k))
+    {
+        req = req.bearer_auth(k.trim());
     }
     let resp = req.send().await.context("GET /v1/models")?;
     let status = resp.status();
@@ -281,8 +284,11 @@ pub async fn providers(base: Option<String>, port: u16, api_key: Option<String>)
     let url = format!("{}/v1/providers", base_url(base, port));
     let client = reqwest::Client::new();
     let mut req = client.get(&url).timeout(Duration::from_secs(10));
-    if let Some(k) = api_key.or_else(|| std::env::var("OMNIROUTE_API_KEY").ok()) {
-        req = req.bearer_auth(k);
+    if let Some(k) = api_key
+        .or_else(|| std::env::var("OMNIROUTE_API_KEY").ok())
+        .filter(|k| crate::config::is_usable_api_key(k))
+    {
+        req = req.bearer_auth(k.trim());
     }
     let resp = req.send().await.context("GET /v1/providers")?;
     let text = crate::upstream::executor::read_response_text_capped(

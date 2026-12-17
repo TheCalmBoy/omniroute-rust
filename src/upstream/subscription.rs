@@ -172,7 +172,12 @@ pub(crate) async fn dispatch(
 }
 
 fn bearer_headers(token: &str) -> Vec<(String, String)> {
-    vec![("authorization".into(), format!("Bearer {token}"))]
+    // Never `Bearer ` with an empty token: a missing OAuth token is a
+    // caller error surfaced before dispatch, not a header.
+    if token.trim().is_empty() {
+        return Vec::new();
+    }
+    vec![("authorization".into(), format!("Bearer {}", token.trim()))]
 }
 
 pub async fn execute(
@@ -209,7 +214,7 @@ pub async fn execute_with_budget(
             shape_antigravity(&mut request, model, &oauth, connection_id)?;
             format!("{base}/v1internal:streamGenerateContent?alt=sse")
         };
-        let token = oauth.access_token.as_deref().ok_or_else(|| ApiError::new(401, "Missing OAuth access token"))?;
+        let token = oauth.access_token.as_deref().filter(|t| !t.trim().is_empty()).ok_or_else(|| ApiError::new(401, "Missing OAuth access token"))?;
         let mut headers = bearer_headers(token);
         headers.push(("content-type".into(), "application/json".into()));
         if provider == "codex" {
@@ -274,7 +279,7 @@ pub async fn discover_models(state: &Arc<AppState>, id: &str, base_url: &str) ->
         let conn = state.provider_connections.get(id)
             .ok_or_else(|| ApiError::new(404, "OAuth account removed"))?;
         let base = base_url.trim_end_matches('/');
-        let token = oauth.access_token.as_deref()
+        let token = oauth.access_token.as_deref().filter(|t| !t.trim().is_empty())
             .ok_or_else(|| ApiError::new(401, "Missing OAuth access token"))?;
         let mut headers = bearer_headers(token);
         headers.push(("accept".into(), "application/json".into()));
@@ -373,7 +378,9 @@ async fn discover_project(
     let platform = if cfg!(target_os = "windows") { 5 } else if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") { 2 } else { 1 }
     } else if cfg!(target_arch = "aarch64") { 4 } else { 3 };
-    let mut headers = bearer_headers(oauth.access_token.as_deref().unwrap_or_default());
+    let token = oauth.access_token.as_deref().filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| ApiError::new(401, "Missing OAuth access token"))?;
+    let mut headers = bearer_headers(token);
     headers.push(("content-type".into(), "application/json".into()));
     headers.push(("user-agent".into(), "google-api-nodejs-client/10.3.0".into()));
     headers.push(("x-goog-api-client".into(), "gl-node/22.21.1".into()));
