@@ -1,0 +1,20 @@
+pkgname=omniroute-rust-bin
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc='OpenAI-compatible multi-provider AI gateway written in Rust'
+arch=('x86_64')
+# Maintainer: TheCalmBoy <89049917+TheCalmBoy@users.noreply.github.com>
+url='https://github.com/TheCalmBoy/omniroute-rust'
+license=('MIT')
+depends=('gcc-libs' 'glibc')
+provides=('omniroute')
+options=('!strip')
+source=("omniroute-${pkgver}-${CARCH}-linux-gnu.tar.gz::${OMNIROUTE_BIN_SOURCE:-https://github.com/TheCalmBoy/omniroute-rust/releases/download/v${pkgver}/omniroute-${pkgver}-${CARCH}-linux-gnu.tar.gz}")
+sha256sums=('@SHA256@')
+
+package() {
+  install -Dm755 "$srcdir/omniroute" "$pkgdir/usr/bin/omniroute"
+  install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$srcdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "$srcdir/omniroute-rust.service" "$pkgdir/usr/lib/systemd/user/omniroute-rust.service"
+}
