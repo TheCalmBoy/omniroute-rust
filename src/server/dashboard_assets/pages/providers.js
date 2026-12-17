@@ -900,8 +900,10 @@
                   caps.supportsVision ? 'vision' : '', caps.supportsPdf ? 'pdf' : '',
                   caps.supportsReasoning ? 'reasoning' : '',
                   arr(caps.input).length ? arr(caps.input).join('+') : '',
-                  arr(caps.reasoningEfforts).length ? 'effort ' + arr(caps.reasoningEfforts).join('/') : '']
-                  .filter(Boolean);
+                  arr(caps.reasoningEfforts).length ? 'effort ' + arr(caps.reasoningEfforts).join('/') : '',
+                  ...(window.modelTags ? window.modelTags({ ...caps, capabilities:caps }, x.model)
+                    .map((t) => t.inferred ? t.label + ' (inferred)' : t.label) : [])]
+                  .filter(Boolean).filter((t, i, a) => a.indexOf(t) === i);
                 return html`<tr key=${x.model}>
                   <td><span class="ui-mono" title=${view.provider + '/' + x.model}>${x.model}</span>
                     ${chips.length ? html`<div class="pv2-chips">${chips.map((t) => html`<${Badge} key=${t}>${t}<//>`)}</div>` : null}</td>

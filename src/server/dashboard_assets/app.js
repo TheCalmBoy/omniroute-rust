@@ -2784,6 +2784,7 @@ PAGES.playground = {
       if (typeof m.supportsPdf === 'boolean') parts.push(m.supportsPdf ? 'pdf' : 'no pdf');
       const mods = arr(m.modalities).length ? arr(m.modalities) : arr(m.input);
       if (mods.length) parts.push('input: ' + mods.map(String).join('+'));
+      if (window.modelTagLabel) { const tl = window.modelTagLabel(m); if (tl) parts.push(tl); }
       if (m.free || m.freeLane) parts.push('free lane');
       if (m.isCombo) parts.push('combo');
       if (m.api) parts.push(String(m.api) + ' format');

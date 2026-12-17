@@ -76,6 +76,10 @@
           ? Object.keys(meta.reasoningEfforts) : []);
       parts.push(levels.length ? 'reasoning: ' + levels.join('/') : 'reasoning');
     }
+    if (window.modelTags) for (const t of window.modelTags(meta)) {
+      const label = t.inferred ? t.label + ' (inferred)' : t.label;
+      if (!parts.includes(label) && !parts.includes(t.label)) parts.push(label);
+    }
     if (meta.isCombo) parts.push('combo');
     if (meta.free || meta.freeLane) parts.push('free lane');
     return parts;
