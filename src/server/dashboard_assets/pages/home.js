@@ -80,10 +80,14 @@ function Overview() {
   };
   const reqDelta = today && yesterday ? delta(today.requests, yesterday.requests) : null;
   const tokDelta = today && yesterday ? delta(today.totalTokens, yesterday.totalTokens) : null;
-  const errRate = today && numOr(today.requests)
-    ? (numOr(today.errors, 0) / today.requests) * 100 : null;
 
   const entries = arr(history.data?.entries);
+  // dailyTrend buckets carry no errors field, so the error rate comes from
+  // the last hour of the history sample and is labelled as a sample (the
+  // cockpit slice in #23 keeps this errRate60 derivation).
+  const rows60 = entries.filter((e) => numOr(e.ts_ms, 0) >= Date.now() - 3600000);
+  const err60 = rows60.filter((e) => numOr(e.status, 0) >= 400).length;
+  const errRate60 = rows60.length ? (err60 / rows60.length) * 100 : null;
   const latencies = entries.map((e) => numOr(e.latency_ms)).filter((v) => v != null)
     .sort((a, b) => a - b);
   const p50 = percentile(latencies, 50), p95 = percentile(latencies, 95);
@@ -145,10 +149,10 @@ function Overview() {
       text: `Combo ${c.combo || c.name} degraded`,
       sub: members.length ? `${members.length - down}/${members.length} members reachable` : 'unhealthy' });
   }
-  if (errRate != null && errRate >= 5) {
+  if (errRate60 != null && errRate60 >= 5) {
     attention.push({ tone: 'err', icon: 'trending_up',
-      text: `Error rate ${fmtPct(errRate)} today`,
-      sub: `${fmtExact(today.errors)} errors — open logs` });
+      text: `Error rate ${fmtPct(errRate60)} in the last hour`,
+      sub: `${fmtExact(err60)} errors in sample — open logs` });
   }
 
   const topModels = arr(analytics.data?.byModel)
@@ -195,10 +199,12 @@ function Overview() {
               spark=${trend.length > 1
                 ? html`<${Sparkline} values=${trend.map((d) => d.totalTokens)} label="tokens per day trend" />`
                 : null} />
-            <${Kpi} icon="error" label="Error rate"
-              value=${errRate != null ? fmtPct(errRate) : '—'}
-              tone=${errRate != null && errRate >= 5 ? 'err' : errRate != null && errRate >= 2 ? 'warn' : null}
-              sub=${today ? `${fmtExact(today.errors)} errors today` : 'no daily analytics'} />
+            <${Kpi} icon="error" label="Error rate · 1h"
+              value=${errRate60 != null ? fmtPct(errRate60) : '—'}
+              tone=${errRate60 != null && errRate60 >= 5 ? 'err' : errRate60 != null && errRate60 >= 2 ? 'warn' : null}
+              sub=${rows60.length
+                ? `${fmtExact(err60)} errors · ${fmtExact(rows60.length)} sampled`
+                : 'no history sample in the last hour'} />
             <${Kpi} icon="timer" label="Latency p50"
               value=${msLabel(p50)}
               sub=${p95 != null
