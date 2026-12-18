@@ -220,7 +220,7 @@ function Overview() {
   }
   if (gatedMs > 0) {
     attention.push({ tone: 'warn', icon: 'pause_circle',
-      text: 'OpenCode subscription lane gated',
+      text: 'opencode subscription quota gated',
       sub: `parked for ${fmtDur(gatedMs)}` });
   }
   if (freeExhausted) {
@@ -381,7 +381,7 @@ function Overview() {
                   ${subWindows.length ? html`
                     <div>
                       <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
-                        <b>OpenCode subscription</b>
+                        <b>opencode · subscription</b>
                         ${gatedMs > 0 ? html`<${Badge} tone="warn">gated ${fmtDur(gatedMs)}</${Badge}>` : null}
                         ${sub?.fetchedAtMs || sub?.fetched_at_ms
                           ? html`<span class="ui-small ui-muted">read ${agoLabel(sub.fetchedAtMs ?? sub.fetched_at_ms)}</span>` : null}
@@ -395,7 +395,7 @@ function Overview() {
                 </div>`
               : subWindows.length
                 ? html`<div class="ui-stack">
-                    <div><b>OpenCode subscription</b>
+                    <div><b>opencode · subscription</b>
                       ${gatedMs > 0 ? html` <${Badge} tone="warn">gated ${fmtDur(gatedMs)}</${Badge}>` : null}</div>
                     ${subWindows.map((w) => html`
                       <${ShareBar} key=${w.kind} label=${w.kind}

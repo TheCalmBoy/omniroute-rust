@@ -85,7 +85,7 @@
       id: 'routing', title: 'Routing defaults', path: 'proxy_defaults', inert: true,
       blurb: 'Applied when a combo or provider has no strategy of its own.',
       fields: [
-        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'How a combo picks its next connection.' },
+        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, optionLabels: { auto: 'auto — gateway picks per request (stored only, not enforced yet)' }, help: 'How a combo picks its next connection. Stored only today; routing does not read it yet.' },
         { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', zeroMeansOff: true, help: 'Reuse the same connection for this long. 0 means no stickiness.' },
         { key: 'egress_proxy_url', label: 'Default egress proxy', type: 'text', nullable: true, placeholder: 'http://host:port', help: 'Fallback proxy for providers with no assignment of their own.' },
       ],
@@ -151,7 +151,7 @@
       return `<label class="ui-toggle st-toggle"><input type="checkbox" ${attrs} ${v ? 'checked' : ''}><span></span></label>`;
     }
     if (f.type === 'select') {
-      return `<select class="ui-select" ${attrs}>${f.options.map((o) => `<option value="${esc(o)}" ${String(v) === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+      return `<select class="ui-select" ${attrs}>${f.options.map((o) => `<option value="${esc(o)}" ${String(v) === o ? 'selected' : ''}>${esc((f.optionLabels || {})[o] || o)}</option>`).join('')}</select>`;
     }
     if (f.type === 'int' || f.type === 'float') {
       const extra = [f.min != null ? `min="${f.min}"` : '', f.max != null ? `max="${f.max}"` : '', f.step ? `step="${f.step}"` : ''].filter(Boolean).join(' ');
@@ -695,7 +695,7 @@
                     ${fmtExact(r.rpmWindowHits)} / ${fmtExact(r.rpmBudget)}</span>`} />
           <//>
           <div class="sys-grid">
-            <${Card} title="OpenCode free lane" sub="Anonymous lane state from /v1/quotas">
+            <${Card} title="Provider quota detail" sub="opencode · free lane (anonymous lane state)">
               <${Facts} rows=${[
                 ['Status', free.status], ['Directory models', fmtExact(free.directoryIds)],
                 ['Successes', fmtExact(free.successes)], ['Failures', fmtExact(free.failures)],
@@ -707,7 +707,7 @@
               ]} />
               ${free.lastError ? html`<p class="sys-note">Last error: ${String(free.lastError).slice(0, 200)}</p>` : null}
             <//>
-            <${Card} title="OpenCode subscription" sub="Rolling / weekly / monthly usage">
+            <${Card} title="Provider quota detail" sub="opencode · subscription (rolling / weekly / monthly)">
               ${d.quotas.opencodeSubscription ? html`
                 ${[['Rolling', sub.rolling], ['Weekly', sub.weekly], ['Monthly', sub.monthly]].map(([k, v]) =>
                   v && typeof v === 'object' ? html`<${ShareBar} key=${k} label=${k}

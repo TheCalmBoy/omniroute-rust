@@ -224,9 +224,43 @@
     const groups = (d.accountQuotas && d.accountQuotas.groups) || [];
     const acctRows = [];
     groups.forEach((g) => ((g && g.accounts) || []).forEach((a) => acctRows.push(a)));
+    // Provider-specific quota sources (subscription / free-lane style lanes)
+    // are presented as ordinary account rows — no dedicated sections.
+    const sub0 = (d.opencodeUsage && d.opencodeUsage.usage) || null;
+    if (sub0) {
+      const wins = ['rolling', 'weekly', 'monthly'].filter((k) => sub0[k]).map((k) => {
+        const w = sub0[k]; const used = w.used_percent != null ? w.used_percent : w.usedPercent;
+        return { kind: k, remainingPercent: used == null ? null : 100 - Number(used),
+          resetsAtMs: w.resets_at_ms || w.resetsAtMs, status: w.status };
+      });
+      const gated0 = Number(d.opencodeUsage && d.opencodeUsage.gatedForMs) || 0;
+      acctRows.push({ accounts: [{ account: 'subscription' }], providers: ['opencode'],
+        source: gated0 > 0 ? 'gated ' + Math.ceil(gated0 / 60000) + ' min' : 'upstream',
+        fetchedAtMs: sub0.fetchedAt, windows: wins, error: sub0.error });
+    }
+    const free0 = d.opencodeFree || null;
+    if (free0) {
+      const creds0 = (free0.budget && free0.budget.credentials) || [];
+      creds0.forEach((c) => {
+        const limit = Number(c.effectiveLimit != null ? c.effectiveLimit : c.limit) || 0;
+        const used = Number(c.used) || 0;
+        acctRows.push({ accounts: [{ account: c.label || c.id || 'free lane' }], providers: ['opencode'],
+          source: 'free lane' + (c.exhausted ? ' · exhausted' : '') + (c.cooldownMs ? ' · cooldown ' + Math.ceil(c.cooldownMs / 1000) + 's' : ''),
+          windows: [{ kind: used + '/' + (limit || '—'),
+            remainingPercent: limit ? Math.max(0, Math.round((1 - used / limit) * 100)) : null,
+            resetsAtMs: c.resetsAtMs || c.resetAtMs }] });
+      });
+      const roster0 = free0.roster || []; const denied0 = roster0.filter((r) => !r.allowed);
+      const exits0 = (free0.egress && free0.egress.exits) || [];
+      if (roster0.length || exits0.length) acctRows.push({ accounts: [{ account: 'free-lane directory' }],
+        providers: ['opencode'], source: roster0.filter((r) => r.allowed).length + ' models allowed · '
+          + denied0.length + ' denied · ' + exits0.length + ' egress exits'
+          + (free0.totals ? ' · ' + (Number(free0.totals.successes) || 0) + ' ok / ' + (Number(free0.totals.failures) || 0) + ' failed' : ''),
+        windows: [], error: denied0.length ? 'Denied: ' + denied0.slice(0, 6).map((r) => (r.id || r.model || '') + (r.reason ? ' (' + r.reason + ')' : '')).join(', ') : null });
+    }
     const acct = acctRows.length ? `<div class="ui-card">
       <div class="ui-card-head"><h2>Account quotas</h2><span class="ui-muted ui-small">per credential, upstream-reported</span><span class="ui-spacer"></span>
-      <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button></div>
+      <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button><button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
       <div class="ui-card-body" style="display:grid;gap:var(--sp-3)">${acctRows.map((a) => {
         const label = ((a.accounts || []).map((x) => x.account).filter(Boolean).join(', ')) || (a.providers || []).join(', ') || 'account';
         const wins = (a.windows || []).map((w) => `<div class="pq-win"><span style="min-width:64px">${esc(w.kind || '')}</span>
@@ -240,58 +274,10 @@
           ${a.error ? `<div class="ui-error">${esc(a.error)}</div>` : wins || '<div class="ui-muted ui-small">No windows reported.</div>'}</div>`;
       }).join('')}</div></div>`
       : `<div class="ui-card"><div class="ui-card-head"><h2>Account quotas</h2><span class="ui-spacer"></span>
-        <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button></div>
+        <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button><button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
         <div class="ui-card-body"><div class="ui-empty">${icon('account_balance_wallet')}<div>No per-account quota windows reported yet.</div></div></div></div>`;
 
-    const sub = (d.opencodeUsage && d.opencodeUsage.usage) || null;
-    const gated = Number(d.opencodeUsage && d.opencodeUsage.gatedForMs) || 0;
-    const subWins = sub ? ['rolling', 'weekly', 'monthly'].map((k) => {
-      const w = sub[k]; if (!w) return '';
-      const used = w.used_percent != null ? w.used_percent : w.usedPercent;
-      const rem = used == null ? null : 100 - Number(used);
-      return `<div class="pq-win"><span style="min-width:64px">${k}</span>
-        <span class="pq-bar ${rem != null && rem <= 10 ? 'critical' : rem != null && rem <= 25 ? 'warning' : ''}"><span style="width:${Math.max(0, Math.min(100, rem || 0))}%"></span></span>
-        <span class="num">${rem == null ? '—' : Math.round(rem) + '% left'}</span>
-        <span class="ui-muted">${esc(resetText(w.resets_at_ms || w.resetsAtMs))}${w.status ? ' · ' + esc(w.status) : ''}</span></div>`;
-    }).join('') : '';
-    const subCard = `<div class="ui-card">
-      <div class="ui-card-head"><h2>OpenCode subscription</h2><span class="ui-muted ui-small">${sub && sub.fetchedAt ? 'read ' + esc(relTime(sub.fetchedAt)) : ''}${d.opencodeUsage && d.opencodeUsage.autoUpdate ? ' · auto-update ' + esc(d.opencodeUsage.ttlHours || '') + 'h' : ''}</span></div>
-      <div class="ui-card-body" style="display:grid;gap:6px">
-        ${gated > 0 ? `<div class="ui-error" role="alert">Lane gated for ${Math.ceil(gated / 60000)} min</div>` : ''}
-        ${sub && sub.error ? `<div class="ui-error">${esc(sub.error)}</div>` : subWins || '<div class="ui-muted">No subscription usage reported.</div>'}
-      </div></div>`;
-
-    const free = d.opencodeFree || null;
-    let freeCard = '';
-    if (free) {
-      const creds = (free.budget && free.budget.credentials) || [];
-      const roster = free.roster || [];
-      const denied = roster.filter((r) => !r.allowed);
-      const exits = (free.egress && free.egress.exits) || [];
-      freeCard = `<div class="ui-card">
-        <div class="ui-card-head"><h2>OpenCode free lane</h2><span class="ui-muted ui-small">${esc(free.status || '')}${free.credentialMode ? ' · ' + esc(free.credentialMode) : ''}</span><span class="ui-spacer"></span>
-        <button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
-        <div class="ui-card-body" style="display:grid;gap:var(--sp-3)">
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <span class="ui-chip">${roster.filter((r) => r.allowed).length} allowed</span>
-            <span class="ui-chip ${denied.length ? 'warn' : ''}">${denied.length} denied</span>
-            <span class="ui-chip">${exits.length} egress exits</span>
-            ${free.totals ? `<span class="ui-chip">${Number(free.totals.successes) || 0} ok · ${Number(free.totals.failures) || 0} failed</span>` : ''}
-            ${free.directory ? `<span class="ui-chip">directory ${Number(free.directory.count) || 0} models${free.directory.error ? ' · error' : ''}</span>` : ''}
-          </div>
-          ${creds.map((c) => {
-            const limit = Number(c.effectiveLimit != null ? c.effectiveLimit : c.limit) || 0;
-            const used = Number(c.used) || 0;
-            const rem = limit ? Math.max(0, Math.round((1 - used / limit) * 100)) : null;
-            return `<div class="pq-win"><span style="min-width:120px" class="ui-mono ui-small">${esc(c.label || c.id || 'credential')}</span>
-              <span class="pq-bar ${c.exhausted ? 'critical' : rem != null && rem <= 25 ? 'warning' : ''}"><span style="width:${rem == null ? 0 : rem}%"></span></span>
-              <span class="num">${used}/${limit || '—'}</span>
-              <span class="ui-muted">${c.exhausted ? 'exhausted' : ''}${c.cooldownMs ? ' cooldown ' + Math.ceil(c.cooldownMs / 1000) + 's' : ''}${c.inFlight ? ' · ' + c.inFlight + ' in flight' : ''} ${esc(resetText(c.resetsAtMs || c.resetAtMs))}</span></div>`;
-          }).join('') || '<div class="ui-muted">No free-lane credentials.</div>'}
-          ${denied.length ? `<div><div class="ui-eyebrow">Denied models</div>${denied.slice(0, 12).map((r) => `<div class="ui-small"><span class="ui-mono">${esc(r.id || r.model || '')}</span> <span class="ui-muted">${esc(r.reason || r.scoreReason || '')}${r.deniedUntil ? ' · until ' + esc(new Date(Number(r.deniedUntil)).toLocaleString()) : ''}</span></div>`).join('')}</div>` : ''}
-        </div></div>`;
-    }
-    return `<div class="pq-detail">${acct}${subCard}${freeCard}</div>`;
+    return `<div class="pq-detail">${acct}</div>`;
   }
 
   async function loadDetail() {
@@ -317,7 +303,7 @@
         say(r && r.ok === false ? (r.detail || 'Usage refresh failed') : 'Usage refreshed', !(r && r.ok === false));
       } else {
         const r = await api('/v1/opencode-free/refresh', { method: 'POST' });
-        say(r && r.ok === false ? (r.detail || 'Directory refresh failed') : 'Free-lane directory refreshed', !(r && r.ok === false));
+        say(r && r.ok === false ? (r.detail || 'Directory refresh failed') : 'Directory refreshed', !(r && r.ok === false));
       }
     } catch (e) { say((e && e.message) || 'Refresh failed', false); }
     state.detailBusy = '';

@@ -1324,12 +1324,9 @@ PAGES.compression = {
       <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
     </div>
     <p class="muted small cp-intro">Shrink prompts before they reach the provider to cut token usage.
-      A preset is a set of engines toggled on or off, each with its own config.
-      <b>Honest limit:</b> the gateway currently runs exactly <b>one mode</b> per request, so an active
-      preset applies its <b>primary engine</b> plus knobs today; other toggled engines are recorded in
-      the preset but do not stack until stacked multi-engine execution lands (flagged for eris).
-      Precedence: master switch off &gt; per-request <code>x-omniroute-compression</code> header &gt;
-      auto-trigger for large prompts &gt; the active mode below. Savings show up in Usage → Compression &amp; cache.</p>
+      Pick a preset below; each preset is a set of engines you can toggle, and turning one on
+      shows its settings. <b>One limit today:</b> only the preset's main engine actually runs —
+      running several engines together is flagged for eris. Savings show up in Usage → Compression &amp; cache.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1338,11 +1335,11 @@ PAGES.compression = {
     <div id="cp-state">${prim ? prim.stateLoading('Loading compression settings') : ''}</div>
     <div id="cp-content" hidden>
     <section class="section-card cp-card" id="cp-pipeline-card" aria-labelledby="cp-pipeline-h">
-      <h3 id="cp-pipeline-h">Active mode — pick a preset</h3>
-      <p class="muted small cp-note">Clicking a preset chooses it. The active mode applies to every request
-        unless the per-request header or the auto-trigger overrides it.
-        “Risk” is how much meaning the mode can remove; when in doubt start with Lite or LRC balanced.</p>
-      <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Active compression mode preset"></div>
+      <h3 id="cp-pipeline-h">Compression preset</h3>
+      <p class="muted small cp-note"><b>Click a preset to use it, then press Save.</b> The highlighted preset is the one
+        that will run on your requests. “Risk” is how much meaning compression can remove;
+        when in doubt start with Safe or Balanced.</p>
+      <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Compression preset"></div>
       <div class="cp-custom-preset">
         <label for="cp-custom-name">Save current settings as a preset</label>
         <input type="text" id="cp-custom-name" maxlength="60" placeholder="My preset" autocomplete="off">
@@ -1357,55 +1354,54 @@ PAGES.compression = {
       <p class="muted small cp-note">Toggle engines on or off; activating one drops down its config with
         good defaults you can change. Only the engines below exist in this gateway — session-dedup, CCR,
         headroom, LLMLingua and OmniGlyph are not implemented here (flagged for eris).
-        Stacked execution is not live yet: today only the <b>primary</b> engine runs per request.</p>
+        Stacked execution is not live yet: today only the <b>main</b> engine runs per request.</p>
       <div id="c-engines"></div>
     </section>
-    <section class="section-card cp-card" id="c-lrc" aria-labelledby="cp-lrc-h">
-      <h3 id="cp-lrc-h">LRC <span class="muted small">${esc(T('compression.lrcSubtitle') || 'Layered Reversible Compression')}</span></h3>
-      <p class="muted small cp-note">${esc(T('compression.lrcHint') || 'Bucket-aware, fail-open pipeline: protect → lossless → lossy-reversible → gate → ledger. Targets historical reasoning, tool-call arguments, tool results and tools schema — the payload the text-level engines never touch.')}</p>
-      <div class="engine-row">
-        <div class="engine-main">
-          <h4 class="engine-title">LRC <span class="muted small">${esc(T('compression.lrcEngine') || 'engine')}</span></h4>
-          <div class="muted small">${esc(T('compression.lrcEngineDesc') || 'Reversible compression with 100% protected-fragment fidelity')}</div>
-        </div>
-        <div class="engine-controls">
-          <label class="cp-field-label" for="cp-lrc-profile">${esc(T('compression.lrcFieldProfile') || 'profile')}
-            <select id="cp-lrc-profile" data-lrc="lrc_profile">
-              ${['conservative', 'balanced', 'aggressive', 'extreme'].map((x) => `<option value="${x}">${esc(T('compression.lrcProfile_' + x) || x)}</option>`).join('')}
-            </select></label>
-          <label class="switch cp-switch"><input type="checkbox" id="c-lrc-on"> <span>${esc(cw('useLrc', 'Use LRC'))}</span></label>
-        </div>
-      </div>
-      <div class="metric-grid cp-grid" id="c-lrc-values"></div>
-      <div class="cp-actions"><button type="button" class="ui-btn ghost" id="c-lrc-save">${esc(cw('saveLrc', 'Save LRC settings'))}</button>
-        <span id="c-lrc-msg" class="small" role="status" aria-live="polite"></span></div>
-    </section>
     <section class="section-card cp-card" id="cp-preview-card" aria-labelledby="cp-preview-h">
-      <h3 id="cp-preview-h">Preview size</h3>
-      <p class="muted small cp-note">Paste a prompt to estimate its size and see which mode would run.
-        This is a local estimate only — the gateway has no dry-run endpoint yet (flagged for eris),
-        so no transformed text is faked here.</p>
-      <div class="cp-field"><label for="cp-preview-text">Sample prompt</label>
-        <textarea id="cp-preview-text" rows="4" placeholder="Paste a prompt or tool output…"></textarea></div>
-      <p class="muted small" id="cp-preview-out" role="status">—</p>
+      <h3 id="cp-preview-h">Try it on a sample</h3>
+      <p class="muted small cp-note">See exactly what an engine does to a realistic conversation — prose, code,
+        tool output, old reasoning and history — using the settings currently on this page.
+        The transform runs on the gateway, never approximated in your browser.</p>
+      <div class="cp-field"><label for="cp-preview-engine">Engine to try</label>
+        <select id="cp-preview-engine">
+          <option value="lite">Lite — whitespace and formatting cleanup</option>
+          <option value="standard">Caveman — strips filler words from prose</option>
+          <option value="rtk">RTK — cuts command and test output to useful lines</option>
+          <option value="aggressive">Aggressive — summarises and ages old turns</option>
+          <option value="ultra">Ultra — drops low-scoring older content</option>
+          <option value="lrc">LRC — shrinks old history and tool results, reversibly</option>
+        </select>
+        <span class="muted small">Defaults to your preset's main engine. Brief: this only previews; nothing is saved or sent to a provider.</span></div>
+      <div class="cp-field"><label for="cp-preview-text">Sample conversation (edit freely)</label>
+        <textarea id="cp-preview-text" rows="12" spellcheck="false"></textarea>
+        <span class="muted small">Sections are labelled [system], [user], [assistant reasoning], [tool result] and [assistant] so every engine has something to work on. Your text stays on this gateway.</span></div>
+      <div class="cp-actions">
+        <button type="button" class="ui-btn primary" id="cp-preview-run">Run preview</button>
+        <button type="button" class="ui-btn ghost" id="cp-preview-reset">Restore sample</button>
+        <span class="muted small" id="cp-preview-out" role="status" aria-live="polite"></span>
+      </div>
+      <div id="cp-preview-result"></div>
     </section>
     <section class="section-card cp-card" id="cp-runtime-card" aria-labelledby="cp-runtime-h">
-      <h3 id="cp-runtime-h">Tune</h3>
-      <p class="muted small cp-note">Global fields honoured by the gateway and saved with the Save button above. Per-engine config lives under each engine toggle.
-        Aggressive-mode thresholds and per-model exclusions have no API yet (flagged for eris), so they are not faked here.</p>
+      <details>
+      <summary><h3 id="cp-runtime-h" style="display:inline">Advanced</h3></summary>
+      <p class="muted small cp-note">Optional settings that apply whichever preset you picked. Saved with the Save button above.
+        Each engine's own settings live under its toggle above.</p>
       <div class="metric-grid cp-grid">
-        <div class="cp-field"><label for="cp-auto-tokens">Auto-trigger at (tokens, 0 = off)</label>
+        <div class="cp-field"><label for="cp-auto-tokens">Use stronger compression for prompts over (tokens, 0 = never)</label>
           <input type="number" id="cp-auto-tokens" min="0" step="1000" inputmode="numeric">
-          <span class="muted small">Prompts estimated at/above this use the auto-trigger mode instead of the active mode.</span></div>
-        <div class="cp-field"><label for="cp-auto-mode">Auto-trigger mode</label>
+          <span class="muted small">Very large prompts switch to the engine on the right instead of your preset.</span></div>
+        <div class="cp-field"><label for="cp-auto-mode">Engine for very large prompts</label>
           <select id="cp-auto-mode">${['lite','standard','rtk','aggressive','ultra','lrc'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select></div>
-        <div class="cp-field"><label for="cp-minlen">Min message length (chars)</label>
+        <div class="cp-field"><label for="cp-minlen">Leave messages shorter than (characters)</label>
           <input type="number" id="cp-minlen" min="0" inputmode="numeric">
           <span class="muted small">Shorter messages are left alone.</span></div>
-        <div class="cp-field"><label class="switch cp-switch"><input type="checkbox" id="cp-preserve"> <span>Preserve system prompt</span></label>
+        <div class="cp-field"><label class="switch cp-switch"><input type="checkbox" id="cp-preserve"> <span>Never compress the system prompt</span></label>
           <span class="muted small">Never compress system-role messages.</span></div>
       </div>
-      <dl class="metric-grid cp-grid" id="c-values" style="margin-top:12px"></dl>
+      <details style="margin-top:12px"><summary class="muted small">Gateway-only values (not editable here)</summary>
+      <dl class="metric-grid cp-grid" id="c-values" style="margin-top:12px"></dl></details>
+      </details>
     </section>
     </div>
     </div>`;
@@ -1439,8 +1435,7 @@ PAGES.compression = {
       ['max', 'Max', 'high', 'Ultra pruning to a 35% keep-rate.',
         'Biggest token cut', 'Fidelity risk — review outputs', { enabled: true, mode: 'ultra', engines: ['ultra'], ultraRate: 0.35 }],
     ];
-    // Active mode is chosen by clicking a preset (or Set as active mode on
-    // an engine) — no separate Default mode select. Held in closure state,
+    // Preset is chosen by clicking its card — no separate Default mode select. Held in closure state,
     // persisted as default_mode on Save.
     let activeMode = null;
     let engineSet = null;
@@ -1568,35 +1563,47 @@ PAGES.compression = {
           render();
         });
       }
-      $('c-autobudget').innerHTML = `<b>Auto-trigger</b>: ${Number(c.auto_trigger_tokens) > 0 ? `${esc(String(c.auto_trigger_tokens))} tokens → <code>${esc(c.auto_trigger_mode || '—')}</code>` : 'off'} · per-request override header <code>${esc(c.per_request_header || 'x-omniroute-compression')}</code>`;
+      $('c-autobudget').innerHTML = `<b>Very large prompts</b>: ${Number(c.auto_trigger_tokens) > 0 ? `over ${esc(String(c.auto_trigger_tokens))} tokens switch to <code>${esc(c.auto_trigger_mode || '—')}</code> (change under Advanced)` : 'no special handling (set under Advanced)'}`;
       const ENGINES = [
         ['Lite', 'lite', 'Whitespace/formatting cleanup; tool results trimmed. Lossless-ish.',
-          '<span class="muted small">Uses the global min message length and preserve-system settings in Tune below.</span>'],
+          '<span class="muted small">Uses the message-length and system-prompt settings under Advanced below.</span>'],
         ['Caveman', 'standard', 'Rule-based prose compression; respects preserve-system and min length.',
           `<div class="cp-field"><label for="cp-caveman">Caveman intensity</label>
              <select id="cp-caveman">${['lite','full','ultra'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select>
-             <span class="muted small">Higher strips more filler words. Default: lite.</span></div>`],
+             <span class="muted small">Higher removes more filler words from prose. Saves more, but wording changes more. Default: lite.</span></div>`],
         ['RTK', 'rtk', 'Command-output filtering: caps lines per tool result, drops noise lines.',
           `<div class="cp-field"><label for="cp-rtk-lines">RTK max lines per tool result</label>
              <input type="number" id="cp-rtk-lines" min="1" inputmode="numeric">
-             <span class="muted small">Default: 120. Tool-heavy preset uses 80.</span></div>`],
+             <span class="muted small">Long command output is cut to this many lines. Lower saves more but can hide the line you needed. Default: 120.</span></div>`],
         ['Aggressive', 'aggressive', 'Summary + aging of old turns once messages pass its size threshold.',
-          '<span class="muted small">Thresholds are read-only in the gateway today (shown in Tune) — no editable config yet, flagged for eris.</span>'],
+          '<span class="muted small">Its thresholds cannot be edited from the dashboard yet — flagged for eris.</span>'],
         ['Ultra', 'ultra', 'Scores content and prunes below the keep-rate / min-score you set.',
           `<div class="cp-field"><label for="cp-ultra-rate">Ultra keep-rate (0–1)</label>
              <input type="number" id="cp-ultra-rate" min="0" max="1" step="0.05" inputmode="decimal">
-             <span class="muted small">Fraction of scored content Ultra keeps. Default: 0.5.</span></div>
+             <span class="muted small">Share of older content Ultra keeps; the rest is dropped. Lower saves more, risks losing context. Default: 0.5.</span></div>
            <div class="cp-field"><label for="cp-ultra-score">Ultra min score (0–1)</label>
              <input type="number" id="cp-ultra-score" min="0" max="1" step="0.05" inputmode="decimal">
-             <span class="muted small">Default: 0.3.</span></div>`],
-        ['LRC', 'lrc', 'Bucket-aware reversible pipeline (protect → lossless → lossy-reversible → gate).',
-          `<div class="cp-field"><label for="cp-lrc-profile-engine">LRC profile</label>
-             <select id="cp-lrc-profile-engine">${['conservative','balanced','aggressive','extreme'].map((x) => `<option value="${x}">${x}</option>`).join('')}</select>
-             <span class="muted small">Default: balanced. Full LRC tuning is in the LRC card below.</span></div>`],
+             <span class="muted small">Content scoring below this is dropped first. Higher drops more. Default: 0.3.</span></div>`],
+        ['LRC', 'lrc', 'Shrinks old conversation history and tool results in a way that can be undone. Best for long coding sessions.',
+          `<div class="cp-field"><label for="cp-lrc-profile">How hard LRC works</label>
+             <select id="cp-lrc-profile" data-lrc="lrc_profile">${['conservative','balanced','aggressive','extreme'].map((x) => `<option value="${x}">${x}</option>`).join('')}</select>
+             <span class="muted small">Sets the starting point for every setting below. Balanced suits most people; extreme saves the most but removes the most detail.</span></div>
+           <div class="metric-grid cp-grid" id="c-lrc-values"></div>`],
       ];
+      // Unsaved LRC field edits, kept across engine re-renders: renderEngines
+      // recreates the (empty) #c-lrc-values host, so snapshot before it does
+      // and refill from here in renderLrcFields.
+      let lrcKeep = {};
+      const snapshotLrc = () => {
+        const host = $('c-lrc-values'); if (!host) return;
+        host.querySelectorAll('[data-lrc],[data-lrc-bool]').forEach((el) => {
+          lrcKeep[el.dataset.lrc || el.dataset.lrcBool] = el.type === 'checkbox' ? el.checked : el.value;
+        });
+      };
       const renderEngines = () => {
+        snapshotLrc();
         const keep = {};
-        ['cp-caveman','cp-rtk-lines','cp-ultra-rate','cp-ultra-score','cp-lrc-profile-engine'].forEach((id) => {
+        ['cp-caveman','cp-rtk-lines','cp-ultra-rate','cp-ultra-score','cp-lrc-profile'].forEach((id) => {
           const el = $(id); if (el) keep[id] = el.value;
         });
         $('c-engines').innerHTML = ENGINES.map(([label, mode, desc, config]) => {
@@ -1607,7 +1614,7 @@ PAGES.compression = {
           <div class="engine-row" id="cp-engine-${esc(mode)}">
             <div class="engine-main">
               <h4 class="engine-title">${esc(label)} <span class="muted small">mode: ${esc(mode)}</span>
-                ${primary ? '<span class="tag">primary — runs today</span>' : on ? '<span class="tag">in preset · stacking not live yet</span>' : ''}</h4>
+                ${primary ? '<span class="tag">main engine — this one runs</span>' : on ? '<span class="tag">in preset · not running yet</span>' : ''}</h4>
               <div class="muted small">${esc(desc)}</div>
               ${expanded ? `<div class="cp-engine-config">${config}</div>` : ''}
             </div>
@@ -1615,17 +1622,14 @@ PAGES.compression = {
               <label class="switch cp-switch"><input type="checkbox" data-engine="${esc(mode)}" ${on ? 'checked' : ''}
                 aria-label="Toggle ${esc(label)} engine in this preset"> <span>${on ? 'On' : 'Off'}</span></label>
               ${on && !primary ? `<button type="button" class="cp-detail" data-primary="${esc(mode)}"
-                aria-label="Make ${esc(label)} the primary engine">Make primary</button>` : ''}
-              ${c.default_mode === mode && active ? '<span class="tag">currently active</span>'
-                : `<button type="button" class="cp-detail" data-usemode="${esc(mode)}"
-                    aria-label="Set ${esc(label)} as active mode">Set as active mode</button>`}
+                aria-label="Make ${esc(label)} the main engine">Make main engine</button>` : ''}
             </div>
           </div>`;
         }).join('');
         // restore config values after re-render
         const vals = { 'cp-caveman': c.caveman_intensity || 'lite', 'cp-rtk-lines': c.rtk_max_lines ?? 120,
           'cp-ultra-rate': c.ultra_compression_rate ?? 0.5, 'cp-ultra-score': c.ultra_min_score ?? 0.3,
-          'cp-lrc-profile-engine': c.lrc_profile || 'balanced' };
+          'cp-lrc-profile': c.lrc_profile || 'balanced' };
         // keep unsaved edits: only fill when empty-ish first render handled by tune init below
         for (const [id, v] of Object.entries(vals)) { const el = $(id); if (el) el.value = keep[id] !== undefined ? keep[id] : v; }
         $('c-engines').querySelectorAll('[data-engine]').forEach((box) => box.addEventListener('change', () => {
@@ -1634,33 +1638,27 @@ PAGES.compression = {
             engineSet.add(mode); expandedEngines.add(mode);
             $('c-enabled').checked = true;
             if (!activeMode || !engineSet.has(activeMode)) activeMode = mode;
-            notify(`${mode} engine on — config below, defaults applied. Only the primary engine runs today; stacking is flagged for eris.`);
+            notify(`${mode} engine on — config below, defaults applied. Only the main engine runs today; running several together is flagged for eris.`);
           } else {
             engineSet.delete(mode); expandedEngines.delete(mode);
             if (activeMode === mode) activeMode = [...engineSet][0] || 'off';
             if (!engineSet.size) $('c-enabled').checked = false;
           }
-          renderEngines(); refreshPresetState();
+          renderEngines(); renderLrcFields(); refreshPresetState();
         }));
         $('c-engines').querySelectorAll('[data-primary]').forEach((b) => b.addEventListener('click', () => {
           activeMode = b.dataset.primary;
-          notify(`${activeMode} is now the primary engine — the one that runs today. Save to persist`);
+          notify(`${activeMode} is now the main engine — the one that runs. Save to persist`);
           renderEngines(); refreshPresetState();
         }));
-        $('c-engines').querySelectorAll('[data-usemode]').forEach((b) => b.addEventListener('click', () => {
-          activeMode = b.dataset.usemode;
-          engineSet.add(activeMode); expandedEngines.add(activeMode);
-          $('c-enabled').checked = true;
-          notify(`Active mode set to ${b.dataset.usemode} — it applies to every request unless the header or auto-trigger overrides it. Save to persist`);
-          renderEngines(); refreshPresetState();
-        }));
-        const lrcEngineSel = $('cp-lrc-profile-engine');
-        if (lrcEngineSel) lrcEngineSel.addEventListener('change', () => {
-          const sel = $('cp-lrc-profile'); if (sel) sel.value = lrcEngineSel.value;
-        });
+        const lrcEngineSel = $('cp-lrc-profile');
+        if (lrcEngineSel) lrcEngineSel.addEventListener('change', () => { renderLrcFields(); });
+        // Refill the recreated LRC host on every engine render (toggle,
+        // Make-main, preset click) so the fields never vanish.
+        renderLrcFields();
       };
-      renderEngines();
-      // Tune fields (all backend-honoured)
+      renderEngines(); renderLrcFields();
+      // Advanced fields (all backend-honoured)
       $('cp-auto-tokens').value = c.auto_trigger_tokens ?? 0;
       $('cp-auto-mode').value = c.auto_trigger_mode || 'lite';
       if ($('cp-caveman')) $('cp-caveman').value = c.caveman_intensity || 'lite';
@@ -1670,57 +1668,133 @@ PAGES.compression = {
       if ($('cp-rtk-lines')) $('cp-rtk-lines').value = c.rtk_max_lines ?? 120;
       $('cp-preserve').checked = c.preserve_system_prompt !== false;
       refreshPresetState();
+      const SAMPLE = [
+        '[system] You are a careful coding assistant. Always explain your reasoning briefly, cite file paths, and never invent APIs that do not exist in the codebase.',
+        '[user] The dashboard feels slow and the providers page only covers half my screen. Can you look into it please? It would be really great if you could also check the compression settings while you are there, because I honestly do not understand half of the options.',
+        '[assistant reasoning] The user is asking about two separate things. First, the providers page width: probably a max-width container somewhere in the CSS. Second, compression settings clarity. I should check the content max token, then look at how presets map to engines, then decide what to change. Let me start by reading the stylesheet and the providers page component.',
+        '[tool result] $ grep -rn max-width src/dashboard/ui.css\nsrc/dashboard/ui.css:67:  --ui-content-max: 1120px;\nsrc/dashboard/ui.css:92:  max-width: var(--ui-content-max);\n$ npm test\nPASS src/providers.test.js (14 tests)\nPASS src/compression.test.js (22 tests)\nTest Suites: 2 passed, 2 total\nTests: 36 passed, 36 total\nSnapshots: 0 total\nTime: 4.213 s',
+        '[assistant] Found it: every page is capped at 1120px, so on a wide monitor the providers grid stops halfway. I will raise the cap and let the grid fill the available width.',
+        '[user] Great, and what does the compression preset actually choose for tool descriptions?',
+        '[assistant reasoning] Need to check what the balanced profile sets for schema mode, reasoning trim and filter mode in the Rust preset function, then explain it in plain language without jargon.',
+        '[tool result] fn preset(profile) { conservative: schema=spec, reasoning=off, filter=light; balanced: schema=spec, reasoning=auto, filter=full; aggressive: schema=stub, reasoning=auto, filter=full; extreme: schema=prune, reasoning=on, filter=full }',
+        '[user] Thanks. Now fix both and show me a before/after example.',
+      ].join('\n\n');
       const pv = $('cp-preview-text');
       if (pv && !pv.dataset.wired) {
         pv.dataset.wired = '1';
-        pv.addEventListener('input', () => {
-          const text = pv.value;
-          const est = Math.ceil(text.length / 4);
-          const mode = activeMode || c.default_mode;
-          const auto = Number($('cp-auto-tokens').value) || 0;
-          const runs = !$('c-enabled').checked ? 'off (master switch)'
-            : auto > 0 && est >= auto ? $('cp-auto-mode').value + ' (auto-trigger)'
-            : mode + ' (active mode)';
-          $('cp-preview-out').textContent = text
-            ? `${text.length.toLocaleString()} chars ≈ ${est.toLocaleString()} tokens (chars/4 estimate) · would run: ${runs}`
-            : '—';
+        pv.value = SAMPLE;
+        const engSel = $('cp-preview-engine');
+        if (engSel && activeMode && activeMode !== 'off') engSel.value = activeMode;
+        $('cp-preview-reset').addEventListener('click', () => { pv.value = SAMPLE; $('cp-preview-result').innerHTML = ''; $('cp-preview-out').textContent = ''; });
+        $('cp-preview-run').addEventListener('click', async () => {
+          const out = $('cp-preview-out'); const host = $('cp-preview-result');
+          const engine = engSel.value;
+          const config = {
+            enabled: $('c-enabled').checked, default_mode: engine,
+            lrc_profile: ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced',
+            caveman_intensity: ($('cp-caveman') || {}).value || c.caveman_intensity || 'lite',
+            rtk_max_lines: Number(($('cp-rtk-lines') || {}).value) || c.rtk_max_lines || 120,
+            ultra_compression_rate: Number(($('cp-ultra-rate') || {}).value) || c.ultra_compression_rate || 0.5,
+            ultra_min_score: Number(($('cp-ultra-score') || {}).value) || c.ultra_min_score || 0.3,
+            min_message_length: Number($('cp-minlen').value) || 0,
+            preserve_system_prompt: $('cp-preserve').checked,
+          };
+          document.querySelectorAll('[data-lrc]').forEach((el) => { if (el.value !== 'preset' && el.value !== '') config[el.dataset.lrc] = el.type === 'number' ? Number(el.value) : el.value; });
+          document.querySelectorAll('[data-lrc-bool]').forEach((el) => { config[el.dataset.lrcBool] = el.checked; });
+          out.textContent = 'Running on the gateway…'; host.innerHTML = '';
+          try {
+            const r = await api('/v1/compression/preview', { method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ engine, config, sample: pv.value }) });
+            const before = String(r.before ?? pv.value); const after = String(r.after ?? '');
+            const bt = r.before_tokens ?? Math.ceil(before.length / 4);
+            const at = r.after_tokens ?? Math.ceil(after.length / 4);
+            const pct = bt ? Math.round((1 - at / bt) * 100) : 0;
+            out.textContent = `${engine}: ~${bt.toLocaleString()} → ~${at.toLocaleString()} tokens (${pct}% smaller)`;
+            host.innerHTML = `<div class="metric-grid cp-grid">
+              <div class="cp-field"><label>Before</label><textarea rows="12" readonly>${esc(before)}</textarea></div>
+              <div class="cp-field"><label>After — ${esc(engine)}</label><textarea rows="12" readonly>${esc(after)}</textarea></div></div>
+              ${arr(r.rules_fired).length ? `<p class="muted small">What changed: ${esc(arr(r.rules_fired).join(' · '))}</p>` : ''}`;
+          } catch (e) {
+            const msg = String((e && e.message) || e || '');
+            out.textContent = '';
+            host.innerHTML = `<div class="ui-error" role="alert"><b>Preview is not available on this gateway yet.</b>
+              The real transform needs a backend endpoint, so nothing is approximated here.
+              Asked of eris: <code>POST /v1/compression/preview</code> with <code>{engine, config, sample}</code>
+              returning <code>{before, after, before_tokens, after_tokens, rules_fired}</code> — dry-run only, no provider call, no persistence.
+              ${msg ? `<span class="muted small">(${esc(msg.slice(0, 120))})</span>` : ''}</div>`;
+          }
         });
       }
       $('c-values').innerHTML = Object.entries({
-        'compress roles': arr(c.compress_roles).join(', ') || '—',
+        'message types compressed': arr(c.compress_roles).join(', ') || '—',
         'skip rules': arr(c.skip_rules).join(', ') || 'none',
-        'aggressive max tokens/message (read-only)': c.aggressive_max_tokens_per_message,
-        'aggressive min savings (read-only)': c.aggressive_min_savings,
-        'persisted to': c.persisted_path || 'omniroute.toml',
+        'aggressive: max tokens per message': c.aggressive_max_tokens_per_message,
+        'aggressive: minimum savings to bother': c.aggressive_min_savings,
       }).map(([k, v]) => `<div><dt class="muted small">${esc(k)}</dt><dd><b>${esc(v === undefined || v === null || v === '' ? '—' : String(v))}</b></dd></div>`).join('');
-      // ---- LRC block -------------------------------------------------------
-      const lrcProfile = (c.lrc_profile || 'balanced');
-      const lrcSel = $('cp-lrc-profile');
-      if (lrcSel) lrcSel.value = lrcProfile;
-      const lrcEngineSel2 = $('cp-lrc-profile-engine'); if (lrcEngineSel2) lrcEngineSel2.value = lrcProfile;
-      $('c-lrc-on').checked = active && (c.default_mode === 'lrc' || c.lrc_profile !== undefined);
-      const LRC_FIELDS = [
-        ['lrc_schema', c.lrc_schema || 'preset', ['preset', 'off', 'spec', 'stub', 'prune'], 'lrcFieldSchema'],
-        ['lrc_reasoning', c.lrc_reasoning || 'preset', ['preset', 'off', 'auto', 'on'], 'lrcFieldReasoning'],
-        ['lrc_filter', c.lrc_filter || 'preset', ['preset', 'off', 'light', 'full'], 'lrcFieldFilter'],
-      ];
-      const LRC_NUM = [
-        ['lrc_recent_turns', c.lrc_recent_turns, 0, 50, 'lrcFieldRecentTurns'],
-        ['lrc_args_min_tokens', c.lrc_args_min_tokens, 0, 4096, 'lrcFieldArgsMinTokens'],
-        ['lrc_text_min_tokens', c.lrc_text_min_tokens, 0, 8192, 'lrcFieldTextMinTokens'],
-        ['lrc_head_lines', c.lrc_head_lines, 0, 500, 'lrcFieldHeadLines'],
-        ['lrc_tail_lines', c.lrc_tail_lines, 0, 500, 'lrcFieldTailLines'],
-        ['lrc_dump_max_files', c.lrc_dump_max_files, 0, 100000, 'lrcFieldDumpMaxFiles'],
-      ];
-      $('c-lrc-values').innerHTML = [
-        ...LRC_FIELDS.map(([k, v, opts, lk]) => `<div class="cp-field"><label for="cp-${esc(k)}">${esc(T('compression.' + lk) || k)}</label><select id="cp-${esc(k)}" data-lrc="${esc(k)}">${opts.map((o) => `<option value="${esc(o)}" ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></div>`),
-        ...LRC_NUM.map(([k, v, lo, hi, lk]) => `<div class="cp-field"><label for="cp-${esc(k)}">${esc(T('compression.' + lk) || k)}</label><input type="number" id="cp-${esc(k)}" data-lrc="${esc(k)}" min="${lo}" max="${hi}" inputmode="numeric" value="${v === undefined || v === null ? '' : esc(String(v))}"></div>`),
-        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_retire_args" ${c.lrc_retire_args ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldRetireArgs') || 'lrc_retire_args')}</span></label></div>`,
-        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_dedupe_results" ${c.lrc_dedupe_results ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldDedupeResults') || 'lrc_dedupe_results')}</span></label></div>`,
-        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_trim_assistant_text" ${c.lrc_trim_assistant_text ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldTrimAssistantText') || 'lrc_trim_assistant_text')}</span></label></div>`,
-        `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_dump" ${c.lrc_dump ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldDump') || 'lrc_dump')}</span></label></div>`,
-        `<div class="cp-field"><label for="cp-lrc_dump_dir">${esc(T('compression.lrcFieldDumpDir') || 'lrc_dump_dir')}</label><input type="text" id="cp-lrc_dump_dir" data-lrc="lrc_dump_dir" value="${esc(c.lrc_dump_dir || '')}"></div>`,
-      ].join('');
+      // ---- LRC fields (inside the LRC engine dropdown) -------------------
+      // What each profile actually sets (src/compression/lrc/mod.rs preset()).
+      function renderLrcFields() {
+        const LRC_PRESET = {
+          conservative: { lrc_schema: 'spec', lrc_reasoning: 'off', lrc_filter: 'light' },
+          balanced: { lrc_schema: 'spec', lrc_reasoning: 'auto', lrc_filter: 'full' },
+          aggressive: { lrc_schema: 'stub', lrc_reasoning: 'auto', lrc_filter: 'full' },
+          extreme: { lrc_schema: 'prune', lrc_reasoning: 'on', lrc_filter: 'full' },
+        };
+        const LRC_OPT_LABEL = {
+          off: 'Off — leave it alone',
+          spec: 'Spec — shorten tool descriptions, keep every tool',
+          stub: 'Stub — replace tool descriptions with short placeholders',
+          prune: 'Prune — drop descriptions of tools not used yet',
+          auto: 'Auto — trim old reasoning unless signed reasoning is present',
+          on: 'On — always trim old reasoning',
+          light: 'Light — trim only the longest tool output',
+          full: 'Full — trim tool output to the useful lines',
+        };
+        snapshotLrc();
+        const host = $('c-lrc-values'); if (!host) return;
+        const keep = { ...lrcKeep };
+        const profile = ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced';
+        const val = (k, fb) => keep[k] !== undefined ? keep[k] : (c[k] ?? fb);
+        const sel = (k, label, opts, brief) => {
+          const v = val(k, 'preset');
+          const resolved = LRC_PRESET[profile][k];
+          return `<div class="cp-field"><label for="cp-${k}">${label}</label>
+            <select id="cp-${k}" data-lrc="${k}">${opts.map((o) => `<option value="${o}" ${o === v ? 'selected' : ''}>${o === 'preset' ? esc(LRC_OPT_LABEL[resolved]) + ' (from ' + esc(profile) + ')' : esc(LRC_OPT_LABEL[o] || o)}</option>`).join('')}</select>
+            <span class="muted small">${brief}</span></div>`;
+        };
+        const numF = (k, label, lo, hi, brief) => `<div class="cp-field"><label for="cp-${k}">${label}</label>
+          <input type="number" id="cp-${k}" data-lrc="${k}" min="${lo}" max="${hi}" inputmode="numeric" value="${esc(String(val(k, '')))}">
+          <span class="muted small">${brief}</span></div>`;
+        const boolF = (k, label, brief) => `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="${k}" ${val(k, false) ? 'checked' : ''}> <span>${label}</span></label>
+          <span class="muted small">${brief}</span></div>`;
+        host.innerHTML = [
+          sel('lrc_schema', 'Tool descriptions', ['preset', 'off', 'spec', 'stub', 'prune'],
+            'Tool descriptions repeat on every request. Shortening them saves a lot; pruning risks the model forgetting a tool exists.'),
+          sel('lrc_reasoning', 'Old reasoning', ['preset', 'off', 'auto', 'on'],
+            'Thinking from earlier turns. Trimming saves tokens; signed reasoning must stay untouched or some providers reject the request — Auto handles that.'),
+          sel('lrc_filter', 'Old tool output', ['preset', 'off', 'light', 'full'],
+            'Results from earlier tool calls. Trimming saves tokens but can remove a detail the model later needs.'),
+          numF('lrc_recent_turns', 'Keep last turns untouched', 0, 50,
+            'The newest assistant turns are never compressed. Higher is safer, saves less.'),
+          numF('lrc_args_min_tokens', 'Only shrink tool calls over (tokens)', 0, 4096,
+            'Small tool-call arguments are left alone; only bigger ones are shortened.'),
+          numF('lrc_text_min_tokens', 'Only shrink messages over (tokens)', 0, 8192,
+            'Short older messages are left alone; only longer ones are trimmed.'),
+          numF('lrc_head_lines', 'Keep first lines of tool output', 0, 500,
+            'When old tool output is trimmed, this many opening lines survive.'),
+          numF('lrc_tail_lines', 'Keep last lines of tool output', 0, 500,
+            'When old tool output is trimmed, this many closing lines survive — errors usually live here.'),
+          boolF('lrc_retire_args', 'Shorten old tool-call arguments',
+            'Replaces bulky arguments of finished tool calls with a short note. Saves tokens; the model cannot re-read the original.'),
+          boolF('lrc_dedupe_results', 'Remove duplicate tool results',
+            'If the same result appears twice, keep one copy. Safe saving.'),
+          boolF('lrc_trim_assistant_text', 'Trim old assistant messages',
+            'Shortens what the assistant said earlier. Saves more; can lose nuance.'),
+          boolF('lrc_dump', 'Save removed content to disk',
+            'Keeps a local copy of everything removed, so it can be inspected or restored. Uses disk space.'),
+        ].join('');
+      }
+      renderLrcFields();
     };
 
     const load = async () => {
@@ -1785,6 +1859,14 @@ PAGES.compression = {
         rtk_max_lines: num('cp-rtk-lines') ?? c.rtk_max_lines,
         preserve_system_prompt: $('cp-preserve').checked,
       };
+      document.querySelectorAll('[data-lrc]').forEach((el) => {
+        const k = el.dataset.lrc;
+        if (k === 'lrc_profile') return;
+        if (/^lrc_(schema|reasoning|filter)$/.test(k)) { if (el.value !== 'preset') body[k] = el.value; return; }
+        if (el.type === 'number') { if (el.value !== '') body[k] = Number(el.value); return; }
+        if (el.value) body[k] = el.value;
+      });
+      document.querySelectorAll('[data-lrc-bool]').forEach((el) => { body[el.dataset.lrcBool] = el.checked; });
       try {
         await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         c.enabled = body.enabled;
@@ -1794,43 +1876,6 @@ PAGES.compression = {
         if (prim) prim.announce(cw('saved', 'saved'));
       } catch (e) {
         $('c-msg').innerHTML = `<span class="s-err">${esc(cw('saveFailed', 'save failed'))}</span>`;
-        notify(cw('saveFailed', 'save failed'), false);
-      }
-    });
-    $('c-lrc-save').addEventListener('click', async () => {
-      if (!c) return;
-      const lrcSel = $('cp-lrc-profile');
-      const body = { lrc_profile: lrcSel ? lrcSel.value : (c.lrc_profile || 'balanced') };
-      $('c-lrc').querySelectorAll('[data-lrc]').forEach((el) => {
-        if (el === lrcSel) return;
-        const k = el.dataset.lrc;
-        if (typeof el.value === 'string' && /^lrc_(schema|reasoning|filter)$/.test(k)) {
-          if (el.value !== 'preset') body[k] = el.value;
-          return;
-        }
-        if (el.type === 'number') { if (el.value !== '') body[k] = Number(el.value); return; }
-        if (k === 'lrc_dump_dir') { if (el.value) body[k] = el.value; return; }
-        body[k] = el.value;
-      });
-      $('c-lrc').querySelectorAll('[data-lrc-bool]').forEach((el) => { body[el.dataset.lrcBool] = el.checked; });
-      // The switch next to the profile selector drives the global compression
-      // switch plus the default mode, so the whole page stays consistent.
-      if ($('c-lrc-on').checked) {
-        body.enabled = true;
-        body.default_mode = 'lrc';
-      } else if (c.default_mode === 'lrc') {
-        body.default_mode = 'off';
-      }
-      try {
-        const r = await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-        const where = (r && r.persisted_path) || c.persisted_path || 'omniroute.toml';
-        if (body.enabled !== undefined) { c.enabled = body.enabled; $('c-enabled').checked = body.enabled; }
-        if (body.default_mode) c.default_mode = body.default_mode;
-        summary();
-        $('c-lrc-msg').innerHTML = `<span class="s-ok">${esc(cw('saved', 'saved'))}</span> <span class="muted small">${esc(cw('persistedTo', 'persisted to'))} <code>${esc(where)}</code></span>`;
-        if (prim) prim.announce(cw('saved', 'saved'));
-      } catch (e) {
-        $('c-lrc-msg').innerHTML = `<span class="s-err">${esc(cw('saveFailed', 'save failed'))}</span>`;
         notify(cw('saveFailed', 'save failed'), false);
       }
     });
