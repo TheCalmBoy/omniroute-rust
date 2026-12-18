@@ -46,9 +46,9 @@
 .pv2-facts{display:grid;grid-template-columns:140px minmax(0,1fr);gap:4px var(--sp-3);font-size:var(--fs-2)}
 .pv2-facts dt{color:var(--color-text-muted)} .pv2-facts dd{margin:0;overflow-wrap:anywhere}
 .pv2-models{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:6px;list-style:none;margin:0;padding:0}
-.pv2-mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr));gap:var(--sp-3)}
-.pv2-mcard{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);align-content:start;background:var(--color-surface)}
-.pv2-mcard.is-hidden{opacity:.55}
+.pv2-mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(215px,100%),1fr));gap:var(--sp-2)}
+.pv2-mcard{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-2) var(--sp-3);display:grid;gap:6px;align-content:start;background:var(--color-surface)} .pv2-mcard:hover{border-color:var(--color-text-muted)} .pv2-mcard .pv2-acts{border-top:1px solid var(--table-cell-border);padding-top:4px}
+.pv2-mcard.is-hidden{border-style:dashed}
 .pv2-mcard-top{display:flex;justify-content:space-between;gap:var(--sp-2);align-items:flex-start}
 .pv2-mname{overflow-wrap:anywhere;font-size:var(--fs-2);font-weight:650}
 .pv2-models li{border:1px solid var(--color-border);border-radius:var(--r-1);padding:6px 8px;font-size:var(--fs-2);overflow-wrap:anywhere}
@@ -1399,13 +1399,12 @@
                 </div>
                 <div class="pv2-chips">
                   <${Badge} tone=${isFree(x) ? 'ok' : ''}>${isFree(x) ? 'free' : 'price unknown'}<//>
+                  ${x.source ? html`<${Badge}>${x.source}<//>` : null}
                   ${tags.map((t) => html`<${Badge} key=${t.label}>${t.label}${t.inferred ? ' (inferred)' : ''}<//>`)}
+                  ${ctx > 0 ? html`<${Badge} title="Context window">ctx ${fmtCtx(ctx)}<//>` : null}
+                  ${num(caps.maxOutputTokens) ? html`<${Badge} title="Max output tokens">out ${fmtCtx(num(caps.maxOutputTokens))}<//>` : null}
+                  ${caps.supportsReasoning ? html`<${Badge} title=${'Thinking' + (arr(caps.reasoningEfforts).length ? ': ' + arr(caps.reasoningEfforts).join('/') : '')}>thinking${arr(caps.reasoningEfforts).length ? ' ' + arr(caps.reasoningEfforts).join('/') : ''}<//>` : null}
                 </div>
-                <dl class="pv2-mfacts">
-                  <div><dt>Context</dt><dd>${ctx > 0 ? fmtCtx(ctx) : '—'}</dd></div>
-                  <div><dt>Max out</dt><dd>${num(caps.maxOutputTokens) ? fmtCtx(num(caps.maxOutputTokens)) : '—'}</dd></div>
-                  <div><dt>Thinking</dt><dd>${caps.supportsReasoning ? 'yes' + (arr(caps.reasoningEfforts).length ? ' · ' + arr(caps.reasoningEfforts).join('/') : '') : '—'}</dd></div>
-                </dl>
                 <div class="pv2-acts" style="justify-content:flex-start">
                   <${IconButton} icon="play_arrow" title="Test this model" onClick=${() => act('mtest', async () => {
                     const v = await testOne(x);
