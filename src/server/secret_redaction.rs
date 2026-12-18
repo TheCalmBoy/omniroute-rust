@@ -517,7 +517,10 @@ fn detect(text: &str, cats: &Categories) -> Vec<Detection> {
                 continue;
             };
             let secret = m.as_str().to_string();
-            if looks_like_placeholder(&secret) {
+            // The placeholder filter is about credential-shaped values
+            // (`your-key-here`); PII shapes are masked as written when the
+            // operator opted in, example domains included.
+            if pattern.category != "pii" && looks_like_placeholder(&secret) {
                 continue;
             }
             if pattern.kind == "card" && !luhn_ok(&secret) {
