@@ -1029,6 +1029,7 @@ pub async fn compression_config(State(state): State<Arc<AppState>>, headers: Hea
         "lrc_tail_lines": c.lrc_tail_lines,
         "modes": ["off", "standard", "rtk", "lrc"],
         "legacy_modes": {"lite": "rtk", "aggressive": "lrc:aggressive", "ultra": "lrc:extreme"},
+        "deprecated_fields": ["ultra_compression_rate", "ultra_min_score", "aggressive_max_tokens_per_message", "aggressive_min_savings"],
         "lrc_profiles": ["conservative", "balanced", "aggressive", "extreme"],
         "persisted_path": state.config.data_dir.join("omniroute.toml").display().to_string(),
         "per_request_header": "x-omniroute-compression",
@@ -1130,8 +1131,33 @@ pub async fn compression_config_update(
         }
     }
     if let Some(i) = &b.caveman_intensity {
-        if !["lite", "full", "ultra"].contains(&i.as_str()) {
-            errors.push(format!("unknown caveman_intensity: {i}"));
+        if i != "lite" {
+            // full/ultra were removed in the compression audit; silently
+            // coercing to lite made the control a lie.
+            errors.push(format!(
+                "caveman_intensity '{i}' was removed; only 'lite' survives"
+            ));
+        }
+    }
+    {
+        // ultra_* belong to the removed ultra engine. Reject *changing*
+        // them, but accept a GET→POST round-trip carrying the current
+        // values back unchanged.
+        let current = state
+            .compression_config
+            .read()
+            .map(|c| (c.ultra_compression_rate, c.ultra_min_score))
+            .unwrap_or((0.5, 0.3));
+        let changed = b
+            .ultra_compression_rate
+            .is_some_and(|v| (v - current.0).abs() > f64::EPSILON)
+            || b.ultra_min_score
+                .is_some_and(|v| (v - current.1).abs() > f64::EPSILON);
+        if changed {
+            errors.push(
+                "ultra_compression_rate/ultra_min_score belong to the removed ultra engine and have no effect; omit them"
+                    .to_string(),
+            );
         }
     }
     if let Some(p) = &b.lrc_profile {
@@ -1204,16 +1230,10 @@ pub async fn compression_config_update(
             }
         }
         if let Some(i) = &b.caveman_intensity {
-            c.caveman_intensity = "lite".to_string(); let _ = i;
+            c.caveman_intensity = i.clone();
         }
         if let Some(v) = b.min_message_length {
             c.min_message_length = v;
-        }
-        if let Some(v) = b.ultra_compression_rate {
-            c.ultra_compression_rate = v.clamp(0.05, 1.0);
-        }
-        if let Some(v) = b.ultra_min_score {
-            c.ultra_min_score = v.clamp(0.0, 1.0);
         }
         if let Some(v) = b.rtk_max_lines {
             c.rtk_max_lines = v.clamp(10, 5000);
@@ -1263,7 +1283,19 @@ pub async fn compression_config_update(
             c.lrc_dump = v;
         }
         if let Some(v) = b.lrc_dump_dir {
-            c.lrc_dump_dir = Some(std::path::PathBuf::from(v));
+            let v = v.trim().to_string();
+            c.lrc_dump_dir = if v.is_empty() {
+                None
+            } else {
+                Some(std::path::PathBuf::from(v))
+            };
+        }
+        // Default the dump directory only on an explicit enable in
+        // this request. A pre-existing `lrc_dump: true` with no
+        // directory was inert; an unrelated save must not activate
+        // writing elided content to disk.
+        if b.lrc_dump == Some(true) && c.lrc_dump_dir.is_none() {
+            c.lrc_dump_dir = Some(state.config.data_dir.join("lrc-dumps"));
         }
         if let Some(v) = b.lrc_dump_max_files {
             c.lrc_dump_max_files = v.clamp(10, 100_000);
@@ -1299,12 +1331,16 @@ pub async fn compression_config_update(
     {
         let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
         let mut doc = store.load();
-        crate::server::settings::seed_pristine(&state, &mut doc);
+        crate::server::settings::seed_inert_groups(&state, &mut doc);
         doc.compression_defaults.enabled = applied.enabled;
         doc.compression_defaults.default_mode = applied.default_mode.as_str().to_string();
         doc.compression_defaults.auto_trigger_tokens = applied.auto_trigger_tokens;
         doc.compression_defaults.min_message_length = applied.min_message_length;
         doc.prompt_cache.preserve_system_prompt = applied.preserve_system_prompt;
+        // This edit is the operator opting into these groups; their
+        // other fields were seeded from the runtime above.
+        doc.mark_group_live("compression_defaults");
+        doc.mark_group_live("prompt_cache");
         match store.replace(doc) {
             Ok(saved) => state.refresh_settings(&saved),
             Err(e) => tracing::warn!(error = %e,

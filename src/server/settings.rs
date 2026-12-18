@@ -45,6 +45,45 @@ pub struct Settings {
     /// epoch ms of the last persisted edit (0 = never edited / pristine)
     #[serde(default)]
     pub updated_at_ms: u128,
+    /// Settings groups the operator has explicitly edited since those
+    /// groups became live. The compression/prompt-cache/proxy/provider/
+    /// log-retention groups were stored-but-inert before this stack: a
+    /// pre-existing edited document carries their old built-in defaults
+    /// (600s timeouts, 7-day retention, compression off, a stored egress
+    /// proxy, …) that the operator never opted into. A group not listed
+    /// here is therefore *not* in force — boot config / live runtime
+    /// wins, and the group is seeded from that runtime on read/edit —
+    /// until the operator edits that group itself. `selection` was
+    /// already live and needs no marker.
+    #[serde(default)]
+    pub live_groups: Vec<String>,
+}
+
+/// The formerly-inert groups gated by [`Settings::live_groups`].
+pub const LIVE_GROUPS: [&str; 5] = [
+    "compression_defaults",
+    "prompt_cache",
+    "proxy_defaults",
+    "provider_defaults",
+    "log_retention",
+];
+
+impl Settings {
+    pub fn group_live(&self, group: &str) -> bool {
+        self.live_groups.iter().any(|g| g == group)
+    }
+
+    pub fn mark_group_live(&mut self, group: &str) {
+        if !self.group_live(group) {
+            self.live_groups.push(group.to_string());
+        }
+    }
+
+    pub fn mark_all_groups_live(&mut self) {
+        for group in LIVE_GROUPS {
+            self.mark_group_live(group);
+        }
+    }
 }
 
 /// The client-facing shape returned by GET/PATCH/POST. It is the stored
@@ -441,7 +480,8 @@ pub async fn get_settings(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let settings = store(&state).load();
+    let mut settings = store(&state).load();
+    seed_inert_groups(&state, &mut settings);
     (StatusCode::OK, axum::Json(view(&settings))).into_response()
 }
 
@@ -459,11 +499,9 @@ pub async fn settings_document(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    (
-        StatusCode::OK,
-        axum::Json(view(&store(&state).load())),
-    )
-        .into_response()
+    let mut settings = store(&state).load();
+    seed_inert_groups(&state, &mut settings);
+    (StatusCode::OK, axum::Json(view(&settings))).into_response()
 }
 
 /// `PATCH /v1/settings` — merge the supplied fields into the persisted
@@ -481,12 +519,28 @@ pub async fn patch_settings(
         Ok(p) => p,
         Err(e) => return bad_request(format!("invalid JSON body: {e}")),
     };
-
     // Validate the *result*, not just the patch: merge first onto a scratch
     // copy so a patch cannot produce an internally inconsistent document.
     let mut next = store(&state).load();
-    seed_pristine(&state, &mut next);
+    if let Some(c) = &patch.compression_defaults {
+        // ultra_* belong to the removed ultra engine. Reject *changing*
+        // them (that would be a silent no-op), but accept a GET→PATCH
+        // round-trip that carries the stored values back unchanged.
+        let changed = c
+            .ultra_compression_rate
+            .is_some_and(|v| (v - next.compression_defaults.ultra_compression_rate).abs() > f64::EPSILON)
+            || c.ultra_min_score
+                .is_some_and(|v| (v - next.compression_defaults.ultra_min_score).abs() > f64::EPSILON);
+        if changed {
+            return bad_request(
+                "compression_defaults.ultra_* belong to the removed ultra engine and have no effect; omit them"
+                    .into(),
+            );
+        }
+    }
+    seed_inert_groups(&state, &mut next);
     apply_patch(&mut next, &patch);
+    mark_patched_groups(&mut next, &patch);
     next.updated_at_ms = crate::server::security::now_ms();
 
     let errors = validate(&next);
@@ -517,10 +571,13 @@ pub async fn replace_settings(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let incoming: Settings = match serde_json::from_slice(&bytes) {
+    let mut incoming: Settings = match serde_json::from_slice(&bytes) {
         Ok(s) => s,
         Err(e) => return bad_request(format!("invalid JSON body: {e}")),
     };
+    // A full-document replace is an explicit statement of every group,
+    // so all of them go live with the supplied values.
+    incoming.mark_all_groups_live();
 
     let errors = validate(&incoming);
     if !errors.is_empty() {
@@ -599,35 +656,124 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) {
         if let Some(ref v) = p.cache_groups { c.cache_groups = v.clone(); }
     }
 }
-/// A pristine document (`updated_at_ms == 0`) carries built-in defaults
-/// that may not match this deployment's boot config. Before the first
-/// edit stamps it, seed every wired group from the live runtime so
-/// editing one group never silently flips the others to defaults.
-pub fn seed_pristine(state: &AppState, doc: &mut Settings) {
-    if doc.updated_at_ms > 0 {
-        return;
+/// Seed every not-yet-live group from the live runtime. This is the
+/// migration for documents edited while these groups were inert (and
+/// for pristine documents): their stored values are old built-in
+/// defaults the operator never opted into, so they are replaced with
+/// what is actually in force before the document is shown or edited.
+/// Seeding does not mark a group live — runtime stays in charge until
+/// the operator edits that group — so editing one group never flips
+/// the others, and a later env/toml change still wins for groups the
+/// operator has never touched.
+pub fn seed_inert_groups(state: &AppState, doc: &mut Settings) {
+    if !doc.group_live("provider_defaults") {
+        let timeouts = state.effective_timeouts();
+        doc.provider_defaults.request_timeout_ms = timeouts.request_ms;
+        doc.provider_defaults.connect_timeout_ms = timeouts.connect_ms;
+        doc.provider_defaults.stream_idle_timeout_ms = timeouts.stream_idle_ms;
+        doc.provider_defaults.heartbeat_ms = timeouts.heartbeat_ms;
     }
-    let timeouts = state.effective_timeouts();
-    doc.provider_defaults.request_timeout_ms = timeouts.request_ms;
-    doc.provider_defaults.connect_timeout_ms = timeouts.connect_ms;
-    doc.provider_defaults.stream_idle_timeout_ms = timeouts.stream_idle_ms;
-    doc.provider_defaults.heartbeat_ms = timeouts.heartbeat_ms;
-    if let Ok(c) = state.compression_config.read() {
-        doc.compression_defaults.enabled = c.enabled;
-        doc.compression_defaults.default_mode = c.default_mode.as_str().to_string();
-        doc.compression_defaults.auto_trigger_tokens = c.auto_trigger_tokens;
-        doc.compression_defaults.min_message_length = c.min_message_length;
-        doc.prompt_cache.preserve_system_prompt = c.preserve_system_prompt;
+    if !doc.group_live("compression_defaults") || !doc.group_live("prompt_cache") {
+        if let Ok(c) = state.compression_config.read() {
+            if !doc.group_live("compression_defaults") {
+                doc.compression_defaults.enabled = c.enabled;
+                doc.compression_defaults.default_mode =
+                    c.default_mode.as_str().to_string();
+                doc.compression_defaults.auto_trigger_tokens = c.auto_trigger_tokens;
+                doc.compression_defaults.min_message_length = c.min_message_length;
+            }
+            if !doc.group_live("prompt_cache") {
+                doc.prompt_cache.preserve_system_prompt = c.preserve_system_prompt;
+            }
+        }
     }
-    doc.prompt_cache.strip_historical_reasoning = state.config.strip_historical_reasoning;
-    doc.log_retention.max_age_days =
-        u32::try_from(state.history.stats().retention_days).unwrap_or(30);
-    doc.log_retention.max_entries =
-        u32::try_from(state.request_log_capacity()).unwrap_or(500);
+    if !doc.group_live("prompt_cache") {
+        doc.prompt_cache.strip_historical_reasoning =
+            state.config.strip_historical_reasoning;
+        // Both toggles are new behaviour with no runtime source; off is
+        // what has actually been happening.
+        doc.prompt_cache.cache_tool_definitions = false;
+        doc.prompt_cache.cache_system_prompts = false;
+    }
+    if !doc.group_live("proxy_defaults") {
+        doc.proxy_defaults.default_strategy = "priority".into();
+        // Seed the sticky window from the live affinity TTL so that
+        // activating this group (e.g. by editing the strategy) does not
+        // silently change session pinning.
+        doc.proxy_defaults.sticky_session_window_seconds = state
+            .selection_config
+            .read()
+            .map(|c| c.affinity_ttl_seconds)
+            .unwrap_or(1_800);
+        doc.proxy_defaults.egress_proxy_url = None;
+    }
+    if !doc.group_live("log_retention") {
+        doc.log_retention.max_age_days =
+            u32::try_from(state.history.stats().retention_days).unwrap_or(30);
+        doc.log_retention.max_entries =
+            u32::try_from(state.request_log_capacity()).unwrap_or(500);
+    }
+}
+
+/// Mark the groups a PATCH actually touched as live: that edit is the
+/// operator opting into the group (its other fields were just seeded
+/// from the runtime, so activation itself changes nothing else).
+fn mark_patched_groups(doc: &mut Settings, patch: &SettingsPatch) {
+    if patch.compression_defaults.is_some() {
+        doc.mark_group_live("compression_defaults");
+    }
+    if patch.prompt_cache.is_some() {
+        doc.mark_group_live("prompt_cache");
+    }
+    if patch.proxy_defaults.is_some() {
+        doc.mark_group_live("proxy_defaults");
+    }
+    if patch.provider_defaults.is_some() {
+        doc.mark_group_live("provider_defaults");
+    }
+    if patch.log_retention.is_some() {
+        doc.mark_group_live("log_retention");
+    }
 }
 
 fn refresh_selection_config(state: &AppState, settings: &Settings) {
     // Publish the whole document: selection, provider timeouts and every
     // other wired group read from the live copy, not just selection.
     state.refresh_settings(settings);
+}
+
+#[cfg(test)]
+mod live_group_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_document_has_no_live_groups() {
+        // A document written before live_groups existed: edited, but
+        // none of the formerly-inert groups may be in force.
+        let doc: Settings = serde_json::from_str(
+            r#"{"updated_at_ms": 123, "log_retention": {"max_age_days": 7, "max_entries": 10000}}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.updated_at_ms, 123);
+        for group in LIVE_GROUPS {
+            assert!(!doc.group_live(group), "{group} must start inert");
+        }
+    }
+
+    #[test]
+    fn patch_marks_only_touched_groups_live() {
+        let mut doc = Settings::default();
+        let patch: SettingsPatch =
+            serde_json::from_str(r#"{"selection": {"affinity_ttl_seconds": 60}}"#).unwrap();
+        mark_patched_groups(&mut doc, &patch);
+        assert!(doc.live_groups.is_empty(), "selection needs no marker");
+
+        let patch: SettingsPatch =
+            serde_json::from_str(r#"{"provider_defaults": {"request_timeout_ms": 30000}}"#)
+                .unwrap();
+        mark_patched_groups(&mut doc, &patch);
+        assert!(doc.group_live("provider_defaults"));
+        assert!(!doc.group_live("log_retention"));
+        assert!(!doc.group_live("proxy_defaults"));
+    }
 }

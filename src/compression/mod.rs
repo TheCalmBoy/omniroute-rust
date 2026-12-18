@@ -182,7 +182,10 @@ impl Default for CompressionConfig {
             lrc_text_min_tokens: None,
             lrc_head_lines: None,
             lrc_tail_lines: None,
-            lrc_dump: true,
+            // Off by default: dumping writes elided tool content to
+            // disk, which must be an explicit opt-in, never a default
+            // that a new directory default silently activates.
+            lrc_dump: false,
             lrc_dump_dir: None,
             lrc_dump_max_files: 500,
         }
@@ -1258,6 +1261,19 @@ mod tests {
             default_mode: CompressionMode::Rtk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn lrc_dump_is_opt_in() {
+        // Dumping writes elided tool content to disk; it must never be
+        // on by default (a directory default would silently activate it).
+        let c = CompressionConfig::default();
+        assert!(!c.lrc_dump);
+        assert!(c.lrc_config().dump.is_none());
+        // Explicit enable without a directory stays inert, too.
+        let mut c = c;
+        c.lrc_dump = true;
+        assert!(c.lrc_config().dump.is_none());
     }
 
     #[test]

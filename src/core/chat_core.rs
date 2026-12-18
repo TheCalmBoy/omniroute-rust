@@ -723,9 +723,35 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         }
     }
     // gateway-wide custom system prompt (Endpoints page toggle): injected only
-    // when the caller did not supply a system message of its own.
+    // when the caller did not supply a system message of its own, in the
+    // inbound format's own shape (OpenAI message, Claude `system`, Gemini
+    // `systemInstruction`).
     if let Some(prompt) = state.custom_system_prompt() {
-        if req.inbound_format == Format::OpenAI {
+        match req.inbound_format {
+            Format::Claude => {
+                let has_system = match req.body.get("system") {
+                    Some(Value::String(s)) => !s.trim().is_empty(),
+                    Some(Value::Array(blocks)) => !blocks.is_empty(),
+                    _ => false,
+                };
+                if !has_system {
+                    req.body["system"] = json!(prompt);
+                }
+            }
+            Format::Gemini => {
+                if req.body.get("systemInstruction").is_none()
+                    && req.body.get("system_instruction").is_none()
+                {
+                    req.body["systemInstruction"] =
+                        json!({"parts": [{"text": prompt}]});
+                }
+            }
+            _ => {}
+        }
+        if matches!(
+            req.inbound_format,
+            Format::OpenAI | Format::OpenAIResponses | Format::Completions
+        ) {
             let empty = Vec::new();
             let messages = req
                 .body
@@ -747,10 +773,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         &state.config.thinking_mode,
         state.config.thinking_budget,
     );
-    // Prompt-cache toggles from the edited settings document; a pristine
-    // document leaves boot config in charge.
+    // Prompt-cache toggles from the settings document, once that group
+    // is live; before that boot config stays in charge.
     let prompt_cache = state
-        .settings_edited()
+        .settings_group_live("prompt_cache")
         .then(|| state.settings().prompt_cache);
     let strip_reasoning = prompt_cache
         .as_ref()
@@ -2235,10 +2261,27 @@ fn sort_tool_definitions(body: &mut Value) {
     tools.sort_by_key(name_of);
 }
 
+/// Count `cache_control` markers anywhere in the body. Anthropic
+/// allows at most 4 breakpoints per request; adding a fifth is a 400.
+fn count_cache_control(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            usize::from(map.contains_key("cache_control"))
+                + map.values().map(count_cache_control).sum::<usize>()
+        }
+        Value::Array(items) => items.iter().map(count_cache_control).sum(),
+        _ => 0,
+    }
+}
+
 /// Add an Anthropic `cache_control` marker to the system block so the
 /// provider caches it explicitly. String system becomes a one-block
-/// array; an existing marker is left alone.
+/// array; an existing marker is left alone, and no marker is added
+/// when the client already used the 4-breakpoint budget.
 fn mark_system_cacheable(body: &mut Value) {
+    if count_cache_control(body) >= 4 {
+        return;
+    }
     let Some(system) = body.get_mut("system") else {
         return;
     };
@@ -8823,6 +8866,20 @@ mod strip_historical_reasoning_tests {
         assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         mark_system_cacheable(&mut body);
         assert_eq!(body["system"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn system_cache_marker_respects_breakpoint_budget() {
+        // Client already used all 4 Anthropic breakpoints: adding a
+        // fifth would 400, so the system block stays unmarked.
+        let marker = json!({"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}});
+        let mut body = json!({
+            "system": "be terse",
+            "tools": [marker.clone(), marker.clone()],
+            "messages": [{"role": "user", "content": [marker.clone(), marker]}]
+        });
+        mark_system_cacheable(&mut body);
+        assert_eq!(body["system"], "be terse");
     }
 
     /// User turns and bodies without messages are untouched.

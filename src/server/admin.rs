@@ -191,7 +191,8 @@ fn key_json(k: &crate::server::security::ApiKeyEntry, key_display: &str) -> Valu
         "enabled": k.enabled, "created_at_ms": k.created_at_ms,
         "last_used_at_ms": k.last_used_at_ms, "total_requests": k.total_requests,
         "type": k.key_type, "expiresAtMs": k.expires_at_ms, "cost_usd": k.cost_usd,
-        "dailySpentUsd": k.daily_spent_usd, "weeklySpentUsd": k.weekly_spent_usd,
+        "dailySpentUsd": k.spend_view(crate::server::security::now_ms()).0,
+        "weeklySpentUsd": k.spend_view(crate::server::security::now_ms()).1,
         "unpricedRequests": k.unpriced_requests,
         // Stored for parity but not implemented: enabling either is a 400,
         // never a silent no-op toggle.
