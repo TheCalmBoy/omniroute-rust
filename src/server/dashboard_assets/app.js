@@ -254,7 +254,7 @@ function buildSidebar(filter) {
   try { hiddenIds = JSON.parse(localStorage.getItem('omniroute_hidden_nav') || '[]'); } catch {}
   NAV.forEach((sec, si) => {
     const items = visibleItems(sec)
-      .filter((it) => it.id === 'home' || !hiddenIds.includes(it.id))
+      .filter((it) => it.id === 'home' || it.id === 'settings-general' || !hiddenIds.includes(it.id))
       .filter((it) => !q || (it.label + ' ' + (it.sub || '') + ' ' + (label(it.k, ''))).toLowerCase().includes(q));
     if (!items.length) return;
     const isExp = q ? true : (sec.hideTitle ? true : expanded.has(si));
@@ -3045,7 +3045,8 @@ PAGES.playground = {
 // unchanged: localStorage 'omniroute_hidden_nav' holds a JSON array of
 // hidden nav item ids, exactly as buildSidebar() reads it. Unknown ids in
 // a stored array are preserved on toggle; only "Show all" clears the list.
-// Home is always shown by buildSidebar(), so its toggle is disabled rather
+// Home and Settings-General (hosts Sidebar settings) are always shown by
+// buildSidebar(), so their toggles are disabled rather
 // than pretending to hide it.
 PAGES.sidebarsettings = {
   title: 'Settings · Sidebar',
@@ -3113,7 +3114,7 @@ PAGES.sidebarsettings = {
             rows.push(`<h3 class="sv-group">${esc(label(it.k, it.title) || it.title || '')}</h3>`);
             return;
           }
-          const always = it.id === 'home';
+          const always = it.id === 'home' || it.id === 'settings-general';
           const on = always || !hidden.has(it.id);
           secTotal += 1;
           if (on) secShown += 1;
