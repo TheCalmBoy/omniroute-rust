@@ -1395,6 +1395,7 @@ PAGES.compression = {
         The transform runs on the gateway, never approximated in your browser.</p>
       <div class="cp-field"><label for="cp-preview-engine">Engine to try</label>
         <select id="cp-preview-engine">
+          <option value="off">Off — no compression (baseline)</option>
           <option value="lrc">History (LRC)</option>
           <option value="standard">Caveman</option>
           <option value="rtk">RTK</option>
@@ -1655,8 +1656,8 @@ PAGES.compression = {
       let lrcKeep = {};
       const snapshotLrc = () => {
         const host = $('c-lrc-values'); if (!host) return;
-        host.querySelectorAll('[data-lrc],[data-lrc-bool]').forEach((el) => {
-          lrcKeep[el.dataset.lrc || el.dataset.lrcBool] = el.type === 'checkbox' ? el.checked : el.value;
+        host.querySelectorAll('[data-lrc],[data-lrc-bool],[data-lrc-text]').forEach((el) => {
+          lrcKeep[el.dataset.lrc || el.dataset.lrcBool || el.dataset.lrcText] = el.type === 'checkbox' ? el.checked : el.value;
         });
       };
       const renderEngines = () => {
@@ -1771,12 +1772,17 @@ PAGES.compression = {
             preserve_system_prompt: $('cp-preserve').checked,
           };
           document.querySelectorAll('[data-lrc]').forEach((el) => { if (el.value !== 'preset' && el.value !== '') config[el.dataset.lrc] = el.type === 'number' ? Number(el.value) : el.value; });
-          document.querySelectorAll('[data-lrc-bool]').forEach((el) => { config[el.dataset.lrcBool] = el.checked; });
+          document.querySelectorAll('[data-lrc-bool]').forEach((el) => { if (el.dataset.lrcBool !== 'lrc_dump') config[el.dataset.lrcBool] = el.checked; });
+          if (new Blob([pv.value]).size > 512 * 1024) {
+            out.textContent = '';
+            host.innerHTML = '<div class="ui-error" role="alert"><b>Sample too large.</b> Preview accepts at most 512 KiB of sample text.</div>';
+            return;
+          }
           out.textContent = 'Running on the gateway…'; host.innerHTML = '';
           try {
             const r = await api('/v1/compression/preview', { method: 'POST', headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ engine, config, sample: pv.value }) });
-            if (!r || typeof r.after !== 'string' || !r.after ||
+            if (!r || typeof r.after !== 'string' ||
                 r.before_tokens == null || r.after_tokens == null) {
               throw new Error('preview endpoint not available on this gateway');
             }
@@ -1784,7 +1790,7 @@ PAGES.compression = {
             const bt = r.before_tokens;
             const at = r.after_tokens;
             const pct = bt ? Math.round((1 - at / bt) * 100) : 0;
-            out.textContent = `${engine}: ~${bt.toLocaleString()} → ~${at.toLocaleString()} tokens (${pct}% smaller)`;
+            out.textContent = `${engine}: ~${bt.toLocaleString()} → ~${at.toLocaleString()} tokens (${pct >= 0 ? pct + '% smaller' : Math.abs(pct) + '% larger'}) · dry-run, nothing saved`;
             host.innerHTML = `<div class="metric-grid cp-grid">
               <div class="cp-field"><label>Before</label><textarea rows="12" readonly>${esc(before)}</textarea></div>
               <div class="cp-field"><label>After — ${esc(engine)}</label><textarea rows="12" readonly>${esc(after)}</textarea></div></div>
@@ -1792,11 +1798,10 @@ PAGES.compression = {
           } catch (e) {
             const msg = String((e && e.message) || e || '');
             out.textContent = '';
-            host.innerHTML = `<div class="ui-error" role="alert"><b>Preview unavailable — backend endpoint pending.</b> No result is shown until the gateway returns a real transform.
-              The real transform needs a backend endpoint, so nothing is approximated here.
-              Asked of eris: <code>POST /v1/compression/preview</code> with <code>{engine, config, sample}</code>
-              returning <code>{before, after, before_tokens, after_tokens, rules_fired}</code> — dry-run only, no provider call, no persistence.
-              ${msg ? `<span class="muted small">(${esc(msg.slice(0, 120))})</span>` : ''}</div>`;
+            const pending = /404|not available|not found/i.test(msg);
+            host.innerHTML = `<div class="ui-error" role="alert"><b>${pending ? 'Preview unavailable — this gateway has no preview endpoint yet.' : 'Preview failed.'}</b>
+              No result is shown until the gateway returns a real transform; nothing is approximated here.
+              ${msg ? `<span class="muted small">(${esc(msg.slice(0, 200))})</span>` : ''}</div>`;
           }
         });
       }
@@ -1838,7 +1843,24 @@ PAGES.compression = {
         const numF = (k, label, lo, hi, brief) => `<div class="cp-field"><label for="cp-${k}">${label}</label>
           <input type="number" id="cp-${k}" data-lrc="${k}" min="${lo}" max="${hi}" inputmode="numeric" value="${esc(String(val(k, '')))}">
           <span class="muted small">${brief}</span></div>`;
-        const boolF = (k, label, brief) => `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="${k}" ${val(k, false) ? 'checked' : ''}> <span>${label}</span></label>
+        // Preset defaults (lrc/mod.rs preset()): retire/dedupe on except
+        // conservative, trim-assistant on for aggressive/extreme. A null
+        // override must render the preset value — rendering unchecked and
+        // saving sent false, silently disabling the defaults.
+        const BOOL_PRESET = {
+          conservative: { lrc_retire_args: false, lrc_dedupe_results: false, lrc_trim_assistant_text: false },
+          balanced: { lrc_retire_args: true, lrc_dedupe_results: true, lrc_trim_assistant_text: false },
+          aggressive: { lrc_retire_args: true, lrc_dedupe_results: true, lrc_trim_assistant_text: true },
+          extreme: { lrc_retire_args: true, lrc_dedupe_results: true, lrc_trim_assistant_text: true },
+        };
+        const boolF = (k, label, brief) => {
+          const preset = (BOOL_PRESET[profile] || BOOL_PRESET.balanced)[k];
+          const current = val(k, preset === undefined ? false : preset);
+          return `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="${k}" ${current ? 'checked' : ''}> <span>${label}</span></label>
+          <span class="muted small">${brief}</span></div>`;
+        };
+        const textF = (k, label, brief, placeholder) => `<div class="cp-field"><label for="cp-${k}">${label}</label>
+          <input type="text" id="cp-${k}" data-lrc-text="${k}" value="${esc(String(val(k, '')))}" placeholder="${esc(placeholder || '')}">
           <span class="muted small">${brief}</span></div>`;
         host.innerHTML = [
           sel('lrc_schema', 'Tool descriptions', ['preset', 'off', 'spec', 'stub', 'prune'],
@@ -1865,6 +1887,8 @@ PAGES.compression = {
             'Shortens what the assistant said earlier. Saves more; can lose nuance.'),
           boolF('lrc_dump', 'Save removed content to disk',
             'Keeps a local copy of everything removed, so it can be inspected or restored. Uses disk space.'),
+          textF('lrc_dump_dir', 'Removed-content folder',
+            'Where removed content is saved. Empty uses the gateway data folder (lrc-dumps).', 'lrc-dumps'),
         ].join('');
       }
       renderLrcFields();
@@ -1947,6 +1971,7 @@ PAGES.compression = {
         if (el.value) body[k] = el.value;
       });
       document.querySelectorAll('[data-lrc-bool]').forEach((el) => { body[el.dataset.lrcBool] = el.checked; });
+      document.querySelectorAll('[data-lrc-text]').forEach((el) => { body[el.dataset.lrcText] = el.value.trim(); });
       try {
         await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         c.enabled = body.enabled;
@@ -2003,6 +2028,7 @@ PAGES.storage = {
         <div class="st-export-groups">
           <fieldset class="st-export-group"><legend>Configuration</legend>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="settings.json" data-secret="1" checked><span><b>Gateway settings</b><small>settings.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="secret-redaction.json" checked><span><b>Secret redaction</b><small>secret-redaction.json · config and counters only, no vault</small></span></label>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="custom-system-prompt.txt" checked><span><b>Custom system prompt</b><small>custom-system-prompt.txt · exactly as written</small></span></label>
           </fieldset>
           <fieldset class="st-export-group"><legend>Routing &amp; quota</legend>
@@ -2986,6 +3012,13 @@ PAGES.playground = {
       models = arr(obj(v).data).map(obj).filter((m) => m.id);
       modelSel.innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('')
         || `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
+      // Dashboard preference: pre-select the default combo when it exists.
+      try {
+        const prefs = JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null');
+        const wanted = prefs && prefs.default_combo;
+        if (wanted && models.some((m) => m.id === wanted)) modelSel.value = wanted;
+      } catch (e) {}
+      drawCaps();
       modelSel.disabled = !models.length;
       drawCaps();
       sendBtn.disabled = busy || !models.length;

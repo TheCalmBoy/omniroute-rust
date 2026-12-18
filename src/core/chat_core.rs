@@ -58,6 +58,8 @@ pub struct ChatRequest {
     pub reasoning_effort: Option<String>,
     /// API-key display name that admitted the request (downstream requester).
     pub requester: Option<String>,
+    /// Dashboard API-key id, resolved in `handle_chat` from `api_key`.
+    pub api_key_id: Option<String>,
     /// Raw bearer key that admitted the request, for per-key model scoping
     /// (`None` = master key, dashboard session or the keyless dev default).
     pub api_key: Option<String>,
@@ -678,6 +680,28 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         .reasoning_effort
         .take()
         .or_else(|| reasoning_effort_from_body(&req.body));
+    // Resolve the admitting key once: spend limits are enforced here and
+    // the id rides the request for spend attribution / noLog at log time.
+    if let Some(entry) = req
+        .api_key
+        .as_deref()
+        .and_then(|key| state.api_keys.by_key(key))
+        .filter(|entry| entry.is_active_at(crate::server::security::now_ms()))
+    {
+        if let Some(window) =
+            entry.spend_limit_exceeded(crate::server::security::now_ms())
+        {
+            return crate::errors::ApiError::new(
+                429,
+                format!(
+                    "API key '{}' has reached its {window} spend limit;                      ask an administrator to raise it on the API keys page",
+                    entry.name
+                ),
+            )
+            .into();
+        }
+        req.api_key_id = Some(entry.id);
+    }
     // Per-key model scoping, enforced here — the single funnel every
     // chat-shaped entry (`/v1/chat/completions`, `/v1/completions`,
     // `/v1/responses`, `/v1/messages`) passes through. A restricted key may
@@ -699,9 +723,35 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         }
     }
     // gateway-wide custom system prompt (Endpoints page toggle): injected only
-    // when the caller did not supply a system message of its own.
+    // when the caller did not supply a system message of its own, in the
+    // inbound format's own shape (OpenAI message, Claude `system`, Gemini
+    // `systemInstruction`).
     if let Some(prompt) = state.custom_system_prompt() {
-        if req.inbound_format == Format::OpenAI {
+        match req.inbound_format {
+            Format::Claude => {
+                let has_system = match req.body.get("system") {
+                    Some(Value::String(s)) => !s.trim().is_empty(),
+                    Some(Value::Array(blocks)) => !blocks.is_empty(),
+                    _ => false,
+                };
+                if !has_system {
+                    req.body["system"] = json!(prompt);
+                }
+            }
+            Format::Gemini => {
+                if req.body.get("systemInstruction").is_none()
+                    && req.body.get("system_instruction").is_none()
+                {
+                    req.body["systemInstruction"] =
+                        json!({"parts": [{"text": prompt}]});
+                }
+            }
+            _ => {}
+        }
+        if matches!(
+            req.inbound_format,
+            Format::OpenAI | Format::OpenAIResponses | Format::Completions
+        ) {
             let empty = Vec::new();
             let messages = req
                 .body
@@ -723,8 +773,25 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         &state.config.thinking_mode,
         state.config.thinking_budget,
     );
-    if state.config.strip_historical_reasoning {
+    // Prompt-cache toggles from the settings document, once that group
+    // is live; before that boot config stays in charge.
+    let prompt_cache = state
+        .settings_group_live("prompt_cache")
+        .then(|| state.settings().prompt_cache);
+    let strip_reasoning = prompt_cache
+        .as_ref()
+        .map(|p| p.strip_historical_reasoning)
+        .unwrap_or(state.config.strip_historical_reasoning);
+    if strip_reasoning {
         strip_historical_reasoning(&mut req.body);
+    }
+    if let Some(p) = &prompt_cache {
+        if p.cache_tool_definitions {
+            sort_tool_definitions(&mut req.body);
+        }
+        if p.cache_system_prompts && req.inbound_format == Format::Claude {
+            mark_system_cacheable(&mut req.body);
+        }
     }
 
     // Proactive context compression (parity: chatCore compression setup).
@@ -772,6 +839,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         client_ip: req.client_ip,
         reasoning_effort: req.reasoning_effort,
         requester: req.requester,
+        api_key_id: req.api_key_id,
         compression_header: req.compression_header,
         compression_pipeline_ran: compression.pipeline_ran,
         session_id: req.session_id,
@@ -920,6 +988,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 provider: None,
                 account: None,
                 requester: req.requester.clone(),
+                api_key_id: req.api_key_id.clone(),
                 endpoint: req.endpoint.clone(),
                 reasoning_effort: req.reasoning_effort.clone(),
                 client_ip: req.client_ip.clone(),
@@ -1538,6 +1607,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             provider: Some(cand.provider.clone()),
                             account: account_label.clone(),
                             requester: req.requester.clone(),
+                            api_key_id: req.api_key_id.clone(),
                             endpoint: req.endpoint.clone(),
                             reasoning_effort: req.reasoning_effort.clone(),
                             client_ip: req.client_ip.clone(),
@@ -1821,6 +1891,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         provider: None,
         account: None,
         requester: req.requester.clone(),
+        api_key_id: req.api_key_id.clone(),
         endpoint: req.endpoint.clone(),
         reasoning_effort: req.reasoning_effort.clone(),
         client_ip: req.client_ip.clone(),
@@ -2169,6 +2240,74 @@ pub fn attach_compression_header(
 /// per target at dispatch — an OpenAI Chat target drops the Responses-only
 /// fields in [`strip_stateful_history`], while Claude/Responses/Gemini targets
 /// keep the signed forms.
+/// Stable-sort tool definitions by name so an unchanged tool set keeps a
+/// byte-identical prefix across turns (prompt-cache friendly). Tools
+/// without a readable name keep their relative order at the end.
+fn sort_tool_definitions(body: &mut Value) {
+    let Some(tools) = body.get_mut("tools").and_then(|t| t.as_array_mut()) else {
+        return;
+    };
+    let name_of = |tool: &Value| -> String {
+        tool.get("name")
+            .and_then(|n| n.as_str())
+            .or_else(|| {
+                tool.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+            })
+            .unwrap_or("\u{10ffff}")
+            .to_string()
+    };
+    tools.sort_by_key(name_of);
+}
+
+/// Count `cache_control` markers anywhere in the body. Anthropic
+/// allows at most 4 breakpoints per request; adding a fifth is a 400.
+fn count_cache_control(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            usize::from(map.contains_key("cache_control"))
+                + map.values().map(count_cache_control).sum::<usize>()
+        }
+        Value::Array(items) => items.iter().map(count_cache_control).sum(),
+        _ => 0,
+    }
+}
+
+/// Add an Anthropic `cache_control` marker to the system block so the
+/// provider caches it explicitly. String system becomes a one-block
+/// array; an existing marker is left alone, and no marker is added
+/// when the client already used the 4-breakpoint budget.
+fn mark_system_cacheable(body: &mut Value) {
+    if count_cache_control(body) >= 4 {
+        return;
+    }
+    let Some(system) = body.get_mut("system") else {
+        return;
+    };
+    match system {
+        Value::String(text) if !text.is_empty() => {
+            *system = json!([{
+                "type": "text",
+                "text": text.clone(),
+                "cache_control": {"type": "ephemeral"},
+            }]);
+        }
+        Value::Array(blocks) => {
+            if let Some(last) = blocks
+                .iter_mut()
+                .rev()
+                .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+            {
+                if last.get("cache_control").is_none() {
+                    last["cache_control"] = json!({"type": "ephemeral"});
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn strip_historical_reasoning(body: &mut Value) {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
@@ -5027,6 +5166,7 @@ async fn try_candidate(
                     req.reasoning_effort.clone(),
                     req.client_ip.clone(),
                     req.requester.clone(),
+                    req.api_key_id.clone(),
                     ctx.quota_permit.clone(),
                     ctx.selection_reason.clone(),
                 ),
@@ -5872,6 +6012,7 @@ fn stream_response_pump(
     reasoning_effort: Option<String>,
     client_ip: Option<String>,
     requester: Option<String>,
+    api_key_id: Option<String>,
     // Quota permit for this stream: moved into the pump task, which settles
     // it with the final usage on every exit path (completion, upstream
     // error, client disconnect, empty stream). Holding it here is what keeps
@@ -6126,7 +6267,8 @@ fn stream_response_pump(
                 routed_model: Some(format!("{provider}/{model}")),
                 provider: Some(provider),
                 account: account_label,
-                requester,
+                requester: requester.clone(),
+                api_key_id: api_key_id.clone(),
                 endpoint,
                 reasoning_effort,
                 client_ip,
@@ -6182,7 +6324,8 @@ fn stream_response_pump(
                 routed_model: Some(format!("{provider}/{model}")),
                 provider: Some(provider),
                 account: account_label,
-                requester,
+                requester: requester.clone(),
+                api_key_id: api_key_id.clone(),
                 endpoint,
                 reasoning_effort,
                 client_ip,
@@ -6242,7 +6385,8 @@ fn stream_response_pump(
                 routed_model: Some(format!("{provider}/{model}")),
                 provider: Some(provider),
                 account: account_label,
-                requester,
+                requester: requester.clone(),
+                api_key_id: api_key_id.clone(),
                 endpoint,
                 reasoning_effort,
                 client_ip,
@@ -6325,7 +6469,8 @@ fn stream_response_pump(
             routed_model: Some(format!("{provider}/{model}")),
             provider: Some(provider),
             account: account_label,
-            requester,
+            requester: requester.clone(),
+            api_key_id: api_key_id.clone(),
             endpoint,
             reasoning_effort,
             client_ip,
@@ -8627,7 +8772,10 @@ mod stream_fold_reasoning_tests {
 
 #[cfg(test)]
 mod strip_historical_reasoning_tests {
-    use super::{normalize_tool_content, strip_historical_reasoning};
+    use super::{
+        mark_system_cacheable, normalize_tool_content, sort_tool_definitions,
+        strip_historical_reasoning,
+    };
     use crate::registry::Format as ProvFormat;
     use serde_json::json;
 
@@ -8688,6 +8836,50 @@ mod strip_historical_reasoning_tests {
         ]});
         strip_historical_reasoning(&mut unsigned);
         assert!(unsigned["messages"][0].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn tool_definitions_sort_stably_by_name() {
+        let mut body = json!({"tools": [
+            {"name": "zeta"}, {"function": {"name": "alpha"}}, {"name": "mid"}
+        ]});
+        sort_tool_definitions(&mut body);
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                t.get("name")
+                    .or_else(|| t.pointer("/function/name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(names, vec!["alpha", "mid", "zeta"]);
+    }
+
+    #[test]
+    fn system_cache_marker_is_added_once() {
+        let mut body = json!({"system": "be terse", "messages": []});
+        mark_system_cacheable(&mut body);
+        assert_eq!(body["system"][0]["text"], "be terse");
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        mark_system_cacheable(&mut body);
+        assert_eq!(body["system"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn system_cache_marker_respects_breakpoint_budget() {
+        // Client already used all 4 Anthropic breakpoints: adding a
+        // fifth would 400, so the system block stays unmarked.
+        let marker = json!({"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}});
+        let mut body = json!({
+            "system": "be terse",
+            "tools": [marker.clone(), marker.clone()],
+            "messages": [{"role": "user", "content": [marker.clone(), marker]}]
+        });
+        mark_system_cacheable(&mut body);
+        assert_eq!(body["system"], "be terse");
     }
 
     /// User turns and bodies without messages are untouched.
@@ -9490,6 +9682,7 @@ mod quota_dispatch_tests {
             client_ip: None,
             reasoning_effort: None,
             requester: None,
+            api_key_id: None,
             api_key: None,
             compression_header: None,
             compression_pipeline_ran: false,

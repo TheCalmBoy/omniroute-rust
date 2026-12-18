@@ -83,6 +83,29 @@ pub fn model_access_entry(state: &Arc<AppState>, headers: &HeaderMap) -> Option<
     Some(entry)
 }
 
+/// Spend-limit verdict for the admitting dashboard key, if it has
+/// reached a daily/weekly cap. Every inference funnel (chat,
+/// passthrough, search, raw) must check this before dispatch, or a
+/// capped key spends freely outside `handle_chat`.
+pub fn spend_limit_error(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> Option<crate::errors::ApiError> {
+    let key = bearer(headers)?;
+    let entry = state.api_keys.by_key(&key)?;
+    if !entry.is_active_at(crate::server::security::now_ms()) {
+        return None;
+    }
+    let window = entry.spend_limit_exceeded(crate::server::security::now_ms())?;
+    Some(crate::errors::ApiError::new(
+        429,
+        format!(
+            "API key '{}' has reached its {window} spend limit; ask an administrator to raise it on the API keys page",
+            entry.name
+        ),
+    ))
+}
+
 /// Session token: `Authorization: Bearer sess_...` or cookie
 /// `omniroute_session=...`.
 pub fn session_token(headers: &HeaderMap) -> Option<String> {

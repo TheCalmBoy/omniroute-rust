@@ -40,8 +40,16 @@ static STACK_FRAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^\s+at\s.*$").un
 pub fn extract_preserved_blocks(text: &str, _extra_patterns: &[Regex]) -> (String, Vec<PreservedBlock>) {
     let mut blocks: Vec<PreservedBlock> = Vec::new();
     let mut counter = 0usize;
+    // The placeholder must not already occur in the text: a message that
+    // literally contains the sentinel (quoting this engine, adversarial
+    // input) would have that span replaced by a preserved block on
+    // restore. Lengthen the sentinel until it is absent.
+    let mut sentinel = SENTINEL_PREFIX.to_string();
+    while text.contains(&sentinel) {
+        sentinel.push('X');
+    }
     let mut add_block = |content: &str, kind: &str| -> String {
-        let placeholder = format!("{SENTINEL_PREFIX}{counter}\u{0}");
+        let placeholder = format!("{sentinel}{counter}\u{0}");
         counter += 1;
         blocks.push(PreservedBlock {
             placeholder: placeholder.clone(),
@@ -70,7 +78,7 @@ pub fn extract_preserved_blocks(text: &str, _extra_patterns: &[Regex]) -> (Strin
             let end = m.end();
             replaced.push_str(&current[last..start]);
             let matched = &current[start..end];
-            if matched.contains(SENTINEL_PREFIX) {
+            if matched.contains(&sentinel) {
                 replaced.push_str(matched);
             } else {
                 replaced.push_str(&add_block(matched, kind));
@@ -138,6 +146,13 @@ mod tests {
         let (masked, blocks) = extract_preserved_blocks(text, &[]);
         assert!(!masked.contains("Error:"));
         assert!(restore_preserved_blocks(&masked, &blocks) == text);
+    }
+
+    #[test]
+    fn sentinel_collision_in_source_text_survives() {
+        let text = "literal \u{0}OMNI_CAVEMAN0\u{0} and `cargo test` here";
+        let (masked, blocks) = extract_preserved_blocks(text, &[]);
+        assert_eq!(restore_preserved_blocks(&masked, &blocks), text);
     }
 
     #[test]

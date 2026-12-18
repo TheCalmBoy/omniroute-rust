@@ -128,6 +128,11 @@ pub struct RequestLogEntry {
     /// upstream provider account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
+    /// Dashboard API-key id that admitted the request, for spend
+    /// attribution and `noLog`. Internal: never serialized to the log API
+    /// or history (the display name above is the public identity).
+    #[serde(skip)]
+    pub api_key_id: Option<String>,
     #[serde(default)]
     pub endpoint: String,
     #[serde(default)]
@@ -386,14 +391,14 @@ pub struct AppState {
     /// loaded at boot, refreshed on settings PATCH/POST).
     pub selection_config: std::sync::RwLock<crate::router::selection::SelectionConfig>,
     /// Persisted dashboard settings document (`settings.json`), loaded at
-    /// boot and refreshed on every settings PATCH/POST. Groups are only
-    /// honoured once the document has actually been edited
-    /// (`updated_at_ms > 0`); a pristine document must not override the
-    /// boot config (env/toml) with its built-in defaults.
+    /// boot and refreshed on every settings PATCH/POST. A formerly-inert
+    /// group is only honoured once the operator has explicitly edited
+    /// it (`live_groups`); a pristine or pre-migration document must not
+    /// override boot config (env/toml) with built-in defaults.
     pub settings: std::sync::RwLock<crate::server::settings::Settings>,
 }
 
-/// Upstream timeouts actually in force for a dispatch: the edited
+/// Upstream timeouts actually in force for a dispatch: the live
 /// settings document's `provider_defaults` when present, else boot config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectiveTimeouts {
@@ -401,6 +406,21 @@ pub struct EffectiveTimeouts {
     pub connect_ms: u64,
     pub stream_idle_ms: u64,
     pub heartbeat_ms: u64,
+}
+
+/// Selection config with the proxy-defaults sticky window folded in:
+/// once `proxy_defaults` is live, `sticky_session_window_seconds` is
+/// how long a session stays pinned to its account — exactly the
+/// affinity-pin TTL, with 0 turning stickiness off. Before that group
+/// is live, the selection group's own TTL stands.
+pub fn effective_selection_config(
+    settings: &crate::server::settings::Settings,
+) -> crate::router::selection::SelectionConfig {
+    let mut config = settings.selection.clone();
+    if settings.group_live("proxy_defaults") {
+        config.affinity_ttl_seconds = settings.proxy_defaults.sticky_session_window_seconds;
+    }
+    config
 }
 
 const MAX_AGGREGATES: usize = 4096;
@@ -576,18 +596,33 @@ impl AppState {
         let circuits = CircuitStore::with_limits(config.rate_concurrent_requests);
         let rate = RateLimiter::with_limits(config.rate_rpm, config.rate_min_interval_ms);
         let compression = config.compression.clone();
+        // No lrc_dump_dir defaulting at boot: a persisted
+        // `lrc_dump = true` with no directory was the old inert
+        // default, and inventing a directory here would silently
+        // start writing elided tool content to disk on upgrade.
+        // The directory is defaulted only when the operator
+        // explicitly enables dump via POST /v1/compression.
         let auth_store = crate::server::security::AuthStore::new(
             &config.data_dir,
             std::env::var("OMNIROUTE_ADMIN_PASSWORD").ok(),
         );
         let api_key_store = crate::server::security::ApiKeyStore::new(&config.data_dir);
+        let settings_doc = crate::server::settings_store::SettingsStore::new(&config.data_dir)
+            .load();
         // Durable history. Disabled rather than fatal when the data dir is not
         // writable: a gateway must start even if history cannot be kept.
-        let history_retention_days = std::env::var("OMNIROUTE_HISTORY_RETENTION_DAYS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|d| *d > 0)
-            .unwrap_or(crate::history::DEFAULT_RETENTION_DAYS);
+        // Retention precedence: live settings log_retention, then env,
+        // then the built-in default. A pre-migration document's stored
+        // retention was inert and must not prune history on upgrade.
+        let history_retention_days = if settings_doc.group_live("log_retention") {
+            u64::from(settings_doc.log_retention.max_age_days).max(1)
+        } else {
+            std::env::var("OMNIROUTE_HISTORY_RETENTION_DAYS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|d| *d > 0)
+                .unwrap_or(crate::history::DEFAULT_RETENTION_DAYS)
+        };
         let history = crate::history::HistoryWriter::start(
             config.data_dir.clone(),
             history_retention_days,
@@ -601,12 +636,8 @@ impl AppState {
             crate::router::ratelimit::SmartRateLimiter::new(Some(&data_dir_for_stores));
         let selection =
             crate::router::selection::SelectionStore::new(Some(&data_dir_for_stores));
-        let settings_doc = crate::server::settings_store::SettingsStore::new(
-            &data_dir_for_stores,
-        )
-        .load();
-        let selection_config = settings_doc.selection.clone();
-        if settings_doc.updated_at_ms > 0 {
+        let selection_config = effective_selection_config(&settings_doc);
+        if settings_doc.group_live("provider_defaults") {
             let d = &settings_doc.provider_defaults;
             upstream.set_timeouts(d.connect_timeout_ms, d.request_timeout_ms);
             proxy_pool.set_timeouts(d.connect_timeout_ms, d.request_timeout_ms);
@@ -925,8 +956,38 @@ impl AppState {
             })
     }
 
-    /// Append a request-log entry (ring buffer cap 500).
+    /// Append a request-log entry (ring capacity from log_retention).
+    /// Also the spend-accounting funnel: every completed chat response is
+    /// logged exactly once, so pricing its usage here attributes cost to
+    /// the admitting API key. A `noLog` key's entry is dropped after
+    /// accounting — no ring row, no history line, no per-request metadata.
     pub fn log_request(&self, entry: RequestLogEntry) {
+        let mut no_log = false;
+        if let Some(key_id) = entry.api_key_id.as_deref() {
+            if let Some(key) = self.api_keys.by_id(key_id) {
+                no_log = key.no_log;
+                if entry.status < 400
+                    && (entry.prompt_tokens > 0 || entry.completion_tokens > 0)
+                {
+                    let routed = entry.routed_model.as_deref().unwrap_or(&entry.model);
+                    let model = routed.rsplit('/').next().unwrap_or(routed);
+                    let cost = entry
+                        .provider
+                        .as_deref()
+                        .and_then(|provider| crate::model_catalog::lookup(provider, model))
+                        .and_then(|catalog| catalog.cost)
+                        .and_then(|cost| {
+                            cost.cost_usd(
+                                entry.prompt_tokens,
+                                entry.completion_tokens,
+                                entry.cache_read_tokens,
+                                entry.cache_write_tokens,
+                            )
+                        });
+                    self.api_keys.record_spend(key_id, cost);
+                }
+            }
+        }
         // Anchor + delta quota accounting: a served response on an
         // anchored credential (Cloudflare neurons today) adds its
         // burn to the local delta covering analytics lag. Gated on
@@ -978,12 +1039,16 @@ impl AppState {
             }
         }
         self.maybe_save_aggregates(false);
-        // Durable copy first: the ring may evict this entry within 500 requests,
-        // and this call is a non-blocking channel push (see `crate::history`).
+        if no_log {
+            return;
+        }
+        // Durable copy first: the ring may evict this entry, and this call
+        // is a non-blocking channel push (see `crate::history`).
         self.history.record(&entry);
+        let capacity = self.request_log_capacity();
         if let Ok(mut q) = self.request_log.lock() {
             q.push_back(entry);
-            while q.len() > 500 {
+            while q.len() > capacity {
                 q.pop_front();
             }
         }
@@ -1459,22 +1524,26 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    /// True once the operator has edited `settings.json` (via the API or
-    /// by hand with a stamp). Only then do its groups override boot config.
-    pub fn settings_edited(&self) -> bool {
+    /// True once the operator has explicitly edited this settings
+    /// group since it became live. Only then does it override boot
+    /// config / live runtime (see `Settings::live_groups`).
+    pub fn settings_group_live(&self, group: &str) -> bool {
         self.settings
             .read()
-            .map(|s| s.updated_at_ms > 0)
+            .map(|s| s.group_live(group))
             .unwrap_or(false)
     }
 
-    /// Publish a just-saved settings document to every live consumer.
+    /// Publish a just-saved settings document to every live consumer:
+    /// selection, provider timeouts, compression defaults, prompt-cache
+    /// preserve flag and log retention. Proxy defaults and the remaining
+    /// prompt-cache toggles are read live from the document per request.
     pub fn refresh_settings(&self, settings: &crate::server::settings::Settings) {
         if let Ok(mut slot) = self.settings.write() {
             *slot = settings.clone();
         }
         if let Ok(mut config) = self.selection_config.write() {
-            *config = settings.selection.clone();
+            *config = effective_selection_config(settings);
         }
         let timeouts = self.effective_timeouts();
         self.upstream
@@ -1482,10 +1551,73 @@ impl AppState {
         if let Ok(mut pool) = self.proxy_pool.write() {
             pool.set_timeouts(timeouts.connect_ms, timeouts.request_ms);
         }
+        if settings.group_live("log_retention") {
+            self.history
+                .set_retention_days(u64::from(settings.log_retention.max_age_days));
+        }
+        if settings.group_live("compression_defaults") {
+            // Compression defaults land in the live compression config and
+            // persist to omniroute.toml, the same store POST /v1/compression
+            // writes, so a restart keeps them without re-applying settings.
+            let applied = if let Ok(mut c) = self.compression_config.write() {
+                let d = &settings.compression_defaults;
+                c.enabled = d.enabled;
+                if let Some(mode) =
+                    crate::compression::CompressionMode::parse(&d.default_mode)
+                {
+                    c.default_mode = mode;
+                    if let Some(profile) =
+                        crate::compression::CompressionMode::legacy_profile(&d.default_mode)
+                    {
+                        c.lrc_profile = profile.to_string();
+                    }
+                }
+                c.auto_trigger_tokens = d.auto_trigger_tokens;
+                c.min_message_length = d.min_message_length;
+                if settings.group_live("prompt_cache") {
+                    c.preserve_system_prompt =
+                        settings.prompt_cache.preserve_system_prompt;
+                }
+                Some(c.clone())
+            } else {
+                None
+            };
+            if let Some(applied) = applied {
+                if let Err(e) = crate::config::persist_compression_config(
+                    &self.config.data_dir,
+                    &applied,
+                ) {
+                    tracing::warn!(error = %e,
+                        "settings compression defaults applied live but not persisted");
+                }
+            }
+        }
+    }
+
+    /// Combo strategy for a combo that names none: the live settings
+    /// `proxy_defaults.default_strategy`, else `priority`.
+    pub fn default_combo_strategy(&self) -> String {
+        if self.settings_group_live("proxy_defaults") {
+            let strategy = self.settings().proxy_defaults.default_strategy;
+            if crate::router::combo::is_known_strategy(&strategy) {
+                return strategy;
+            }
+        }
+        "priority".to_string()
+    }
+
+    /// Request-log ring capacity: live `log_retention.max_entries`,
+    /// else the historical 500.
+    pub fn request_log_capacity(&self) -> usize {
+        if self.settings_group_live("log_retention") {
+            (self.settings().log_retention.max_entries as usize).clamp(100, 1_000_000)
+        } else {
+            500
+        }
     }
 
     pub fn effective_timeouts(&self) -> EffectiveTimeouts {
-        if self.settings_edited() {
+        if self.settings_group_live("provider_defaults") {
             let d = self.settings().provider_defaults;
             return EffectiveTimeouts {
                 request_ms: d.request_timeout_ms,
@@ -1558,11 +1690,34 @@ impl AppState {
         // Plan tiers: account pin > provider assignment, composed with the
         // global chain. A tier that is configured but cannot be built fails
         // the request closed — it never degrades to a direct dial.
-        match crate::upstream::egress::EgressPlan::resolve_parts(
+        let resolved_plan = crate::upstream::egress::EgressPlan::resolve_parts(
             &self.proxies,
             provider,
             required_proxy_url,
-        ) {
+        );
+        // Settings `proxy_defaults.egress_proxy_url` is the fallback egress
+        // for traffic with no pin, assignment or chain of its own. It only
+        // speaks when the plan above resolved direct, and then it is a hard
+        // pin: an unusable fallback fails closed, never dials direct.
+        let resolved_plan = match resolved_plan {
+            Ok(plan) if plan.is_direct() && required_proxy_url.is_none() => {
+                match self
+                    .settings_group_live("proxy_defaults")
+                    .then(|| self.settings().proxy_defaults.egress_proxy_url)
+                    .flatten()
+                    .filter(|u| !u.trim().is_empty())
+                {
+                    Some(fallback) => crate::upstream::egress::EgressPlan::resolve_parts(
+                        &self.proxies,
+                        provider,
+                        Some(fallback.trim()),
+                    ),
+                    None => Ok(plan),
+                }
+            }
+            other => other,
+        };
+        match resolved_plan {
             Ok(plan) if !plan.is_direct() => {
                 let client = self
                     .proxies
@@ -1798,6 +1953,7 @@ mod tests {
                 provider: Some("p".into()),
                 account: None,
                 requester: None,
+                api_key_id: None,
                 endpoint: "/v1/chat/completions".into(),
                 reasoning_effort: None,
                 client_ip: None,
@@ -1845,6 +2001,7 @@ mod tests {
             provider: Some("p".into()),
             account: None,
             requester: None,
+            api_key_id: None,
             endpoint: "/v1/chat/completions".into(),
             reasoning_effort: None,
             client_ip: None,
@@ -2280,6 +2437,7 @@ mod tests {
             provider: Some("opencode-go".into()),
             account: Some("backup".into()),
             requester: Some("laptop-key".into()),
+            api_key_id: None,
             endpoint: "/v1/chat/completions".into(),
             reasoning_effort: None,
             client_ip: None,
@@ -2322,6 +2480,7 @@ mod tests {
             provider: Some("openrouter".into()),
             account: None,
             requester: None,
+            api_key_id: None,
             endpoint: String::new(),
             reasoning_effort: None,
             client_ip: None,
@@ -2547,7 +2706,7 @@ mod tests {
     }
 
     /// A pristine settings document must not override boot config; once
-    /// edited, its provider timeouts are the effective ones.
+    /// the operator edits `provider_defaults`, its timeouts win.
     #[test]
     fn edited_settings_timeouts_win_over_boot_config() {
         let (_dir, state) = two_accounts();
@@ -2557,11 +2716,168 @@ mod tests {
         );
         let mut doc = state.settings();
         doc.updated_at_ms = 1;
+        doc.mark_group_live("provider_defaults");
         doc.provider_defaults.request_timeout_ms = 12_345;
         doc.provider_defaults.stream_idle_timeout_ms = 6_789;
         state.refresh_settings(&doc);
         assert_eq!(state.effective_timeouts().request_ms, 12_345);
         assert_eq!(state.effective_timeouts().stream_idle_ms, 6_789);
         assert_eq!(state.request_timeout_for(""), 12_345);
+    }
+
+    /// Every settings group must change live behaviour, not just persist:
+    /// compression defaults, sticky window, default strategy, log
+    /// retention and the fallback egress.
+    #[test]
+    fn edited_settings_groups_apply_live() {
+        let (_dir, state) = two_accounts();
+        let mut doc = state.settings();
+        doc.updated_at_ms = 1;
+        doc.mark_all_groups_live();
+        doc.compression_defaults.enabled = true;
+        doc.compression_defaults.default_mode = "rtk".into();
+        doc.compression_defaults.min_message_length = 7;
+        doc.proxy_defaults.default_strategy = "round-robin".into();
+        doc.proxy_defaults.sticky_session_window_seconds = 900;
+        doc.proxy_defaults.egress_proxy_url = Some("http://127.0.0.1:3128".into());
+        doc.log_retention.max_age_days = 3;
+        doc.log_retention.max_entries = 250;
+        state.refresh_settings(&doc);
+
+        let compression = state.compression_config.read().unwrap().clone();
+        assert!(compression.enabled);
+        assert_eq!(compression.default_mode.as_str(), "rtk");
+        assert_eq!(compression.min_message_length, 7);
+        assert_eq!(state.default_combo_strategy(), "round-robin");
+        assert_eq!(
+            state.selection_config.read().unwrap().affinity_ttl_seconds,
+            900
+        );
+        assert_eq!(state.request_log_capacity(), 250);
+        assert_eq!(state.history.stats().retention_days, 3);
+
+        // Fallback egress: no pin/assignment/chain, so the settings proxy
+        // is the exit (pinned, never direct).
+        let (exit, _headers) = state
+            .exit_for_egress(
+                "openrouter",
+                "",
+                None,
+                "https://api.example/chat",
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(
+            matches!(exit, crate::upstream::executor::Exit::Pinned { .. }),
+            "settings egress fallback must pin the exit"
+        );
+    }
+
+    /// A noLog key leaves no per-request metadata: no ring row (and the
+    /// history record is skipped on the same branch).
+    #[test]
+    fn no_log_key_leaves_no_log_row() {
+        let (_dir, state) = two_accounts();
+        let key = state.api_keys.create(
+            "quiet", "default", Some("all"), vec![], vec![],
+            true, false, false, None, None, false, None,
+        );
+        let entry = |api_key_id: Option<String>| RequestLogEntry {
+            ts_ms: 1,
+            model: "m".into(),
+            combo: None,
+            combo_known: true,
+            routed_model: None,
+            provider: Some("openrouter".into()),
+            account: None,
+            requester: Some("quiet".into()),
+            api_key_id,
+            endpoint: String::new(),
+            reasoning_effort: None,
+            client_ip: None,
+            status: 200,
+            latency_ms: 1,
+            tokens_saved: 0,
+            compressed: false,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            neurons: 0.0,
+            stream: false,
+            selection_reason: None,
+        };
+        state.log_request(entry(Some(key.id.clone())));
+        assert!(state.request_log_snapshot(10).is_empty());
+        state.log_request(entry(None));
+        assert_eq!(state.request_log_snapshot(10).len(), 1);
+    }
+
+    /// Migration hole: a document edited before these groups went live
+    /// (only `selection` was ever honoured) carries inert defaults.
+    /// Refreshing it must change nothing — no 600s timeout takeover, no
+    /// 7-day history prune, no compression-off persisted, no fail-closed
+    /// egress through a stored proxy, no strategy flip.
+    #[test]
+    fn pre_migration_edited_document_stays_inert() {
+        let (_dir, state) = two_accounts();
+        let retention_before = state.history.stats().retention_days;
+        let mut doc = state.settings();
+        doc.updated_at_ms = 1;
+        // live_groups stays empty: this document predates the marker.
+        doc.provider_defaults.request_timeout_ms = 600_000;
+        doc.compression_defaults.enabled = false;
+        doc.compression_defaults.default_mode = "off".into();
+        doc.prompt_cache.cache_tool_definitions = true;
+        doc.proxy_defaults.default_strategy = "round-robin".into();
+        doc.proxy_defaults.sticky_session_window_seconds = 900;
+        doc.proxy_defaults.egress_proxy_url = Some("http://127.0.0.1:3128".into());
+        doc.log_retention.max_age_days = 7;
+        doc.log_retention.max_entries = 10_000;
+        state.refresh_settings(&doc);
+
+        assert_eq!(
+            state.effective_timeouts().request_ms,
+            state.config.request_timeout_ms,
+            "inert provider_defaults must not override boot config"
+        );
+        assert_eq!(state.request_log_capacity(), 500);
+        assert_eq!(state.history.stats().retention_days, retention_before);
+        assert_eq!(state.default_combo_strategy(), "priority");
+        assert_ne!(
+            state.selection_config.read().unwrap().affinity_ttl_seconds,
+            900,
+            "inert sticky window must not fold into selection"
+        );
+        let (exit, _headers) = state
+            .exit_for_egress(
+                "openrouter",
+                "",
+                None,
+                "https://api.example/chat",
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(
+            !matches!(exit, crate::upstream::executor::Exit::Pinned { .. }),
+            "inert egress_proxy_url must not pin direct traffic"
+        );
+
+        // Seeding replaces the inert values with the live runtime
+        // without activating anything.
+        let mut seeded = doc.clone();
+        crate::server::settings::seed_inert_groups(&state, &mut seeded);
+        assert_eq!(
+            seeded.provider_defaults.request_timeout_ms,
+            state.config.request_timeout_ms
+        );
+        assert_eq!(seeded.log_retention.max_entries, 500);
+        assert_eq!(seeded.proxy_defaults.default_strategy, "priority");
+        assert!(seeded.proxy_defaults.egress_proxy_url.is_none());
+        assert!(!seeded.prompt_cache.cache_tool_definitions);
+        assert!(seeded.live_groups.is_empty(), "seeding must not activate");
     }
 }
