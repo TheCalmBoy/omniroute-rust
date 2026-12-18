@@ -390,8 +390,13 @@ impl CompressionConfig {
             }
         }
         if let Some(v) = env("OMNIROUTE_COMPRESSION_AUTO_TRIGGER_TOKENS") {
-            if let Ok(n) = v.parse() {
-                c.auto_trigger_tokens = n;
+            match v.trim().parse() {
+                Ok(n) => c.auto_trigger_tokens = n,
+                Err(e) => tracing::warn!(
+                    value = %v.trim(),
+                    error = %e,
+                    "ignoring unparseable OMNIROUTE_COMPRESSION_AUTO_TRIGGER_TOKENS"
+                ),
             }
         }
         if let Some(v) = env("OMNIROUTE_COMPRESSION_LRC_PROFILE") {
@@ -410,7 +415,7 @@ impl CompressionConfig {
             c.lrc_filter = Some(v);
         }
         if let Some(v) = env("OMNIROUTE_COMPRESSION_LRC_DUMP") {
-            c.lrc_dump = !matches!(v.as_str(), "0" | "false" | "off");
+            c.lrc_dump = crate::config::env_bool_value("OMNIROUTE_COMPRESSION_LRC_DUMP", &v);
         }
         if let Some(v) = env("OMNIROUTE_COMPRESSION_DUMP_DIR") {
             c.lrc_dump_dir = Some(std::path::PathBuf::from(v));

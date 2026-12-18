@@ -1395,6 +1395,7 @@ PAGES.compression = {
         The transform runs on the gateway, never approximated in your browser.</p>
       <div class="cp-field"><label for="cp-preview-engine">Engine to try</label>
         <select id="cp-preview-engine">
+          <option value="off">Off — no compression (baseline)</option>
           <option value="lrc">History (LRC)</option>
           <option value="standard">Caveman</option>
           <option value="rtk">RTK</option>
@@ -1771,12 +1772,17 @@ PAGES.compression = {
             preserve_system_prompt: $('cp-preserve').checked,
           };
           document.querySelectorAll('[data-lrc]').forEach((el) => { if (el.value !== 'preset' && el.value !== '') config[el.dataset.lrc] = el.type === 'number' ? Number(el.value) : el.value; });
-          document.querySelectorAll('[data-lrc-bool]').forEach((el) => { config[el.dataset.lrcBool] = el.checked; });
+          document.querySelectorAll('[data-lrc-bool]').forEach((el) => { if (el.dataset.lrcBool !== 'lrc_dump') config[el.dataset.lrcBool] = el.checked; });
+          if (new Blob([pv.value]).size > 512 * 1024) {
+            out.textContent = '';
+            host.innerHTML = '<div class="ui-error" role="alert"><b>Sample too large.</b> Preview accepts at most 512 KiB of sample text.</div>';
+            return;
+          }
           out.textContent = 'Running on the gateway…'; host.innerHTML = '';
           try {
             const r = await api('/v1/compression/preview', { method: 'POST', headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ engine, config, sample: pv.value }) });
-            if (!r || typeof r.after !== 'string' || !r.after ||
+            if (!r || typeof r.after !== 'string' ||
                 r.before_tokens == null || r.after_tokens == null) {
               throw new Error('preview endpoint not available on this gateway');
             }
@@ -1784,7 +1790,7 @@ PAGES.compression = {
             const bt = r.before_tokens;
             const at = r.after_tokens;
             const pct = bt ? Math.round((1 - at / bt) * 100) : 0;
-            out.textContent = `${engine}: ~${bt.toLocaleString()} → ~${at.toLocaleString()} tokens (${pct}% smaller)`;
+            out.textContent = `${engine}: ~${bt.toLocaleString()} → ~${at.toLocaleString()} tokens (${pct >= 0 ? pct + '% smaller' : Math.abs(pct) + '% larger'}) · dry-run, nothing saved`;
             host.innerHTML = `<div class="metric-grid cp-grid">
               <div class="cp-field"><label>Before</label><textarea rows="12" readonly>${esc(before)}</textarea></div>
               <div class="cp-field"><label>After — ${esc(engine)}</label><textarea rows="12" readonly>${esc(after)}</textarea></div></div>
@@ -1792,11 +1798,10 @@ PAGES.compression = {
           } catch (e) {
             const msg = String((e && e.message) || e || '');
             out.textContent = '';
-            host.innerHTML = `<div class="ui-error" role="alert"><b>Preview unavailable — backend endpoint pending.</b> No result is shown until the gateway returns a real transform.
-              The real transform needs a backend endpoint, so nothing is approximated here.
-              Asked of eris: <code>POST /v1/compression/preview</code> with <code>{engine, config, sample}</code>
-              returning <code>{before, after, before_tokens, after_tokens, rules_fired}</code> — dry-run only, no provider call, no persistence.
-              ${msg ? `<span class="muted small">(${esc(msg.slice(0, 120))})</span>` : ''}</div>`;
+            const pending = /404|not available|not found/i.test(msg);
+            host.innerHTML = `<div class="ui-error" role="alert"><b>${pending ? 'Preview unavailable — this gateway has no preview endpoint yet.' : 'Preview failed.'}</b>
+              No result is shown until the gateway returns a real transform; nothing is approximated here.
+              ${msg ? `<span class="muted small">(${esc(msg.slice(0, 200))})</span>` : ''}</div>`;
           }
         });
       }
