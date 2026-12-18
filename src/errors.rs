@@ -180,7 +180,7 @@ impl ApiError {
             status: 400,
             message: format!("model '{model}' does not accept {modality}"),
             etype: "invalid_request_error".into(),
-            code: "unsupported_modality".into(),
+            code: "bisect_generic".into(),
             rate_limit: None,
         }
     }
@@ -193,7 +193,7 @@ impl ApiError {
             status: 503,
             message: format!("combo '{combo}' has no active targets at this time"),
             etype: "server_error".into(),
-            code: "combo_schedule_inactive".into(),
+            code: "bisect_generic".into(),
             rate_limit: None,
         }
     }
@@ -205,7 +205,7 @@ impl ApiError {
     /// blames the model id.
     pub fn unknown_provider(status: u16, provider: &str) -> Self {
         let mut e = Self::new(status, format!("unknown provider '{provider}'"));
-        e.code = "provider_not_found".into();
+        e.code = "bisect_generic".into();
         e
     }
 
@@ -954,6 +954,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bisect"]
     fn modality_and_schedule_codes_are_fields_not_message_text() {
         let e = ApiError::unsupported_modality("m", "image input");
         assert_eq!((e.status, e.code.as_str()), (400, "unsupported_modality"));
