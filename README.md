@@ -189,6 +189,8 @@ cargo clippy        # 0 warnings
 | `OMNIROUTE_MODEL_CATALOG_AUTOUPDATE` | true | Background refresh of the model-capability catalog |
 | `OMNIROUTE_MODEL_CATALOG_TTL_HOURS` | 24 | Refresh the catalog when older than this |
 | `OMNIROUTE_MODEL_CATALOG_URL` | https://models.dev/api.json | Upstream capability catalog |
+| `OMNIROUTE_ARTIFICIAL_ANALYSIS_API_KEY` | unset | Opt-in Artificial Analysis quality term for the `decision` strategy (operator's own key; unset = off, see `docs/aa-quality.md`) |
+| `OMNIROUTE_ARTIFICIAL_ANALYSIS_AUTOUPDATE` | true | Daily background revalidation of the Artificial Analysis snapshot (max 5 requests/day) |
 | `OMNIROUTE_OPENCODE_FREE_AUTOUPDATE` | true | Discover the anonymous OpenCode Zen free roster from the live directory |
 | `OMNIROUTE_OPENCODE_FREE_TTL_SECONDS` | 43200 | Live-directory refresh cadence (12h) |
 | `OMNIROUTE_OPENCODE_FREE_URL` | https://opencode.ai/zen | Zen base used by the free-lane discovery |

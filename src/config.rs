@@ -338,6 +338,27 @@ pub fn resolve_opencode_free_settings(
     }
 }
 
+/// `[artificial_analysis]` table of `omniroute.toml`: opt-in Artificial
+/// Analysis quality data for the `decision` combo strategy. The key is the
+/// operator's own; it is never logged or returned by any endpoint. Env
+/// (`OMNIROUTE_ARTIFICIAL_ANALYSIS_API_KEY`) wins over this table.
+#[derive(Clone, Default, serde::Deserialize)]
+pub struct ArtificialAnalysisTuning {
+    #[serde(default, alias = "apiKey")]
+    pub api_key: Option<String>,
+    #[serde(default, alias = "autoUpdate")]
+    pub auto_update: Option<bool>,
+}
+
+impl std::fmt::Debug for ArtificialAnalysisTuning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtificialAnalysisTuning")
+            .field("has_api_key", &self.api_key.is_some())
+            .field("auto_update", &self.auto_update)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 struct TomlFile {
     #[serde(default)]
@@ -355,6 +376,9 @@ struct TomlFile {
     /// `[opencode_free]` free-lane credential mode and local budget.
     #[serde(default)]
     opencode_free: OpenCodeFreeTuning,
+    /// `[artificial_analysis]` opt-in quality data for decision routing.
+    #[serde(default)]
+    artificial_analysis: ArtificialAnalysisTuning,
 }
 
 #[derive(Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -517,6 +541,14 @@ pub struct Config {
     /// Cadence in seconds. Sub-hour values are the point of the seconds knob:
     /// they make the background loop observable in a test or a smoke run.
     pub provider_sync_ttl_seconds: u64,
+    /// Operator's Artificial Analysis API key (opt-in quality term for the
+    /// `decision` strategy; see `aa_quality`). `None` = feature off: no
+    /// fetch, no scoring change. Never logged or returned by an endpoint.
+    pub aa_api_key: Option<String>,
+    /// Daily background revalidation of the Artificial Analysis snapshot.
+    /// Only meaningful with `aa_api_key` set; the persisted daily request
+    /// cap applies regardless.
+    pub aa_auto_update: bool,
     pub log_level: String,
 }
 
@@ -712,6 +744,8 @@ impl Default for Config {
             opencode_quota_ttl_seconds: 300,
             provider_sync_auto_update: true,
             provider_sync_ttl_seconds: DEFAULT_PROVIDER_SYNC_TTL_SECONDS.max(1),
+            aa_api_key: None,
+            aa_auto_update: true,
             log_level: "info".into(),
         }
     }
@@ -724,6 +758,7 @@ impl std::fmt::Debug for Config {
             .field("port", &self.port)
             .field("data_dir", &self.data_dir)
             .field("has_api_key", &self.api_key.is_some())
+            .field("has_aa_api_key", &self.aa_api_key.is_some())
             .field("credential_providers", &self.credentials.len())
             .field("tuning_providers", &self.tuning.len())
             .field("combos", &self.combos.len())
@@ -859,6 +894,19 @@ impl Config {
             })
             .unwrap_or(DEFAULT_PROVIDER_SYNC_TTL_SECONDS)
             .max(1);
+        // Artificial Analysis quality data: opt-in via the operator's own
+        // key (env wins over [artificial_analysis]); placeholder values
+        // count as unset so a copied example config cannot enable fetches.
+        let aa_api_key = env_get("OMNIROUTE_ARTIFICIAL_ANALYSIS_API_KEY")
+            .or_else(|| env_get("ARTIFICIAL_ANALYSIS_API_KEY"))
+            .or_else(|| env_get("OMNIROUTE_AA_API_KEY"))
+            .or_else(|| toml_file.artificial_analysis.api_key.clone())
+            .filter(|key| is_usable_api_key(key));
+        let aa_auto_update = env_get("OMNIROUTE_ARTIFICIAL_ANALYSIS_AUTOUPDATE")
+            .or_else(|| env_get("OMNIROUTE_AA_QUALITY_AUTOUPDATE"))
+            .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
+            .or(toml_file.artificial_analysis.auto_update)
+            .unwrap_or(true);
         let log_level = env_get("OMNIROUTE_LOG").unwrap_or_else(|| "info".into());
 
         Ok(Self {
@@ -937,6 +985,8 @@ impl Config {
             opencode_quota_ttl_seconds,
             provider_sync_auto_update,
             provider_sync_ttl_seconds,
+            aa_api_key,
+            aa_auto_update,
             log_level,
         })
     }

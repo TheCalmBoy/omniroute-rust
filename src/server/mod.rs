@@ -1,5 +1,6 @@
 //! HTTP layer: axum router + handlers.
 
+pub mod aa_quality_admin;
 pub mod admin;
 pub mod auth;
 pub mod backup;
@@ -188,6 +189,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // free-provider catalog read API (baseline + overlay/local merge);
         // own Router for the same `require_management` reason.
         .merge(free_catalog_admin::router())
+        // Artificial Analysis quality status (opt-in decision-router data);
+        // own Router for the same `require_management` reason.
+        .merge(aa_quality_admin::router())
         .fallback(misc::not_found)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::Extension(body::MaxBodyBytes(max_body_bytes)))
