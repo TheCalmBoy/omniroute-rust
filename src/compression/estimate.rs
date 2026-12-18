@@ -34,24 +34,45 @@ impl Counts {
     /// characters as `\u00XX`; everything else passes through unescaped.
     fn string(&mut self, text: &str) {
         self.ascii_text(2); // quotes
-        for &byte in text.as_bytes() {
-            match byte {
-                b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => self.ascii_text(2),
-                0x00..=0x1F => self.ascii_text(6),
-                0x20..=0x7F => self.ascii_text(1),
-                // UTF-8 lead bytes: one wide character each; a 4-byte lead
-                // is an astral character, two UTF-16 units. Continuation
-                // bytes (0x80..=0xBF) count nothing.
-                0xC0..=0xEF => {
-                    self.utf16 += 1;
-                    self.wide += 1;
-                }
-                0xF0..=0xFF => {
-                    self.utf16 += 2;
-                    self.wide += 1;
-                }
-                _ => {}
+        let bytes = text.as_bytes();
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            // SWAR fast path: a word of plain printable ASCII with no
+            // quote/backslash needs no per-byte work. Most message and
+            // tool-schema text is exactly that; a naive byte loop lost to
+            // serde_json's own scanner and made the walker slower than
+            // serializing.
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            if !word_has_special(word) {
+                self.ascii_text(8);
+                continue;
             }
+            for &byte in chunk {
+                self.string_byte(byte);
+            }
+        }
+        for &byte in chunks.remainder() {
+            self.string_byte(byte);
+        }
+    }
+
+    fn string_byte(&mut self, byte: u8) {
+        match byte {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => self.ascii_text(2),
+            0x00..=0x1F => self.ascii_text(6),
+            0x20..=0x7F => self.ascii_text(1),
+            // UTF-8 lead bytes: one wide character each; a 4-byte lead
+            // is an astral character, two UTF-16 units. Continuation
+            // bytes (0x80..=0xBF) count nothing.
+            0xC0..=0xEF => {
+                self.utf16 += 1;
+                self.wide += 1;
+            }
+            0xF0..=0xFF => {
+                self.utf16 += 2;
+                self.wide += 1;
+            }
+            _ => {}
         }
     }
 
@@ -126,6 +147,31 @@ impl Counts {
     }
 }
 
+/// SWAR check: does this word contain a byte that is non-ASCII, a control
+/// character, a quote or a backslash — anything `string` must count
+/// individually?
+fn word_has_special(word: u64) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LO: u64 = 0x0101_0101_0101_0101;
+    // Non-ASCII byte present.
+    if word & HI != 0 {
+        return true;
+    }
+    // Byte < 0x20: (word - 0x20..) borrows into the high bit exactly for
+    // bytes below 0x20 (given no high bits are set, checked above).
+    if word.wrapping_sub(0x2020_2020_2020_2020) & HI != 0 {
+        return true;
+    }
+    // Byte equal to '"' or '\\': haszero(word ^ broadcast).
+    for needle in [b'"', b'\\'] {
+        let x = word ^ (LO * u64::from(needle));
+        if x.wrapping_sub(LO) & !x & HI != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Estimate a string the same way JavaScript's `Math.ceil(text.length / 4)`
 /// does. `text.length` counts UTF-16 code units, not Unicode scalar values.
 pub fn estimate_tokens(text: &str) -> i64 {
@@ -135,7 +181,24 @@ pub fn estimate_tokens(text: &str) -> i64 {
     // UTF-16 units from UTF-8 bytes: every lead byte is one unit, a 4-byte
     // lead (astral character) is a surrogate pair, continuations are none.
     let mut units: i64 = 0;
-    for &byte in text.as_bytes() {
+    let bytes = text.as_bytes();
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        if word & 0x8080_8080_8080_8080 == 0 {
+            units += 8;
+            continue;
+        }
+        for &byte in chunk {
+            if byte < 0x80 || byte >= 0xC0 {
+                units += 1;
+                if byte >= 0xF0 {
+                    units += 1;
+                }
+            }
+        }
+    }
+    for &byte in chunks.remainder() {
         if byte < 0x80 || byte >= 0xC0 {
             units += 1;
             if byte >= 0xF0 {
@@ -167,7 +230,23 @@ pub fn estimate_value_tokens(value: &Value) -> i64 {
 pub fn estimate_tokens_official(text: &str) -> i64 {
     let mut ascii: i64 = 0;
     let mut wide: i64 = 0;
-    for &byte in text.as_bytes() {
+    let bytes = text.as_bytes();
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        if word & 0x8080_8080_8080_8080 == 0 {
+            ascii += 8;
+            continue;
+        }
+        for &byte in chunk {
+            if byte < 0x80 {
+                ascii += 1;
+            } else if byte >= 0xC0 {
+                wide += 1;
+            }
+        }
+    }
+    for &byte in chunks.remainder() {
         if byte < 0x80 {
             ascii += 1;
         } else if byte >= 0xC0 {
@@ -287,6 +366,14 @@ mod tests {
             serde_json::json!({"a": [1, "two", {"b": null}], "": {"nested": [[]]}}),
             serde_json::json!({"messages": [{"role": "user", "content": "hello 汉 😀 \"x\"\n"}],
                                "temperature": 0.7, "max_tokens": 4096}),
+            // Long strings exercise the SWAR fast path, with specials at
+            // word boundaries and in the remainder.
+            serde_json::json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            serde_json::json!("aaaaaaa\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            serde_json::json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\aaaaaaa"),
+            serde_json::json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{1}aaaaaaa"),
+            serde_json::json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa汉aaaaaaa😀"),
+            serde_json::json!("1234567\n12345678\t123456789"),
         ];
         for value in &values {
             let serialized = serde_json::to_string(value).unwrap();
