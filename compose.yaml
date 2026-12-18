@@ -1,0 +1,50 @@
+# omniroute-rust via Podman Compose.
+#
+#   podman compose up -d --build     # build + start
+#   podman compose logs -f           # follow logs
+#   podman compose down              # stop (data volume is kept)
+#
+# Dashboard/API: http://127.0.0.1:20128/dashboard
+# First login password is CHANGEME unless OMNIROUTE_ADMIN_PASSWORD is set
+# before first start — change it immediately either way.
+
+services:
+  omniroute:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/omniroute-rust:latest
+    container_name: omniroute
+    restart: unless-stopped
+    # Localhost-only publish: the dashboard is not exposed to the LAN.
+    # Drop the 127.0.0.1: prefix only if LAN access is intended, and set
+    # OMNIROUTE_API_KEY + a real admin password first.
+    ports:
+      - "127.0.0.1:20128:20128"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "20128"
+      OMNIROUTE_DATA_DIR: /data
+      # Optional secrets: export them in your shell or put them in a .env
+      # file next to this compose.yaml (podman compose reads it for
+      # interpolation). Empty values are ignored by the gateway. Never
+      # commit real values here.
+      OMNIROUTE_API_KEY: "${OMNIROUTE_API_KEY:-}"
+      OMNIROUTE_ADMIN_PASSWORD: "${OMNIROUTE_ADMIN_PASSWORD:-}"
+    volumes:
+      # Named volume: credentials, config, combos, usage counters.
+      # Survives `podman compose down` and image rebuilds; delete with
+      # `podman volume rm omniroute-rust_omniroute-data` (check the exact
+      # name with `podman volume ls`).
+      - omniroute-data:/data
+    # The gateway only writes to /data; everything else can be read-only.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  omniroute-data:

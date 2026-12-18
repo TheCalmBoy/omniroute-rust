@@ -106,6 +106,48 @@ curl http://127.0.0.1:20128/v1/messages \
 
 Model strings support three shapes: `provider/model` (e.g. `openai/gpt-4o`), bare model aliases (`claude-sonnet-4-5` resolves to anthropic, `gpt-4o` to openai), and the `[1m]` suffix marking 1M context. `/v1/models` reports model-aware `contextWindow`/`maxTokens` (plus legacy `contextLength`); combo ids advertise the largest candidate window and filter smaller candidates at dispatch, so homogeneous 1M coding chains expose 1M instead of the old 128K fallback.
 
+## Podman (container)
+
+A multi-stage `Containerfile` (Rust build → small Debian runtime, non-root,
+`/healthz` healthcheck) and a `compose.yaml` for Podman Compose are included.
+State lives in the `omniroute-data` named volume mounted at `/data`; the port
+is published on `127.0.0.1:20128` only, so the dashboard is not LAN-exposed.
+
+```bash
+# Build + start (from the repo root)
+podman compose up -d --build
+
+# Dashboard: http://127.0.0.1:20128/dashboard
+# First login password is CHANGEME — change it immediately, or set
+# OMNIROUTE_ADMIN_PASSWORD (and optionally OMNIROUTE_API_KEY) in your shell
+# or a .env file next to compose.yaml before the first start.
+curl -fsS http://127.0.0.1:20128/healthz
+
+podman compose logs -f     # follow logs
+podman compose ps          # status incl. health
+podman compose down        # stop; the data volume is kept
+
+# Update: pull new code, rebuild, recreate (data volume untouched)
+git pull
+podman compose up -d --build
+```
+
+Without Compose:
+
+```bash
+podman build -t omniroute-rust .
+podman run -d --name omniroute --restart unless-stopped \
+  -p 127.0.0.1:20128:20128 -v omniroute-data:/data omniroute-rust
+# update: podman build -t omniroute-rust . && podman rm -f omniroute, then re-run
+```
+
+Notes: provider keys can be passed as environment variables (e.g.
+`-e OPENAI_API_KEY=...`) or entered in the dashboard, which stores them in
+the volume. To use a host directory instead of the named volume, mount
+`-v ./data:/data:Z` (rootless Podman may also need `:U` so the container's
+non-root user owns it). Other subcommands work through the entrypoint, e.g.
+`podman run --rm -v omniroute-data:/data omniroute-rust doctor`.
+
 ## Configuration
 
 The data dir defaults to `~/.omniroute-rust` (override with `$OMNIROUTE_DATA_DIR`/`$DATA_DIR`); layering is first-wins per key, same as the original `loadEnvFile`:
