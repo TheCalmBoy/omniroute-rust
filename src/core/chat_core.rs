@@ -723,8 +723,25 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         &state.config.thinking_mode,
         state.config.thinking_budget,
     );
-    if state.config.strip_historical_reasoning {
+    // Prompt-cache toggles from the edited settings document; a pristine
+    // document leaves boot config in charge.
+    let prompt_cache = state
+        .settings_edited()
+        .then(|| state.settings().prompt_cache);
+    let strip_reasoning = prompt_cache
+        .as_ref()
+        .map(|p| p.strip_historical_reasoning)
+        .unwrap_or(state.config.strip_historical_reasoning);
+    if strip_reasoning {
         strip_historical_reasoning(&mut req.body);
+    }
+    if let Some(p) = &prompt_cache {
+        if p.cache_tool_definitions {
+            sort_tool_definitions(&mut req.body);
+        }
+        if p.cache_system_prompts && req.inbound_format == Format::Claude {
+            mark_system_cacheable(&mut req.body);
+        }
     }
 
     // Proactive context compression (parity: chatCore compression setup).
@@ -2169,6 +2186,57 @@ pub fn attach_compression_header(
 /// per target at dispatch — an OpenAI Chat target drops the Responses-only
 /// fields in [`strip_stateful_history`], while Claude/Responses/Gemini targets
 /// keep the signed forms.
+/// Stable-sort tool definitions by name so an unchanged tool set keeps a
+/// byte-identical prefix across turns (prompt-cache friendly). Tools
+/// without a readable name keep their relative order at the end.
+fn sort_tool_definitions(body: &mut Value) {
+    let Some(tools) = body.get_mut("tools").and_then(|t| t.as_array_mut()) else {
+        return;
+    };
+    let name_of = |tool: &Value| -> String {
+        tool.get("name")
+            .and_then(|n| n.as_str())
+            .or_else(|| {
+                tool.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+            })
+            .unwrap_or("\u{10ffff}")
+            .to_string()
+    };
+    tools.sort_by_key(name_of);
+}
+
+/// Add an Anthropic `cache_control` marker to the system block so the
+/// provider caches it explicitly. String system becomes a one-block
+/// array; an existing marker is left alone.
+fn mark_system_cacheable(body: &mut Value) {
+    let Some(system) = body.get_mut("system") else {
+        return;
+    };
+    match system {
+        Value::String(text) if !text.is_empty() => {
+            *system = json!([{
+                "type": "text",
+                "text": text.clone(),
+                "cache_control": {"type": "ephemeral"},
+            }]);
+        }
+        Value::Array(blocks) => {
+            if let Some(last) = blocks
+                .iter_mut()
+                .rev()
+                .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+            {
+                if last.get("cache_control").is_none() {
+                    last["cache_control"] = json!({"type": "ephemeral"});
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn strip_historical_reasoning(body: &mut Value) {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
@@ -8627,7 +8695,10 @@ mod stream_fold_reasoning_tests {
 
 #[cfg(test)]
 mod strip_historical_reasoning_tests {
-    use super::{normalize_tool_content, strip_historical_reasoning};
+    use super::{
+        mark_system_cacheable, normalize_tool_content, sort_tool_definitions,
+        strip_historical_reasoning,
+    };
     use crate::registry::Format as ProvFormat;
     use serde_json::json;
 
@@ -8688,6 +8759,36 @@ mod strip_historical_reasoning_tests {
         ]});
         strip_historical_reasoning(&mut unsigned);
         assert!(unsigned["messages"][0].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn tool_definitions_sort_stably_by_name() {
+        let mut body = json!({"tools": [
+            {"name": "zeta"}, {"function": {"name": "alpha"}}, {"name": "mid"}
+        ]});
+        sort_tool_definitions(&mut body);
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                t.get("name")
+                    .or_else(|| t.pointer("/function/name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(names, vec!["alpha", "mid", "zeta"]);
+    }
+
+    #[test]
+    fn system_cache_marker_is_added_once() {
+        let mut body = json!({"system": "be terse", "messages": []});
+        mark_system_cacheable(&mut body);
+        assert_eq!(body["system"][0]["text"], "be terse");
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        mark_system_cacheable(&mut body);
+        assert_eq!(body["system"].as_array().unwrap().len(), 1);
     }
 
     /// User turns and bodies without messages are untouched.

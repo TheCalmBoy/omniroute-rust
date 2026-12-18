@@ -55,8 +55,8 @@
 
   const SECTIONS = [
     {
-      id: 'compression', title: 'Compression defaults', path: 'compression_defaults', inert: true,
-      blurb: 'Used by combos and providers that do not set their own.',
+      id: 'compression', title: 'Compression defaults', path: 'compression_defaults',
+      blurb: 'Applied live to the gateway compression config and persisted.',
       fields: [
         { key: 'enabled', label: 'Compress by default', type: 'bool', help: 'Off means new combos send the request unchanged.' },
         { key: 'default_mode', label: 'Default mode', type: 'select', options: MODES, optionLabels: MODE_LABELS, help: 'Which engine compresses by default. Measured: lrc balanced 32.0% smaller at 98.2% fidelity; rtk 11.4% at 98.2%; caveman lite 1.3% at 100%.' },
@@ -65,7 +65,7 @@
       ],
     },
     {
-      id: 'cache', title: 'Prompt cache', path: 'prompt_cache', inert: true,
+      id: 'cache', title: 'Prompt cache', path: 'prompt_cache',
       blurb: 'What the gateway keeps stable across requests so upstream caches still hit.',
       fields: [
         { key: 'strip_historical_reasoning', label: 'Strip historical reasoning', type: 'bool', help: 'Drops old thinking blocks from the prompt.' },
@@ -75,8 +75,8 @@
       ],
     },
     {
-      id: 'timeouts', title: 'Upstream timeouts', path: 'provider_defaults', inert: true,
-      blurb: 'Per-connection defaults; a provider or connection can override any of these.',
+      id: 'timeouts', title: 'Upstream timeouts', path: 'provider_defaults',
+      blurb: 'Gateway-wide upstream budgets; a connection timeout override wins over the request budget.',
       fields: [
         { key: 'request_timeout_ms', label: 'Request timeout', type: 'int', unit: 'ms', help: 'Total budget for one upstream request.' },
         { key: 'connect_timeout_ms', label: 'Connect timeout', type: 'int', unit: 'ms', help: 'Time allowed to establish the connection.' },
@@ -85,16 +85,16 @@
       ],
     },
     {
-      id: 'routing', title: 'Routing defaults', path: 'proxy_defaults', inert: true,
+      id: 'routing', title: 'Routing defaults', path: 'proxy_defaults',
       blurb: 'Applied when a combo or provider has no strategy of its own.',
       fields: [
-        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, optionLabels: { auto: 'auto — gateway picks per request (stored only, not enforced yet)' }, help: 'How a combo picks its next connection. Stored only today; routing does not read it yet.' },
+        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'How a combo picks its next connection when the combo names no strategy.' },
         { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', zeroMeansOff: true, help: 'Reuse the same connection for this long. 0 means no stickiness.' },
         { key: 'egress_proxy_url', label: 'Default egress proxy', type: 'text', nullable: true, placeholder: 'http://host:port', help: 'Fallback proxy for providers with no assignment of their own.' },
       ],
     },
     {
-      id: 'logs', title: 'Log retention', path: 'log_retention', inert: true,
+      id: 'logs', title: 'Log retention', path: 'log_retention',
       blurb: 'How much request history the dashboard keeps on disk.',
       fields: [
         { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', help: 'Older entries are pruned.' },

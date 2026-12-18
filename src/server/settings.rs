@@ -110,7 +110,7 @@ impl Default for CompressionDefaults {
             enabled: false, // parity: compression is opt-in
             default_mode: "off".into(),
             auto_trigger_tokens: 0,
-            min_message_length: 0,
+            min_message_length: 50,
             ultra_compression_rate: 0.5,
             ultra_min_score: 0.3,
         }
@@ -137,7 +137,9 @@ impl Default for PromptCache {
         Self {
             strip_historical_reasoning: true,
             preserve_system_prompt: true,
-            cache_tool_definitions: true,
+            // Off until opted in: sorting tool definitions rewrites the
+            // client's body, so it must never switch on by default.
+            cache_tool_definitions: false,
             cache_system_prompts: false,
         }
     }
@@ -240,8 +242,10 @@ pub struct LogRetention {
 impl Default for LogRetention {
     fn default() -> Self {
         Self {
-            max_age_days: 7,
-            max_entries: 10_000,
+            // Matches the live defaults (history retention / ring size)
+            // so a pristine document describes reality.
+            max_age_days: 30,
+            max_entries: 500,
         }
     }
 }
@@ -481,6 +485,7 @@ pub async fn patch_settings(
     // Validate the *result*, not just the patch: merge first onto a scratch
     // copy so a patch cannot produce an internally inconsistent document.
     let mut next = store(&state).load();
+    seed_pristine(&state, &mut next);
     apply_patch(&mut next, &patch);
     next.updated_at_ms = crate::server::security::now_ms();
 
@@ -594,6 +599,33 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) {
         if let Some(ref v) = p.cache_groups { c.cache_groups = v.clone(); }
     }
 }
+/// A pristine document (`updated_at_ms == 0`) carries built-in defaults
+/// that may not match this deployment's boot config. Before the first
+/// edit stamps it, seed every wired group from the live runtime so
+/// editing one group never silently flips the others to defaults.
+pub fn seed_pristine(state: &AppState, doc: &mut Settings) {
+    if doc.updated_at_ms > 0 {
+        return;
+    }
+    let timeouts = state.effective_timeouts();
+    doc.provider_defaults.request_timeout_ms = timeouts.request_ms;
+    doc.provider_defaults.connect_timeout_ms = timeouts.connect_ms;
+    doc.provider_defaults.stream_idle_timeout_ms = timeouts.stream_idle_ms;
+    doc.provider_defaults.heartbeat_ms = timeouts.heartbeat_ms;
+    if let Ok(c) = state.compression_config.read() {
+        doc.compression_defaults.enabled = c.enabled;
+        doc.compression_defaults.default_mode = c.default_mode.as_str().to_string();
+        doc.compression_defaults.auto_trigger_tokens = c.auto_trigger_tokens;
+        doc.compression_defaults.min_message_length = c.min_message_length;
+        doc.prompt_cache.preserve_system_prompt = c.preserve_system_prompt;
+    }
+    doc.prompt_cache.strip_historical_reasoning = state.config.strip_historical_reasoning;
+    doc.log_retention.max_age_days =
+        u32::try_from(state.history.stats().retention_days).unwrap_or(30);
+    doc.log_retention.max_entries =
+        u32::try_from(state.request_log_capacity()).unwrap_or(500);
+}
+
 fn refresh_selection_config(state: &AppState, settings: &Settings) {
     // Publish the whole document: selection, provider timeouts and every
     // other wired group read from the live copy, not just selection.

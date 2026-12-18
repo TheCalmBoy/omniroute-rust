@@ -1283,6 +1283,23 @@ pub async fn compression_config_update(
                 .into_response();
         }
     };
+    // Keep settings.json compression_defaults in step: a later settings
+    // save applies that group live, and must not revert this edit.
+    {
+        let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
+        let mut doc = store.load();
+        crate::server::settings::seed_pristine(&state, &mut doc);
+        doc.compression_defaults.enabled = applied.enabled;
+        doc.compression_defaults.default_mode = applied.default_mode.as_str().to_string();
+        doc.compression_defaults.auto_trigger_tokens = applied.auto_trigger_tokens;
+        doc.compression_defaults.min_message_length = applied.min_message_length;
+        doc.prompt_cache.preserve_system_prompt = applied.preserve_system_prompt;
+        match store.replace(doc) {
+            Ok(saved) => state.refresh_settings(&saved),
+            Err(e) => tracing::warn!(error = %e,
+                "compression edit not mirrored into settings.json"),
+        }
+    }
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({
@@ -1326,12 +1343,12 @@ pub async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
             "thinking_budget": state.config.thinking_budget,
             "api_auth": if state.config.api_key.is_some() || !state.api_keys.list().iter().all(|k| !k.enabled) { "key-required" } else { "open" },
             "timeouts_ms": {
-                "request": state.config.request_timeout_ms,
-                "connect": state.config.connect_timeout_ms,
-                "stream_idle": state.config.stream_idle_timeout_ms,
+                "request": state.effective_timeouts().request_ms,
+                "connect": state.effective_timeouts().connect_ms,
+                "stream_idle": state.effective_timeouts().stream_idle_ms,
                 "stream_readiness": state.config.readiness_timeout_ms,
                 "stream_readiness_max": state.config.readiness_max_timeout_ms,
-                "sse_heartbeat": state.config.heartbeat_ms,
+                "sse_heartbeat": state.effective_timeouts().heartbeat_ms,
                 "disconnect_grace": state.config.disconnect_grace_ms,
             },
         })),

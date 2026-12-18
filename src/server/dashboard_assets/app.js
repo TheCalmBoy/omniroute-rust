@@ -2986,6 +2986,13 @@ PAGES.playground = {
       models = arr(obj(v).data).map(obj).filter((m) => m.id);
       modelSel.innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('')
         || `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
+      // Dashboard preference: pre-select the default combo when it exists.
+      try {
+        const prefs = JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null');
+        const wanted = prefs && prefs.default_combo;
+        if (wanted && models.some((m) => m.id === wanted)) modelSel.value = wanted;
+      } catch (e) {}
+      drawCaps();
       modelSel.disabled = !models.length;
       drawCaps();
       sendBtn.disabled = busy || !models.length;
