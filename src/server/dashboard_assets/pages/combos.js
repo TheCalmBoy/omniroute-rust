@@ -29,9 +29,9 @@
     ['lkgp', 'Last known good', 'Provider that succeeded most recently goes first; never-succeeded providers go last.'],
     ['context-optimized', 'Largest context', 'Prefer the target with the largest context window.'],
     ['smart', 'Smart', 'Scores cache affinity, quota headroom, load and latency.'],
-    ['cache-optimized', 'Cache optimised', 'Smart scoring, keeping conversations on their warm prompt cache.'],
-    ['quota-weighted', 'Quota weighted', 'Smart scoring, weighted by remaining quota headroom.'],
-    ['reset-aware', 'Reset aware', 'Smart scoring; quota headroom stands in for reset-window order.'],
+    ['cache-optimized', 'Cache optimised (Smart)', 'Alias of Smart: cache affinity, quota headroom, load and latency scored together.'],
+    ['quota-weighted', 'Quota weighted (Smart)', 'Alias of Smart: cache affinity, quota headroom, load and latency scored together.'],
+    ['reset-aware', 'Reset aware (Smart)', 'Alias of Smart: quota headroom stands in for reset-window order.'],
   ];
   const REDUNDANT = { failover: 'Priority', 'fill-first': 'Priority', auto: 'Priority' };
   const stratLabel = (id) => { const f = STRATEGIES.find((s) => s[0] === id);
@@ -846,7 +846,7 @@
           ? ['Round robin with quota-only steps: the cursor still lands on them; they only serve after quota exhaustion.'] : []),
         ...(dirty && !isNew ? ['Unsaved changes — Test cascade and Probe use the saved combo, not these edits.'] : []),
         ...st.targets.map((t) => nestedOf(t.target)).filter((n) => n && !n.virtual && n.strategy !== 'priority')
-          .map((n) => `Nested combo “${n.name}” uses ${stratLabel(n.strategy)}, but nested strategies are currently ignored — this combo's ${stratLabel(st.strategy)} strategy orders all flattened targets until the gateway orders nested blocks hierarchically.`),
+          .map((n) => `Nested combo “${n.name}” uses ${stratLabel(n.strategy)}, and applies its own strategy to its members when this combo reaches it.`),
         ...(() => { const c = cyclePath(st.name.trim(), st.targets);
           return c ? [`Nested combo cycle: ${c.join(' → ')} — saving is blocked.`] : []; })(),
       ];
@@ -976,7 +976,7 @@
                 ${(() => { const n = nestedOf(t.target); if (!n) return null;
                   return html`<span class="cb-nested">
                     <${Badge} tone="warn">combo step<//>
-                    <${Badge}>${stratLabel(n.strategy)}${n.virtual ? '' : ' (ignored while nested)'}<//>
+                    <${Badge}>${stratLabel(n.strategy)}<//>
                     ${n.combo ? html`<${Badge}>${n.members.length} member${n.members.length === 1 ? '' : 's'}<//>
                       <button type="button" class="ui-btn ghost sm" aria-expanded=${openNested.includes(t.uid)}
                         aria-label=${`${openNested.includes(t.uid) ? 'Hide' : 'Show'} members of nested combo ${n.name}`}
@@ -1014,7 +1014,7 @@
                 if (!n || !n.combo || !openNested.includes(t.uid)) return null;
                 return html`<div class="cb-nested-members">
                   <div class="ui-small"><b>${n.name}</b> · ${stratLabel(n.strategy)} · ${n.combo.enabled === false ? 'disabled (does not resolve as a step)' : 'enabled'}</div>
-                  ${n.strategy !== 'priority' ? html`<div class="cb-nested-warn" role="status">Nested strategy is currently ignored: this combo's strategy orders the flattened targets, so “${n.name}” will not route by ${stratLabel(n.strategy)} until hierarchical ordering lands in the gateway.</div>` : null}
+                  ${n.strategy !== 'priority' ? html`<div class="cb-nested-warn" role="status">“${n.name}” routes its own members by ${stratLabel(n.strategy)} when this combo reaches it.</div>` : null}
                   ${n.members.length ? html`<ol>${n.members.map((m) => html`<li><code>${m.target}</code>${m.enabled === false ? ' (disabled)' : ''}${nestedOf(m.target) ? ` — nested combo, ${stratLabel(nestedOf(m.target).strategy)}` : ''}</li>`)}</ol>`
                     : html`<div class="ui-small ui-muted">No members saved on this combo.</div>`}
                 </div>`; })()}
@@ -1158,7 +1158,7 @@
                 <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code>
                 ${c.latency_ms != null ? ` · ${c.latency_ms} ms` : ''}${c.detail ? ` · ${c.detail}` : ''}</span>
                 <span class="cs-chips"><${Badge} tone=${c.ok === false || c.available === false ? 'err' : 'ok'}>${c.ok === false || c.available === false ? 'failed' : 'ok'}<//></span></li>`)}</ol>`) : null}
-          <div class="ui-small ui-muted">More strategies (strict-random, context-optimized, reset-aware/headroom quota-aware, latency-aware p2c, real-price cost) and runtime controls (retries, failover-on-429, concurrency, stickiness, per-step timeouts) need gateway support and are not shown as fake controls — flagged for eris in this PR, prioritised.</div>
+          <div class="ui-small ui-muted">Runtime controls (retries, failover-on-429, concurrency, stickiness, per-step timeouts) need gateway support and are not shown as fake controls — flagged for eris, prioritised. Unknown strategy names are rejected by the gateway (400) instead of silently becoming Priority.</div>
         <//>
         <div class="cb-editor-foot">
           <${Button} variant="ghost" onClick=${() => { if (!dirty || window.confirm('Discard unsaved changes?')) setPage('combos'); }}>Cancel<//>
