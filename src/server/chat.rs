@@ -148,9 +148,9 @@ fn resolve_passthrough_provider(
         .get("x-omniroute-provider")
         .and_then(|v| v.to_str().ok())
     {
-        let parsed = crate::model::parse_model(p);
+        let parsed = state.parse_model(p);
         return Ok((
-            parsed.provider.unwrap_or_else(|| p.to_string()),
+            parsed.provider.unwrap_or_else(|| state.resolve_provider_token(p)),
             Some(parsed.model),
         ));
     }
@@ -283,24 +283,11 @@ async fn forward_single_provider(
     .await
 }
 
-/// parse_model extended with the live registry (dynamic `openai-compatible-*`
-/// families are registry ids, not static aliases).
+/// Parse against the live prefix registry (custom prefixes, catalogue
+/// defaults, static aliases, dynamic registry ids) — see
+/// [`AppState::parse_model`].
 fn parse_model_with_registry(state: &AppState, model: &str) -> crate::model::ParsedModel {
-    let parsed = crate::model::parse_model(model);
-    if parsed.provider.is_none() {
-        if let Some(idx) = model.find('/') {
-            let (prov, rest) = model.split_at(idx);
-            if !prov.is_empty() && state.registry.contains(prov) {
-                return crate::model::ParsedModel {
-                    provider: Some(prov.to_string()),
-                    model: rest[1..].to_string(),
-                    extended_context: parsed.extended_context,
-                    is_alias: false,
-                };
-            }
-        }
-    }
-    parsed
+    state.parse_model(model)
 }
 
 async fn passthrough(
@@ -317,8 +304,8 @@ async fn passthrough(
         .get("x-omniroute-provider")
         .and_then(|v| v.to_str().ok())
     {
-        let parsed = crate::model::parse_model(p);
-        let provider = parsed.provider.unwrap_or_else(|| p.to_string());
+        let parsed = state.parse_model(p);
+        let provider = parsed.provider.unwrap_or_else(|| state.resolve_provider_token(p));
         // Provider-only passthrough: the whole provider is the target, so a
         // restricted key must name it on the allow list (`provider/…` counts).
         if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
@@ -773,8 +760,8 @@ pub async fn passthrough_search(
             };
             return execute_search(state, candidates, req).await;
         }
-        let parsed = crate::model::parse_model(p);
-        let provider = parsed.provider.unwrap_or_else(|| p.to_string());
+        let parsed = state.parse_model(p);
+        let provider = parsed.provider.unwrap_or_else(|| state.resolve_provider_token(p));
         if provider_is_search_capable(&state, &provider) {
             if let Ok(body) = parse_body(&bytes.0) {
                 if let Some(req) = crate::search::SearchRequest::parse(&body) {
@@ -1000,7 +987,7 @@ async fn passthrough_raw(
         if !multipart_has_field(&bytes, "file") {
             return crate::errors::ApiError::new(400, "file is required").into();
         }
-        let native = crate::model::parse_model(model).model;
+        let native = state.parse_model(model).model;
         match rewrite_multipart_field(&bytes, "model", &native) {
             Some(rewritten) => Bytes::from(rewritten),
             // Framing we do not understand: relay unchanged rather than corrupt.

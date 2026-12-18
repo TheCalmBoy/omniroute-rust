@@ -123,8 +123,16 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             let model_format = state.format_for_model(id, &m);
             let free_lane = crate::opencode_free::is_free_lane_provider(id)
                 && crate::opencode_free::decide(&m, id).allowed;
+            let prefix = state.provider_prefixes.prefix_for(id);
+            let gateway_id = if m == prefix || m.starts_with(&format!("{prefix}/")) {
+                m.clone()
+            } else {
+                format!("{prefix}/{m}")
+            };
             data.push(json!({
                 "id": full,
+                "gatewayId": gateway_id,
+                "prefix": prefix,
                 "name": m,
                 "provider": id,
                 "api": model_format.as_str(),

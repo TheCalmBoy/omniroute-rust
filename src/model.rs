@@ -74,8 +74,21 @@ pub fn resolve_bare_model(model: &str) -> Option<(&'static str, String)> {
     Some((prov, target))
 }
 
-/// Parse a model string into (provider, model).
+/// Parse a model string into (provider, model) with the static alias table.
 pub fn parse_model(input: &str) -> ParsedModel {
+    parse_model_resolved(input, |token| {
+        resolve_provider_alias(token).map(str::to_string)
+    })
+}
+
+/// Parse a model string, resolving the `prefix/` token through `resolve`
+/// (the provider-prefix registry: custom prefixes, static aliases and
+/// catalogue defaults). A token the resolver does not know stays part of
+/// the bare model, protecting fireworks-style in-model slashes.
+pub fn parse_model_resolved(
+    input: &str,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> ParsedModel {
     let (base, extended) = strip_context_window_suffix(input);
     if base.is_empty() {
         return ParsedModel {
@@ -92,9 +105,9 @@ pub fn parse_model(input: &str) -> ParsedModel {
         let (prov_tok, rest) = base.split_at(idx);
         let rest = &rest[1..];
         if !prov_tok.is_empty() && !rest.is_empty() {
-            if let Some(canonical) = resolve_provider_alias(prov_tok) {
+            if let Some(canonical) = resolve(prov_tok) {
                 return ParsedModel {
-                    provider: Some(canonical.to_string()),
+                    provider: Some(canonical),
                     model: rest.to_string(),
                     extended_context: extended,
                     is_alias: false,

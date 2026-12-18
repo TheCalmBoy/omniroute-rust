@@ -1073,7 +1073,7 @@ fn candidates_for_combo(
     features: Option<&RequestFeatures>,
 ) -> Option<Vec<Candidate>> {
     let requested_name = model_str.strip_prefix("combo/").unwrap_or(model_str);
-    let parsed_name = crate::model::parse_model(model_str).model;
+    let parsed_name = parsed.model.clone();
     // A combo matches when the request *names* it, or names a model the combo
     // declares — either in `models` or in a provider spec (`alpha/m` declares
     // `m` for this combo, which is how the config-only combos below work).
@@ -1106,7 +1106,7 @@ fn candidates_for_combo(
     let named_lane = named_provider.is_none()
         || providers.iter().any(|spec| {
             let p = spec.split('/').next().unwrap_or(spec);
-            Some(p) == named_provider
+            Some(state.resolve_provider_token(p).as_str()) == named_provider
                 || p.starts_with("openai-compatible-")
                 || p.starts_with("anthropic-compatible-")
         })
@@ -1376,6 +1376,11 @@ fn expand_groups(
             }
         }
 
+        // A combo step may name a provider by its model-id prefix
+        // (`cf/model`); the candidate carries the canonical provider.
+        // Combo/auto steps already expanded above, so this only ever
+        // rewrites a leaf provider token.
+        let provider = state.resolve_provider_token(&provider);
         out.push(StepGroup {
             weight,
             order_locked: false,
@@ -1548,26 +1553,11 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
     filtered
 }
 
-/// parse_model extended with the live registry: any `prefix/model` whose
-/// prefix is a registered provider id resolves as provider/model even when it
-/// is not in the static alias table (dynamic `openai-compatible-*` families).
+/// Parse against the live prefix registry (custom prefixes, catalogue
+/// defaults, static aliases, dynamic registry ids) — see
+/// [`AppState::parse_model`].
 fn parse_with_registry(state: &AppState, model_str: &str) -> crate::model::ParsedModel {
-    let parsed = crate::model::parse_model(model_str);
-    if parsed.provider.is_none() {
-        if let Some(idx) = model_str.find('/') {
-            let (prov, rest) = model_str.split_at(idx);
-            let rest = &rest[1..];
-            if !prov.is_empty() && !rest.is_empty() && state.registry.contains(prov) {
-                return crate::model::ParsedModel {
-                    provider: Some(prov.to_string()),
-                    model: rest.to_string(),
-                    extended_context: parsed.extended_context,
-                    is_alias: false,
-                };
-            }
-        }
-    }
-    parsed
+    state.parse_model(model_str)
 }
 
 /// Is this `provider/model` a zero-cost model?

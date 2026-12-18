@@ -37,6 +37,11 @@ enum Command {
         /// bind address
         #[arg(long)]
         host: Option<String>,
+        /// do not open a browser/dashboard window (the gateway never
+        /// auto-opens one; accepted so supervisors such as the Tauri
+        /// shell can pass it unconditionally)
+        #[arg(long)]
+        no_open: bool,
     },
     /// Show gateway status (pid + health)
     Status {
@@ -87,7 +92,7 @@ async fn main() {
     }
 
     let result = match &cli.command {
-        Some(Command::Serve { port, host }) => omniroute_rust::cli::serve(*port, host.clone()).await,
+        Some(Command::Serve { port, host, .. }) => omniroute_rust::cli::serve(*port, host.clone()).await,
         Some(Command::Status { port }) => {
             let _ = omniroute_rust::cli::status(*port).await;
             Ok(())
@@ -129,4 +134,31 @@ fn init_tracing() {
         .with_target(true)
         .with_writer(std::io::stderr)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser as _;
+
+    #[test]
+    fn serve_accepts_no_open_for_supervisors() {
+        // The Tauri shell (#101) spawns `omniroute serve --port <p>
+        // --no-open`; without the flag clap exits and the shell
+        // restart-loops the gateway.
+        let cli = Cli::try_parse_from(["omniroute", "serve", "--port", "20128", "--no-open"])
+            .expect("serve --no-open must parse");
+        match cli.command {
+            Some(Command::Serve { port, no_open, .. }) => {
+                assert_eq!(port, Some(20128));
+                assert!(no_open);
+            }
+            _ => panic!("expected serve subcommand"),
+        }
+        let cli = Cli::try_parse_from(["omniroute", "serve"]).expect("bare serve parses");
+        match cli.command {
+            Some(Command::Serve { no_open, .. }) => assert!(!no_open),
+            _ => panic!("expected serve subcommand"),
+        }
+    }
 }

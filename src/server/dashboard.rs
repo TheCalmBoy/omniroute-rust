@@ -967,6 +967,10 @@ pub async fn provider_catalog(
                         v["category"] = serde_json::json!("oauth");
                         v["auth"] = serde_json::json!("oauth");
                     }
+                    v["prefix"] = serde_json::json!(state.provider_prefixes.prefix_for(id));
+                    v["defaultPrefix"] =
+                        serde_json::json!(state.provider_prefixes.default_prefix(id));
+                    v["customPrefix"] = serde_json::json!(state.provider_prefixes.is_custom(id));
                     v["connected"] = serde_json::json!(connected > 0);
                     v["hasKey"] = serde_json::json!(has_key);
                     v["cooldownMs"] = serde_json::json!(cooldown_ms);
