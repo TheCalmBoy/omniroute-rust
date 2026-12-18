@@ -2922,7 +2922,9 @@ fn analytics_entries_merge_durable_and_ring_without_double_counting() {
 
     // One entry in both sources (flushed), one only on disk (10 days old,
     // past ring/restart), one only in the ring (not yet flushed).
-    let both = analytics_test_entry(now - day, Some("ollama"), Some("ollama/m"), 200, 10, 5);
+    // Just over a day old: inside 7d, outside the rolling 24h window
+    // (an entry exactly 24h old is on the inclusive boundary).
+    let both = analytics_test_entry(now - day - 60_000, Some("ollama"), Some("ollama/m"), 200, 10, 5);
     let disk_only = analytics_test_entry(now - 10 * day, Some("ollama"), Some("ollama/m"), 200, 20, 5);
     let ring_only = analytics_test_entry(now - 60_000, Some("ollama"), Some("ollama/m"), 200, 30, 5);
 
