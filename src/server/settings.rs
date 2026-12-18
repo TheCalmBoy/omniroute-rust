@@ -277,12 +277,11 @@ pub fn validate(settings: &Settings) -> Vec<String> {
     }
 
     let p = &settings.proxy_defaults;
-    let strategies = crate::router::combo::STRATEGIES;
-    if !strategies.contains(&p.default_strategy.as_str()) {
+    if !crate::router::combo::is_known_strategy(&p.default_strategy) {
         errors.push(format!(
             "proxy_defaults.default_strategy: unknown strategy \"{}\" (expected one of {})",
             p.default_strategy,
-            strategies.join("|")
+            crate::router::combo::accepted_strategy_names()
         ));
     }
     if p.sticky_session_window_seconds > 86_400 {

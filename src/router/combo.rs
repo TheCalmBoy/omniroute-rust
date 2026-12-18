@@ -66,8 +66,8 @@ impl AttemptBudget {
 }
 
 /// Supported strategy ids (for /v1 + validation). `failover` is an accepted
-/// alias of `priority`.
-pub const STRATEGIES: [&str; 11] = [
+/// alias of `priority`; see [`STRATEGY_ALIASES`] for the TS-parity names.
+pub const STRATEGIES: [&str; 12] = [
     "priority",
     "round-robin",
     "fill-first",
@@ -76,9 +76,34 @@ pub const STRATEGIES: [&str; 11] = [
     "least-used",
     "p2c",
     "cost-optimized",
+    "context-optimized",
     "lkgp",
     "auto",
     "smart",
+];
+
+/// Accepted alias -> canonical strategy. The TS gateway names
+/// `cache-optimized` (prompt-cache affinity), `quota-weighted` (weight by
+/// remaining quota) and `reset-aware`/`reset-window` (order by quota reset)
+/// describe scoring inputs the fork's `smart` selection already combines at
+/// account level (cache affinity + quota headroom + load + latency), so they
+/// alias to `smart` rather than silently degrading to `priority` as unknown
+/// names used to. This is an approximation, not the TS engine: candidate
+/// ordering does not see per-account reset times (see catchup/TS-PARITY.md).
+/// `context-optimized` is a real canonical strategy here (largest context
+/// window first), with the TS `context` spelling as its alias.
+pub const STRATEGY_ALIASES: [(&str, &str); 11] = [
+    ("failover", "priority"),
+    ("roundrobin", "round-robin"),
+    ("rr", "round-robin"),
+    ("usage", "least-used"),
+    ("cost", "cost-optimized"),
+    ("context", "context-optimized"),
+    ("last-known-good", "lkgp"),
+    ("cache-optimized", "smart"),
+    ("quota-weighted", "smart"),
+    ("reset-aware", "smart"),
+    ("reset-window", "smart"),
 ];
 
 /// Built-in auto-router model ids exposed by the original dashboard/catalog.
@@ -116,22 +141,47 @@ pub const AUTO_FREE_COMBO_NAMES: [&str; 2] = ["auto/best-free", "auto/free"];
 /// [`MAX_GLOBAL_ATTEMPTS`] anyway).
 pub const AUTO_FREE_MAX_CANDIDATES: usize = 12;
 
-/// Alias table parity: `failover`→priority, `usage`→least-used, `rr`→round-robin…
-pub fn normalize_strategy(s: &str) -> &'static str {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "failover" | "priority" => "priority",
-        "weighted" => "weighted",
-        "round-robin" | "roundrobin" | "rr" => "round-robin",
-        "fill-first" => "fill-first",
-        "p2c" => "p2c",
-        "random" => "random",
-        "least-used" | "usage" => "least-used",
-        "cost-optimized" | "cost" => "cost-optimized",
-        "lkgp" | "last-known-good" => "lkgp",
-        "auto" => "auto",
-        "smart" => "smart",
-        _ => "priority", // unknown → priority
+/// Canonical strategy for a known id or alias, `None` for anything else.
+/// Write paths (combo upsert, settings) reject `None` with a 400 so a typo
+/// cannot silently become `priority`; stored config from before this check
+/// (or hand-edited) still boots via [`normalize_strategy`]'s fallback.
+pub fn try_normalize_strategy(s: &str) -> Option<&'static str> {
+    let key = s.trim().to_ascii_lowercase();
+    if let Some(canonical) = STRATEGIES.iter().find(|id| **id == key) {
+        return Some(canonical);
     }
+    // TS spellings of the reset-window family.
+    let key = match key.as_str() {
+        "weekly-reset" | "reset-window-order" => "reset-window".to_string(),
+        _ => key,
+    };
+    STRATEGY_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == key)
+        .map(|(_, canonical)| *canonical)
+}
+
+/// Is this a strategy id/alias the gateway will honour as written?
+pub fn is_known_strategy(s: &str) -> bool {
+    try_normalize_strategy(s).is_some()
+}
+
+/// Every accepted spelling, for validation error messages.
+pub fn accepted_strategy_names() -> String {
+    let mut names: Vec<&str> = STRATEGIES.to_vec();
+    names.extend(STRATEGY_ALIASES.iter().map(|(alias, _)| *alias));
+    names.join("|")
+}
+
+/// Alias table parity: `failover`→priority, `usage`→least-used, `rr`→round-robin…
+///
+/// Unknown names fall back to `priority` here on purpose: this is the
+/// *stored-config* path (combos.json / omniroute.toml written before
+/// write-time validation, or by hand), and a bad stored name must warn at
+/// load and keep the gateway booting, never fail startup. New writes are
+/// rejected earlier via [`try_normalize_strategy`].
+pub fn normalize_strategy(s: &str) -> &'static str {
+    try_normalize_strategy(s).unwrap_or("priority")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -314,6 +364,15 @@ fn group_last_success(state: &AppState, group: &StepGroup) -> u128 {
         .unwrap_or(u128::MAX)
 }
 
+fn group_context_window(state: &AppState, group: &StepGroup) -> i64 {
+    group
+        .candidates
+        .iter()
+        .map(|c| state.capabilities_for_model(&c.provider, &c.model).context_window)
+        .max()
+        .unwrap_or(0)
+}
+
 fn group_cost(group: &StepGroup) -> u64 {
     group
         .candidates
@@ -428,6 +487,19 @@ fn order_groups(state: &AppState, strategy: &str, mut groups: Vec<StepGroup>) ->
         }
         "cost-optimized" => {
             sub.sort_by_key(group_cost);
+        }
+        "context-optimized" => {
+            // Largest context window first (the candidate most likely to hold
+            // a long conversation without a fit failure), lightest as the
+            // tiebreak. Capability overrides feed this via
+            // `capabilities_for_model`, so an operator-corrected window
+            // changes the order too.
+            sub.sort_by_key(|g| {
+                (
+                    std::cmp::Reverse(group_context_window(state, g)),
+                    group_load(state, g),
+                )
+            });
         }
         "smart" => {
             // Candidate-level half of smart selection: prefer idle, cheap,
@@ -1413,8 +1485,55 @@ mod tests {
         assert_eq!(normalize_strategy("failover"), "priority");
         assert_eq!(normalize_strategy("usage"), "least-used");
         assert_eq!(normalize_strategy("rr"), "round-robin");
-        assert_eq!(normalize_strategy("bogus"), "priority");
         assert_eq!(normalize_strategy("lkgp"), "lkgp");
+        // TS-parity names: cache/quota/reset scoring is `smart` here,
+        // context is its own canonical strategy.
+        assert_eq!(normalize_strategy("cache-optimized"), "smart");
+        assert_eq!(normalize_strategy("quota-weighted"), "smart");
+        assert_eq!(normalize_strategy("reset-aware"), "smart");
+        assert_eq!(normalize_strategy("reset-window"), "smart");
+        assert_eq!(normalize_strategy("weekly-reset"), "smart");
+        assert_eq!(normalize_strategy("context-optimized"), "context-optimized");
+        assert_eq!(normalize_strategy("context"), "context-optimized");
+        assert_eq!(normalize_strategy(" Cache-Optimized "), "smart");
+    }
+
+    #[test]
+    fn unknown_strategy_is_rejected_on_write_but_falls_back_when_stored() {
+        // Write path: strict, so a typo is a 400 instead of silent priority.
+        assert_eq!(try_normalize_strategy("bogus"), None);
+        assert_eq!(try_normalize_strategy("fusion"), None);
+        assert!(!is_known_strategy("bogus"));
+        assert!(is_known_strategy("cache-optimized"));
+        // Stored-config path: never break boot, fall back to priority.
+        assert_eq!(normalize_strategy("bogus"), "priority");
+    }
+
+    #[test]
+    fn context_optimized_orders_by_largest_context_window() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let cand = |provider: &str, model: &str| Candidate {
+            provider: provider.into(),
+            model: model.into(),
+            combo: None,
+            position: 0,
+            weight: 1.0,
+            order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
+        };
+        for strategy in ["context-optimized", "context"] {
+            let ordered = order_candidates(
+                &state,
+                strategy,
+                vec![
+                    cand("deepseek", "deepseek-chat"),
+                    cand("gemini", "gemini-2.5-pro"),
+                ],
+            );
+            assert_eq!(ordered[0].provider, "gemini", "{strategy}");
+        }
     }
 
     #[test]
