@@ -65,6 +65,12 @@ pub struct ProviderConnection {
     /// base URL host, else not a search connection.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "searchProvider")]
     pub search_provider: Option<String>,
+    /// Upstream account id for providers whose quota/analytics API is
+    /// account-scoped (Cloudflare Workers AI). Not a secret; the token
+    /// stays in `api_key`. Falls back to parsing `/accounts/{id}/` out
+    /// of `base_url` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "accountId")]
+    pub account_id: Option<String>,
     /// Optional outbound proxy for this connection's upstream traffic
     /// (`http://`, `socks5://` or `socks5h://`; see
     /// `crate::upstream::egress::Egress`). This is the "one proxy per account"
@@ -1277,6 +1283,7 @@ mod header_guard_tests {
             force_responses_upstream: None,
             chat_path: None,
             search_provider: None,
+            account_id: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -1631,6 +1638,7 @@ mod base_url_validation_tests {
             force_responses_upstream: None,
             chat_path: None,
             search_provider: None,
+            account_id: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -1672,6 +1680,7 @@ mod secret_file_permission_tests {
             force_responses_upstream: None,
             chat_path: None,
             search_provider: None,
+            account_id: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -1714,6 +1723,7 @@ mod connection_serialization_tests {
             force_responses_upstream: None,
             chat_path: None,
             search_provider: None,
+            account_id: None,
             proxy_url,
             model_list: Vec::new(),
             synced_models: Vec::new(),

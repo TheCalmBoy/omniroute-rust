@@ -113,6 +113,9 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     if state.config.opencode_quota_auto_update {
         crate::opencode_quota::spawn_background(state.clone(), state.config.opencode_quota_ttl_seconds);
     }
+    // Upstream quota (Cloudflare neurons etc.): ask the provider itself
+    // how much is left, for the dashboard and selection headroom.
+    crate::upstream_quota::spawn_background(state.clone(), 900);
     // Provider connection models sync: keep `synced_models` fresh from upstream /models.
     if state.config.provider_sync_auto_update {
         crate::provider_sync::spawn_background(state.clone(), state.config.provider_sync_ttl_seconds);

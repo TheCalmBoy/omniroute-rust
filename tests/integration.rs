@@ -5131,6 +5131,7 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
         force_responses_upstream: None,
         chat_path: None,
         search_provider: None,
+        account_id: None,
         proxy_url: None,
         model_list: Vec::new(),
         synced_models: Vec::new(),

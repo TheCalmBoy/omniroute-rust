@@ -2680,6 +2680,17 @@ async fn admit_account(
                     soonest_block = Some(soonest_block.map_or(wait, |k: u64| k.min(wait)));
                     continue;
                 }
+                // Upstream-reported quota (e.g. Cloudflare neurons left
+                // today) can only lower headroom, never raise it past
+                // user limits / learned cooldowns, and a stale or
+                // errored reading is ignored entirely.
+                let headroom = match crate::upstream_quota::headroom_for_key(
+                    account.api_key.as_deref(),
+                    now as u128,
+                ) {
+                    Some(upstream) => headroom.min(upstream),
+                    None => headroom,
+                };
                 eligible.push(crate::router::selection::AccountSignals {
                     account_key: quota_key.clone(),
                     headroom,

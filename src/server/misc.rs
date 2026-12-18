@@ -87,6 +87,7 @@ pub async fn combos_test(
                     force_responses_upstream: None,
                     chat_path: None,
                     search_provider: None,
+                    account_id: None,
                     proxy_url: None,
                     model_list: vec![candidate.model.clone()],
                     synced_models: Vec::new(),

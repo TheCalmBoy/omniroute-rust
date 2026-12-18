@@ -54,6 +54,12 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/v1/quota/learned", get(learned_get))
         .route("/v1/quota/selection", get(selection_get))
         .route("/v1/quota/reset", post(reset_post))
+        .route("/v1/quota/upstream", get(upstream_get))
+        .route("/v1/quota/upstream/refresh", post(upstream_refresh))
+        .route(
+            "/v1/quota/upstream/{connection_id}",
+            get(upstream_connection_get),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -621,6 +627,107 @@ pub async fn selection_get(State(state): State<Arc<AppState>>, headers: HeaderMa
         );
     }
     (StatusCode::OK, Json(snapshot)).into_response()
+}
+
+/// One upstream reading as the dashboard consumes it: the reading plus
+/// per-model remaining-request estimates at the documented typical
+/// request shape, so the UI never re-derives neuron math.
+fn upstream_view(reading: &crate::upstream_quota::QuotaReading, now: u128) -> Value {
+    let mut value = serde_json::to_value(reading).unwrap_or_else(|_| json!({}));
+    if let Some(map) = value.as_object_mut() {
+        map.insert("fresh".into(), json!(reading.fresh(now)));
+        map.insert(
+            "estRequestShape".into(),
+            json!({
+                "inputTokens": crate::upstream_quota::EST_INPUT_TOKENS,
+                "outputTokens": crate::upstream_quota::EST_OUTPUT_TOKENS,
+            }),
+        );
+        if let Some(prices) = map.get_mut("modelPrices").and_then(Value::as_array_mut) {
+            for (row, price) in prices.iter_mut().zip(reading.model_prices.iter()) {
+                if let Some(row) = row.as_object_mut() {
+                    row.insert(
+                        "estRequestsRemaining".into(),
+                        match price.est_requests_remaining(reading.remaining_today) {
+                            Some(n) => json!(n),
+                            None => Value::Null,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    value
+}
+
+/// `GET /v1/quota/upstream` — provider-reported quota (Cloudflare
+/// neurons today) per covered connection, from cache. `?refresh=1`
+/// fetches first. Management-gated; no secrets in the payload.
+pub async fn upstream_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    if matches!(query.get("refresh").map(String::as_str), Some("1" | "true")) {
+        crate::upstream_quota::refresh_all(&state).await;
+    }
+    let now = crate::usage_probe::now_ms();
+    let readings: Vec<Value> = crate::upstream_quota::snapshot_all()
+        .iter()
+        .map(|r| upstream_view(r, now))
+        .collect();
+    let fetchers: Vec<Value> = crate::upstream_quota::fetchers()
+        .iter()
+        .map(|f| json!({"id": f.id, "unit": f.unit, "requiredPermissions": f.required_permissions}))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({"generatedMs": now, "fetchers": fetchers, "readings": readings})),
+    )
+        .into_response()
+}
+
+/// `POST /v1/quota/upstream/refresh` — fetch now, return the same
+/// payload as the GET.
+pub async fn upstream_refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    crate::upstream_quota::refresh_all(&state).await;
+    upstream_get(
+        State(state),
+        headers,
+        axum::extract::Query(std::collections::HashMap::new()),
+    )
+    .await
+}
+
+/// `GET /v1/quota/upstream/{connection_id}` — one connection's reading
+/// for the provider-details page; 404 when the connection has no
+/// upstream fetcher or no reading yet.
+pub async fn upstream_connection_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(connection_id): axum::extract::Path<String>,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let now = crate::usage_probe::now_ms();
+    match crate::upstream_quota::snapshot_all()
+        .into_iter()
+        .find(|r| r.connection_id == connection_id)
+    {
+        Some(reading) => (StatusCode::OK, Json(upstream_view(&reading, now))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no upstream quota reading for this connection (unsupported provider, no credential, or not fetched yet)"})),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]
