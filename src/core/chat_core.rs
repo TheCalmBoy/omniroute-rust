@@ -58,6 +58,8 @@ pub struct ChatRequest {
     pub reasoning_effort: Option<String>,
     /// API-key display name that admitted the request (downstream requester).
     pub requester: Option<String>,
+    /// Dashboard API-key id, resolved in `handle_chat` from `api_key`.
+    pub api_key_id: Option<String>,
     /// Raw bearer key that admitted the request, for per-key model scoping
     /// (`None` = master key, dashboard session or the keyless dev default).
     pub api_key: Option<String>,
@@ -678,6 +680,28 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         .reasoning_effort
         .take()
         .or_else(|| reasoning_effort_from_body(&req.body));
+    // Resolve the admitting key once: spend limits are enforced here and
+    // the id rides the request for spend attribution / noLog at log time.
+    if let Some(entry) = req
+        .api_key
+        .as_deref()
+        .and_then(|key| state.api_keys.by_key(key))
+        .filter(|entry| entry.is_active_at(crate::server::security::now_ms()))
+    {
+        if let Some(window) =
+            entry.spend_limit_exceeded(crate::server::security::now_ms())
+        {
+            return crate::errors::ApiError::new(
+                429,
+                format!(
+                    "API key '{}' has reached its {window} spend limit;                      ask an administrator to raise it on the API keys page",
+                    entry.name
+                ),
+            )
+            .into();
+        }
+        req.api_key_id = Some(entry.id);
+    }
     // Per-key model scoping, enforced here — the single funnel every
     // chat-shaped entry (`/v1/chat/completions`, `/v1/completions`,
     // `/v1/responses`, `/v1/messages`) passes through. A restricted key may
@@ -789,6 +813,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         client_ip: req.client_ip,
         reasoning_effort: req.reasoning_effort,
         requester: req.requester,
+        api_key_id: req.api_key_id,
         compression_header: req.compression_header,
         compression_pipeline_ran: compression.pipeline_ran,
         session_id: req.session_id,
@@ -937,6 +962,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 provider: None,
                 account: None,
                 requester: req.requester.clone(),
+                api_key_id: req.api_key_id.clone(),
                 endpoint: req.endpoint.clone(),
                 reasoning_effort: req.reasoning_effort.clone(),
                 client_ip: req.client_ip.clone(),
@@ -1555,6 +1581,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             provider: Some(cand.provider.clone()),
                             account: account_label.clone(),
                             requester: req.requester.clone(),
+                            api_key_id: req.api_key_id.clone(),
                             endpoint: req.endpoint.clone(),
                             reasoning_effort: req.reasoning_effort.clone(),
                             client_ip: req.client_ip.clone(),
@@ -1838,6 +1865,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         provider: None,
         account: None,
         requester: req.requester.clone(),
+        api_key_id: req.api_key_id.clone(),
         endpoint: req.endpoint.clone(),
         reasoning_effort: req.reasoning_effort.clone(),
         client_ip: req.client_ip.clone(),
@@ -5095,6 +5123,7 @@ async fn try_candidate(
                     req.reasoning_effort.clone(),
                     req.client_ip.clone(),
                     req.requester.clone(),
+                    req.api_key_id.clone(),
                     ctx.quota_permit.clone(),
                     ctx.selection_reason.clone(),
                 ),
@@ -5940,6 +5969,7 @@ fn stream_response_pump(
     reasoning_effort: Option<String>,
     client_ip: Option<String>,
     requester: Option<String>,
+    api_key_id: Option<String>,
     // Quota permit for this stream: moved into the pump task, which settles
     // it with the final usage on every exit path (completion, upstream
     // error, client disconnect, empty stream). Holding it here is what keeps
@@ -6194,7 +6224,8 @@ fn stream_response_pump(
                 routed_model: Some(format!("{provider}/{model}")),
                 provider: Some(provider),
                 account: account_label,
-                requester,
+                requester: requester.clone(),
+                api_key_id: api_key_id.clone(),
                 endpoint,
                 reasoning_effort,
                 client_ip,
@@ -6250,7 +6281,8 @@ fn stream_response_pump(
                 routed_model: Some(format!("{provider}/{model}")),
                 provider: Some(provider),
                 account: account_label,
-                requester,
+                requester: requester.clone(),
+                api_key_id: api_key_id.clone(),
                 endpoint,
                 reasoning_effort,
                 client_ip,
@@ -6310,7 +6342,8 @@ fn stream_response_pump(
                 routed_model: Some(format!("{provider}/{model}")),
                 provider: Some(provider),
                 account: account_label,
-                requester,
+                requester: requester.clone(),
+                api_key_id: api_key_id.clone(),
                 endpoint,
                 reasoning_effort,
                 client_ip,
@@ -6393,7 +6426,8 @@ fn stream_response_pump(
             routed_model: Some(format!("{provider}/{model}")),
             provider: Some(provider),
             account: account_label,
-            requester,
+            requester: requester.clone(),
+            api_key_id: api_key_id.clone(),
             endpoint,
             reasoning_effort,
             client_ip,
@@ -9591,6 +9625,7 @@ mod quota_dispatch_tests {
             client_ip: None,
             reasoning_effort: None,
             requester: None,
+            api_key_id: None,
             api_key: None,
             compression_header: None,
             compression_pipeline_ran: false,

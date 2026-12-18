@@ -191,6 +191,11 @@ fn key_json(k: &crate::server::security::ApiKeyEntry, key_display: &str) -> Valu
         "enabled": k.enabled, "created_at_ms": k.created_at_ms,
         "last_used_at_ms": k.last_used_at_ms, "total_requests": k.total_requests,
         "type": k.key_type, "expiresAtMs": k.expires_at_ms, "cost_usd": k.cost_usd,
+        "dailySpentUsd": k.daily_spent_usd, "weeklySpentUsd": k.weekly_spent_usd,
+        "unpricedRequests": k.unpriced_requests,
+        // Stored for parity but not implemented: enabling either is a 400,
+        // never a silent no-op toggle.
+        "chaosModeSupported": false, "allowUsageCommandSupported": false,
         "status": crate::server::security::ApiKeyStore::status_of(k, crate::server::security::now_ms()),
     })
 }
@@ -353,6 +358,26 @@ pub async fn api_keys_create(
         Ok(v) => v,
         Err(e) => return e.into(),
     };
+    for field in ["dailyUsageLimitUsd", "weeklyUsageLimitUsd"] {
+        if let Some(v) = body.get(field) {
+            if !v.is_null() && v.as_f64().is_none_or(|n| !n.is_finite() || n < 0.0) {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("{field} must be a non-negative USD amount or null"),
+                )
+                .into();
+            }
+        }
+    }
+    for field in ["chaosModeEnabled", "allowUsageCommand"] {
+        if body.get(field).and_then(|x| x.as_bool()) == Some(true) {
+            return crate::errors::ApiError::new(
+                400,
+                format!("{field} is not implemented in this gateway; refusing to store a toggle that does nothing"),
+            )
+            .into();
+        }
+    }
     state.audit(
         "api_key.create",
         format!(
@@ -406,6 +431,26 @@ pub async fn api_keys_update(
     // *before* any write, so a rejected PATCH leaves no half-applied change
     // (an `enabled:false` surviving a failed scoping update would lock the key
     // out while the caller saw only a 400).
+    for field in ["dailyUsageLimitUsd", "weeklyUsageLimitUsd"] {
+        if let Some(v) = body.get(field) {
+            if !v.is_null() && v.as_f64().is_none_or(|n| !n.is_finite() || n < 0.0) {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("{field} must be a non-negative USD amount or null"),
+                )
+                .into();
+            }
+        }
+    }
+    for field in ["chaosModeEnabled", "allowUsageCommand"] {
+        if body.get(field).and_then(|x| x.as_bool()) == Some(true) {
+            return crate::errors::ApiError::new(
+                400,
+                format!("{field} is not implemented in this gateway; refusing to store a toggle that does nothing"),
+            )
+            .into();
+        }
+    }
     let has_scoping = body.get("model_access_mode").is_some()
         || body.get("allowed_models").is_some()
         || body.get("allowed_combos").is_some();
@@ -3180,6 +3225,7 @@ mod tests {
             provider: Some("openai".into()),
             account: Some(account.into()),
             requester: None,
+            api_key_id: None,
             endpoint: "/v1/chat/completions".into(),
             reasoning_effort: None,
             client_ip: None,

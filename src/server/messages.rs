@@ -45,6 +45,7 @@ pub async fn messages(
         client_ip: crate::core::chat_core::client_ip_from_headers(&headers, remote),
         reasoning_effort: None,
         requester: crate::server::auth::inference_requester(&state, &headers),
+        api_key_id: None,
         compression_header,
         compression_pipeline_ran: false,
         session_id: crate::core::chat_core::session_id_from_headers(&headers),

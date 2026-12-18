@@ -253,6 +253,40 @@ impl ModelCost {
     /// input price, so a cache premium never penalises a model). `None`
     /// when input or output pricing is unpublished: an unknown price must
     /// score neutral, never as zero.
+    /// USD cost of one response's usage at list pricing. `None` when a
+    /// leg that actually consumed tokens has no published price — an
+    /// unknown price must never read as free. Cache reads/writes fall
+    /// back to the fresh-input price when no cache price is published.
+    pub fn cost_usd(
+        &self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+    ) -> Option<f64> {
+        let per_token = |price: Option<f64>, tokens: u64| -> Option<f64> {
+            if tokens == 0 {
+                return Some(0.0);
+            }
+            price
+                .filter(|p| p.is_finite() && *p >= 0.0)
+                .map(|p| p * tokens as f64 / 1_000_000.0)
+        };
+        let fresh_input = prompt_tokens.saturating_sub(cache_read_tokens);
+        Some(
+            per_token(self.input_per_1m, fresh_input)?
+                + per_token(
+                    self.cache_read_per_1m.or(self.input_per_1m),
+                    cache_read_tokens,
+                )?
+                + per_token(
+                    self.cache_write_per_1m.or(self.input_per_1m),
+                    cache_write_tokens,
+                )?
+                + per_token(self.output_per_1m, completion_tokens)?,
+        )
+    }
+
     pub fn blended_per_1m(&self) -> Option<f64> {
         let input = self.input_per_1m?;
         let output = self.output_per_1m?;
@@ -1080,5 +1114,19 @@ mod tests {
         // Older than the ttl is stale.
         assert!(is_stale(now.saturating_sub(25 * 3_600_000), 24));
         assert!(is_stale(0, 24));
+    }
+
+    #[test]
+    fn cost_usd_prices_each_leg_and_refuses_unknowns() {
+        let cost = ModelCost::priced(2.0, 8.0, Some(0.5));
+        // 900k fresh + 100k cache-read + 100k output
+        let usd = cost.cost_usd(1_000_000, 100_000, 100_000, 0).unwrap();
+        assert!((usd - (1.8 + 0.05 + 0.8)).abs() < 1e-9, "{usd}");
+        assert_eq!(ModelCost::FREE.cost_usd(100, 100, 0, 0), Some(0.0));
+        assert_eq!(
+            ModelCost::default().cost_usd(100, 0, 0, 0),
+            None,
+            "unknown price must not read as free"
+        );
     }
 }

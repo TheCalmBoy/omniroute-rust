@@ -128,6 +128,11 @@ pub struct RequestLogEntry {
     /// upstream provider account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
+    /// Dashboard API-key id that admitted the request, for spend
+    /// attribution and `noLog`. Internal: never serialized to the log API
+    /// or history (the display name above is the public identity).
+    #[serde(skip)]
+    pub api_key_id: Option<String>,
     #[serde(default)]
     pub endpoint: String,
     #[serde(default)]
@@ -942,8 +947,38 @@ impl AppState {
             })
     }
 
-    /// Append a request-log entry (ring buffer cap 500).
+    /// Append a request-log entry (ring capacity from log_retention).
+    /// Also the spend-accounting funnel: every completed chat response is
+    /// logged exactly once, so pricing its usage here attributes cost to
+    /// the admitting API key. A `noLog` key's entry is dropped after
+    /// accounting — no ring row, no history line, no per-request metadata.
     pub fn log_request(&self, entry: RequestLogEntry) {
+        let mut no_log = false;
+        if let Some(key_id) = entry.api_key_id.as_deref() {
+            if let Some(key) = self.api_keys.by_id(key_id) {
+                no_log = key.no_log;
+                if entry.status < 400
+                    && (entry.prompt_tokens > 0 || entry.completion_tokens > 0)
+                {
+                    let routed = entry.routed_model.as_deref().unwrap_or(&entry.model);
+                    let model = routed.rsplit('/').next().unwrap_or(routed);
+                    let cost = entry
+                        .provider
+                        .as_deref()
+                        .and_then(|provider| crate::model_catalog::lookup(provider, model))
+                        .and_then(|catalog| catalog.cost)
+                        .and_then(|cost| {
+                            cost.cost_usd(
+                                entry.prompt_tokens,
+                                entry.completion_tokens,
+                                entry.cache_read_tokens,
+                                entry.cache_write_tokens,
+                            )
+                        });
+                    self.api_keys.record_spend(key_id, cost);
+                }
+            }
+        }
         // Anchor + delta quota accounting: a served response on an
         // anchored credential (Cloudflare neurons today) adds its
         // burn to the local delta covering analytics lag. Gated on
@@ -995,8 +1030,11 @@ impl AppState {
             }
         }
         self.maybe_save_aggregates(false);
-        // Durable copy first: the ring may evict this entry within 500 requests,
-        // and this call is a non-blocking channel push (see `crate::history`).
+        if no_log {
+            return;
+        }
+        // Durable copy first: the ring may evict this entry, and this call
+        // is a non-blocking channel push (see `crate::history`).
         self.history.record(&entry);
         let capacity = self.request_log_capacity();
         if let Ok(mut q) = self.request_log.lock() {
@@ -1900,6 +1938,7 @@ mod tests {
                 provider: Some("p".into()),
                 account: None,
                 requester: None,
+                api_key_id: None,
                 endpoint: "/v1/chat/completions".into(),
                 reasoning_effort: None,
                 client_ip: None,
@@ -1947,6 +1986,7 @@ mod tests {
             provider: Some("p".into()),
             account: None,
             requester: None,
+            api_key_id: None,
             endpoint: "/v1/chat/completions".into(),
             reasoning_effort: None,
             client_ip: None,
@@ -2382,6 +2422,7 @@ mod tests {
             provider: Some("opencode-go".into()),
             account: Some("backup".into()),
             requester: Some("laptop-key".into()),
+            api_key_id: None,
             endpoint: "/v1/chat/completions".into(),
             reasoning_effort: None,
             client_ip: None,
@@ -2424,6 +2465,7 @@ mod tests {
             provider: Some("openrouter".into()),
             account: None,
             requester: None,
+            api_key_id: None,
             endpoint: String::new(),
             reasoning_effort: None,
             client_ip: None,
@@ -2713,5 +2755,46 @@ mod tests {
             matches!(exit, crate::upstream::executor::Exit::Pinned { .. }),
             "settings egress fallback must pin the exit"
         );
+    }
+
+    /// A noLog key leaves no per-request metadata: no ring row (and the
+    /// history record is skipped on the same branch).
+    #[test]
+    fn no_log_key_leaves_no_log_row() {
+        let (_dir, state) = two_accounts();
+        let key = state.api_keys.create(
+            "quiet", "default", Some("all"), vec![], vec![],
+            true, false, false, None, None, false, None,
+        );
+        let entry = |api_key_id: Option<String>| RequestLogEntry {
+            ts_ms: 1,
+            model: "m".into(),
+            combo: None,
+            combo_known: true,
+            routed_model: None,
+            provider: Some("openrouter".into()),
+            account: None,
+            requester: Some("quiet".into()),
+            api_key_id,
+            endpoint: String::new(),
+            reasoning_effort: None,
+            client_ip: None,
+            status: 200,
+            latency_ms: 1,
+            tokens_saved: 0,
+            compressed: false,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            neurons: 0.0,
+            stream: false,
+            selection_reason: None,
+        };
+        state.log_request(entry(Some(key.id.clone())));
+        assert!(state.request_log_snapshot(10).is_empty());
+        state.log_request(entry(None));
+        assert_eq!(state.request_log_snapshot(10).len(), 1);
     }
 }
