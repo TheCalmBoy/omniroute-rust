@@ -891,7 +891,7 @@
       const download = () => {
         const csv = 'time,action,detail,ok\n' + rows.map((a) =>
           [new Date(N(a.ts_ms)).toISOString(), a.action, a.detail, a.ok]
-            .map((v) => '"' + String(v ?? '').replace(/"/g, '""') + '"').join(',')).join('\n');
+            .map((v) => { const t = String(v ?? ''); return '"' + (/^[=+\-@\t\r]/.test(t) ? "'" + t : t).replace(/"/g, '""') + '"'; }).join(',')).join('\n');
         const a = document.createElement('a');
         a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
         a.download = 'omniroute-audit.csv'; a.click(); URL.revokeObjectURL(a.href);
@@ -1018,7 +1018,6 @@
       const formats = [
         ['Anthropic Messages', 'POST /v1/messages'],
         ['OpenAI Chat Completions', 'POST /v1/chat/completions'],
-        ['Gemini generateContent', 'POST /v1beta/models/{model}:generateContent'],
         ['OpenAI Responses', 'POST /v1/responses'],
       ];
       async function probe() {
