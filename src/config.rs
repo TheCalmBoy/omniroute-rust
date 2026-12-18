@@ -782,6 +782,19 @@ impl Config {
 
         let tuning = toml_file.providers;
         let combos = toml_file.combos;
+        // Same stored-config rule as combos.json: an unknown strategy in
+        // omniroute.toml warns and orders as `priority`; it never blocks boot.
+        for combo in &combos {
+            if let Some(strategy) = combo.strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !crate::router::combo::is_known_strategy(strategy) {
+                    tracing::warn!(
+                        combo = %combo.name,
+                        strategy,
+                        "config combo has an unknown strategy; ordering falls back to priority until it is fixed"
+                    );
+                }
+            }
+        }
         let compression = crate::compression::CompressionConfig::from_toml_and_env(
             toml_file.compression.as_ref(),
             &|k| env_get(k),
