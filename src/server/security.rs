@@ -1277,6 +1277,7 @@ mod auth_tests {
                 &created.id,
                 &serde_json::json!({"dailyUsageLimitUsd": null, "noLog": true}),
             )
+            .unwrap()
             .unwrap();
         assert!(patched.daily_usage_limit_usd.is_none());
         assert!(patched.no_log);
