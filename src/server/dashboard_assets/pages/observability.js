@@ -352,11 +352,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
    * via GET /v1/logs/export. Facets/search/sort are client-side over that
    * sample and labelled as such; pagination/facet counts need eris. */
 
-  const LOG_PAGE = (() => { try {
-    const p = JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null');
-    const n = Number(p && p.log_page_size);
-    return [25, 50, 100, 200].includes(n) ? n : 100;
-  } catch (e) { return 100; } })(); // rows per page (dashboard preference)
+  const UI_PREFS = (() => { try {
+    return JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null') || {};
+  } catch (e) { return {}; } })();
+  const LOG_PAGE = [25, 50, 100, 200].includes(Number(UI_PREFS.log_page_size))
+    ? Number(UI_PREFS.log_page_size) : 100; // rows per page (dashboard preference)
+  const SHOW_TOKEN_BREAKDOWN = UI_PREFS.show_token_breakdown !== false;
   const SRC_LABEL = { durable: 'durable JSONL', ring: 'in-memory ring' };
   const WINDOW_MS = { '15m': 9e5, '1h': 36e5, '24h': 864e5 };
   const providerOf = (r) => r.provider || '(unrouted)';
@@ -400,7 +401,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       { key: 'cache', label: 'Cache', sortable: true, align: 'right', cls: 'c-cache' },
       { key: 'saved', label: 'Saved', sortable: true, align: 'right', cls: 'c-saved' },
       { key: 'latency', label: 'Latency', sortable: true, align: 'right' },
-    ];
+    ].filter((c) => SHOW_TOKEN_BREAKDOWN || !['in', 'out', 'cache'].includes(c.key));
     const sortVal = (r, k) => ({
       ts: N(r.ts_ms), status: N(r.status), model: modelOf(r), provider: providerOf(r),
       combo: comboOf(r), requester: requesterOf(r), account: accountOf(r),

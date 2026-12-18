@@ -235,7 +235,7 @@ struct Counters {
 pub struct HistoryWriter {
     tx: Option<std::sync::mpsc::SyncSender<String>>,
     counters: Arc<Counters>,
-    retention_days: u64,
+    retention_days: Arc<AtomicU64>,
     dir: PathBuf,
     boot_ms: u128,
     seq: Arc<AtomicU64>,
@@ -248,7 +248,7 @@ impl HistoryWriter {
         Self {
             tx: None,
             counters: Arc::new(Counters::default()),
-            retention_days: DEFAULT_RETENTION_DAYS,
+            retention_days: Arc::new(AtomicU64::new(DEFAULT_RETENTION_DAYS)),
             dir: dir.to_path_buf(),
             boot_ms: now_ms(),
             seq: Arc::new(AtomicU64::new(0)),
@@ -286,9 +286,11 @@ impl HistoryWriter {
         let thread_counters = counters.clone();
         let thread_dir = history_dir.clone();
 
+        let retention = Arc::new(AtomicU64::new(retention_days));
+        let thread_retention = retention.clone();
         let spawned = std::thread::Builder::new()
             .name("omniroute-history".into())
-            .spawn(move || run_writer(rx, thread_dir, retention_days, thread_counters));
+            .spawn(move || run_writer(rx, thread_dir, thread_retention, thread_counters));
 
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "request history disabled: cannot spawn writer thread");
@@ -304,7 +306,7 @@ impl HistoryWriter {
         Self {
             tx: Some(tx),
             counters,
-            retention_days,
+            retention_days: retention,
             dir,
             boot_ms: now_ms(),
             seq: Arc::new(AtomicU64::new(0)),
@@ -342,7 +344,25 @@ impl HistoryWriter {
             written: self.counters.written.load(Ordering::Relaxed),
             dropped: self.counters.dropped.load(Ordering::Relaxed),
             pruned: self.counters.pruned.load(Ordering::Relaxed),
-            retention_days: self.retention_days,
+            retention_days: self.retention_days.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Adopt a new retention window (settings edit) and prune now, so a
+    /// shorter window takes effect immediately instead of at the next
+    /// day boundary. Returns files pruned.
+    pub fn set_retention_days(&self, days: u64) -> u64 {
+        let days = days.max(1);
+        self.retention_days.store(days, Ordering::Relaxed);
+        match prune(&self.dir(), days) {
+            Ok(n) => {
+                self.counters.pruned.fetch_add(n, Ordering::Relaxed);
+                n
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "history retention pass failed");
+                0
+            }
         }
     }
 
@@ -355,7 +375,7 @@ impl HistoryWriter {
 fn run_writer(
     rx: std::sync::mpsc::Receiver<String>,
     dir: PathBuf,
-    retention_days: u64,
+    retention_days: Arc<AtomicU64>,
     counters: Arc<Counters>,
 ) {
     let mut current: Option<(String, std::fs::File)> = None;
@@ -378,7 +398,7 @@ fn run_writer(
                     }
                     // Crossing a day boundary also runs retention, so a process
                     // that never restarts still expires old files.
-                    if let Ok(n) = prune(&dir, retention_days) {
+                    if let Ok(n) = prune(&dir, retention_days.load(Ordering::Relaxed)) {
                         counters.pruned.fetch_add(n, Ordering::Relaxed);
                     }
                     match open_day_file(&dir, &day) {
