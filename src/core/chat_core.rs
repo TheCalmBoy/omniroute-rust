@@ -723,9 +723,35 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         }
     }
     // gateway-wide custom system prompt (Endpoints page toggle): injected only
-    // when the caller did not supply a system message of its own.
+    // when the caller did not supply a system message of its own, in the
+    // inbound format's own shape (OpenAI message, Claude `system`, Gemini
+    // `systemInstruction`).
     if let Some(prompt) = state.custom_system_prompt() {
-        if req.inbound_format == Format::OpenAI {
+        match req.inbound_format {
+            Format::Claude => {
+                let has_system = match req.body.get("system") {
+                    Some(Value::String(s)) => !s.trim().is_empty(),
+                    Some(Value::Array(blocks)) => !blocks.is_empty(),
+                    _ => false,
+                };
+                if !has_system {
+                    req.body["system"] = json!(prompt);
+                }
+            }
+            Format::Gemini => {
+                if req.body.get("systemInstruction").is_none()
+                    && req.body.get("system_instruction").is_none()
+                {
+                    req.body["systemInstruction"] =
+                        json!({"parts": [{"text": prompt}]});
+                }
+            }
+            _ => {}
+        }
+        if matches!(
+            req.inbound_format,
+            Format::OpenAI | Format::OpenAIResponses | Format::Completions
+        ) {
             let empty = Vec::new();
             let messages = req
                 .body

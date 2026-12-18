@@ -1655,8 +1655,8 @@ PAGES.compression = {
       let lrcKeep = {};
       const snapshotLrc = () => {
         const host = $('c-lrc-values'); if (!host) return;
-        host.querySelectorAll('[data-lrc],[data-lrc-bool]').forEach((el) => {
-          lrcKeep[el.dataset.lrc || el.dataset.lrcBool] = el.type === 'checkbox' ? el.checked : el.value;
+        host.querySelectorAll('[data-lrc],[data-lrc-bool],[data-lrc-text]').forEach((el) => {
+          lrcKeep[el.dataset.lrc || el.dataset.lrcBool || el.dataset.lrcText] = el.type === 'checkbox' ? el.checked : el.value;
         });
       };
       const renderEngines = () => {
@@ -1838,7 +1838,24 @@ PAGES.compression = {
         const numF = (k, label, lo, hi, brief) => `<div class="cp-field"><label for="cp-${k}">${label}</label>
           <input type="number" id="cp-${k}" data-lrc="${k}" min="${lo}" max="${hi}" inputmode="numeric" value="${esc(String(val(k, '')))}">
           <span class="muted small">${brief}</span></div>`;
-        const boolF = (k, label, brief) => `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="${k}" ${val(k, false) ? 'checked' : ''}> <span>${label}</span></label>
+        // Preset defaults (lrc/mod.rs preset()): retire/dedupe on except
+        // conservative, trim-assistant on for aggressive/extreme. A null
+        // override must render the preset value — rendering unchecked and
+        // saving sent false, silently disabling the defaults.
+        const BOOL_PRESET = {
+          conservative: { lrc_retire_args: false, lrc_dedupe_results: false, lrc_trim_assistant_text: false },
+          balanced: { lrc_retire_args: true, lrc_dedupe_results: true, lrc_trim_assistant_text: false },
+          aggressive: { lrc_retire_args: true, lrc_dedupe_results: true, lrc_trim_assistant_text: true },
+          extreme: { lrc_retire_args: true, lrc_dedupe_results: true, lrc_trim_assistant_text: true },
+        };
+        const boolF = (k, label, brief) => {
+          const preset = (BOOL_PRESET[profile] || BOOL_PRESET.balanced)[k];
+          const current = val(k, preset === undefined ? false : preset);
+          return `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="${k}" ${current ? 'checked' : ''}> <span>${label}</span></label>
+          <span class="muted small">${brief}</span></div>`;
+        };
+        const textF = (k, label, brief, placeholder) => `<div class="cp-field"><label for="cp-${k}">${label}</label>
+          <input type="text" id="cp-${k}" data-lrc-text="${k}" value="${esc(String(val(k, '')))}" placeholder="${esc(placeholder || '')}">
           <span class="muted small">${brief}</span></div>`;
         host.innerHTML = [
           sel('lrc_schema', 'Tool descriptions', ['preset', 'off', 'spec', 'stub', 'prune'],
@@ -1865,6 +1882,8 @@ PAGES.compression = {
             'Shortens what the assistant said earlier. Saves more; can lose nuance.'),
           boolF('lrc_dump', 'Save removed content to disk',
             'Keeps a local copy of everything removed, so it can be inspected or restored. Uses disk space.'),
+          textF('lrc_dump_dir', 'Removed-content folder',
+            'Where removed content is saved. Empty uses the gateway data folder (lrc-dumps).', 'lrc-dumps'),
         ].join('');
       }
       renderLrcFields();
@@ -1947,6 +1966,7 @@ PAGES.compression = {
         if (el.value) body[k] = el.value;
       });
       document.querySelectorAll('[data-lrc-bool]').forEach((el) => { body[el.dataset.lrcBool] = el.checked; });
+      document.querySelectorAll('[data-lrc-text]').forEach((el) => { body[el.dataset.lrcText] = el.value.trim(); });
       try {
         await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         c.enabled = body.enabled;

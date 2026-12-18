@@ -593,7 +593,12 @@ impl AppState {
         let egress_throttles = EgressThrottles::new(60, 350);
         let circuits = CircuitStore::with_limits(config.rate_concurrent_requests);
         let rate = RateLimiter::with_limits(config.rate_rpm, config.rate_min_interval_ms);
-        let compression = config.compression.clone();
+        let mut compression = config.compression.clone();
+        // lrc_dump defaults on but had no directory, so it silently did
+        // nothing. Default the dump dir under the data dir.
+        if compression.lrc_dump && compression.lrc_dump_dir.is_none() {
+            compression.lrc_dump_dir = Some(config.data_dir.join("lrc-dumps"));
+        }
         let auth_store = crate::server::security::AuthStore::new(
             &config.data_dir,
             std::env::var("OMNIROUTE_ADMIN_PASSWORD").ok(),

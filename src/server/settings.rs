@@ -481,6 +481,14 @@ pub async fn patch_settings(
         Ok(p) => p,
         Err(e) => return bad_request(format!("invalid JSON body: {e}")),
     };
+    if let Some(c) = &patch.compression_defaults {
+        if c.ultra_compression_rate.is_some() || c.ultra_min_score.is_some() {
+            return bad_request(
+                "compression_defaults.ultra_* belong to the removed ultra engine and have no effect; omit them"
+                    .into(),
+            );
+        }
+    }
 
     // Validate the *result*, not just the patch: merge first onto a scratch
     // copy so a patch cannot produce an internally inconsistent document.
