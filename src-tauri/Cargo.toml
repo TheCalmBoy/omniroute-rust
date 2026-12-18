@@ -1,0 +1,24 @@
+[package]
+name = "omniroute-gui"
+version = "1.2.3"
+edition = "2021"
+description = "OmniRoute desktop shell (Tauri) — window, tray and gateway supervisor"
+license = "MIT"
+
+# Standalone crate: deliberately NOT a workspace member of the gateway, so
+# headless builds/CI never pull in webkit/gtk. Version must match the
+# gateway Cargo.toml (checked in CI).
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
