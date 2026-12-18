@@ -594,9 +594,9 @@ pub fn build_overlay(
     // Baseline-claimed models are left to the baseline (diff reports
     // them as removedFromSource instead).
     if let Some(previous) = previous_overlay {
-        let current: BTreeMap<&str, BTreeSet<&str>> = providers
+        let current: BTreeMap<String, BTreeSet<String>> = providers
             .iter()
-            .map(|p| (p.id.as_str(), p.models.iter().map(|m| m.id.as_str()).collect()))
+            .map(|p| (p.id.clone(), p.models.iter().map(|m| m.id.clone()).collect()))
             .collect();
         for prev_provider in &previous.providers {
             let base = baseline_by_id.get(prev_provider.id.as_str()).copied();
@@ -605,16 +605,16 @@ pub fn build_overlay(
                     // Carry prior retirements forward so they do not
                     // silently vanish on the next sync either.
                     if current
-                        .get(prev_provider.id.as_str())
-                        .is_none_or(|models| !models.contains(prev_model.id.as_str()))
+                        .get(&prev_provider.id)
+                        .is_none_or(|models| !models.contains(&prev_model.id))
                     {
                         push_model(&mut providers, prev_provider, prev_model.clone());
                     }
                     continue;
                 }
                 let still_listed = current
-                    .get(prev_provider.id.as_str())
-                    .is_some_and(|models| models.contains(prev_model.id.as_str()));
+                    .get(&prev_provider.id)
+                    .is_some_and(|models| models.contains(&prev_model.id));
                 let in_baseline = base.is_some_and(|b| b.models.iter().any(|m| m.id == prev_model.id));
                 if !still_listed && !in_baseline {
                     let mut retired = prev_model.clone();
