@@ -508,6 +508,13 @@ function pageFromPath() {
     else if (cleanPath === '/dashboard/logs') window.__logsTab = tabParam;
     else { const it0 = itemFromPath(location.pathname);
       if (it0) window.__hostTab = { ...(window.__hostTab || {}), [it0.p]: tabParam }; }
+  } else {
+    // Back to the bare path means the default tab — clear stale tab state
+    // or the page re-canonicalises the URL back to the tab we left.
+    if (cleanPath === '/dashboard/quota') window.__quotaTab = 'overview';
+    else if (cleanPath === '/dashboard/logs') window.__logsTab = 'requests';
+    else { const it0 = itemFromPath(location.pathname);
+      if (it0 && window.__hostTab) window.__hostTab = { ...window.__hostTab, [it0.p]: null }; }
   }
   const it = itemFromPath(location.pathname);
   if (it) return it.p;
@@ -530,6 +537,12 @@ function syncPath(id, itemId, { push = false } = {}) {
     : id === 'logs' && window.__logsTab && window.__logsTab !== 'requests' ? window.__logsTab
     : (window.__hostTab && window.__hostTab[id]) || null;
   if (tabQ) want += '?tab=' + encodeURIComponent(tabQ);
+  // A provider detail is a sub-route of Providers: re-rendering the page
+  // (language switch, refresh) must not rewrite its URL back to the list.
+  const searchQ = id === 'providers' ? new URLSearchParams(location.search).get('search') : null;
+  if (searchQ && !tabQ) want += '?search=' + encodeURIComponent(searchQ);
+  if (id === 'providers' && /^\/dashboard\/providers\/[^/]+\/?$/.test(location.pathname)
+      && !location.pathname.endsWith('/services')) want = location.pathname;
   const current = itemFromPath(location.pathname);
   if ((location.pathname + location.search) !== want && !(current && current.id === target && !tabQ && id !== 'combostudio')) {
     if (push) history.pushState(null, '', want);
@@ -601,7 +614,7 @@ function wrapHostTabs(id) {
   };
 }
 
-function setPage(id, { sync = true, itemId = null, push = false } = {}) {
+function setPage(id, { sync = true, itemId = null, push = true } = {}) {
   if (ANALYTICS_SECTION_BY_PAGE[id]) {
     window.__analyticsSection = ANALYTICS_SECTION_BY_PAGE[id];
     id = 'usage'; itemId = 'analytics';
@@ -677,11 +690,23 @@ function setPage(id, { sync = true, itemId = null, push = false } = {}) {
 function statusBadge(s) { return `<span class="${s < 400 ? 's-ok' : 's-err'}">${s}</span>`; }
 function fmtUptime(s) { return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm' : Math.floor(s / 3600) + 'h'; }
 function fmtKb(kb) { return kb >= 1048576 ? (kb / 1048576).toFixed(1) + ' GB' : Math.round(kb / 1024) + ' MB'; }
-function toast(msg, ok = true) {
+function toast(msg, ok = true, actionLabel, onAction) {
   const t = $('toast');
   t.textContent = typeof msg === 'string' ? msg : (msg.detail || (msg.ok ? 'saved ✓' : 'error'));
   t.style.background = ok ? 'var(--ok)' : 'var(--bad)';
-  t.style.opacity = 1; setTimeout(() => (t.style.opacity = 0), 2400);
+  t.style.pointerEvents = actionLabel ? 'auto' : 'none';
+  if (actionLabel && onAction) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = actionLabel;
+    b.style.cssText = 'margin-left:10px;font:inherit;font-weight:700;background:none;border:0;'
+      + 'text-decoration:underline;cursor:pointer;color:inherit;padding:2px 4px';
+    b.addEventListener('click', () => { t.style.opacity = 0; t.style.pointerEvents = 'none'; onAction(); });
+    t.appendChild(b);
+  }
+  t.style.opacity = 1;
+  clearTimeout(t.__hide);
+  t.__hide = setTimeout(() => { t.style.opacity = 0; t.style.pointerEvents = 'none'; },
+    actionLabel ? 8000 : 2400);
 }
 
 // ── pages ──
@@ -1323,8 +1348,13 @@ PAGES.compression = {
       <h2 style="margin:0">${esc(pw('contextSettings', 'Prompt compression'))}</h2>
       <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small cp-intro">Shrink prompts before they reach the provider. Presets are single-engine:
-      preset numbers are measured on eris's 9-scenario / 108k-token audit corpus (reduction · exact-fact fidelity), and stacking was measured worse fidelity-adjusted than LRC alone, so no preset passes up the LRC win for diversity. You can still stack engines yourself below — stages run in the order shown.</p>
+    <p class="muted small cp-intro">Shrink prompts before they reach the provider. <b>This affects all
+      traffic through the gateway</b> — every client, combo and provider — not one chat or one model.
+      Presets are broad strength levels, not use-case picks: each keeps the history engine (LRC), the
+      audited free win, and only turns it up or down. Numbers are measured on eris's 9-scenario /
+      108k-token audit corpus (reduction · exact-fact fidelity); stacking more engines was measured
+      worse fidelity-adjusted than LRC alone, so presets don't stack for diversity. The one add-on
+      below stacks tool-log trimming on top when your traffic is tool-heavy.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1337,6 +1367,9 @@ PAGES.compression = {
       <p class="muted small cp-note"><b>Click a preset, then Save.</b>
         Cache warning: rewriting cached history can cost more than it saves.</p>
       <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Compression preset"></div>
+      <label class="switch cp-switch" style="margin-top:10px"><input type="checkbox" id="cp-addon-rtk">
+        <span>Add tool-log trimming (RTK, 11.4% smaller · 98.2% fidelity on tool output) as an extra
+        stage after the preset — keeps the preset's history win, only cuts long tool results.</span></label>
       <div class="cp-custom-preset">
         <label for="cp-custom-name">Save current settings as a preset</label>
         <input type="text" id="cp-custom-name" maxlength="60" placeholder="My preset" autocomplete="off">
@@ -1427,18 +1460,14 @@ PAGES.compression = {
     const PRESETS = [
       ['off', 'Off', 'none', '0% smaller · 100% fidelity',
         'Exact prompts, debugging', 'No savings', { enabled: false, autoTokens: 0, engines: [] }],
-      ['conservative', 'Conservative', 'low', 'History · 10.6% smaller · 98.2% fidelity',
-        'Bucket-aware, fail-open gates', 'Modest savings', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
+      ['safe', 'Safe', 'low', 'History · 10.6% smaller · 98.2% fidelity',
+        'Gentlest history trim for all traffic', 'Modest savings', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
       ['balanced', 'Balanced', 'low', 'History · 32.0% smaller · 98.2% fidelity · recommended',
-        'Best general savings/fidelity — the default', 'Does nothing for plain prose history', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
-      ['coding', 'Coding', 'low', 'History · 31.0% smaller · 100% fidelity',
-        'Code and identifiers preserved', 'Slightly less reduction than Balanced', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
-      ['chat', 'Chat / prose', 'medium', 'Caveman lite · 1.3% smaller · 100% fidelity',
-        'Only engine that touches prose — LRC does nothing for plain chat history', 'Opt-in only: ~90ms for a tiny saving; never use on code', { enabled: true, autoTokens: 0, mode: 'standard', engines: ['standard'], caveman: 'lite' }],
-      ['tool-logs', 'Tool-logs only', 'low', 'RTK · 11.4% smaller · 98.2% fidelity',
-        'Fast, targeted — when LRC is more than you want', 'Only helps tool output; LRC saves far more on tool-heavy history', { enabled: true, autoTokens: 0, mode: 'rtk', engines: ['rtk'], rtkLines: 40 }],
-      ['max', 'Max savings', 'high', 'History · 37.7% smaller · 94.7% fidelity · lossy',
-        'Maximum measured LRC reduction', 'Destructive warning: lossy, can prune MCP tool namespaces so tools become uncallable — review outputs', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
+        'Best general savings/fidelity for all traffic — the default', 'Does nothing for plain prose history', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
+      ['strong', 'Strong', 'low', 'History · 31.0% smaller · 100% fidelity',
+        'Harder history trim, exact facts preserved in audit', 'Slightly less reduction than Balanced', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
+      ['max', 'Max', 'high', 'History · 37.7% smaller · 94.7% fidelity · lossy',
+        'Maximum measured reduction for all traffic', 'Destructive warning: lossy, can prune MCP tool namespaces so tools become uncallable — review outputs', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
     ];
     // Preset is chosen by clicking its card — no separate Default mode select. Held in closure state,
     // persisted as default_mode on Save.
@@ -1509,6 +1538,8 @@ PAGES.compression = {
         if (wrap) wrap.classList.toggle('is-on', !!on);
       });
       if (best && best.d.length === 0) basePreset = best.p[1];
+      const addonBox = $('cp-addon-rtk');
+      if (addonBox && engineSet) addonBox.checked = engineSet.has('rtk');
       out.textContent = !best ? '' : best.d.length === 0
         ? `Current form matches the ${best.p[1]} preset.`
         : basePreset
@@ -1560,6 +1591,29 @@ PAGES.compression = {
         notify(`Custom preset ${name} deleted`);
         render();
       }));
+      const addon = $('cp-addon-rtk');
+      if (addon) {
+        addon.checked = engineSet.has('rtk');
+        if (!addon.dataset.wired) { addon.dataset.wired = '1';
+          addon.addEventListener('change', () => {
+            if (addon.checked) {
+              if (!pipelineOrder.includes('rtk')) pipelineOrder.push('rtk');
+              engineSet.add('rtk'); expandedEngines.add('rtk');
+              $('c-enabled').checked = true;
+              if (!activeMode || activeMode === 'off') activeMode = pipelineOrder[0];
+              const lines = $('cp-rtk-lines'); if (lines && !lines.value) lines.value = 40;
+              notify('Tool-log trimming added as stage ' + pipelineOrder.length
+                + ' (' + pipelineOrder.join(' → ') + ') — Save to persist.');
+            } else {
+              engineSet.delete('rtk'); expandedEngines.delete('rtk');
+              pipelineOrder = pipelineOrder.filter((m) => m !== 'rtk');
+              activeMode = pipelineOrder[0] || 'off';
+              if (!engineSet.size) $('c-enabled').checked = false;
+              notify('Tool-log trimming removed — Save to persist.');
+            }
+            renderEngines(); refreshPresetState();
+          }); }
+      }
       const customSave = $('cp-custom-save');
       if (customSave && !customSave.dataset.wired) {
         customSave.dataset.wired = '1';
@@ -3549,6 +3603,11 @@ async function bootAuth() {
   // Back/forward re-resolves the page from the path. `/dashboard` itself is a
   // client route now, so refresh and deep links land exactly where intended.
   window.addEventListener('popstate', () => {
+    // Combo editor entries carry ?edit=; landing on one via Forward shows
+    // the list, so canonicalise the URL instead of claiming an editor.
+    if (new URLSearchParams(location.search).has('edit')) {
+      history.replaceState(history.state, '', location.pathname);
+    }
     const target = pageFromPath();
     if (target) setPage(target, { sync: false });
   });
