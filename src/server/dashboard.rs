@@ -387,7 +387,7 @@ impl Query {
                 if let Some((k, v)) = kv.split_once('=') {
                     m.insert(
                         k.to_string(),
-                        percent_decode(v),
+                        crate::percent_decode(v, true),
                     );
                 }
             }
@@ -405,34 +405,6 @@ impl Query {
     }
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'%');
-                i += 1;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
 
 /// Does this log entry belong to this combo?
 ///
@@ -1089,7 +1061,10 @@ pub async fn providers_test_batch(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
+    let body: serde_json::Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
     let mode = body.get("mode").and_then(|m| m.as_str()).unwrap_or("all");
     let provider_id = body.get("providerId").and_then(|p| p.as_str()).unwrap_or_default();
     let wanted_ids: std::collections::HashSet<String> = body
@@ -1749,7 +1724,10 @@ pub async fn combos_patch(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
+    let patch: serde_json::Value = match crate::parse_json_object_body(&bytes) {
+        Ok(patch) => patch,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
     if let Some(enabled) = patch.get("enabled").and_then(|e| e.as_bool()) {
         if !state.combos.set_enabled(&id, enabled) {
             return crate::errors::ApiError::new(404, "combo not found (config combos are read-only)").into();
@@ -1984,7 +1962,10 @@ pub async fn provider_quotas_upsert(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
+    let body: serde_json::Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
     let mut o = state
         .quota_overrides
         .list()
@@ -2461,7 +2442,10 @@ pub async fn custom_system_prompt_set(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
+    let body: serde_json::Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
     let value = body
         .get("prompt")
         .and_then(|p| p.as_str())

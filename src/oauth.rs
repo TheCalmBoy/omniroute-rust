@@ -395,35 +395,13 @@ fn parse_token_response(text: &str) -> Option<Value> {
     for pair in text.split('&') {
         let (key, value) = pair.split_once('=')?;
         object.insert(
-            percent_decode(key),
-            Value::String(percent_decode(value)),
+            crate::percent_decode(key, true),
+            Value::String(crate::percent_decode(value, true)),
         );
     }
     (!object.is_empty()).then(|| Value::Object(object))
 }
 
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => {
-                match u8::from_str_radix(&value[i + 1..i + 3], 16) {
-                    Ok(byte) => {
-                        out.push(byte);
-                        i += 2;
-                    }
-                    Err(_) => out.push(bytes[i]),
-                }
-            }
-            byte => out.push(byte),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
 /// Absolute expiry from `expires_at` (epoch s or ms) when present,
 /// else `now + expires_in` (number or numeric string, default 1h,

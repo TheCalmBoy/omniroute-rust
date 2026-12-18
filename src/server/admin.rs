@@ -274,7 +274,32 @@ pub async fn api_keys_create(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let body: Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    // Present-but-wrong-typed fields are 400s, never silent defaults: a
+    // numeric modelAccessMode used to create an unrestricted key, a string
+    // allowedModels a restricted key with an empty allow list.
+    for field in ["name", "role", "modelAccessMode", "model_access_mode"] {
+        if let Some(v) = body.get(field) {
+            if !v.is_string() {
+                return crate::errors::ApiError::new(400, format!("{field} must be a string"))
+                    .into();
+            }
+        }
+    }
+    for field in ["allowedModels", "allowed_models", "allowedCombos", "allowed_combos"] {
+        if let Some(v) = body.get(field) {
+            if !v.is_array() {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("{field} must be an array of strings"),
+                )
+                .into();
+            }
+        }
+    }
     let name = body
         .get("name")
         .and_then(|n| n.as_str())
@@ -283,6 +308,9 @@ pub async fn api_keys_create(
         .get("role")
         .and_then(|r| r.as_str())
         .unwrap_or("default");
+    if role != "admin" && role != "default" {
+        return crate::errors::ApiError::new(400, "role must be \"admin\" or \"default\"").into();
+    }
     // validate name (parity: MAX 200 chars)
     if name.chars().count() > 200 {
         return crate::errors::ApiError::new(400, "name too long (max 200)").into();
@@ -304,8 +332,7 @@ pub async fn api_keys_create(
     }
     // An admin role bypasses the allow list, so `role: "admin"` together with
     // `restricted` would store a scope that never takes effect.
-    if role == "admin" && body.get("modelAccessMode").and_then(|x| x.as_str()) == Some("restricted")
-    {
+    if role == "admin" && requested_mode == Some("restricted") {
         return crate::errors::ApiError::new(
             400,
             "an admin key cannot be model-restricted (admins bypass the allow list)",
@@ -349,6 +376,17 @@ pub async fn api_keys_create(
     };
     let allowed_models = clean_list(scoping_arr("allowedModels", "allowed_models"));
     let allowed_combos = clean_list(scoping_arr("allowedCombos", "allowed_combos"));
+    // An allow list next to mode "all" is inactive scope the operator
+    // believes is enforced. Reject it; restricted is the enforcing mode.
+    if requested_mode != Some("restricted")
+        && (!allowed_models.is_empty() || !allowed_combos.is_empty())
+    {
+        return crate::errors::ApiError::new(
+            400,
+            "allowedModels/allowedCombos require modelAccessMode \"restricted\"",
+        )
+        .into();
+    }
     let expires_at_ms = match parse_expires_at_ms(&body) {
         Ok(v) => v,
         Err(e) => return e.into(),
@@ -406,7 +444,54 @@ pub async fn api_keys_update(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let mut body: Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    // Accept the camelCase spellings create accepts; silently ignoring
+    // them reported a scoping change that never happened.
+    for (camel, snake) in [
+        ("modelAccessMode", "model_access_mode"),
+        ("allowedModels", "allowed_models"),
+        ("allowedCombos", "allowed_combos"),
+    ] {
+        if body.get(snake).is_none() {
+            if let Some(v) = body.get(camel).cloned() {
+                body[snake] = v;
+            }
+        }
+    }
+    // Present-but-wrong-typed fields are 400s (see create): each of these
+    // used to be silently ignored under a 200.
+    if let Some(v) = body.get("enabled") {
+        if !v.is_boolean() {
+            return crate::errors::ApiError::new(400, "enabled must be a boolean").into();
+        }
+    }
+    if let Some(v) = body.get("name") {
+        match v.as_str() {
+            Some(n) if !n.trim().is_empty() && n.chars().count() <= 200 => {}
+            _ => {
+                return crate::errors::ApiError::new(
+                    400,
+                    "name must be a non-empty string (max 200)",
+                )
+                .into()
+            }
+        }
+    }
+    if let Some(v) = body.get("type") {
+        match v.as_str() {
+            Some("admin" | "standard" | "restricted") => {}
+            _ => {
+                return crate::errors::ApiError::new(
+                    400,
+                    "type must be \"admin\", \"standard\" or \"restricted\"",
+                )
+                .into()
+            }
+        }
+    }
     // A scoping PATCH may omit `enabled` (the update_fields path leaves it
     // alone); a bare `{enabled}` PATCH keeps working. Everything is validated
     // *before* any write, so a rejected PATCH leaves no half-applied change
@@ -427,29 +512,55 @@ pub async fn api_keys_update(
         .into();
     }
     if has_scoping {
-        if let Some(mode) = body.get("model_access_mode").and_then(|v| v.as_str()) {
-            if mode != "all" && mode != "restricted" {
-                return crate::errors::ApiError::new(
-                    400,
-                    "model_access_mode must be \"all\" or \"restricted\"",
-                )
-                .into();
+        if let Some(mode) = body.get("model_access_mode") {
+            match mode.as_str() {
+                Some("all" | "restricted") => {}
+                _ => {
+                    return crate::errors::ApiError::new(
+                        400,
+                        "model_access_mode must be \"all\" or \"restricted\"",
+                    )
+                    .into()
+                }
             }
         }
-        if let Some(models) = body.get("allowed_models").and_then(|v| v.as_array()) {
-            if models.iter().any(|v| v.as_str().is_none()) {
-                return crate::errors::ApiError::new(
-                    400,
-                    "allowed_models must be an array of strings",
-                )
-                .into();
+        for field in ["allowed_models", "allowed_combos"] {
+            if let Some(list) = body.get(field) {
+                let valid = list
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(|v| v.is_string()));
+                if !valid {
+                    return crate::errors::ApiError::new(
+                        400,
+                        format!("{field} must be an array of strings"),
+                    )
+                    .into();
+                }
             }
         }
-        if let Some(combos) = body.get("allowed_combos").and_then(|v| v.as_array()) {
-            if combos.iter().any(|v| v.as_str().is_none()) {
+        // Restricting an admin key stores scope that never takes effect
+        // (admins bypass the allow list); create rejects the pair, so does
+        // PATCH. Demote the type first, in its own write.
+        if body.get("model_access_mode").and_then(|v| v.as_str()) == Some("restricted") {
+            if let Some(existing) = state.api_keys.reveal(&id) {
+                if existing.role == "admin" {
+                    return crate::errors::ApiError::new(
+                        400,
+                        "an admin key cannot be model-restricted (admins bypass the allow list)",
+                    )
+                    .into();
+                }
+            }
+        }
+    }
+    // Promoting a restricted key to admin would leave the same inert
+    // scope behind; clear the restriction first, in its own write.
+    if body.get("type").and_then(|v| v.as_str()) == Some("admin") {
+        if let Some(existing) = state.api_keys.reveal(&id) {
+            if existing.model_access_mode == "restricted" {
                 return crate::errors::ApiError::new(
                     400,
-                    "allowed_combos must be an array of strings",
+                    "clear the model restriction before promoting this key to admin",
                 )
                 .into();
             }
@@ -772,7 +883,10 @@ pub async fn provider_connections_update(
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
     let before = conn.clone();
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let body: Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
     if let Some(k) = body.get("api_key").and_then(|x| x.as_str()) {
         conn.api_key = Some(k.to_string());
     }
@@ -1923,9 +2037,14 @@ pub async fn provider_connections_test(
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
     // optional per-model ping (parity: the original's per-model Test button)
-    let model_override: Option<String> = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|b| b.get("model").and_then(|m| m.as_str()).map(str::to_string))
+    let test_body: Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    let model_override: Option<String> = test_body
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(str::to_string)
         .filter(|m| !m.trim().is_empty());
     let Some(entry) = state.registry.get(&conn.provider) else {
         return crate::errors::ApiError::new(
