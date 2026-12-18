@@ -537,6 +537,11 @@ pub struct DecisionProfile {
     /// by [`model_cost`]: catalog pricing first, then a `-free` id, then
     /// local inference as explicit zero.
     pub cost: Option<crate::model_catalog::ModelCost>,
+    /// Artificial Analysis quality indices, when the operator opted in
+    /// (own API key configured) and this model matched the cached
+    /// snapshot. `None` — feature off, unmatched, or unmeasured — scores
+    /// exactly neutral. See `crate::aa_quality`.
+    pub quality: Option<crate::aa_quality::AaQuality>,
     pub load: i64,
     pub coding_name: bool,
     pub small_tier: bool,
@@ -672,6 +677,19 @@ pub fn decision_score(features: &RequestFeatures, profile: &DecisionProfile) -> 
     if let Some(reason) = cost_reason {
         reasons.push(reason);
     }
+    // Quality term (opt-in Artificial Analysis data): coding index for
+    // code, agentic for tools, intelligence otherwise; unmatched models
+    // are neutral. Recorded as `aa-quality` / `aa-quality-low` so the
+    // request log shows when benchmark data moved the order.
+    let (quality_score, quality_reason) = crate::aa_quality::quality_score(
+        features.code,
+        features.has_tools,
+        profile.quality,
+    );
+    score += quality_score;
+    if let Some(reason) = quality_reason {
+        reasons.push(reason);
+    }
     if features.code {
         if profile.coding_name {
             score += 35;
@@ -731,6 +749,14 @@ fn decision_profile(state: &AppState, candidate: &Candidate) -> DecisionProfile 
         supports_pdf: caps.supports_pdf,
         supports_reasoning: caps.supports_reasoning,
         cost: model_cost(&candidate.provider, &candidate.model),
+        // Quality only when the operator opted in with their own key; a
+        // snapshot left on disk after the key is removed must not keep
+        // steering routing.
+        quality: state
+            .config
+            .aa_api_key
+            .as_ref()
+            .and_then(|_| crate::aa_quality::lookup(&candidate.model)),
         load: state.circuits.inflight(&candidate.provider),
         coding_name: coding_model_name(&candidate.model),
         small_tier: small_tier_model_name(&candidate.model),
@@ -930,7 +956,16 @@ fn order_groups_with_features(
                 )
             });
         }
-        "decision" if features.is_some_and(|f| f.has_signal()) => {
+        "decision"
+            if features.is_some_and(|f| {
+                f.has_signal()
+                    // With Artificial Analysis quality data opted in and
+                    // loaded, a plain request still has something to
+                    // decide on: general intelligence + cost. Without it,
+                    // no-signal traffic keeps failing open to `smart`.
+                    || (state.config.aa_api_key.is_some() && crate::aa_quality::is_active())
+            }) =>
+        {
             // Deterministic content-aware scoring (see RequestFeatures):
             // eligible candidates first, then score, declared order as the
             // stable tiebreak. A nested block is judged by its best member
@@ -2051,6 +2086,7 @@ mod tests {
             supports_pdf: false,
             supports_reasoning: false,
             cost: None,
+            quality: None,
             load: 0,
             coding_name: false,
             small_tier: false,
@@ -2251,6 +2287,70 @@ mod tests {
         assert!(verdict(Some(ModelCost::FREE)) > verdict(priced(0.05, 0.05)));
         assert!(verdict(priced(0.05, 0.05)) > verdict(None));
         assert!(verdict(None) > verdict(priced(5.0, 5.0)));
+    }
+
+    #[test]
+    fn decision_quality_term_orders_matched_and_unmatched_is_neutral() {
+        use crate::aa_quality::AaQuality;
+        let quality = |intelligence: f64, coding: f64, agentic: f64| {
+            Some(AaQuality {
+                intelligence: Some(intelligence),
+                coding: Some(coding),
+                agentic: Some(agentic),
+            })
+        };
+        let verdict = |features: &RequestFeatures, quality: Option<AaQuality>| {
+            decision_score(features, &DecisionProfile { quality, ..decision_profile_for_test() })
+        };
+
+        // General request: intelligence index orders, reason recorded.
+        let general = RequestFeatures { reasoning: true, ..Default::default() };
+        let strong = verdict(&general, quality(55.0, 30.0, 30.0));
+        let weak = verdict(&general, quality(15.0, 90.0, 90.0));
+        assert!(strong.score > weak.score, "{strong:?} vs {weak:?}");
+        assert!(strong.reasons.contains(&"aa-quality"));
+        assert!(weak.reasons.contains(&"aa-quality-low"));
+
+        // Code request reads the coding index, not intelligence: the
+        // coding-strong model wins despite weaker general intelligence.
+        let code = RequestFeatures { code: true, ..Default::default() };
+        let coder = verdict(&code, quality(30.0, 65.0, 30.0));
+        let generalist = verdict(&code, quality(60.0, 35.0, 30.0));
+        assert!(coder.score > generalist.score, "{coder:?} vs {generalist:?}");
+
+        // Tool request reads the agentic index.
+        let tools = RequestFeatures { has_tools: true, ..Default::default() };
+        let agent = verdict(&tools, quality(30.0, 30.0, 60.0));
+        let talker = verdict(&tools, quality(60.0, 60.0, 25.0));
+        assert!(agent.score > talker.score, "{agent:?} vs {talker:?}");
+
+        // Unmatched is exactly the no-quality verdict: neutral, no token,
+        // and a matched weak model ranks below it (measured weakness is
+        // information; absence of data is not).
+        let unmatched = verdict(&general, None);
+        assert_eq!(unmatched.score, verdict(&general, Some(AaQuality::default())).score);
+        assert!(!unmatched.reasons.iter().any(|reason| reason.starts_with("aa-")));
+        assert!(weak.score < unmatched.score && unmatched.score < strong.score);
+
+        // Quality never outranks free on its own: the +50 free term stays
+        // clear of the +30 quality clamp.
+        let free_weak = decision_score(
+            &general,
+            &DecisionProfile {
+                cost: Some(crate::model_catalog::ModelCost::FREE),
+                quality: quality(15.0, 15.0, 15.0),
+                ..decision_profile_for_test()
+            },
+        );
+        let paid_strong = decision_score(
+            &general,
+            &DecisionProfile {
+                cost: Some(crate::model_catalog::ModelCost::priced(0.5, 0.5, None)),
+                quality: quality(70.0, 70.0, 70.0),
+                ..decision_profile_for_test()
+            },
+        );
+        assert!(free_weak.score > paid_strong.score, "{free_weak:?} vs {paid_strong:?}");
     }
 
     #[test]

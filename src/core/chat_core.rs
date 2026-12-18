@@ -9258,6 +9258,8 @@ mod quota_dispatch_tests {
             model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
             provider_sync_auto_update: false,
             provider_sync_ttl_seconds: DEFAULT_PROVIDER_SYNC_TTL_SECONDS,
+            aa_api_key: None,
+            aa_auto_update: true,
             credentials,
             tuning: HashMap::new(),
             combos,

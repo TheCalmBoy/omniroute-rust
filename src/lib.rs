@@ -11,6 +11,7 @@
 //! - SSE streaming with format translation (openai <-> claude <-> gemini)
 //! - CLI (`omniroute serve|status|stop|models|providers|combos|doctor`)
 
+pub mod aa_quality;
 pub mod cli;
 pub mod compression;
 pub mod config;
