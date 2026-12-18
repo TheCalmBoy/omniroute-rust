@@ -170,6 +170,17 @@
         if (id === 'codex') return 'OpenAI Responses';
         return 'Provider default — catalogue does not report protocol yet';
       };
+      // Model-id prefix (TS style): each provider owns a short prefix so
+      // the same model on two providers never mixes — cf/glm-4.7-flash vs
+      // glm/glm-4.7-flash. Aggregators keep their inner prefix, so a model
+      // already carrying one nests: cf/GLM/glm-4.7-flash. The catalogue
+      // alias is today's prefix; a user-customised prefix needs backend
+      // storage + routing (flagged for eris in the PR), so editing is
+      // shown disabled rather than pretending to save.
+      const prefixOf = (id) => { const a = meta(id).alias; return a || id; };
+      const gatewayId = (id, model) => { const m = String(model || '');
+        const pre = prefixOf(id);
+        return m === pre || m.indexOf(pre + '/') === 0 ? m : pre + '/' + m; };
       // Shared by List tiles and the Detail header — must live at App scope,
       // not inside List, or Detail throws ReferenceError and renders blank.
       const BAD_ICONS = new Set(['proxy','dahl','server','opencode','openference','vector_polygon','unorouter']);
@@ -685,6 +696,12 @@
               onClick=${() => od({ kind:'provider', provider:g.id, edit:true })}>Edit provider<//>`}>
             <dl class="pv2-facts">
               <dt>Provider ID</dt><dd class="ui-mono">${g.id}</dd>
+              <dt>Model prefix</dt><dd><span class="ui-mono">${prefixOf(g.id)}/</span>
+                <span class="ui-small ui-muted">— callers ask for
+                <span class="ui-mono">${gatewayId(g.id, models[0] || 'model-name')}</span>
+                to get this provider's copy, even if another provider has the same model.
+                Aggregator models keep their own inner prefix, e.g.
+                <span class="ui-mono">${prefixOf(g.id)}/GLM/glm-4.7-flash</span>.</span></dd>
               <dt>Protocol</dt><dd>${protocolOf(g.id)}</dd>
               <dt>Service kind</dt><dd>${arr(p.serviceKinds).join(' · ') || '—'}</dd>
               <dt>Base URL</dt><dd class="ui-mono">${p.baseUrl || '—'}</dd>
@@ -858,7 +875,7 @@
               const tags = window.modelTags ? window.modelTags(r.meta, r.m) : [];
               return html`<article key=${r.m} class=${'pv2-mcard' + (r.hidden ? ' is-hidden' : '')}>
                 <div class="pv2-mcard-top">
-                  <span class="ui-mono pv2-mname" title=${g.id + '/' + r.m}>${r.m}</span>
+                  <span class="ui-mono pv2-mname" title=${'Gateway id: ' + gatewayId(g.id, r.m)}>${gatewayId(g.id, r.m)}</span>
                   <${Badge} tone=${r.hidden ? '' : 'ok'} dot=${!r.hidden}>
                     ${r.hidden ? 'hidden' : r.hiddenCount ? 'hidden on ' + r.hiddenCount : 'visible'}<//>
                 </div>
@@ -874,8 +891,8 @@
                   <${IconButton} icon=${r.hidden ? 'visibility' : 'visibility_off'}
                     title=${r.hidden ? 'Show on all accounts' : 'Hide on all accounts'}
                     onClick=${() => setModelHidden(r.m, !r.hidden)} />
-                  <${IconButton} icon="content_copy" title="Copy gateway id"
-                    onClick=${() => copyText(g.id + '/' + r.m)} />
+                  <${IconButton} icon="content_copy" title=${'Copy gateway id ' + gatewayId(g.id, r.m)}
+                    onClick=${() => copyText(gatewayId(g.id, r.m))} />
                   <${IconButton} icon="edit" title="Edit model details"
                     onClick=${() => od({ kind:'model-edit', provider:g.id, model:r.m, meta:r.meta })} />
                 </div>
@@ -1041,6 +1058,7 @@
               <dl class="pv2-facts">
                 <dt>Protocol</dt><dd>${protocolOf(provider)}</dd>
                 <dt>Provider ID</dt><dd class="ui-mono">${provider}</dd>
+                <dt>Model prefix</dt><dd class="ui-mono">${prefixOf(provider)}/</dd>
                 <dt>Accounts</dt><dd>${(groups.find((g) => g.id === provider) || { conns:[] }).conns.length} — keys are added as accounts in the provider page</dd>
               </dl>
             </div>` : html`<div class="pv2-stack">
@@ -1066,6 +1084,11 @@
                   onInput=${(e) => setModels(e.currentTarget.value)} /><//>
               ${isEdit && html`<span class="ui-small ui-muted">Protocol is fixed by the provider id (${protocolOf(dr.provider)}). Base URL and models apply to every account on this provider.</span>`}
             </div>`}
+            <${Field} id="pv2-p-prefix" label="Custom model prefix"
+              help=${'Model ids for this provider start with ' + prefixOf(isEdit ? dr.provider : provider) + '/ so the same model on another provider never mixes. Changing the prefix is pending backend support (flagged for eris) — disabled until the gateway can store it and route by it, so it never pretends to save.'}>
+              <input class="ui-input" id="pv2-p-prefix" disabled
+                aria-label="Custom model prefix (pending backend support)"
+                value=${prefixOf(isEdit ? dr.provider : provider)} spellcheck="false" /><//>
           </div>
         <//>`;
       }
@@ -1369,7 +1392,7 @@
               const tags = window.modelTags ? window.modelTags({ ...caps, capabilities:caps }, x.model) : [];
               return html`<article key=${x.model} class=${'pv2-mcard' + (x.hidden ? ' is-hidden' : '')}>
                 <div class="pv2-mcard-top">
-                  <span class="ui-mono pv2-mname" title=${view.provider + '/' + x.model}>${x.model}</span>
+                  <span class="ui-mono pv2-mname" title=${'Gateway id: ' + gatewayId(view.provider, x.model)}>${gatewayId(view.provider, x.model)}</span>
                   <${Badge} tone=${x.hidden ? '' : 'ok'} dot=${!x.hidden}>${x.hidden ? 'hidden' : 'visible'}<//>
                 </div>
                 <div class="pv2-chips">
@@ -1387,8 +1410,8 @@
                   <${IconButton} icon=${x.hidden ? 'visibility_off' : 'visibility'}
                     title=${x.hidden ? 'Show in /v1/models and routing again' : 'Hide from /v1/models and routing'}
                     onClick=${() => patchHidden(x.hidden ? 'show' : 'hide', [x.model])} />
-                  <${IconButton} icon="content_copy" title="Copy gateway id"
-                    onClick=${() => copyText(view.provider + '/' + x.model)} />
+                  <${IconButton} icon="content_copy" title=${'Copy gateway id ' + gatewayId(view.provider, x.model)}
+                    onClick=${() => copyText(gatewayId(view.provider, x.model))} />
                   <${IconButton} icon="edit" title="Edit model details"
                     onClick=${() => setDrawer({ kind:'model-edit', provider:view.provider, model:x.model, meta:caps })} />
                   ${x.source === 'manual' && html`<${IconButton} icon="delete" title="Remove this manual model"
