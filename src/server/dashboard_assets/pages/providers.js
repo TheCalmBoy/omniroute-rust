@@ -703,7 +703,7 @@
                     ${r.hidden ? 'hidden' : r.hiddenCount ? 'hidden on ' + r.hiddenCount : 'visible'}<//>
                 </div>
                 <div class="pv2-chips">
-                  <${Badge} tone=${p.freeTier || r.meta.free ? 'ok' : ''}>${p.freeTier || r.meta.free ? 'free' : 'paid'}<//>
+                  <${Badge} tone=${p.freeTier || r.meta.free ? 'ok' : ''}>${p.freeTier || r.meta.free ? 'free' : 'unknown'}<//>
                   ${tags.map((t) => html`<${Badge} key=${t.label}>${t.label}${t.inferred ? ' (inferred)' : ''}<//>`)}
                 </div>
                 <dl class="pv2-mfacts">
