@@ -1697,6 +1697,9 @@
     batches: 'Batches',
     files: 'Files',
     'models-list': 'Models',
+    'music-generations': 'Music generation',
+    'videos-generations': 'Video generation',
+    search: 'Web search',
   };
 
   const EP_DESC = {
@@ -1721,35 +1724,16 @@
     batches: 'Batch jobs; pick the provider with the x-omniroute-provider header.',
     files: 'Upload and fetch files for the models that need them.',
     'models-list': 'One catalogue of every model the connected providers offer.',
+    'music-generations': 'Music generation passthrough.',
+    'videos-generations': 'Video generation passthrough.',
+    search: 'Normalized web search across the connected search providers.',
   };
 
   const EP_GROUPS = [
     ['Chat', ['chat', 'responses', 'completions', 'messages', 'count-tokens']],
-    ['Media & multimodal', ['embeddings', 'images-generations', 'images-edits', 'images-upscale', 'videos', 'audio-transcriptions', 'audio-translations', 'audio-speech', 'speech-to-text', 'text-to-speech', 'ocr']],
-    ['Tools', ['rerank', 'moderations', 'batches', 'files', 'models-list']],
+    ['Media & multimodal', ['embeddings', 'images-generations', 'images-edits', 'images-upscale', 'videos', 'videos-generations', 'music-generations', 'audio-transcriptions', 'audio-translations', 'audio-speech', 'speech-to-text', 'text-to-speech', 'ocr']],
+    ['Tools', ['search', 'rerank', 'moderations', 'batches', 'files', 'models-list']],
   ];
-
-  // The backend catalog (dashboard.rs endpoints_overview) currently
-  // advertises three routes that do not exist (music/generations,
-  // videos/generations, search) and omits six real ones. Correct it
-  // client-side so copy-URL never hands out a 404; backend fix flagged.
-  const EP_PHANTOM = { 'music-generations': 1, 'videos-generations': 1, search: 1 };
-  const EP_MISSING = [
-    { id: 'count-tokens', path: '/v1/messages/count_tokens', models: 0 },
-    { id: 'images-upscale', path: '/v1/images/upscale', models: 0 },
-    { id: 'videos', path: '/v1/videos', models: 0 },
-    { id: 'audio-translations', path: '/v1/audio/translations', models: 0 },
-    { id: 'speech-to-text', path: '/v1/speech-to-text', models: 0 },
-    { id: 'text-to-speech', path: '/v1/text-to-speech', models: 0 },
-    { id: 'ocr', path: '/v1/ocr', models: 0 },
-  ];
-  function correctCatalog(list) {
-    const out = (Array.isArray(list) ? list : []).filter((e) => e && !EP_PHANTOM[e.id]);
-    const have = {};
-    out.forEach((e) => { have[e.id] = 1; });
-    EP_MISSING.forEach((e) => { if (!have[e.id]) out.push(e); });
-    return out;
-  }
 
   function endpointsBody() {
     injectCss();
@@ -1879,7 +1863,7 @@
     function catalog(v) {
       const base = ((v.active && v.active.public) || '') || (location.origin + '/v1');
       const rootUrl = base.replace(/\/v1\/?$/, '');
-      const list = correctCatalog(v.endpoints);
+      const list = Array.isArray(v.endpoints) ? v.endpoints : [];
       if (!list.length) {
         catalogEl.innerHTML =
           `<div class="ui-card"><div class="ui-empty">
