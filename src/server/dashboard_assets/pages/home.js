@@ -24,7 +24,7 @@
 import {
   html, useState, useApi, useApiOptional,
   PageHeader, Card, Button, Badge, DataTable, Empty, ErrorBox, Skeleton,
-  Icon, Kpi, ShareBar, BarChart,
+  Icon, Kpi, ShareBar, BarChart, CompactStat, CompactStatSection,
   fmtCompact, fmtExact, fmtPct,
 } from '../ui/kit.js';
 
@@ -338,11 +338,18 @@ function Overview() {
                     value=${numOr(summary.totalCost, 0) > 0 ? '$' + numOr(summary.totalCost).toFixed(2) : '—'}
                     sub=${numOr(summary.totalCost, 0) > 0 ? 'reported by gateway' : 'cost not tracked by gateway'} />
                 </div>
-                <div class="ui-small ui-muted">
-                  ${topModels[0] ? `Top model ${topModels[0].model} (${fmtCompact(topModels[0].totalTokens)} tokens)` : 'No top model yet'}
-                  ${topProvider ? ` · top provider ${topProvider.provider || topProvider.name} (${fmtCompact(topProvider.totalTokens)} tokens)` : ''}
-                  ${summary.avgLatencyMs != null ? ` · avg latency ${msLabel(summary.avgLatencyMs)}` : ''}
-                </div>
+                <${CompactStatSection} title="Highlights">
+                  <div class="ui-stat-grid">
+                    <${CompactStat} icon="model_training" label="Top model"
+                      value=${topModels[0] ? `${topModels[0].model} · ${fmtCompact(topModels[0].totalTokens)}` : '—'}
+                      title=${topModels[0] ? fmtExact(topModels[0].totalTokens) + ' tokens' : null} />
+                    <${CompactStat} icon="dns" label="Top provider"
+                      value=${topProvider ? `${topProvider.provider || topProvider.name} · ${fmtCompact(topProvider.totalTokens)}` : '—'}
+                      title=${topProvider ? fmtExact(topProvider.totalTokens) + ' tokens' : null} />
+                    <${CompactStat} icon="timer" label="Avg latency"
+                      value=${summary.avgLatencyMs != null ? msLabel(summary.avgLatencyMs) : '—'} />
+                  </div>
+                </${CompactStatSection}>
               </div>`
             : html`<${Empty} icon="analytics" text="No usage in the analytics window yet." />`}
       </${Card}>
@@ -405,38 +412,63 @@ function Overview() {
                   </div>`
                 : html`<${Empty} icon="speed"
                     text="No per-account quota readings — connect a provider with a usage probe, or set a manual balance on the quota page." />`}
-          ${quotaSummary ? html`<div class="ui-small ui-muted" style="margin-top:8px">
-            Local window severity: ${fmtExact(quotaSummary.critical)} critical ·
-            ${fmtExact(quotaSummary.warning)} warning · ${fmtExact(quotaSummary.healthy)} healthy
-            of ${fmtExact(quotaSummary.total)} accounts</div>` : null}
+          ${quotaSummary ? html`<div style="margin-top:8px">
+            <${CompactStatSection} title="Local window severity">
+              <div class="ui-stat-grid">
+                <${CompactStat} icon="error" label="Critical" value=${fmtExact(quotaSummary.critical)} />
+                <${CompactStat} icon="warning" label="Warning" value=${fmtExact(quotaSummary.warning)} />
+                <${CompactStat} icon="check_circle" label="Healthy" value=${fmtExact(quotaSummary.healthy)} />
+                <${CompactStat} icon="group" label="Accounts" value=${fmtExact(quotaSummary.total)} />
+              </div>
+            </${CompactStatSection}>
+          </div>` : null}
         </${Card}>
 
       </div>
 
       <div style=${grid2}>
-        <${Card} title="Savings & burn" sub="Cache, compression and projected usage">
+        <${Card} title="Savings & burn" sub="Cache, compression and projected usage"
+          chip=${html`<${Badge} tone=${cacheHealth.data?.semanticCache?.enabled ? 'ok' : ''}>
+            semantic cache ${cacheHealth.data?.semanticCache?.enabled ? 'on' : 'off'}</${Badge}>`}
+          actions=${html`<${Button} variant="ghost" sm icon="compress"
+            onClick=${go('/dashboard/context/settings')}>Compression</${Button}>`}>
           <div class="ui-stack">
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <${Badge} tone="ok">${fmtCompact(dedup?.tokensSaved ?? sampleSaved)} tokens saved</${Badge}>
-              <span class="ui-small ui-muted">
-                ${dedup
-                  ? `${fmtExact(dedup.requestsCompressed)} compressed of ${fmtExact(cacheHealth.data.sampled ?? entries.length)} sampled · ${fmtPct(dedup.savedRatioPct)} saved ratio`
-                  : `${fmtExact(sampleCompressed)} compressed in history sample`}
-              </span>
+            <div class="ui-kpi-grid" aria-label="Savings and burn">
+              <${Kpi} icon="savings" label="Tokens saved"
+                value=${fmtCompact(dedup?.tokensSaved ?? sampleSaved)}
+                title=${fmtExact(dedup?.tokensSaved ?? sampleSaved)}
+                sub=${dedup ? 'compression + dedup, sampled' : 'in history sample'} />
+              <${Kpi} icon="compress" label="Requests compressed"
+                value=${fmtCompact(dedup?.requestsCompressed ?? sampleCompressed)}
+                title=${fmtExact(dedup?.requestsCompressed ?? sampleCompressed)}
+                sub=${`of ${fmtExact(cacheHealth.data?.sampled ?? entries.length)} sampled`} />
+              <${Kpi} icon="cached" label="Cache read"
+                value=${fmtCompact(sampleCacheRead)} title=${fmtExact(sampleCacheRead)}
+                sub="tokens in history sample" />
+              <${Kpi} icon="local_fire_department" label="Burn"
+                value=${fmtCompact(Math.round(live15.tok)) + '/min'}
+                title=${fmtExact(Math.round(live15.tok)) + ' tokens/min'}
+                sub=${today ? `${fmtCompact(today.totalTokens)} so far on ${today.date}` : 'last 15m sample'} />
+              <${Kpi} icon="trending_up" label="Projected next 24h"
+                value=${fmtCompact(live15.tok * 1440)}
+                title=${fmtExact(Math.round(live15.tok * 1440))}
+                sub="tokens at current burn rate" />
             </div>
-            <div class="ui-small ui-muted">
-              Cache read ${fmtCompact(sampleCacheRead)} tokens in sample ·
-              semantic cache ${cacheHealth.data?.semanticCache?.enabled ? 'on' : 'not in this build'}
-            </div>
-            <div class="ui-small ui-muted">
-              Burn ${fmtCompact(Math.round(live15.tok))} tokens/min →
-              ${fmtCompact(live15.tok * 1440)} projected next 24h at this rate
-              ${today ? ` · ${fmtCompact(today.totalTokens)} so far on ${today.date}` : ''}
-            </div>
-            ${writer ? html`<div class="ui-small ui-muted">
-              History writer ${fmtExact(writer.written)} written ·
-              ${fmtExact(writer.dropped)} dropped · ${fmtExact(writer.pruned)} pruned ·
-              ${fmtExact(writer.retention_days)}d retention</div>` : null}
+            ${dedup?.savedRatioPct != null
+              ? html`<${ShareBar} label="Saved ratio"
+                  value=${fmtPct(dedup.savedRatioPct) + ' of sampled prompt tokens'}
+                  pct=${numOr(dedup.savedRatioPct, 0)} />`
+              : null}
+            ${writer ? html`
+              <${CompactStatSection} title="History writer">
+                <div class="ui-stat-grid">
+                  <${CompactStat} icon="edit_note" label="Written" value=${fmtExact(writer.written)} />
+                  <${CompactStat} icon="delete_sweep" label="Dropped" value=${fmtExact(writer.dropped)} />
+                  <${CompactStat} icon="cleaning_services" label="Pruned" value=${fmtExact(writer.pruned)} />
+                  <${CompactStat} icon="schedule" label="Retention"
+                    value=${fmtExact(writer.retention_days) + ' days'} />
+                </div>
+              </${CompactStatSection}>` : null}
           </div>
         </${Card}>
 

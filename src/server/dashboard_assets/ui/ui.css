@@ -627,7 +627,7 @@
 
 /* ── KPI / stat ─────────────────────────────────────────────────────────── */
 
-.material-symbols-outlined { text-transform: none; }
+.material-symbols-outlined { text-transform: none !important; letter-spacing: normal !important; }
 .ui-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--sp-3); }
 .ui-kpi { overflow: hidden;
   background: var(--color-surface);

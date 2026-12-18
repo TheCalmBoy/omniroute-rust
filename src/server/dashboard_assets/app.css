@@ -13,8 +13,8 @@
   font-style: normal;
   font-size: 20px;
   line-height: 1;
-  letter-spacing: normal;
-  text-transform: none;
+  letter-spacing: normal !important;
+  text-transform: none !important;
   display: inline-block;
   white-space: nowrap;
   word-wrap: normal;

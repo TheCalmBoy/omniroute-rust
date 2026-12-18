@@ -1325,8 +1325,8 @@ PAGES.compression = {
     </div>
     <p class="muted small cp-intro">Shrink prompts before they reach the provider to cut token usage.
       Pick a preset below; each preset is a set of engines you can toggle, and turning one on
-      shows its settings. <b>One limit today:</b> only the preset's main engine actually runs —
-      running several engines together is flagged for eris. Savings show up in Usage → Compression &amp; cache.</p>
+      shows its settings. <b>One limit today:</b> only one engine runs today (marked “Runs today”) —
+      toggled-on others are pending stacked execution, flagged for eris. Savings show up in Usage → Compression &amp; cache.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1354,7 +1354,7 @@ PAGES.compression = {
       <p class="muted small cp-note">Toggle engines on or off; activating one drops down its config with
         good defaults you can change. Only the engines below exist in this gateway — session-dedup, CCR,
         headroom, LLMLingua and OmniGlyph are not implemented here (flagged for eris).
-        Stacked execution is not live yet: today only the <b>main</b> engine runs per request.</p>
+        Stacked execution is not live yet: today only the engine marked <b>Runs today</b> runs per request; other toggled-on engines are pending stacking.</p>
       <div id="c-engines"></div>
     </section>
     <section class="section-card cp-card" id="cp-preview-card" aria-labelledby="cp-preview-h">
@@ -1371,7 +1371,7 @@ PAGES.compression = {
           <option value="ultra">Ultra — drops low-scoring older content</option>
           <option value="lrc">LRC — shrinks old history and tool results, reversibly</option>
         </select>
-        <span class="muted small">Defaults to your preset's main engine. Brief: this only previews; nothing is saved or sent to a provider.</span></div>
+        <span class="muted small">Defaults to the engine marked Runs today. Brief: this only previews; nothing is saved or sent to a provider.</span></div>
       <div class="cp-field"><label for="cp-preview-text">Sample conversation (edit freely)</label>
         <textarea id="cp-preview-text" rows="12" spellcheck="false"></textarea>
         <span class="muted small">Sections are labelled [system], [user], [assistant reasoning], [tool result] and [assistant] so every engine has something to work on. Your text stays on this gateway.</span></div>
@@ -1569,7 +1569,7 @@ PAGES.compression = {
           '<span class="muted small">Uses the message-length and system-prompt settings under Advanced below.</span>'],
         ['Caveman', 'standard', 'Rule-based prose compression; respects preserve-system and min length.',
           `<div class="cp-field"><label for="cp-caveman">Caveman intensity</label>
-             <select id="cp-caveman">${['lite','full','ultra'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select>
+             <select id="cp-caveman">${['lite','full','ultra'].map((m) => `<option value="${m}"${m === 'lite' ? ' selected' : ''}>${m}</option>`).join('')}</select>
              <span class="muted small">Higher removes more filler words from prose. Saves more, but wording changes more. Default: lite.</span></div>`],
         ['RTK', 'rtk', 'Command-output filtering: caps lines per tool result, drops noise lines.',
           `<div class="cp-field"><label for="cp-rtk-lines">RTK max lines per tool result</label>
@@ -1604,7 +1604,7 @@ PAGES.compression = {
         snapshotLrc();
         const keep = {};
         ['cp-caveman','cp-rtk-lines','cp-ultra-rate','cp-ultra-score','cp-lrc-profile'].forEach((id) => {
-          const el = $(id); if (el) keep[id] = el.value;
+          const el = $(id); if (el && el.value !== '') keep[id] = el.value;
         });
         $('c-engines').innerHTML = ENGINES.map(([label, mode, desc, config]) => {
           const on = engineSet.has(mode);
@@ -1614,7 +1614,7 @@ PAGES.compression = {
           <div class="engine-row" id="cp-engine-${esc(mode)}">
             <div class="engine-main">
               <h4 class="engine-title">${esc(label)} <span class="muted small">mode: ${esc(mode)}</span>
-                ${primary ? '<span class="tag">main engine — this one runs</span>' : on ? '<span class="tag">in preset · not running yet</span>' : ''}</h4>
+                ${primary ? '<span class="tag">Runs today</span>' : on ? '<span class="tag">on · pending stacking</span>' : ''}</h4>
               <div class="muted small">${esc(desc)}</div>
               ${expanded ? `<div class="cp-engine-config">${config}</div>` : ''}
             </div>
@@ -1622,7 +1622,7 @@ PAGES.compression = {
               <label class="switch cp-switch"><input type="checkbox" data-engine="${esc(mode)}" ${on ? 'checked' : ''}
                 aria-label="Toggle ${esc(label)} engine in this preset"> <span>${on ? 'On' : 'Off'}</span></label>
               ${on && !primary ? `<button type="button" class="cp-detail" data-primary="${esc(mode)}"
-                aria-label="Make ${esc(label)} the main engine">Make main engine</button>` : ''}
+                aria-label="Make ${esc(label)} the engine that runs today">Run this one today</button>` : ''}
             </div>
           </div>`;
         }).join('');
@@ -1631,14 +1631,17 @@ PAGES.compression = {
           'cp-ultra-rate': c.ultra_compression_rate ?? 0.5, 'cp-ultra-score': c.ultra_min_score ?? 0.3,
           'cp-lrc-profile': c.lrc_profile || 'balanced' };
         // keep unsaved edits: only fill when empty-ish first render handled by tune init below
-        for (const [id, v] of Object.entries(vals)) { const el = $(id); if (el) el.value = keep[id] !== undefined ? keep[id] : v; }
+        for (const [id, v] of Object.entries(vals)) { const el = $(id); if (!el) continue;
+          const want = keep[id] !== undefined ? keep[id] : v;
+          el.value = want;
+          if (el.tagName === 'SELECT' && el.value !== String(want)) el.value = v; }
         $('c-engines').querySelectorAll('[data-engine]').forEach((box) => box.addEventListener('change', () => {
           const mode = box.dataset.engine;
           if (box.checked) {
             engineSet.add(mode); expandedEngines.add(mode);
             $('c-enabled').checked = true;
             if (!activeMode || !engineSet.has(activeMode)) activeMode = mode;
-            notify(`${mode} engine on — config below, defaults applied. Only the main engine runs today; running several together is flagged for eris.`);
+            notify(`${mode} engine on — config below, defaults applied. Only the engine marked Runs today runs; the rest are pending stacked execution (flagged for eris).`);
           } else {
             engineSet.delete(mode); expandedEngines.delete(mode);
             if (activeMode === mode) activeMode = [...engineSet][0] || 'off';
@@ -1648,7 +1651,7 @@ PAGES.compression = {
         }));
         $('c-engines').querySelectorAll('[data-primary]').forEach((b) => b.addEventListener('click', () => {
           activeMode = b.dataset.primary;
-          notify(`${activeMode} is now the main engine — the one that runs. Save to persist`);
+          notify(`${activeMode} now runs today. Save to persist`);
           renderEngines(); refreshPresetState();
         }));
         const lrcEngineSel = $('cp-lrc-profile');
@@ -1705,9 +1708,13 @@ PAGES.compression = {
           try {
             const r = await api('/v1/compression/preview', { method: 'POST', headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ engine, config, sample: pv.value }) });
-            const before = String(r.before ?? pv.value); const after = String(r.after ?? '');
-            const bt = r.before_tokens ?? Math.ceil(before.length / 4);
-            const at = r.after_tokens ?? Math.ceil(after.length / 4);
+            if (!r || typeof r.after !== 'string' || !r.after ||
+                r.before_tokens == null || r.after_tokens == null) {
+              throw new Error('preview endpoint not available on this gateway');
+            }
+            const before = String(r.before ?? pv.value); const after = r.after;
+            const bt = r.before_tokens;
+            const at = r.after_tokens;
             const pct = bt ? Math.round((1 - at / bt) * 100) : 0;
             out.textContent = `${engine}: ~${bt.toLocaleString()} → ~${at.toLocaleString()} tokens (${pct}% smaller)`;
             host.innerHTML = `<div class="metric-grid cp-grid">
@@ -1717,7 +1724,7 @@ PAGES.compression = {
           } catch (e) {
             const msg = String((e && e.message) || e || '');
             out.textContent = '';
-            host.innerHTML = `<div class="ui-error" role="alert"><b>Preview is not available on this gateway yet.</b>
+            host.innerHTML = `<div class="ui-error" role="alert"><b>Preview unavailable — backend endpoint pending.</b> No result is shown until the gateway returns a real transform.
               The real transform needs a backend endpoint, so nothing is approximated here.
               Asked of eris: <code>POST /v1/compression/preview</code> with <code>{engine, config, sample}</code>
               returning <code>{before, after, before_tokens, after_tokens, rules_fired}</code> — dry-run only, no provider call, no persistence.
