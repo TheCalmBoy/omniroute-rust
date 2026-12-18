@@ -1,10 +1,11 @@
 # Free-provider catalog
 
-Phase 1 (2026-12-18): baseline catalog + merge engine + read API. No sync,
-no probing, no onboarding writes yet — those are phases 2–3 below. This
-document is the contract the dashboard catalog page / onboarding wizard
-(Eli) builds against; field names are camelCase and stable within
-`schemaVersion: 1`.
+Phase 1 (2026-12-18): baseline catalog + merge engine + read API.
+Phase 2 (2026-12-18): one-click onboarding — preview/add with discovery,
+budget-capped probing, quota defaults and an optional combo (see
+"Onboarding API"). Sync is still phase 3. This document is the contract
+the dashboard catalog page / onboarding wizard (Eli) builds against;
+field names are camelCase and stable within `schemaVersion: 1`.
 
 Concept in one line: **a catalog is a phone book, not proof** — sources
 tell us who *claims* to be free; probing with the operator's own key
@@ -118,7 +119,8 @@ once-vs-daily 100M is the canonical case: badged `credits`, quota
 uncertain, `note` explains; its `x-quota-*` headers will settle it at
 probe time). `baseUrl: null` means "not catalogued", not "does not
 exist" — 74 of 95 active baseline providers have no catalogued base URL
-yet; phase-2 discovery resolves it from the registry/connection.
+yet; onboarding resolves it from the operator, an existing connection, or
+the registry default, and refuses to guess beyond those (below).
 
 ## Read API
 
@@ -209,17 +211,154 @@ model), omitted fields keep the earlier layer's value:
 Model tombstones are `provider/model` (split on the first `/`; model ids
 may contain further slashes).
 
+## Onboarding API (phase 2)
+
+Management-gated like the read API. Both endpoints take the same JSON
+body; preview is the dry run, add performs the writes. The wizard flow:
+preview (optionally before a key exists, to render the plan) → collect
+key / base URL if `requiresApiKey` / `requiresBaseUrl` → preview again to
+show probe verdicts → add, passing the preview's `connection.id` back as
+`connectionId` so a retry updates the same connection instead of
+duplicating it.
+
+### `POST /v1/free-catalog/providers/{id}/onboarding/preview`
+### `POST /v1/free-catalog/providers/{id}/onboarding/add`
+
+Request (all optional, camelCase; snake_case aliases accepted):
+
+| Field | Meaning |
+|---|---|
+| `apiKey` | Operator's provider key. Never logged, audited, or returned (only `connection.apiKeyMasked`). Required on add unless `authType: "none"` or an existing connection already holds one. |
+| `baseUrl` | Operator-supplied API root. Wins over every other source. |
+| `name` | Connection display name (default: catalog name). |
+| `proxyUrl` | Per-account egress pin for this connection; discovery/probes honour it. |
+| `models` | Model ids to select (≤200). Default: every active catalog model. Non-catalog ids are allowed and flagged unverified. |
+| `discover` | `GET {base}/models` first (default true). Fail-soft: on failure the catalog list is the fallback and a warning says so. |
+| `probe` | Tiny chat probe per selected model (default true). |
+| `probeLimit` | Models probed, hard-capped at 20. |
+| `probeTimeoutMs` | Per-model timeout, clamped 1s–30s (default 10s). |
+| `probeMaxTokens` | Output-token budget per probe, clamped 1–16 (default 16). |
+| `quota` | `{apply: bool (default true), overwrite: bool (default false)}`. Existing operator limits are kept unless `overwrite`. |
+| `combo` | `{create: bool (default false), name, strategy}`. Default name `free-{providerId}`, strategy `priority`. |
+| `enabled` | Connection enabled flag (default true / existing value). |
+| `connectionId` | Idempotency id from a preview, or an existing connection to update. |
+| `allowInternal` | Allow a loopback/private base URL (local providers). Default false: public hosts only (SSRF guard). |
+| `dryRun` | On add only: behave as preview. |
+
+Base URL resolution, in order, never guessed beyond these:
+operator `baseUrl` → existing connection's → catalog `baseUrl` →
+registry default (only when `registryKnown`). `baseUrlSource` names the
+winner; a chosen host differing from the catalogued host adds a warning
+(the key goes to the chosen host). Preview with no resolvable base URL
+or no key returns 200 with `requiresBaseUrl` / `requiresApiKey` and no
+network traffic; add returns 422 naming the missing field. Discontinued
+providers and `oauth`/`cookie` auth are 422 (use the existing connection
+flow for those); unknown/tombstoned ids are 404.
+
+Discovery reports `extraModels` (discovered but not catalogued, sample
+of 20 + `extraModelCount`) — reported, never auto-added, because nothing
+proves an unlisted model is free. Probes run at concurrency 4, leave
+through the same egress resolution as real requests (account pin >
+provider assignment > chain > pool, fail-closed), and classify per
+model: `verified` (2xx), `quota-blocked` (429/402 — a real model whose
+budget is spent), `auth-failed` (401/403), `failed` (anything else),
+`skipped` (beyond the 20-model budget), `unprobed` (probing off or
+inputs missing). Upstream error snippets are scrubbed of the key.
+
+Add semantics:
+
+- Connection provider id is the catalog id when `registryKnown`, else
+  `openai-compatible-{id}`. Verified/quota-blocked/unprobed/skipped
+  models land in the connection's model list; failed/auth-failed models
+  are excluded and hidden. Discovered ids are stored as synced models.
+- If every probed model rejects the credential, add is 422 and stores
+  nothing (wrong key/base pair); retry with `probe: false` to force.
+  Same when no selected model is routable.
+- Idempotent: same `connectionId`, or same key already stored for this
+  catalog provider, updates that connection (models union, failed models
+  hidden, re-verified models unhidden). A second key is a second
+  connection — one account per provider is the operator's call, the
+  catalog copy keeps the don't-abuse warning.
+- Rollback: if the quota document or combo cannot be written after the
+  connection, the connection, registry entry, credential overlay, quota
+  document and combo are restored to their prior state and the error
+  says `(rolled back)`.
+- Response `catalogProvider` carries fresh `connected` /
+  `connectionIds` annotations; the read API reflects the add immediately.
+
+Quota defaults from `quotaHint`, aggregated conservatively (`min` across
+selected models — the ceiling respects the most restrictive model):
+
+- Non-shared hints → per-account limits (`rpm`/`rph`/`rpd`/`tpm`/`tpd`,
+  `monthlyTokens` → `tpMonth`).
+- Shared hints (`sharedPool` or `poolKey`) → a quota pool per pool key,
+  budget taken once, never summed across members. The pool id includes
+  the connection id (`free-{poolKey}-{connectionId}`) because the budget
+  is shared across models *within one account*; two accounts each get
+  their own pool or they would halve each other's quota.
+- `creditTokens` (one-time signup credit) and `neuronsPerDay` (needs a
+  per-model conversion rate the catalog does not publish) are reported
+  under `quota.unenforced`, never silently dropped and never counted as
+  recurring budget. No numeric hint at all → no limits invented; learned
+  limits from real 429s are the backstop, and a warning says so.
+- `quota.accountLimitsKeptExisting` / pool `keptExisting` tell the
+  wizard when operator-tuned limits were preserved over catalog hints.
+
+Combo: every response carries `comboOffer` (`suggestedName`, `exists`,
+`targets` as `provider/model`, `truncated` at 64). `auto/best-free` is
+a reserved built-in and is never written. With `combo.create`, targets
+are pinned to the new connection (`connectionId` per step, so a sibling
+account is never substituted), merged into an existing managed combo of
+that name without duplicates; a config-defined name is 409.
+
+Response shape (preview and add; add is 201, preview 200):
+
+```json
+{
+  "ok": true, "dryRun": false, "applied": true,
+  "providerId": "groq",
+  "catalogProvider": { "…": "provider object with connected annotations" },
+  "connection": {"id": "conn-…", "provider": "groq", "name": "Groq",
+    "baseUrl": "https://api.groq.com/openai/v1", "enabled": true,
+    "existing": false, "created": true, "apiKeyMasked": "gsk_••••…",
+    "models": ["…routable…"], "hiddenModels": ["…failed…"]},
+  "baseUrl": "…", "baseUrlSource": "catalog",
+  "requiresBaseUrl": false, "requiresApiKey": false,
+  "authType": "api-key", "signupUrl": "…",
+  "discovery": {"attempted": true, "ok": true, "latencyMs": 120,
+    "modelCount": 12, "extraModels": [], "extraModelCount": 0, "error": null},
+  "models": [{"id": "…", "source": "catalog", "category": "permanent",
+    "poolKey": null, "discovered": true, "selected": true, "routable": true,
+    "probe": {"status": "verified", "httpStatus": 200, "latencyMs": 300,
+              "detail": "connection ok"}}],
+  "probeBudget": {"limit": 20, "probed": 5, "maxModels": 20,
+    "maxTokensPerModel": 16, "timeoutMs": 10000, "concurrency": 4,
+    "counts": {"verified": 5}},
+  "quota": {"apply": true, "accountLimits": {"rpm": 10, "tpMonth": 6000000},
+    "accountLimitsKeptExisting": false, "pools": [], "unenforced": []},
+  "comboOffer": {"suggestedName": "free-groq", "exists": false,
+    "targets": ["groq/…"], "truncated": false, "note": "…"},
+  "combo": null,
+  "warnings": []
+}
+```
+
+Limits, stated plainly: at most 20 models probed per call (the rest are
+`skipped`, still added), ≤16 output tokens per probe, 200 selected
+models, 500 synced models, 64 combo targets. Probing spends a little of
+the operator's free quota — that is the price of proof, and `probe:
+false` skips it.
+
+
 ## Phasing
 
 1. **This phase**: baseline JSON + merge engine + read API. Dashboard
    catalog page (Eli) consumes the contract above.
-2. One-click add: signup link + paste-key (or OAuth / nothing for
-   keyless) → create connection → discover models via provider
-   `/models` (fall back to catalog list) → probe each candidate with a
-   tiny budgeted request → verified/failed/quota-blocked per model;
-   quota defaults from `quotaHint` + `poolKey` into limits/pools;
-   unknown quota → conservative default, learned limits refine from
-   real 429s. Offer combo creation (`auto/best-free` or family combo).
+2. **Done**: one-click add (see "Onboarding API"). Unknown quota applies
+   no invented limit; learned limits refine from real 429s. The combo
+   offer is a family combo — `auto/best-free` is reserved and never
+   written. OAuth/cookie providers still use the existing connection
+   flow.
 3. Opt-in sync overlay (sources above) + diff/"what changed" +
    tombstone/override UI.
 4. Re-verification scheduler + alerts; models that start failing get

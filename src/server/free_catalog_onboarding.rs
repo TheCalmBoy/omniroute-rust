@@ -1,0 +1,1729 @@
+//! Free-provider catalog onboarding (phase 2: one-click add).
+//!
+//! * `POST /v1/free-catalog/providers/{id}/onboarding/preview` — dry run:
+//!   resolve the base URL, optionally discover models (`GET {base}/models`)
+//!   and probe a budgeted subset, and report exactly what an add would
+//!   create (connection, quota limits/pools, combo offer). Writes nothing.
+//! * `POST /v1/free-catalog/providers/{id}/onboarding/add` — the same plan,
+//!   then the writes: connection + models, quota defaults from catalog
+//!   hints, and an optional combo. `dryRun: true` makes it a preview.
+//!
+//! Contract for the dashboard wizard: `docs/free-provider-catalog.md`
+//! ("Onboarding API"). The rules that matter here:
+//!
+//! * The catalog is a hint, the probe is truth. Discovered models that are
+//!   not in the catalog are reported, never auto-added — nothing here
+//!   proves an unlisted model is free.
+//! * A base URL is never guessed: operator-supplied, else the existing
+//!   connection's, else the catalog's, else the registry default for a
+//!   provider the gateway already knows. 74 of 95 active baseline
+//!   providers have no catalogued base URL; those need the operator to
+//!   supply one (`requiresBaseUrl` in the preview, 422 on add).
+//! * The operator's key is never logged, audited, or returned (masked
+//!   only), and upstream error snippets are scrubbed of it before they
+//!   reach a response. Discovery/probe traffic leaves through the same
+//!   egress resolution as real requests (account proxy pin > provider
+//!   assignment > chain > pool), fail-closed.
+//! * Probes are budget-capped: at most [`MAX_PROBE_MODELS`] models, a
+//!   tiny `max_tokens`, a per-model timeout, bounded concurrency, and
+//!   fail-soft per model. A probe failure never fails the whole add —
+//!   except when every probed model rejects the credential, which means
+//!   the key/base pair is wrong and creating the connection would only
+//!   store a broken account (retry with `probe: false` to force it).
+//! * Adds are idempotent: the same connection id, or the same key on the
+//!   same provider, updates the existing connection instead of creating
+//!   a duplicate; quota pools and combo targets dedupe the same way.
+//! * Writes roll back: if the quota document or combo cannot be stored
+//!   after the connection was written, the connection (and any registry /
+//!   credential-overlay state it touched) is restored to its prior state.
+
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use crate::free_catalog::{merged_from_data_dir, today_iso, CatalogModel};
+use crate::registry::{AuthHeader, AuthType, Format, RegistryEntry, StoredCompatApiType};
+use crate::router::quota::{LimitSet, PoolMember, QuotaLimits, QuotaPool};
+use crate::server::combos_admin::{validate_combo, ComboTarget, ManagedCombo};
+use crate::server::free_catalog_admin::{connection_state, host_of, render_provider};
+use crate::server::providers_admin::{
+    mask_key, validate_base_url, validate_proxy_url_of, ProviderConnection, SsrfPolicy,
+};
+use crate::state::AppState;
+
+/// Hard cap on probed models per onboarding call, whatever the wizard asks.
+pub const MAX_PROBE_MODELS: usize = 20;
+/// Default probed-model budget when the request does not say.
+pub const DEFAULT_PROBE_MODELS: usize = 20;
+/// Probe output-token ceiling. Small on purpose: the probe asks "is this
+/// credential/model accepted", it does not need a real answer. 16 rather
+/// than 1 because some gateways turn an empty completion into a 502,
+/// which would report a healthy model as failed.
+pub const MAX_PROBE_TOKENS: u32 = 16;
+pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 10_000;
+pub const MAX_PROBE_TIMEOUT_MS: u64 = 30_000;
+/// Probes in flight at once. Free tiers are rate-limited; a 20-wide burst
+/// would manufacture the 429s it is trying to measure.
+pub const PROBE_CONCURRENCY: usize = 4;
+/// Selected-model ceiling for one connection write.
+pub const MAX_SELECTED_MODELS: usize = 200;
+/// Discovered-model ceiling stored on the connection (mirrors provider sync).
+pub const MAX_SYNCED_MODELS: usize = 500;
+
+pub fn router() -> axum::Router<Arc<AppState>> {
+    use axum::routing::post;
+    axum::Router::new()
+        .route(
+            "/v1/free-catalog/providers/{id}/onboarding/preview",
+            post(onboarding_preview),
+        )
+        .route(
+            "/v1/free-catalog/providers/{id}/onboarding/add",
+            post(onboarding_add),
+        )
+}
+
+pub async fn onboarding_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    run(state, headers, id, body, true).await
+}
+
+pub async fn onboarding_add(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    run(state, headers, id, body, false).await
+}
+
+// ---------------------------------------------------------------------------
+// Request
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct OnboardingRequest {
+    api_key: Option<String>,
+    base_url: Option<String>,
+    name: Option<String>,
+    proxy_url: Option<String>,
+    models: Option<Vec<String>>,
+    discover: bool,
+    probe: bool,
+    probe_limit: usize,
+    probe_timeout_ms: u64,
+    probe_max_tokens: u32,
+    apply_quota: bool,
+    quota_overwrite: bool,
+    combo_create: bool,
+    combo_name: Option<String>,
+    combo_strategy: Option<String>,
+    enabled: Option<bool>,
+    connection_id: Option<String>,
+    allow_internal: bool,
+    dry_run: bool,
+}
+
+fn get_str(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| obj.get(*k))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn get_bool(obj: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|k| obj.get(*k)).and_then(Value::as_bool)
+}
+
+fn get_u64(obj: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| obj.get(*k)).and_then(Value::as_u64)
+}
+
+fn parse_request(body: &[u8]) -> Result<OnboardingRequest, String> {
+    let value: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))?
+    };
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "body must be a JSON object".to_string())?;
+    let quota = obj.get("quota").and_then(Value::as_object);
+    let combo = obj.get("combo").and_then(Value::as_object);
+
+    let models = match obj.get("models").or_else(|| obj.get("modelIds")) {
+        None => None,
+        Some(Value::Array(items)) => {
+            if items.len() > MAX_SELECTED_MODELS {
+                return Err(format!(
+                    "models accepts at most {MAX_SELECTED_MODELS} ids, got {}",
+                    items.len()
+                ));
+            }
+            let mut out: Vec<String> = Vec::new();
+            for item in items {
+                let model = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .ok_or_else(|| "every model id must be a non-empty string".to_string())?;
+                if model.chars().count() > 200 || model.chars().any(char::is_control) {
+                    return Err(format!("model id '{model}' is not a usable model id"));
+                }
+                if !out.iter().any(|seen| seen == model) {
+                    out.push(model.to_string());
+                }
+            }
+            if out.is_empty() {
+                return Err("models must not be empty when supplied".to_string());
+            }
+            Some(out)
+        }
+        Some(_) => return Err("models must be an array of model ids".to_string()),
+    };
+
+    let connection_id = get_str(obj, &["connectionId", "connection_id"]);
+    if let Some(id) = &connection_id {
+        if id.chars().count() > 200 || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("connectionId must be 1..=200 chars without whitespace".to_string());
+        }
+    }
+
+    Ok(OnboardingRequest {
+        api_key: get_str(obj, &["apiKey", "api_key", "key"]),
+        base_url: get_str(obj, &["baseUrl", "base_url"]),
+        name: get_str(obj, &["name"]),
+        proxy_url: get_str(obj, &["proxyUrl", "proxy_url"]),
+        models,
+        discover: get_bool(obj, &["discover"]).unwrap_or(true),
+        probe: get_bool(obj, &["probe"]).unwrap_or(true),
+        probe_limit: get_u64(obj, &["probeLimit", "probe_limit"])
+            .map(|n| (n as usize).min(MAX_PROBE_MODELS))
+            .unwrap_or(DEFAULT_PROBE_MODELS),
+        probe_timeout_ms: get_u64(obj, &["probeTimeoutMs", "probe_timeout_ms"])
+            .map(|n| n.clamp(1_000, MAX_PROBE_TIMEOUT_MS))
+            .unwrap_or(DEFAULT_PROBE_TIMEOUT_MS),
+        probe_max_tokens: get_u64(obj, &["probeMaxTokens", "probe_max_tokens"])
+            .map(|n| (n as u32).clamp(1, MAX_PROBE_TOKENS))
+            .unwrap_or(MAX_PROBE_TOKENS),
+        apply_quota: quota
+            .and_then(|q| get_bool(q, &["apply"]))
+            .or_else(|| get_bool(obj, &["applyQuota", "apply_quota"]))
+            .unwrap_or(true),
+        quota_overwrite: quota
+            .and_then(|q| get_bool(q, &["overwrite", "force"]))
+            .or_else(|| get_bool(obj, &["quotaOverwrite", "quota_overwrite"]))
+            .unwrap_or(false),
+        combo_create: combo
+            .and_then(|c| get_bool(c, &["create"]))
+            .or_else(|| get_bool(obj, &["createCombo", "create_combo"]))
+            .unwrap_or(false),
+        combo_name: combo
+            .and_then(|c| get_str(c, &["name"]))
+            .or_else(|| get_str(obj, &["comboName", "combo_name"])),
+        combo_strategy: combo
+            .and_then(|c| get_str(c, &["strategy"]))
+            .or_else(|| get_str(obj, &["comboStrategy", "combo_strategy"])),
+        enabled: get_bool(obj, &["enabled"]),
+        connection_id,
+        allow_internal: get_bool(obj, &["allowInternal", "allow_internal"]).unwrap_or(false),
+        dry_run: get_bool(obj, &["dryRun", "dry_run"]).unwrap_or(false),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+/// Registry id a catalog provider's connection lives under: the catalog id
+/// itself when the gateway already knows it, else an
+/// `openai-compatible-<id>` family (which is also how the catalog's
+/// connected-state matching recognises it).
+fn connection_provider_id(state: &AppState, catalog_id: &str) -> String {
+    if state.registry.contains(catalog_id) {
+        catalog_id.to_string()
+    } else {
+        let slug: String = catalog_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        format!("openai-compatible-{}", slug.trim_matches('-'))
+    }
+}
+
+/// Remove the operator's key (and anything that looks like a bearer token
+/// echo) from an upstream snippet before it reaches a response or a log.
+fn scrub(text: &str, api_key: Option<&str>) -> String {
+    let mut out = text.to_string();
+    if let Some(key) = api_key.map(str::trim).filter(|k| k.len() >= 4) {
+        out = out.replace(key, "[redacted]");
+    }
+    out.chars()
+        .take(200)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeStatus {
+    Verified,
+    QuotaBlocked,
+    AuthFailed,
+    Failed,
+    Unprobed,
+    Skipped,
+}
+
+impl ProbeStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            ProbeStatus::Verified => "verified",
+            ProbeStatus::QuotaBlocked => "quota-blocked",
+            ProbeStatus::AuthFailed => "auth-failed",
+            ProbeStatus::Failed => "failed",
+            ProbeStatus::Unprobed => "unprobed",
+            ProbeStatus::Skipped => "skipped",
+        }
+    }
+    /// Whether the model belongs on the connection / in a combo. A
+    /// quota-blocked model is a real model whose budget is spent; a failed
+    /// or auth-rejected one is not evidence of anything routable.
+    fn routable(&self) -> bool {
+        matches!(
+            self,
+            ProbeStatus::Verified
+                | ProbeStatus::QuotaBlocked
+                | ProbeStatus::Unprobed
+                | ProbeStatus::Skipped
+        )
+    }
+}
+
+fn classify_probe(http_status: Option<u16>, body_has_error: bool) -> ProbeStatus {
+    match http_status {
+        Some(200..=299) if !body_has_error => ProbeStatus::Verified,
+        Some(429) | Some(402) => ProbeStatus::QuotaBlocked,
+        Some(401) | Some(403) => ProbeStatus::AuthFailed,
+        _ => ProbeStatus::Failed,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProbeOutcome {
+    status: ProbeStatus,
+    http_status: Option<u16>,
+    latency_ms: u64,
+    detail: String,
+}
+
+impl ProbeOutcome {
+    fn unprobed(detail: &str) -> Self {
+        Self {
+            status: ProbeStatus::Unprobed,
+            http_status: None,
+            latency_ms: 0,
+            detail: detail.to_string(),
+        }
+    }
+    fn skipped() -> Self {
+        Self {
+            status: ProbeStatus::Skipped,
+            http_status: None,
+            latency_ms: 0,
+            detail: format!("beyond the {MAX_PROBE_MODELS}-model probe budget"),
+        }
+    }
+    fn to_json(&self) -> Value {
+        json!({
+            "status": self.status.as_str(),
+            "httpStatus": self.http_status,
+            "latencyMs": self.latency_ms,
+            "detail": self.detail,
+        })
+    }
+}
+
+/// The registry entry discovery/probes build requests from. A known
+/// provider keeps its real entry (format, auth header, extra headers); an
+/// unknown catalog provider gets a synthesized OpenAI-compatible entry —
+/// in memory only, so a preview never registers anything.
+fn probe_entry(
+    state: &AppState,
+    connection_provider: &str,
+    base_url: &str,
+    models: &[String],
+) -> RegistryEntry {
+    if let Some(entry) = state.registry.get(connection_provider) {
+        return (*entry).clone();
+    }
+    RegistryEntry {
+        id: connection_provider.to_string(),
+        aliases: Vec::new(),
+        format: Format::OpenAI,
+        base_url: base_url.to_string(),
+        auth_header: AuthHeader::Bearer,
+        auth_type: AuthType::ApiKey,
+        is_local: false,
+        force_stream: false,
+        url_suffix: "",
+        extra_headers: Vec::new(),
+        default_models: models.to_vec(),
+        chat_path: None,
+        is_cc: false,
+        passthrough_models: false,
+        compatible_api_type: StoredCompatApiType::None,
+        is_compatible: true,
+        requires_plain_string_content: false,
+    }
+}
+
+fn probe_body(format: Format, model: &str, max_tokens: u32) -> Value {
+    match format {
+        Format::Claude => json!({
+            "model": model, "stream": false, "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "ping"}]
+        }),
+        Format::Gemini => json!({
+            "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+            "generationConfig": {"maxOutputTokens": max_tokens}
+        }),
+        Format::OpenAIResponses => json!({
+            "model": model, "stream": false, "max_output_tokens": max_tokens,
+            "input": "ping"
+        }),
+        Format::OpenAI => json!({
+            "model": model, "stream": false, "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "ping"}]
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quota plan: catalog hints -> account limits + shared pools
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct QuotaPlan {
+    account: LimitSet,
+    /// `(poolKey, limits)` per shared-budget pool among the selected models.
+    pools: Vec<(String, LimitSet)>,
+    /// Hints we deliberately do not enforce (one-time credits are not a
+    /// recurring window; neurons need a per-model conversion rate the
+    /// catalog does not publish). Reported, never silently dropped.
+    unenforced: Vec<Value>,
+    warnings: Vec<String>,
+}
+
+fn min_into(slot: &mut Option<u64>, value: Option<u64>) {
+    if let Some(value) = value.filter(|v| *v > 0) {
+        *slot = Some(slot.map_or(value, |current| current.min(value)));
+    }
+}
+
+/// Fold one model's hint into a limit set. Aggregation is `min` across
+/// models: the account/pool ceiling must respect the most restrictive
+/// model in it, and a shared pool budget repeated on every member is
+/// taken once, never summed.
+fn fold_hint(set: &mut LimitSet, model: &CatalogModel) {
+    let hint = &model.quota_hint;
+    min_into(&mut set.rpm, hint.rpm);
+    min_into(&mut set.rph, hint.rph);
+    min_into(&mut set.rpd, hint.rpd);
+    min_into(&mut set.tpm, hint.tpm);
+    min_into(&mut set.tpd, hint.tpd);
+    min_into(&mut set.tp_month, hint.monthly_tokens);
+}
+
+fn quota_plan(selected: &[&CatalogModel]) -> QuotaPlan {
+    let mut plan = QuotaPlan::default();
+    let mut pool_sets: BTreeMap<String, LimitSet> = BTreeMap::new();
+    let mut credits: BTreeMap<String, u64> = BTreeMap::new();
+    let mut neurons: BTreeMap<String, u64> = BTreeMap::new();
+    let mut uncertain_applied = false;
+    let mut non_recurring_monthly = false;
+
+    for model in selected {
+        let hint = &model.quota_hint;
+        let shared = hint.shared_pool || model.pool_key.is_some();
+        let numeric = hint.rpm.is_some()
+            || hint.rph.is_some()
+            || hint.rpd.is_some()
+            || hint.tpm.is_some()
+            || hint.tpd.is_some()
+            || hint.monthly_tokens.is_some();
+        if numeric && hint.uncertain {
+            uncertain_applied = true;
+        }
+        if hint.monthly_tokens.is_some()
+            && matches!(model.category.as_deref(), Some("credits") | Some("trial"))
+        {
+            non_recurring_monthly = true;
+        }
+        match (&model.pool_key, shared) {
+            (Some(pool_key), true) => {
+                fold_hint(pool_sets.entry(pool_key.clone()).or_default(), model)
+            }
+            _ => fold_hint(&mut plan.account, model),
+        }
+        if let Some(amount) = hint.credit_tokens.filter(|v| *v > 0) {
+            let key = model
+                .pool_key
+                .clone()
+                .unwrap_or_else(|| model.id.clone());
+            let slot = credits.entry(key).or_insert(amount);
+            *slot = (*slot).min(amount);
+        }
+        if let Some(amount) = hint.neurons_per_day.filter(|v| *v > 0) {
+            let key = model
+                .pool_key
+                .clone()
+                .unwrap_or_else(|| model.id.clone());
+            let slot = neurons.entry(key).or_insert(amount);
+            *slot = (*slot).min(amount);
+        }
+    }
+
+    for (pool_key, set) in pool_sets {
+        if set.is_empty() {
+            plan.warnings.push(format!(
+                "pool '{pool_key}' is catalogued as a shared budget but publishes no numeric limit; no pool created"
+            ));
+        } else {
+            plan.pools.push((pool_key, set));
+        }
+    }
+    for (scope, amount) in credits {
+        plan.unenforced.push(json!({
+            "kind": "creditTokens",
+            "scope": scope,
+            "amount": amount,
+            "note": "one-time signup credit, not a recurring window; reported only, never counted in recurring budget math",
+        }));
+    }
+    for (scope, amount) in neurons {
+        plan.unenforced.push(json!({
+            "kind": "neuronsPerDay",
+            "scope": scope,
+            "amount": amount,
+            "note": "neuron budgets need a per-model units-per-1k-tokens rate the catalog does not publish; use upstream quota fetching where supported",
+        }));
+    }
+    if uncertain_applied {
+        plan.warnings.push(
+            "some applied quota hints are marked uncertain by their source; learned limits from real 429s will refine them"
+                .to_string(),
+        );
+    }
+    if non_recurring_monthly {
+        plan.warnings.push(
+            "a trial/credit model's monthly token figure was applied as a monthly cap; it limits spend, it does not promise the offer renews"
+                .to_string(),
+        );
+    }
+    if plan.account.is_empty() && plan.pools.is_empty() && plan.unenforced.is_empty() {
+        plan.warnings.push(
+            "the catalog publishes no numeric quota for the selected models; no limits applied — learned limits from real 429s are the backstop"
+                .to_string(),
+        );
+    }
+    plan
+}
+
+/// Pool id for one connection's share of a catalog pool. The connection id
+/// is part of it on purpose: a poolKey budget is shared across *models*
+/// within one account, so two accounts of the same provider each need
+/// their own pool or they would halve each other's free quota.
+fn pool_id(pool_key: &str, connection_id: &str) -> String {
+    let sanitize = |raw: &str| -> String {
+        raw.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    };
+    let conn = sanitize(connection_id);
+    let budget = 64usize.saturating_sub("free--".len() + conn.len());
+    let pool: String = sanitize(pool_key).chars().take(budget).collect();
+    format!("free-{}-{conn}", pool.trim_matches('-'))
+}
+
+fn limit_json(set: &LimitSet) -> Value {
+    let mut value = serde_json::to_value(set).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("windows");
+        obj.retain(|_, v| !v.is_null());
+    }
+    value
+}
+
+// ---------------------------------------------------------------------------
+// Discovery + probes (network, egress-pinned, fail-soft)
+// ---------------------------------------------------------------------------
+
+struct Discovery {
+    attempted: bool,
+    ok: bool,
+    latency_ms: u64,
+    models: Vec<String>,
+    metadata: HashMap<String, crate::registry::ModelMetadata>,
+    error: Option<String>,
+}
+
+impl Discovery {
+    fn not_attempted() -> Self {
+        Self {
+            attempted: false,
+            ok: false,
+            latency_ms: 0,
+            models: Vec::new(),
+            metadata: HashMap::new(),
+            error: None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn discover_models(
+    state: &Arc<AppState>,
+    entry: &RegistryEntry,
+    connection_provider: &str,
+    connection_id: &str,
+    proxy_url: Option<&str>,
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout_ms: u64,
+) -> Discovery {
+    let started = std::time::Instant::now();
+    let fail = |error: String| Discovery {
+        attempted: true,
+        ok: false,
+        latency_ms: started.elapsed().as_millis() as u64,
+        models: Vec::new(),
+        metadata: HashMap::new(),
+        error: Some(scrub(&error, api_key)),
+    };
+    let headers = match crate::upstream::executor::build_upstream_request(
+        &state.config,
+        &state.registry,
+        entry,
+        connection_provider,
+        "model",
+        false,
+        api_key.map(str::to_string),
+        Some(base_url.to_string()),
+    ) {
+        Ok((_, headers)) => headers,
+        Err(e) => return fail(e.message),
+    };
+    let url = crate::server::admin::models_url_for(base_url);
+    let resp = match crate::upstream::subscription::dispatch(
+        state,
+        connection_provider,
+        connection_id,
+        proxy_url,
+        &url,
+        reqwest::Method::GET,
+        headers,
+        None,
+        timeout_ms,
+        "model discovery network error",
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => return fail(e.message),
+    };
+    let status = resp.status().as_u16();
+    let text = if (200..300).contains(&status) {
+        resp.text_capped(crate::upstream::executor::MAX_CATALOG_BODY_BYTES)
+            .await
+    } else {
+        resp.error_text().await
+    };
+    let text = match text {
+        Ok(text) => text,
+        Err(e) => return fail(format!("body read failed: {e}")),
+    };
+    if !(200..300).contains(&status) {
+        return fail(format!("HTTP {status}: {text}"));
+    }
+    let body: Value = match serde_json::from_str(&text) {
+        Ok(body) => body,
+        Err(_) => return fail(format!("unparsable /models body: {text}")),
+    };
+    let (mut models, metadata) =
+        crate::server::admin::parse_models_list_with_metadata(entry.format, &body);
+    if models.is_empty() {
+        // Tolerate the bare-array shape some gateways return.
+        models = crate::server::providers_admin::model_ids_from_listing(&body);
+    }
+    models.sort();
+    models.dedup();
+    models.truncate(MAX_SYNCED_MODELS);
+    Discovery {
+        attempted: true,
+        ok: true,
+        latency_ms: started.elapsed().as_millis() as u64,
+        models,
+        metadata,
+        error: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_one(
+    state: Arc<AppState>,
+    entry: RegistryEntry,
+    connection_provider: String,
+    connection_id: String,
+    proxy_url: Option<String>,
+    base_url: String,
+    api_key: Option<String>,
+    model: String,
+    timeout_ms: u64,
+    max_tokens: u32,
+) -> ProbeOutcome {
+    let started = std::time::Instant::now();
+    let fail = |status: ProbeStatus, http: Option<u16>, detail: String| ProbeOutcome {
+        status,
+        http_status: http,
+        latency_ms: started.elapsed().as_millis() as u64,
+        detail: scrub(&detail, api_key.as_deref()),
+    };
+    let (url, headers) = match crate::upstream::executor::build_upstream_request(
+        &state.config,
+        &state.registry,
+        &entry,
+        &connection_provider,
+        &model,
+        false,
+        api_key.clone(),
+        Some(base_url),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return fail(ProbeStatus::Failed, None, e.message),
+    };
+    let payload = axum::body::Bytes::from(probe_body(entry.format, &model, max_tokens).to_string());
+    let resp = match crate::upstream::subscription::dispatch(
+        &state,
+        &connection_provider,
+        &connection_id,
+        proxy_url.as_deref(),
+        &url,
+        reqwest::Method::POST,
+        headers,
+        Some(payload),
+        timeout_ms,
+        "probe network error",
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => return fail(classify_probe(Some(e.status), false), Some(e.status), e.message),
+    };
+    let status = resp.status().as_u16();
+    let text = if (200..300).contains(&status) {
+        resp.text_capped(crate::upstream::executor::MAX_SUCCESS_BODY_BYTES)
+            .await
+    } else {
+        resp.error_text().await
+    };
+    let text = match text {
+        Ok(text) => text,
+        Err(e) => return fail(ProbeStatus::Failed, Some(status), format!("body read failed: {e}")),
+    };
+    let body_has_error = serde_json::from_str::<Value>(&text)
+        .map(|v| v.get("error").is_some_and(|e| !e.is_null()))
+        .unwrap_or(false);
+    let classified = classify_probe(Some(status), body_has_error);
+    let detail = match classified {
+        ProbeStatus::Verified => "connection ok".to_string(),
+        ProbeStatus::QuotaBlocked => format!("HTTP {status}: quota or rate limit reached"),
+        ProbeStatus::AuthFailed => format!("HTTP {status}: credential rejected"),
+        _ => format!("HTTP {status}: {text}"),
+    };
+    fail(classified, Some(status), detail)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_models(
+    state: &Arc<AppState>,
+    entry: &RegistryEntry,
+    connection_provider: &str,
+    connection_id: &str,
+    proxy_url: Option<&str>,
+    base_url: &str,
+    api_key: Option<&str>,
+    models: &[String],
+    timeout_ms: u64,
+    max_tokens: u32,
+) -> HashMap<String, ProbeOutcome> {
+    let mut outcomes: HashMap<String, ProbeOutcome> = HashMap::new();
+    for chunk in models.chunks(PROBE_CONCURRENCY) {
+        let mut set = tokio::task::JoinSet::new();
+        for model in chunk {
+            let model = model.clone();
+            let state = state.clone();
+            let entry = entry.clone();
+            let connection_provider = connection_provider.to_string();
+            let connection_id = connection_id.to_string();
+            let proxy_url = proxy_url.map(str::to_string);
+            let base_url = base_url.to_string();
+            let api_key = api_key.map(str::to_string);
+            set.spawn(async move {
+                let outcome = probe_one(
+                    state,
+                    entry,
+                    connection_provider,
+                    connection_id,
+                    proxy_url,
+                    base_url,
+                    api_key,
+                    model.clone(),
+                    timeout_ms,
+                    max_tokens,
+                )
+                .await;
+                (model, outcome)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((model, outcome)) = joined {
+                outcomes.insert(model, outcome);
+            }
+        }
+    }
+    outcomes
+}
+
+// ---------------------------------------------------------------------------
+// Handler
+// ---------------------------------------------------------------------------
+
+fn err(status: u16, message: impl Into<String>) -> Response {
+    crate::errors::ApiError::new(status, message).into()
+}
+
+async fn run(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    catalog_id: String,
+    body: axum::body::Bytes,
+    preview_only: bool,
+) -> Response {
+    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+        return e.into();
+    }
+    let req = match parse_request(&body) {
+        Ok(req) => req,
+        Err(message) => return err(400, message),
+    };
+    let dry_run = preview_only || req.dry_run;
+
+    let merged = merged_from_data_dir(&state.config.data_dir);
+    let Some(provider) = merged.providers.iter().find(|p| p.id == catalog_id) else {
+        return err(
+            404,
+            format!("no free-catalog provider '{catalog_id}' (unknown id or tombstoned locally)"),
+        );
+    };
+    if provider.status == "discontinued" {
+        return err(
+            422,
+            format!(
+                "free-catalog provider '{catalog_id}' is discontinued; restore it with a local override before onboarding"
+            ),
+        );
+    }
+    if matches!(provider.auth_type.as_str(), "oauth" | "cookie") {
+        return err(
+            422,
+            format!(
+                "free-catalog provider '{catalog_id}' uses {} auth, which one-click onboarding does not drive; add it through the existing connection flow",
+                provider.auth_type
+            ),
+        );
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let connections = state.provider_connections.all_unmasked();
+    let (matching_ids, _, _) = connection_state(provider, &connections);
+    let matching: Vec<&ProviderConnection> = connections
+        .iter()
+        .filter(|c| matching_ids.contains(&c.id))
+        .collect();
+
+    // Idempotency target: an explicit id, else the same key already stored
+    // for this catalog provider (under any family name), else — for keyless
+    // providers — the existing matching connection.
+    let mut connection_provider = connection_provider_id(&state, &provider.id);
+    let target: Option<ProviderConnection> = if let Some(id) = &req.connection_id {
+        match connections.iter().find(|c| &c.id == id) {
+            Some(conn) if matching_ids.contains(&conn.id) => Some(conn.clone()),
+            Some(_) => {
+                return err(
+                    409,
+                    format!("connection '{id}' exists but does not belong to catalog provider '{catalog_id}'"),
+                )
+            }
+            None => None,
+        }
+    } else if let Some(key) = &req.api_key {
+        matching
+            .iter()
+            .find(|c| c.api_key.as_deref().map(str::trim) == Some(key.as_str()))
+            .map(|c| (*c).clone())
+    } else if provider.auth_type == "none" {
+        matching.first().map(|c| (*c).clone())
+    } else {
+        None
+    };
+    if let Some(conn) = &target {
+        connection_provider = conn.provider.clone();
+    }
+    let planned_id = target
+        .as_ref()
+        .map(|c| c.id.clone())
+        .or_else(|| req.connection_id.clone())
+        .unwrap_or_else(|| format!("conn-{}", crate::server::security::random_id(8)));
+
+    // Base URL: operator > existing connection > catalog > registry
+    // default. Never guessed beyond those four named sources.
+    let policy = if req.allow_internal {
+        SsrfPolicy::AllowInternal
+    } else {
+        SsrfPolicy::PublicOnly
+    };
+    let registry_base = if state.registry.contains(&provider.id) {
+        state.config.base_url_for(&state.registry, &provider.id)
+    } else {
+        None
+    };
+    let candidates: Vec<(&str, Option<String>)> = vec![
+        ("operator", req.base_url.clone()),
+        (
+            "existing-connection",
+            target.as_ref().and_then(|c| c.base_url.clone()),
+        ),
+        ("catalog", provider.base_url.clone()),
+        ("registry", registry_base),
+    ];
+    let mut base_url: Option<String> = None;
+    let mut base_url_source: Option<&str> = None;
+    for (source, candidate) in candidates {
+        let Some(candidate) = candidate.filter(|b| !b.trim().is_empty()) else {
+            continue;
+        };
+        if !crate::config::is_usable_base_url(&candidate) {
+            if source == "operator" {
+                return err(400, "baseUrl is a placeholder/example URL; supply the provider's real API base URL");
+            }
+            warnings.push(format!("{source} base URL is a placeholder and was ignored"));
+            continue;
+        }
+        match validate_base_url(&candidate, policy) {
+            Ok(valid) => {
+                base_url = Some(valid.trim_end_matches('/').to_string());
+                base_url_source = Some(source);
+                break;
+            }
+            Err(e) => {
+                if source == "operator" {
+                    return err(400, format!("invalid baseUrl: {e}"));
+                }
+                warnings.push(format!("{source} base URL rejected ({e}); supply baseUrl explicitly"));
+            }
+        }
+    }
+    let requires_base_url = base_url.is_none();
+    if let (Some(chosen), Some(catalog_base)) = (&base_url, &provider.base_url) {
+        if host_of(chosen) != host_of(catalog_base) {
+            warnings.push(
+                "the chosen base URL host differs from the catalogued host; the operator key will be sent to the chosen host"
+                    .to_string(),
+            );
+        }
+    }
+
+    // Key: supplied, else the existing connection's (re-adding must not
+    // demand a re-paste), else required unless the offer is keyless.
+    if let Some(key) = &req.api_key {
+        if !crate::config::is_usable_api_key(key) {
+            return err(400, "apiKey looks like a placeholder; paste the provider key");
+        }
+    }
+    let effective_key: Option<String> = req.api_key.clone().or_else(|| {
+        target
+            .as_ref()
+            .and_then(|c| c.api_key.clone())
+            .filter(|k| crate::config::is_usable_api_key(k))
+    });
+    let requires_api_key = provider.auth_type != "none" && effective_key.is_none();
+
+    let proxy_url = match &req.proxy_url {
+        Some(raw) => match validate_proxy_url_of(Some(raw)) {
+            Ok(valid) => valid,
+            Err(e) => return err(400, e),
+        },
+        None => target.as_ref().and_then(|c| c.proxy_url.clone()),
+    };
+    let name = req
+        .name
+        .clone()
+        .or_else(|| target.as_ref().map(|c| c.name.clone()).filter(|n| !n.is_empty()))
+        .unwrap_or_else(|| {
+            if provider.name.is_empty() {
+                provider.id.clone()
+            } else {
+                provider.name.clone()
+            }
+        });
+    let enabled = req
+        .enabled
+        .unwrap_or_else(|| target.as_ref().map(|c| c.enabled).unwrap_or(true));
+
+    // Selected models: the operator's list, else every active catalog model.
+    let catalog_models: HashMap<&str, &CatalogModel> = provider
+        .models
+        .iter()
+        .map(|m| (m.id.as_str(), m))
+        .collect();
+    let selected: Vec<String> = match &req.models {
+        Some(models) => models.clone(),
+        None => provider
+            .models
+            .iter()
+            .filter(|m| m.status == "active")
+            .map(|m| m.id.clone())
+            .collect(),
+    };
+    if selected.is_empty() {
+        return err(
+            422,
+            format!("free-catalog provider '{catalog_id}' has no active catalog models; supply models explicitly"),
+        );
+    }
+    for model in &selected {
+        match catalog_models.get(model.as_str()) {
+            Some(catalog_model) if catalog_model.status != "active" => warnings.push(format!(
+                "model '{model}' is {} in the catalog and was selected anyway",
+                catalog_model.status
+            )),
+            None => warnings.push(format!(
+                "model '{model}' is not in the catalog; its free status is unverified"
+            )),
+            _ => {}
+        }
+    }
+
+    // Discovery + probes. Both are skipped (not failed) when the wizard
+    // has not supplied a base URL / key yet, so a preview can still render
+    // the plan and name what is missing.
+    let network_ready = base_url.is_some() && !requires_api_key;
+    let entry = base_url
+        .as_deref()
+        .map(|base| probe_entry(&state, &connection_provider, base, &selected));
+    let discovery = if req.discover && network_ready {
+        discover_models(
+            &state,
+            entry.as_ref().expect("entry when base present"),
+            &connection_provider,
+            &planned_id,
+            proxy_url.as_deref(),
+            base_url.as_deref().expect("base when network ready"),
+            effective_key.as_deref(),
+            req.probe_timeout_ms.max(DEFAULT_PROBE_TIMEOUT_MS),
+        )
+        .await
+    } else {
+        Discovery::not_attempted()
+    };
+    if discovery.attempted && !discovery.ok {
+        warnings.push(
+            "model discovery failed; falling back to the catalog model list".to_string(),
+        );
+    }
+    let probed_models: Vec<String> = if req.probe && network_ready {
+        selected.iter().take(req.probe_limit).cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let outcomes: HashMap<String, ProbeOutcome> = if probed_models.is_empty() {
+        HashMap::new()
+    } else {
+        probe_models(
+            &state,
+            entry.as_ref().expect("entry when base present"),
+            &connection_provider,
+            &planned_id,
+            proxy_url.as_deref(),
+            base_url.as_deref().expect("base when network ready"),
+            effective_key.as_deref(),
+            &probed_models,
+            req.probe_timeout_ms,
+            req.probe_max_tokens,
+        )
+        .await
+    };
+
+    let discovered_set: HashSet<&str> = discovery.models.iter().map(String::as_str).collect();
+    let mut model_rows: Vec<Value> = Vec::new();
+    let mut routable: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, model) in selected.iter().enumerate() {
+        let outcome = if let Some(outcome) = outcomes.get(model) {
+            outcome.clone()
+        } else if req.probe && network_ready && index >= req.probe_limit {
+            ProbeOutcome::skipped()
+        } else if !req.probe {
+            ProbeOutcome::unprobed("probing disabled for this call")
+        } else if requires_base_url {
+            ProbeOutcome::unprobed("no base URL resolved yet")
+        } else if requires_api_key {
+            ProbeOutcome::unprobed("no api key supplied yet")
+        } else {
+            ProbeOutcome::unprobed("not probed")
+        };
+        *counts.entry(outcome.status.as_str()).or_default() += 1;
+        if outcome.status.routable() {
+            routable.push(model.clone());
+        } else {
+            failed.push(model.clone());
+        }
+        let catalog_model = catalog_models.get(model.as_str());
+        model_rows.push(json!({
+            "id": model,
+            "source": if catalog_model.is_some() { "catalog" } else { "operator" },
+            "category": catalog_model.and_then(|m| m.category.clone()),
+            "poolKey": catalog_model.and_then(|m| m.pool_key.clone()),
+            "discovered": if discovery.ok { json!(discovered_set.contains(model.as_str())) } else { Value::Null },
+            "selected": true,
+            "routable": outcome.status.routable(),
+            "probe": outcome.to_json(),
+        }));
+    }
+    let extra_models: Vec<&String> = discovery
+        .models
+        .iter()
+        .filter(|m| !catalog_models.contains_key(m.as_str()))
+        .collect();
+
+    // Quota plan from the selected active catalog models.
+    let quota_models: Vec<&CatalogModel> = selected
+        .iter()
+        .filter_map(|id| catalog_models.get(id.as_str()).copied())
+        .filter(|m| m.status == "active")
+        .collect();
+    let plan = quota_plan(&quota_models);
+    warnings.extend(plan.warnings.iter().cloned());
+    let prior_quota = state.quota.limits();
+    let account_kept = !plan.account.is_empty()
+        && prior_quota
+            .accounts
+            .get(&planned_id)
+            .is_some_and(|existing| existing != &plan.account)
+        && !req.quota_overwrite;
+    let pool_rows: Vec<Value> = plan
+        .pools
+        .iter()
+        .map(|(pool_key, set)| {
+            let id = pool_id(pool_key, &planned_id);
+            let kept = prior_quota
+                .pools
+                .iter()
+                .find(|p| p.id == id)
+                .is_some_and(|existing| existing.limits != *set)
+                && !req.quota_overwrite;
+            json!({
+                "id": id,
+                "name": format!("{} free pool ({pool_key})", provider.name),
+                "poolKey": pool_key,
+                "limits": limit_json(set),
+                "keptExisting": kept,
+            })
+        })
+        .collect();
+    let quota_json = json!({
+        "apply": req.apply_quota,
+        "accountLimits": if plan.account.is_empty() { Value::Null } else { limit_json(&plan.account) },
+        "accountLimitsKeptExisting": account_kept,
+        "pools": pool_rows,
+        "unenforced": plan.unenforced,
+    });
+
+    // Combo offer (always) / creation (opt-in).
+    let combo_name = req
+        .combo_name
+        .clone()
+        .unwrap_or_else(|| format!("free-{}", provider.id));
+    let combo_targets: Vec<String> = routable
+        .iter()
+        .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
+        .map(|model| format!("{connection_provider}/{model}"))
+        .collect();
+    let combo_truncated = routable.len() > combo_targets.len();
+    let existing_combo = state.combos.get(&combo_name);
+    let config_combo_exists = state.config.combos.iter().any(|c| c.name == combo_name);
+    let combo_offer = json!({
+        "suggestedName": combo_name,
+        "exists": existing_combo.is_some() || config_combo_exists,
+        "targets": combo_targets,
+        "truncated": combo_truncated,
+        "note": "auto/best-free is a reserved built-in and is never written; a family combo is the offer",
+    });
+    if req.combo_create && !dry_run {
+        if config_combo_exists {
+            return err(
+                409,
+                format!("combo '{combo_name}' is defined in config and is read-only; choose another combo name"),
+            );
+        }
+        if combo_targets.is_empty() {
+            return err(422, "no routable models to put in a combo");
+        }
+        let probe_combo = ManagedCombo {
+            id: String::new(),
+            name: combo_name.clone(),
+            strategy: req.combo_strategy.clone(),
+            providers: combo_targets.clone(),
+            models: Vec::new(),
+            targets: combo_targets
+                .iter()
+                .map(|spec| ComboTarget {
+                    target: spec.clone(),
+                    connection_id: Some(planned_id.clone()),
+                    enabled: true,
+                    ..Default::default()
+                })
+                .collect(),
+            enabled: true,
+            default_model: None,
+            tags: Vec::new(),
+            created_at_ms: 0,
+        };
+        if let Err(message) = validate_combo(&probe_combo) {
+            return err(400, message);
+        }
+    }
+
+    let discovery_json = json!({
+        "attempted": discovery.attempted,
+        "ok": discovery.ok,
+        "latencyMs": discovery.latency_ms,
+        "modelCount": discovery.models.len(),
+        "extraModels": extra_models.iter().take(20).collect::<Vec<_>>(),
+        "extraModelCount": extra_models.len(),
+        "error": discovery.error,
+    });
+    let connection_json = |created: bool| {
+        json!({
+            "id": planned_id,
+            "provider": connection_provider,
+            "name": name,
+            "baseUrl": base_url,
+            "enabled": enabled,
+            "existing": target.is_some(),
+            "created": created,
+            "apiKeyMasked": effective_key.as_deref().map(mask_key),
+            "models": routable,
+            "hiddenModels": failed,
+        })
+    };
+    let base_response = |applied: bool, created: bool, combo_result: Value| {
+        let connections_now = state.provider_connections.all_unmasked();
+        let today = today_iso();
+        json!({
+            "ok": true,
+            "dryRun": dry_run,
+            "applied": applied,
+            "providerId": provider.id,
+            "catalogProvider": render_provider(&state, provider, &connections_now, true, &today),
+            "connection": connection_json(created),
+            "baseUrl": base_url,
+            "baseUrlSource": base_url_source,
+            "requiresBaseUrl": requires_base_url,
+            "requiresApiKey": requires_api_key,
+            "authType": provider.auth_type,
+            "signupUrl": provider.signup_url,
+            "discovery": discovery_json,
+            "models": model_rows,
+            "probeBudget": {
+                "limit": req.probe_limit,
+                "probed": outcomes.len(),
+                "maxModels": MAX_PROBE_MODELS,
+                "maxTokensPerModel": req.probe_max_tokens,
+                "timeoutMs": req.probe_timeout_ms,
+                "concurrency": PROBE_CONCURRENCY,
+                "counts": counts,
+            },
+            "quota": quota_json,
+            "comboOffer": combo_offer,
+            "combo": combo_result,
+            "warnings": warnings,
+        })
+    };
+
+    if dry_run {
+        return Json(base_response(false, false, Value::Null)).into_response();
+    }
+    if requires_base_url {
+        return err(
+            422,
+            format!(
+                "no base URL is catalogued for '{catalog_id}' and none was supplied; pass baseUrl (the provider's OpenAI-compatible API root) — it is never guessed"
+            ),
+        );
+    }
+    if requires_api_key {
+        return err(
+            422,
+            format!("catalog provider '{catalog_id}' needs an api key; pass apiKey from the provider's signup page"),
+        );
+    }
+    let probed = outcomes.len();
+    let auth_failed = outcomes
+        .values()
+        .filter(|o| o.status == ProbeStatus::AuthFailed)
+        .count();
+    let verified_or_quota = outcomes
+        .values()
+        .filter(|o| matches!(o.status, ProbeStatus::Verified | ProbeStatus::QuotaBlocked))
+        .count();
+    if probed > 0 && verified_or_quota == 0 && auth_failed == probed {
+        state.audit(
+            "free_catalog.onboarding_add",
+            format!("provider={catalog_id} id={planned_id} rejected: credential rejected by every probed model"),
+            false,
+        );
+        return err(
+            422,
+            "every probed model rejected the credential; check the api key and baseUrl, or retry with probe:false to store the connection anyway",
+        );
+    }
+    if routable.is_empty() {
+        return err(
+            422,
+            "no selected model is routable after probing; fix the baseUrl/key or retry with probe:false to store the connection anyway",
+        );
+    }
+
+    // ---- writes, with rollback -------------------------------------------
+    let prior_conn = target.clone();
+    let prior_combo = existing_combo.clone();
+    let prior_overlay = state
+        .credentials_overlay
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&connection_provider)
+        .cloned();
+    let registry_existed = state.registry.contains(&connection_provider);
+
+    let rollback = |state: &Arc<AppState>, created_combo_id: Option<&str>| {
+        // Combo first (it pins the connection), then quota, then the
+        // connection and the live registry/overlay state it touched.
+        if req.combo_create {
+            match &prior_combo {
+                Some(combo) => {
+                    state.combos.upsert(combo.clone());
+                }
+                None => {
+                    if let Some(id) = created_combo_id {
+                        state.combos.remove(id);
+                    }
+                }
+            }
+        }
+        let _ = prior_quota.save(&state.config.data_dir);
+        state.quota.set_limits(prior_quota.clone());
+        match &prior_conn {
+            Some(conn) => {
+                let mut restored = conn.clone();
+                let _ = crate::server::admin::apply_connection(state, &mut restored);
+                let _ = state.provider_connections.upsert(restored);
+            }
+            None => {
+                let _ = state.provider_connections.remove(&planned_id);
+                let still_used = state
+                    .provider_connections
+                    .all_unmasked()
+                    .iter()
+                    .any(|c| c.provider == connection_provider);
+                if !registry_existed && !still_used {
+                    state.registry.unregister(&connection_provider);
+                }
+                let mut overlay = state
+                    .credentials_overlay
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                match &prior_overlay {
+                    Some(cred) => {
+                        overlay.insert(connection_provider.clone(), cred.clone());
+                    }
+                    None => {
+                        overlay.remove(&connection_provider);
+                    }
+                }
+            }
+        }
+        crate::server::admin::refresh_account_pool(state, &connection_provider);
+    };
+
+    let mut conn = target.clone().unwrap_or_default();
+    conn.id = planned_id.clone();
+    conn.provider = connection_provider.clone();
+    conn.name = name.clone();
+    conn.api_key = effective_key.clone();
+    conn.base_url = base_url.clone();
+    conn.proxy_url = proxy_url.clone();
+    conn.enabled = enabled;
+    if conn.created_at_ms == 0 {
+        conn.created_at_ms = crate::server::security::now_ms();
+    }
+    for model in &routable {
+        if !conn.model_list.contains(model) {
+            conn.model_list.push(model.clone());
+        }
+    }
+    conn.model_list.retain(|m| !failed.contains(m) || !selected.contains(m));
+    if discovery.ok {
+        conn.synced_models = discovery.models.clone();
+        for (model, metadata) in &discovery.metadata {
+            conn.model_metadata.insert(model.clone(), metadata.clone());
+        }
+        conn.synced_at_ms = crate::server::security::now_ms();
+    } else if conn.synced_models.is_empty() {
+        conn.synced_models = routable.clone();
+    }
+    conn.hidden_models.retain(|m| !routable.contains(m));
+    for model in &failed {
+        if !conn.hidden_models.contains(model) {
+            conn.hidden_models.push(model.clone());
+        }
+    }
+
+    if let Err(message) = crate::server::admin::apply_connection(&state, &mut conn) {
+        state.audit(
+            "free_catalog.onboarding_add",
+            format!("provider={catalog_id} id={planned_id} rejected: {message}"),
+            false,
+        );
+        return err(400, message);
+    }
+    if let Err(message) = state.provider_connections.upsert(conn.clone()) {
+        rollback(&state, None);
+        state.audit(
+            "free_catalog.onboarding_add",
+            format!("provider={catalog_id} id={planned_id} persist failed; rolled back"),
+            false,
+        );
+        return err(500, format!("could not persist connection (rolled back): {message}"));
+    }
+    crate::server::admin::refresh_account_pool(&state, &connection_provider);
+
+    // Quota defaults. Existing operator limits are kept unless overwrite
+    // was asked for: onboarding must not silently widen or narrow a budget
+    // the operator already tuned.
+    if req.apply_quota && (!plan.account.is_empty() || !plan.pools.is_empty()) {
+        let mut doc: QuotaLimits = prior_quota.clone();
+        if !plan.account.is_empty()
+            && (req.quota_overwrite || !doc.accounts.contains_key(&planned_id))
+        {
+            doc.accounts.insert(planned_id.clone(), plan.account.clone());
+        }
+        for (pool_key, set) in &plan.pools {
+            let id = pool_id(pool_key, &planned_id);
+            match doc.pools.iter_mut().find(|p| p.id == id) {
+                Some(existing) => {
+                    if req.quota_overwrite {
+                        existing.limits = set.clone();
+                    }
+                    if !existing
+                        .members
+                        .iter()
+                        .any(|m| m.connection_id == planned_id)
+                    {
+                        existing.members.push(PoolMember {
+                            provider: Some(connection_provider.clone()),
+                            connection_id: planned_id.clone(),
+                        });
+                    }
+                }
+                None => doc.pools.push(QuotaPool {
+                    id,
+                    name: format!("{} free pool ({pool_key})", provider.name)
+                        .chars()
+                        .take(120)
+                        .collect(),
+                    members: vec![PoolMember {
+                        provider: Some(connection_provider.clone()),
+                        connection_id: planned_id.clone(),
+                    }],
+                    limits: set.clone(),
+                    enabled: true,
+                }),
+            }
+        }
+        let quota_result = doc
+            .validate()
+            .map_err(|e| (400, e))
+            .and_then(|()| {
+                doc.save(&state.config.data_dir)
+                    .map_err(|e| (500, format!("could not write quota limits: {e}")))
+            });
+        match quota_result {
+            Ok(()) => state.quota.set_limits(doc),
+            Err((status, message)) => {
+                rollback(&state, None);
+                state.audit(
+                    "free_catalog.onboarding_add",
+                    format!("provider={catalog_id} id={planned_id} quota write failed; rolled back"),
+                    false,
+                );
+                return err(status, format!("{message} (rolled back)"));
+            }
+        }
+    }
+
+    // Optional combo, targets pinned to this connection so a sibling
+    // account is never substituted for the verified one.
+    let mut combo_result = Value::Null;
+    if req.combo_create {
+        let mut combo = prior_combo.clone().unwrap_or(ManagedCombo {
+            id: String::new(),
+            name: combo_name.clone(),
+            strategy: None,
+            providers: Vec::new(),
+            models: Vec::new(),
+            targets: Vec::new(),
+            enabled: true,
+            default_model: None,
+            tags: vec!["free-catalog".to_string()],
+            created_at_ms: 0,
+        });
+        if let Some(strategy) = &req.combo_strategy {
+            combo.strategy = Some(strategy.clone());
+        } else if combo.strategy.is_none() {
+            combo.strategy = Some("priority".to_string());
+        }
+        combo.enabled = true;
+        for spec in &combo_targets {
+            if !combo.targets.iter().any(|t| &t.target == spec) {
+                combo.targets.push(ComboTarget {
+                    target: spec.clone(),
+                    connection_id: Some(planned_id.clone()),
+                    enabled: true,
+                    ..Default::default()
+                });
+            }
+        }
+        if let Err(message) = validate_combo(&combo).and_then(|()| {
+            crate::server::combos_admin::validate_combo_pins(
+                &combo,
+                |pin| {
+                    state
+                        .provider_connections
+                        .get(pin)
+                        .map(|connection| connection.provider)
+                },
+                |provider_id| state.registry.contains(provider_id),
+            )
+        }) {
+            rollback(&state, None);
+            state.audit(
+                "free_catalog.onboarding_add",
+                format!("provider={catalog_id} id={planned_id} combo rejected; rolled back"),
+                false,
+            );
+            return err(400, format!("{message} (rolled back)"));
+        }
+        let created = prior_combo.is_none();
+        let saved = state.combos.upsert(combo);
+        combo_result = json!({
+            "id": saved.id,
+            "name": saved.name,
+            "strategy": saved.strategy,
+            "created": created,
+            "targets": saved.member_specs(),
+        });
+    }
+
+    state.audit(
+        "free_catalog.onboarding_add",
+        format!(
+            "provider={catalog_id} id={planned_id} connection={connection_provider} models={} verified={} quota={} combo={}",
+            routable.len(),
+            counts.get("verified").copied().unwrap_or(0),
+            req.apply_quota,
+            req.combo_create,
+        ),
+        true,
+    );
+    let created = prior_conn.is_none();
+    (
+        axum::http::StatusCode::CREATED,
+        Json(base_response(true, created, combo_result)),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::free_catalog::QuotaHint;
+
+    fn model(id: &str, pool: Option<&str>, hint: QuotaHint) -> CatalogModel {
+        CatalogModel {
+            id: id.to_string(),
+            category: Some("permanent".to_string()),
+            status: "active".to_string(),
+            quota_hint: hint,
+            pool_key: pool.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shared_pool_budget_is_taken_once_not_summed() {
+        let hint = QuotaHint {
+            rpm: Some(20),
+            rpd: Some(50),
+            monthly_tokens: Some(1_200_000),
+            shared_pool: true,
+            ..Default::default()
+        };
+        let a = model("a:free", Some("openrouter-free"), hint.clone());
+        let b = model("b:free", Some("openrouter-free"), hint);
+        let plan = quota_plan(&[&a, &b]);
+        assert!(plan.account.is_empty(), "shared hints belong to the pool");
+        assert_eq!(plan.pools.len(), 1);
+        let set = &plan.pools[0].1;
+        assert_eq!(set.rpm, Some(20));
+        assert_eq!(set.rpd, Some(50));
+        assert_eq!(set.tp_month, Some(1_200_000), "pool budget must not double");
+    }
+
+    #[test]
+    fn account_limits_take_the_most_restrictive_model() {
+        let a = model(
+            "a",
+            None,
+            QuotaHint { rpm: Some(30), tpd: Some(500_000), ..Default::default() },
+        );
+        let b = model(
+            "b",
+            None,
+            QuotaHint { rpm: Some(10), tpd: Some(200_000), ..Default::default() },
+        );
+        let plan = quota_plan(&[&a, &b]);
+        assert_eq!(plan.account.rpm, Some(10));
+        assert_eq!(plan.account.tpd, Some(200_000));
+        assert!(plan.pools.is_empty());
+    }
+
+    #[test]
+    fn credits_and_neurons_are_reported_not_enforced() {
+        let a = model(
+            "a",
+            Some("seek"),
+            QuotaHint {
+                credit_tokens: Some(100_000_000),
+                neurons_per_day: Some(10_000),
+                shared_pool: true,
+                uncertain: true,
+                ..Default::default()
+            },
+        );
+        let plan = quota_plan(&[&a]);
+        assert!(plan.account.is_empty() && plan.pools.is_empty());
+        let kinds: Vec<&str> = plan
+            .unenforced
+            .iter()
+            .filter_map(|u| u["kind"].as_str())
+            .collect();
+        assert_eq!(kinds, ["creditTokens", "neuronsPerDay"]);
+    }
+
+    #[test]
+    fn pool_id_is_per_connection_and_within_caps() {
+        let a = pool_id("openrouter-free", "conn-abc123");
+        let b = pool_id("openrouter-free", "conn-def456");
+        assert_ne!(a, b, "two accounts must not share one free-quota pool");
+        assert!(a.len() <= 64);
+        let long = pool_id(&"x".repeat(200), "conn-abc123");
+        assert!(long.len() <= 64, "{long}");
+        assert!(long.ends_with("conn-abc123"), "connection id survives truncation: {long}");
+        let pool = QuotaPool {
+            id: a,
+            name: "x".into(),
+            members: vec![PoolMember {
+                provider: Some("openrouter".into()),
+                connection_id: "conn-abc123".into(),
+            }],
+            limits: LimitSet { rpm: Some(20), ..Default::default() },
+            enabled: true,
+        };
+        assert!(pool.validate().is_ok());
+    }
+
+    #[test]
+    fn probe_classification_separates_quota_from_auth_from_failure() {
+        assert_eq!(classify_probe(Some(200), false), ProbeStatus::Verified);
+        assert_eq!(classify_probe(Some(200), true), ProbeStatus::Failed);
+        assert_eq!(classify_probe(Some(429), false), ProbeStatus::QuotaBlocked);
+        assert_eq!(classify_probe(Some(402), false), ProbeStatus::QuotaBlocked);
+        assert_eq!(classify_probe(Some(401), false), ProbeStatus::AuthFailed);
+        assert_eq!(classify_probe(Some(404), false), ProbeStatus::Failed);
+        assert_eq!(classify_probe(None, false), ProbeStatus::Failed);
+        assert!(ProbeStatus::QuotaBlocked.routable());
+        assert!(!ProbeStatus::AuthFailed.routable());
+    }
+
+    #[test]
+    fn scrub_removes_the_key_from_upstream_snippets() {
+        let text = "bad key sk-secret-1234 supplied\nretry";
+        let out = scrub(text, Some("sk-secret-1234"));
+        assert!(!out.contains("sk-secret-1234"), "{out}");
+        assert!(out.contains("[redacted]"));
+        assert!(!out.contains('\n'));
+    }
+
+    #[test]
+    fn request_caps_are_enforced_not_trusted() {
+        let req = parse_request(
+            br#"{"apiKey":"k","probeLimit":999,"probeTimeoutMs":999999,"probeMaxTokens":9999,
+                 "quota":{"apply":false},"combo":{"create":true,"name":"free-x"}}"#,
+        )
+        .unwrap();
+        assert_eq!(req.probe_limit, MAX_PROBE_MODELS);
+        assert_eq!(req.probe_timeout_ms, MAX_PROBE_TIMEOUT_MS);
+        assert_eq!(req.probe_max_tokens, MAX_PROBE_TOKENS);
+        assert!(!req.apply_quota);
+        assert!(req.combo_create);
+        assert_eq!(req.combo_name.as_deref(), Some("free-x"));
+        assert!(parse_request(br#"{"models":[]}"#).is_err());
+        assert!(parse_request(br#"{"connectionId":"has space"}"#).is_err());
+    }
+}
