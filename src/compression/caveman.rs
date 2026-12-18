@@ -432,46 +432,72 @@ fn compress_text_for_role(text: &str, role: &str, config: &CavemanConfig, applie
         (text.to_string(), Vec::new())
     };
 
-    let padded_lower = format!(" {} ", working.to_lowercase());
+    // Run rules + cleanup to a bounded fixpoint. A single pass was not
+    // idempotent: `Hello, I want to ...` only exposes the anchored
+    // filler-phrase rule after the opener rule (later in the table) has
+    // run, so a second application — the post-translation pass, or a
+    // stacked `standard+standard` — rewrote the text again and broke
+    // the frozen prompt-cache prefix. The keyword prefilter is also
+    // recomputed per pass, since an earlier rule can create the keyword
+    // a later rule needs.
     let mut text_out = working;
-    for (idx, r) in RULES.iter().enumerate() {
-        if !config.skip_rules.is_empty() && config.skip_rules.iter().any(|s| *s == r.name) {
-            continue;
-        }
-        let ctx_ok = r.context == Ctx::All
-            || (role == "user" && r.context == Ctx::User)
-            || (role == "assistant" && r.context == Ctx::Assistant);
-        if !ctx_ok {
-            continue;
-        }
-        if config.intensity.rank() < r.min_intensity.rank() {
-            continue;
-        }
-        if !should_attempt_rule(r.name, &padded_lower) {
-            continue;
-        }
-        if let Some(Some(re)) = COMPILED.get(idx) {
-            if let Some(next) = apply_one_rule(&text_out, re, r) {
-                applied.push(r.name.to_string());
-                text_out = next;
+    let mut any_applied = false;
+    let mut recorded: Vec<&'static str> = Vec::new();
+    for _ in 0..3 {
+        let before = text_out.clone();
+        let padded_lower = format!(" {} ", text_out.to_lowercase());
+        for (idx, r) in RULES.iter().enumerate() {
+            if !config.skip_rules.is_empty() && config.skip_rules.iter().any(|s| *s == r.name) {
+                continue;
             }
+            let ctx_ok = r.context == Ctx::All
+                || (role == "user" && r.context == Ctx::User)
+                || (role == "assistant" && r.context == Ctx::Assistant);
+            if !ctx_ok {
+                continue;
+            }
+            if config.intensity.rank() < r.min_intensity.rank() {
+                continue;
+            }
+            if !should_attempt_rule(r.name, &padded_lower) {
+                continue;
+            }
+            if let Some(Some(re)) = COMPILED.get(idx) {
+                if let Some(next) = apply_one_rule(&text_out, re, r) {
+                    any_applied = true;
+                    if !recorded.contains(&r.name) {
+                        recorded.push(r.name);
+                        applied.push(r.name.to_string());
+                    }
+                    text_out = next;
+                }
+            }
+        }
+        if !any_applied {
+            // No rule fired: return the original bytes verbatim. Cleanup
+            // used to run unconditionally, rewriting double spaces,
+            // ellipses and sentence case in messages caveman had no
+            // business touching — changing the cached prefix for zero
+            // (or negative) savings.
+            return text.to_string();
+        }
+        if !is_code_dominant_text(&text_out) {
+            text_out = recapitalize_sentences(&cleanup_artifacts(&text_out));
+        }
+        if text_out == before {
+            break;
         }
     }
 
-    let normalized = if is_code_dominant_text(&text_out) {
-        text_out
-    } else {
-        recapitalize_sentences(&cleanup_artifacts(&text_out))
-    };
     // Restore is the LAST step: running cleanup on the restored text would
     // re-process the preserved blocks — collapsing the indentation of a diff's
     // `+/-` lines and losing the patch we just saved. Cleanup already ran on
     // the masked text above, so the seams are tidied without touching what
     // was protected.
     if blocks.is_empty() {
-        normalized
+        text_out
     } else {
-        restore_preserved_blocks(&normalized, &blocks)
+        restore_preserved_blocks(&text_out, &blocks)
     }
 }
 
@@ -625,6 +651,33 @@ mod tests {
         let text = out[0]["content"].as_str().unwrap();
         assert!(text.contains("Summary:"), "summary rule applied: {text}");
         assert!(stats.rules_applied.iter().any(|r| r == "summary_replacement"));
+    }
+
+    #[test]
+    fn compression_is_idempotent() {
+        // The opener rule exposes the anchored filler rule only after it
+        // runs; a single pass rewrote this again on re-application.
+        let msgs = json!([
+            {"role": "user", "content": "Hello, I want to fix the login bug in the auth module because the session token expires after five minutes and the refresh flow never triggers during the nightly automated test runs at all."},
+            {"role": "user", "content": "and now the live instruction that must stay verbatim for the current turn"}
+        ]);
+        let (once, _) = caveman_compress(&msgs, &CavemanConfig::default());
+        let (twice, _) = caveman_compress(&once, &CavemanConfig::default());
+        assert_eq!(once, twice);
+        assert!(!once[0]["content"].as_str().unwrap().to_lowercase().contains("i want to"));
+    }
+
+    #[test]
+    fn no_rule_fired_means_verbatim_bytes() {
+        // Cleanup must not rewrite a message no rule touched.
+        let original = "the  config   lives in the repo... and the values are listed below for reference during the migration review meeting tomorrow morning";
+        let msgs = json!([
+            {"role": "user", "content": original},
+            {"role": "user", "content": "and now the live instruction that must stay verbatim for the current turn"}
+        ]);
+        let (out, stats) = caveman_compress(&msgs, &CavemanConfig::default());
+        assert_eq!(out[0]["content"].as_str().unwrap(), original);
+        assert!(stats.rules_applied.is_empty());
     }
 
     #[test]
