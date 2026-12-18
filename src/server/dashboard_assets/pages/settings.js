@@ -656,8 +656,8 @@
       const d = load.data || { quotas: {}, settings: {}, cooldowns: [], modelCooldowns: [], overrides: [] };
       const post = (path, body, method) => api(path, { method: method || 'POST',
         headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
-      const reset = async (scope, label) => {
-        if (!window.confirm('Clear cooldowns for ' + label + '? Parked accounts become eligible immediately.')) return;
+      const reset = async (scope, label, btn) => {
+        if (!window.uiArmConfirm(btn, 'Confirm reset')) return;
         setBusy(label);
         try { const r = await post('/v1/resilience/reset', scope);
           toast('Cooldowns cleared for ' + label + ' (' + fmtExact(obj(r).cleared) + ' entries)');
@@ -681,8 +681,8 @@
         } catch (e) { toast((e && e.message) || 'Override failed', false); }
         setBusy('');
       };
-      const dropOverride = async (o) => {
-        if (!window.confirm('Remove the capability override for ' + o.model + '? Inferred capabilities apply again.')) return;
+      const dropOverride = async (o, btn) => {
+        if (!window.uiArmConfirm(btn, 'Confirm remove')) return;
         setBusy('override');
         try { await post('/v1/model-capability-overrides', { provider: o.provider, model: o.model }, 'DELETE');
           toast('Override removed for ' + o.model); load.reload();
@@ -771,7 +771,7 @@
           <div class="sys-grid">
             <${Card} title="Account cooldowns" sub="Per-account circuit state; reset makes parked accounts eligible now"
               actions=${html`<${Button} variant="ghost" sm disabled=${!!busy}
-                onClick=${() => reset({}, 'everything')}>Reset all<//>`}>
+                onClick=${(e) => reset({}, 'everything', e.currentTarget)}>Reset all<//>`}>
               <${DataTable} caption="Account cooldowns" wrapLabel="Account cooldowns, scrollable"
                 cols=${[{ key: 'provider', label: 'Provider' }, { key: 'left', label: 'Cooldown', align: 'right' },
                   { key: 'breaker', label: 'Breaker', align: 'right' }, { key: 'backoff', label: 'Backoff', align: 'right' },
@@ -783,7 +783,7 @@
                   : c.key === 'breaker' ? (N(r.breakerRemainingMs) > 0 ? fmtMs(r.breakerRemainingMs) + ' left' : 'closed')
                   : c.key === 'backoff' ? 'level ' + fmtExact(r.backoffLevel)
                   : html`<${Button} variant="ghost" sm disabled=${!!busy}
-                      onClick=${() => reset({ provider: r.provider }, r.provider)}>Reset<//>`} />
+                      onClick=${(e) => reset({ provider: r.provider }, r.provider, e.currentTarget)}>Reset<//>`} />
             <//>
             <${Card} title="Model cooldowns" sub="Per-model cooldowns and expiring bans">
               <${DataTable} caption="Model cooldowns" wrapLabel="Model cooldowns, scrollable"
@@ -795,7 +795,7 @@
                   : c.key === 'kind' ? (r.kind || 'cooldown')
                   : c.key === 'left' ? fmtMs(r.cooldownRemainingMs)
                   : html`<${Button} variant="ghost" sm disabled=${!!busy}
-                      onClick=${() => reset({ provider: r.provider, model: r.model }, r.model)}>Reset<//>`} />
+                      onClick=${(e) => reset({ provider: r.provider, model: r.model }, r.model, e.currentTarget)}>Reset<//>`} />
             <//>
           </div>
           <${Card} title="Model capability overrides"
@@ -817,7 +817,7 @@
                       rsn != null ? 'reasoning ' + (rsn ? 'yes' : 'no') : null,
                     ].filter(Boolean).join(' · ') || '—'; })()
                 : html`<${Button} variant="ghost" sm disabled=${!!busy}
-                    onClick=${() => dropOverride(r)}>Remove<//>`} />
+                    onClick=${(e) => dropOverride(r, e.currentTarget)}>Remove<//>`} />
             <div class="sys-form" style="margin-top:var(--sp-3)">
               <${Field} id="sys-ov-model" label="Model id">
                 <input class="ui-input" id="sys-ov-model" value=${ov.model} placeholder="e.g. claude-sonnet-4-5"

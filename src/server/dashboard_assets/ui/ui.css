@@ -891,3 +891,5 @@ input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate
 /* ── pager (DataList windowing) ─────────────────────────────────────────── */
 .ui-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-2) var(--sp-4);border-top:1px solid var(--table-cell-border);font-size:var(--fs-1);color:var(--color-text-muted);font-variant-numeric:tabular-nums}
 .ui-pager .ui-pager-range{margin-right:auto}
+
+.ui-armed { background: var(--ui-err) !important; color: #fff !important; border-color: var(--ui-err) !important; font-weight: 650; white-space: nowrap; }

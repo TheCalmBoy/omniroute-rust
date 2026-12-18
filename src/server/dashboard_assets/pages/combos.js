@@ -851,7 +851,7 @@
       };
 
       const runProbe = async () => {
-        if (!window.confirm('Probe targets sends a 1-token request to each candidate account. Continue?')) return;
+        if (!await window.uiConfirmDialog('Probe targets', 'Probe sends a 1-token request to each candidate account. Continue?', 'Probe')) return;
         setTesting(true); setProbe(null);
         try {
           const r = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: st.name.trim(), execute: true }) });
@@ -977,7 +977,7 @@
           title=${isNew ? 'New combo' : `Edit ${initial.name}`}
           sub="One name callers send as the model id; the strategy picks which step serves each request. Only settings the gateway honours are editable here."
           actions=${html`
-            <${Button} variant="ghost" onClick=${() => { if (!dirty || window.confirm('Discard unsaved changes?')) setPage('combos'); }}>Cancel<//>
+            <${Button} variant="ghost" onClick=${(e) => { if (!dirty || window.uiArmConfirm(e.currentTarget, 'Confirm discard')) setPage('combos'); }}>Cancel<//>
             ${dirty ? html`<${Badge} tone="warn">unsaved changes<//>` : null}
             <${Button} variant="ghost" icon="bolt" disabled=${testing || !st.name.trim()} onClick=${runTest}>${testing ? 'Testing…' : 'Test saved cascade'}<//>
             <${Button} variant="ghost" icon="send" disabled=${testing || !st.name.trim()} onClick=${runProbe}>Probe targets (1 token each)<//>
@@ -1068,7 +1068,7 @@
                         ${openNested.includes(t.uid) ? 'Hide members' : 'Show members'}</button>
                       ${n.combo.source !== 'config' ? html`<button type="button" class="ui-btn ghost sm"
                         aria-label=${`Edit nested combo ${n.name}`}
-                        onClick=${() => { if (!dirty || window.confirm('Discard unsaved changes and edit the nested combo?')) openEditor(n.combo); }}>Edit ${n.name}</button>` : null}`
+                        onClick=${(e) => { if (!dirty || window.uiArmConfirm(e.currentTarget, 'Confirm discard')) openEditor(n.combo); }}>Edit ${n.name}</button>` : null}`
                       : html`<${Badge}>virtual roster<//>`}
                   </span>`; })()}
                 ${t.enabled === false ? html`<${Badge}>disabled<//>` : null}
@@ -1256,7 +1256,7 @@
           <div class="ui-small ui-muted">More strategies (strict-random, latency-aware p2c, real-price cost) and runtime controls (retries, failover-on-429, concurrency, stickiness, per-step timeouts) need gateway support and are not shown as fake controls — flagged for eris, prioritised. Unknown strategy names are rejected by the gateway (400) instead of silently becoming Priority.</div>
         <//>
         <div class="cb-editor-foot">
-          <${Button} variant="ghost" onClick=${() => { if (!dirty || window.confirm('Discard unsaved changes?')) setPage('combos'); }}>Cancel<//>
+          <${Button} variant="ghost" onClick=${(e) => { if (!dirty || window.uiArmConfirm(e.currentTarget, 'Confirm discard')) setPage('combos'); }}>Cancel<//>
           <${Button} variant="primary" disabled=${saving} onClick=${save}>${saving ? 'Saving…' : st.id ? 'Save combo' : 'Create combo'}<//>
         </div>
       </div>`;
@@ -1550,7 +1550,7 @@
             }
             if (act === 'del') {
               if (combo.source === 'config') return;
-              if (!confirm(`Delete ${combo.name}? Requests naming it will fall through to the built-in router.`)) return;
+              if (!window.uiArmConfirm(btn)) return;
               try {
                 await api(`/v1/combos/managed/${encodeURIComponent(combo.id)}`, { method: 'DELETE' });
                 toast(`${combo.name} deleted`);

@@ -915,7 +915,7 @@
         try {
           const expiresAtMs = readExpiry();
           if (expiresAtMs && expiresAtMs <= Date.now()
-              && !confirm(aw('expiryPastConfirm', 'That expiry is in the past — the key will be expired immediately. Save anyway?'))) {
+              && !await window.uiConfirmDialog('Expiry in the past', aw('expiryPastConfirm', 'That expiry is in the past — the key will be expired immediately. Save anyway?'), 'Save anyway')) {
             saveBtn.disabled = false;
             return;
           }
@@ -1536,7 +1536,7 @@
             let expiresAtMs;
             try { expiresAtMs = readExpiry(); } catch (e) { toast(errText(e), false); return; }
             if (expiresAtMs && expiresAtMs <= Date.now()
-                && !confirm(aw('expiryPastConfirm', 'That expiry is in the past — the key will be expired immediately. Create anyway?'))) return;
+                && !await window.uiConfirmDialog('Expiry in the past', aw('expiryPastConfirm', 'That expiry is in the past — the key will be expired immediately. Create anyway?'), 'Create anyway')) return;
             btn.disabled = true;
             try {
               const v = await api('/v1/api-keys', {
@@ -1619,7 +1619,7 @@
       }
       if (btn.dataset.act === 'scope') { openScopeFor(entry); return; }
       if (btn.dataset.act === 'rotate') {
-        if (!confirm(aw('rotateConfirm', 'Issue a new secret for this key? The old one stops working immediately.'))) return;
+        if (!window.uiArmConfirm(btn, 'Confirm rotate')) return;
         btn.disabled = true;
         try {
           const v = await api('/v1/api-keys/' + encodeURIComponent(id) + '/rotate', { method: 'POST' });
@@ -1634,7 +1634,7 @@
         return;
       }
       if (btn.dataset.act === 'delete') {
-        if (!confirm(aw('revokeConfirm', 'Delete this key permanently? Clients using it stop working immediately.'))) return;
+        if (!window.uiArmConfirm(btn)) return;
         btn.disabled = true;
         try {
           await api('/v1/api-keys/' + encodeURIComponent(id), { method: 'DELETE' });
