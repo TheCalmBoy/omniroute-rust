@@ -1057,6 +1057,7 @@ dependencies = [
  "clap",
  "dashmap",
  "fancy-regex",
+ "flate2",
  "futures",
  "http-body-util",
  "hyper",
