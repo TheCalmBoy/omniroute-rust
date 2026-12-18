@@ -58,6 +58,13 @@ pub struct ProviderConnection {
     /// URL verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "chatPath")]
     pub chat_path: Option<String>,
+    /// Explicit search executor tag (`tavily` | `exa` | `brave` |
+    /// `serper`): this connection serves `/v1/search` through the
+    /// normalized search layer even when its provider id / base URL do
+    /// not name a known search API. `None` = infer from provider id /
+    /// base URL host, else not a search connection.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "searchProvider")]
+    pub search_provider: Option<String>,
     /// Optional outbound proxy for this connection's upstream traffic
     /// (`http://`, `socks5://` or `socks5h://`; see
     /// `crate::upstream::egress::Egress`). This is the "one proxy per account"
@@ -1269,6 +1276,7 @@ mod header_guard_tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -1622,6 +1630,7 @@ mod base_url_validation_tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -1662,6 +1671,7 @@ mod secret_file_permission_tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -1703,6 +1713,7 @@ mod connection_serialization_tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url,
             model_list: Vec::new(),
             synced_models: Vec::new(),

@@ -101,6 +101,18 @@ async fn sync_one(
     if crate::oauth::is_subscription_provider(&conn.provider) {
         return Ok(state.models_for_provider(&conn.provider).len());
     }
+    // Search APIs have no OpenAI /models listing either; syncing one
+    // would mark an empty roster authoritative and hide its `search`
+    // model from the catalogue.
+    if crate::search::SearchKind::resolve(
+        conn.search_provider.as_deref(),
+        &conn.provider,
+        conn.base_url.as_deref(),
+    )
+    .is_some()
+    {
+        return Ok(state.models_for_provider(&conn.provider).len());
+    }
     let (key, base) = connection_probe_creds(state, &conn);
     let Some(base) = base else {
         return Err(format!("no upstream base for '{}'", conn.provider));
@@ -120,13 +132,25 @@ async fn sync_one(
         Err(e) => return Err(format!("build request failed: {e}")),
     };
 
-    let resp = match state
-        .upstream
-        .execute(&models_url_for(&base), Method::GET, hdrs, None, 30_000)
-        .await
+    // Same egress dispatch as every other lane: a pinned proxy or
+    // assignment must not be bypassed by background sync traffic
+    // carrying the account's key.
+    let resp = match crate::upstream::subscription::dispatch(
+        state,
+        &conn.provider,
+        &conn.id,
+        conn.proxy_url.as_deref(),
+        &models_url_for(&base),
+        Method::GET,
+        hdrs,
+        None,
+        30_000,
+        "model sync network error",
+    )
+    .await
     {
         Ok(r) => r,
-        Err(e) => return Err(format!("network error: {e}")),
+        Err(e) => return Err(e.message.clone()),
     };
 
     let status = resp.status().as_u16();

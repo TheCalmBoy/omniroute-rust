@@ -1502,12 +1502,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 TryResult::Next(err) => {
                     // A free-lane budget/egress refusal is not a verdict
                     // about this model: do not cool the id, another free
-                    // model can still serve.
-                    if crate::opencode_free::is_free_lane_provider(&cand.provider)
-                        && (crate::opencode_free::is_free_usage_limit(err.status, &err.message)
-                            || err.code == crate::opencode_free_budget::QUOTA_ERROR_CODE
-                            || err.code == crate::opencode_free_budget::SATURATED_ERROR_CODE
-                            || err.code == crate::upstream::egress::EGRESS_ERROR_CODE)
+                    // model can still serve. An OAuth refresh failure is
+                    // likewise not an account verdict: cooling it would
+                    // lock the account out even after the operator fixes
+                    // the refresh token.
+                    if err.code == crate::oauth::REFRESH_ERROR_CODE
+                        || (crate::opencode_free::is_free_lane_provider(&cand.provider)
+                            && (crate::opencode_free::is_free_usage_limit(err.status, &err.message)
+                                || err.code == crate::opencode_free_budget::QUOTA_ERROR_CODE
+                                || err.code == crate::opencode_free_budget::SATURATED_ERROR_CODE
+                                || err.code == crate::upstream::egress::EGRESS_ERROR_CODE))
                     {
                         tracing::warn!(
                             provider = %cand.provider, model = %cand.model,
@@ -4384,10 +4388,39 @@ async fn try_candidate(
     // account the config/env credential still applies, so single-credential
     // setups are untouched.
     let account = ctx.account.clone();
-    let configured_key = match &account {
+    let mut configured_key = match &account {
         Some(a) => a.api_key.clone(),
         None => state.api_key_for(&cand.provider),
     };
+    // Generic OAuth account (refresh token + token endpoint in the
+    // connection metadata, no API key): the access token is the
+    // credential, refreshed before expiry through the same
+    // single-flight path subscription accounts use. A refresh failure
+    // fails this candidate over; it never silently dispatches with a
+    // dead token or locks the account out beyond this attempt.
+    let mut oauth_connection_id: Option<String> = None;
+    let mut oauth_token: Option<String> = None;
+    if configured_key.is_none()
+        && !free_lane
+        && !crate::oauth::is_subscription_provider(&cand.provider)
+    {
+        if let Some(a) = &account {
+            if let Some(conn) = state.provider_connections.get(&a.connection_id) {
+                if crate::oauth::has_oauth_credential(&conn) {
+                    match state.oauth.credentials(state, &conn.id, None).await {
+                        Ok(creds) => {
+                            oauth_token = creds
+                                .access_token
+                                .filter(|t| !t.trim().is_empty());
+                            configured_key = oauth_token.clone();
+                            oauth_connection_id = Some(conn.id.clone());
+                        }
+                        Err(e) => return TryResult::Next(e),
+                    }
+                }
+            }
+        }
+    }
     // Credential choice on the free lane is deliberate: a *keyed* call to a
     // Zen free model is gated by the workspace's "Allow free endpoints"
     // privacy setting, while the literal `public` credential answers. The
@@ -4511,34 +4544,71 @@ async fn try_candidate(
             _ => None,
         };
         let pinned_proxy = lane_proxy.or_else(|| account.as_ref().and_then(|a| a.proxy_url.clone()));
-        let (exit, headers) = match state.exit_for_egress(
-            &cand.provider,
-            &conn_id,
-            pinned_proxy.as_deref(),
-            &url,
-            None,
-            headers,
-        ) {
-            Ok(v) => v,
-            Err(e) => return TryResult::Next(e),
-        };
-        // The slot is taken here, at the wire: local refusals above
-        // (translation, egress resolution) never dispatched and must not
-        // consume the cap or inflate the terminal attempt count.
-        if !ctx.attempt_budget.try_take() {
-            return TryResult::Next(attempt_budget_error());
-        }
-        state
-            .upstream
-            .execute_via(
-                exit,
+        // One dispatch, plus exactly one refresh-and-retry when a
+        // generic-OAuth access token is rejected with 401. Each wire
+        // dispatch takes its own attempt-budget slot.
+        let mut headers = headers;
+        let mut attempt = 0;
+        loop {
+            let (exit, wire_headers) = match state.exit_for_egress(
+                &cand.provider,
+                &conn_id,
+                pinned_proxy.as_deref(),
                 &url,
-                reqwest::Method::POST,
-                headers,
-                Some(body_bytes),
-                state.config.request_timeout_ms,
-            )
-            .await
+                None,
+                headers.clone(),
+            ) {
+                Ok(v) => v,
+                Err(e) => return TryResult::Next(e),
+            };
+            // The slot is taken here, at the wire: local refusals above
+            // (translation, egress resolution) never dispatched and must not
+            // consume the cap or inflate the terminal attempt count.
+            if !ctx.attempt_budget.try_take() {
+                return TryResult::Next(attempt_budget_error());
+            }
+            let result = state
+                .upstream
+                .execute_via(
+                    exit,
+                    &url,
+                    reqwest::Method::POST,
+                    wire_headers,
+                    Some(body_bytes.clone()),
+                    state.config.request_timeout_ms,
+                )
+                .await;
+            let rejected = matches!(&result, Ok(resp) if resp.status().as_u16() == 401);
+            if rejected && attempt == 0 {
+                if let (Some(conn_id), Some(rejected_token)) =
+                    (&oauth_connection_id, &oauth_token)
+                {
+                    match state
+                        .oauth
+                        .credentials(state, conn_id, Some(rejected_token))
+                        .await
+                    {
+                        Ok(creds) => {
+                            oauth_token = creds
+                                .access_token
+                                .filter(|t| !t.trim().is_empty());
+                            headers.retain(|(name, _)| {
+                                !crate::upstream::executor::is_auth_header_name(name)
+                            });
+                            crate::upstream::executor::push_auth_header(
+                                &mut headers,
+                                wire_entry.auth_header,
+                                oauth_token.as_deref(),
+                            );
+                            attempt += 1;
+                            continue;
+                        }
+                        Err(e) => return TryResult::Next(e),
+                    }
+                }
+            }
+            break result;
+        }
     };
     let resp = match dispatched {
         Ok(r) => r,

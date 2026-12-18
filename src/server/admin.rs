@@ -521,6 +521,17 @@ fn conn_json(c: &ProviderConnection) -> Value {
             Some(url) => Value::String(crate::upstream::egress::mask_proxy_url(url)),
             None => Value::Null,
         },
+        "searchProvider": c.search_provider,
+        // OAuth status only: token presence + expiry + the non-secret
+        // routing metadata. Token values and client secrets (inside
+        // providerSpecificData) are never echoed.
+        "oauth": {
+            "hasAccessToken": c.oauth.access_token.as_ref().is_some_and(|t| !t.trim().is_empty()),
+            "hasRefreshToken": c.oauth.refresh_token.as_ref().is_some_and(|t| !t.trim().is_empty()),
+            "expiresAt": c.oauth.expires_at,
+            "tokenUrl": c.oauth.token_url(),
+            "clientId": c.oauth.metadata_str_any(&["clientId", "client_id"]),
+        },
         "models": c.model_list, "enabled": c.enabled,
         "syncedModels": c.synced_models, "syncedAtMs": c.synced_at_ms,
         "modelMetadata": c.model_metadata,
@@ -716,6 +727,59 @@ pub async fn provider_connections_update(
             .filter_map(|m| m.as_str().map(str::to_string))
             .collect();
     }
+    // `null`/empty clears the search tag (back to inference); a string
+    // sets it. Validation happens in `apply_connection`.
+    if let Some(tag) = body.get("search_provider").or_else(|| body.get("searchProvider")) {
+        if tag.is_null() {
+            conn.search_provider = None;
+        } else if let Some(tag) = tag.as_str() {
+            let tag = tag.trim();
+            conn.search_provider = (!tag.is_empty()).then(|| tag.to_string());
+        }
+    }
+    // OAuth credentials merge field-by-field so rotating a refresh
+    // token or setting `tokenUrl` does not wipe the stored client
+    // secret. `null` clears a field; providerSpecificData merges by
+    // key (null deletes the key).
+    if let Some(oauth) = body.get("oauth").and_then(|v| v.as_object()) {
+        for (keys, slot) in [
+            (["access_token", "accessToken"], &mut conn.oauth.access_token),
+            (["refresh_token", "refreshToken"], &mut conn.oauth.refresh_token),
+            (["id_token", "idToken"], &mut conn.oauth.id_token),
+            (["project_id", "projectId"], &mut conn.oauth.project_id),
+        ] {
+            if let Some(value) = keys.iter().find_map(|k| oauth.get(*k)) {
+                *slot = value.as_str().map(str::to_string);
+            }
+        }
+        if let Some(value) = oauth.get("expires_at").or_else(|| oauth.get("expiresAt")) {
+            conn.oauth.expires_at = value.as_u64();
+        }
+        if let Some(data) = oauth
+            .get("provider_specific_data")
+            .or_else(|| oauth.get("providerSpecificData"))
+        {
+            if data.is_null() {
+                conn.oauth.provider_specific_data = None;
+            } else if let Some(data) = data.as_object() {
+                let mut merged = conn
+                    .oauth
+                    .provider_specific_data
+                    .take()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                for (key, value) in data {
+                    if value.is_null() {
+                        merged.remove(key);
+                    } else {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                }
+                conn.oauth.provider_specific_data =
+                    (!merged.is_empty()).then(|| Value::Object(merged));
+            }
+        }
+    }
     // Only a change that can alter the upstream roster needs a refresh; hiding
     // a model or renaming a connection must not hit `/models` again.
     let sync_relevant_change = before.api_key != conn.api_key
@@ -836,6 +900,46 @@ pub fn apply_connection(
             crate::server::providers_admin::SsrfPolicy::AllowInternal,
         )
         .map_err(|e| format!("connection '{}' has an invalid baseUrl: {e}", conn.id))?;
+    }
+    // Search tag: normalize to the canonical kind id, reject unknown
+    // tags at write time instead of silently never matching.
+    if let Some(tag) = conn.search_provider.take() {
+        let tag = tag.trim().to_string();
+        if !tag.is_empty() {
+            match crate::search::SearchKind::parse(&tag) {
+                Some(kind) => conn.search_provider = Some(kind.id().to_string()),
+                None => {
+                    return Err(format!(
+                        "connection '{}' has an unknown searchProvider '{tag}': expected tavily, exa, brave or serper",
+                        conn.id
+                    ))
+                }
+            }
+        }
+    }
+    // Generic OAuth metadata: the token endpoint receives the refresh
+    // token, so it must be a well-formed http(s) URL with no embedded
+    // credentials, and the client-auth method must be one we speak.
+    if let Some(token_url) = conn.oauth.token_url() {
+        crate::server::providers_admin::validate_base_url(
+            token_url,
+            crate::server::providers_admin::SsrfPolicy::AllowInternal,
+        )
+        .map_err(|e| format!("connection '{}' has an invalid oauth tokenUrl: {e}", conn.id))?;
+    }
+    if let Some(method) = conn
+        .oauth
+        .metadata_str_any(&["tokenAuthMethod", "token_auth_method"])
+    {
+        if !matches!(
+            method.trim().to_ascii_lowercase().as_str(),
+            "body" | "client_secret_post" | "basic" | "client_secret_basic"
+        ) {
+            return Err(format!(
+                "connection '{}' has an unknown oauth tokenAuthMethod '{method}': expected body or basic",
+                conn.id
+            ));
+        }
     }
     if crate::registry::is_compatible_id(&conn.provider) {
         if let Some(base) = conn.base_url.as_deref() {
@@ -2008,6 +2112,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: Some("http://alice:top-secret@proxy.example:3128".into()),
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2046,6 +2151,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2087,6 +2193,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2198,6 +2305,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: vec!["auto".into(), "manual-only".into()],
             synced_models: vec!["auto".into(), "synced-only".into()],
@@ -2242,6 +2350,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2290,6 +2399,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: vec!["oversea-free".into(), "coding-free".into()],
@@ -2327,6 +2437,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2350,6 +2461,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2386,6 +2498,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2406,6 +2519,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2449,6 +2563,7 @@ mod tests {
                 api_type: None,
                 force_responses_upstream: None,
                 chat_path: None,
+                search_provider: None,
                 proxy_url: None,
                 model_list: vec!["m1".into()],
                 synced_models: Vec::new(),
@@ -2505,6 +2620,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2525,6 +2641,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2586,6 +2703,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: proxy_url.map(str::to_string),
             model_list: Vec::new(),
             synced_models: Vec::new(),
@@ -2632,6 +2750,7 @@ mod tests {
                 api_type: None,
                 force_responses_upstream: None,
                 chat_path: None,
+                search_provider: None,
                 proxy_url: None,
                 model_list: vec!["m1".into()],
                 synced_models: Vec::new(),
@@ -2667,6 +2786,7 @@ mod tests {
             api_type: None,
             force_responses_upstream: None,
             chat_path: None,
+            search_provider: None,
             proxy_url: None,
             model_list: Vec::new(),
             synced_models: Vec::new(),

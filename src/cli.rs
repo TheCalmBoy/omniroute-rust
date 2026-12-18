@@ -48,7 +48,7 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     let clients = crate::oauth::OAuthClientConfig::from_env();
     let connections = crate::server::providers_admin::ProviderConnectionStore::new(&config.data_dir);
     for connection in connections.all_unmasked().into_iter().filter(|c| c.enabled) {
-        clients.validate_provider(&connection.provider)
+        clients.validate_connection(&connection)
             .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     }
     std::fs::create_dir_all(&config.data_dir).ok();

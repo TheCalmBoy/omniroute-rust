@@ -268,58 +268,18 @@ async fn forward_single_provider(
     content_type: Option<String>,
     method: reqwest::Method,
 ) -> axum::response::Response {
-    let Some(entry) = state.registry.get(&provider) else {
-        return ApiError::new(404, format!("unknown provider '{provider}'")).into_response();
-    };
-    let Some(base) = state.base_url_for(&state.registry, &provider) else {
-        return ApiError::new(
-            500,
-            format!("no upstream configured for provider '{provider}'"),
-        )
-        .into_response();
-    };
-    let url = format!(
-        "{}/{}",
-        base.trim_end_matches('/'),
-        sub.trim_start_matches('/')
-    );
-
-    let mut req_headers: Vec<(String, String)> = auth_headers_for(&state, &entry, &provider);
-    // preserve the client's content-type when it is not plain JSON
-    if let Some(ct) = content_type {
-        req_headers.retain(|(k, _)| k != "content-type");
-        req_headers.push(("content-type".into(), ct));
-    }
-
-    let body = if bytes.is_empty() { None } else { Some(bytes) };
-    match state
-        .upstream
-        .execute(
-            &url,
-            method,
-            req_headers,
-            body,
-            state.config.request_timeout_ms,
-        )
-        .await
-    {
-        Ok(r) => {
-            let status = r.status();
-            let ct = r
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/json")
-                .to_string();
-            // Stream the body through: buffering it whole was unbounded,
-            // and a read error now surfaces to the client instead of an
-            // empty 200 body.
-            let mut out = axum::http::Response::builder().status(status);
-            out = out.header("content-type", ct);
-            out.body(axum::body::Body::from_stream(r.bytes_stream())).unwrap()
-        }
-        Err(e) => ApiError::new(502, format!("network error: {e}")).into_response(),
-    }
+    // One dispatch path: passthrough leaves through the same egress
+    // resolution as chat (`exit_for_egress` -> `execute_via`), never
+    // around a pinned proxy / assignment / chain.
+    forward_single_provider_owned(
+        state,
+        provider,
+        sub.to_string(),
+        bytes,
+        content_type,
+        method,
+    )
+    .await
 }
 
 /// parse_model extended with the live registry (dynamic `openai-compatible-*`
@@ -427,11 +387,576 @@ json_passthrough_handler!(passthrough_images_upscale, "images/upscale");
 json_passthrough_handler!(passthrough_videos, "videos");
 // The Endpoints catalogue advertises these three; they were unrouted (404)
 // while the generic single-provider passthrough machinery already existed.
-// Dedicated provider semantics (e.g. search query translation) remain a
-// parity candidate — see catchup/TS-PARITY.md.
+// Search has dedicated executors below; music/video remain generic
+// passthrough — see catchup/TS-PARITY.md.
 json_passthrough_handler!(passthrough_videos_generations, "videos/generations");
 json_passthrough_handler!(passthrough_music_generations, "music/generations");
-json_passthrough_handler!(passthrough_search, "search");
+
+// ── search executors ────────────────────────────────────────────────────
+//
+// `/v1/search` with a normalized `{query, max_results, …}` body is
+// translated per provider (Tavily/Exa/Brave/Serper, see `src/search.rs`)
+// and answered in one shape. Routing:
+//   model "search/auto" (or header `x-omniroute-provider: search`)
+//     → failover across every configured search-capable connection
+//       (explicit `searchProvider` tag, known search provider id, or
+//       known search API host) plus env/config-keyed search providers,
+//       in configuration order;
+//   model "<combo>" → failover across the combo's search-capable targets;
+//   model "tavily/search" (any search-capable provider) → that
+//     provider's accounts in order;
+//   anything else → the legacy generic passthrough, unchanged.
+// A body with no query also keeps the legacy passthrough for explicit
+// providers, so provider-native search bodies keep working.
+
+struct SearchCandidate {
+    provider: String,
+    kind: crate::search::SearchKind,
+    base_url: String,
+    api_key: Option<String>,
+    /// Connection id, empty for an env/config credential.
+    connection_id: String,
+    proxy_url: Option<String>,
+    /// Set when the credential is a generic-OAuth access token to be
+    /// resolved (and refreshed) at dispatch time.
+    oauth_connection: Option<String>,
+}
+
+impl SearchCandidate {
+    fn circuit_key(&self) -> String {
+        if self.connection_id.is_empty() {
+            self.provider.clone()
+        } else {
+            format!("{}#{}", self.provider, self.connection_id)
+        }
+    }
+}
+
+fn search_candidates(state: &AppState) -> Vec<SearchCandidate> {
+    let mut out: Vec<SearchCandidate> = Vec::new();
+    for conn in state.provider_connections.all_unmasked() {
+        if !conn.enabled {
+            continue;
+        }
+        let registry_base = state.base_url_for(&state.registry, &conn.provider);
+        let base_hint = conn.base_url.as_deref().or(registry_base.as_deref());
+        let Some(kind) = crate::search::SearchKind::resolve(
+            conn.search_provider.as_deref(),
+            &conn.provider,
+            base_hint,
+        ) else {
+            continue;
+        };
+        let api_key = conn
+            .api_key
+            .clone()
+            .filter(|k| crate::config::is_usable_api_key(k));
+        let oauth_connection = if api_key.is_none()
+            && crate::oauth::has_oauth_credential(&conn)
+        {
+            Some(conn.id.clone())
+        } else {
+            None
+        };
+        out.push(SearchCandidate {
+            provider: conn.provider.clone(),
+            kind,
+            base_url: base_hint
+                .map(str::to_string)
+                .unwrap_or_else(|| kind.default_base().to_string()),
+            api_key,
+            connection_id: conn.id.clone(),
+            proxy_url: conn.proxy_url.clone(),
+            oauth_connection,
+        });
+    }
+    // Env/config-keyed search providers with no managed connection.
+    for kind in [
+        crate::search::SearchKind::Tavily,
+        crate::search::SearchKind::Exa,
+        crate::search::SearchKind::Brave,
+        crate::search::SearchKind::Serper,
+    ] {
+        let provider = kind.id();
+        if out.iter().any(|c| c.provider == provider || c.kind == kind) {
+            continue;
+        }
+        if let Some(api_key) = state.api_key_for(provider) {
+            out.push(SearchCandidate {
+                provider: provider.to_string(),
+                kind,
+                base_url: state
+                    .base_url_for(&state.registry, provider)
+                    .unwrap_or_else(|| kind.default_base().to_string()),
+                api_key: Some(api_key),
+                connection_id: String::new(),
+                proxy_url: None,
+                oauth_connection: None,
+            });
+        }
+    }
+    out
+}
+
+/// Whether `provider` can serve normalized search (known search
+/// provider, or a connection tagged/pointed at a search API).
+fn provider_is_search_capable(state: &AppState, provider: &str) -> bool {
+    crate::search::SearchKind::for_provider(provider).is_some()
+        || search_candidates(state)
+            .iter()
+            .any(|c| c.provider == provider || c.kind.id() == provider)
+}
+
+async fn execute_search(
+    state: Arc<AppState>,
+    candidates: Vec<SearchCandidate>,
+    req: crate::search::SearchRequest,
+) -> axum::response::Response {
+    use crate::errors::FailureKind;
+    if candidates.is_empty() {
+        return ApiError::new(
+            503,
+            "no search provider configured: add a tavily/exa/brave/serper \
+             connection (or set searchProvider on a connection), or set \
+             TAVILY_API_KEY / EXA_API_KEY / BRAVE_API_KEY / SERPER_API_KEY",
+        )
+        .into_response();
+    }
+    // Cooling candidates are skipped while a healthy one exists; when
+    // every candidate is cooling they are still tried (the verdict may
+    // be stale), matching account selection's fallback.
+    let available: Vec<&SearchCandidate> = candidates
+        .iter()
+        .filter(|c| state.circuits.cooldown_remaining_ms(&c.circuit_key()) <= 0)
+        .collect();
+    let ordered: Vec<&SearchCandidate> = if available.is_empty() {
+        candidates.iter().collect()
+    } else {
+        available
+    };
+
+    let mut last_error: Option<ApiError> = None;
+    for cand in ordered {
+        // Resolve the credential. A generic-OAuth connection refreshes
+        // here (single-flight, before expiry); a refresh failure fails
+        // this candidate over instead of locking the request out.
+        let mut oauth_token: Option<String> = None;
+        let mut api_key = cand.api_key.clone();
+        if api_key.is_none() {
+            if let Some(conn_id) = &cand.oauth_connection {
+                match state.oauth.credentials(&state, conn_id, None).await {
+                    Ok(creds) => {
+                        oauth_token = creds
+                            .access_token
+                            .filter(|t| !t.trim().is_empty());
+                        api_key = oauth_token.clone();
+                    }
+                    Err(e) => {
+                        last_error = Some(e);
+                        continue;
+                    }
+                }
+            }
+        }
+        // One dispatch, plus exactly one refresh-and-retry when an
+        // OAuth access token is rejected with 401.
+        for attempt in 0..2 {
+            let upstream = crate::search::build_request(
+                cand.kind,
+                &cand.base_url,
+                api_key.as_deref(),
+                &req,
+            );
+            let dispatched = crate::upstream::subscription::dispatch(
+                &state,
+                &cand.provider,
+                &cand.connection_id,
+                cand.proxy_url.as_deref(),
+                &upstream.url,
+                upstream.method,
+                upstream.headers,
+                upstream.body,
+                state.config.request_timeout_ms,
+                "search provider unavailable",
+            )
+            .await;
+            let response = match dispatched {
+                Ok(r) => r,
+                Err(e) => {
+                    state.circuits.record_failure(
+                        &cand.circuit_key(),
+                        FailureKind::Network,
+                        false,
+                        crate::registry::AuthType::ApiKey,
+                    );
+                    last_error = Some(e);
+                    break;
+                }
+            };
+            let status = response.status().as_u16();
+            if status == 401 && attempt == 0 {
+                if let (Some(conn_id), Some(rejected)) =
+                    (&cand.oauth_connection, &oauth_token)
+                {
+                    match state
+                        .oauth
+                        .credentials(&state, conn_id, Some(rejected))
+                        .await
+                    {
+                        Ok(creds) => {
+                            oauth_token = creds
+                                .access_token
+                                .filter(|t| !t.trim().is_empty());
+                            api_key = oauth_token.clone();
+                            continue;
+                        }
+                        Err(e) => {
+                            last_error = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if !(200..300).contains(&status) {
+                // Never relay the upstream body: it can echo the key.
+                let kind = match status {
+                    401 | 403 => Some(FailureKind::Auth),
+                    402 => Some(FailureKind::Payment),
+                    429 => Some(FailureKind::RateLimit),
+                    500..=599 => Some(FailureKind::Server),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    state.circuits.record_failure(
+                        &cand.circuit_key(),
+                        kind,
+                        false,
+                        crate::registry::AuthType::ApiKey,
+                    );
+                }
+                last_error = Some(ApiError::new(
+                    status,
+                    format!(
+                        "search provider '{}' returned {status}",
+                        cand.provider
+                    ),
+                ));
+                break;
+            }
+            let text = match response.text_capped(4 * 1024 * 1024).await {
+                Ok(t) => t,
+                Err(_) => {
+                    last_error = Some(ApiError::new(
+                        502,
+                        format!(
+                            "search provider '{}' returned an unreadable body",
+                            cand.provider
+                        ),
+                    ));
+                    break;
+                }
+            };
+            let parsed: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(_) => {
+                    last_error = Some(ApiError::new(
+                        502,
+                        format!(
+                            "search provider '{}' returned invalid JSON",
+                            cand.provider
+                        ),
+                    ));
+                    break;
+                }
+            };
+            match crate::search::normalize_response(cand.kind, &req, &parsed) {
+                Some(mut normalized) => {
+                    state.circuits.record_success(&cand.circuit_key());
+                    normalized["provider"] = serde_json::json!(cand.provider);
+                    normalized["search_provider"] =
+                        serde_json::json!(cand.kind.id());
+                    normalized["model"] =
+                        serde_json::json!(format!("{}/search", cand.provider));
+                    return axum::Json(normalized).into_response();
+                }
+                None => {
+                    last_error = Some(ApiError::new(
+                        502,
+                        format!(
+                            "search provider '{}' returned an unexpected shape",
+                            cand.provider
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    last_error
+        .unwrap_or_else(|| ApiError::new(502, "all search providers failed"))
+        .into_response()
+}
+
+/// Filter candidates through the caller's model allow-list. `unscoped`
+/// means the caller named the whole route (search/auto or a combo the
+/// key may use), so every candidate is admitted.
+fn admit_search_candidates(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    candidates: Vec<SearchCandidate>,
+    unscoped: bool,
+    label: &str,
+) -> Result<Vec<SearchCandidate>, axum::response::Response> {
+    if unscoped {
+        return Ok(candidates);
+    }
+    let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
+        return Ok(candidates);
+    };
+    let admitted: Vec<SearchCandidate> = candidates
+        .into_iter()
+        .filter(|c| {
+            state.api_keys.admits_provider(&entry, &c.provider)
+                || state.api_keys.admits_provider(&entry, c.kind.id())
+        })
+        .collect();
+    if admitted.is_empty() {
+        return Err(
+            crate::errors::ApiError::model_not_allowed(&entry.name, label).into(),
+        );
+    }
+    Ok(admitted)
+}
+
+/// `POST /v1/search` — normalized search executors with failover;
+/// unknown providers and query-less bodies keep the legacy passthrough.
+pub async fn passthrough_search(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: ApiBytes,
+) -> axum::response::Response {
+    if let Err(e) = crate::server::auth::require(&state, &headers) {
+        return e.into();
+    }
+    // Header routing first, mirroring the passthrough priority.
+    if let Some(p) = headers
+        .get("x-omniroute-provider")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        if p == "search" || p == "search/auto" {
+            let body = match parse_body(&bytes.0) {
+                Ok(b) => b,
+                Err(e) => return e.into(),
+            };
+            let Some(req) = crate::search::SearchRequest::parse(&body) else {
+                return ApiError::new(400, "search requires a 'query' field").into();
+            };
+            let unscoped = crate::server::auth::model_access_entry(&state, &headers)
+                .is_some_and(|entry| {
+                    state.api_keys.admits_model(&entry, "search/auto", false)
+                });
+            let candidates = match admit_search_candidates(
+                &state,
+                &headers,
+                search_candidates(&state)
+                    .into_iter()
+                    .filter(|c| c.api_key.is_some() || c.oauth_connection.is_some())
+                    .collect(),
+                unscoped,
+                "search/auto",
+            ) {
+                Ok(c) => c,
+                Err(r) => return r,
+            };
+            return execute_search(state, candidates, req).await;
+        }
+        let parsed = crate::model::parse_model(p);
+        let provider = parsed.provider.unwrap_or_else(|| p.to_string());
+        if provider_is_search_capable(&state, &provider) {
+            if let Ok(body) = parse_body(&bytes.0) {
+                if let Some(req) = crate::search::SearchRequest::parse(&body) {
+                    if let Some(entry) =
+                        crate::server::auth::model_access_entry(&state, &headers)
+                    {
+                        if !state.api_keys.admits_provider(&entry, &provider) {
+                            return crate::errors::ApiError::model_not_allowed(
+                                &entry.name,
+                                &provider,
+                            )
+                            .into();
+                        }
+                    }
+                    let candidates: Vec<SearchCandidate> = search_candidates(&state)
+                        .into_iter()
+                        .filter(|c| c.provider == provider || c.kind.id() == provider)
+                        .collect();
+                    return execute_search(state, candidates, req).await;
+                }
+            }
+        }
+        return passthrough(state, headers, bytes.0, "search").await;
+    }
+
+    let body = match parse_body(&bytes.0) {
+        Ok(b) => b,
+        Err(e) => return e.into(),
+    };
+    let model = body
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if model.is_empty() {
+        // Legacy verdict: passthrough endpoints require a model.
+        return passthrough(state, headers, bytes.0, "search").await;
+    }
+    let Some(req) = crate::search::SearchRequest::parse(&body) else {
+        // No query: a provider-native body keeps the old passthrough.
+        return passthrough(state, headers, bytes.0, "search").await;
+    };
+
+    if model == "search" || model == "search/auto" {
+        let unscoped = crate::server::auth::model_access_entry(&state, &headers)
+            .is_some_and(|entry| {
+                state.api_keys.admits_model(&entry, "search/auto", false)
+            });
+        let candidates = match admit_search_candidates(
+            &state,
+            &headers,
+            search_candidates(&state)
+                .into_iter()
+                .filter(|c| c.api_key.is_some() || c.oauth_connection.is_some())
+                .collect(),
+            unscoped,
+            "search/auto",
+        ) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        return execute_search(state, candidates, req).await;
+    }
+
+    // A named combo whose targets include search providers fails over
+    // across those targets, in combo order.
+    let combo_targets: Option<Vec<String>> = state
+        .combos
+        .list()
+        .into_iter()
+        .find(|c| c.enabled && c.name == model)
+        .map(|c| {
+            if c.targets.is_empty() {
+                c.providers.clone()
+            } else {
+                c.targets
+                    .iter()
+                    .filter(|t| t.enabled)
+                    .map(|t| t.target.clone())
+                    .collect()
+            }
+        })
+        .or_else(|| {
+            state
+                .config
+                .combos
+                .iter()
+                .find(|c| c.name == model)
+                .map(|c| c.providers.clone())
+        });
+    if let Some(targets) = combo_targets {
+        let all = search_candidates(&state);
+        let mut candidates: Vec<SearchCandidate> = Vec::new();
+        for target in &targets {
+            let parsed = parse_model_with_registry(&state, target);
+            let provider = parsed
+                .provider
+                .unwrap_or_else(|| target.clone());
+            for cand in all
+                .iter()
+                .filter(|c| c.provider == provider || c.kind.id() == provider)
+            {
+                if !candidates.iter().any(|existing: &SearchCandidate| {
+                    existing.provider == cand.provider
+                        && existing.connection_id == cand.connection_id
+                }) {
+                    candidates.push(SearchCandidate {
+                        provider: cand.provider.clone(),
+                        kind: cand.kind,
+                        base_url: cand.base_url.clone(),
+                        api_key: cand.api_key.clone(),
+                        connection_id: cand.connection_id.clone(),
+                        proxy_url: cand.proxy_url.clone(),
+                        oauth_connection: cand.oauth_connection.clone(),
+                    });
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return ApiError::new(
+                400,
+                format!("combo '{model}' has no search-capable targets"),
+            )
+            .into();
+        }
+        let unscoped = crate::server::auth::model_access_entry(&state, &headers)
+            .is_some_and(|entry| state.api_keys.admits_model(&entry, &model, true));
+        let candidates = match admit_search_candidates(
+            &state,
+            &headers,
+            candidates,
+            unscoped,
+            &model,
+        ) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        return execute_search(state, candidates, req).await;
+    }
+
+    let parsed = parse_model_with_registry(&state, &model);
+    let Some(provider) = parsed.provider.clone() else {
+        return passthrough(state, headers, bytes.0, "search").await;
+    };
+    if !provider_is_search_capable(&state, &provider) {
+        return passthrough(state, headers, bytes.0, "search").await;
+    }
+    // Same allow-list verdict as the chat funnel / old passthrough.
+    if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
+        if !state
+            .api_keys
+            .admits_model(&entry, &format!("{provider}/{}", parsed.model), false)
+        {
+            return crate::errors::ApiError::model_not_allowed(&entry.name, &model)
+                .into();
+        }
+    }
+    let mut candidates: Vec<SearchCandidate> = search_candidates(&state)
+        .into_iter()
+        .filter(|c| c.provider == provider || c.kind.id() == provider)
+        .collect();
+    if candidates.is_empty() {
+        // Known search provider named explicitly but nothing configured:
+        // dispatch keyless to its registry base so the upstream verdict
+        // (401) surfaces, exactly like the old passthrough did.
+        if let Some(kind) = crate::search::SearchKind::for_provider(&provider) {
+            candidates.push(SearchCandidate {
+                provider: provider.clone(),
+                kind,
+                base_url: state
+                    .base_url_for(&state.registry, &provider)
+                    .unwrap_or_else(|| kind.default_base().to_string()),
+                api_key: state.api_key_for(&provider),
+                connection_id: String::new(),
+                proxy_url: None,
+                oauth_connection: None,
+            });
+        }
+    }
+    execute_search(state, candidates, req).await
+}
+
 json_passthrough_handler!(passthrough_batches_create, "batches");
 json_passthrough_handler!(passthrough_speech_to_text_alias, "audio/transcriptions");
 
@@ -615,7 +1140,7 @@ async fn forward_single_provider_owned(
     provider: String,
     sub: String,
     bytes: Bytes,
-    _content_type: Option<String>,
+    content_type: Option<String>,
     method: reqwest::Method,
 ) -> axum::response::Response {
     let Some(entry) = state.registry.get(&provider) else {
@@ -633,7 +1158,13 @@ async fn forward_single_provider_owned(
         base.trim_end_matches('/'),
         sub.trim_start_matches('/')
     );
-    let headers_v = auth_headers_for(&state, &entry, &provider);
+    let mut headers_v = auth_headers_for(&state, &entry, &provider);
+    // Preserve the client's content-type when it is not plain JSON
+    // (multipart audio/files).
+    if let Some(ct) = content_type {
+        headers_v.retain(|(k, _)| k != "content-type");
+        headers_v.push(("content-type".into(), ct));
+    }
     let body = if bytes.is_empty() { None } else { Some(bytes) };
 
     // Passthrough must honour the same egress tiers as the chat path: an
@@ -645,7 +1176,7 @@ async fn forward_single_provider_owned(
         .provider_connections
         .list(false)
         .into_iter()
-        .find(|c| c.provider == provider);
+        .find(|c| c.enabled && c.provider == provider);
     let pinned_proxy = passthrough_conn
         .as_ref()
         .and_then(|c| c.proxy_url.as_deref())
@@ -654,6 +1185,36 @@ async fn forward_single_provider_owned(
         .as_ref()
         .map(|c| c.id.clone())
         .unwrap_or_default();
+
+    // A connection authenticated by generic OAuth (refresh token +
+    // token endpoint in its metadata) and no API key: the access
+    // token is the credential, refreshed before expiry by the same
+    // single-flight path subscription accounts use.
+    if state.api_key_for(&provider).is_none() {
+        if let Some(conn) = &passthrough_conn {
+            if crate::oauth::has_oauth_credential(conn) {
+                match state.oauth.credentials(&state, &conn.id, None).await {
+                    Ok(creds) => {
+                        if let Some(token) = creds
+                            .access_token
+                            .as_deref()
+                            .filter(|t| !t.trim().is_empty())
+                        {
+                            headers_v.retain(|(k, _)| {
+                                !crate::upstream::executor::is_auth_header_name(k)
+                            });
+                            crate::upstream::executor::push_auth_header(
+                                &mut headers_v,
+                                entry.auth_header,
+                                Some(token),
+                            );
+                        }
+                    }
+                    Err(e) => return e.into_response(),
+                }
+            }
+        }
+    }
 
     let (exit, headers_v) = match state.exit_for_egress(
         &provider,
