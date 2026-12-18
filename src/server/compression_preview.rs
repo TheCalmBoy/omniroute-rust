@@ -35,7 +35,7 @@ pub fn sample_to_messages(sample: &str) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
     let mut role = "user".to_string();
     let mut buf = String::new();
-    let mut flush = |messages: &mut Vec<Value>, role: &str, buf: &mut String| {
+    let flush = |messages: &mut Vec<Value>, role: &str, buf: &mut String| {
         let text = buf.trim().to_string();
         if !text.is_empty() {
             messages.push(json!({"role": role, "content": text}));
