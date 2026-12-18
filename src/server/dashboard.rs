@@ -6,7 +6,8 @@ use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const INDEX_HTML: &str = include_str!("dashboard_assets/index.html");
 const APP_CSS: &str = include_str!("dashboard_assets/app.css");
@@ -29,6 +30,7 @@ const PAGE_COMBOS_JS: &str = include_str!("dashboard_assets/pages/combos.js");
 const PAGE_KEYS_JS: &str = include_str!("dashboard_assets/pages/keys.js");
 const PAGE_OBSERVABILITY_JS: &str = include_str!("dashboard_assets/pages/observability.js");
 const PAGE_SHELL_JS: &str = include_str!("dashboard_assets/pages/shell.js");
+const PAGE_HOME_JS: &str = include_str!("dashboard_assets/pages/home.js");
 
 // Vendored, unmodified ESM builds: Preact 11.3.0 (MIT), preact/hooks, htm 3.1.1
 // (Apache-2.0). 12.1 + 3.5 + 1.2 KB raw, ~7.2 KB gzipped together. They are
@@ -54,20 +56,123 @@ const LANGUAGES_JSON: &str = include_str!("dashboard_assets/languages.json");
 const PROVIDER_CATALOG: &str = include_str!("dashboard_assets/providers.json");
 
 /// `GET /dashboard` (+ `/` redirect target).
-pub async fn index() -> impl IntoResponse {
-    dashboard_shell()
+pub async fn index(headers: HeaderMap) -> impl IntoResponse {
+    dashboard_shell(&headers)
 }
 
 /// The single-page shell. Served for `/dashboard` and every client route.
-fn dashboard_shell() -> (StatusCode, [(axum::http::HeaderName, &'static str); 2], &'static str) {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache, must-revalidate"),
-        ],
-        INDEX_HTML,
+fn dashboard_shell(headers: &HeaderMap) -> axum::response::Response {
+    asset_response(
+        headers,
+        "text/html; charset=utf-8",
+        INDEX_HTML.as_bytes(),
+        "no-cache, must-revalidate",
     )
+}
+
+/// One embedded asset's precompressed form + validator, computed once.
+/// Assets are `&'static`, so the cache key is the body pointer+length and
+/// entries never invalidate within a process; a new binary is a new
+/// process with new ETags.
+struct CachedAsset {
+    etag: String,
+    gzip: Option<bytes::Bytes>,
+}
+
+fn cached_asset(body: &'static [u8]) -> Arc<CachedAsset> {
+    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), Arc<CachedAsset>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (body.as_ptr() as usize, body.len());
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Arc::clone(hit);
+    }
+    // Compress outside the lock: first hit on the 770KB locale pack takes
+    // tens of ms and must not stall other asset requests behind it.
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(body);
+    let etag = format!(
+        "\"{}\"",
+        digest[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let gzip = (body.len() >= 1024).then(|| {
+        use std::io::Write as _;
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+        let _ = encoder.write_all(body);
+        encoder.finish().ok().map(bytes::Bytes::from)
+    }).flatten().filter(|gz| gz.len() < body.len());
+    let asset = Arc::new(CachedAsset { etag, gzip });
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_insert_with(|| Arc::clone(&asset));
+    asset
+}
+
+/// Does an `Accept-Encoding` value admit gzip (token present, not `q=0`)?
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let Some(value) = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    value.split(',').any(|token| {
+        let mut parts = token.split(';');
+        let name = parts.next().unwrap_or("").trim();
+        if name != "gzip" && name != "*" {
+            return false;
+        }
+        !parts.any(|param| {
+            let param = param.trim();
+            param == "q=0" || param == "q=0.0" || param == "q=0.00" || param == "q=0.000"
+        })
+    })
+}
+
+/// Serve one embedded text asset with a strong ETag (revalidation under
+/// `no-cache` becomes a bodyless 304) and the precompressed gzip form
+/// when the client accepts it. First dashboard load was ~5.3MB raw; the
+/// text assets gzip to roughly a quarter of that. Asset *contents* are
+/// untouched — this is purely the serving layer.
+fn asset_response(
+    headers: &HeaderMap,
+    content_type: &'static str,
+    body: &'static [u8],
+    cache_control: &'static str,
+) -> axum::response::Response {
+    let cached = cached_asset(body);
+    let mut response = axum::response::Response::new(axum::body::Body::empty());
+    let out = response.headers_mut();
+    out.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    out.insert(header::CACHE_CONTROL, cache_control.parse().unwrap());
+    out.insert(header::ETAG, cached.etag.parse().unwrap());
+    out.insert(header::VARY, "Accept-Encoding".parse().unwrap());
+    if let Some(if_none_match) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        let matches = if_none_match
+            .split(',')
+            .any(|candidate| candidate.trim() == cached.etag || candidate.trim() == "*");
+        if matches {
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            return response;
+        }
+    }
+    if accepts_gzip(headers) {
+        if let Some(gzip) = &cached.gzip {
+            out.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+            *response.body_mut() = axum::body::Body::from(gzip.clone());
+            return response;
+        }
+    }
+    *response.body_mut() = axum::body::Body::from(body);
+    response
 }
 
 /// Paths under `/dashboard/` that are real files, not client routes.
@@ -145,14 +250,9 @@ fn is_dashboard_route(path: &str) -> bool {
 /// Unknown sections fall through to the shell so client routes resolve; the
 /// client maps `/dashboard/<section>[/<item>]` to the right page, exactly as
 /// upstream's Next.js file tree does with `page.tsx` files.
-pub async fn asset(Path(path): Path<String>) -> axum::response::Response {
+pub async fn asset(Path(path): Path<String>, headers: HeaderMap) -> axum::response::Response {
     if let Some((_, pack)) = LOCALE_PACKS.iter().find(|(c, _)| format!("locale:{c}.json") == path || path == format!("locales/{c}.json")) {
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-cache")],
-            *pack,
-        )
-            .into_response();
+        return asset_response(&headers, "application/json", pack.as_bytes(), "no-cache");
     }
     if path == "fonts/material-symbols-outlined.woff2" {
         return (
@@ -179,6 +279,7 @@ pub async fn asset(Path(path): Path<String>) -> axum::response::Response {
         "pages/keys.js" => ("application/javascript; charset=utf-8", PAGE_KEYS_JS),
         "pages/observability.js" => ("application/javascript; charset=utf-8", PAGE_OBSERVABILITY_JS),
         "pages/shell.js" => ("application/javascript; charset=utf-8", PAGE_SHELL_JS),
+        "pages/home.js" => ("application/javascript; charset=utf-8", PAGE_HOME_JS),
         "vendor/preact.mjs" => ("application/javascript; charset=utf-8", VENDOR_PREACT),
         "vendor/hooks.mjs" => ("application/javascript; charset=utf-8", VENDOR_HOOKS),
         "vendor/htm.mjs" => ("application/javascript; charset=utf-8", VENDOR_HTM),
@@ -201,7 +302,7 @@ pub async fn asset(Path(path): Path<String>) -> axum::response::Response {
         // Client routes: `/dashboard/<section>[/<item>]` are real paths.
         // Serve the shell so the JS can resolve the page, same as Next.js
         // serving `page.tsx`. A section we don't know is a true 404.
-        _ if is_dashboard_route(&path) => return dashboard_shell().into_response(),
+        _ if is_dashboard_route(&path) => return dashboard_shell(&headers),
         _ => {
             return (
                 StatusCode::NOT_FOUND,
@@ -211,12 +312,7 @@ pub async fn asset(Path(path): Path<String>) -> axum::response::Response {
                 .into_response()
         }
     };
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache")],
-        body,
-    )
-        .into_response()
+    asset_response(&headers, ctype, body.as_bytes(), "no-cache")
 }
 
 /// `GET /` → dashboard redirect.
@@ -2373,6 +2469,7 @@ mod combo_log_filter_tests {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             stream: false,
+            selection_reason: None,
         }
     }
 
@@ -2439,6 +2536,7 @@ mod combo_attribution_tests {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             stream: false,
+            selection_reason: None,
         }
     }
 
@@ -2486,4 +2584,52 @@ mod combo_attribution_tests {
         assert!(!combo_hit(&bare, "unrelated", &[], &[]), "spurious legacy hit");
         assert!(!combo_hit(&qualified, "unrelated", &[], &["other".into()]), "spurious legacy hit");
     }
+
+}
+
+#[cfg(test)]
+mod asset_response_tests {
+    use super::*;
+
+#[test]
+fn asset_response_gzips_and_revalidates() {
+    use std::io::Read as _;
+    let body: &'static [u8] = APP_JS.as_bytes();
+    // Plain request: raw body, strong ETag present.
+    let plain = asset_response(&HeaderMap::new(), "application/javascript", body, "no-cache");
+    assert_eq!(plain.status(), StatusCode::OK);
+    let etag = plain.headers()[header::ETAG].to_str().unwrap().to_string();
+    assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+
+    // Gzip request: encoded body that round-trips to the asset.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_ENCODING, "br, gzip".parse().unwrap());
+    let gzipped = asset_response(&headers, "application/javascript", body, "no-cache");
+    assert_eq!(gzipped.headers()[header::CONTENT_ENCODING], "gzip");
+    assert_eq!(gzipped.headers()[header::ETAG].to_str().unwrap(), etag);
+    let encoded = futures::executor::block_on(axum::body::to_bytes(
+        gzipped.into_body(),
+        usize::MAX,
+    ))
+    .unwrap();
+    assert!(encoded.len() < body.len() / 2, "app.js should gzip well");
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(&encoded[..])
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, body);
+
+    // Revalidation with the ETag: bodyless 304, even asking for gzip.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+    headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+    let revalidated = asset_response(&headers, "application/javascript", body, "no-cache");
+    assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+
+    // gzip refused with q=0 stays raw.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_ENCODING, "gzip;q=0".parse().unwrap());
+    let refused = asset_response(&headers, "application/javascript", body, "no-cache");
+    assert!(refused.headers().get(header::CONTENT_ENCODING).is_none());
+}
 }

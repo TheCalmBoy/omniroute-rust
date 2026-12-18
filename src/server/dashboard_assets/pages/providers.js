@@ -453,10 +453,11 @@
               onClick=${() => bt('provider', g.id)}>Test all<//>
             <${Button} variant="primary" icon="add"
               onClick=${() => od({ kind:'conn', provider:g.id })}>Add connection<//></div>
-          <div class="pv2-tip">Accounts rotate round-robin per request. Cooling, busy, or out-of-quota
-            accounts are skipped automatically; if one key refuses, the same model retries on the
-            next account before falling back to another provider/model step. There is no
-            per-request account pin header yet — planned, flagged for eris.</div>
+          <div class="pv2-tip">Accounts are picked by smart selection by default: conversations stay
+            pinned to one account so its prompt cache stays warm, new conversations spread by quota
+            headroom, and cooling, busy, or out-of-quota accounts are skipped. If one key refuses,
+            the same model retries on a sibling account. Mode is configurable in Settings
+            (smart / headroom / round-robin).</div>
           <${Card} title="Details" actions=${html`<${Button} variant="ghost" sm icon="edit"
               onClick=${() => od({ kind:'conn', provider:g.id })}>Add / edit<//>`}>
             <dl class="pv2-facts">
@@ -472,10 +473,10 @@
             </dl><//>
           <${Card} title="Routing">
             <div class="pv2-stack">
-              <${Field} id="pv2-strategy" label="Account strategy — round robin (fixed)"
-                help="Accounts always rotate round-robin, skipping cooling or out-of-quota accounts. A per-provider account strategy (fill-first, priority, least-used) is planned but not exposed by the backend yet — flagged for eris, so this control is disabled rather than decorative.">
-                <select class="ui-select" id="pv2-strategy" aria-label="Account strategy (fixed round robin, not configurable yet)" disabled>
-                  <option value="round_robin">Round robin (current behaviour)</option>
+              <${Field} id="pv2-strategy" label="Account strategy — smart (default)"
+                help="Smart selection (cache affinity + quota headroom + load) is the gateway-wide default; change the mode in Settings. This per-provider control is disabled because the setting is global, not per-provider.">
+                <select class="ui-select" id="pv2-strategy" aria-label="Account strategy (smart default, configured in Settings)" disabled>
+                  <option value="smart">Smart — cache-aware (default)</option>
                 </select><//>
               <${Field} id="pv2-egress" label="Egress proxy"
                 help="Requests for this provider leave through this pool entry, or inherit the global upstream chain. Manage the pool and the chain on the Proxies page.">

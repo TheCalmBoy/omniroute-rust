@@ -132,6 +132,28 @@ struct ConnHealth {
     banned_at: Option<Instant>,
 }
 
+/// Provider/account cooldown row (resilience surface).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CooldownRow {
+    pub provider: String,
+    pub connection_id: Option<String>,
+    pub cooldown_remaining_ms: i64,
+    pub breaker_remaining_ms: i64,
+    pub backoff_level: i64,
+    pub in_flight: i64,
+}
+
+/// Model-level cooldown/ban row (resilience surface).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCooldownRow {
+    pub provider: String,
+    pub model: String,
+    /// `model-cooldown` | `account-model-cooldown` | `model-ban`
+    pub kind: &'static str,
+    pub connection_id: Option<String>,
+    pub cooldown_remaining_ms: i64,
+}
+
 /// Store of per-connection health, keyed by provider id; model-level bans use
 /// `provider|model` keys.
 pub struct CircuitStore {
@@ -473,6 +495,179 @@ impl CircuitStore {
             .unwrap_or(0)
     }
 
+    /// One provider/account cooldown row for the resilience surface.
+    /// `key` is the circuit key (`provider` or `provider#connection_id`).
+    pub fn cooldown_snapshot(&self) -> Vec<CooldownRow> {
+        let now = Instant::now();
+        let mut out: Vec<CooldownRow> = self
+            .map
+            .iter()
+            .filter(|e| {
+                let k = e.key();
+                !k.starts_with("cool:") && !k.starts_with("ban:") && !k.starts_with("mcool-acc:")
+            })
+            .filter_map(|e| {
+                let cooldown_ms = e
+                    .cooldown_until
+                    .map(|u| u.saturating_duration_since(now).as_millis() as i64)
+                    .unwrap_or(0);
+                let breaker_ms = e
+                    .breaker_open_until
+                    .map(|u| u.saturating_duration_since(now).as_millis() as i64)
+                    .unwrap_or(0);
+                if cooldown_ms <= 0 && breaker_ms <= 0 {
+                    return None;
+                }
+                let (provider, connection_id) = match e.key().split_once('#') {
+                    Some((p, c)) => (p.to_string(), Some(c.to_string())),
+                    None => (e.key().clone(), None),
+                };
+                Some(CooldownRow {
+                    provider,
+                    connection_id,
+                    cooldown_remaining_ms: cooldown_ms,
+                    breaker_remaining_ms: breaker_ms,
+                    backoff_level: e.backoff_level,
+                    in_flight: e.in_flight,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            (&a.provider, &a.connection_id).cmp(&(&b.provider, &b.connection_id))
+        });
+        out
+    }
+
+    /// Model-level rows: temporary model cooldowns (`cool:`), per-account
+    /// model cooldowns (`mcool-acc:`) and expiring model bans (`ban:`).
+    pub fn model_cooldown_snapshot(&self) -> Vec<ModelCooldownRow> {
+        let now = Instant::now();
+        let mut out: Vec<ModelCooldownRow> = Vec::new();
+        for e in self.map.iter() {
+            let remaining = e
+                .cooldown_until
+                .map(|u| u.saturating_duration_since(now).as_millis() as i64)
+                .unwrap_or(0);
+            if remaining <= 0 {
+                continue;
+            }
+            let key = e.key();
+            let row = if let Some(rest) = key.strip_prefix("cool:") {
+                rest.split_once('|').map(|(p, m)| ModelCooldownRow {
+                    provider: p.to_string(),
+                    model: m.to_string(),
+                    kind: "model-cooldown",
+                    connection_id: None,
+                    cooldown_remaining_ms: remaining,
+                })
+            } else if let Some(rest) = key.strip_prefix("ban:") {
+                rest.split_once('|').map(|(p, m)| ModelCooldownRow {
+                    provider: p.to_string(),
+                    model: m.to_string(),
+                    kind: "model-ban",
+                    connection_id: None,
+                    cooldown_remaining_ms: remaining,
+                })
+            } else if let Some(rest) = key.strip_prefix("mcool-acc:") {
+                // provider|model|circuit_key; the model itself may contain
+                // '|' in theory, so split provider first and circuit last.
+                rest.split_once('|').and_then(|(p, rest)| {
+                    rest.rsplit_once('|').map(|(m, circuit)| ModelCooldownRow {
+                        provider: p.to_string(),
+                        model: m.to_string(),
+                        kind: "account-model-cooldown",
+                        connection_id: circuit
+                            .split_once('#')
+                            .map(|(_, c)| c.to_string()),
+                        cooldown_remaining_ms: remaining,
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(row) = row {
+                out.push(row);
+            }
+        }
+        out.sort_by(|a, b| {
+            (&a.provider, &a.model, a.kind).cmp(&(&b.provider, &b.model, b.kind))
+        });
+        out
+    }
+
+    /// Operator reset (resilience surface): clear cooldowns/breakers/backoff
+    /// matching the optional provider/model filters; no filter clears all.
+    /// In-flight counts and last-success are live state, never touched.
+    /// Returns how many entries were cleared.
+    pub fn reset_cooldowns(&self, provider: Option<&str>, model: Option<&str>) -> usize {
+        let mut cleared = 0usize;
+        // Model-scoped entries are removed outright; provider entries keep
+        // their in-flight accounting with the penalty fields cleared.
+        let model_keys: Vec<String> = self
+            .map
+            .iter()
+            .filter(|e| {
+                let key = e.key();
+                let scoped = if let Some(rest) =
+                    key.strip_prefix("cool:").or_else(|| key.strip_prefix("ban:"))
+                {
+                    rest.split_once('|').map(|(p, m)| (p.to_string(), m.to_string()))
+                } else if let Some(rest) = key.strip_prefix("mcool-acc:") {
+                    rest.split_once('|').and_then(|(p, rest)| {
+                        rest.rsplit_once('|')
+                            .map(|(m, _)| (p.to_string(), m.to_string()))
+                    })
+                } else {
+                    None
+                };
+                match scoped {
+                    Some((p, m)) => {
+                        provider.is_none_or(|want| want == p)
+                            && model.is_none_or(|want| want == m)
+                    }
+                    None => false,
+                }
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for key in model_keys {
+            if self.map.remove(&key).is_some() {
+                cleared += 1;
+            }
+        }
+        // Provider/account entries only reset when no model filter narrows
+        // the request to model scope.
+        if model.is_none() {
+            for mut e in self.map.iter_mut() {
+                let key = e.key().clone();
+                if key.starts_with("cool:")
+                    || key.starts_with("ban:")
+                    || key.starts_with("mcool-acc:")
+                {
+                    continue;
+                }
+                let entry_provider = key.split_once('#').map(|(p, _)| p).unwrap_or(&key);
+                if provider.is_some_and(|want| want != entry_provider) {
+                    continue;
+                }
+                if e.cooldown_until.is_some()
+                    || e.breaker_open_until.is_some()
+                    || e.backoff_level != 0
+                    || !e.failures.is_empty()
+                {
+                    e.cooldown_until = None;
+                    e.breaker_open_until = None;
+                    e.backoff_level = 0;
+                    e.failures.clear();
+                    e.ban_step = None;
+                    e.banned_at = None;
+                    cleared += 1;
+                }
+            }
+        }
+        cleared
+    }
+
     /// Snapshot of connection-level health for /v1/providers.
     pub fn snapshot(&self) -> Vec<(String, i64, i64)> {
         let mut out: Vec<(String, i64, i64)> = self
@@ -559,6 +754,45 @@ mod tests {
         assert!(store.is_model_banned("prov", "m1"));
         assert!(!store.is_model_banned("prov", "m2"));
         assert!(store.is_available("prov"));
+    }
+
+    #[test]
+    fn resilience_snapshot_and_reset_cover_every_scope() {
+        let store = CircuitStore::new();
+        store.record_failure("alpha#conn-1", FailureKind::Auth, false, AuthType::ApiKey);
+        store.record_model_failure("alpha", "m1", FailureKind::Server, false);
+        store.record_account_model_failure("beta", "m2", "beta#conn-2", FailureKind::RateLimit, false);
+        store.ban_model("beta", "gone");
+
+        let providers = store.cooldown_snapshot();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].provider, "alpha");
+        assert_eq!(providers[0].connection_id.as_deref(), Some("conn-1"));
+        assert!(providers[0].cooldown_remaining_ms > 0);
+
+        let models = store.model_cooldown_snapshot();
+        assert_eq!(models.len(), 3, "{models:?}");
+        assert!(models.iter().any(|r| r.kind == "model-cooldown" && r.model == "m1"));
+        assert!(models.iter().any(|r| {
+            r.kind == "account-model-cooldown"
+                && r.connection_id.as_deref() == Some("conn-2")
+        }));
+        assert!(models.iter().any(|r| r.kind == "model-ban" && r.model == "gone"));
+
+        // Model-scoped reset leaves the provider cooldown alone.
+        assert_eq!(store.reset_cooldowns(Some("alpha"), Some("m1")), 1);
+        assert!(!store.is_model_cooling("alpha", "m1"));
+        assert_eq!(store.cooldown_snapshot().len(), 1);
+
+        // Provider reset clears that provider's account + model entries.
+        assert_eq!(store.reset_cooldowns(Some("beta"), None), 2);
+        assert!(store.model_cooldown_snapshot().is_empty());
+
+        // Unfiltered reset clears the rest; in-flight is never touched.
+        store.begin_request("alpha#conn-1");
+        assert_eq!(store.reset_cooldowns(None, None), 1);
+        assert!(store.cooldown_snapshot().is_empty());
+        assert_eq!(store.inflight("alpha#conn-1"), 1);
     }
 
     #[test]

@@ -51,10 +51,21 @@ impl SettingsStore {
     /// defaults rather than poisoning every request; the next successful write
     /// repairs it.
     pub fn load(&self) -> Settings {
-        std::fs::read_to_string(&self.path)
+        let mut settings: Settings = std::fs::read_to_string(&self.path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // A stored unknown strategy must not break boot (or poison every
+        // later PATCH through validation): warn and fall back in memory.
+        // The file is left untouched; the next successful write repairs it.
+        if !crate::router::combo::is_known_strategy(&settings.proxy_defaults.default_strategy) {
+            tracing::warn!(
+                strategy = %settings.proxy_defaults.default_strategy,
+                "stored default_strategy is unknown; falling back to priority"
+            );
+            settings.proxy_defaults.default_strategy = "priority".into();
+        }
+        settings
     }
 
     /// Atomically persist `settings`. Returns the path written.

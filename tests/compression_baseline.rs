@@ -151,10 +151,7 @@ fn compression_modes_never_grow_the_body() {
 
     let modes = [
         CompressionMode::Off,
-        CompressionMode::Lite,
         CompressionMode::Standard,
-        CompressionMode::Aggressive,
-        CompressionMode::Ultra,
         CompressionMode::Rtk,
         CompressionMode::Lrc,
     ];

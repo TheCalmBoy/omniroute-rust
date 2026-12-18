@@ -181,7 +181,7 @@ full parity with every original engine and plan layer:
 | `stacked` / `omniglyph` / codex-responses | engine pipelines | ❌ out of scope |
 
 Selection currently follows: master off → recognized request header
-`x-omniroute-compression` (`off|default|lite|standard|aggressive|ultra|rtk`;
+`x-omniroute-compression` (`off|default|standard|rtk|lrc`; legacy lite/aggressive/ultra map to rtk/lrc:aggressive/lrc:extreme;
 unknown values fall through, never error) → auto-trigger at
 `auto_trigger_tokens` → configured `default_mode`. The original also has
 routing-combo overrides, active named profiles, engine-map derived pipelines,
@@ -204,7 +204,7 @@ OpenAI-compatible fields during Claude/Gemini translation. `OMNIROUTE_THINKING_M
 supports `passthrough` (default), `auto`/`adaptive` (remove client reasoning
 fields and historical thinking blocks), and `custom` with
 `OMNIROUTE_THINKING_BUDGET`. For a small-context client, use
-`OMNIROUTE_THINKING_MODE=auto OMNIROUTE_COMPRESSION=lite`; the effective policy
+`OMNIROUTE_THINKING_MODE=auto OMNIROUTE_COMPRESSION=rtk`; the effective policy
 is returned by `GET /v1/settings`. Reasoning metadata is published on provider
 and combo model rows, including `supportsThinking`, `reasoningEfforts`, and
 `thinkingLevels`.

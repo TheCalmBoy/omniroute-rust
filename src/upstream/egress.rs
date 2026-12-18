@@ -1073,6 +1073,7 @@ fn build_tunnel_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
     }
     let proxy = ProxyUrl::parse(&entry.url)?;
     let mut builder = Client::builder()
+        .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
         .redirect(crate::upstream::executor::same_origin_redirect_policy())
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .timeout(Duration::from_millis(request_timeout_ms));
@@ -1104,6 +1105,7 @@ fn build_worker_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
         return Err("cf worker origin has no host".to_string());
     }
     Client::builder()
+        .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
         .redirect(crate::upstream::executor::same_origin_redirect_policy())
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .timeout(Duration::from_millis(request_timeout_ms))
@@ -1469,6 +1471,7 @@ impl EgressPlan {
         let mut plan = self.clone();
         plan.compose()?;
         let mut builder = Client::builder()
+            .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
             .connect_timeout(Duration::from_millis(connect_timeout_ms))
             .timeout(Duration::from_millis(request_timeout_ms));
         if let Some(url) = plan.proxy_url() {
