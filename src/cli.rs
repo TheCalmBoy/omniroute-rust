@@ -67,6 +67,20 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
             config.model_catalog_url.clone(),
         );
     }
+    // Artificial Analysis quality data (opt-in): load the persisted
+    // snapshot so decision routing scores immediately, then revalidate
+    // daily in the background under the persisted request cap. No key
+    // configured = no fetch and no scoring change.
+    if let Some(aa_key) = config.aa_api_key.clone() {
+        let aa_cached = crate::aa_quality::bootstrap(&config.data_dir);
+        tracing::info!(
+            "artificial analysis quality: {aa_cached} cached models{}",
+            if config.aa_auto_update { "; daily revalidation on" } else { "; auto-update off" }
+        );
+        if config.aa_auto_update {
+            crate::aa_quality::spawn_background(config.data_dir.clone(), aa_key);
+        }
+    }
     // OpenCode Zen free lane: warm the roster from the on-disk snapshot (so a
     // cold boot answers immediately) and keep the live directory fresh.
     let free_cached = crate::opencode_free::bootstrap(&config.data_dir);

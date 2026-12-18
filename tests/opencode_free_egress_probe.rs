@@ -452,6 +452,8 @@ fn base_config(dir: &std::path::Path, upstream: &Upstream) -> Config {
         opencode_quota_ttl_seconds: 300,
         provider_sync_auto_update: false,
         provider_sync_ttl_seconds: DEFAULT_PROVIDER_SYNC_TTL_SECONDS,
+        aa_api_key: None,
+        aa_auto_update: true,
         credentials: std::collections::HashMap::new(),
         tuning: std::collections::HashMap::new(),
         combos: Vec::new(),

@@ -541,7 +541,7 @@ function syncPath(id, itemId, { push = false } = {}) {
   // (language switch, refresh) must not rewrite its URL back to the list.
   const searchQ = id === 'providers' ? new URLSearchParams(location.search).get('search') : null;
   if (searchQ && !tabQ) want += '?search=' + encodeURIComponent(searchQ);
-  if (id === 'providers' && /^\/dashboard\/providers\/[^/]+\/?$/.test(location.pathname)
+  if (!push && id === 'providers' && /^\/dashboard\/providers\/[^/]+\/?$/.test(location.pathname)
       && !location.pathname.endsWith('/services')) want = location.pathname;
   const current = itemFromPath(location.pathname);
   if ((location.pathname + location.search) !== want && !(current && current.id === target && !tabQ && id !== 'combostudio')) {
@@ -620,7 +620,7 @@ function wrapHostTabs(id) {
   };
 }
 
-function setPage(id, { sync = true, itemId = null, push = true } = {}) {
+function setPage(id, { sync = true, itemId = null, push = false } = {}) {
   if (ANALYTICS_SECTION_BY_PAGE[id]) {
     window.__analyticsSection = ANALYTICS_SECTION_BY_PAGE[id];
     id = 'usage'; itemId = 'analytics';
@@ -678,7 +678,7 @@ function setPage(id, { sync = true, itemId = null, push = true } = {}) {
     <b>${esc(it ? label(it.k, it.label) : p.title)}</b></div>`;
   $('page').innerHTML = crumb + p.body();
   $('page').querySelectorAll('[data-goto]').forEach((el) => {
-    el.addEventListener('click', () => setPage(el.dataset.goto));
+    el.addEventListener('click', () => setPage(el.dataset.goto, { push: true }));
   });
   if (p.after) p.after();
   // Write the URL from the entry we actually resolved (`it`), not the raw
@@ -803,7 +803,7 @@ function drawHomeProviders(providers, cw) {
     list.querySelectorAll('[data-home-provider]').forEach((node) => {
       const open = () => {
         window.__dashboardProviderDetail = node.dataset.homeProvider;
-        setPage('providers');
+        setPage('providers', { push: true });
       };
       node.addEventListener('click', open);
       node.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); } });
@@ -3530,7 +3530,7 @@ async function bootAuth() {
         row.style.cssText = 'display:flex;gap:10px;align-items:center;padding:7px 10px;border-radius:8px;cursor:pointer';
         row.innerHTML = `<span class="material-symbols-outlined" style="font-size:17px;color:${iconAccent(it.id)}">${esc(it.icon || 'widgets')}</span>` +
           `<b style="font-weight:500">${esc(l)}</b><span class="muted small" style="margin-left:auto">${esc(sec.title ? label(sec.k, sec.title) : '')}</span>`;
-        row.addEventListener('click', () => { $('modal').style.display = 'none'; setPage(it.p); });
+        row.addEventListener('click', () => { $('modal').style.display = 'none'; setPage(it.p, { push: true }); });
         box.appendChild(row);
       }
     };

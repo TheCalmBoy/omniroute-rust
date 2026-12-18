@@ -526,15 +526,22 @@ pub fn request_features(
 /// The candidate-side inputs to decision scoring, separated from
 /// [`Candidate`] so scoring is a pure function that unit tests can drive
 /// without an `AppState`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecisionProfile {
     pub context_window: i64,
     pub max_output_tokens: i64,
     pub supports_vision: bool,
     pub supports_pdf: bool,
     pub supports_reasoning: bool,
-    pub free: bool,
-    pub provider_cost: u64,
+    /// Retained list pricing (`None` = unknown, scores neutral). Resolved
+    /// by [`model_cost`]: catalog pricing first, then a `-free` id, then
+    /// local inference as explicit zero.
+    pub cost: Option<crate::model_catalog::ModelCost>,
+    /// Artificial Analysis quality indices, when the operator opted in
+    /// (own API key configured) and this model matched the cached
+    /// snapshot. `None` — feature off, unmatched, or unmeasured — scores
+    /// exactly neutral. See `crate::aa_quality`.
+    pub quality: Option<crate::aa_quality::AaQuality>,
     pub load: i64,
     pub coding_name: bool,
     pub small_tier: bool,
@@ -576,16 +583,48 @@ pub fn small_tier_model_name(model: &str) -> bool {
         .any(|token| matches!(token, "mini" | "nano" | "lite" | "small" | "tiny"))
 }
 
+/// The decision router's cost term for one candidate.
+///
+/// Free dominates: explicit zero pricing earns +50, more than any single
+/// capability match and at least 35 clear of the cheapest paid bonus, so a
+/// paid model only leads when it is eligible and the free ones are not
+/// (vision/context), or when several matches stack (coding + reasoning +
+/// tools). Priced models score on a log scale over the blended price (see
+/// [`crate::model_catalog::ModelCost::blended_per_1m`]: 75% cache-aware
+/// input / 25% output) — $0.50/1M blended is neutral, each 10x step costs
+/// 12 points, clamped to [-40, +15] so a near-free paid model is favoured
+/// but never mistaken for free, and a frontier-priced one is pushed back
+/// without becoming unreachable. Unknown pricing (no catalog row, partial
+/// figures, or a legacy known-paid row without amounts) is exactly neutral:
+/// missing data must neither reward nor punish a candidate.
+pub fn decision_cost_score(cost: Option<&crate::model_catalog::ModelCost>) -> (i64, Option<&'static str>) {
+    let Some(cost) = cost else {
+        return (0, None);
+    };
+    if cost.free_verdict() == Some(true) {
+        return (50, Some("free"));
+    }
+    let Some(blended) = cost.blended_per_1m().filter(|blended| *blended > 0.0) else {
+        return (0, None);
+    };
+    let score = (-12.0 * (blended / 0.5).log10()).round() as i64;
+    let score = score.clamp(-40, 15);
+    let reason = if score > 0 {
+        Some("cheap")
+    } else if score <= -12 {
+        Some("pricey")
+    } else {
+        None
+    };
+    (score, reason)
+}
+
 /// Score one candidate for one request. Pure and deterministic.
 ///
-/// Weights (cost-sensitive, mostly-free operation): free +50 dominates any
-/// single capability match, so a paid model only leads when it is eligible
-/// and the free ones are not (vision/context), or when several matches stack
-/// (coding + reasoning + tools). Hard requirements gate eligibility, never
-/// existence. Load reuses the existing candidate-ordering health input
-/// (in-flight count, as `smart`/`least-used` use); per-account quota
-/// headroom stays with account selection (`admit_account`), which already
-/// scores it after this ordering.
+/// Hard requirements gate eligibility, never existence. Load reuses the
+/// existing candidate-ordering health input (in-flight count, as
+/// `smart`/`least-used` use); per-account quota headroom stays with account
+/// selection (`admit_account`), which already scores it after this ordering.
 pub fn decision_score(features: &RequestFeatures, profile: &DecisionProfile) -> DecisionVerdict {
     let mut eligible = true;
     let mut score: i64 = 0;
@@ -633,11 +672,23 @@ pub fn decision_score(features: &RequestFeatures, profile: &DecisionProfile) -> 
     }
     // Unknown window (<= 0) is missing data, not a small window: fail open.
 
-    if profile.free {
-        score += 50;
-        reasons.push("free");
-    } else {
-        score -= 10 * profile.provider_cost as i64;
+    let (cost_score, cost_reason) = decision_cost_score(profile.cost.as_ref());
+    score += cost_score;
+    if let Some(reason) = cost_reason {
+        reasons.push(reason);
+    }
+    // Quality term (opt-in Artificial Analysis data): coding index for
+    // code, agentic for tools, intelligence otherwise; unmatched models
+    // are neutral. Recorded as `aa-quality` / `aa-quality-low` so the
+    // request log shows when benchmark data moved the order.
+    let (quality_score, quality_reason) = crate::aa_quality::quality_score(
+        features.code,
+        features.has_tools,
+        profile.quality,
+    );
+    score += quality_score;
+    if let Some(reason) = quality_reason {
+        reasons.push(reason);
     }
     if features.code {
         if profile.coding_name {
@@ -697,8 +748,15 @@ fn decision_profile(state: &AppState, candidate: &Candidate) -> DecisionProfile 
         supports_vision: caps.supports_vision,
         supports_pdf: caps.supports_pdf,
         supports_reasoning: caps.supports_reasoning,
-        free: is_free_model(&candidate.provider, &candidate.model),
-        provider_cost: provider_cost(&candidate.provider),
+        cost: model_cost(&candidate.provider, &candidate.model),
+        // Quality only when the operator opted in with their own key; a
+        // snapshot left on disk after the key is removed must not keep
+        // steering routing.
+        quality: state
+            .config
+            .aa_api_key
+            .as_ref()
+            .and_then(|_| crate::aa_quality::lookup(&candidate.model)),
         load: state.circuits.inflight(&candidate.provider),
         coding_name: coding_model_name(&candidate.model),
         small_tier: small_tier_model_name(&candidate.model),
@@ -898,7 +956,16 @@ fn order_groups_with_features(
                 )
             });
         }
-        "decision" if features.is_some_and(|f| f.has_signal()) => {
+        "decision"
+            if features.is_some_and(|f| {
+                f.has_signal()
+                    // With Artificial Analysis quality data opted in and
+                    // loaded, a plain request still has something to
+                    // decide on: general intelligence + cost. Without it,
+                    // no-signal traffic keeps failing open to `smart`.
+                    || (state.config.aa_api_key.is_some() && crate::aa_quality::is_active())
+            }) =>
+        {
             // Deterministic content-aware scoring (see RequestFeatures):
             // eligible candidates first, then score, declared order as the
             // stable tiebreak. A nested block is judged by its best member
@@ -1514,8 +1581,31 @@ pub fn is_free_model(provider: &str, model: &str) -> bool {
         return true;
     }
     crate::model_catalog::lookup(provider, model)
-        .map(|entry| entry.free == Some(true))
+        .map(|entry| entry.free() == Some(true))
         .unwrap_or(false)
+}
+
+/// List pricing for one `provider/model`, for cost-aware ordering.
+///
+/// Authority order: local inference (ollama/lmstudio/vllm) is explicit
+/// zero whatever the same id costs elsewhere; then the models.dev catalog
+/// row (exact provider first, then the model-first fallback) — a published
+/// price that settles the free verdict, free or paid, beats the id's
+/// shape, so a `-free` name the catalog charges for is priced, not free.
+/// With no speaking catalog pricing, a `-free` id is explicit zero.
+/// Anything else is unknown (`None`) and must score neutral.
+pub fn model_cost(provider: &str, model: &str) -> Option<crate::model_catalog::ModelCost> {
+    if matches!(provider, "ollama" | "lmstudio" | "vllm") {
+        return Some(crate::model_catalog::ModelCost::FREE);
+    }
+    let catalog = crate::model_catalog::lookup(provider, model).and_then(|entry| entry.cost);
+    if let Some(cost) = catalog.filter(|cost| cost.free_verdict().is_some()) {
+        return Some(cost);
+    }
+    if is_free_name(model) {
+        return Some(crate::model_catalog::ModelCost::FREE);
+    }
+    catalog
 }
 
 /// A zero-cost model id by name: a `-free` suffix or the literal `free`.
@@ -1995,8 +2085,8 @@ mod tests {
             supports_vision: false,
             supports_pdf: false,
             supports_reasoning: false,
-            free: false,
-            provider_cost: 1,
+            cost: None,
+            quality: None,
             load: 0,
             coding_name: false,
             small_tier: false,
@@ -2047,7 +2137,7 @@ mod tests {
         let free_blind = decision_score(
             &vision,
             &DecisionProfile {
-                free: true,
+                cost: Some(crate::model_catalog::ModelCost::FREE),
                 ..decision_profile_for_test()
             },
         );
@@ -2055,7 +2145,7 @@ mod tests {
             &vision,
             &DecisionProfile {
                 supports_vision: true,
-                provider_cost: 2,
+                cost: Some(crate::model_catalog::ModelCost::priced(3.0, 15.0, Some(0.3))),
                 ..decision_profile_for_test()
             },
         );
@@ -2134,7 +2224,7 @@ mod tests {
         let free = decision_score(
             &tools,
             &DecisionProfile {
-                free: true,
+                cost: Some(crate::model_catalog::ModelCost::FREE),
                 supports_reasoning: true,
                 ..decision_profile_for_test()
             },
@@ -2144,13 +2234,137 @@ mod tests {
         let busy_free = decision_score(
             &tools,
             &DecisionProfile {
-                free: true,
+                cost: Some(crate::model_catalog::ModelCost::FREE),
                 supports_reasoning: true,
                 load: 6,
                 ..decision_profile_for_test()
             },
         );
         assert!(busy_free.score < free.score);
+    }
+
+    #[test]
+    fn decision_cost_term_is_log_scale_free_dominant_and_unknown_neutral() {
+        use crate::model_catalog::ModelCost;
+        let priced = |input: f64, output: f64| Some(ModelCost::priced(input, output, None));
+        let score = |cost: Option<ModelCost>| decision_cost_score(cost.as_ref());
+
+        // Free dominates: +50, far clear of even a near-free paid bonus.
+        assert_eq!(score(Some(ModelCost::FREE)), (50, Some("free")));
+        let near_free = score(priced(0.001, 0.001)).0;
+        assert!(near_free <= 15 && 50 - near_free >= 35, "near-free paid: {near_free}");
+
+        // Unknown is exactly neutral — no data, no reward, no punishment —
+        // and so is known-paid without amounts (legacy/partial pricing).
+        assert_eq!(score(None), (0, None));
+        assert_eq!(score(Some(ModelCost::default())), (0, None));
+
+        // Log scale around the $0.50/1M blended neutral point: each 10x
+        // step moves the term by the same 12 points, cheap earns a bonus,
+        // pricey is pushed back, and the clamp bounds both ends.
+        assert_eq!(score(priced(0.05, 0.05)), (12, Some("cheap")));
+        assert_eq!(score(priced(0.5, 0.5)).0, 0);
+        assert_eq!(score(priced(5.0, 5.0)), (-12, Some("pricey")));
+        assert_eq!(score(priced(50.0, 50.0)).0, -24);
+        assert_eq!(score(priced(10_000.0, 10_000.0)).0, -40, "penalty is clamped");
+        // Monotonic in price, and the 75/25 blend weights input heavier:
+        // swapping input/output prices moves the term.
+        assert!(score(priced(1.0, 1.0)).0 > score(priced(2.0, 2.0)).0);
+        assert!(score(priced(4.0, 0.0)).0 < score(priced(0.0, 4.0)).0);
+
+        // Cache-aware: identical list prices, the model with cheap cache
+        // reads scores better on input-heavy traffic.
+        let no_cache = score(priced(3.0, 15.0)).0;
+        let cheap_cache = score(Some(ModelCost::priced(3.0, 15.0, Some(0.3)))).0;
+        assert!(cheap_cache > no_cache, "{cheap_cache} vs {no_cache}");
+
+        // End to end through decision_score: with equal capability, free
+        // beats cheap beats unknown beats pricey.
+        let features = RequestFeatures { code: true, ..Default::default() };
+        let verdict = |cost: Option<ModelCost>| {
+            decision_score(&features, &DecisionProfile { cost, ..decision_profile_for_test() }).score
+        };
+        assert!(verdict(Some(ModelCost::FREE)) > verdict(priced(0.05, 0.05)));
+        assert!(verdict(priced(0.05, 0.05)) > verdict(None));
+        assert!(verdict(None) > verdict(priced(5.0, 5.0)));
+    }
+
+    #[test]
+    fn decision_quality_term_orders_matched_and_unmatched_is_neutral() {
+        use crate::aa_quality::AaQuality;
+        let quality = |intelligence: f64, coding: f64, agentic: f64| {
+            Some(AaQuality {
+                intelligence: Some(intelligence),
+                coding: Some(coding),
+                agentic: Some(agentic),
+            })
+        };
+        let verdict = |features: &RequestFeatures, quality: Option<AaQuality>| {
+            decision_score(features, &DecisionProfile { quality, ..decision_profile_for_test() })
+        };
+
+        // General request: intelligence index orders, reason recorded.
+        let general = RequestFeatures { reasoning: true, ..Default::default() };
+        let strong = verdict(&general, quality(55.0, 30.0, 30.0));
+        let weak = verdict(&general, quality(15.0, 90.0, 90.0));
+        assert!(strong.score > weak.score, "{strong:?} vs {weak:?}");
+        assert!(strong.reasons.contains(&"aa-quality"));
+        assert!(weak.reasons.contains(&"aa-quality-low"));
+
+        // Code request reads the coding index, not intelligence: the
+        // coding-strong model wins despite weaker general intelligence.
+        let code = RequestFeatures { code: true, ..Default::default() };
+        let coder = verdict(&code, quality(30.0, 65.0, 30.0));
+        let generalist = verdict(&code, quality(60.0, 35.0, 30.0));
+        assert!(coder.score > generalist.score, "{coder:?} vs {generalist:?}");
+
+        // Tool request reads the agentic index.
+        let tools = RequestFeatures { has_tools: true, ..Default::default() };
+        let agent = verdict(&tools, quality(30.0, 30.0, 60.0));
+        let talker = verdict(&tools, quality(60.0, 60.0, 25.0));
+        assert!(agent.score > talker.score, "{agent:?} vs {talker:?}");
+
+        // Unmatched is exactly the no-quality verdict: neutral, no token,
+        // and a matched weak model ranks below it (measured weakness is
+        // information; absence of data is not).
+        let unmatched = verdict(&general, None);
+        assert_eq!(unmatched.score, verdict(&general, Some(AaQuality::default())).score);
+        assert!(!unmatched.reasons.iter().any(|reason| reason.starts_with("aa-")));
+        assert!(weak.score < unmatched.score && unmatched.score < strong.score);
+
+        // Quality never outranks free on its own: the +50 free term stays
+        // clear of the +30 quality clamp.
+        let free_weak = decision_score(
+            &general,
+            &DecisionProfile {
+                cost: Some(crate::model_catalog::ModelCost::FREE),
+                quality: quality(15.0, 15.0, 15.0),
+                ..decision_profile_for_test()
+            },
+        );
+        let paid_strong = decision_score(
+            &general,
+            &DecisionProfile {
+                cost: Some(crate::model_catalog::ModelCost::priced(0.5, 0.5, None)),
+                quality: quality(70.0, 70.0, 70.0),
+                ..decision_profile_for_test()
+            },
+        );
+        assert!(free_weak.score > paid_strong.score, "{free_weak:?} vs {paid_strong:?}");
+    }
+
+    #[test]
+    fn model_cost_resolution_local_and_free_name_are_zero_unknown_is_none() {
+        use crate::model_catalog::ModelCost;
+        // The built-in snapshot carries no pricing, so these exercise the
+        // non-catalog legs: local inference and `-free` ids are explicit
+        // zero (even for an id that is paid elsewhere), everything else is
+        // unknown rather than guessed.
+        assert_eq!(model_cost("ollama", "gpt-5"), Some(ModelCost::FREE));
+        assert_eq!(model_cost("lmstudio", "anything"), Some(ModelCost::FREE));
+        assert_eq!(model_cost("openrouter", "some-model-free"), Some(ModelCost::FREE));
+        assert_eq!(model_cost("openai", "gpt-5"), None);
+        assert_eq!(model_cost("no-such-provider", "no-such-model"), None);
     }
 
     #[test]

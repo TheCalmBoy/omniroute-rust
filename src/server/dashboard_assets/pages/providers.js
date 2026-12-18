@@ -1324,16 +1324,17 @@
           input: arr(meta0.input).length ? arr(meta0.input) : ['text'],
         });
         const [busy2, setBusy2] = useState(false);
+        const [f0] = useState(f);
         const set = (k, v) => setF((s) => ({ ...s, [k]: v }));
         const toggleInput = (m) => setF((s) => ({ ...s, inputTouched: true,
           input: s.input.includes(m) ? s.input.filter((x) => x !== m) : [...s.input, m] }));
         const save = async () => {
           const body = { provider: dr.provider, model: dr.model };
-          if (f.contextWindow) body.contextWindow = num(f.contextWindow);
-          if (f.maxOutputTokens) body.maxOutputTokens = num(f.maxOutputTokens);
-          if (f.reasoning) body.supportsReasoning = f.reasoning === 'yes';
+          if (f.contextWindow !== f0.contextWindow && f.contextWindow) body.contextWindow = num(f.contextWindow);
+          if (f.maxOutputTokens !== f0.maxOutputTokens && f.maxOutputTokens) body.maxOutputTokens = num(f.maxOutputTokens);
+          if (f.reasoning !== f0.reasoning && f.reasoning) body.supportsReasoning = f.reasoning === 'yes';
           const efforts = f.efforts.split(',').map((s) => s.trim()).filter(Boolean);
-          if (efforts.length) body.reasoningEfforts = efforts;
+          if (f.efforts !== f0.efforts && efforts.length) body.reasoningEfforts = efforts;
           if (f.inputTouched) { body.input = f.input;
             body.supportsVision = f.input.includes('image');
             body.supportsPdf = f.input.includes('pdf'); }
