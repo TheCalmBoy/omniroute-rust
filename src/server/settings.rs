@@ -625,9 +625,9 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) -> Result<(), Str
 }
 
 fn refresh_selection_config(state: &AppState, settings: &Settings) {
-    if let Ok(mut config) = state.selection_config.write() {
-        *config = settings.selection.clone();
-    }
+    // Publish the whole document: selection, provider timeouts and every
+    // other wired group read from the live copy, not just selection.
+    state.refresh_settings(settings);
 }
 
 #[cfg(test)]

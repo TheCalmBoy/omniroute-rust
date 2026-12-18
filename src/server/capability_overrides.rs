@@ -63,7 +63,7 @@ impl CapabilityOverride {
         self
     }
 
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if self.model.is_empty() {
             return Err("missing required field: model".to_string());
         }

@@ -280,9 +280,8 @@ impl ManagedCombo {
 
     /// Deterministic strategies keep a fixed order; the rest are smart routers.
     pub fn is_deterministic(&self) -> bool {
-        matches!(
+        crate::router::combo::is_deterministic_strategy(
             self.strategy.as_deref().unwrap_or("priority"),
-            "priority" | "failover" | "round-robin" | "fill-first" | "weighted"
         )
     }
 }

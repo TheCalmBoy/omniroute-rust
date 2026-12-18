@@ -77,11 +77,48 @@ pub struct SnapshotList {
 pub struct FullQuery {
     #[serde(default)]
     pub full: String,
+    /// Server-side document filter: `documents=settings.json,combos.json`.
+    /// Only the named documents are read, so an unselected secret-bearing
+    /// document is never transferred to the browser to be dropped there.
+    /// `docs=` is accepted as a short alias; naming both differently is a
+    /// caller error rather than a guess.
+    #[serde(default)]
+    pub documents: Option<String>,
+    #[serde(default)]
+    pub docs: Option<String>,
 }
 
 impl FullQuery {
     pub fn full(&self) -> Result<bool, ApiError> {
         bool_flag(&self.full)
+    }
+
+    /// The selected document names, or `None` for "every tracked document".
+    pub fn documents(&self) -> Result<Option<Vec<String>>, ApiError> {
+        let raw = match (&self.documents, &self.docs) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(ApiError::new(
+                    400,
+                    "documents and docs name different selections; send one",
+                ))
+            }
+            (Some(a), _) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(raw) = raw else { return Ok(None) };
+        let names: Vec<String> = raw
+            .split(',')
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+        if names.is_empty() {
+            return Err(ApiError::new(
+                400,
+                "documents filter must name at least one document",
+            ));
+        }
+        Ok(Some(names))
     }
 }
 
@@ -358,7 +395,8 @@ pub async fn create(
 ) -> Result<(StatusCode, Json<Snapshot>), ApiError> {
     require_operator(&state, &headers)?;
     let full = q.full()?;
-    let backup = backup::export(&state.config.data_dir, !full)
+    let documents = q.documents()?;
+    let backup = backup::export_filtered(&state.config.data_dir, !full, documents.as_deref())
         .map_err(bad_request)?;
     let snap = write_snapshot(&state.config.data_dir, &backup)?;
     // Cap the store once the new file is safely on disk, so a scheduled
@@ -373,24 +411,22 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(snap)))
 }
 
-/// `GET /v1/backup/export?full=1` — download the current state as JSON.
-pub async fn export_current(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(q): Query<FullQuery>,
-) -> Result<Response, ApiError> {
-    require_operator(&state, &headers)?;
-    let full = q.full()?;
-    let backup = backup::export(&state.config.data_dir, !full)
-        .map_err(bad_request)?;
-    let text = serde_json::to_string_pretty(&backup)
+/// A backup download response. Always `Cache-Control: no-store`: a full
+/// export (or a full snapshot) carries every credential the gateway holds,
+/// and no cache between here and the operator's disk may keep a copy.
+fn download_response(backup: &Backup) -> Result<Response, ApiError> {
+    let text = serde_json::to_string_pretty(backup)
         .map_err(|e| ApiError::new(500, format!("serialize backup: {e}")))?;
-    let filename = backup::suggested_filename(&backup);
+    let filename = backup::suggested_filename(backup);
     let mut resp = Response::new(axum::body::Body::from(text));
     let h = resp.headers_mut();
     h.insert(
         axum::http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
+    );
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
     );
     let disposition = format!("attachment; filename=\"{filename}\"");
     h.insert(
@@ -401,14 +437,34 @@ pub async fn export_current(
     Ok(resp)
 }
 
-/// `POST /v1/backup/inspect` — validate an upload and summarise it; writes nothing.
+/// `GET /v1/backup/export?full=1&documents=settings.json,combos.json` —
+/// download the current state as JSON, optionally only the named documents.
+pub async fn export_current(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<FullQuery>,
+) -> Result<Response, ApiError> {
+    require_operator(&state, &headers)?;
+    let full = q.full()?;
+    let documents = q.documents()?;
+    let backup = backup::export_filtered(&state.config.data_dir, !full, documents.as_deref())
+        .map_err(bad_request)?;
+    download_response(&backup)
+}
+
+/// `POST /v1/backup/inspect?allow_redacted=1` — validate an upload and
+/// summarise it; writes nothing. Validation is the restore validation: a
+/// broken document, a future format version, or a redacted backup without
+/// `allow_redacted=1` fails here instead of at restore time.
 pub async fn inspect(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(q): Query<RestoreQuery>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_operator(&state, &headers)?;
     let parsed = backup::parse_upload(&body).map_err(bad_request)?;
+    backup::validate_backup(&parsed, q.allow_redacted()?).map_err(bad_request)?;
     let summary = parsed.summary();
     let value = serde_json::to_value(&summary)
         .map_err(|e| internal(format_args!("serialize summary: {e}")))?;
@@ -431,15 +487,18 @@ pub async fn restore_upload(
     let dry_run = q.dry_run()?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
-        // Validation-only: `restore` validates every document before its first
-        // write, so running it and discarding is a faithful dry run without
-        // touching disk.
+        // Real validation, no writes: the same checks the restore itself
+        // runs (broken document, future version, redacted without the flag
+        // all fail), so a green preview means the restore would be accepted.
+        let would_restore =
+            backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
         return Ok(Json(serde_json::json!({
             "dry_run": true,
             "would_restore": backup.mode,
             "format_version": backup.format_version,
             "created_at_ms": backup.created_at_ms,
-            "documents": backup.files.iter().filter(|f| f.present).count(),
+            "documents": would_restore.len(),
+            "would_write": would_restore,
         })));
     }
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
@@ -463,12 +522,15 @@ pub async fn restore_saved(
     let dry_run = q.dry_run()?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
+        let would_write =
+            backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
         return Ok(Json(serde_json::json!({
             "dry_run": true,
             "id": id,
             "mode": backup.mode,
             "created_at_ms": backup.created_at_ms,
-            "documents": backup.files.iter().filter(|f| f.present).count(),
+            "documents": would_write.len(),
+            "would_write": would_write,
         })));
     }
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
@@ -493,22 +555,7 @@ pub async fn get_snapshot(
 ) -> Result<Response, ApiError> {
     require_operator(&state, &headers)?;
     let backup = load_snapshot(&state.config.data_dir, &id)?;
-    let text = serde_json::to_string_pretty(&backup)
-        .map_err(|e| ApiError::new(500, format!("serialize backup: {e}")))?;
-    let filename = backup::suggested_filename(&backup);
-    let mut resp = Response::new(axum::body::Body::from(text));
-    let h = resp.headers_mut();
-    h.insert(
-        axum::http::header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    let disposition = format!("attachment; filename=\"{filename}\"");
-    h.insert(
-        axum::http::header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&disposition)
-            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
-    );
-    Ok(resp)
+    download_response(&backup)
 }
 
 /// `DELETE /v1/backup/{id}?force=1` — delete a snapshot.

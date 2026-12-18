@@ -180,6 +180,17 @@ fn truthy(value: &str) -> bool {
     )
 }
 
+/// Timeout env knob: `OMNIROUTE_<name>` wins over the bare `<name>`.
+pub fn env_timeout_ms(
+    env_get: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+    default: u64,
+) -> u64 {
+    env_num(env_get, &format!("OMNIROUTE_{name}"))
+        .or_else(|| env_num(env_get, name))
+        .unwrap_or(default)
+}
+
 fn falsy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -985,21 +996,42 @@ impl Config {
             max_body_bytes,
             data_dir,
             api_key: env_get("OMNIROUTE_API_KEY"),
-            request_timeout_ms: env_num(&env_get, "REQUEST_TIMEOUT_MS")
-                .unwrap_or(REQUEST_TIMEOUT_MS),
-            connect_timeout_ms: env_num(&env_get, "FETCH_CONNECT_TIMEOUT_MS")
-                .unwrap_or(CONNECT_TIMEOUT_MS),
-            stream_idle_timeout_ms: env_num(&env_get, "STREAM_IDLE_TIMEOUT_MS")
-                .unwrap_or(STREAM_IDLE_TIMEOUT_MS),
-            heartbeat_ms: env_num(&env_get, "SSE_HEARTBEAT_INTERVAL_MS")
-                .unwrap_or(SSE_HEARTBEAT_INTERVAL_MS),
-            readiness_timeout_ms: env_num(&env_get, "STREAM_READINESS_TIMEOUT_MS")
-                .unwrap_or(STREAM_READINESS_TIMEOUT_MS),
-            readiness_max_timeout_ms: env_num(&env_get, "STREAM_READINESS_MAX_TIMEOUT_MS")
-                .unwrap_or(STREAM_READINESS_MAX_TIMEOUT_MS),
-            disconnect_grace_ms: env_num(&env_get, "STREAM_DISCONNECT_GRACE_PERIOD_MS")
-                .unwrap_or(DISCONNECT_GRACE_MS),
+            // Both spellings work for the timeout group: the bare upstream
+            // names and the OMNIROUTE_-prefixed forms every other knob
+            // uses. The prefixed form wins when both are set.
+            request_timeout_ms: env_timeout_ms(&env_get, "REQUEST_TIMEOUT_MS", REQUEST_TIMEOUT_MS),
+            connect_timeout_ms: env_timeout_ms(
+                &env_get,
+                "FETCH_CONNECT_TIMEOUT_MS",
+                CONNECT_TIMEOUT_MS,
+            ),
+            stream_idle_timeout_ms: env_timeout_ms(
+                &env_get,
+                "STREAM_IDLE_TIMEOUT_MS",
+                STREAM_IDLE_TIMEOUT_MS,
+            ),
+            heartbeat_ms: env_timeout_ms(
+                &env_get,
+                "SSE_HEARTBEAT_INTERVAL_MS",
+                SSE_HEARTBEAT_INTERVAL_MS,
+            ),
+            readiness_timeout_ms: env_timeout_ms(
+                &env_get,
+                "STREAM_READINESS_TIMEOUT_MS",
+                STREAM_READINESS_TIMEOUT_MS,
+            ),
+            readiness_max_timeout_ms: env_timeout_ms(
+                &env_get,
+                "STREAM_READINESS_MAX_TIMEOUT_MS",
+                STREAM_READINESS_MAX_TIMEOUT_MS,
+            ),
+            disconnect_grace_ms: env_timeout_ms(
+                &env_get,
+                "STREAM_DISCONNECT_GRACE_PERIOD_MS",
+                DISCONNECT_GRACE_MS,
+            ),
             rate_rpm: env_num(&env_get, "OMNIROUTE_REQUESTS_PER_MINUTE")
+
                 .unwrap_or(DEFAULT_RATE_RPM),
             rate_min_interval_ms: env_num(&env_get, "OMNIROUTE_MIN_TIME_BETWEEN_REQUESTS_MS")
                 .unwrap_or(DEFAULT_RATE_MIN_INTERVAL_MS),
@@ -1367,6 +1399,24 @@ mod tests {
         unsafe {
             std::env::remove_var("OMNIROUTE_DATA_DIR");
         }
+    }
+
+    #[test]
+    fn timeout_env_accepts_prefixed_and_bare_names() {
+        let prefixed = |name: &str| match name {
+            "OMNIROUTE_STREAM_IDLE_TIMEOUT_MS" => Some("111".into()),
+            "STREAM_IDLE_TIMEOUT_MS" => Some("222".into()),
+            _ => None,
+        };
+        assert_eq!(
+            env_timeout_ms(&prefixed, "STREAM_IDLE_TIMEOUT_MS", 999),
+            111,
+            "the prefixed spelling wins"
+        );
+        let bare = |name: &str| (name == "STREAM_IDLE_TIMEOUT_MS").then(|| "222".into());
+        assert_eq!(env_timeout_ms(&bare, "STREAM_IDLE_TIMEOUT_MS", 999), 222);
+        let none = |_: &str| None;
+        assert_eq!(env_timeout_ms(&none, "STREAM_IDLE_TIMEOUT_MS", 999), 999);
     }
 
     #[test]
