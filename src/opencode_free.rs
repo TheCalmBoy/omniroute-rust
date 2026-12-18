@@ -2789,6 +2789,9 @@ mod tests {
             max_output_tokens: 100,
             modalities: vec!["text".into()],
             reasoning: true,
+            output_modalities: Vec::new(),
+            tool_call: None,
+            structured_output: None,
             cost: Some(crate::model_catalog::ModelCost::FREE),
             deprecated: false,
         };

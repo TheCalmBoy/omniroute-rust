@@ -43,6 +43,42 @@ pub fn combo_context_length(state: &AppState, name: &str) -> i64 {
         .unwrap_or(262_144)
 }
 
+/// Output modalities as the APIs render them: the list when a source
+/// spoke, `null` when unknown — never a guessed `["text"]`.
+fn output_json(output: &[String]) -> Value {
+    if output.is_empty() {
+        Value::Null
+    } else {
+        json!(output)
+    }
+}
+
+/// Combo aggregate for a tri-state flag: `true` when any candidate
+/// supports it, `false` only when every candidate is known not to,
+/// else `null` (some candidate might — unknown stays unknown).
+fn combo_tri_state(
+    caps: &[crate::registry::ModelCapabilities],
+    pick: impl Fn(&crate::registry::ModelCapabilities) -> Option<bool>,
+) -> Option<bool> {
+    if caps.iter().any(|c| pick(c) == Some(true)) {
+        Some(true)
+    } else if !caps.is_empty() && caps.iter().all(|c| pick(c) == Some(false)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn combo_output(caps: &[crate::registry::ModelCapabilities]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for modality in caps.iter().flat_map(|c| c.output.iter().cloned()) {
+        if !out.contains(&modality) {
+            out.push(modality);
+        }
+    }
+    out
+}
+
 fn efforts_json(efforts: &[String]) -> Value {
     let mut out = serde_json::Map::new();
     for level in efforts {
@@ -150,6 +186,11 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "supportsPdf": caps.supports_pdf,
                 "modalities": caps.input.clone(),
                 "input": caps.input,
+                "output": output_json(&caps.output),
+                "supportsTools": caps.supports_tools,
+                "supports_tools": caps.supports_tools,
+                "supportsStructuredOutput": caps.supports_structured_output,
+                "supports_structured_output": caps.supports_structured_output,
                 "free": free_lane,
                 "freeLane": free_lane,
             }));
@@ -294,6 +335,11 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "supportsPdf": combo_pdf,
                 "modalities": input.clone(),
                 "input": input,
+                "output": output_json(&combo_output(&caps)),
+                "supportsTools": combo_tri_state(&caps, |c| c.supports_tools),
+                "supports_tools": combo_tri_state(&caps, |c| c.supports_tools),
+                "supportsStructuredOutput": combo_tri_state(&caps, |c| c.supports_structured_output),
+                "supports_structured_output": combo_tri_state(&caps, |c| c.supports_structured_output),
                 "isCombo": true,
             }));
         }
@@ -972,6 +1018,9 @@ pub async fn combos(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
                 "models": c.models,
                 "supportsVision": combo_vision,
                 "supportsPdf": combo_pdf,
+                "output": output_json(&combo_output(&caps)),
+                "supportsTools": combo_tri_state(&caps, |c| c.supports_tools),
+                "supportsStructuredOutput": combo_tri_state(&caps, |c| c.supports_structured_output),
                 "modalities": if combo_pdf { json!(["text", "image", "pdf"]) } else if combo_vision { json!(["text", "image"]) } else { json!(["text"]) },
                 "contextWindow": caps.iter().map(|cap| cap.context_window).max().unwrap_or(262_144),
                 "maxTokens": caps.iter().map(|cap| cap.max_output_tokens).max().unwrap_or(32_768),

@@ -12,7 +12,9 @@
 //! * `GET    /v1/model-capability-overrides` — list.
 //! * `POST   /v1/model-capability-overrides` — upsert one
 //!   `{provider?, model, contextWindow?, maxOutputTokens?, input?,
-//!   supportsVision?, supportsPdf?, supportsReasoning?, reasoningEfforts?}`.
+//!   supportsVision?, supportsPdf?, supportsReasoning?, reasoningEfforts?,
+//!   output?, supportsTools?, supportsStructuredOutput?}` (snake_case
+//!   spellings accepted too).
 //!   An absent/`"*"` provider matches the model on every provider; an exact
 //!   provider row wins over the wildcard.
 //! * `DELETE /v1/model-capability-overrides` — body `{provider?, model}`.
@@ -100,13 +102,40 @@ impl CapabilityOverride {
                 return Err("reasoningEfforts must list at most 16 short names".to_string());
             }
         }
+        if let Some(output) = &caps.output {
+            if output.is_empty()
+                || output.len() > 8
+                || output.iter().any(|m| {
+                    !matches!(
+                        m.as_str(),
+                        "text"
+                            | "image"
+                            | "audio"
+                            | "video"
+                            | "pdf"
+                            | "music"
+                            | "embedding"
+                            | "rerank"
+                            | "search"
+                    )
+                })
+            {
+                return Err(
+                    "output must list 1-8 of text|image|audio|video|pdf|music|embedding|rerank|search"
+                        .to_string(),
+                );
+            }
+        }
         let any = caps.context_window.is_some()
             || caps.max_output_tokens.is_some()
             || caps.input.is_some()
             || caps.supports_vision.is_some()
             || caps.supports_pdf.is_some()
             || caps.supports_reasoning.is_some()
-            || caps.reasoning_efforts.is_some();
+            || caps.reasoning_efforts.is_some()
+            || caps.output.is_some()
+            || caps.supports_tools.is_some()
+            || caps.supports_structured_output.is_some();
         if !any {
             return Err("an override needs at least one capability field".to_string());
         }
@@ -346,5 +375,36 @@ mod tests {
         assert!(store.upsert(empty).is_err());
         assert!(store.upsert(entry("alpha", "m", 0)).is_err());
         assert!(store.list().is_empty(), "rejected rows must not be stored");
+    }
+
+    #[test]
+    fn output_tools_and_structured_overrides_validate_and_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityOverrideStore::new(dir.path());
+        // camelCase dashboard spellings deserialize through the aliases.
+        let entry: CapabilityOverride = serde_json::from_str(
+            r#"{"provider":"alpha","model":"painter","output":["image"],
+                "supportsTools":false,"supportsStructuredOutput":true}"#,
+        )
+        .unwrap();
+        store.upsert(entry).unwrap();
+        let metadata = store.get("alpha", "painter").unwrap();
+        assert_eq!(metadata.output.as_deref(), Some(&["image".to_string()][..]));
+        assert_eq!(metadata.supports_tools, Some(false));
+        assert_eq!(metadata.supports_structured_output, Some(true));
+
+        let mut caps = crate::registry::capabilities("alpha", "painter");
+        caps.apply_metadata(&metadata);
+        assert_eq!(caps.output, vec!["image"]);
+        assert_eq!(caps.supports_tools, Some(false));
+        assert_eq!(caps.supports_structured_output, Some(true));
+
+        // Unknown output modality is refused, not stored.
+        let bad: CapabilityOverride = serde_json::from_str(
+            r#"{"provider":"alpha","model":"x","output":["hologram"]}"#,
+        )
+        .unwrap();
+        assert!(store.upsert(bad).is_err());
+        assert!(store.get("alpha", "x").is_none());
     }
 }

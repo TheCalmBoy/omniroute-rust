@@ -330,6 +330,15 @@ pub struct ModelCapabilities {
     pub supports_pdf: bool,
     pub supports_reasoning: bool,
     pub reasoning_efforts: Vec<String>,
+    /// Output modalities the model creates (`text`, `image`, `audio`,
+    /// …) from catalog/discovery/override data. Empty = unknown; the
+    /// APIs render that as `null`, never a guessed `["text"]`.
+    pub output: Vec<String>,
+    /// Tool/function calling, tri-state: `None` = no source has spoken
+    /// for this model (rendered `null`), never inferred from the name.
+    pub supports_tools: Option<bool>,
+    /// Structured/JSON-schema output, same tri-state honesty.
+    pub supports_structured_output: Option<bool>,
 }
 
 /// Capability values returned by a provider's model discovery endpoint. All
@@ -362,6 +371,24 @@ pub struct ModelMetadata {
     pub supports_reasoning: Option<bool>,
     #[serde(default, alias = "reasoningEfforts", alias = "thinkingLevels")]
     pub reasoning_efforts: Option<Vec<String>>,
+    /// Output modalities (`text|image|audio|video|pdf|music|embedding|
+    /// rerank|search`); absent/`null` = unknown.
+    #[serde(default, alias = "outputModalities", alias = "output_modalities")]
+    pub output: Option<Vec<String>>,
+    #[serde(
+        default,
+        alias = "supportsTools",
+        alias = "tool_call",
+        alias = "toolCall"
+    )]
+    pub supports_tools: Option<bool>,
+    #[serde(
+        default,
+        alias = "supportsStructuredOutput",
+        alias = "structured_output",
+        alias = "structuredOutput"
+    )]
+    pub supports_structured_output: Option<bool>,
 }
 
 impl ModelCapabilities {
@@ -389,6 +416,17 @@ impl ModelCapabilities {
         }
         if let Some(v) = &metadata.reasoning_efforts {
             self.reasoning_efforts = v.clone();
+        }
+        if let Some(v) = &metadata.output {
+            if !v.is_empty() {
+                self.output = v.clone();
+            }
+        }
+        if let Some(v) = metadata.supports_tools {
+            self.supports_tools = Some(v);
+        }
+        if let Some(v) = metadata.supports_structured_output {
+            self.supports_structured_output = Some(v);
         }
         if !self.supports_reasoning {
             self.reasoning_efforts.clear();
@@ -662,6 +700,11 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
         supports_pdf: pdf,
         supports_reasoning: model_supports_reasoning(provider, model),
         reasoning_efforts: model_reasoning_efforts(provider, model),
+        // No name heuristics for these: catalog, discovery or an
+        // operator override must speak, else they stay unknown.
+        output: Vec::new(),
+        supports_tools: None,
+        supports_structured_output: None,
     };
     // Providers whose upstream listing carries no limits or modalities resolve
     // from the shared model catalog so newly published models stay accurate.
@@ -682,6 +725,15 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
             if caps.reasoning_efforts.is_empty() {
                 caps.reasoning_efforts = provider_reasoning_efforts(provider, model);
             }
+        }
+        if !entry.output_modalities.is_empty() {
+            caps.output = entry.output_modalities.clone();
+        }
+        if entry.tool_call.is_some() {
+            caps.supports_tools = entry.tool_call;
+        }
+        if entry.structured_output.is_some() {
+            caps.supports_structured_output = entry.structured_output;
         }
     }
     caps

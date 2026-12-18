@@ -3190,6 +3190,9 @@ mod tests {
             max_output_tokens: 8_000,
             modalities: vec!["text".to_string()],
             reasoning: false,
+            output_modalities: Vec::new(),
+            tool_call: None,
+            structured_output: None,
             cost,
             deprecated,
         };

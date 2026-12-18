@@ -1637,17 +1637,27 @@ fn metadata_from_model(
         .or_else(|| positive_i64(value.get("outputTokenLimit")))
         .or_else(|| positive_i64(limit.and_then(|v| v.get("output"))))
         .or_else(|| positive_i64(value.pointer("/top_provider/max_completion_tokens")));
-    let input = value
-        .get("input")
-        .or_else(|| value.get("modalities"))
-        .and_then(|v| v.as_array())
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-        })
-        .filter(|values| !values.is_empty());
+    let string_list = |value: Option<&serde_json::Value>| -> Option<Vec<String>> {
+        value
+            .and_then(|v| v.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|values| !values.is_empty())
+    };
+    // `modalities` is a flat list on some listings and an
+    // `{input: [...], output: [...]}` object on models.dev-shaped ones;
+    // OpenRouter nests both under `architecture`.
+    let input = string_list(value.get("input"))
+        .or_else(|| string_list(value.get("modalities")))
+        .or_else(|| string_list(value.pointer("/modalities/input")))
+        .or_else(|| string_list(value.pointer("/architecture/input_modalities")));
+    let output = string_list(value.get("output"))
+        .or_else(|| string_list(value.pointer("/modalities/output")))
+        .or_else(|| string_list(value.pointer("/architecture/output_modalities")));
     let supports_vision = value
         .get("supportsVision")
         .or_else(|| value.get("supports_vision"))
@@ -1687,6 +1697,36 @@ fn metadata_from_model(
                     })
                 })
         });
+    // Tool/structured flags: explicit booleans first (models.dev
+    // `tool_call`/`structured_output`, camelCase dashboard spellings),
+    // else OpenRouter-style `supported_parameters` — a declared list
+    // that omits `tools` is a provider saying "no", so absence inside
+    // a present list is `Some(false)`, while no list at all is unknown.
+    let supported = string_list(value.get("supported_parameters"));
+    let supports_tools = value
+        .get("supportsTools")
+        .or_else(|| value.get("supports_tools"))
+        .or_else(|| value.get("tool_call"))
+        .or_else(|| value.get("toolCall"))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            supported
+                .as_ref()
+                .map(|params| params.iter().any(|p| p == "tools" || p == "tool_choice"))
+        });
+    let supports_structured_output = value
+        .get("supportsStructuredOutput")
+        .or_else(|| value.get("supports_structured_output"))
+        .or_else(|| value.get("structured_output"))
+        .or_else(|| value.get("structuredOutput"))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            supported.as_ref().map(|params| {
+                params
+                    .iter()
+                    .any(|p| p == "structured_outputs" || p == "response_format")
+            })
+        });
     let wire_format = value
         .get("api")
         .or_else(|| value.get("format"))
@@ -1703,6 +1743,9 @@ fn metadata_from_model(
         supports_pdf,
         supports_reasoning,
         reasoning_efforts,
+        output,
+        supports_tools,
+        supports_structured_output,
     }
 }
 
@@ -2372,6 +2415,10 @@ fn connection_models_view(
             "supportsPdf": caps.supports_pdf,
             "supportsReasoning": caps.supports_reasoning,
             "reasoningEfforts": caps.reasoning_efforts,
+            // Unknown is null, never a guessed ["text"]/false.
+            "output": if caps.output.is_empty() { serde_json::Value::Null } else { serde_json::json!(caps.output) },
+            "supportsTools": caps.supports_tools,
+            "supportsStructuredOutput": caps.supports_structured_output,
         });
         capabilities.insert(model.clone(), capability.clone());
         cards.push(serde_json::json!({
@@ -2799,6 +2846,45 @@ mod tests {
         assert_eq!(m.supports_reasoning, Some(true));
         assert_eq!(m.input.as_ref().unwrap().len(), 3);
         assert_eq!(m.reasoning_efforts.as_ref().unwrap(), &vec!["off", "high"]);
+        // Nothing spoke for output/tools/structured: unknown, not false.
+        assert_eq!(m.output, None);
+        assert_eq!(m.supports_tools, None);
+        assert_eq!(m.supports_structured_output, None);
+    }
+
+    #[test]
+    fn models_list_parses_output_tools_and_structured_metadata() {
+        use crate::registry::Format;
+        // models.dev-shaped modalities object + explicit flags.
+        let body = serde_json::json!({"data": [{
+            "id": "painter",
+            "modalities": {"input": ["text"], "output": ["image"]},
+            "tool_call": false,
+            "structured_output": false
+        }, {
+            // OpenRouter shape: architecture modalities +
+            // supported_parameters (declared list omitting tools = no).
+            "id": "router-model",
+            "architecture": {
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text"]
+            },
+            "supported_parameters": ["temperature", "structured_outputs"]
+        }]});
+        let (_, metadata) = parse_models_list_with_metadata(Format::OpenAI, &body);
+        let painter = metadata.get("painter").unwrap();
+        assert_eq!(painter.input.as_deref(), Some(&["text".to_string()][..]));
+        assert_eq!(painter.output.as_deref(), Some(&["image".to_string()][..]));
+        assert_eq!(painter.supports_tools, Some(false));
+        assert_eq!(painter.supports_structured_output, Some(false));
+        let routed = metadata.get("router-model").unwrap();
+        assert_eq!(
+            routed.input.as_deref(),
+            Some(&["text".to_string(), "image".to_string()][..])
+        );
+        assert_eq!(routed.output.as_deref(), Some(&["text".to_string()][..]));
+        assert_eq!(routed.supports_tools, Some(false));
+        assert_eq!(routed.supports_structured_output, Some(true));
     }
 
     #[test]
@@ -2842,6 +2928,11 @@ mod tests {
         assert_eq!(card("synced-only")["source"], "synced");
         assert_eq!(card("manual-only")["hidden"], true);
         assert!(card("auto")["capabilities"]["contextWindow"].is_number());
+        // Capability fields exist on every card; unknown stays null.
+        let caps = &card("auto")["capabilities"];
+        assert!(caps.get("output").is_some(), "{caps}");
+        assert!(caps.get("supportsTools").is_some(), "{caps}");
+        assert!(caps.get("supportsStructuredOutput").is_some(), "{caps}");
         assert_eq!(cards.len(), 3);
     }
 
