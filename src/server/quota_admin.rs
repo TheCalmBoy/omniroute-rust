@@ -10,8 +10,17 @@
 //! * `PUT  /v1/quota/limits` — validated replace-all, persisted atomically and
 //!   applied to the live tracker before the write returns.
 //! * `GET  /v1/quota/usage` — per account: recorded requests/tokens in every
-//!   window plus the verdict [`QuotaTracker::check`] gives right now.
+//!   window plus the verdict [`QuotaTracker::check`] gives right now, plus
+//!   per-pool usage rows.
 //! * `POST /v1/quota/reset` — zero recorded counters (operator escape hatch).
+//! * `GET|POST /v1/quota/pools`, `GET|PATCH|DELETE /v1/quota/pools/{id}` —
+//!   shared-budget pool CRUD. Pools also ride in the limits document
+//!   (`pools` array); a `PUT` without `pools` preserves existing pools so
+//!   older dashboard saves cannot wipe them, `pools: []` clears them.
+//! * Limit sets carry unit metadata: `unit` (`tokens|requests|neurons|usd`,
+//!   default `tokens`) says what the `t*` budgets measure;
+//!   `unitsPer1kTokens` (alias `units_per_1k_tokens`) is the conversion
+//!   rate required for neuron/usd sets with a token-side budget.
 //!
 //! Every handler sits behind [`crate::server::auth::require_management`], the
 //! same gate as `/v1/proxies`.
@@ -37,7 +46,10 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::router::quota::{LimitSet, LimitWindows, QuotaLimits, QuotaTracker, Verdict, WindowMode};
+use crate::router::quota::{
+    LimitSet, LimitWindows, PoolMember, QuotaLimits, QuotaPool, QuotaTracker, QuotaUnit, Verdict,
+    WindowMode,
+};
 use crate::server::AppState;
 
 /// The twelve limits, in the order the dashboard renders them.
@@ -50,6 +62,13 @@ pub fn router() -> axum::Router<Arc<AppState>> {
     use axum::routing::{get, post};
     axum::Router::new()
         .route("/v1/quota/limits", get(limits_get).put(limits_put))
+        .route("/v1/quota/pools", get(pools_get).post(pools_post))
+        .route(
+            "/v1/quota/pools/{id}",
+            get(pool_get)
+                .patch(pool_patch)
+                .delete(pool_delete),
+        )
         .route("/v1/quota/usage", get(usage_get))
         .route("/v1/quota/learned", get(learned_get))
         .route("/v1/quota/selection", get(selection_get))
@@ -175,8 +194,48 @@ fn document_view(limits: &QuotaLimits, index: &BTreeMap<String, (String, String)
         "provider_defaults": provider_defaults,
         "windows": windows,
         "accounts": accounts,
+        "pools": limits.pools.iter().map(|pool| pool_document(pool)).collect::<Vec<_>>(),
+        "units": ["tokens", "requests", "neurons", "usd"],
         "queue_wait_ms": limits.queue_wait_ms,
     })
+}
+
+/// One pool as stored (no live usage): the shape `PUT /v1/quota/limits`
+/// and `POST /v1/quota/pools` accept back.
+fn pool_document(pool: &QuotaPool) -> Value {
+    json!({
+        "id": pool.id,
+        "name": pool.name,
+        "enabled": pool.enabled,
+        "members": pool.members.iter().map(|member| json!({
+            "provider": member.provider,
+            "connection_id": member.connection_id,
+        })).collect::<Vec<_>>(),
+        "limits": limit_values(&pool.limits),
+        "windows": windows_value(&pool.limits),
+        "unit": pool.limits.unit.as_str(),
+        "units_per_1k_tokens": pool.limits.units_per_1k_tokens,
+    })
+}
+
+/// One pool with live usage in display units, for the pools endpoints
+/// and the usage payload.
+fn pool_view(tracker: &QuotaTracker, pool: &QuotaPool, now: u64) -> Value {
+    let mut view = pool_document(pool);
+    let names: [&'static str; 12] = [
+        "rps", "tps", "rpm", "tpm", "rph", "tph", "rpd", "tpd", "rpw", "tpw", "rp_month",
+        "tp_month",
+    ];
+    let mut used = Map::new();
+    for name in names {
+        if let Some(amount) = tracker.pool_used(&pool.id, name, now) {
+            used.insert(name.to_string(), json!(amount));
+        }
+    }
+    if let Some(object) = view.as_object_mut() {
+        object.insert("used".to_string(), Value::Object(used));
+    }
+    view
 }
 
 /// One account's usage in each window, plus the live verdict.
@@ -328,6 +387,33 @@ fn parse_limit_set(
                 if key.eq_ignore_ascii_case("windows") {
                     continue;
                 }
+                if key.eq_ignore_ascii_case("unit") {
+                    let raw = value.as_str().ok_or_else(|| {
+                        format!("{label}: unit must be a string, got {value}")
+                    })?;
+                    set.unit = QuotaUnit::parse(raw).ok_or_else(|| {
+                        format!(
+                            "{label}: unknown unit '{raw}' (expected tokens|requests|neurons|usd)"
+                        )
+                    })?;
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("unitsPer1kTokens")
+                    || key.eq_ignore_ascii_case("units_per_1k_tokens")
+                {
+                    set.units_per_1k_tokens = match value {
+                        Value::Null => None,
+                        Value::Number(number) => Some(number.as_f64().ok_or_else(|| {
+                            format!("{label}: units_per_1k_tokens must be a number")
+                        })?),
+                        other => {
+                            return Err(format!(
+                                "{label}: units_per_1k_tokens must be a number, got {other}"
+                            ))
+                        }
+                    };
+                    continue;
+                }
                 let Some(field) = canonical_field(key) else {
                     return Err(format!("{label}: unknown limit '{key}'"));
                 };
@@ -353,7 +439,91 @@ fn parse_limit_set(
     }
     let nested = raw.and_then(|value| value.get("windows"));
     set.windows = parse_windows(windows.or(nested), label)?;
+    set.validate_unit(label)?;
     Ok(set)
+}
+
+/// Parse one pool object (limits document + pools CRUD share the shape).
+/// Members may be `{provider?, connection_id}` objects or bare
+/// connection-id strings; `unit`/`units_per_1k_tokens` may sit on the
+/// pool or inside `limits`.
+fn parse_pool(raw: &Value) -> Result<QuotaPool, String> {
+    let object = raw
+        .as_object()
+        .ok_or_else(|| format!("pool must be an object, got {raw}"))?;
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let id = text("id").unwrap_or_default();
+    let label = if id.is_empty() {
+        "pool".to_string()
+    } else {
+        format!("pool '{id}'")
+    };
+    let members_raw = object
+        .get("members")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{label}: members must be an array"))?;
+    let mut members = Vec::with_capacity(members_raw.len());
+    for member in members_raw {
+        match member {
+            Value::String(connection_id) => members.push(PoolMember {
+                provider: None,
+                connection_id: connection_id.trim().to_string(),
+            }),
+            Value::Object(member) => {
+                let connection_id = member
+                    .get("connection_id")
+                    .or_else(|| member.get("connectionId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                let provider = member
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                members.push(PoolMember { provider, connection_id });
+            }
+            other => {
+                return Err(format!(
+                    "{label}: member must be a connection id string or object, got {other}"
+                ))
+            }
+        }
+    }
+    // Pool-level unit shorthand folds into the limits object.
+    let mut limits_raw = object.get("limits").cloned().unwrap_or_else(|| json!({}));
+    if let Some(limits_object) = limits_raw.as_object_mut() {
+        for key in ["unit", "units_per_1k_tokens", "unitsPer1kTokens"] {
+            if !limits_object.contains_key(key) {
+                if let Some(value) = object.get(key) {
+                    limits_object.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+    }
+    let limits = parse_limit_set(
+        Some(&limits_raw),
+        object.get("windows"),
+        &label,
+    )?;
+    let pool = QuotaPool {
+        id,
+        name: text("name").unwrap_or_default(),
+        members,
+        limits,
+        enabled: object.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+    };
+    pool.validate()?;
+    Ok(pool)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -363,6 +533,9 @@ struct LimitsDoc {
     provider_defaults: BTreeMap<String, Value>,
     windows: BTreeMap<String, Value>,
     accounts: BTreeMap<String, AccountDoc>,
+    /// Absent = preserve existing pools on PUT; present (incl. `[]`) =
+    /// replace them.
+    pools: Option<Vec<Value>>,
     #[serde(alias = "queue_wait_ms")]
     queue_wait_ms: Option<u64>,
 }
@@ -417,6 +590,12 @@ fn build_document(doc: LimitsDoc) -> Result<QuotaLimits, String> {
         )?;
         out.accounts.insert(connection_id.to_string(), set);
     }
+    if let Some(pools) = &doc.pools {
+        for raw in pools {
+            out.pools.push(parse_pool(raw)?);
+        }
+    }
+    out.validate()?;
     Ok(out)
 }
 
@@ -464,10 +643,16 @@ pub async fn limits_put(
                 .into()
         }
     };
-    let limits = match build_document(doc) {
+    // A document without `pools` (older dashboard) preserves the pools
+    // it does not know about; `pools: []` is the explicit clear.
+    let preserve_pools = doc.pools.is_none();
+    let mut limits = match build_document(doc) {
         Ok(limits) => limits,
         Err(message) => return crate::errors::ApiError::new(400, message).into(),
     };
+    if preserve_pools {
+        limits.pools = state.quota.limits().pools;
+    }
     if let Err(error) = limits.save(&state.config.data_dir) {
         return crate::errors::ApiError::new(
             500,
@@ -479,9 +664,10 @@ pub async fn limits_put(
     state.audit(
         "quota.limits",
         format!(
-            "providers={} accounts={}",
+            "providers={} accounts={} pools={}",
             limits.provider_defaults.len(),
-            limits.accounts.len()
+            limits.accounts.len(),
+            limits.pools.len()
         ),
         true,
     );
@@ -497,15 +683,204 @@ pub async fn usage_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     let now = crate::router::quota::now_ms();
     let index = account_index(&state);
     let rows = usage_rows(&state.quota, &index, now);
+    let pools: Vec<Value> = state
+        .quota
+        .limits()
+        .pools
+        .iter()
+        .map(|pool| pool_view(&state.quota, pool, now))
+        .collect();
     (
         StatusCode::OK,
         Json(json!({
             "accounts": rows,
+            "pools": pools,
             "generated_ms": now,
             "queue_wait_ms": state.quota.limits().queue_wait_ms,
         })),
     )
         .into_response()
+}
+
+
+/// Persist a mutated limits document and apply it live, or report the
+/// write failure without touching the live tracker.
+fn save_limits(state: &Arc<AppState>, limits: QuotaLimits) -> Result<(), Response> {
+    if let Err(message) = limits.validate() {
+        return Err(crate::errors::ApiError::new(400, message).into());
+    }
+    limits.save(&state.config.data_dir).map_err(|error| {
+        let response: Response = crate::errors::ApiError::new(
+            500,
+            format!("could not write {}: {error}", crate::router::quota::FILE_NAME),
+        )
+        .into();
+        response
+    })?;
+    state.quota.set_limits(limits);
+    Ok(())
+}
+
+/// `GET /v1/quota/pools` — every pool with live usage in display units.
+pub async fn pools_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let now = crate::router::quota::now_ms();
+    let pools: Vec<Value> = state
+        .quota
+        .limits()
+        .pools
+        .iter()
+        .map(|pool| pool_view(&state.quota, pool, now))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "pools": pools,
+            "units": ["tokens", "requests", "neurons", "usd"],
+            "generated_ms": now,
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /v1/quota/pools` — create or replace one pool by id.
+/// 201 when created, 200 when an existing pool was replaced.
+pub async fn pools_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            return crate::errors::ApiError::new(400, format!("invalid pool: {error}")).into()
+        }
+    };
+    let pool = match parse_pool(&raw) {
+        Ok(pool) => pool,
+        Err(message) => return crate::errors::ApiError::new(400, message).into(),
+    };
+    let mut limits = state.quota.limits();
+    let created = !limits.pools.iter().any(|existing| existing.id == pool.id);
+    match limits.pools.iter_mut().find(|existing| existing.id == pool.id) {
+        Some(slot) => *slot = pool.clone(),
+        None => limits.pools.push(pool.clone()),
+    }
+    if let Err(response) = save_limits(&state, limits) {
+        return response;
+    }
+    state.audit("quota.pool.upsert", format!("pool={}", pool.id), true);
+    let now = crate::router::quota::now_ms();
+    (
+        if created { StatusCode::CREATED } else { StatusCode::OK },
+        Json(json!({
+            "pool": pool_view(&state.quota, &pool, now),
+            "created": created,
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /v1/quota/pools/{id}`
+pub async fn pool_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let limits = state.quota.limits();
+    match limits.pools.iter().find(|pool| pool.id == id) {
+        Some(pool) => (
+            StatusCode::OK,
+            Json(json!({ "pool": pool_view(&state.quota, pool, crate::router::quota::now_ms()) })),
+        )
+            .into_response(),
+        None => crate::errors::ApiError::new(404, format!("pool '{id}' not found")).into(),
+    }
+}
+
+/// `PATCH /v1/quota/pools/{id}` — partial update: `name`, `enabled`,
+/// `members` (replaces the list), `limits`+`windows` (replaces the
+/// budget set). Absent fields keep their stored values.
+pub async fn pool_patch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            return crate::errors::ApiError::new(400, format!("invalid pool patch: {error}"))
+                .into()
+        }
+    };
+    let mut limits = state.quota.limits();
+    let Some(existing) = limits.pools.iter().find(|pool| pool.id == id).cloned() else {
+        return crate::errors::ApiError::new(404, format!("pool '{id}' not found")).into();
+    };
+    // Merge over the stored document, then parse the whole pool so
+    // validation sees exactly what would be stored.
+    let mut merged = pool_document(&existing);
+    if let (Some(merged_object), Some(patch_object)) =
+        (merged.as_object_mut(), raw.as_object())
+    {
+        for (key, value) in patch_object {
+            if key != "id" {
+                merged_object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let pool = match parse_pool(&merged) {
+        Ok(pool) => pool,
+        Err(message) => return crate::errors::ApiError::new(400, message).into(),
+    };
+    if let Some(slot) = limits.pools.iter_mut().find(|pool| pool.id == id) {
+        *slot = pool.clone();
+    }
+    if let Err(response) = save_limits(&state, limits) {
+        return response;
+    }
+    state.audit("quota.pool.patch", format!("pool={id}"), true);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "pool": pool_view(&state.quota, &pool, crate::router::quota::now_ms())
+        })),
+    )
+        .into_response()
+}
+
+/// `DELETE /v1/quota/pools/{id}`
+pub async fn pool_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let mut limits = state.quota.limits();
+    let before = limits.pools.len();
+    limits.pools.retain(|pool| pool.id != id);
+    if limits.pools.len() == before {
+        return crate::errors::ApiError::new(404, format!("pool '{id}' not found")).into();
+    }
+    if let Err(response) = save_limits(&state, limits) {
+        return response;
+    }
+    state.audit("quota.pool.delete", format!("pool={id}"), true);
+    (StatusCode::OK, Json(json!({ "deleted": true, "id": id }))).into_response()
 }
 
 /// `GET /v1/quota/learned` — smart-429 state: per provider+model estimated
@@ -554,6 +929,22 @@ pub async fn reset_post(
     };
     let connection_id = text("connection_id").or_else(|| text("connectionId"));
     let explicit_provider = text("provider");
+    if let Some(pool_id) = text("pool_id").or_else(|| text("poolId")) {
+        if !state.quota.limits().pools.iter().any(|pool| pool.id == pool_id) {
+            return crate::errors::ApiError::new(
+                404,
+                format!("pool '{pool_id}' not found"),
+            )
+            .into();
+        }
+        let cleared = state.quota.reset_pool(&pool_id);
+        state.audit("quota.reset", format!("pool={pool_id}"), true);
+        return (
+            StatusCode::OK,
+            Json(json!({ "reset": usize::from(cleared), "pool_id": pool_id })),
+        )
+            .into_response();
+    }
     let index = account_index(&state);
     let provider = match (&connection_id, &explicit_provider) {
         (Some(_connection_id), Some(provider)) => Some(provider.clone()),
@@ -887,6 +1278,59 @@ mod tests {
             }
         );
         assert_eq!(tracker.limits().accounts["conn-1"].rpm, Some(600));
+    }
+
+    #[test]
+    fn pools_and_units_parse_from_the_document() {
+        let limits = doc_from(
+            r#"{
+                "provider_defaults": {
+                    "cloudflare": {"tpd": 10000, "unit": "neurons", "units_per_1k_tokens": 0.02}
+                },
+                "pools": [{
+                    "id": "cf-shared",
+                    "name": "Cloudflare shared",
+                    "members": ["conn-a", {"provider": "cloudflare", "connectionId": "conn-b"}],
+                    "unit": "neurons",
+                    "unitsPer1kTokens": 0.02,
+                    "limits": {"tpd": 10000, "rpm": 60}
+                }]
+            }"#,
+        )
+        .unwrap();
+        let provider = &limits.provider_defaults["cloudflare"];
+        assert_eq!(provider.unit, QuotaUnit::Neurons);
+        assert_eq!(provider.units_per_1k_tokens, Some(0.02));
+        assert_eq!(limits.pools.len(), 1);
+        let pool = &limits.pools[0];
+        assert_eq!(pool.members.len(), 2);
+        assert_eq!(pool.members[0].connection_id, "conn-a");
+        assert_eq!(pool.members[1].provider.as_deref(), Some("cloudflare"));
+        assert_eq!(pool.limits.unit, QuotaUnit::Neurons);
+        assert_eq!(pool.limits.tpd, Some(10000));
+        // The view echoes pools + units back in the same shape.
+        let view = document_view(&limits, &BTreeMap::new());
+        assert_eq!(view["pools"][0]["id"], "cf-shared");
+        assert_eq!(view["pools"][0]["unit"], "neurons");
+        assert_eq!(view["pools"][0]["limits"]["tpd"], 10000);
+        assert_eq!(view["units"], json!(["tokens", "requests", "neurons", "usd"]));
+        // Explicit empty pools clears; absent pools is distinguishable.
+        let cleared = doc_from(r#"{"pools": []}"#).unwrap();
+        assert!(cleared.pools.is_empty());
+    }
+
+    #[test]
+    fn bad_units_and_pools_are_refused() {
+        for (doc, needle) in [
+            (r#"{"provider_defaults": {"x": {"tpd": 5, "unit": "bananas"}}}"#, "unknown unit"),
+            (r#"{"provider_defaults": {"x": {"tpd": 5, "unit": "usd"}}}"#, "requires units_per_1k_tokens"),
+            (r#"{"pools": [{"id": "p", "members": [], "limits": {"rpm": 1}}]}"#, "at least one member"),
+            (r#"{"pools": [{"id": "p", "members": ["a"], "limits": {"rpm": 1}}, {"id": "p", "members": ["b"], "limits": {"rpm": 1}}]}"#, "duplicate pool id"),
+            (r#"{"pools": [{"id": "bad id", "members": ["a"], "limits": {"rpm": 1}}]}"#, "may only contain"),
+        ] {
+            let error = doc_from(doc).unwrap_err();
+            assert!(error.contains(needle), "{error} should contain {needle}");
+        }
     }
 
     #[test]
