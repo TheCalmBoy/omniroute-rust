@@ -1308,19 +1308,20 @@
           input: arr(meta0.input).length ? arr(meta0.input) : ['text'],
         });
         const [busy2, setBusy2] = useState(false);
+        const [f0] = useState(f);
         const set = (k, v) => setF((s) => ({ ...s, [k]: v }));
         const toggleInput = (m) => set('input', f.input.includes(m)
           ? f.input.filter((x) => x !== m) : [...f.input, m]);
         const save = async () => {
           const body = { provider: dr.provider, model: dr.model };
-          if (f.contextWindow) body.contextWindow = num(f.contextWindow);
-          if (f.maxOutputTokens) body.maxOutputTokens = num(f.maxOutputTokens);
-          if (f.vision) body.supportsVision = f.vision === 'yes';
-          if (f.pdf) body.supportsPdf = f.pdf === 'yes';
-          if (f.reasoning) body.supportsReasoning = f.reasoning === 'yes';
+          if (f.contextWindow !== f0.contextWindow && f.contextWindow) body.contextWindow = num(f.contextWindow);
+          if (f.maxOutputTokens !== f0.maxOutputTokens && f.maxOutputTokens) body.maxOutputTokens = num(f.maxOutputTokens);
+          if (f.vision !== f0.vision && f.vision) body.supportsVision = f.vision === 'yes';
+          if (f.pdf !== f0.pdf && f.pdf) body.supportsPdf = f.pdf === 'yes';
+          if (f.reasoning !== f0.reasoning && f.reasoning) body.supportsReasoning = f.reasoning === 'yes';
           const efforts = f.efforts.split(',').map((s) => s.trim()).filter(Boolean);
-          if (efforts.length) body.reasoningEfforts = efforts;
-          if (f.input.length) body.input = f.input;
+          if (f.efforts !== f0.efforts && efforts.length) body.reasoningEfforts = efforts;
+          if (f.input.join() !== f0.input.join() && f.input.length) body.input = f.input;
           setBusy2(true);
           try {
             await api('/v1/model-capability-overrides', { method:'POST',
