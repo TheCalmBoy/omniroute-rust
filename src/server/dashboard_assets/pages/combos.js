@@ -692,7 +692,6 @@
       // Raw text while editing; split into tags only on save, so typing a
       // comma (or a trailing space) is not eaten by a re-render.
       tagsText: existing ? (existing.tags || []).join(', ') : '',
-      defModel: (existing && existing.default_model) || '',
       description: (existing && existing.description) || '',
       maxRetries: Number(existing && (existing.max_retries ?? existing.maxRetries)) || 0,
       retryDelayMs: Number(existing && (existing.retry_delay_ms ?? existing.retryDelayMs)) || 0,
@@ -811,7 +810,6 @@
         strategy: st.strategy,
         enabled: st.enabled,
         tags: st.tagsText.split(',').map((s) => s.trim()).filter(Boolean),
-        ...(st.defModel ? { default_model: st.defModel } : {}),
         ...(st.description && st.description.trim() ? { description: st.description.trim() } : {}),
         max_retries: Math.trunc(Number(st.maxRetries) || 0),
         retry_delay_ms: Math.trunc(Number(st.retryDelayMs) || 0),
@@ -1721,7 +1719,6 @@
                   strategy: STRATEGIES.some(([id]) => id === raw.strategy) ? raw.strategy : 'priority',
                   enabled: raw.enabled !== false,
                   tags: Array.isArray(raw.tags) ? raw.tags : [],
-                  ...(raw.default_model ? { default_model: raw.default_model } : {}),
                   ...(raw.description ? { description: raw.description } : {}),
                   max_retries: Number(raw.max_retries ?? raw.maxRetries) || 0,
                   retry_delay_ms: Number(raw.retry_delay_ms ?? raw.retryDelayMs) || 0,
