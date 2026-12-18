@@ -1148,18 +1148,16 @@ pub fn upstream_error_with_text(
     // token-shaped values are trusted — a code/type is an identifier, never
     // free text.
     if let Some(b) = body.as_ref() {
-        // String code first, then Gemini's canonical status, then a numeric
-        // code (which merely repeats the HTTP status).
+        // String code first, then Gemini's canonical status. A numeric
+        // code merely repeats the HTTP status and would displace the
+        // generic mapping clients branch on (`rate_limit_exceeded`), so
+        // it is dropped.
         let code = b
             .pointer("/error/code")
             .and_then(|c| c.as_str())
             .map(str::to_string)
             .or_else(|| b.pointer("/error/status").and_then(|c| c.as_str()).map(str::to_string))
-            .or_else(|| {
-                b.pointer("/error/code")
-                    .and_then(|c| c.as_i64())
-                    .map(|n| n.to_string())
-            });
+            .filter(|c| !c.chars().all(|ch| ch.is_ascii_digit()));
         if let Some(code) = code.filter(|c| is_error_token(c)) {
             error.code = code;
         }
@@ -1656,6 +1654,14 @@ mod tests {
             Some(serde_json::json!({"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}})),
         );
         assert_eq!(error.code, "RESOURCE_EXHAUSTED");
+        // Numeric code with no status string: generic mapping stands.
+        for body in [
+            serde_json::json!({"error": {"code": 429, "message": "quota"}}),
+            serde_json::json!({"error": {"code": "429", "message": "quota"}}),
+        ] {
+            let error = upstream_error(429, Some(body));
+            assert_eq!(error.code, "rate_limit_exceeded");
+        }
         // Provider-private types do not replace the gateway taxonomy.
         let error = upstream_error(
             429,
