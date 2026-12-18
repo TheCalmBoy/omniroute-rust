@@ -933,7 +933,7 @@
                   <span><b>${label}</b><span class="ui-help">${desc}</span></span>
                 </label>`)}
               </div>
-              <span class="ui-help">Strategy orders the steps (provider/model targets), not accounts. Which account serves a step is separate: requests rotate round-robin across that provider's accounts, skipping any cooling down or out of quota, and retry the same step on a sibling account if one key refuses.</span>
+              <span class="ui-help">Strategy orders the steps (provider/model targets), not accounts. Which account serves a step is separate: smart selection pins a conversation to one account for prompt-cache warmth and spreads new conversations by quota headroom, skipping any cooling down or out of quota, and retries the same step on a sibling account if one key refuses.</span>
             </div>
             <div class="ui-field">
               <label for="cb-f-tags">Tags</label>
