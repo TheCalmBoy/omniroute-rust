@@ -554,10 +554,11 @@
               onClick=${() => bt('provider', g.id)}>Test all<//>
             <${Button} variant="primary" icon="add"
               onClick=${() => od({ kind:'conn', provider:g.id })}>Add connection<//></div>
-          <div class="pv2-tip">Accounts rotate round-robin per request. Cooling, busy, or out-of-quota
-            accounts are skipped automatically; if one key refuses, the same model retries on the
-            next account before falling back to another provider/model step. There is no
-            per-request account pin header yet — planned, flagged for eris.</div>
+          <div class="pv2-tip">Accounts are picked by smart selection by default: conversations stay
+            pinned to one account so its prompt cache stays warm, new conversations spread by quota
+            headroom, and cooling, busy, or out-of-quota accounts are skipped. If one key refuses,
+            the same model retries on a sibling account. Mode is configurable in Settings
+            (smart / headroom / round-robin).</div>
           <${Card} title="Details" actions=${html`<${Button} variant="ghost" sm icon="edit"
               onClick=${() => od({ kind:'conn', provider:g.id })}>Add / edit<//>`}>
             <dl class="pv2-facts">
@@ -573,10 +574,10 @@
             </dl><//>
           <${Card} title="Routing">
             <div class="pv2-stack">
-              <${Field} id="pv2-strategy" label="Account strategy — round robin (fixed)"
-                help="Accounts always rotate round-robin, skipping cooling or out-of-quota accounts. A per-provider account strategy (fill-first, priority, least-used) is planned but not exposed by the backend yet — flagged for eris, so this control is disabled rather than decorative.">
-                <select class="ui-select" id="pv2-strategy" aria-label="Account strategy (fixed round robin, not configurable yet)" disabled>
-                  <option value="round_robin">Round robin (current behaviour)</option>
+              <${Field} id="pv2-strategy" label="Account strategy — smart (default)"
+                help="Smart selection (cache affinity + quota headroom + load) is the gateway-wide default; change the mode in Settings. This per-provider control is disabled because the setting is global, not per-provider.">
+                <select class="ui-select" id="pv2-strategy" aria-label="Account strategy (smart default, configured in Settings)" disabled>
+                  <option value="smart">Smart — cache-aware (default)</option>
                 </select><//>
               <${Field} id="pv2-egress" label="Egress proxy"
                 help="Requests for this provider leave through this pool entry, or inherit the global upstream chain. Manage the pool and the chain on the Proxies page.">
@@ -703,7 +704,7 @@
                     ${r.hidden ? 'hidden' : r.hiddenCount ? 'hidden on ' + r.hiddenCount : 'visible'}<//>
                 </div>
                 <div class="pv2-chips">
-                  <${Badge} tone=${p.freeTier || r.meta.free ? 'ok' : ''}>${p.freeTier || r.meta.free ? 'free' : 'paid'}<//>
+                  <${Badge} tone=${p.freeTier || r.meta.free ? 'ok' : ''}>${p.freeTier || r.meta.free ? 'free' : 'unknown'}<//>
                   ${tags.map((t) => html`<${Badge} key=${t.label}>${t.label}${t.inferred ? ' (inferred)' : ''}<//>`)}
                 </div>
                 <dl class="pv2-mfacts">
@@ -1047,9 +1048,15 @@
           const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
             { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify({ model:x.model }) });
           return v; };
-        const testAll = async () => { setM((s) => ({ ...s, testing:true }));
+        const testable = cards.filter((y) => !y.hidden);
+        const testAll = async () => {
+          if (m.testing || !testable.length) return;
+          if (!window.confirm('Test ' + testable.length + ' visible model'
+            + (testable.length === 1 ? '' : 's')
+            + '? Each test sends one upstream request, run sequentially — this can take a while and may cost quota.')) return;
+          setM((s) => ({ ...s, testing:true }));
           let ok = 0, fail = 0;
-          for (const x of cards.filter((y) => !y.hidden)) {
+          for (const x of testable) {
             try { const v = await testOne(x); v && v.ok ? ok++ : fail++; } catch (e) { fail++; } }
           setM((s) => ({ ...s, testing:false }));
           say('Tested ' + (ok + fail) + ' models · ' + ok + ' ok' + (fail ? ' · ' + fail + ' failed' : ''), !fail); };
@@ -1074,7 +1081,7 @@
               <${Segmented} label="Model price" value=${m.price}
                 onChange=${(v) => setM((s) => ({ ...s, price:v }))}
                 options=${[{ value:'all', label:'Any price' }, { value:'free', label:'Free' },
-                  { value:'paid', label:'Paid' }]} />
+                  { value:'unknown', label:'Price unknown' }]} />
               <select class="ui-select" aria-label="Sort models" value=${m.sort} style="width:auto"
                 onChange=${(e) => setM((s) => ({ ...s, sort:e.currentTarget.value }))}>
                 <option value="name">Name</option><option value="free">Free first</option>
@@ -1085,8 +1092,8 @@
                 const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
                 say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok));
                 loadM(); load(); })}>Sync<//>
-              <${Button} variant="ghost" sm icon="play_arrow" disabled=${m.testing || !cards.length} onClick=${testAll}>
-                ${m.testing ? 'Testing…' : 'Test visible'}<//>
+              <${Button} variant="ghost" sm icon="play_arrow" disabled=${m.testing || !testable.length} onClick=${testAll}>
+                ${m.testing ? 'Testing…' : 'Test visible (' + testable.length + ')'}<//>
               <${Button} variant="ghost" sm icon="visibility" onClick=${() => patchHidden([])}>Show all<//>
               <${Button} variant="ghost" sm icon="visibility_off"
                 onClick=${() => patchHidden(all.map((x) => x.model))}>Hide all<//>
@@ -1102,7 +1109,7 @@
                   <${Badge} tone=${x.hidden ? '' : 'ok'} dot=${!x.hidden}>${x.hidden ? 'hidden' : 'visible'}<//>
                 </div>
                 <div class="pv2-chips">
-                  <${Badge} tone=${isFree(x) ? 'ok' : ''}>${isFree(x) ? 'free' : 'paid'}<//>
+                  <${Badge} tone=${isFree(x) ? 'ok' : ''}>${isFree(x) ? 'free' : 'price unknown'}<//>
                   ${tags.map((t) => html`<${Badge} key=${t.label}>${t.label}${t.inferred ? ' (inferred)' : ''}<//>`)}
                 </div>
                 <dl class="pv2-mfacts">

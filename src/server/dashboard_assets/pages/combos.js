@@ -27,6 +27,11 @@
     ['p2c', 'Power of two', 'Samples two targets at random and puts the less busy one first. Cheap load balancing.'],
     ['cost-optimized', 'Cheapest first', 'Sorts by a coarse provider cost tier (local < budget < premium), not real per-model prices.'],
     ['lkgp', 'Last known good', 'Provider that succeeded most recently goes first; never-succeeded providers go last.'],
+    ['context-optimized', 'Largest context', 'Prefer the target with the largest context window.'],
+    ['smart', 'Smart', 'Scores cache affinity, quota headroom, load and latency.'],
+    ['cache-optimized', 'Cache optimised', 'Smart scoring, keeping conversations on their warm prompt cache.'],
+    ['quota-weighted', 'Quota weighted', 'Smart scoring, weighted by remaining quota headroom.'],
+    ['reset-aware', 'Reset aware', 'Smart scoring; quota headroom stands in for reset-window order.'],
   ];
   const REDUNDANT = { failover: 'Priority', 'fill-first': 'Priority', auto: 'Priority' };
   const stratLabel = (id) => { const f = STRATEGIES.find((s) => s[0] === id);
@@ -601,7 +606,9 @@
       name: existing ? existing.name : '',
       strategy: (existing && existing.strategy) || 'priority',
       enabled: existing ? existing.enabled !== false : true,
-      tags: existing ? [...(existing.tags || [])] : [],
+      // Raw text while editing; split into tags only on save, so typing a
+      // comma (or a trailing space) is not eaten by a re-render.
+      tagsText: existing ? (existing.tags || []).join(', ') : '',
       defModel: (existing && existing.default_model) || '',
       targets: editorTargets(existing),
     };
@@ -664,8 +671,9 @@
         if (cycle) return `Nested combo cycle: ${cycle.join(' → ')}. The gateway silently skips cyclic steps, so remove one link before saving.`;
         const seen = new Set();
         for (const t of st.targets) {
-          const key = t.target.trim().toLowerCase();
-          if (seen.has(key)) return `Duplicate target “${t.target.trim()}” — each step should be a distinct target.`;
+          const key = [t.target.trim().toLowerCase(), t.quota ? 'quota' : '',
+            t.schedule ? JSON.stringify(t.schedule) : ''].join('|');
+          if (seen.has(key)) return `Duplicate step “${t.target.trim()}” — same target, quota flag and schedule as an earlier step. Vary the schedule or quota flag to split it.`;
           seen.add(key);
         }
         if (st.targets.length > 64) return 'A combo accepts at most 64 steps.';
@@ -705,7 +713,7 @@
           name,
           strategy: st.strategy,
           enabled: st.enabled,
-          tags: st.tags,
+          tags: st.tagsText.split(',').map((s) => s.trim()).filter(Boolean),
           ...(st.defModel ? { default_model: st.defModel } : {}),
           providers: st.targets.map((t) => t.target.trim()),
           models: [],
@@ -796,7 +804,6 @@
       const addTarget = () => {
         const id = addQ.trim();
         if (!id) return;
-        if (st.targets.some((t) => t.target === id)) { setErr(`${id} is already a step.`); return; }
         if (nestedNameOf(id) && nestedNameOf(id) === st.name.trim()) { setErr('A combo cannot contain itself as a step.'); return; }
         setErr('');
         const uid = ++editorSeq;
@@ -933,12 +940,12 @@
                   <span><b>${label}</b><span class="ui-help">${desc}</span></span>
                 </label>`)}
               </div>
-              <span class="ui-help">Strategy orders the steps (provider/model targets), not accounts. Which account serves a step is separate: requests rotate round-robin across that provider's accounts, skipping any cooling down or out of quota, and retry the same step on a sibling account if one key refuses.</span>
+              <span class="ui-help">Strategy orders the steps (provider/model targets), not accounts. Which account serves a step is separate: smart selection pins a conversation to one account for prompt-cache warmth and spreads new conversations by quota headroom, skipping any cooling down or out of quota, and retries the same step on a sibling account if one key refuses.</span>
             </div>
             <div class="ui-field">
               <label for="cb-f-tags">Tags (labels for grouping)</label>
-              <input class="ui-input" id="cb-f-tags" value=${st.tags.join(', ')} placeholder="prod, coding" autocomplete="off" spellcheck="false"
-                onInput=${(e) => patch({ tags: e.currentTarget.value.split(',').map((s) => s.trim()).filter(Boolean) })} />
+              <input class="ui-input" id="cb-f-tags" value=${st.tagsText} placeholder="prod, coding" autocomplete="off" spellcheck="false"
+                onInput=${(e) => patch({ tagsText: e.currentTarget.value })} />
               <span class="ui-help">Comma separated, for grouping related chains.</span>
             </div>
             <div class="ui-field">

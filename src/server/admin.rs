@@ -200,6 +200,24 @@ pub async fn api_keys_list(
 /// Uniform body for every successful `PATCH /v1/api-keys/{id}`. A scoping
 /// write passes the entry it just persisted; an enable-only write passes the
 /// boolean it applied and leaves the scoping fields describing the stored key.
+/// Parse an optional `expiresAtMs` field. Absent/null/0 = never expires;
+/// anything that is not a non-negative integer is a 400, never a silent
+/// clear (a malformed PATCH must not un-expire a key).
+fn parse_expires_at_ms(body: &Value) -> Result<Option<u128>, crate::errors::ApiError> {
+    match body.get("expiresAtMs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(|ms| (ms > 0).then_some(ms as u128))
+            .ok_or_else(|| {
+                crate::errors::ApiError::new(
+                    400,
+                    "expiresAtMs must be a non-negative integer (epoch ms) or null",
+                )
+            }),
+    }
+}
+
 fn patch_response(
     id: &str,
     entry: Option<&crate::server::security::ApiKeyEntry>,
@@ -213,6 +231,8 @@ fn patch_response(
             "role": e.role,
             "type": e.key_type,
             "key": {
+                "name": e.name,
+                "expiresAtMs": e.expires_at_ms,
                 "modelAccessMode": e.model_access_mode,
                 "allowedModels": e.allowed_models,
                 "allowedCombos": e.allowed_combos,
@@ -310,6 +330,10 @@ pub async fn api_keys_create(
     };
     let allowed_models = clean_list(scoping_arr("allowedModels", "allowed_models"));
     let allowed_combos = clean_list(scoping_arr("allowedCombos", "allowed_combos"));
+    let expires_at_ms = match parse_expires_at_ms(&body) {
+        Ok(v) => v,
+        Err(e) => return e.into(),
+    };
     state.audit(
         "api_key.create",
         format!(
@@ -338,6 +362,7 @@ pub async fn api_keys_create(
         body.get("chaosModeEnabled")
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
+        expires_at_ms,
     );
     (
         axum::http::StatusCode::CREATED,
@@ -405,7 +430,10 @@ pub async fn api_keys_update(
             }
         }
     }
-    let exists = state.api_keys.update_fields(&id, &json!({})).is_some();
+    if let Err(e) = parse_expires_at_ms(&body) {
+        return e.into();
+    }
+    let exists = state.api_keys.reveal(&id).is_some();
     if !exists {
         return crate::errors::ApiError::new(404, format!("api key '{id}' not found")).into();
     }
@@ -413,44 +441,40 @@ pub async fn api_keys_update(
         state.audit("api_key.toggle", format!("id={id} enabled={enabled}"), true);
         state.api_keys.set_enabled(&id, enabled);
     }
-    if has_scoping {
-        let updated = state.api_keys.update_fields(&id, &body);
-        state.audit(
-            "api_key.scope",
-            format!(
-                "id={id} mode={:?} models={:?} combos={:?}",
-                updated
-                    .as_ref()
-                    .map(|e| e.model_access_mode.clone())
-                    .unwrap_or_default(),
-                updated
-                    .as_ref()
-                    .map(|e| e.allowed_models.clone())
-                    .unwrap_or_default(),
-                updated
-                    .as_ref()
-                    .map(|e| e.allowed_combos.clone())
-                    .unwrap_or_default(),
-            ),
-            updated.is_some(),
-        );
-        if let Some(entry) = updated {
-            // One response shape for every PATCH: a scoping write reports the
-            // same fields (including `enabled`, which it may also have set) as
-            // an enable-only write, so callers never have to special-case it.
-            return (
-                axum::http::StatusCode::OK,
-                axum::Json(patch_response(&id, Some(&entry), None)),
-            )
-                .into_response();
-        }
+    // Name/type/expiry/scoping all ride update_fields. This used to run
+    // only when scoping fields were present, so a bare {expiresAtMs} or
+    // {name} PATCH returned 200 while changing nothing.
+    let updated = state.api_keys.update_fields(&id, &body);
+    state.audit(
+        if has_scoping { "api_key.scope" } else { "api_key.update" },
+        format!(
+            "id={id} name={:?} type={:?} expires_at_ms={:?} mode={:?} models={:?} combos={:?}",
+            updated.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
+            updated.as_ref().map(|e| e.key_type.clone()).unwrap_or_default(),
+            updated.as_ref().and_then(|e| e.expires_at_ms),
+            updated
+                .as_ref()
+                .map(|e| e.model_access_mode.clone())
+                .unwrap_or_default(),
+            updated
+                .as_ref()
+                .map(|e| e.allowed_models.clone())
+                .unwrap_or_default(),
+            updated
+                .as_ref()
+                .map(|e| e.allowed_combos.clone())
+                .unwrap_or_default(),
+        ),
+        updated.is_some(),
+    );
+    match updated {
+        Some(entry) => (
+            axum::http::StatusCode::OK,
+            axum::Json(patch_response(&id, Some(&entry), None)),
+        )
+            .into_response(),
+        None => crate::errors::ApiError::new(404, format!("api key '{id}' not found")).into(),
     }
-    let enabled = body.get("enabled").and_then(|x| x.as_bool());
-    (
-        axum::http::StatusCode::OK,
-        axum::Json(patch_response(&id, None, enabled)),
-    )
-        .into_response()
 }
 
 /// `DELETE /v1/api-keys/{id}` — revoke.

@@ -1426,19 +1426,19 @@ PAGES.compression = {
     // 9-scenario corpus, chars/4 estimator, canary = exact-substring fidelity.
     const PRESETS = [
       ['off', 'Off', 'none', '0% smaller · 100% fidelity',
-        'Exact prompts, debugging', 'No savings', { enabled: false, engines: [] }],
+        'Exact prompts, debugging', 'No savings', { enabled: false, autoTokens: 0, engines: [] }],
       ['conservative', 'Conservative', 'low', 'History · 10.6% smaller · 98.2% fidelity',
-        'Bucket-aware, fail-open gates', 'Modest savings', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
+        'Bucket-aware, fail-open gates', 'Modest savings', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
       ['balanced', 'Balanced', 'low', 'History · 32.0% smaller · 98.2% fidelity · recommended',
-        'Best general savings/fidelity', 'Does nothing for plain prose', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
+        'Best general savings/fidelity', 'Does nothing for plain prose', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
       ['coding', 'Coding', 'low', 'History · 31.0% smaller · 100% fidelity',
-        'Code and identifiers preserved', 'Slightly less reduction than Balanced', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
+        'Code and identifiers preserved', 'Slightly less reduction than Balanced', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
       ['chat', 'Chat / prose', 'medium', 'Caveman lite · 1.3% smaller · 100% fidelity',
-        'Only engine that touches prose', 'Slow (~90ms) for a tiny saving', { enabled: true, mode: 'standard', engines: ['standard'], caveman: 'lite' }],
+        'Only engine that touches prose', 'Slow (~90ms) for a tiny saving', { enabled: true, autoTokens: 0, mode: 'standard', engines: ['standard'], caveman: 'lite' }],
       ['tool-logs', 'Tool-logs only', 'low', 'RTK · 11.4% smaller · 98.2% fidelity',
-        'Fast, targeted', 'Only helps tool output', { enabled: true, mode: 'rtk', engines: ['rtk'], rtkLines: 40 }],
+        'Fast, targeted', 'Only helps tool output', { enabled: true, autoTokens: 0, mode: 'rtk', engines: ['rtk'], rtkLines: 40 }],
       ['max', 'Max savings', 'high', 'History · 37.7% smaller · 94.7% fidelity · lossy',
-        'Maximum measured LRC reduction', 'Lossy — review outputs, tool risk', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
+        'Maximum measured LRC reduction', 'Lossy — review outputs, tool risk', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
     ];
     // Preset is chosen by clicking its card — no separate Default mode select. Held in closure state,
     // persisted as default_mode on Save.
@@ -1581,7 +1581,18 @@ PAGES.compression = {
              <span class="muted small">Sets the starting point for every setting below. Balanced suits most people; extreme saves the most but removes the most detail.</span></div>
            <div class="metric-grid cp-grid" id="c-lrc-values"></div>`],
       ];
+      // Unsaved LRC field edits, kept across engine re-renders: renderEngines
+      // recreates the (empty) #c-lrc-values host, so snapshot before it does
+      // and refill from here in renderLrcFields.
+      let lrcKeep = {};
+      const snapshotLrc = () => {
+        const host = $('c-lrc-values'); if (!host) return;
+        host.querySelectorAll('[data-lrc],[data-lrc-bool]').forEach((el) => {
+          lrcKeep[el.dataset.lrc || el.dataset.lrcBool] = el.type === 'checkbox' ? el.checked : el.value;
+        });
+      };
       const renderEngines = () => {
+        snapshotLrc();
         const keep = {};
         ['cp-rtk-lines','cp-lrc-profile'].forEach((id) => {
           const el = $(id); if (el && el.value !== '') keep[id] = el.value;
@@ -1636,6 +1647,9 @@ PAGES.compression = {
         }));
         const lrcEngineSel = $('cp-lrc-profile');
         if (lrcEngineSel) lrcEngineSel.addEventListener('change', () => { renderLrcFields(); });
+        // Refill the recreated LRC host on every engine render (toggle,
+        // Make-main, preset click) so the fields never vanish.
+        renderLrcFields();
       };
       renderEngines(); renderLrcFields();
       // Advanced fields (all backend-honoured)
@@ -1727,11 +1741,9 @@ PAGES.compression = {
           light: 'Light — trim only the longest tool output',
           full: 'Full — trim tool output to the useful lines',
         };
+        snapshotLrc();
         const host = $('c-lrc-values'); if (!host) return;
-        const keep = {};
-        host.querySelectorAll('[data-lrc],[data-lrc-bool]').forEach((el) => {
-          keep[el.dataset.lrc || el.dataset.lrcBool] = el.type === 'checkbox' ? el.checked : el.value;
-        });
+        const keep = { ...lrcKeep };
         const profile = ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced';
         const val = (k, fb) => keep[k] !== undefined ? keep[k] : (c[k] ?? fb);
         const sel = (k, label, opts, brief) => {

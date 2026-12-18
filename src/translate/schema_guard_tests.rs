@@ -682,3 +682,75 @@ fn wire_pass_gates_sentinels_and_reasoning_to_their_formats() {
     ));
     assert_eq!(claude, body);
 }
+
+/// The in-place wire pass must produce exactly what composing the copying
+/// passes produced, on a catalogue that exercises every pass: string
+/// numerics, `default`, lookaround patterns, opaque objects, non-string
+/// descriptions, optional enum/string properties, nested + flat + Gemini
+/// tool shapes, and a reasoning-replay message history.
+#[test]
+fn wire_pass_in_place_matches_copying_passes() {
+    let body = json!({
+        "tools": [
+            {"type": "function", "function": {
+                "name": "read", "description": 42,
+                "parameters": {"type": "object", "properties": {
+                    "path": {"type": "string", "pattern": "(?=x)y", "default": "a"},
+                    "limit": {"type": "integer", "minimum": "1", "maximum": "10.5"},
+                    "mode": {"type": "string", "enum": ["fast", "slow"]},
+                    "note": {"type": "string"},
+                    "opts": {"type": "object"},
+                    "tags": {"type": "array", "items": {"type": "string"},
+                             "minItems": "0", "contains": {"type": "string"},
+                             "minContains": "1"}
+                }, "required": ["path"]}
+            }},
+            {"type": "function", "name": "flat", "description": null,
+             "parameters": {"type": "object", "properties": {
+                 "choice": {"enum": ["a"]},
+                 "label": {"type": "string", "default": "x"}
+             }}},
+            {"functionDeclarations": [{"name": "gem", "description": true,
+             "parameters": {"type": "object", "properties": {
+                 "n": {"type": "number", "multipleOf": "0.5"}}}}]},
+            {"type": "function", "function": {"name": "clean", "description": "ok",
+             "parameters": {"type": "object", "properties": {
+                 "q": {"type": "string"}}, "required": ["q"],
+                 "additionalProperties": false}}}
+        ],
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}
+        ]
+    });
+
+    for (responses, openai, provider, model) in [
+        (true, false, "openai", "gpt-5-codex"),
+        (false, true, "deepseek", "deepseek-v4.1-flash-free"),
+        (false, false, "anthropic", "claude-sonnet-4-5"),
+    ] {
+        // Reference: the old copying composition, in the same order.
+        let mut expected = body.clone();
+        let mut tools = expected["tools"].clone();
+        if responses {
+            tools = inject_optional_string_omission_for_tools(&tools);
+        }
+        tools = coerce_tool_schemas(&tools);
+        tools = super::schema_guard::sanitize_tool_descriptions(&tools);
+        if responses {
+            tools = inject_optional_enum_omission_for_tools(&tools);
+        }
+        expected["tools"] = tools;
+        if openai {
+            expected["messages"] =
+                inject_empty_reasoning_content_for_tool_calls(&expected["messages"], provider, model);
+        }
+
+        let mut actual = body.clone();
+        let changed =
+            normalize_request_for_wire_in_place(&mut actual, responses, openai, provider, model);
+        assert_eq!(actual, expected, "responses={responses} openai={openai}");
+        assert_eq!(changed, actual != body, "changed flag responses={responses}");
+    }
+}

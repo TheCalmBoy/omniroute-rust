@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "omniroute-rust"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1057,6 +1057,7 @@ dependencies = [
  "clap",
  "dashmap",
  "fancy-regex",
+ "flate2",
  "futures",
  "http-body-util",
  "hyper",

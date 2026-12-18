@@ -716,7 +716,23 @@ pub fn local_ai_enabled() -> bool {
 /// executors, stdio/websocket transports, custom key headers or non-HTTP
 /// formats, plus the dynamic `openai-compatible-*` /
 /// `anthropic-compatible-*` families for the long tail).
-pub fn static_registry() -> Vec<RegistryEntry> {
+/// The static registry table, built once per process. Rebuilding it cost
+/// ~62us (hundreds of String/Vec allocations) and it was rebuilt on
+/// request paths (admin delete, effective-registry construction, env-key
+/// scan) for a table that never changes. Entries are shared `Arc`s so a
+/// `Registry` built from them clones pointers, not entries.
+pub fn static_registry() -> &'static [std::sync::Arc<RegistryEntry>] {
+    static REGISTRY: std::sync::OnceLock<Vec<std::sync::Arc<RegistryEntry>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        build_static_registry()
+            .into_iter()
+            .map(std::sync::Arc::new)
+            .collect()
+    })
+}
+
+fn build_static_registry() -> Vec<RegistryEntry> {
     let mut v = Vec::new();
     let mut e = entry(
         "anthropic",
@@ -2664,10 +2680,10 @@ impl Clone for Registry {
 }
 
 impl Registry {
-    pub fn new(statics: Vec<RegistryEntry>) -> Self {
-        let mut entries = HashMap::new();
+    pub fn new(statics: &[Arc<RegistryEntry>]) -> Self {
+        let mut entries = HashMap::with_capacity(statics.len());
         for e in statics {
-            entries.insert(e.id.clone(), Arc::new(e));
+            entries.insert(e.id.clone(), Arc::clone(e));
         }
         Self {
             entries: std::sync::RwLock::new(entries),
