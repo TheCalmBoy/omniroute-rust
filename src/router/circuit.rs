@@ -118,8 +118,27 @@ impl BreakerProfile {
     }
 }
 
+/// The last terminal verdict an upstream gave one account, kept until a
+/// success (or a credential edit) clears it.
+///
+/// This is deliberately *not* called "banned": a 401/403 proves the key was
+/// rejected, not that the account was banned — a wrong key, a region block
+/// and a ban are indistinguishable from the status alone, and the dashboard
+/// filter must not claim more than the gateway knows. Likewise
+/// `CreditsExhausted` is only the literal 402 verdict, never a local quota
+/// window running dry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountVerdict {
+    /// 401/403: the upstream rejected this account's credential.
+    AuthRejected,
+    /// 402: the upstream says this account is out of credit.
+    CreditsExhausted,
+}
+
 #[derive(Debug, Default)]
 struct ConnHealth {
+    /// Last Auth/Payment verdict for this account; cleared on success.
+    verdict: Option<AccountVerdict>,
     cooldown_until: Option<Instant>,
     backoff_level: i64,
     failures: VecDeque<Instant>,
@@ -367,6 +386,13 @@ impl CircuitStore {
     /// Record a failure, applying cooldown + backoff + provider-breaker logic.
     pub fn record_failure(&self, provider: &str, kind: FailureKind, is_local: bool, auth: AuthType) {
         let mut h = self.entry(provider);
+        // Terminal account verdicts stick until a success clears them: a
+        // later 429/5xx does not resurrect a rejected key or refill credit.
+        match kind {
+            FailureKind::Auth => h.verdict = Some(AccountVerdict::AuthRejected),
+            FailureKind::Payment => h.verdict = Some(AccountVerdict::CreditsExhausted),
+            _ => {}
+        }
         let now = Instant::now();
         let profile = BreakerProfile::effective(auth);
 
@@ -415,7 +441,23 @@ impl CircuitStore {
         h.backoff_level = 0;
         h.breaker_open_until = None;
         h.failures.clear();
+        h.verdict = None;
         h.last_success = Some(Instant::now());
+    }
+
+    /// The account's standing terminal verdict, if any (see
+    /// [`AccountVerdict`]). `provider` is the circuit key
+    /// (`provider#connection_id` for a managed account).
+    pub fn account_verdict(&self, provider: &str) -> Option<AccountVerdict> {
+        self.map.get(provider).and_then(|h| h.verdict)
+    }
+
+    /// Forget a verdict without a success: the credential was edited or the
+    /// connection deleted, so the old verdict no longer describes it.
+    pub fn clear_account_verdict(&self, provider: &str) {
+        if let Some(mut h) = self.map.get_mut(provider) {
+            h.verdict = None;
+        }
     }
 
     /// In-flight request accounting (least-used strategy + concurrency cap).
@@ -727,6 +769,38 @@ mod tests {
         assert_eq!(apikey.rate_limit_cooldown_ms, 0);
         let local = profile_for(AuthType::Local);
         assert_eq!(local.threshold, 2);
+    }
+
+    #[test]
+    fn terminal_account_verdicts_stick_until_success_or_clear() {
+        let store = CircuitStore::new();
+        let key = "prov#conn-1";
+        assert_eq!(store.account_verdict(key), None);
+        store.record_failure(key, FailureKind::Payment, false, AuthType::ApiKey);
+        assert_eq!(
+            store.account_verdict(key),
+            Some(AccountVerdict::CreditsExhausted)
+        );
+        // A later transient failure does not refill the credit.
+        store.record_failure(key, FailureKind::Server, false, AuthType::ApiKey);
+        assert_eq!(
+            store.account_verdict(key),
+            Some(AccountVerdict::CreditsExhausted)
+        );
+        // Success clears it; an auth verdict is its own state, not "banned".
+        store.record_success(key);
+        assert_eq!(store.account_verdict(key), None);
+        store.record_failure(key, FailureKind::Auth, false, AuthType::ApiKey);
+        assert_eq!(
+            store.account_verdict(key),
+            Some(AccountVerdict::AuthRejected)
+        );
+        // Credential edit / delete clears without a success.
+        store.clear_account_verdict(key);
+        assert_eq!(store.account_verdict(key), None);
+        // Sibling accounts never inherit the verdict.
+        store.record_failure(key, FailureKind::Payment, false, AuthType::ApiKey);
+        assert_eq!(store.account_verdict("prov#conn-2"), None);
     }
 
     #[test]

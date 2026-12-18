@@ -735,6 +735,9 @@ fn conn_json(c: &ProviderConnection) -> Value {
             "clientId": c.oauth.metadata_str_any(&["clientId", "client_id"]),
         },
         "models": c.model_list, "enabled": c.enabled,
+        // Operator priority within the provider (1 = preferred), or null
+        // when the operator never reordered this provider's accounts.
+        "priority": c.priority,
         "syncedModels": c.synced_models, "syncedAtMs": c.synced_at_ms,
         "modelMetadata": c.model_metadata,
         "hiddenModels": c.hidden_models,
@@ -806,6 +809,20 @@ pub async fn provider_connections_list(
                 v["last_error"] = json!(msg);
                 v["last_error_at_ms"] = json!(at_ms);
             }
+            // Standing terminal verdict from real dispatch (cleared by a
+            // success or a credential edit). `auth_rejected` is the honest
+            // name for what the UI once wanted to call "banned": a 401/403
+            // proves rejection, not a ban. `credits_exhausted` is only the
+            // literal 402 verdict, never a local quota window.
+            let verdict = state
+                .circuits
+                .account_verdict(&format!("{}#{}", c.provider, c.id));
+            v["auth_rejected"] = json!(
+                verdict == Some(crate::router::circuit::AccountVerdict::AuthRejected)
+            );
+            v["credits_exhausted"] = json!(
+                verdict == Some(crate::router::circuit::AccountVerdict::CreditsExhausted)
+            );
             v
         })
         .collect();
@@ -878,6 +895,11 @@ pub async fn provider_connections_create(
     }
     let is_new = state.provider_connections.get(&conn.id).is_none();
     if is_new {
+        // Priority is stamped only by the reorder endpoint; a create body
+        // must not smuggle in a rank that collides with existing accounts.
+        conn.priority = None;
+    }
+    if is_new {
         inherit_hidden_models(&state, &mut conn, requested_hidden);
     } else if let Some(explicit) = requested_hidden {
         conn.hidden_models = explicit;
@@ -906,6 +928,10 @@ pub async fn provider_connections_create(
     // Refresh after the store write: the pool is rebuilt *from* the store, so
     // refreshing before the upsert would hand out the previous roster and the
     // account just added would be missing from every rotation.
+    // A replaced credential invalidates any standing auth/credits verdict.
+    state
+        .circuits
+        .clear_account_verdict(&format!("{}#{}", conn.provider, conn.id));
     refresh_account_pool(&state, &conn.provider);
     spawn_connection_sync(&state, conn.clone());
     (
@@ -1056,6 +1082,13 @@ pub async fn provider_connections_update(
     }
     if let Err(e) = state.provider_connections.upsert(conn.clone()) {
         return crate::errors::ApiError::new(500, e).into();
+    }
+    if before.api_key != conn.api_key || before.base_url != conn.base_url {
+        // New credential/endpoint: the old auth/credits verdict no longer
+        // describes this connection.
+        state
+            .circuits
+            .clear_account_verdict(&format!("{}#{}", conn.provider, conn.id));
     }
     refresh_account_pool(&state, &conn.provider);
     if sync_relevant_change {
@@ -1472,6 +1505,83 @@ pub fn refresh_account_pool(state: &Arc<AppState>, provider: &str) {
     state.refresh_account_pool(provider, accounts);
 }
 
+/// `POST /v1/provider-connections/reorder` — set one provider's account
+/// priority order. Body: `{provider, connection_ids}` (or `connectionIds`),
+/// an exact permutation of the provider's current connection ids. Stamps
+/// priorities 1..=n, persists, and refreshes the live pool so selection,
+/// rotation order and the provider overlay all follow the new order.
+/// Priority is a bounded preference in smart selection, not strict
+/// failover: cooling/quota/auth hard filters and cache affinity still win.
+pub async fn provider_connections_reorder(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> impl IntoResponse {
+    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+        return e.into();
+    }
+    let body: Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    let Some(provider) = body
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    else {
+        return crate::errors::ApiError::new(400, "missing required field: provider").into();
+    };
+    let Some(ids) = body
+        .get("connection_ids")
+        .or_else(|| body.get("connectionIds"))
+        .and_then(|v| v.as_array())
+    else {
+        return crate::errors::ApiError::new(
+            400,
+            "missing required field: connection_ids (array of connection ids in priority order)",
+        )
+        .into();
+    };
+    let mut connection_ids: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(id) = id.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+            return crate::errors::ApiError::new(
+                400,
+                "connection_ids must contain only non-empty strings",
+            )
+            .into();
+        };
+        connection_ids.push(id.to_string());
+    }
+    if let Err(e) = state.provider_connections.reorder(provider, &connection_ids) {
+        state.audit(
+            "provider_connection.reorder",
+            format!("provider={provider} rejected: {e}"),
+            false,
+        );
+        return crate::errors::ApiError::new(400, e).into();
+    }
+    state.audit(
+        "provider_connection.reorder",
+        format!("provider={provider} accounts={}", connection_ids.len()),
+        true,
+    );
+    refresh_account_pool(&state, provider);
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(json!({
+            "ok": true,
+            "provider": provider,
+            "connection_ids": connection_ids,
+            "priorities": connection_ids.iter().enumerate().map(|(i, id)| {
+                json!({"id": id, "priority": i + 1})
+            }).collect::<Vec<_>>(),
+        })),
+    )
+        .into_response()
+}
+
 /// `DELETE /v1/provider-connections/{id}` — remove; dynamic families are
 /// unregistered from the live registry.
 pub async fn provider_connections_delete(
@@ -1496,6 +1606,9 @@ pub async fn provider_connections_delete(
     {
         state.registry.unregister(&conn.provider);
     }
+    state
+        .circuits
+        .clear_account_verdict(&format!("{}#{}", conn.provider, conn.id));
     refresh_account_pool(&state, &conn.provider);
     (
         axum::http::StatusCode::OK,
@@ -2121,6 +2234,27 @@ pub async fn provider_connections_test(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| probe_model(&conn, &entry));
     let (ok, latency, detail) = probe_connection_with_model(&state, &conn, model_override).await;
+    // A manual test is a real upstream verdict for this account: success
+    // clears a standing auth/credits verdict, a 401/403/402 sets one, so
+    // the dashboard filters reflect the test the operator just ran.
+    let circuit_key = format!("{}#{}", conn.provider, conn.id);
+    if ok {
+        state.circuits.clear_account_verdict(&circuit_key);
+    } else if let Some(status) = detail
+        .strip_prefix("HTTP ")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|code| code.trim().parse::<u16>().ok())
+    {
+        let kind = crate::errors::FailureKind::from_status(status);
+        if matches!(
+            kind,
+            crate::errors::FailureKind::Auth | crate::errors::FailureKind::Payment
+        ) {
+            state
+                .circuits
+                .record_failure(&circuit_key, kind, false, entry.auth_type);
+        }
+    }
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
@@ -2590,6 +2724,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
@@ -2671,6 +2806,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
@@ -2714,6 +2850,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
@@ -2827,6 +2964,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: vec!["manual-only".into()],
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
@@ -2873,6 +3011,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
@@ -2923,6 +3062,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
@@ -2962,6 +3102,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: vec!["alpha".into(), "beta".into()],
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         }).unwrap();
@@ -2987,6 +3128,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
@@ -3025,6 +3167,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: vec!["alpha".into()],
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         }).unwrap();
@@ -3047,6 +3190,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
@@ -3092,6 +3236,7 @@ mod tests {
                 synced_at_ms: 0,
                 hidden_models: Vec::new(),
                 enabled: true,
+                priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
             }).unwrap();
@@ -3150,6 +3295,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: vec!["alpha".into()],
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         }).unwrap();
@@ -3172,6 +3318,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
@@ -3235,6 +3382,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         }
@@ -3283,6 +3431,7 @@ mod tests {
                 synced_at_ms: 0,
                 hidden_models: Vec::new(),
                 enabled: true,
+                priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
             };
@@ -3320,6 +3469,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };

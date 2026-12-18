@@ -1690,6 +1690,12 @@ pub async fn provider_connections_import(
                 if conn.name.is_empty() {
                     conn.name = conn.provider.clone();
                 }
+                // Priority is local operator state stamped by reorder:
+                // keep this gateway's rank for a known id, never import one.
+                conn.priority = state
+                    .provider_connections
+                    .get(&conn.id)
+                    .and_then(|existing| existing.priority);
                 if let Err(e) = crate::server::admin::apply_connection(&state, &mut conn) {
                     errors.push(serde_json::json!({ "index": i, "error": e }));
                     continue;
@@ -2114,7 +2120,6 @@ pub async fn combos_managed(
                 "max_retries": c.max_retries,
                 "retry_delay_ms": c.retry_delay_ms,
                 "failover_on_429": c.failover_on_429.unwrap_or(true),
-                "default_model": c.models.first(),
                 "supportsVision": supports_vision,
                 "supportsPdf": supports_pdf,
                 "modalities": if supports_pdf { serde_json::json!(["text", "image", "pdf"]) } else if supports_vision { serde_json::json!(["text", "image"]) } else { serde_json::json!(["text"]) },
@@ -2141,7 +2146,6 @@ pub async fn combos_managed(
             "targets": c.targets,
             "source": "managed",
             "category": if crate::router::combo::is_deterministic_strategy(&strategy) { "deterministic" } else { "smart" },
-            "tags": c.tags, "default_model": c.default_model,
             "description": c.description,
             "max_retries": c.max_retries,
             "retry_delay_ms": c.retry_delay_ms,

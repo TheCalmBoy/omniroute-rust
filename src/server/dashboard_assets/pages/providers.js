@@ -2,7 +2,8 @@
 // Classic shell registers PAGES.providers; page is Preact+htm via dynamic
 // import of ui/kit.js (logs/combos pattern, embedded files only).
 // Rich rows inspired by TS OmniRoute connections screen, reimplemented in
-// charcoal/copper. Backend gaps: no banned/credits fields, no reorder API.
+// charcoal/copper. Account state/priority come from the backend:
+// auth_rejected / credits_exhausted verdicts + priority reorder endpoint.
 (function () {
   'use strict';
   const CSS = `
@@ -128,6 +129,10 @@
   const cSynced = (c) => num(c.syncedAtMs || c.synced_at_ms);
   function rowStatus(c, p) {
     if (!c.enabled) return { k:'off', label:'Disabled', tone:'' };
+    // Standing upstream verdicts (cleared by a success or credential edit).
+    // "Auth rejected", not "banned": 401/403 proves rejection, not a ban.
+    if (c.credits_exhausted) return { k:'credits', label:'Credits exhausted', tone:'err' };
+    if (c.auth_rejected) return { k:'auth', label:'Auth rejected', tone:'err' };
     if (num(p && p.cooldownMs) > 0) return { k:'cooldown', label:'Cooldown ' + fmtDur(p.cooldownMs), tone:'warn' };
     if (c.last_error) return { k:'err', label:'Error', tone:'err' };
     if (!cKey(c) && !cBase(c) && secOf(p || {}) !== 'no-auth') return { k:'nokey', label:'No key', tone:'err' };
@@ -562,10 +567,14 @@
         let conns = g.conns.filter((c) => {
           const st = rowStatus(c, p).k;
           if (dmode === 'ok' && st !== 'ok') return false;
-          if (dmode === 'err' && !['err','nokey','cooldown'].includes(st)) return false;
+          if (dmode === 'err' && !['err','nokey','cooldown','auth','credits'].includes(st)) return false;
           if (dmode === 'off' && st !== 'off') return false;
+          if (dmode === 'auth' && !c.auth_rejected) return false;
+          if (dmode === 'credits' && !c.credits_exhausted) return false;
           const n = dq.trim().toLowerCase();
           return !n || [c.name, c.id, cKey(c)].some((x) => x && String(x).toLowerCase().includes(n)); });
+        if (sort === 'priority') conns = conns.slice().sort((a, b2) =>
+          (a.priority == null ? 1e9 : a.priority) - (b2.priority == null ? 1e9 : b2.priority));
         if (sort === 'name') conns = conns.slice().sort((a, b2) => String(a.name).localeCompare(String(b2.name)));
         if (sort === 'sync') conns = conns.slice().sort((a, b2) => cSynced(b2) - cSynced(a));
         const PAGE = 24, pages = Math.max(1, Math.ceil(conns.length / PAGE));
@@ -578,6 +587,16 @@
           for (const c of selConns) { try { await fn(c); ok++; } catch (e) { fail++; } }
           say(done + ': ' + ok + ' ok' + (fail ? ' · ' + fail + ' failed' : ''), !fail);
           setSel(new Set()); reload(); });
+        const moveConn = (c, dir) => doAct('reorder', async () => {
+          const ids = g.conns.map((x) => x.id);
+          const i = ids.indexOf(c.id), j = i + dir;
+          if (i < 0 || j < 0 || j >= ids.length) return;
+          [ids[i], ids[j]] = [ids[j], ids[i]];
+          await api('/v1/provider-connections/reorder', { method:'POST',
+            headers:{ 'content-type':'application/json' },
+            body: JSON.stringify({ provider:g.id, connection_ids:ids }) });
+          say('Priority updated — #' + (j + 1) + ' ' + (c.name || c.id));
+          reload(); });
         const quotaChip = (c) => { const a = d.acct[c.id]; if (!a) return null;
           const wins = arr(a.windows);
           const worst = wins.slice().sort((x, y) => num(x.remainingPercent) - num(y.remainingPercent))[0];
@@ -592,7 +611,7 @@
             <input type="checkbox" checked=${sel.has(c.id)} aria-label=${'Select ' + (c.name || c.id)}
               onChange=${() => toggleSel(c.id)} />
             <div class="pv2-row-sub" aria-label="Priority">
-              <span title="Failover order">#${g.conns.indexOf(c) + 1}</span></div>
+              <span title=${c.priority != null ? 'Priority #' + c.priority : 'List position (no priority set)'}>#${g.conns.indexOf(c) + 1}</span></div>
             <div class="pv2-row-main">
               <div class="pv2-row-name">${c.name || c.id}
                 <button class="pv2-idchip" title="Copy connection ID"
@@ -817,8 +836,8 @@
                 <${Segmented} label="Account state" value=${dmode} onChange=${setDmode}
                   options=${[{ value:'all', label:'All' }, { value:'ok', label:'Active' },
                     { value:'err', label:'Error' }, { value:'off', label:'Disabled' },
-                    { value:'banned', label:'Banned', disabled:true },
-                    { value:'credits', label:'Credits exhausted', disabled:true }]} />
+                    { value:'auth', label:'Auth rejected' },
+                    { value:'credits', label:'Credits exhausted' }]} />
                 <select class="ui-select" aria-label="Sort connections" value=${sort}
                   onChange=${(e) => setSort(e.currentTarget.value)} style="width:auto">
                   <option value="priority">Priority</option><option value="name">Name</option>
@@ -826,7 +845,6 @@
                 <${Segmented} label="Account layout" value=${aview} onChange=${setAview}
                   options=${[{ value:'cards', label:'Cards' }, { value:'list', label:'List' }]} />
               <//>
-              <span class="ui-small ui-muted">Banned / credits-exhausted filters need backend fields that do not exist yet — flagged for eris, not faked.</span>
               ${sel.size > 0 && html`<div class="pv2-bulk" role="toolbar" aria-label="Bulk actions">
                 <span class="ui-small">${sel.size} selected</span>
                 <${Button} variant="ghost" sm onClick=${() => bulk('btest', async (c) => {
@@ -843,12 +861,20 @@
                   bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete<//>
                 <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
               </div>`}
-              <span class="ui-small ui-muted">Smart selection picks an account per request (cache affinity, quota headroom, load); cooling or out-of-quota accounts are skipped. List order is not a priority order. Add many accounts at once from Add account → Bulk Add.</span>
+              <span class="ui-small ui-muted">Smart selection picks an account per request (cache affinity, quota headroom, load); cooling or out-of-quota accounts are skipped. Priority (Reorder) is a bounded preference between near-equal accounts, not strict failover. Add many accounts at once from Add account → Bulk Add.</span>
               ${panel === 'proxies' && html`<${Distribute} g=${g} reload=${reload} />`}
               ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
-                Reorder is not persisted yet: the backend stores connections in file order and exposes
-                no priority/reorder endpoint, so up/down controls would fake it. Flagged for eris;
-                list order does not change which account serves first — rotation does.</div>`}
+                <div>Priority order for this provider — #1 is preferred when accounts are otherwise
+                near-equal. Cooling, out-of-quota and auth-rejected accounts are still skipped, and a
+                warm cache can still win. Saved immediately.</div>
+                ${g.conns.map((c, i) => html`<div key=${c.id} style="display:flex;gap:8px;align-items:center;margin-top:6px">
+                  <span class="ui-mono">#${i + 1}</span><span class="pv2-grow">${c.name || c.id}</span>
+                  <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' up'}
+                    disabled=${i === 0 || b === 'reorder'} onClick=${() => moveConn(c, -1)}><${Icon} name="arrow_upward" /></button>
+                  <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' down'}
+                    disabled=${i === g.conns.length - 1 || b === 'reorder'} onClick=${() => moveConn(c, 1)}><${Icon} name="arrow_downward" /></button>
+                </div>`)}
+              </div>`}
             </div>
             ${conns.length ? (aview === 'cards'
               ? html`<div class="pv2-acct-grid">${pageConns.map(acctCard)}</div>`

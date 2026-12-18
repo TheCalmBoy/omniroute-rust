@@ -132,6 +132,16 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
         }
     }
     combo.runtime_config().validate()?;
+    if combo
+        .default_model
+        .as_deref()
+        .is_some_and(|m| !m.trim().is_empty())
+    {
+        return Err(
+            "default_model was removed: it never affected routing — order the steps instead"
+                .to_string(),
+        );
+    }
     if combo.targets.is_empty() && combo.providers.is_empty() && combo.models.is_empty() {
         return Err("a combo needs at least one provider or model".to_string());
     }
@@ -350,7 +360,7 @@ impl ComboRuntimeConfig {
 pub fn unknown_combo_fields(value: &serde_json::Value) -> Vec<String> {
     const COMBO_KEYS: &[&str] = &[
         "id", "name", "description", "strategy", "providers", "models",
-        "targets", "enabled", "default_model", "tags", "created_at_ms",
+        "targets", "enabled", "tags", "created_at_ms",
         "max_retries", "maxRetries", "retries",
         "retry_delay_ms", "retryDelayMs",
         "failover_on_429", "failoverOn429",
@@ -408,7 +418,13 @@ pub struct ManagedCombo {
     pub targets: Vec<ComboTarget>,
     #[serde(default = "yes")]
     pub enabled: bool,
-    #[serde(default)]
+    /// Removed: this was stored and echoed but never read by routing or
+    /// response shaping, so it promised behaviour that did not exist
+    /// (flagged in Eli's PR #41). The field stays deserializable only so a
+    /// legacy `combos.json` still loads; it is never serialized again and
+    /// [`validate_combo`] rejects a non-empty value on write instead of
+    /// silently storing another inert promise.
+    #[serde(default, skip_serializing)]
     pub default_model: Option<String>,
     /// context-handoff / thinking badges shown on the row
     #[serde(default)]
@@ -480,6 +496,9 @@ impl ManagedCombo {
         if self.description.as_deref() == Some("") {
             self.description = None;
         }
+        // Legacy rows may still carry the removed inert field; any rewrite
+        // drops it for good (it is also `skip_serializing`).
+        self.default_model = None;
         for target in &mut self.targets {
             target.target = target.target.trim().to_string();
             if let Some(label) = target.label.as_mut() {
@@ -818,6 +837,27 @@ mod validation_tests {
         let mut none = combo("coding", vec![step("alpha/m")]);
         none.strategy = None;
         assert!(validate_combo(&none).is_ok());
+    }
+
+    #[test]
+    fn the_removed_default_model_is_rejected_and_never_reserialized() {
+        let mut legacy = combo("coding", vec![step("alpha/m")]);
+        legacy.default_model = Some("alpha/m".into());
+        let err = validate_combo(&legacy).expect_err("inert field must be rejected");
+        assert!(err.contains("default_model was removed"), "{err}");
+        // A legacy stored row still loads, but the value never goes back
+        // out on the wire or into combos.json.
+        let parsed: ManagedCombo = serde_json::from_value(serde_json::json!({
+            "name": "coding", "default_model": "alpha/m",
+            "targets": [{"target": "alpha/m", "enabled": true}]
+        }))
+        .unwrap();
+        let out = serde_json::to_value(&parsed).unwrap();
+        assert!(out.get("default_model").is_none(), "{out}");
+        // Absent / null / blank stays acceptable for older clients.
+        let mut blank = combo("coding", vec![step("alpha/m")]);
+        blank.default_model = Some("  ".into());
+        assert!(validate_combo(&blank).is_ok());
     }
 
     #[test]

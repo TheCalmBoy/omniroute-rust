@@ -15,6 +15,8 @@
 //!     hard, a 200-token one-shot is not worth distorting quota spread for;
 //!   * quota headroom from the smart-429 learner + user limits (0..=1);
 //!   * in-flight load, recent latency and error rate (EWMA per account);
+//!   * operator priority (small bounded term, only for accounts the
+//!     operator explicitly reordered — see [`priority_bonus`]);
 //!   * relative provider cost (small tiebreak term);
 //!   * rendezvous (highest-random-weight) assignment for *new*
 //!     conversations, weighted by headroom, so fresh conversations spread
@@ -345,6 +347,23 @@ pub struct AccountSignals {
     pub cost: u64,
     /// Declared pool position, final tiebreak.
     pub index: usize,
+    /// Operator-set priority within the provider (1 = preferred), present
+    /// only after an explicit reorder. `None` earns no bonus, so a pool
+    /// nobody reordered selects exactly as it did before priorities.
+    pub priority: Option<u32>,
+}
+
+/// Score bonus for an operator-set priority: 0.30 for #1, halving-ish
+/// down the list (0.15, 0.10, …). Bounded well under one in-flight request
+/// (0.35) and ~5 points of headroom between neighbours, so priority breaks
+/// near-ties toward the operator's preferred account without overriding
+/// quota, load, or cache affinity — it is a preference, not strict
+/// failover. Hard filters run before scoring and always win.
+pub fn priority_bonus(priority: Option<u32>) -> f64 {
+    match priority {
+        Some(p) if p >= 1 => 0.30 / p as f64,
+        _ => 0.0,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -748,6 +767,7 @@ impl SelectionStore {
                 }
             }
             score -= account.cost as f64 * 0.05;
+            score += priority_bonus(account.priority);
             match warmth(account) {
                 // Quota-critical pinned account loses its own bonus, but a
                 // same-org sibling still holds the shared cache warm and
@@ -848,6 +868,7 @@ mod tests {
                 last_used_ms: 0,
                 cost: 1,
                 index: i,
+                priority: None,
             })
             .collect()
     }
@@ -1019,6 +1040,34 @@ mod tests {
     }
 
     #[test]
+    fn explicit_priority_breaks_near_ties_but_never_overrides_quota() {
+        let store = SelectionStore::default();
+        let config = SelectionConfig::default();
+        // Equal accounts, tiny request (no affinity/rendezvous): the
+        // operator's #1 wins even from the back of the pool order.
+        let mut pool = accounts(2, 0.9);
+        pool[0].priority = Some(2);
+        pool[1].priority = Some(1);
+        let (index, _) = store.select(&config, "p", "m", &key("c"), 200, &pool, 0, 1_000);
+        assert_eq!(index, 1, "priority #1 must win a near-tie");
+        // No explicit priority anywhere: pool order still decides.
+        let pool = accounts(2, 0.9);
+        let (index, _) = store.select(&config, "p", "m", &key("c"), 200, &pool, 0, 1_000);
+        assert_eq!(index, 0);
+        // A #1 account nearly out of quota loses to a healthy #2:
+        // priority is a preference, not strict failover.
+        let mut pool = accounts(2, 0.9);
+        pool[0].priority = Some(1);
+        pool[0].headroom = 0.05;
+        pool[1].priority = Some(2);
+        let (index, _) = store.select(&config, "p", "m", &key("c"), 200, &pool, 0, 1_000);
+        assert_eq!(index, 1, "quota headroom must beat priority");
+        assert!(priority_bonus(Some(1)) > priority_bonus(Some(2)));
+        assert_eq!(priority_bonus(None), 0.0);
+        assert_eq!(priority_bonus(Some(0)), 0.0);
+    }
+
+    #[test]
     fn legacy_modes_still_work() {
         let store = SelectionStore::default();
         let pool = accounts(3, 0.5);
@@ -1085,6 +1134,7 @@ mod tests {
                             last_used_ms: 0,
                             cost: 1,
                             index: i,
+                            priority: None,
                         })
                         .collect();
                     if pool.is_empty() {

@@ -111,6 +111,15 @@ pub struct ProviderConnection {
     pub hidden_models: Vec<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Operator-set priority within the provider (1 = preferred), stamped
+    /// only by `POST /v1/provider-connections/reorder`. `None` = never
+    /// reordered: file order applies and selection gives no priority bonus,
+    /// so an untouched pool behaves exactly as before this field existed.
+    /// Priority is a preference, not strict failover — hard filters
+    /// (cooling/quota/dead auth) and cache affinity still win; see
+    /// `router::selection::priority_bonus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u32>,
     #[serde(default)]
     pub created_at_ms: u128,
 }
@@ -246,6 +255,31 @@ pub fn mask_header_value(value: &str) -> String {
             chars[chars.len() - 4..].iter().collect::<String>()
         )
     }
+}
+
+/// The mask marker every read surface substitutes for a secret value.
+pub const MASK_MARKER: &str = "••••";
+
+/// Refuse a header value that still carries the mask marker.
+///
+/// Reads mask values (`acme••••oken`, or plain `••••` when short), so a
+/// client that round-trips a GET into the replace-all PUT would otherwise
+/// overwrite the real secret with its own mask — destroying the credential
+/// while reporting success. The dashboard already refuses this client-side
+/// (Eli PRs #29/#31); this is the server-side guard behind it. A genuine
+/// value containing four consecutive bullets is rejected too: it is
+/// indistinguishable from a mask, and re-entering it differently is cheap
+/// next to silently losing the secret.
+pub fn reject_masked_header_values(headers: &[ConnectionHeader]) -> Result<(), String> {
+    for h in headers {
+        if h.value.contains(MASK_MARKER) {
+            return Err(format!(
+                "header '{}' value looks masked (contains {MASK_MARKER}); re-enter the real value instead of the masked one",
+                h.name.trim()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Header view for a JSON response: names verbatim, values masked.
@@ -808,8 +842,10 @@ impl ProviderConnectionStore {
     }
 
     /// Replace a connection's extras. Headers are sanitized here, so an
-    /// injection payload never reaches disk.
+    /// injection payload never reaches disk, and a masked value is refused
+    /// here too so no caller can overwrite a secret with its own mask.
     pub fn set_extras(&self, id: &str, extras: ConnectionExtras) -> Result<(), String> {
+        reject_masked_header_values(&extras.headers)?;
         let mut snapshot = self
             .extras
             .read()
@@ -900,6 +936,82 @@ impl ProviderConnectionStore {
             *connections = snapshot;
         }
         Ok(outcomes)
+    }
+
+    /// Explicit priorities for one provider's connections, by id. Only
+    /// connections the operator has reordered appear; selection treats a
+    /// missing entry as "no preference expressed".
+    pub fn priorities_for(&self, provider: &str) -> std::collections::HashMap<String, u32> {
+        self.connections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|c| c.provider == provider)
+            .filter_map(|c| c.priority.map(|p| (c.id.clone(), p)))
+            .collect()
+    }
+
+    /// Reorder one provider's connections into `ids` order and stamp
+    /// priorities 1..=n. `ids` must be an exact permutation of the
+    /// provider's current connection ids — a partial or stale list is
+    /// refused whole rather than silently dropping or inventing accounts.
+    /// Other providers keep their positions in the file. The in-memory
+    /// list is only replaced after the persist succeeds.
+    pub fn reorder(&self, provider: &str, ids: &[String]) -> Result<(), String> {
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let current: Vec<String> = connections
+            .iter()
+            .filter(|c| c.provider == provider)
+            .map(|c| c.id.clone())
+            .collect();
+        if current.is_empty() {
+            return Err(format!("no connections for provider '{provider}'"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                return Err(format!("duplicate connection id '{id}' in reorder"));
+            }
+            if !current.iter().any(|c| c == id) {
+                return Err(format!(
+                    "connection '{id}' does not belong to provider '{provider}'"
+                ));
+            }
+        }
+        if ids.len() != current.len() {
+            return Err(format!(
+                "reorder for provider '{provider}' must list all {} connections, got {}",
+                current.len(),
+                ids.len()
+            ));
+        }
+        let rank: std::collections::HashMap<&str, u32> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i as u32 + 1))
+            .collect();
+        let mut snapshot = connections.clone();
+        for conn in snapshot.iter_mut().filter(|c| c.provider == provider) {
+            conn.priority = rank.get(conn.id.as_str()).copied();
+        }
+        // Provider slots keep their places in the file; the provider's own
+        // rows fill them in the requested order.
+        let mut ordered: std::collections::VecDeque<ProviderConnection> = ids
+            .iter()
+            .map(|id| {
+                snapshot
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .expect("permutation validated above")
+                    .clone()
+            })
+            .collect();
+        for slot in snapshot.iter_mut().filter(|c| c.provider == provider) {
+            *slot = ordered.pop_front().expect("permutation validated above");
+        }
+        self.persist(&snapshot)?;
+        *connections = snapshot;
+        Ok(())
     }
 
     pub fn upsert(&self, conn: ProviderConnection) -> Result<(), String> {
@@ -1193,8 +1305,9 @@ pub async fn provider_connection_extras_get(
 ///
 /// Body: `{"headers":[{"name","value"}],"timeoutMs":N}` or a bare header array.
 /// Returns 400 with the offending entry's reason when a name or value fails the
-/// injection guard, so the operator learns what to fix instead of having it
-/// silently dropped.
+/// injection guard, and likewise when a value still carries the `••••` mask
+/// from a read — a replace-all PUT must never overwrite a secret with its
+/// own mask.
 pub async fn provider_connection_extras_put(
     State(state): State<Arc<crate::server::AppState>>,
     headers: axum::http::HeaderMap,
@@ -1212,6 +1325,9 @@ pub async fn provider_connection_extras_put(
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
     if let Err(e) = sanitize_headers(&extras.headers) {
+        return crate::errors::ApiError::new(400, e).into();
+    }
+    if let Err(e) = reject_masked_header_values(&extras.headers) {
         return crate::errors::ApiError::new(400, e).into();
     }
     if let Err(e) = state.provider_connections.set_extras(&id, extras) {
@@ -1371,6 +1487,65 @@ mod header_guard_tests {
     }
 
     #[test]
+    fn reorder_stamps_priorities_and_refuses_partial_or_stale_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        let conn = |id: &str, provider: &str| -> ProviderConnection {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "provider": provider, "name": id, "enabled": true
+            }))
+            .unwrap()
+        };
+        store.upsert(conn("conn-a", "prov")).unwrap();
+        store.upsert(conn("conn-x", "other")).unwrap();
+        store.upsert(conn("conn-b", "prov")).unwrap();
+        store.upsert(conn("conn-c", "prov")).unwrap();
+        // Never reordered: no priorities expressed.
+        assert!(store.priorities_for("prov").is_empty());
+
+        store
+            .reorder("prov", &["conn-c".into(), "conn-a".into(), "conn-b".into()])
+            .unwrap();
+        let listed: Vec<(String, Option<u32>)> = store
+            .list(false)
+            .into_iter()
+            .map(|c| (c.id, c.priority))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("conn-c".to_string(), Some(1)),
+                ("conn-x".to_string(), None),
+                ("conn-a".to_string(), Some(2)),
+                ("conn-b".to_string(), Some(3)),
+            ],
+            "provider slots keep their file positions, rows fill in priority order"
+        );
+        assert_eq!(store.priorities_for("prov").len(), 3);
+        // Persisted: a fresh store over the same dir sees the same order.
+        let reopened = ProviderConnectionStore::new(dir.path());
+        assert_eq!(reopened.list(false)[0].id, "conn-c");
+        assert_eq!(reopened.list(false)[0].priority, Some(1));
+
+        // Partial, duplicate, foreign and unknown-provider lists refuse whole.
+        assert!(store.reorder("prov", &["conn-a".into()]).is_err());
+        assert!(store
+            .reorder(
+                "prov",
+                &["conn-a".into(), "conn-a".into(), "conn-b".into()]
+            )
+            .is_err());
+        assert!(store
+            .reorder(
+                "prov",
+                &["conn-a".into(), "conn-b".into(), "conn-x".into()]
+            )
+            .is_err());
+        assert!(store.reorder("nope", &[]).is_err());
+        assert_eq!(store.list(false)[0].id, "conn-c", "refusals change nothing");
+    }
+
+    #[test]
     fn the_extras_sidecar_persists_masks_and_drops_on_remove() {
         let dir = tempfile::tempdir().unwrap();
         let store = ProviderConnectionStore::new(dir.path());
@@ -1393,6 +1568,7 @@ mod header_guard_tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         }).unwrap();
@@ -1429,6 +1605,43 @@ mod header_guard_tests {
         let raw =
             std::fs::read_to_string(dir.path().join("provider-connection-extras.json")).unwrap();
         assert!(!raw.contains("acme-secret-token"));
+    }
+
+    #[test]
+    fn masked_header_values_are_refused_before_they_can_overwrite_a_secret() {
+        // Both mask shapes a read can produce: short and first/last-4.
+        for masked in ["••••", "acme••••oken"] {
+            let headers = vec![ConnectionHeader {
+                name: "X-Tenant".into(),
+                value: masked.into(),
+            }];
+            let err = reject_masked_header_values(&headers)
+                .expect_err("a masked value must be refused");
+            assert!(err.contains("X-Tenant") && err.contains("masked"), "{err}");
+        }
+        // Real values, blanks, and a stray bullet or three pass.
+        for ok in ["acme-secret-token", "", "a•b••c•••d"] {
+            let headers = vec![ConnectionHeader {
+                name: "X-Tenant".into(),
+                value: ok.into(),
+            }];
+            assert!(reject_masked_header_values(&headers).is_ok(), "{ok:?}");
+        }
+        // The store refuses too, and the previously stored secret survives.
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        let real = ConnectionExtras {
+            headers: vec![ConnectionHeader {
+                name: "X-Tenant".into(),
+                value: "acme-secret-token".into(),
+            }],
+            timeout_ms: None,
+        };
+        store.set_extras("conn-1", real.clone()).unwrap();
+        let mut masked = real.clone();
+        masked.headers[0].value = "acme••••oken".into();
+        assert!(store.set_extras("conn-1", masked).is_err());
+        assert_eq!(store.extras("conn-1"), real, "the real secret must survive");
     }
 
     #[test]
@@ -1748,6 +1961,7 @@ mod base_url_validation_tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
@@ -1790,6 +2004,7 @@ mod secret_file_permission_tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         })
@@ -1833,6 +2048,7 @@ mod connection_serialization_tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         }

@@ -596,7 +596,11 @@ impl AppState {
                 enabled: Some(true),
                 requires_plain_string_content: false,
             };
-            credential_overlays.insert(c.provider.clone(), cred);
+            // First account wins: managed_connections is in priority/file
+            // order, and refresh_account_pool likewise overlays accounts[0].
+            // Last-wins here made the boot overlay a different account
+            // than the first live refresh would pick.
+            credential_overlays.entry(c.provider.clone()).or_insert(cred);
         }
         let upstream = UpstreamClient::new(&config);
         let mut proxy_pool = ProxyPool::new(config.connect_timeout_ms, config.request_timeout_ms);

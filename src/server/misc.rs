@@ -191,6 +191,7 @@ pub async fn combos_test(
                     synced_at_ms: 0,
                     hidden_models: Vec::new(),
                     enabled: true,
+                    priority: None,
                     created_at_ms: 0,
                     requires_plain_string_content: false,
                 });

@@ -985,6 +985,7 @@ mod tests {
                 synced_at_ms: 0,
                 hidden_models: Vec::new(),
                 enabled: true,
+                priority: None,
                 created_at_ms: 0,
             }).unwrap();
         }
@@ -1021,6 +1022,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
         }).unwrap();
         assert!(credential_targets(&state).is_empty(), "no probe → no target");
