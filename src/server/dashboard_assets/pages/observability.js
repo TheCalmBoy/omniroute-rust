@@ -182,6 +182,11 @@ html[data-theme="light"] .ua-section .s-err { color:var(--ui-err); }
 .ua-two { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: var(--sp-3); align-items: start; }
 .ua-share-list { display: flex; flex-direction: column; gap: var(--sp-3); }
 .ua-heat-wrap { overflow-x: auto; padding-bottom: var(--sp-1); }
+.ua-heat-months { display: grid; grid-auto-flow: column; grid-auto-columns: 12px; gap: 3px; width: max-content; margin-left: 34px; font-size: 10px; color: var(--color-text-muted); }
+.ua-heat-row { display: flex; gap: 6px; }
+.ua-heat-days { display: grid; grid-template-rows: repeat(7, 12px); gap: 3px; width: 28px; font-size: 10px; color: var(--color-text-muted); text-align: right; }
+.ua-heat-legend { display: flex; gap: 4px; align-items: center; font-size: 11px; color: var(--color-text-muted); margin-top: 6px; }
+.ua-heat-legend i { width: 12px; height: 12px; border-radius: 3px; border: 1px solid var(--table-cell-border); display: inline-block; }
 .ua-heat { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 12px); gap: 3px; width: max-content; }
 .ua-heat button { width: 12px; height: 12px; padding: 0; border: 1px solid var(--table-cell-border); border-radius: 3px; background: var(--color-bg-alt); cursor: pointer; }
 .ua-heat button:focus-visible { outline: var(--ui-focus-ring); outline-offset: 1px; }
@@ -1445,13 +1450,35 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const wMax = Math.max(1, ...weekly.map((w) => w.totalTokens));
     const wTotalTokens = weekly.reduce((a, w) => a + w.totalTokens, 0);
     const wTotalCount = weekly.reduce((a, w) => a + w.count, 0);
+    const reqByDate = {};
+    for (const d of (U.data && U.data.dailyTrend || [])) reqByDate[d.date] = N(d.requests);
+    const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    const cols = Math.ceil(cells.length / 7);
+    const monthLabels = Array.from({ length: cols }, (_, col) => {
+      const e = cells.slice(col * 7, col * 7 + 7).find(Boolean);
+      if (!e) return '';
+      const d = new Date(e.date + 'T00:00:00Z');
+      const prev = col ? cells.slice((col - 1) * 7, col * 7).find(Boolean) : null;
+      const pm = prev ? new Date(prev.date + 'T00:00:00Z').getUTCMonth() : -1;
+      return d.getUTCMonth() !== pm ? MONTHS[d.getUTCMonth()] : '';
+    });
+    const totalTok = recent.reduce((a, e) => a + e.tokens, 0);
+    const activeDays = recent.filter((e) => e.tokens > 0).length;
     const body = `<div class="ua-pad">
       <div class="ua-heat-wrap" tabindex="0" role="region" aria-label="Activity heatmap, tokens per day, scrollable">
-        <div class="ua-heat">${cells.map((e) => e
-          ? `<button type="button" class="${heatLevel(e.tokens, max)}" title="${esc(e.date)} · ${fmtTitle(e.tokens)} tokens" aria-label="${esc(e.date)}, ${fmtTitle(e.tokens)} tokens"></button>`
-          : '<span></span>').join('')}</div>
+        <div class="ua-heat-months" aria-hidden="true">${monthLabels.map((m) => `<span>${esc(m)}</span>`).join('')}</div>
+        <div class="ua-heat-row">
+          <div class="ua-heat-days" aria-hidden="true"><span></span><span>Mon</span><span></span><span>Wed</span><span></span><span>Fri</span><span></span></div>
+          <div class="ua-heat">${cells.map((e) => e
+            ? `<button type="button" class="${heatLevel(e.tokens, max)}" title="${esc(e.date)} · ${fmtTitle(e.tokens)} tokens${reqByDate[e.date] != null ? ' · ' + fmtTitle(reqByDate[e.date]) + ' requests' : ''}" aria-label="${esc(e.date)}, ${fmtTitle(e.tokens)} tokens${reqByDate[e.date] != null ? ', ' + fmtTitle(reqByDate[e.date]) + ' requests' : ''}"></button>`
+            : '<span></span>').join('')}</div>
+        </div>
+        <div class="ua-heat-legend" aria-label="Legend: darker means more tokens, scale relative to busiest day ${fmtTitle(max)} tokens">
+          <span>Less</span><i></i><i class="l1" style="background:color-mix(in srgb, var(--color-primary) 25%, var(--color-bg-alt))"></i><i style="background:color-mix(in srgb, var(--color-primary) 45%, var(--color-bg-alt))"></i><i style="background:color-mix(in srgb, var(--color-primary) 70%, var(--color-bg-alt))"></i><i style="background:var(--color-primary)"></i><span>More</span>
+          <span>· scale relative to busiest day (${fmtN(max)} tokens)</span>
+        </div>
       </div>
-      <div class="ui-small ui-muted" style="margin-top:8px">Most active day: <b>${esc(busiest.date)}</b> · ${fmtN(busiest.tokens)} tokens</div>
+      <div class="ui-small ui-muted" style="margin-top:8px">${recent.length} days · ${activeDays} active · ${fmtN(totalTok)} tokens total · ${fmtN(Math.round(totalTok / Math.max(1, activeDays)))} avg/active day · Most active: <b>${esc(busiest.date)}</b> · ${fmtN(busiest.tokens)} tokens</div>
       ${hasWeekly ? `<div class="ua-week" style="margin-top:12px" role="group" aria-label="Weekly pattern by weekday, analytics window">${weekly.map((w) => `
         <div title="${esc(w.day)} · ${fmtTitle(w.totalTokens)} tokens · ${fmtTitle(w.count)} requests · ${fmtTitle(w.avgTokens)} avg tokens/request">
           <div class="sq ${heatLevel(w.totalTokens, wMax)}"></div>

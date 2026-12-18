@@ -544,12 +544,7 @@
                   bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete<//>
                 <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
               </div>`}
-              <div class="pv2-bulk">
-                <${Button} variant="ghost" sm icon="library_add"
-                  onClick=${() => setPanel(panel === 'batch' ? '' : 'batch')}>Batch add<//>
-                <span class="ui-small ui-muted">Requests rotate across accounts; cooling or out-of-quota accounts are skipped. List order is not a priority order.</span>
-              </div>
-              ${panel === 'batch' && html`<${BatchAdd} g=${g} reload=${reload} />`}
+              <span class="ui-small ui-muted">Requests rotate across accounts; cooling or out-of-quota accounts are skipped. List order is not a priority order. Add many accounts at once from Add connection → Bulk Add.</span>
               ${panel === 'proxies' && html`<${Distribute} g=${g} reload=${reload} />`}
               ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
                 Reorder is not persisted yet: the backend stores connections in file order and exposes
@@ -573,7 +568,7 @@
         </div>`;
       }
 
-      function BatchAdd({ g, reload }) {
+      function BatchAdd({ provider, reload }) {
         const [keys, setKeys] = useState(''); const [prefix, setPrefix] = useState('acct');
         const [out, setOut] = useState(null); const [busy2, setBusy2] = useState(false);
         const go = async () => {
@@ -584,7 +579,7 @@
             const res = await api('/v1/provider-connections/import', { method:'POST',
               headers:{ 'content-type':'application/json' },
               body: JSON.stringify({ connections: list.map((k, i) =>
-                ({ provider:g.id, name:(prefix.trim() || 'acct') + ' ' + (i + 1), api_key:k })) }) });
+                ({ provider, name:(prefix.trim() || 'acct') + ' ' + (i + 1), api_key:k })) }) });
             const errs = arr(res && res.errors);
             setOut({ text: num(res && res.imported) + ' added' + (errs.length ? ' · ' + errs.length + ' rejected' : ''), errs });
             if (num(res && res.imported)) reload();
@@ -661,6 +656,7 @@
           key:'', base: c ? cBase(c) : '', apitype: c ? (c.apiType || c.api_type || '') : '',
           models: c ? cModels(c).join(', ') : '', proxy:'', proxyClear:false });
         const set = (k, v) => setF((s) => ({ ...s, [k]:v }));
+        const [tab, setTab] = useState('single');
         const save = () => act('save', async () => {
           const models = f.models.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
           if (isEdit) {
@@ -695,9 +691,20 @@
         return html`<${Drawer} open title=${isEdit ? 'Edit connection' : 'Add connection'}
           onClose=${() => setDrawer(null)}
           footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Cancel<//>
-            <${Button} variant="primary" disabled=${busy === 'save'} onClick=${save}>
-              ${isEdit ? 'Save changes' : 'Add connection'}<//>`}>
+            ${tab === 'single' && html`<${Button} variant="primary" disabled=${busy === 'save'} onClick=${save}>
+              ${isEdit ? 'Save changes' : 'Add connection'}<//>`}`}>
           <div class="pv2-stack">
+            ${!isEdit && html`<${Segmented} label="Add mode" value=${tab} onChange=${setTab}
+              options=${[{ value:'single', label:'Single' }, { value:'bulk', label:'Bulk Add' }]} />`}
+            ${!isEdit && tab === 'bulk' ? html`<div class="pv2-stack">
+              <${Field} id="pv2-bulk-prov" label="Provider" help="Every key below becomes an account on this provider.">
+                <select class="ui-select" id="pv2-bulk-prov" value=${f.provider}
+                  onChange=${(e) => set('provider', e.currentTarget.value)}>
+                  ${data.catalog.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))
+                    .map((p) => html`<option value=${p.id}>${p.name}${p.deprecated ? ' (deprecated)' : ''}</option>`)}
+                </select><//>
+              <${BatchAdd} provider=${f.provider} reload=${() => { load(); }} />
+            </div>` : html`<div class="pv2-stack">
             <fieldset class="pv2-adv"><legend>Identity</legend><div class="pv2-stack">
               <${Field} id="pv2-kind" label="Endpoint type">
                 <select class="ui-select" id="pv2-kind" disabled=${isEdit} value=${f.kind}
@@ -763,6 +770,7 @@
                 <dt>Models</dt><dd>${cModels(c).length} manual · ${arr(c.syncedModels || c.synced_models).length} synced ·
                   ${arr(c.hiddenModels || c.hidden_models).length} hidden</dd>
               </dl></div>`}
+            </div>`}
           </div>
         <//>`;
       }

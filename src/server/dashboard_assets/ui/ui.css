@@ -861,3 +861,29 @@ label > input[type="checkbox"], label > input[type="radio"] { align-self: center
 @media (max-width: 760px) { .ui-tabs [role="tab"] { padding: 8px; font-size: var(--fs-2); } }
 
 .ui-switch + .ui-help { display: block; margin-top: 2px; }
+
+/* checkbox precision: box centred on first text line; glyph centred in box.
+   SVG background-position:center replaces rotated-border pseudo (off-centre). */
+label:has(> input[type="checkbox"]), label:has(> input[type="radio"]),
+.ui-check, .pv2-check {
+  display: inline-flex; align-items: flex-start; gap: var(--sp-2);
+  line-height: 1.35;
+}
+label:has(> input[type="checkbox"]) > input[type="checkbox"],
+label:has(> input[type="radio"]) > input[type="radio"],
+.ui-check > input[type="checkbox"], .ui-check > input[type="radio"],
+.pv2-check > input[type="checkbox"] {
+  width: 20px; height: 20px; min-width: 20px; padding: 0; margin: 0;
+  font-size: inherit; transform: translateY(calc((1.35em - 20px) / 2 - 1px));
+  flex: 0 0 20px; align-self: flex-start; box-sizing: border-box;
+}
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%231a120b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 6.5 4.8 9 10 3'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: center; background-size: 12px 12px;
+}
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):checked::after { content: none; }
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate {
+  background-image: linear-gradient(currentColor, currentColor);
+  background-repeat: no-repeat; background-position: center; background-size: 10px 2px; color: var(--color-primary-ink);
+}
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate::after { content: none; }

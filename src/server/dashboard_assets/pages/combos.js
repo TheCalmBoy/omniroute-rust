@@ -954,28 +954,6 @@
             : `This combo is currently ${st.enabled ? 'enabled' : 'disabled'} — toggle it from the combos list. Saving here preserves that state.`}</div>
         <//>
 
-        <${Card} title="Quick presets" sub="One click sets strategy (and weights where relevant); targets stay as they are">
-          <div class="cb-presets">
-            <${Button} variant="ghost" onClick=${() => patch({ strategy: 'priority' })}>Reliable chain — priority + fallbacks<//>
-            <${Button} variant="ghost" onClick=${() => patch({ strategy: 'round-robin' })}>Spread load — round robin<//>
-            <${Button} variant="ghost" onClick=${() => patch({ strategy: 'least-used' })}>Avoid busy providers — least busy<//>
-            <${Button} variant="ghost" onClick=${() => patch({ strategy: 'cost-optimized' })}>Cheapest first<//>
-            <${Button} variant="ghost" disabled=${st.targets.length < 2}
-              onClick=${() => patch({ strategy: 'weighted',
-                targets: st.targets.map((t, i) => ({ ...t, weight: i === 0 ? 90 : Math.round(10 / (st.targets.length - 1)) })) })}>
-              Canary 90/10 — weighted<//>
-            <${Button} variant="ghost" disabled=${!st.targets.length}
-              onClick=${() => { const total = st.targets.reduce((a, t) => a + (Number(t.weight) || 0), 0) || st.targets.length;
-                patch({ targets: st.targets.map((t) => ({ ...t,
-                  weight: Math.round(((Number(t.weight) || 1) / total) * 1000) / 10 })) }); }}>
-              Normalize weights to 100<//>
-            <${Button} variant="ghost" onClick=${() => patch({ strategy: 'weighted',
-              targets: st.targets.map((t) => ({ ...t, weight: st.targets.length ? Math.round(1000 / st.targets.length) / 10 : 0 })) })}>Equal split — weighted<//>
-            <${Button} variant="ghost" onClick=${() => patch({ strategy: 'round-robin', tags: [...new Set([...st.tags, 'many-accounts'])] })}>Many accounts, one model<//>
-            <${Button} variant="ghost" onClick=${() => patch({ strategy: 'priority',
-              targets: st.targets.map((t, i) => ({ ...t, quota: i === st.targets.length - 1 && st.targets.length > 1 })) })}>Free-tier stack — paid quota-only last<//>
-          </div>
-        <//>
 
         <${Card} title=${`Steps (${st.targets.length})`} sub="Each step is a provider, provider/model, or another combo. Drag to reorder, or use the arrows. Expand a step for its display name, on/off, and active hours.">
           ${st.targets.length ? html`<ol class="cb-steps">
