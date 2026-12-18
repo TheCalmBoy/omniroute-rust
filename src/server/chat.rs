@@ -424,6 +424,13 @@ json_passthrough_handler!(passthrough_images_generations, "images/generations");
 json_passthrough_handler!(passthrough_images_edits, "images/edits");
 json_passthrough_handler!(passthrough_images_upscale, "images/upscale");
 json_passthrough_handler!(passthrough_videos, "videos");
+// The Endpoints catalogue advertises these three; they were unrouted (404)
+// while the generic single-provider passthrough machinery already existed.
+// Dedicated provider semantics (e.g. search query translation) remain a
+// parity candidate — see catchup/TS-PARITY.md.
+json_passthrough_handler!(passthrough_videos_generations, "videos/generations");
+json_passthrough_handler!(passthrough_music_generations, "music/generations");
+json_passthrough_handler!(passthrough_search, "search");
 json_passthrough_handler!(passthrough_batches_create, "batches");
 json_passthrough_handler!(passthrough_speech_to_text_alias, "audio/transcriptions");
 

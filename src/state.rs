@@ -336,6 +336,9 @@ pub struct AppState {
     pub combos: crate::server::combos_admin::ComboStore,
     /// per-provider quota overrides for the quota page
     pub quota_overrides: crate::server::combos_admin::QuotaStore,
+    /// operator model-capability overrides, applied last in
+    /// `capabilities_for_model`
+    pub capability_overrides: crate::server::capability_overrides::CapabilityOverrideStore,
     /// gateway-wide system prompt injected into every chat request
     system_prompt: RwLock<Option<String>>,
     /// runtime credential overlays (managed connections) consulted first
@@ -600,6 +603,10 @@ impl AppState {
             quota_overrides: crate::server::combos_admin::QuotaStore::new(
                 &data_dir_for_stores.clone(),
             ),
+            capability_overrides:
+                crate::server::capability_overrides::CapabilityOverrideStore::new(
+                    &data_dir_for_stores,
+                ),
             system_prompt: RwLock::new(load_custom_system_prompt(&data_dir_for_stores)),
             credentials_overlay: std::sync::RwLock::new(credential_overlays),
             account_pools: std::sync::RwLock::new(account_pools),
@@ -806,6 +813,10 @@ impl AppState {
                     capabilities.apply_metadata(metadata);
                 }
             }
+        }
+        // Operator override wins over inference and discovery alike.
+        if let Some(metadata) = self.capability_overrides.get(provider, model) {
+            capabilities.apply_metadata(&metadata);
         }
         capabilities
     }
