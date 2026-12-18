@@ -368,8 +368,18 @@
       function UpstreamReading({ r }) {
         const [plimit, setPlimit] = useState(25);
         const unit = r.unit || 'units';
-        const alloc = num(r.allocationPerDay), used = num(r.usedToday), left = num(r.remainingToday);
-        const head = r.headroom != null ? Math.max(0, Math.min(1, num(r.headroom)))
+        const alloc = num(r.allocationPerDay);
+        // Anchor + local delta (#64): headline the estimated remaining,
+        // which covers upstream analytics lag; upstream-only fields are
+        // the anchor split underneath. Fall back to upstream-only values
+        // when an older gateway sends no estimate.
+        const anchorUsed = num(r.upstreamUsedToday != null ? r.upstreamUsedToday : r.usedToday);
+        const lag = num(r.lagCoveredNeurons != null ? r.lagCoveredNeurons : r.localDeltaNeurons);
+        const hasEst = r.estimatedRemainingToday != null;
+        const used = hasEst ? num(r.estimatedUsedToday != null ? r.estimatedUsedToday : anchorUsed + lag) : anchorUsed;
+        const left = hasEst ? num(r.estimatedRemainingToday) : num(r.remainingToday);
+        const headRaw = r.estimatedHeadroom != null ? r.estimatedHeadroom : r.headroom;
+        const head = headRaw != null ? Math.max(0, Math.min(1, num(headRaw)))
           : alloc > 0 ? Math.max(0, Math.min(1, left / alloc)) : 0;
         const fmtN = (v) => v == null || !Number.isFinite(Number(v)) ? '—'
           : Number(v).toLocaleString('en-US', { maximumFractionDigits: 1 });
@@ -377,30 +387,39 @@
         const prices = arr(r.modelPrices).slice().sort((a, b2) =>
           (b2.estRequestsRemaining == null ? -1 : num(b2.estRequestsRemaining))
           - (a.estRequestsRemaining == null ? -1 : num(a.estRequestsRemaining)));
+        const localByModel = {};
+        arr(r.perModelLocalDelta).forEach((u) => { localByModel[u.model] = num(u.neurons); });
         const usage = arr(r.perModelUsage).slice().sort((a, b2) => num(b2.neurons) - num(a.neurons));
         return html`<div class="pv2-uq" key=${r.connectionId}>
           <div class="pv2-chips">
             <${Badge}>${r.connectionName || r.connectionId}<//>
             ${r.accountIdMasked && html`<${Badge}>account ${r.accountIdMasked}<//>`}
             <${Badge} tone=${r.stale ? 'warn' : 'ok'}>${r.stale ? 'stale' : 'fresh'} · fetched ${rel(r.fetchedAtMs)}<//>
+            ${hasEst && html`<${Badge} tone=${r.estimatedFresh ? 'ok' : 'warn'}>estimate ${r.estimatedFresh ? 'trusted' : 'not trusted (anchor over 6h old)'}<//>`}
             ${r.resetsAtMs && html`<${Badge}>resets ${abs(r.resetsAtMs)}<//>`}
           </div>
-          ${r.error && html`<div class="ui-error" role="alert">Last refresh failed: ${r.error} — showing the last good reading; selection ignores stale readings.</div>`}
-          <${ShareBar} label=${'Remaining today — ' + fmtN(left) + ' of ' + fmtN(alloc) + ' ' + unit}
+          ${r.error && html`<div class="ui-error" role="alert">Last refresh failed: ${r.error} — showing the last good reading${hasEst && r.estimatedFresh ? '; the estimate below is still trusted while its anchor is same-day and under 6h old' : '; selection ignores stale readings'}.</div>`}
+          <${ShareBar} label=${(hasEst ? 'Estimated remaining today — ' : 'Remaining today — ') + fmtN(left) + ' of ' + fmtN(alloc) + ' ' + unit}
             value=${fmtN(used) + ' used · ' + Math.round(head * 100) + '% left'} pct=${head * 100}
             tone=${head <= 0.1 ? 'err' : head <= 0.3 ? 'warn' : ''} />
-          <span class="ui-small ui-muted">Used ${fmtN(used)} ${unit} today · remaining ${fmtN(left)} ${unit}{' '}
-            of ${fmtN(alloc)} daily allocation. Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</span>
+          <span class="ui-small ui-muted">${hasEst
+            ? html`Estimated remaining <b>${fmtN(left)} ${unit}</b> of ${fmtN(alloc)} daily allocation:
+              upstream anchor ${fmtN(anchorUsed)} used${r.anchorFetchedAtMs ? ' (fetched ' + rel(r.anchorFetchedAtMs) + ')' : ''} + ${fmtN(lag)} burned through this gateway since${r.localDeltaRequests != null ? ' (' + fmtExact(num(r.localDeltaRequests)) + ' requests' + (num(r.localDeltaEstimatedRequests) > 0 ? ', ' + fmtExact(num(r.localDeltaEstimatedRequests)) + ' priced from tokens' : '') + ')' : ''}.
+              Upstream analytics lag real usage, so the estimate is what selection uses.`
+            : html`Used ${fmtN(used)} ${unit} today · remaining ${fmtN(left)} ${unit} of ${fmtN(alloc)} daily allocation.`}
+            ${num(r.localUnpricedRequests) > 0 && html` ${fmtExact(num(r.localUnpricedRequests))} local request(s) could not be priced and are not counted — remaining may be lower.`}
+            Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</span>
           ${r.note && html`<span class="ui-small ui-muted">${r.note}</span>`}
           ${usage.length > 0 && html`<div><h3>Per-model usage today</h3>
             <${TableWrap} label="Per-model upstream usage"><table>
-              <thead><tr><th scope="col">Model</th><th scope="col" class="num">${unit}</th></tr></thead>
+              <thead><tr><th scope="col">Model</th><th scope="col" class="num">Upstream ${unit}</th>
+                <th scope="col" class="num">Local since anchor</th></tr></thead>
               <tbody>${usage.map((u) => html`<tr key=${u.model}><td class="mono">${u.model}</td>
-                <td class="num">${fmtN(u.neurons != null ? u.neurons : u.used)}</td></tr>`)}</tbody>
+                <td class="num">${fmtN(u.neurons != null ? u.neurons : u.used)}</td>
+                <td class="num">${localByModel[u.model] != null ? fmtN(localByModel[u.model]) : '—'}</td></tr>`)}</tbody>
             </table><//></div>`}
           ${prices.length > 0 && html`<div><h3>Model pricing</h3>
-            <span class="ui-small ui-muted">Estimated requests remaining assumes a typical request of{' '}
-              ${fmtExact(num(shape.inputTokens))} input + ${fmtExact(num(shape.outputTokens))} output tokens.
+            <span class="ui-small ui-muted">Estimated requests remaining assumes a typical request of ${fmtExact(num(shape.inputTokens))} input + ${fmtExact(num(shape.outputTokens))} output tokens.
               Models priced in non-token units show —, never 0.</span>
             <${TableWrap} label="Upstream model pricing"><table>
               <thead><tr><th scope="col">Model</th><th scope="col" class="num">${unit} / M in</th>
