@@ -151,6 +151,25 @@
       const idx = new Map(data.catalog.map((p) => [p.id, p]));
       const meta = (id) => idx.get(id) || data.compat.find((n) => n.id === id)
         || { id, name:id, icon:'dns', serviceKinds:[], models:[] };
+      // Actual wire protocol, never "catalogue provider": live /v1/providers
+      // format first, then custom-endpoint prefix, then native-service ids.
+      // Catalogue rows carry no protocol field (flagged for eris), so an
+      // unconfigured catalogue service honestly says not reported yet.
+      const protocolOf = (id, conn) => {
+        const live = data.live.get(id);
+        const fmt = (conn && (conn.apiType || conn.api_type)) || (live && live.format) || meta(id).format || '';
+        const label = { openai:'OpenAI-compatible', 'openai-responses':'OpenAI Responses',
+          claude:'Claude (Anthropic Messages)', anthropic:'Claude (Anthropic Messages)',
+          gemini:'Gemini', responses:'OpenAI Responses' }[String(fmt).toLowerCase()];
+        if (label) return label + (conn && (conn.apiType || conn.api_type) ? ' (account override)' : '');
+        if (String(id).indexOf('anthropic-compatible-cc-') === 0) return 'Claude Code-compatible';
+        if (String(id).indexOf('anthropic-compatible') === 0) return 'Claude (Anthropic Messages)';
+        if (String(id).indexOf('openai-compatible') === 0) return 'OpenAI-compatible';
+        if (id === 'anthropic') return 'Claude (Anthropic Messages)';
+        if (id === 'gemini' || id === 'google' || id === 'antigravity') return 'Gemini';
+        if (id === 'codex') return 'OpenAI Responses';
+        return 'Provider default — catalogue does not report protocol yet';
+      };
       // Shared by List tiles and the Detail header — must live at App scope,
       // not inside List, or Detail throws ReferenceError and renders blank.
       const BAD_ICONS = new Set(['proxy','dahl','server','opencode','openference','vector_polygon','unorouter']);
@@ -278,12 +297,13 @@
                   <${Button} variant="ghost" sm onClick=${() => setPop(false)}>Done<//></div>
               </div>`}
             </span><${Spacer} />
-            <${Button} variant="primary" icon="add" onClick=${() => setDrawer({ kind:'conn' })}>Add provider<//>
+            <${Button} variant="primary" icon="add" onClick=${() => setDrawer({ kind:'provider' })}>Add provider<//>
           <//>
           ${data.loading ? html`<${Skeleton} rows=${4} label="Loading providers" />`
             : data.error ? html`<${ErrorBox} message=${'Could not load providers — ' + data.error} onRetry=${load} />`
             : html`<${List} gs=${vis} av=${avail} />`}
         </div>`}
+        ${drawer && drawer.kind === 'provider' && html`<${ProviderDrawer} drawer=${drawer} />`}
         ${drawer && drawer.kind === 'conn' && html`<${ConnDrawer} drawer=${drawer} />`}
         ${drawer && drawer.kind === 'models' && html`<${ModelsDrawer} conn=${drawer.conn} />`}
         ${drawer && drawer.kind === 'model-edit' && html`<${ModelEditDrawer} drawer=${drawer} />`}
@@ -345,6 +365,7 @@
               ${p.inFlight ? html`<${Badge}>${p.inFlight} in flight<//>` : null}
               ${egress ? html`<${Badge}>${egress} via proxy<//>` : null}
               ${p.deprecated ? html`<${Badge} tone="warn">deprecated<//>` : null}
+              <${Badge}>${protocolOf(g.id)}<//>
               ${arr(p.serviceKinds).slice(0, 3).map((k) => html`<${Badge} key=${k}>${KIND[k] || k}<//>`)}
             </div>
             ${lastErr && html`<div class="pv2-err" title=${lastErr}>${lastErr}</div>`}
@@ -372,8 +393,8 @@
             'Not configured yet. Pick one to add a key or start an OAuth flow.',
             av.slice(0, 24).map((p) => html`<article class="pv2-tile" key=${p.id} tabindex="0" role="button"
               aria-label=${'Add ' + (p.name || p.id)}
-              onClick=${() => setDrawer({ kind:'conn', provider:p.id })}
-              onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setDrawer({ kind:'conn', provider:p.id }); } }}>
+              onClick=${() => setDrawer({ kind:'provider', provider:p.id })}
+              onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setDrawer({ kind:'provider', provider:p.id }); } }}>
               <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIcon} p=${p} /></span>
                 <div class="pv2-grow"><h3 title=${p.id}>${p.name || p.id}</h3>
                 <span class="ui-small ui-muted">${arr(p.serviceKinds).slice(0, 2).map((k) => KIND[k] || k).join(' · ')}</span></div>
@@ -659,11 +680,12 @@
             <${Button} variant="ghost" icon="play_arrow" disabled=${b === 'testall'}
               onClick=${() => bt('provider', g.id)}>Test all<//>
             <${Button} variant="primary" icon="add"
-              onClick=${() => od({ kind:'conn', provider:g.id })}>Add connection<//></div>
+              onClick=${() => od({ kind:'conn', provider:g.id })}>Add account<//></div>
           <${Card} title="Details" actions=${html`<${Button} variant="ghost" sm icon="edit"
-              onClick=${() => od({ kind:'conn', provider:g.id })}>Add / edit<//>`}>
+              onClick=${() => od({ kind:'provider', provider:g.id, edit:true })}>Edit provider<//>`}>
             <dl class="pv2-facts">
               <dt>Provider ID</dt><dd class="ui-mono">${g.id}</dd>
+              <dt>Protocol</dt><dd>${protocolOf(g.id)}</dd>
               <dt>Service kind</dt><dd>${arr(p.serviceKinds).join(' · ') || '—'}</dd>
               <dt>Base URL</dt><dd class="ui-mono">${p.baseUrl || '—'}</dd>
               <dt>Models</dt><dd>${models.length}</dd>
@@ -735,7 +757,7 @@
               <${Button} variant="ghost" sm icon="swap_vert"
                 onClick=${() => setPanel(panel === 'reorder' ? '' : 'reorder')}>Reorder<//>
               <${Button} variant="primary" sm icon="add"
-                onClick=${() => od({ kind:'conn', provider:g.id })}>Add<//></span>`}>
+                onClick=${() => od({ kind:'conn', provider:g.id })}>Add account<//></span>`}>
             <div style="padding:var(--sp-3) var(--sp-4);display:grid;gap:var(--sp-3)">
               <${Toolbar} label="Connection filters" wrap>
                 <label class="pv2-check"><input type="checkbox"
@@ -774,7 +796,7 @@
                   bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete<//>
                 <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
               </div>`}
-              <span class="ui-small ui-muted">Requests rotate across accounts; cooling or out-of-quota accounts are skipped. List order is not a priority order. Add many accounts at once from Add connection → Bulk Add.</span>
+              <span class="ui-small ui-muted">Smart selection picks an account per request (cache affinity, quota headroom, load); cooling or out-of-quota accounts are skipped. List order is not a priority order. Add many accounts at once from Add account → Bulk Add.</span>
               ${panel === 'proxies' && html`<${Distribute} g=${g} reload=${reload} />`}
               ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
                 Reorder is not persisted yet: the backend stores connections in file order and exposes
@@ -959,6 +981,110 @@
         </div>`;
       }
 
+
+      function ProviderDrawer({ drawer: dr }) {
+        const isEdit = !!dr.edit;
+        const existing = dr.provider ? groups.find((g) => g.id === dr.provider) : null;
+        const firstConn = existing && existing.conns[0];
+        const [source, setSource] = useState(isEdit && isCompat(dr.provider) ? 'custom' : 'known');
+        const [provider, setProvider] = useState(dr.provider || (data.catalog[0] && data.catalog[0].id) || '');
+        const [name, setName] = useState(isEdit && isCompat(dr.provider)
+          ? dr.provider.replace(/^anthropic-compatible-cc-|^anthropic-compatible-|^openai-compatible-/, '') : '');
+        const [protocol, setProtocol] = useState(isEdit && String(dr.provider).indexOf('anthropic-compatible-cc-') === 0 ? 'cc'
+          : isEdit && String(dr.provider).indexOf('anthropic-compatible') === 0 ? 'anthropic' : 'openai');
+        const [base, setBase] = useState(firstConn ? cBase(firstConn) : '');
+        const [models, setModels] = useState(firstConn ? cModels(firstConn).join(', ') : '');
+        const customId = PREFIX[protocol] + (slugify(name) || 'my-gateway');
+        const save = () => act('save-provider', async () => {
+          if (source === 'known' && isEdit) {
+            // Known-service edit patches nothing: catalogue providers have
+            // no provider-level base/models to save, and rewriting every
+            // account from the first would destroy per-account overrides.
+            setDrawer(null); openDetail(provider); return;
+          }
+          if (source === 'known' && !isEdit) {
+            // Known services already exist in the catalogue: adding the
+            // provider just opens it. Keys are accounts, added in detail.
+            setDrawer(null); openDetail(provider); return;
+          }
+          if (!base.trim()) throw new Error('a base URL is required for a custom provider');
+          const modelList = models.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
+          if (isEdit) {
+            if (!existing || !existing.conns.length) throw new Error('no account record to update yet — add an account first');
+            const origBase = firstConn ? cBase(firstConn) : '';
+            const setup = existing.conns.find((c) => !c.enabled && !c.hasKey && cBase(c));
+            const targets = setup ? [setup]
+              : existing.conns.filter((c) => cBase(c) === origBase);
+            for (const c of targets) {
+              const patch = {};
+              if (base.trim() !== cBase(c)) patch.baseUrl = base.trim();
+              if (setup && modelList.join('\n') !== cModels(c).join('\n')) patch.models = modelList;
+              if (Object.keys(patch).length) await patchConn(c.id, patch);
+            }
+            say('Provider saved — updated ' + targets.length + ' setup/account record(s); per-account overrides untouched');
+            setDrawer(null); load(); return;
+          }
+          if (!slugify(name)) throw new Error('a custom provider name is required');
+          // Backend has no provider entity yet (flagged for eris): a disabled,
+          // keyless setup record holds the custom provider until accounts
+          // with keys are added in its detail page.
+          await api('/v1/provider-connections', { method:'POST',
+            headers:{ 'content-type':'application/json' },
+            body: JSON.stringify({ id:'conn-' + Math.random().toString(36).slice(2, 10),
+              provider:customId, name:(name.trim() || slugify(name)) + ' (provider setup — add an account)',
+              models:modelList, enabled:false, base_url:base.trim() }) });
+          say('Custom provider created — add an account with a key to use it');
+          setDrawer(null); await load(); openDetail(customId);
+        });
+        return html`<${Drawer} open title=${isEdit ? 'Edit provider' : 'Add provider'}
+          onClose=${() => setDrawer(null)}
+          footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Cancel<//>
+            <${Button} variant="primary" disabled=${busy === 'save-provider'} onClick=${save}>
+              ${isEdit ? 'Save provider' : source === 'known' ? 'Open provider' : 'Create custom provider'}<//>`}>
+          <div class="pv2-stack">
+            <span class="ui-small ui-muted">A provider is the service. API keys belong to accounts inside the provider — no key is asked for here; add accounts from the provider page.</span>
+            ${!isEdit && html`<${Segmented} label="Provider source" value=${source} onChange=${setSource}
+              options=${[{ value:'known', label:'Known service' }, { value:'custom', label:'Custom provider' }]} />`}
+            ${source === 'known' ? html`<div class="pv2-stack">
+              <${Field} id="pv2-p-prov" label="Service (provider)"
+                help="A known service from the catalogue. Opening it creates nothing and asks for no key.">
+                <select class="ui-select" id="pv2-p-prov" disabled=${isEdit} value=${provider}
+                  onChange=${(e) => setProvider(e.currentTarget.value)}>
+                  ${data.catalog.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))
+                    .map((p) => html`<option value=${p.id}>${p.name}${p.deprecated ? ' (deprecated)' : ''}</option>`)}
+                </select><//>
+              <dl class="pv2-facts">
+                <dt>Protocol</dt><dd>${protocolOf(provider)}</dd>
+                <dt>Provider ID</dt><dd class="ui-mono">${provider}</dd>
+                <dt>Accounts</dt><dd>${(groups.find((g) => g.id === provider) || { conns:[] }).conns.length} — keys are added as accounts in the provider page</dd>
+              </dl>
+            </div>` : html`<div class="pv2-stack">
+              <${Field} id="pv2-p-name" label="Custom provider name"
+                help=${'Your name for this service. Gateway id: ' + customId + ' — model ids will start with it.'}>
+                <input class="ui-input" id="pv2-p-name" disabled=${isEdit} value=${name} placeholder="my-gateway"
+                  spellcheck="false" onInput=${(e) => setName(e.currentTarget.value)} /><//>
+              <${Field} id="pv2-p-protocol" label="Protocol"
+                help="The API shape this endpoint speaks. This decides how requests are translated for it.">
+                <select class="ui-select" id="pv2-p-protocol" disabled=${isEdit} value=${protocol}
+                  onChange=${(e) => setProtocol(e.currentTarget.value)}>
+                  <option value="openai">OpenAI-compatible</option>
+                  <option value="anthropic">Claude (Anthropic Messages)</option>
+                  <option value="cc">Claude Code-compatible</option>
+                  <option value="gemini" disabled>Gemini — custom Gemini endpoints pending backend support</option>
+                </select><//>
+              <${Field} id="pv2-p-base" label="Base URL" help="Where this custom provider lives. Accounts can override it later.">
+                <input class="ui-input" id="pv2-p-base" value=${base} placeholder="https://api.example.com/v1"
+                  spellcheck="false" onInput=${(e) => setBase(e.currentTarget.value)} /><//>
+              <${Field} id="pv2-p-models" label="Models" help="Optional. Manual models win over synced ones.">
+                <textarea class="ui-textarea" id="pv2-p-models" rows="3" value=${models}
+                  placeholder="comma or newline separated — optional"
+                  onInput=${(e) => setModels(e.currentTarget.value)} /><//>
+              ${isEdit && html`<span class="ui-small ui-muted">Protocol is fixed by the provider id (${protocolOf(dr.provider)}). Base URL and models live on the provider setup record; per-account overrides are untouched.</span>`}
+            </div>`}
+          </div>
+        <//>`;
+      }
+
       function ConnDrawer({ drawer: dr }) {
         const c = dr.conn || null; const isEdit = !!c;
         const initKind = isEdit ? (isCompat(c.provider)
@@ -985,17 +1111,22 @@
             if (!Object.keys(body).length) { say('Nothing changed'); setDrawer(null); return; }
             await patchConn(c.id, body); say('Connection saved');
           } else {
-            let provider = '';
-            if (f.kind === 'catalog') provider = f.provider;
-            else { const slug = slugify(f.slug);
-              if (!slug) throw new Error('an endpoint slug is required');
-              if (!f.base.trim()) throw new Error('a base URL is required for a compatible endpoint');
-              provider = PREFIX[f.kind] + slug; }
+            const provider = f.provider;
             if (!provider) throw new Error('pick a provider first');
             const body = { id:'conn-' + Math.random().toString(36).slice(2, 10), provider,
               name: f.name.trim() || ((meta(provider).name || provider) + ' account'), models, enabled:true };
             if (f.key.trim()) body.api_key = f.key.trim();
             if (f.base.trim()) body.base_url = f.base.trim();
+            else if (isCompat(provider)) {
+              // Backend does not inherit a sibling's base_url for compat
+              // providers, so copy it (and models if blank) from the
+              // provider setup/existing account or the account is unreachable.
+              const grp = groups.find((g) => g.id === provider);
+              const donor = grp && (grp.conns.find((x) => !x.enabled && !x.hasKey && cBase(x))
+                || grp.conns.find((x) => cBase(x)));
+              if (donor) { body.base_url = cBase(donor);
+                if (!models.length && cModels(donor).length) body.models = cModels(donor); }
+            }
             if (f.apitype.trim()) body.api_type = f.apitype.trim();
             if (f.proxy.trim()) body.proxy_url = f.proxy.trim();
             await api('/v1/provider-connections', { method:'POST',
@@ -1003,43 +1134,38 @@
             say('Connection saved');
           }
           setDrawer(null); load(); });
-        return html`<${Drawer} open title=${isEdit ? 'Edit connection' : 'Add connection'}
+        return html`<${Drawer} open title=${isEdit ? 'Edit account' : 'Add account'}
           onClose=${() => setDrawer(null)}
           footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Cancel<//>
             ${tab === 'single' && html`<${Button} variant="primary" disabled=${busy === 'save'} onClick=${save}>
-              ${isEdit ? 'Save changes' : 'Add connection'}<//>`}`}>
+              ${isEdit ? 'Save changes' : 'Add account'}<//>`}`}>
           <div class="pv2-stack">
             ${!isEdit && html`<${Segmented} label="Add mode" value=${tab} onChange=${setTab}
               options=${[{ value:'single', label:'Single' }, { value:'bulk', label:'Bulk Add' }]} />`}
             ${!isEdit && tab === 'bulk' ? html`<div class="pv2-stack">
-              <${Field} id="pv2-bulk-prov" label="Service (provider)" help="The known service these keys belong to. Every key below becomes a separate account on it; account names are generated from the prefix below.">
+              ${(dr.provider || isEdit) ? html`<dl class="pv2-facts">
+                  <dt>Provider</dt><dd>${meta(f.provider).name || f.provider}</dd>
+                  <dt>Protocol</dt><dd>${protocolOf(f.provider)}</dd></dl>
+                <span class="ui-small ui-muted">Every key below becomes a separate account on this provider.</span>`
+              : html`<${Field} id="pv2-bulk-prov" label="Service (provider)" help=${"The service these keys belong to. Protocol: " + protocolOf(f.provider) + ". Every key below becomes a separate account on it."}>
                 <select class="ui-select" id="pv2-bulk-prov" value=${f.provider}
                   onChange=${(e) => set('provider', e.currentTarget.value)}>
                   ${data.catalog.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))
                     .map((p) => html`<option value=${p.id}>${p.name}${p.deprecated ? ' (deprecated)' : ''}</option>`)}
-                </select><//>
+                </select><//>`}
               <${BatchAdd} provider=${f.provider} reload=${() => { load(); }} />
             </div>` : html`<div class="pv2-stack">
-            <fieldset class="pv2-adv"><legend>Identity — service vs your account label</legend><div class="pv2-stack">
-              <${Field} id="pv2-kind" label="What are you connecting?" help=${f.kind === 'catalog' ? 'A known service from the catalogue — pick it below, no URL needed.' : 'A custom endpoint you run or rent that speaks a known API shape — you give it a name and a base URL below.'}>
-                <select class="ui-select" id="pv2-kind" disabled=${isEdit} value=${f.kind}
-                  onChange=${(e) => set('kind', e.currentTarget.value)}>
-                  <option value="catalog">Known service (catalogue)</option>
-                  <option value="openai">Custom endpoint — OpenAI-compatible</option>
-                  <option value="anthropic">Custom endpoint — Anthropic-compatible</option>
-                  <option value="cc">Custom endpoint — Claude Code-compatible</option></select><//>
-              ${f.kind === 'catalog' ? html`<${Field} id="pv2-prov" label="Service (provider)"
-                  help=${'The service this key belongs to, e.g. Anthropic or OpenRouter. ' + data.catalog.length + ' known services in the catalogue. This is not your account name — that is below.'}>
-                  <select class="ui-select" id="pv2-prov" disabled=${isEdit} value=${f.provider}
-                    onChange=${(e) => { set('provider', e.currentTarget.value);
-                      /* account label stays the user's own, not the provider name */ }}>
-                    ${data.catalog.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))
-                      .map((p) => html`<option value=${p.id}>${p.name}${p.deprecated ? ' (deprecated)' : ''}</option>`)}
-                  </select><//>`
-                : html`<${Field} id="pv2-slug" label="Custom endpoint name"
-                    help=${'Your name for this custom service. Gateway id: ' + PREFIX[f.kind] + (slugify(f.slug) || 'my-gateway') + ' — model ids will start with it. Distinct from the account label below.'}>
-                    <input class="ui-input" id="pv2-slug" value=${f.slug} placeholder="my-gateway"
-                      spellcheck="false" onInput=${(e) => set('slug', e.currentTarget.value)} /><//>`}
+            <fieldset class="pv2-adv"><legend>Account — a key on a provider</legend><div class="pv2-stack">
+              ${(dr.provider || isEdit) ? html`<dl class="pv2-facts">
+                  <dt>Provider</dt><dd>${meta(f.provider).name || f.provider}</dd>
+                  <dt>Protocol</dt><dd>${protocolOf(f.provider, c)}</dd></dl>`
+              : html`<${Field} id="pv2-prov" label="Service (provider)"
+                help=${'The service this key belongs to. Protocol: ' + protocolOf(f.provider, c) + '. To create a new custom provider, use Add provider on the providers list.'}>
+                <select class="ui-select" id="pv2-prov" value=${f.provider}
+                  onChange=${(e) => set('provider', e.currentTarget.value)}>
+                  ${data.catalog.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))
+                    .map((p) => html`<option value=${p.id}>${p.name}${p.deprecated ? ' (deprecated)' : ''}</option>`)}
+                </select><//>`}
               <${Field} id="pv2-name" label="Account name — your label for this key"
                 help="Only for telling your keys apart, e.g. main, backup-2, personal. Shown in account lists, logs and quota. It does not change the provider or model ids, and many accounts can share one provider.">
                 <input class="ui-input" id="pv2-name" value=${f.name} placeholder="e.g. main"
@@ -1051,13 +1177,15 @@
                 <input class="ui-input" id="pv2-key" type="password" autocomplete="off" spellcheck="false"
                   placeholder=${isEdit ? 'unchanged — leave blank to keep' : 'sk-…'} value=${f.key}
                   onInput=${(e) => set('key', e.currentTarget.value)} /><//>
-              <${Field} id="pv2-base" label="Base URL"
-                help="Required for a compatible endpoint; empty means the provider default.">
-                <input class="ui-input" id="pv2-base" value=${f.base} placeholder="https://api.example.com/v1"
-                  spellcheck="false" onInput=${(e) => set('base', e.currentTarget.value)} /><//>
             </div></fieldset>
-            <fieldset class="pv2-adv"><legend>Routing</legend><div class="pv2-stack">
-              <${Field} id="pv2-apitype" label="API type" help="Forces the upstream wire format for this account alone.">
+            <details class="pv2-adv"><summary>Advanced account overrides — base URL, API type, models</summary>
+              <div class="pv2-stack" style="margin-top:var(--sp-3)">
+              <span class="ui-small ui-muted">Provider settings live in Edit provider. These override them for this account alone; leave blank to inherit.</span>
+              <${Field} id="pv2-base" label="Base URL override"
+                help="Empty means the provider default.">
+                <input class="ui-input" id="pv2-base" value=${f.base} placeholder="inherit provider default"
+                  spellcheck="false" onInput=${(e) => set('base', e.currentTarget.value)} /><//>
+              <${Field} id="pv2-apitype" label="API type override" help="Forces the upstream wire format for this account alone.">
                 <input class="ui-input" id="pv2-apitype" value=${f.apitype} placeholder="optional — e.g. responses"
                   spellcheck="false" onInput=${(e) => set('apitype', e.currentTarget.value)} /><//>
               <${Field} id="pv2-models" label="Models"
@@ -1065,7 +1193,7 @@
                 <textarea class="ui-textarea" id="pv2-models" rows="3"
                   placeholder="comma or newline separated — optional" value=${f.models}
                   onInput=${(e) => set('models', e.currentTarget.value)} /><//>
-            </div></fieldset>
+              </div></details>
             <fieldset class="pv2-adv"><legend>Egress</legend><div class="pv2-stack">
               <${Field} id="pv2-proxy" label="Proxy URL"
                 help="One proxy per account: every request on this credential leaves from that exit. Sticky until redistributed or edited.">
@@ -1081,6 +1209,7 @@
               <dl class="pv2-facts">
                 <dt>Connection id</dt><dd class="ui-mono">${c.id}</dd>
                 <dt>Provider</dt><dd class="ui-mono">${c.provider}</dd>
+                <dt>Protocol</dt><dd>${protocolOf(c.provider, c)}</dd>
                 <dt>Created</dt><dd>${abs(c.created_at_ms)}</dd>
                 <dt>Last model sync</dt><dd>${abs(cSynced(c))}</dd>
                 <dt>Models</dt><dd>${cModels(c).length} manual · ${arr(c.syncedModels || c.synced_models).length} synced ·
