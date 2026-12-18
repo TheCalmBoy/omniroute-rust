@@ -897,9 +897,15 @@
           const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
             { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify({ model:x.model }) });
           return v; };
-        const testAll = async () => { setM((s) => ({ ...s, testing:true }));
+        const testable = cards.filter((y) => !y.hidden);
+        const testAll = async () => {
+          if (m.testing || !testable.length) return;
+          if (!window.confirm('Test ' + testable.length + ' visible model'
+            + (testable.length === 1 ? '' : 's')
+            + '? Each test sends one upstream request, run sequentially — this can take a while and may cost quota.')) return;
+          setM((s) => ({ ...s, testing:true }));
           let ok = 0, fail = 0;
-          for (const x of cards.filter((y) => !y.hidden)) {
+          for (const x of testable) {
             try { const v = await testOne(x); v && v.ok ? ok++ : fail++; } catch (e) { fail++; } }
           setM((s) => ({ ...s, testing:false }));
           say('Tested ' + (ok + fail) + ' models · ' + ok + ' ok' + (fail ? ' · ' + fail + ' failed' : ''), !fail); };
@@ -924,7 +930,7 @@
               <${Segmented} label="Model price" value=${m.price}
                 onChange=${(v) => setM((s) => ({ ...s, price:v }))}
                 options=${[{ value:'all', label:'Any price' }, { value:'free', label:'Free' },
-                  { value:'paid', label:'Paid' }]} />
+                  { value:'unknown', label:'Price unknown' }]} />
               <select class="ui-select" aria-label="Sort models" value=${m.sort} style="width:auto"
                 onChange=${(e) => setM((s) => ({ ...s, sort:e.currentTarget.value }))}>
                 <option value="name">Name</option><option value="free">Free first</option>
@@ -935,8 +941,8 @@
                 const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
                 say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok));
                 loadM(); load(); })}>Sync<//>
-              <${Button} variant="ghost" sm icon="play_arrow" disabled=${m.testing || !cards.length} onClick=${testAll}>
-                ${m.testing ? 'Testing…' : 'Test visible'}<//>
+              <${Button} variant="ghost" sm icon="play_arrow" disabled=${m.testing || !testable.length} onClick=${testAll}>
+                ${m.testing ? 'Testing…' : 'Test visible (' + testable.length + ')'}<//>
               <${Button} variant="ghost" sm icon="visibility" onClick=${() => patchHidden([])}>Show all<//>
               <${Button} variant="ghost" sm icon="visibility_off"
                 onClick=${() => patchHidden(all.map((x) => x.model))}>Hide all<//>
@@ -952,7 +958,7 @@
                   <${Badge} tone=${x.hidden ? '' : 'ok'} dot=${!x.hidden}>${x.hidden ? 'hidden' : 'visible'}<//>
                 </div>
                 <div class="pv2-chips">
-                  <${Badge} tone=${isFree(x) ? 'ok' : ''}>${isFree(x) ? 'free' : 'paid'}<//>
+                  <${Badge} tone=${isFree(x) ? 'ok' : ''}>${isFree(x) ? 'free' : 'price unknown'}<//>
                   ${tags.map((t) => html`<${Badge} key=${t.label}>${t.label}${t.inferred ? ' (inferred)' : ''}<//>`)}
                 </div>
                 <dl class="pv2-mfacts">
