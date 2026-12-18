@@ -60,6 +60,7 @@
 .pv2-acct{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);align-content:start;background:var(--color-surface)}
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
 .pv2-acct-top{display:flex;gap:var(--sp-2);align-items:flex-start}
+.pv2-uq{display:grid;gap:var(--sp-3)} .pv2-uq table{width:100%;border-collapse:collapse;font-size:var(--fs-2)} .pv2-uq th,.pv2-uq td{padding:6px 8px;border-bottom:1px solid var(--table-cell-border);text-align:left;vertical-align:top} .pv2-uq td.num,.pv2-uq th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .pv2-uq .mono{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .pv2-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--table-cell-border)}
 @media(max-width:700px){.pv2-row{grid-template-columns:auto minmax(0,1fr)}.pv2-acts{grid-column:2;justify-content:flex-start}.pv2-metrics{grid-template-columns:repeat(2,1fr)}.pv2-xrow{grid-template-columns:1fr}}
 `;
@@ -115,7 +116,7 @@
     catch (e) { host.innerHTML = '<div class="ui-page"><div class="ui-error">Providers failed to load</div></div>'; return; }
     if (my !== seq) return;
     const { html, useState, useEffect, Icon, Badge, Button, IconButton, PageHeader, Card,
-      Toolbar, Spacer, Search, Segmented, Drawer, Field, Empty, ErrorBox, Skeleton } = kit;
+      Toolbar, Spacer, Search, Segmented, Drawer, Field, Empty, ErrorBox, Skeleton, ShareBar, TableWrap, fmtExact } = kit;
     const patchConn = (id, body) => api('/v1/provider-connections/' + encodeURIComponent(id),
       { method:'PATCH', headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
     const copyText = (t, label) => { if (navigator.clipboard && navigator.clipboard.writeText)
@@ -363,6 +364,62 @@
         </div>`;
       }
 
+
+      function UpstreamReading({ r }) {
+        const [plimit, setPlimit] = useState(25);
+        const unit = r.unit || 'units';
+        const alloc = num(r.allocationPerDay), used = num(r.usedToday), left = num(r.remainingToday);
+        const head = r.headroom != null ? Math.max(0, Math.min(1, num(r.headroom)))
+          : alloc > 0 ? Math.max(0, Math.min(1, left / alloc)) : 0;
+        const fmtN = (v) => v == null || !Number.isFinite(Number(v)) ? '—'
+          : Number(v).toLocaleString('en-US', { maximumFractionDigits: 1 });
+        const shape = r.estRequestShape || {};
+        const prices = arr(r.modelPrices).slice().sort((a, b2) =>
+          (b2.estRequestsRemaining == null ? -1 : num(b2.estRequestsRemaining))
+          - (a.estRequestsRemaining == null ? -1 : num(a.estRequestsRemaining)));
+        const usage = arr(r.perModelUsage).slice().sort((a, b2) => num(b2.neurons) - num(a.neurons));
+        return html`<div class="pv2-uq" key=${r.connectionId}>
+          <div class="pv2-chips">
+            <${Badge}>${r.connectionName || r.connectionId}<//>
+            ${r.accountIdMasked && html`<${Badge}>account ${r.accountIdMasked}<//>`}
+            <${Badge} tone=${r.stale ? 'warn' : 'ok'}>${r.stale ? 'stale' : 'fresh'} · fetched ${rel(r.fetchedAtMs)}<//>
+            ${r.resetsAtMs && html`<${Badge}>resets ${abs(r.resetsAtMs)}<//>`}
+          </div>
+          ${r.error && html`<div class="ui-error" role="alert">Last refresh failed: ${r.error} — showing the last good reading; selection ignores stale readings.</div>`}
+          <${ShareBar} label=${'Remaining today — ' + fmtN(left) + ' of ' + fmtN(alloc) + ' ' + unit}
+            value=${fmtN(used) + ' used · ' + Math.round(head * 100) + '% left'} pct=${head * 100}
+            tone=${head <= 0.1 ? 'err' : head <= 0.3 ? 'warn' : ''} />
+          <span class="ui-small ui-muted">Used ${fmtN(used)} ${unit} today · remaining ${fmtN(left)} ${unit}{' '}
+            of ${fmtN(alloc)} daily allocation. Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</span>
+          ${r.note && html`<span class="ui-small ui-muted">${r.note}</span>`}
+          ${usage.length > 0 && html`<div><h3>Per-model usage today</h3>
+            <${TableWrap} label="Per-model upstream usage"><table>
+              <thead><tr><th scope="col">Model</th><th scope="col" class="num">${unit}</th></tr></thead>
+              <tbody>${usage.map((u) => html`<tr key=${u.model}><td class="mono">${u.model}</td>
+                <td class="num">${fmtN(u.neurons != null ? u.neurons : u.used)}</td></tr>`)}</tbody>
+            </table><//></div>`}
+          ${prices.length > 0 && html`<div><h3>Model pricing</h3>
+            <span class="ui-small ui-muted">Estimated requests remaining assumes a typical request of{' '}
+              ${fmtExact(num(shape.inputTokens))} input + ${fmtExact(num(shape.outputTokens))} output tokens.
+              Models priced in non-token units show —, never 0.</span>
+            <${TableWrap} label="Upstream model pricing"><table>
+              <thead><tr><th scope="col">Model</th><th scope="col" class="num">${unit} / M in</th>
+                <th scope="col" class="num">${unit} / M cached in</th><th scope="col" class="num">${unit} / M out</th>
+                <th scope="col" class="num">Est. ${unit} / request</th><th scope="col" class="num">Est. requests left</th></tr></thead>
+              <tbody>${prices.slice(0, plimit).map((m) => html`<tr key=${m.model}>
+                <td class="mono">${m.model}</td>
+                <td class="num">${fmtN(m.neuronsPerMInputTokens)}</td>
+                <td class="num">${fmtN(m.neuronsPerMCachedInputTokens)}</td>
+                <td class="num">${fmtN(m.neuronsPerMOutputTokens)}</td>
+                <td class="num">${fmtN(m.estNeuronsPerRequest)}</td>
+                <td class="num">${m.estRequestsRemaining == null ? '—' : fmtExact(num(m.estRequestsRemaining))}</td></tr>`)}</tbody>
+            </table><//>
+            ${prices.length > plimit && html`<div><${Button} variant="ghost" sm
+              onClick=${() => setPlimit(plimit + 25)}>Show more pricing (${prices.length - plimit} left)<//></div>`}
+          </div>`}
+        </div>`;
+      }
+
       function Detail({ g, data: d, busy: b, act: doAct, load: reload, back, testConn: tc, batchTest: bt, openDrawer: od }) {
         const p = g.p;
         const [dq, setDq] = useState(''); const [dmode, setDmode] = useState('all');
@@ -373,6 +430,14 @@
         const [mq, setMq] = useState(''); const [mvis, setMvis] = useState('all');
         const [msort, setMsort] = useState('name'); const [mlimit, setMlimit] = useState(24);
         const [proxySel, setProxySel] = useState(null); // {list, value, note}
+        const [upstream, setUpstream] = useState(null); const [uqBusy, setUqBusy] = useState(false);
+        useEffect(() => { let alive = true;
+          api('/v1/quota/upstream').then((d) => { if (alive) setUpstream(d || {}); })
+            .catch(() => { if (alive) setUpstream({}); });
+          return () => { alive = false; }; }, [g.id]);
+        const uqReadings = arr(upstream && upstream.readings).filter((r) =>
+          r.provider === g.id || g.conns.some((c) => c.id === r.connectionId));
+        const uqFetcher = arr(upstream && upstream.fetchers).find((f) => f.id === g.id);
         useEffect(() => { let alive = true;
           Promise.all([api('/v1/proxies').catch(() => null),
             api('/v1/providers/' + encodeURIComponent(g.id) + '/proxy').catch(() => null)])
@@ -595,6 +660,21 @@
                 </select><//>
               ${proxySel && !proxySel.value && html`<span class="ui-small ui-muted" role="status">${proxySel.note}</span>`}
             </div><//>
+          ${(uqReadings.length > 0 || uqFetcher) && html`<${Card} title="Upstream quota"
+            actions=${html`<${Button} variant="ghost" sm icon="sync" disabled=${uqBusy}
+              onClick=${async () => { setUqBusy(true);
+                try { const d = await api('/v1/quota/upstream/refresh', { method:'POST' });
+                  setUpstream(d || {}); say('Upstream quota refreshed'); }
+                catch (e) { say((e && e.message) || 'Refresh failed', false); }
+                setUqBusy(false); }}>Refresh<//>`}>
+            ${uqReadings.length ? uqReadings.map((r) => html`<${UpstreamReading} r=${r} key=${r.connectionId} />`)
+              : html`<div class="pv2-stack">
+                  <span class="ui-small ui-muted">No upstream reading yet for this provider. Readings refresh
+                    in the background every 15 minutes and on demand.</span>
+                  ${uqFetcher.requiredPermissions && html`<span class="ui-small">Token needs: ${uqFetcher.requiredPermissions}.
+                    A token that can run models but lacks analytics permission cannot read remaining quota.</span>`}
+                </div>`}
+          <//>`}
           <${Card} title=${'Connections ' + g.conns.length} flush
             actions=${html`<span class="pv2-bulk">
               <${Button} variant="ghost" sm icon="lan" onClick=${() => setPanel(panel === 'proxies' ? '' : 'proxies')}>Distribute proxies<//>
