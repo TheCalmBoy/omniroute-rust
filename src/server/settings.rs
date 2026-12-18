@@ -336,6 +336,19 @@ impl Settings {
 // HTTP payloads
 // ---------------------------------------------------------------------------
 
+/// Deserialize a present-but-nullable patch field: absent → `None`
+/// (leave unchanged, via `#[serde(default)]`), explicit `null` →
+/// `Some(None)` (clear), value → `Some(Some(value))`. Plain
+/// `Option<Option<T>>` cannot express this — serde maps `null` to the
+/// outer `None`, so a clear would silently keep the stored value.
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// `PATCH` body: every field optional; only the present ones are applied. A
 /// `null` clears an optional field (`default_combo`, `egress_proxy_url`).
 #[derive(Debug, Default, Deserialize)]
@@ -385,6 +398,7 @@ pub struct PromptCachePatch {
 pub struct ProxyDefaultsPatch {
     pub default_strategy: Option<String>,
     pub sticky_session_window_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "double_option")]
     pub egress_proxy_url: Option<Option<String>>,
 }
 
@@ -403,6 +417,7 @@ pub struct UiPreferencesPatch {
     pub theme: Option<String>,
     pub locale: Option<String>,
     pub log_page_size: Option<u32>,
+    #[serde(default, deserialize_with = "double_option")]
     pub default_combo: Option<Option<String>>,
     pub show_token_breakdown: Option<bool>,
 }

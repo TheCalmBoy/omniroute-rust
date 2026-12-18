@@ -969,9 +969,9 @@ impl Config {
             .unwrap_or(true);
         // Seconds win so the cadence can be dialled below one hour for tests
         // and smoke runs; the hours variable stays as the coarse-grained knob.
-        let provider_sync_ttl_seconds = env_num(&env_get, "OMNIROUTE_PROVIDER_SYNC_TTL_SECONDS")
+        let provider_sync_ttl_seconds = env_num::<u64>(&env_get, "OMNIROUTE_PROVIDER_SYNC_TTL_SECONDS")
             .or_else(|| {
-                env_num(&env_get, "OMNIROUTE_PROVIDER_SYNC_TTL_HOURS")
+                env_num::<u64>(&env_get, "OMNIROUTE_PROVIDER_SYNC_TTL_HOURS")
                     .map(|h| h.max(1).saturating_mul(3_600))
             })
             .unwrap_or(DEFAULT_PROVIDER_SYNC_TTL_SECONDS)
