@@ -783,6 +783,11 @@ fn apply_description_sanitizer_in_place(target: &mut Map<String, Value>) -> bool
     let Some(description) = target.get("description") else {
         return false;
     };
+    if description.is_string() {
+        // A string description sanitizes to itself; don't clone it to
+        // discover that (one allocation per tool per request).
+        return false;
+    }
     let Some(clean) = sanitize_description_value(description) else {
         return false;
     };
@@ -1363,8 +1368,23 @@ static REASONING_REPLAY_MODELS: Lazy<Vec<Regex>> = Lazy::new(|| {
 /// (the gate for injecting an empty `reasoning_content`): only the explicit
 /// provider/model contracts count, never the alias table.
 fn requires_reasoning_replay(provider: &str, model: &str, allow_legacy_fallback: bool) -> bool {
+    // Fast path: every pattern below needs one of these substrings in the
+    // model id. Without any of them the only remaining way to match is
+    // the provider list (legacy fallback), so skip eleven fancy-regex
+    // scans (~9us) on the ordinary request path.
+    let model_trimmed = model.trim();
+    let model_lower = model_trimmed.to_ascii_lowercase();
+    if !["k3", "deepseek", "kimi", "qwq", "think", "mimo"]
+        .iter()
+        .any(|needle| model_lower.contains(needle))
+    {
+        return allow_legacy_fallback
+            && REASONING_REPLAY_PROVIDERS
+                .iter()
+                .any(|known| provider.trim().eq_ignore_ascii_case(known));
+    }
     let provider = provider.trim().to_ascii_lowercase();
-    let model = model.trim();
+    let model = model_trimmed;
     let matched = |re: &Regex| re.is_match(model).unwrap_or(false);
 
     if matched(&K3_REPLAY) {
