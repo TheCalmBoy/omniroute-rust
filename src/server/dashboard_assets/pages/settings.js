@@ -819,3 +819,450 @@
   reg('resilience', page('resilience', 'Settings · Resilience'));
   reg('security', page('security', 'Settings · Security'));
 })();
+
+// ── Legacy batch 2: Audit / Log export / Translator / Batch / Batch files ──
+// Preact+htm on the shared kit (dynamic import, embedded files only).
+// Endpoints preserved; batch calls now send the required
+// x-omniroute-provider header (legacy never did, so lookup always 400'd),
+// batch list/create and file upload are exposed, log preview shows
+// requester/account/endpoint/saved, audit gains search/result/action filters.
+(function () {
+  'use strict';
+  const CSS = `
+.lb-page{display:grid;gap:var(--sp-4);padding:0 0 var(--sp-6)}
+.lb-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:var(--sp-3)}
+.lb-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:var(--sp-3)}
+.lb-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
+.lb-search{flex:1 1 200px;max-width:340px;min-width:0}
+.lb-form{display:grid;gap:var(--sp-3)}
+.lb-note{font-size:var(--fs-2);color:var(--color-text-muted)}
+.lb-note code,.lb-mono{font-family:ui-monospace,monospace;color:var(--color-primary);overflow-wrap:anywhere}
+.lb-pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;max-height:420px;overflow:auto;margin:0}
+.lb-detail{font-size:var(--fs-2);color:var(--color-text-muted);overflow-wrap:anywhere}
+`;
+  if (typeof window.uiStyle === 'function') { try { window.uiStyle('legacy-batch-2', CSS); } catch (e) {} }
+  const N = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  const when = (ms) => (N(ms) ? new Date(N(ms)).toLocaleString() : '—');
+  const whenS = (s) => (N(s) ? new Date(N(s) * 1000).toLocaleString() : '—');
+  const pretty = (v) => { try { return JSON.stringify(v, null, 2); } catch (e) { return String(v); } };
+
+  async function mount(kind, host) {
+    let kit, render;
+    try { kit = await import('../ui/kit.js'); ({ render } = await import('preact')); }
+    catch (e) { host.innerHTML = '<div class="ui-error" role="alert">Could not load the page module. Reload to retry.</div>'; return; }
+    const { html, useState, useEffect, PageHeader, Card, Toolbar, Spacer, Search,
+      Segmented, Button, Badge, Kpi, DataTable, Empty, ErrorBox, Skeleton,
+      Field, SwitchField, fmtCompact, fmtExact } = kit;
+
+    function useLoad(loader, deps) {
+      const [st, setSt] = useState({ loading: true, error: null, data: null });
+      const [nonce, setNonce] = useState(0);
+      useEffect(() => { let alive = true;
+        setSt((s) => ({ ...s, loading: true, error: null }));
+        loader().then((data) => { if (alive) setSt({ loading: false, error: null, data }); })
+          .catch((e) => { if (alive) setSt({ loading: false, error: (e && e.message) || String(e), data: null }); });
+        return () => { alive = false; };
+      }, [...(deps || []), nonce]);
+      return { ...st, reload: () => setNonce((n) => n + 1) };
+    }
+    const Shell = ({ title, sub, actions, children }) => html`
+      <div class="ui-page lb-page">
+        <${PageHeader} title=${title} sub=${sub} actions=${actions} />${children}
+      </div>`;
+    const statusBadge = (s) => html`<${Badge} status=${N(s) < 400 ? 'ok' : 'error'} dot>${s ?? '—'}<//>`;
+    async function copyText(text, okMsg) {
+      try { await navigator.clipboard.writeText(text); toast(okMsg); }
+      catch (e) { toast('Copy failed — select the text manually', false); }
+    }
+
+    function Audit() {
+      const [q, setQ] = useState(''); const [result, setResult] = useState('all');
+      const [action, setAction] = useState('');
+      const load = useLoad(async () => obj(await api('/v1/audit?limit=200')));
+      const all = arr(load.data && load.data.audit).map(obj);
+      const actions = [...new Set(all.map((a) => a.action).filter(Boolean))].sort();
+      const rows = all.filter((a) => (!action || a.action === action)
+        && (result === 'all' || (result === 'ok') === !!a.ok)
+        && (!q.trim() || (String(a.action || '') + ' ' + String(a.detail || ''))
+          .toLowerCase().includes(q.trim().toLowerCase())));
+      const denied = all.filter((a) => !a.ok).length;
+      const download = () => {
+        const csv = 'time,action,detail,ok\n' + rows.map((a) =>
+          [new Date(N(a.ts_ms)).toISOString(), a.action, a.detail, a.ok]
+            .map((v) => { const t = String(v ?? ''); return '"' + (/^[=+\-@\t\r]/.test(t) ? "'" + t : t).replace(/"/g, '""') + '"'; }).join(',')).join('\n');
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+        a.download = 'omniroute-audit.csv'; a.click(); URL.revokeObjectURL(a.href);
+      };
+      return html`<${Shell} title="Audit log"
+        sub="Management actions (login, keys, providers, password, service)"
+        actions=${html`<${Button} variant="primary" icon="download" onClick=${download}
+          disabled=${!rows.length}>Export CSV<//>`}>
+        <${Toolbar} label="Audit controls" standalone wrap>
+          <div class="lb-search"><${Search} id="lb-au-q" label="Search audit log"
+            placeholder="Search action or detail…" value=${q} onInput=${setQ} /></div>
+          <${Segmented} label="Result" value=${result} onChange=${setResult}
+            options=${[{ value: 'all', label: 'All' }, { value: 'ok', label: 'OK' },
+              { value: 'denied', label: 'Denied', count: denied || null }]} />
+          <${Field} id="lb-au-action" label="Action">
+            <select class="ui-select" id="lb-au-action" value=${action}
+              onChange=${(e) => setAction(e.currentTarget.value)}>
+              <option value="">All actions</option>
+              ${actions.map((a) => html`<option key=${a} value=${a}>${a}</option>`)}
+            </select><//>
+          <${Spacer} />
+          <${Button} variant="ghost" icon="refresh" onClick=${load.reload}>Refresh<//>
+          <span class="ui-small ui-muted" role="status">${rows.length} of ${all.length} entries</span>
+        <//>
+        ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
+        : load.loading && !load.data ? html`<${Skeleton} rows=${6} label="Loading audit log" />`
+        : html`
+          <div class="lb-kpis">
+            <${Kpi} icon="policy" label="Entries" value=${fmtExact(all.length)} sub="latest 200 from the audit ring" />
+            <${Kpi} icon="check_circle" label="Succeeded" value=${fmtExact(all.length - denied)} sub="management actions ok" />
+            <${Kpi} icon="block" label="Denied" value=${fmtExact(denied)}
+              tone=${denied ? 'warn' : null} sub="failed or rejected actions" />
+            <${Kpi} icon="category" label="Action types" value=${fmtExact(actions.length)} sub="distinct actions in window" />
+          </div>
+          <${Card} title="Management actions" sub="Newest first, as returned by /v1/audit">
+            <${DataTable} caption="Audit log" wrapLabel="Audit log, scrollable"
+              cols=${[{ key: 'ts', label: 'Time' }, { key: 'action', label: 'Action' },
+                { key: 'detail', label: 'Detail' }, { key: 'ok', label: 'Result' }]}
+              rows=${rows} rowKey=${(r, i) => (r.ts_ms || '') + '-' + (r.action || '') + '-' + i}
+              empty=${html`<${Empty} icon="policy" title="Nothing matches"
+                text=${all.length ? 'No entries match these filters.' : 'No management actions recorded yet.'} />`}
+              render=${(r, c) => c.key === 'ts' ? when(r.ts_ms)
+                : c.key === 'action' ? html`<b>${r.action || '—'}</b>`
+                : c.key === 'detail' ? html`<span class="lb-detail">${r.detail || '—'}</span>`
+                : html`<${Badge} status=${r.ok ? 'ok' : 'error'} dot>${r.ok ? 'ok' : 'denied'}<//>`} />
+          <//>
+          <p class="lb-note">Backend gap flagged for eris: audit ring occupancy/capacity and
+            actor/IP are not returned, so coverage and who acted cannot be shown.</p>`}
+      <//>`;
+    }
+
+    function LogExport() {
+      const [provider, setProvider] = useState(''); const [model, setModel] = useState('');
+      const [errors, setErrors] = useState(false); const [format, setFormat] = useState('csv');
+      const [busy, setBusy] = useState(false);
+      const qs = () => { const p = [];
+        if (provider.trim()) p.push('provider=' + encodeURIComponent(provider.trim()));
+        if (model.trim()) p.push('model=' + encodeURIComponent(model.trim()));
+        if (errors) p.push('errors=true'); return p.join('&'); };
+      const load = useLoad(() => readLogs({ limit: 50, qs: qs() }), [provider, model, errors]);
+      const rows = arr(load.data && load.data.logs).map(obj);
+      async function download() {
+        setBusy(true);
+        try {
+          const url = '/v1/logs/export?limit=1000&format=' + format + (qs() ? '&' + qs() : '') + '&durable=1';
+          const r = await fetch(url, { headers: { authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') } });
+          if (!r.ok) { toast('Export failed: HTTP ' + r.status, false); return; }
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(await r.blob());
+          a.download = 'omniroute-requests.' + format; a.click(); URL.revokeObjectURL(a.href);
+          toast('Export downloaded');
+        } catch (e) { toast('Export failed', false); } finally { setBusy(false); }
+      }
+      return html`<${Shell} title="Log export" sub="Filter request history and download it"
+        actions=${html`<${Button} variant="primary" icon="download" onClick=${download}
+          disabled=${busy}>${busy ? 'Downloading…' : 'Download'}<//>`}>
+        <${Toolbar} label="Export filters" standalone wrap>
+          <${Field} id="lb-ex-provider" label="Provider">
+            <input class="ui-input" id="lb-ex-provider" placeholder="(any)" value=${provider}
+              onInput=${(e) => setProvider(e.currentTarget.value)} /><//>
+          <${Field} id="lb-ex-model" label="Model contains">
+            <input class="ui-input" id="lb-ex-model" placeholder="(any)" value=${model}
+              onInput=${(e) => setModel(e.currentTarget.value)} /><//>
+          <${SwitchField} id="lb-ex-errors" label="Errors only" checked=${errors} onChange=${setErrors} />
+          <${Field} id="lb-ex-format" label="Format">
+            <select class="ui-select" id="lb-ex-format" value=${format}
+              onChange=${(e) => setFormat(e.currentTarget.value)}>
+              <option value="csv">CSV</option><option value="json">JSON</option>
+            </select><//>
+          <${Spacer} />
+          <span class="ui-small ui-muted" role="status">${load.loading ? 'Loading preview…'
+            : rows.length + ' rows preview (limit 50) · source: ' + ((load.data && load.data.source) || '—')
+              + ' · export limit 1000, durable history'}</span>
+        <//>
+        ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
+        : load.loading && !load.data ? html`<${Skeleton} rows=${6} label="Loading log preview" />`
+        : html`<${Card} title="Preview" sub="Same filters as the download">
+            <${DataTable} caption="Log export preview" wrapLabel="Log export preview, scrollable"
+              cols=${[{ key: 'ts', label: 'Time' }, { key: 'model', label: 'Model' },
+                { key: 'provider', label: 'Provider' }, { key: 'account', label: 'Account' },
+                { key: 'requester', label: 'API key' }, { key: 'endpoint', label: 'Endpoint' },
+                { key: 'status', label: 'Status' }, { key: 'tok', label: 'In / out', align: 'right' },
+                { key: 'saved', label: 'Saved', align: 'right' }, { key: 'ms', label: 'Latency', align: 'right' }]}
+              rows=${rows} rowKey=${(r, i) => (r.ts_ms || '') + '-' + i}
+              empty=${html`<${Empty} icon="cloud_upload" title="No rows match"
+                text="Loosen the filters to preview exportable requests." />`}
+              render=${(r, c) => c.key === 'ts' ? when(r.ts_ms)
+                : c.key === 'status' ? statusBadge(r.status)
+                : c.key === 'tok' ? fmtCompact(r.prompt_tokens) + ' / ' + fmtCompact(r.completion_tokens)
+                : c.key === 'saved' ? fmtCompact(r.tokens_saved)
+                : c.key === 'ms' ? (N(r.latency_ms) ? fmtExact(r.latency_ms) + ' ms' : '—')
+                : (r[c.key] || '—')} />
+          <//>`}
+      <//>`;
+    }
+
+    function Translator() {
+      const [model, setModel] = useState(''); const [prompt, setPrompt] = useState('ping');
+      const [maxTokens, setMaxTokens] = useState('16'); const [busy, setBusy] = useState(false);
+      const [out, setOut] = useState(null);
+      const load = useLoad(async () => arr(obj(await api('/v1/models')).data).map(obj));
+      const models = arr(load.data);
+      useEffect(() => { if (!model && models.length) setModel(models[0].id || ''); }, [models.length]);
+      const formats = [
+        ['Anthropic Messages', 'POST /v1/messages'],
+        ['OpenAI Chat Completions', 'POST /v1/chat/completions'],
+        ['OpenAI Responses', 'POST /v1/responses'],
+      ];
+      async function probe() {
+        if (!model || busy) return; setBusy(true); setOut(null);
+        const t0 = performance.now();
+        try {
+          const r = await fetch('/v1/messages', { method: 'POST',
+            headers: { 'content-type': 'application/json',
+              authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') },
+            body: JSON.stringify({ model, max_tokens: Math.max(1, N(maxTokens) || 16),
+              messages: [{ role: 'user', content: prompt || 'ping' }] }) });
+          const text = await r.text();
+          let shown = text; try { shown = pretty(JSON.parse(text)); } catch (e) {}
+          setOut({ status: r.status, ms: Math.round(performance.now() - t0),
+            text: shown.slice(0, 4000) });
+        } catch (e) { setOut({ status: 0, ms: Math.round(performance.now() - t0), text: String(e) }); }
+        finally { setBusy(false); }
+      }
+      return html`<${Shell} title="Translator"
+        sub="The gateway translates between wire formats automatically"
+        actions=${html`<${Button} variant="primary" icon="send" onClick=${probe}
+          disabled=${busy || !model}>${busy ? 'Probing…' : 'Send probe'}<//>`}>
+        <div class="lb-grid">
+          <${Card} title="Format matrix" sub="Every inbound format can reach every provider format">
+            <${DataTable} caption="Translation matrix" wrapLabel="Translation matrix, scrollable"
+              cols=${[{ key: 'in', label: 'Inbound' }, { key: 'ep', label: 'Endpoint' },
+                { key: 'out', label: 'Outbound' }]}
+              rows=${formats.map(([n, ep]) => ({ n, ep }))} rowKey=${(r) => r.ep}
+              empty=${html`<${Empty} text="No formats." />`}
+              render=${(r, c) => c.key === 'in' ? r.n
+                : c.key === 'ep' ? html`<code class="lb-mono">${r.ep}</code>`
+                : html`<${Badge} status="ok" dot>anthropic · openai · gemini · responses<//>`} />
+          <//>
+          <${Card} title="Live conversion check" sub="Sends a Claude-shaped request through the gateway (real provider call)">
+            ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
+            : load.loading && !load.data ? html`<${Skeleton} rows=${4} label="Loading models" />`
+            : html`<div class="lb-form">
+                <${Field} id="lb-tr-model" label="Model">
+                  <select class="ui-select" id="lb-tr-model" value=${model}
+                    onChange=${(e) => setModel(e.currentTarget.value)}>
+                    ${models.map((m) => html`<option key=${m.id} value=${m.id}>${m.id}</option>`)}
+                  </select><//>
+                <${Field} id="lb-tr-prompt" label="Prompt">
+                  <input class="ui-input" id="lb-tr-prompt" value=${prompt}
+                    onInput=${(e) => setPrompt(e.currentTarget.value)} /><//>
+                <${Field} id="lb-tr-max" label="Max tokens" help="Small on purpose — this is a probe, not a completion.">
+                  <input class="ui-input" id="lb-tr-max" type="number" min="1" max="1024"
+                    value=${maxTokens} onInput=${(e) => setMaxTokens(e.currentTarget.value)} /><//>
+                ${out ? html`<div>
+                  <p class="ui-small" role="status">${statusBadge(out.status)}
+                    <span class="ui-muted"> ${out.ms} ms · POST /v1/messages · model ${model}</span></p>
+                  <pre class="lb-pre" tabindex="0" role="region" aria-label="Probe response">${out.text}</pre>
+                  <${Button} variant="ghost" icon="content_copy"
+                    onClick=${() => copyText(out.text, 'Response copied')}>Copy response<//>
+                </div>` : html`<p class="lb-note">No probe sent yet. Response, status and latency appear here.</p>`}
+              </div>`}
+          <//>
+        </div>
+      <//>`;
+    }
+
+    function Batch() {
+      const [provider, setProvider] = useState('openai'); const [batchId, setBatchId] = useState('');
+      const [fileId, setFileId] = useState(''); const [endpoint, setEndpoint] = useState('/v1/chat/completions');
+      const [window_, setWindow] = useState('24h'); const [busy, setBusy] = useState('');
+      const [list, setList] = useState(null); const [detail, setDetail] = useState(null);
+      const [err, setErr] = useState(null);
+      const headers = () => ({ 'x-omniroute-provider': provider.trim() });
+      async function call(kind) {
+        if (!provider.trim() || busy) { setErr('Provider is required — batches are routed by the x-omniroute-provider header.'); return; }
+        setBusy(kind); setErr(null);
+        try {
+          if (kind === 'list') {
+            const v = obj(await apiDetailed('/v1/batches', { headers: headers() }));
+            setList(arr(v.data).map(obj));
+          } else if (kind === 'get') {
+            if (!batchId.trim()) { setErr('Enter a batch id.'); return; }
+            setDetail(obj(await apiDetailed('/v1/batches/' + encodeURIComponent(batchId.trim()),
+              { headers: headers() })));
+          } else {
+            if (!fileId.trim()) { setErr('Enter an input file id (upload one on Batch files).'); return; }
+            const v = obj(await apiDetailed('/v1/batches', { method: 'POST',
+              headers: { ...headers(), 'content-type': 'application/json' },
+              body: JSON.stringify({ input_file_id: fileId.trim(), endpoint,
+                completion_window: window_ }) }));
+            setDetail(v); if (v.id) setBatchId(v.id);
+            toast('Batch created');
+          }
+        } catch (e) { setErr((e && e.message) || String(e)); }
+        finally { setBusy(''); }
+      }
+      const counts = (b) => { const c = obj(b.request_counts);
+        return [c.completed, c.failed, c.total].some((v) => v != null)
+          ? fmtExact(c.completed) + ' done · ' + fmtExact(c.failed) + ' failed · ' + fmtExact(c.total) + ' total' : '—'; };
+      return html`<${Shell} title="Batch" sub="Batch API passthrough — provider chosen via the x-omniroute-provider header"
+        actions=${html`<${Button} variant="primary" icon="refresh" onClick=${() => call('list')}
+          disabled=${!!busy}>${busy === 'list' ? 'Listing…' : 'List batches'}<//>`}>
+        ${err ? html`<${ErrorBox} message=${err} />` : null}
+        <div class="lb-grid">
+          <${Card} title="Provider & lookup" sub="Every batch call is scoped to one provider account">
+            <div class="lb-form">
+              <${Field} id="lb-bt-provider" label="Provider" help="Sent as x-omniroute-provider; required by the backend.">
+                <input class="ui-input" id="lb-bt-provider" value=${provider} spellcheck="false"
+                  onInput=${(e) => setProvider(e.currentTarget.value)} /><//>
+              <${Field} id="lb-bt-id" label="Batch id">
+                <input class="ui-input" id="lb-bt-id" placeholder="batch_…" value=${batchId} spellcheck="false"
+                  onInput=${(e) => setBatchId(e.currentTarget.value)} /><//>
+              <div><${Button} variant="ghost" icon="search" onClick=${() => call('get')}
+                disabled=${!!busy}>${busy === 'get' ? 'Fetching…' : 'Fetch status'}<//></div>
+            </div>
+          <//>
+          <${Card} title="Create batch" sub="POST /v1/batches with an uploaded input file">
+            <div class="lb-form">
+              <${Field} id="lb-bt-file" label="Input file id" help="From Batch files upload (purpose=batch).">
+                <input class="ui-input" id="lb-bt-file" placeholder="file-…" value=${fileId} spellcheck="false"
+                  onInput=${(e) => setFileId(e.currentTarget.value)} /><//>
+              <${Field} id="lb-bt-endpoint" label="Endpoint">
+                <select class="ui-select" id="lb-bt-endpoint" value=${endpoint}
+                  onChange=${(e) => setEndpoint(e.currentTarget.value)}>
+                  <option value="/v1/chat/completions">/v1/chat/completions</option>
+                  <option value="/v1/embeddings">/v1/embeddings</option>
+                  <option value="/v1/responses">/v1/responses</option>
+                </select><//>
+              <${Field} id="lb-bt-window" label="Completion window">
+                <input class="ui-input" id="lb-bt-window" value=${window_}
+                  onInput=${(e) => setWindow(e.currentTarget.value)} /><//>
+              <div><${Button} variant="ghost" icon="add" onClick=${() => call('create')}
+                disabled=${!!busy}>${busy === 'create' ? 'Creating…' : 'Create batch'}<//></div>
+            </div>
+          <//>
+        </div>
+        <${Card} title="Batches" sub=${list ? list.length + ' returned by ' + provider : 'List batches to load them'}>
+          ${list == null ? html`<${Empty} icon="view_list" title="Not loaded"
+              text="Choose a provider and list its batches." />`
+          : html`<${DataTable} caption="Batches" wrapLabel="Batches, scrollable"
+              cols=${[{ key: 'id', label: 'Batch' }, { key: 'status', label: 'Status' },
+                { key: 'counts', label: 'Requests' }, { key: 'created', label: 'Created' },
+                { key: 'files', label: 'Files' }]}
+              rows=${list} rowKey=${(r, i) => r.id || i}
+              empty=${html`<${Empty} icon="view_list" title="No batches"
+                text="This provider account has no batches." />`}
+              render=${(r, c) => c.key === 'id' ? html`<button type="button" class="ui-btn ghost sm"
+                    onClick=${() => { setBatchId(r.id || ''); setDetail(r); }}>${r.id || '—'}</button>`
+                : c.key === 'status' ? html`<${Badge} status=${r.status === 'completed' ? 'ok'
+                    : r.status === 'failed' || r.status === 'expired' ? 'error' : 'pending'} dot>${r.status || '—'}<//>`
+                : c.key === 'counts' ? counts(r)
+                : c.key === 'created' ? whenS(r.created_at)
+                : html`<span class="lb-detail">${[r.input_file_id, r.output_file_id, r.error_file_id]
+                    .filter(Boolean).join(' → ') || '—'}</span>`} />`}
+        <//>
+        ${detail ? html`<${Card} title=${'Batch ' + (detail.id || '')}
+            sub=${(detail.status || '') + ' · ' + counts(detail)}
+            actions=${html`<${Button} variant="ghost" icon="content_copy"
+              onClick=${() => copyText(pretty(detail), 'Batch JSON copied')}>Copy JSON<//>`}>
+            <pre class="lb-pre" tabindex="0" role="region" aria-label="Batch detail">${pretty(detail)}</pre>
+          <//>` : null}
+      <//>`;
+    }
+
+    function BatchFiles() {
+      const [provider, setProvider] = useState('openai'); const [purpose, setPurpose] = useState('batch');
+      const [file, setFile] = useState(null); const [busy, setBusy] = useState(false);
+      const [result, setResult] = useState(null); const [err, setErr] = useState(null);
+      const curl = 'curl ' + location.origin + '/v1/files \\\n'
+        + '  -H "Authorization: Bearer $OMNIROUTE_KEY" \\\n'
+        + '  -H "x-omniroute-provider: ' + (provider.trim() || 'openai') + '" \\\n'
+        + '  -F purpose=' + purpose + ' \\\n  -F file=@input.jsonl';
+      async function upload() {
+        if (!provider.trim() || !file || busy) {
+          setErr(!file ? 'Choose a file to upload.' : 'Provider is required.'); return; }
+        setBusy(true); setErr(null); setResult(null);
+        try {
+          const fd = new FormData(); fd.append('purpose', purpose); fd.append('file', file);
+          const v = obj(await apiDetailed('/v1/files', { method: 'POST',
+            headers: { 'x-omniroute-provider': provider.trim() }, body: fd }));
+          setResult(v); toast('File uploaded');
+        } catch (e) { setErr((e && e.message) || String(e)); }
+        finally { setBusy(false); }
+      }
+      return html`<${Shell} title="Batch files"
+        sub="OpenAI-compatible Files API passthrough for batch inputs"
+        actions=${html`<${Button} variant="primary" icon="upload" onClick=${upload}
+          disabled=${busy || !file}>${busy ? 'Uploading…' : 'Upload file'}<//>`}>
+        ${err ? html`<${ErrorBox} message=${err} />` : null}
+        <div class="lb-grid">
+          <${Card} title="Upload" sub="Proxied straight to the chosen provider — contents leave this gateway">
+            <div class="lb-form">
+              <${Field} id="lb-bf-provider" label="Provider" help="Sent as x-omniroute-provider.">
+                <input class="ui-input" id="lb-bf-provider" value=${provider} spellcheck="false"
+                  onInput=${(e) => setProvider(e.currentTarget.value)} /><//>
+              <${Field} id="lb-bf-purpose" label="Purpose">
+                <select class="ui-select" id="lb-bf-purpose" value=${purpose}
+                  onChange=${(e) => setPurpose(e.currentTarget.value)}>
+                  <option value="batch">batch</option><option value="fine-tune">fine-tune</option>
+                  <option value="assistants">assistants</option><option value="vision">vision</option>
+                </select><//>
+              <${Field} id="lb-bf-file" label="File" help="JSONL for batch inputs. No local registry is kept.">
+                <input class="ui-input" id="lb-bf-file" type="file"
+                  onChange=${(e) => setFile(e.currentTarget.files && e.currentTarget.files[0] || null)} /><//>
+              ${file ? html`<p class="lb-note" role="status">${file.name} · ${fmtExact(file.size)} bytes
+                → ${provider.trim() || '—'} (${purpose})</p>` : null}
+            </div>
+          <//>
+          <${Card} title="Result" sub="Returned file object from the provider"
+            actions=${result ? html`<${Button} variant="ghost" icon="content_copy"
+              onClick=${() => copyText(pretty(result), 'File JSON copied')}>Copy JSON<//>` : null}>
+            ${result ? html`<div>
+                <div class="lb-kpis">
+                  <${Kpi} icon="description" label="File id" value=${result.id || '—'} sub=${result.filename || ''} />
+                  <${Kpi} icon="info" label="Status" value=${result.status || '—'} sub=${result.purpose || purpose} />
+                  <${Kpi} icon="storage" label="Bytes" value=${fmtCompact(result.bytes)} title=${fmtExact(result.bytes)} sub="upstream-reported" />
+                  <${Kpi} icon="schedule" label="Created" value=${whenS(result.created_at)} sub="provider clock" />
+                </div>
+                <pre class="lb-pre" tabindex="0" role="region" aria-label="Upload result">${pretty(result)}</pre>
+                <p class="lb-note">Use this file id as input_file_id on the Batch page.</p>
+              </div>`
+            : html`<${Empty} icon="folder" title="Nothing uploaded yet"
+                text="The gateway keeps no local file registry, so there is no list to show — query the provider for file status." />`}
+          <//>
+        </div>
+        <${Card} title="Example" sub="Same call from a terminal"
+          actions=${html`<${Button} variant="ghost" icon="content_copy"
+            onClick=${() => copyText(curl, 'Curl example copied')}>Copy curl<//>`}>
+          <pre class="lb-pre" tabindex="0" role="region" aria-label="Curl example">${curl}</pre>
+        <//>
+      <//>`;
+    }
+
+    const App = { audit: Audit, logexport: LogExport, translator: Translator,
+      batch: Batch, batchfiles: BatchFiles }[kind];
+    render(html`<${App} />`, host);
+  }
+
+  const page = (kind, title) => ({
+    title,
+    body() { return '<div id="lb-' + kind + '-root"><div class="ui-page">'
+      + '<div class="ui-skel" style="height:22px;width:40%"></div></div></div>'; },
+    after() { const host = document.getElementById('lb-' + kind + '-root');
+      if (host) mount(kind, host); },
+  });
+  const reg = (id, p) => { if (typeof window.registerPage === 'function') window.registerPage(id, p);
+    else if (typeof PAGES !== 'undefined') PAGES[id] = p; };
+  reg('audit', page('audit', 'Audit Log'));
+  reg('logexport', page('logexport', 'Log Export'));
+  reg('translator', page('translator', 'Translator'));
+  reg('batch', page('batch', 'Batch'));
+  reg('batchfiles', page('batchfiles', 'Batch Files'));
+})();
