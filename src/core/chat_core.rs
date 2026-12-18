@@ -213,6 +213,8 @@ fn translate_request_body(
     // side already has this identity check (`translate_json_response`), so the
     // asymmetry here was an oversight. The two keys re-stamped below are the
     // only mutations; the tool array and every other key move through intact.
+    // The same holds for Responses-only fields the chat projection does not
+    // model (`store`, `include`, `text.format`, `previous_response_id`).
     if from == Format::OpenAIResponses && to == ProvFormat::OpenAIResponses {
         let mut passthrough = body.clone();
         passthrough["model"] = json!(model);
@@ -816,25 +818,38 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let had_viable_candidates = resolved_any;
     let mut smallest_window: Option<i64> = None;
     let mut smallest_required: i64 = 0;
+    // How many candidates this request's own size says cannot fit. Candidate
+    // resolution has already dropped what the size says cannot fit (and kept
+    // the unfiltered chain when nothing did). What happens here is only
+    // diagnosis and ordering: the estimate is a character heuristic, measured
+    // wrong in both directions (CJK at 0.58 of the real count, a base64 image
+    // at 148x), so it must not remove the last candidate and turn a
+    // recoverable refusal into "model not found" -- the upstream decides.
+    let mut window_pruned: usize = 0;
     if prompt_context > 0 || requested_output > 0 {
-        candidates.retain(|candidate| {
+        for candidate in &candidates {
             let caps = state.capabilities_for_model(&candidate.provider, &candidate.model);
             let required = combo::candidate_required_context_tokens(
                 prompt_context,
                 requested_output,
                 caps.max_output_tokens,
             );
-            if caps.context_window >= required {
-                true
-            } else {
+            if caps.context_window < required {
+                window_pruned += 1;
                 smallest_window = Some(
                     smallest_window
                         .map_or(caps.context_window, |w: i64| w.max(caps.context_window)),
                 );
                 smallest_required = smallest_required.max(required);
-                false
             }
-        });
+        }
+        // Oversized requests start at the roomiest candidate, so the attempt
+        // most likely to be served is the one made first.
+        if window_pruned > 0 {
+            candidates.sort_by_key(|candidate| {
+                std::cmp::Reverse(state.capabilities_for_model(&candidate.provider, &candidate.model).context_window)
+            });
+        }
     }
     if candidates.is_empty() {
         // A model that exists but cannot hold this request is a context-size
@@ -1719,9 +1734,18 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         stream: req.stream,
         selection_reason: last_selection_reason,
     });
+    // Keep the terminal verdict's own code: a context refusal is only
+    // recoverable if the client can read `context_length_exceeded` and compact,
+    // and a generic `bad_request` for the same status makes it give up.
+    let terminal_code = terminal.as_ref().map(|e| e.code.clone()).unwrap_or_default();
     let mut error = ApiError {
         status,
         message,
+        code: if terminal_code.is_empty() {
+            crate::errors::error_type_for(status).1.to_string()
+        } else {
+            terminal_code
+        },
         ..ApiError::new(status, "")
     };
     if quota_gated {
@@ -2149,19 +2173,17 @@ fn request_prompt_tokens(body: &Value) -> i64 {
     crate::compression::estimate_message_tokens(body).max(text_tokens(body, None))
 }
 
-/// Prompt size judged against a model's window: the raw estimate with a
-/// safety margin, over the full serialized request.
+/// Prompt size judged against a model's window, over the full serialized
+/// request.
 ///
-/// `estimate_tokens` counts UTF-16 units at 4 per token, which undercounts
-/// CJK, code identifiers and tool-call payloads by roughly a third — and
-/// `request_prompt_tokens` does not count tool definitions or call arguments
-/// at all. Judged raw, a request that really needs more than the window
-/// passes the gateway's own fit test, hits the upstream, and comes back as a
-/// bare "Invalid request" the client cannot recover from. The margin makes
-/// the fit test fail closed (a recoverable context error) instead.
+/// Uses DeepSeek's published per-character ratios (0.3 per English character,
+/// 0.6 per Chinese one), which already run above what the upstream reports, so
+/// no extra margin is applied. Binary payloads are charged per item: counting
+/// a base64 image as text overstates the request by two orders of magnitude
+/// and prunes candidates that would have served it.
 fn conservative_prompt_tokens(body: &Value) -> i64 {
-    let base = crate::compression::estimate_body_tokens(body).max(request_prompt_tokens(body));
-    base.saturating_mul(13) / 10
+    crate::compression::estimate::estimate_value_tokens_official(body)
+        .max(request_prompt_tokens(body))
 }
 
 /// An upstream refusal that only says "Invalid request" — no field, no
@@ -4109,6 +4131,42 @@ fn sanitize_developer_role(body: &mut Value, provider: &str, wire_format: ProvFo
     }
 }
 
+/// Pick the wire format to speak to the upstream.
+///
+/// Command Code honours `reasoning.effort` only on `/provider/v1/responses` —
+/// the chat endpoint drops it silently, so a caller that asked for less
+/// thinking still pays for it out of the output budget. When the caller itself
+/// spoke the Responses shape we keep that shape upstream instead of projecting
+/// it down to chat. The body's own shape decides, not the model name: a chat
+/// request keeps the chat endpoint, so nothing changes for callers that never
+/// used Responses.
+fn upstream_wire_format(
+    state: &Arc<AppState>,
+    req: &ChatRequest,
+    cand: &combo::Candidate,
+) -> ProvFormat {
+    keep_responses_shape_for_command_code(
+        &cand.provider,
+        req.inbound_format,
+        state.format_for_model(&cand.provider, &cand.model),
+    )
+}
+
+/// The decision itself, split out so it can be pinned without an `AppState`.
+fn keep_responses_shape_for_command_code(
+    provider: &str,
+    inbound: Format,
+    configured: ProvFormat,
+) -> ProvFormat {
+    if provider == "command-code"
+        && inbound == Format::OpenAIResponses
+        && configured == ProvFormat::OpenAI
+    {
+        return ProvFormat::OpenAIResponses;
+    }
+    configured
+}
+
 async fn try_candidate(
     state: &Arc<AppState>,
     req: &ChatRequest,
@@ -4116,7 +4174,7 @@ async fn try_candidate(
     entry: &RegistryEntry,
     ctx: &AttemptContext,
 ) -> TryResult {
-    let mut wire_format = state.format_for_model(&cand.provider, &cand.model);
+    let mut wire_format = upstream_wire_format(state, req, cand);
     let mut wire_entry = entry.clone();
     wire_entry.format = wire_format;
     // `_omnirouteForceResponsesUpstream`: evaluated per attempt on the
@@ -4594,11 +4652,18 @@ async fn try_candidate(
         // instead of shrinking the conversation and retrying.
         if is_context_length_refusal(status, &text) {
             let estimate = conservative_prompt_tokens(&req.body);
+            // Report this candidate's real window: passing 0 produced the
+            // self-contradictory "estimated 1 tokens is larger than the 0
+            // token context window".
             let window = state
                 .capabilities_for_model(&cand.provider, &cand.model)
                 .context_window;
+            // The upstream is the authority that the request did not fit, so
+            // keep the reported size above the window even when the estimate
+            // came in under it: "estimated 900k is larger than 1M" reads as a
+            // bug to whoever has to act on it.
             return TryResult::Next(ApiError::context_window_exceeded(
-                estimate,
+                estimate.max(window + 1),
                 window,
                 &cand.model,
             ));
@@ -5086,6 +5151,47 @@ fn append_reply_text(out: &mut String, v: Option<&Value>) {
     }
 }
 
+/// A stream that delivered neither text nor a tool call left the client with a
+/// finished turn and nothing in it.
+fn stream_reply_is_empty(reply_text: &str, sent_tool_call: bool) -> bool {
+    reply_text.is_empty() && !sent_tool_call
+}
+
+/// Should an empty stream be recorded as a failed reply?
+///
+/// Only a stream that ended for no stated reason is re-judged. A status set
+/// earlier already explains the end (499 for a client that left, 502 for a
+/// transport error), and blaming the upstream for a caller's disconnect would
+/// poison combo-health with a failure the provider never caused.
+fn should_mark_empty_stream_failed(status: u16, reply_text: &str, sent_tool_call: bool) -> bool {
+    status == 200 && stream_reply_is_empty(reply_text, sent_tool_call)
+}
+
+/// Does this stream chunk carry a tool call? Tool calls are output even
+/// though they contribute no reply text, so the empty-reply check must see
+/// them.
+///
+/// The holders match [`value_has_output`] (`choices[].tool_calls` included);
+/// only the OpenAI shape is inspected because the pump sees chunks after
+/// translation, so a provider-native shape (Anthropic `tool_use`, a Responses
+/// `function_call` item) has already been projected.
+fn chunk_has_tool_call(value: &Value) -> bool {
+    let Some(choices) = value.get("choices").and_then(|c| c.as_array()) else {
+        return false;
+    };
+    choices.iter().any(|choice| {
+        [choice.get("message"), choice.get("delta"), Some(choice)]
+            .into_iter()
+            .flatten()
+            .any(|holder| {
+                holder
+                    .get("tool_calls")
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|calls| !calls.is_empty())
+            })
+    })
+}
+
 /// Concatenate every text/reasoning/tool-argument string in a reply, so the
 /// estimate reflects what was actually produced.
 ///
@@ -5456,6 +5562,9 @@ fn stream_response_pump(
         let mut oversized: Option<String> = None;
         let mut usage = crate::state::TokenUsage::default();
         let mut reply_text = String::new();
+        // A reply may carry only a tool call; that is output too, so the
+        // emptiness check below must not call it a failed turn.
+        let mut sent_tool_call = false;
         // 200 until something proves otherwise. A mid-stream transport error
         // used to leave this at 200, so a stream that died halfway was logged
         // as a success and the combo-health page counted it as one.
@@ -5530,6 +5639,9 @@ fn stream_response_pump(
                                 usage = u;
                             }
                             push_bounded_reply_text(&mut reply_text, &reply_text_of(&chunk));
+                            if !sent_tool_call && chunk_has_tool_call(&chunk) {
+                                sent_tool_call = true;
+                            }
                             if !saw_output {
                                 if value_has_output(&chunk) {
                                     saw_output = true;
@@ -5729,7 +5841,7 @@ fn stream_response_pump(
         // successful empty one. The client already has 200 headers (SSE cannot
         // retro-change status), so the honest signal is an SSE error frame: it
         // makes clients retry/fall back instead of accepting an empty reply.
-        if !saw_output && upstream_status == 200 {
+        if !saw_output && should_mark_empty_stream_failed(upstream_status, &reply_text, sent_tool_call) {
             tracing::warn!(
                 model = %request_model, provider = %provider, stream = true,
                 held = buffered.len(),
@@ -5780,6 +5892,7 @@ fn stream_response_pump(
                 selection_reason: selection_reason.clone(),
             });
             return;
+
         }
 
         // Always close the downstream stream in the inbound format:
@@ -6282,6 +6395,38 @@ mod tests {
         assert_eq!(out["messages"][0]["role"], "user");
     }
 
+    /// Responses in, Responses out: the chat projection in the middle would
+    /// drop everything chat does not model, so the body must survive intact
+    /// apart from the two fields the gateway owns.
+    #[test]
+    fn request_translation_responses_to_responses_keeps_upstream_fields() {
+        let body = json!({
+            "model": "command-code/mock-model",
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "hi"}]}],
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+            "previous_response_id": "resp_prev",
+            "text": {"format": {"type": "json_schema", "name": "x"}},
+            "reasoning": {"effort": "none", "summary": "auto"},
+            "stream": false
+        });
+        let out = translate_request_body(
+            Format::OpenAIResponses,
+            ProvFormat::OpenAIResponses,
+            &body,
+            "command-code/mock-model".into(),
+            true,
+            false,
+        );
+        for key in ["store", "include", "previous_response_id", "text", "reasoning", "input"] {
+            assert_eq!(out[key], body[key], "{key} must survive the round trip");
+        }
+        // The gateway still owns these two.
+        assert_eq!(out["model"], "command-code/mock-model");
+        assert_eq!(out["stream"], true);
+    }
+
     #[test]
     fn request_translation_openai_to_gemini() {
         let body = json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]});
@@ -6634,6 +6779,104 @@ mod tests {
         let mut body = json!({"stream": true, "stream_options": {"include_usage": true}});
         sanitize_non_stream_options(&mut body, ProvFormat::OpenAI);
         assert!(body.get("stream_options").is_some());
+    }
+
+    /// The pump calls a stream with no text and no tool call a failed turn.
+    /// Tool calls carry no reply text, so they must be detected structurally or
+    /// a pure tool-call turn would be recorded as a failure.
+    #[test]
+    fn tool_calls_are_output_even_without_text() {
+        assert!(chunk_has_tool_call(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{}"}}
+            ]}}]
+        })));
+        assert!(chunk_has_tool_call(&json!({
+            "choices": [{"message": {"tool_calls": [{"id": "c1"}]}}]
+        })));
+        assert!(!chunk_has_tool_call(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": []}}]
+        })), "an empty array is not a call");
+        assert!(!chunk_has_tool_call(&json!({
+            "choices": [{"index": 0, "delta": {"content": "hi"}}]
+        })));
+        assert!(!chunk_has_tool_call(&json!({"usage": {"prompt_tokens": 1}})));
+    }
+
+    /// Command Code drops `reasoning.effort` on the chat endpoint, so a caller
+    /// that spoke Responses keeps that shape upstream. The narrowing matters:
+    /// only that provider, only that inbound shape, and only when the registry
+    /// has no stronger opinion of its own.
+    #[test]
+    fn responses_shape_is_kept_only_for_command_code_chat_configured() {
+        use crate::registry::Format as RegistryFormat;
+
+        assert_eq!(
+            keep_responses_shape_for_command_code(
+                "command-code",
+                Format::OpenAIResponses,
+                RegistryFormat::OpenAI
+            ),
+            RegistryFormat::OpenAIResponses
+        );
+        // A chat-shaped caller keeps the chat endpoint.
+        assert_eq!(
+            keep_responses_shape_for_command_code(
+                "command-code",
+                Format::OpenAI,
+                RegistryFormat::OpenAI
+            ),
+            RegistryFormat::OpenAI
+        );
+        // Other providers are untouched.
+        assert_eq!(
+            keep_responses_shape_for_command_code(
+                "opencode",
+                Format::OpenAIResponses,
+                RegistryFormat::OpenAI
+            ),
+            RegistryFormat::OpenAI
+        );
+        // A registry that already says otherwise wins.
+        assert_eq!(
+            keep_responses_shape_for_command_code(
+                "command-code",
+                Format::OpenAIResponses,
+                RegistryFormat::Claude
+            ),
+            RegistryFormat::Claude
+        );
+    }
+
+    /// Pins the pump's verdict, including the tool-call exemption: dropping
+    /// `!sent_tool_call` would record a pure tool-call turn as a failure.
+    #[test]
+    fn a_stream_is_empty_only_without_text_and_without_a_tool_call() {
+        assert!(stream_reply_is_empty("", false));
+        assert!(!stream_reply_is_empty("hi", false));
+        assert!(!stream_reply_is_empty("", true), "a tool call is output");
+        assert!(!stream_reply_is_empty("hi", true));
+    }
+
+    /// The guard exists so a caller-caused disconnect keeps its 499 instead of
+    /// being re-labelled as an upstream failure.
+    #[test]
+    fn an_empty_stream_only_fails_when_nothing_else_explains_the_end() {
+        assert!(should_mark_empty_stream_failed(200, "", false));
+        assert!(!should_mark_empty_stream_failed(499, "", false), "client left");
+        assert!(!should_mark_empty_stream_failed(502, "", false), "transport error");
+        assert!(!should_mark_empty_stream_failed(200, "hi", false));
+        assert!(!should_mark_empty_stream_failed(200, "", true));
+    }
+
+    /// A reasoning-only chunk is output: `reply_text_of` must see it, or the
+    /// pump would estimate a completion of 0 for a turn that did reason.
+    #[test]
+    fn reasoning_only_chunks_are_not_empty_text() {
+        let chunk = json!({
+            "choices": [{"index": 0, "delta": {"reasoning_content": "thinking..."}}]
+        });
+        assert!(!reply_text_of(&chunk).is_empty());
     }
 
     /// The estimator must see every output `value_has_output` accepts, or the
@@ -7690,10 +7933,41 @@ mod context_refusal_tests {
         let small = json!({"messages": [{"role": "user", "content": "hello"}]});
         assert!(conservative_prompt_tokens(&small) > request_prompt_tokens(&small));
         assert!(conservative_prompt_tokens(&small) < 1_000);
-        // A long conversation's conservative size must clear the raw one by
-        // the margin, so the fit test fails closed before the upstream does.
+        // A long conversation's conservative size must still clear the raw
+        // one, so the fit test fails closed before the upstream does.
         let long = json!({"messages": [{"role": "user", "content": "x".repeat(400_000)}]});
-        assert!(conservative_prompt_tokens(&long) >= request_prompt_tokens(&long) * 13 / 10);
+        assert!(conservative_prompt_tokens(&long) >= request_prompt_tokens(&long));
+    }
+
+    /// An image is billed by the upstream in tens of tokens, not in thousands
+    /// of base64 characters: charging its length rejects requests that fit.
+    #[test]
+    fn image_payload_is_charged_by_count_not_by_base64_length() {
+        use super::conservative_prompt_tokens;
+        use crate::compression::estimate::IMAGE_TOKEN_COST;
+        use serde_json::json;
+        // `images` pictures of `n` base64 characters each.
+        let body = |images: usize, n: usize| {
+            let mut content = vec![json!({"type": "text", "text": "what is this?"})];
+            for _ in 0..images {
+                content.push(json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:image/png;base64,{}", "A".repeat(n))},
+                }));
+            }
+            json!({"messages": [{"role": "user", "content": content}]})
+        };
+        assert_eq!(
+            conservative_prompt_tokens(&body(1, 1_000)),
+            conservative_prompt_tokens(&body(1, 100_000)),
+            "base64 length must not move the estimate"
+        );
+        let with_image = conservative_prompt_tokens(&body(1, 100_000))
+            - conservative_prompt_tokens(&body(0, 0));
+        assert!(
+            (IMAGE_TOKEN_COST..IMAGE_TOKEN_COST + 100).contains(&with_image),
+            "one image cost {with_image}"
+        );
     }
 
     #[test]
