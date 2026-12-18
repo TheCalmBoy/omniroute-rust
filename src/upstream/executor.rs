@@ -13,6 +13,13 @@ use reqwest::{Client, Method};
 use serde_json::Value;
 use std::time::Duration;
 
+/// Identity of this gateway on the wire. It is not decorative: Cloudflare in
+/// front of some providers answers `403 error code: 1010` to a request with no
+/// User-Agent, so every dispatch client must always send one. The opencode
+/// lanes override it with their official client string; every other provider
+/// relies on this default.
+pub const DEFAULT_USER_AGENT: &str = concat!("omniroute-rust/", env!("CARGO_PKG_VERSION"));
+
 /// Failed upstream dispatch.
 #[derive(Debug, thiserror::Error)]
 pub enum UpstreamError {
@@ -713,8 +720,14 @@ pub(crate) fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
 
 impl UpstreamClient {
     pub fn new(config: &Config) -> Self {
+        // reqwest sends no User-Agent unless one is set, and an absent one is
+        // not neutral: Cloudflare in front of some providers answers
+        // `403 error code: 1010` to it. The opencode lanes overwrite this with
+        // their official client string, so this default only decides what the
+        // remaining providers identify themselves as.
         let http = Client::builder()
             .redirect(same_origin_redirect_policy())
+            .user_agent(DEFAULT_USER_AGENT)
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
             .timeout(Duration::from_millis(config.request_timeout_ms))
             .build()
@@ -1883,6 +1896,37 @@ mod tests {
         let auth: Vec<_> = headers.iter().filter(|(k, _)| k == "authorization").collect();
         assert_eq!(auth.len(), 1, "{headers:?}");
         assert_eq!(auth[0].1, "Bearer public");
+    }
+
+    /// A request with no User-Agent is refused by Cloudflare in front of some
+    /// providers (`403 error code: 1010`), so the shared client must always
+    /// identify itself. The opencode lanes override this with their official
+    /// string; every other provider relies on the default.
+    #[tokio::test]
+    async fn the_shared_client_always_sends_a_user_agent() {
+        // Inspect the wire, not the builder: `Client` exposes no accessor for
+        // its default headers, so a listener is the only honest observation.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        let client = UpstreamClient::new(&cfg());
+        // The reply is irrelevant; only the request head matters. An Err here
+        // is expected: the peer reads the head and drops the socket.
+        let _ = client.http.get(format!("http://{addr}/")).send().await;
+        let head = seen.await.unwrap();
+        let ua = head
+            .lines()
+            .find_map(|l| l.strip_prefix("user-agent: "))
+            .unwrap_or_default();
+        assert_eq!(
+            ua, DEFAULT_USER_AGENT,
+            "a missing User-Agent is not neutral (Cloudflare answers 1010): head={head:?}"
+        );
     }
 
     #[test]

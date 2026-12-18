@@ -68,6 +68,19 @@ fn default_key_enabled() -> bool {
     true
 }
 
+impl ApiKeyEntry {
+    /// Expiry is a hard stop, not just a dashboard status: an expired key
+    /// must authenticate nowhere (inference, management, model scoping).
+    /// `expires_at_ms` of 0 or None means the key never expires.
+    pub fn is_expired_at(&self, now: u128) -> bool {
+        matches!(self.expires_at_ms, Some(exp) if exp > 0 && exp <= now)
+    }
+
+    pub fn is_active_at(&self, now: u128) -> bool {
+        self.enabled && !self.is_expired_at(now)
+    }
+}
+
 pub fn now_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -380,6 +393,7 @@ impl ApiKeyStore {
         daily_usage_limit_usd: Option<f64>,
         weekly_usage_limit_usd: Option<f64>,
         chaos_mode_enabled: bool,
+        expires_at_ms: Option<u128>,
     ) -> ApiKeyEntry {
         let entry = ApiKeyEntry {
             id: format!("key_{}", random_hex(8)),
@@ -403,7 +417,7 @@ impl ApiKeyStore {
             } else {
                 "standard".into()
             },
-            expires_at_ms: None,
+            expires_at_ms: expires_at_ms.filter(|exp| *exp > 0),
             cost_usd: 0.0,
             created_at_ms: now_ms(),
             last_used_at_ms: None,
@@ -438,10 +452,8 @@ impl ApiKeyStore {
 
     /// Derived status (parity: 启用 / 已禁用 / 已封禁 / 已过期).
     pub fn status_of(k: &ApiKeyEntry, now: u128) -> &'static str {
-        if let Some(exp) = k.expires_at_ms {
-            if exp > 0 && exp <= now {
-                return "expired";
-            }
+        if k.is_expired_at(now) {
+            return "expired";
         }
         if !k.enabled {
             return if k.key_type == "restricted" { "revoked" } else { "disabled" };
@@ -494,7 +506,10 @@ impl ApiKeyStore {
             }
         }
         if let Some(e) = patch.get("expiresAtMs") {
-            entry.expires_at_ms = e.as_u64().map(|v| v as u128);
+            // null (or 0) clears the expiry; the HTTP layer rejects any
+            // other non-integer shape before this runs, so a malformed
+            // value can never silently un-expire a key.
+            entry.expires_at_ms = e.as_u64().map(|v| v as u128).filter(|exp| *exp > 0);
         }
         // Model access scoping: `all` (default) or `restricted` with an allow
         // list. Absent keys leave the current values untouched, so an
@@ -546,11 +561,12 @@ impl ApiKeyStore {
     }
 
     pub fn matches_enabled(&self, key: &str) -> bool {
+        let now = now_ms();
         self.keys
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|x| x.enabled && x.key == key)
+            .any(|x| x.is_active_at(now) && x.key == key)
     }
 
     /// Does this key admit a request for `model` (a bare id or
@@ -658,6 +674,7 @@ mod auth_tests {
                 None,
                 None,
                 false,
+                None,
             );
             for requested in ["opencode/beam-free", "opencode-zen/beam-free"] {
                 assert!(
@@ -686,6 +703,7 @@ mod auth_tests {
             None,
             None,
             false,
+            None,
         );
 
         // Bare allow-list entry matches any provider carrying the id…
@@ -717,6 +735,7 @@ mod auth_tests {
             None,
             None,
             false,
+            None,
         );
         assert!(store.admits_model(&created, "anything/any-model", false));
         assert!(store.admits_model(&created, "any-combo", true));
@@ -753,11 +772,45 @@ mod auth_tests {
             None,
             None,
             false,
+            None,
         );
         let reloaded = ApiKeyStore::new(dir.path());
         let entry = reloaded.by_key(&created.key).expect("persisted entry");
         assert_eq!(entry.model_access_mode, "restricted");
         assert!(!reloaded.admits_model(&entry, "not-allowed", false));
+    }
+
+    #[test]
+    fn expired_keys_do_not_authenticate() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let past = now_ms() - 1_000;
+        let expired = store.create(
+            "expired", "admin", None, vec![], vec![],
+            false, false, false, None, None, false, Some(past),
+        );
+        assert_eq!(expired.expires_at_ms, Some(past));
+        assert!(expired.is_expired_at(now_ms()));
+        assert!(!expired.is_active_at(now_ms()));
+        assert!(!store.matches_enabled(&expired.key), "expired key must not match");
+        assert_eq!(ApiKeyStore::status_of(&expired, now_ms()), "expired");
+
+        let live = store.create(
+            "live", "default", None, vec![], vec![],
+            false, false, false, None, None, false, Some(now_ms() + 60_000),
+        );
+        assert!(store.matches_enabled(&live.key));
+
+        // Clearing the expiry revives the key; 0 means never expires too.
+        let cleared = store
+            .update_fields(&expired.id, &serde_json::json!({"expiresAtMs": null}))
+            .unwrap();
+        assert_eq!(cleared.expires_at_ms, None);
+        assert!(store.matches_enabled(&expired.key));
+        let zeroed = store
+            .update_fields(&live.id, &serde_json::json!({"expiresAtMs": 0}))
+            .unwrap();
+        assert_eq!(zeroed.expires_at_ms, None);
     }
 
     #[test]

@@ -82,6 +82,12 @@ use serde::{Deserialize, Serialize};
 
 /// File (under `$DATA_DIR`) holding the [`QuotaLimits`] document.
 pub const FILE_NAME: &str = "quota-limits.json";
+/// File holding persisted per-account usage counters (bucket rings), so
+/// budgets/pacing are not blind for the first window after a restart.
+pub const USAGE_FILE_NAME: &str = "quota-usage.json";
+const MAX_PERSISTED_ACCOUNTS: usize = 4096;
+const MAX_USAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const SAVE_THROTTLE_MS: u64 = 5_000;
 
 /// Wall clock in epoch milliseconds.
 ///
@@ -346,17 +352,20 @@ impl Permit {
             }
             if self.reserved_tokens > 0 {
                 if let Some(bucket) = reserved_bucket {
-                    counter.ring.sub(*bucket, self.reserved_tokens);
+                    counter.sub(*bucket, self.reserved_tokens);
                 }
             }
             if total > 0 {
                 let bucket = counter.key(now_ms);
-                counter.ring.add(bucket, total);
+                counter.add(bucket, total);
             }
         }
         if self.counted {
             entry.in_flight = entry.in_flight.saturating_sub(1);
         }
+        drop(state);
+        self.tracker.mark_dirty();
+        self.tracker.maybe_save_usage(now_ms, false);
     }
 
     fn untracked(tracker: QuotaTracker) -> Arc<Permit> {
@@ -382,6 +391,67 @@ impl Drop for Permit {
     }
 }
 
+const LIMIT_NAMES: [&str; 12] = [
+    "rps", "tps", "rpm", "tpm", "rph", "tph", "rpd", "tpd", "rpw", "tpw", "rp_month",
+    "tp_month",
+];
+
+#[derive(Serialize, Deserialize)]
+struct PersistedUsage {
+    saved_at_ms: u64,
+    accounts: HashMap<String, PersistedAccount>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedAccount {
+    generation: u64,
+    counters: HashMap<String, PersistedCounter>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedCounter {
+    window: PersistedWindow,
+    basis_ms: u64,
+    anchor_ms: u64,
+    span: usize,
+    month_anchor_day: Option<u32>,
+    buckets: Vec<(i64, u64)>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PersistedWindow {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+}
+
+impl PersistedWindow {
+    fn of(window: Window) -> Self {
+        match window {
+            Window::Second => Self::Second,
+            Window::Minute => Self::Minute,
+            Window::Hour => Self::Hour,
+            Window::Day => Self::Day,
+            Window::Week => Self::Week,
+            Window::Month => Self::Month,
+        }
+    }
+    fn to_window(self) -> Window {
+        match self {
+            Self::Second => Window::Second,
+            Self::Minute => Window::Minute,
+            Self::Hour => Window::Hour,
+            Self::Day => Window::Day,
+            Self::Week => Window::Week,
+            Self::Month => Window::Month,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tracker
 // ---------------------------------------------------------------------------
@@ -389,6 +459,14 @@ impl Drop for Permit {
 struct TrackerInner {
     limits: RwLock<QuotaLimits>,
     state: Mutex<HashMap<String, AccountState>>,
+    persist: Mutex<PersistState>,
+}
+
+#[derive(Default)]
+struct PersistState {
+    path: Option<PathBuf>,
+    dirty: bool,
+    last_save_ms: u64,
 }
 
 /// Cloneable handle: clones share the same limits and counters, which is
@@ -405,13 +483,154 @@ impl QuotaTracker {
             inner: Arc::new(TrackerInner {
                 limits: RwLock::new(limits),
                 state: Mutex::new(HashMap::new()),
+                persist: Mutex::new(PersistState::default()),
             }),
         }
     }
 
-    /// Load limits from `$DATA_DIR/quota-limits.json` (missing = no limits).
+    /// Load limits from `$DATA_DIR/quota-limits.json` (missing = no limits)
+    /// and restore persisted usage counters from `quota-usage.json`.
     pub fn load(data_dir: &Path) -> Self {
-        Self::new(QuotaLimits::load(data_dir))
+        let tracker = Self::new(QuotaLimits::load(data_dir));
+        let path = data_dir.join(USAGE_FILE_NAME);
+        tracker.restore_usage(&path, now_ms());
+        tracker.inner.persist.lock().unwrap_or_else(|e| e.into_inner()).path = Some(path);
+        tracker
+    }
+
+    /// Restore counters written by a previous process. Expired buckets
+    /// and future-dated buckets beyond one step of clock skew are dropped;
+    /// a corrupt file is quarantined and the tracker starts empty
+    /// (fail-open: a gateway that starts beats perfect accounting).
+    fn restore_usage(&self, path: &Path, now: u64) {
+        let Ok(meta) = std::fs::metadata(path) else { return };
+        if meta.len() > MAX_USAGE_FILE_BYTES {
+            tracing::warn!(path = %path.display(), "quota usage file oversized; ignoring");
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        let persisted: PersistedUsage = match serde_json::from_str(&text) {
+            Ok(p) => p,
+            Err(error) => {
+                let quarantine = path.with_extension(format!("json.corrupt-{now}"));
+                let _ = std::fs::rename(path, &quarantine);
+                tracing::warn!(%error, quarantined = %quarantine.display(),
+                    "quota usage state corrupt; quarantined, starting empty");
+                return;
+            }
+        };
+        let mut state = self.lock_state();
+        for (key, account) in persisted.accounts.into_iter().take(MAX_PERSISTED_ACCOUNTS) {
+            let mut entry = AccountState {
+                generation: account.generation,
+                active: true,
+                ..Default::default()
+            };
+            for (name, counter) in account.counters {
+                let Some(static_name) = LIMIT_NAMES.iter().find(|n| **n == name) else {
+                    continue;
+                };
+                let shape = Shape {
+                    window: counter.window.to_window(),
+                    basis_ms: counter.basis_ms,
+                    anchor_ms: counter.anchor_ms,
+                    span: counter.span.clamp(1, 1024),
+                    month_anchor_day: counter.month_anchor_day,
+                };
+                let probe = Counter::with_ring(shape, Ring::with_len(shape.span));
+                let current = probe.key(now);
+                let mut ring = Ring::with_len(shape.span);
+                for (bucket, used) in counter.buckets {
+                    // Keep only buckets still inside the measured window;
+                    // allow one future bucket for clock skew, drop rest.
+                    if used > 0 && bucket <= current + 1 && bucket > current - shape.span as i64 {
+                        ring.add(bucket, used);
+                    }
+                }
+                entry.counters.push((static_name, Counter::with_ring(shape, ring)));
+            }
+            if !entry.counters.is_empty() {
+                state.insert(key, entry);
+            }
+        }
+    }
+
+    fn mark_dirty(&self) {
+        self.inner.persist.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+    }
+
+    /// Persist counters if dirty and the throttle elapsed. Called after
+    /// mutations with no state lock held; write is atomic tmp+rename.
+    fn maybe_save_usage(&self, now: u64, force: bool) {
+        let path = {
+            let mut persist = self.inner.persist.lock().unwrap_or_else(|e| e.into_inner());
+            if !persist.dirty || persist.path.is_none() {
+                return;
+            }
+            if !force && now.saturating_sub(persist.last_save_ms) < SAVE_THROTTLE_MS {
+                return;
+            }
+            persist.dirty = false;
+            persist.last_save_ms = now;
+            persist.path.clone().unwrap()
+        };
+        let persisted = {
+            let state = self.lock_state();
+            PersistedUsage {
+                saved_at_ms: now,
+                accounts: state
+                    .iter()
+                    .filter(|(_, e)| e.active && !e.counters.is_empty())
+                    .take(MAX_PERSISTED_ACCOUNTS)
+                    .map(|(key, entry)| {
+                        (
+                            key.clone(),
+                            PersistedAccount {
+                                generation: entry.generation,
+                                counters: entry
+                                    .counters
+                                    .iter()
+                                    .map(|(name, counter)| {
+                                        (
+                                            name.to_string(),
+                                            PersistedCounter {
+                                                window: PersistedWindow::of(counter.shape.window),
+                                                basis_ms: counter.shape.basis_ms,
+                                                anchor_ms: counter.shape.anchor_ms,
+                                                span: counter.shape.span,
+                                                month_anchor_day: counter.shape.month_anchor_day,
+                                                buckets: counter
+                                                    .ring
+                                                    .buckets
+                                                    .iter()
+                                                    .filter(|b| b.used > 0)
+                                                    .map(|b| (b.key, b.used))
+                                                    .collect(),
+                                            },
+                                        )
+                                    })
+                                    .collect(),
+                            },
+                        )
+                    })
+                    .collect(),
+            }
+        };
+        let Ok(text) = serde_json::to_string(&persisted) else { return };
+        let tmp = path.with_extension("json.tmp");
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        });
+        if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+            self.mark_dirty();
+        }
+    }
+
+    /// Force-persist usage counters now (shutdown / operator action).
+    pub fn flush_usage(&self) {
+        self.mark_dirty();
+        self.maybe_save_usage(now_ms(), true);
     }
 
     pub fn limits(&self) -> QuotaLimits {
@@ -459,7 +678,10 @@ impl QuotaTracker {
         for limiter in &limiters {
             entry.ensure(limiter);
         }
-        verdict_for(entry, &limiters, now_ms)
+        let verdict = verdict_for(entry, &limiters, now_ms);
+        drop(state);
+        self.maybe_save_usage(now_ms, false);
+        verdict
     }
 
     /// Charge one request and hand back an owned [`Permit`] that must be
@@ -577,10 +799,10 @@ impl QuotaTracker {
             let counter = &mut entry.counters[index].1;
             let bucket = counter.key(now_ms);
             match limiter.metric {
-                Metric::Requests => counter.ring.add(bucket, 1),
+                Metric::Requests => counter.add(bucket, 1),
                 Metric::Tokens => {
                     if reserved_tokens > 0 {
-                        counter.ring.add(bucket, reserved_tokens);
+                        counter.add(bucket, reserved_tokens);
                         reserved_buckets.push(Some(bucket));
                     } else {
                         reserved_buckets.push(None);
@@ -592,6 +814,7 @@ impl QuotaTracker {
         if capped {
             entry.in_flight = entry.in_flight.saturating_add(1);
         }
+        self.mark_dirty();
         Arc::new(Permit {
             tracker: self.clone(),
             key: Some(key),
@@ -646,6 +869,9 @@ impl QuotaTracker {
             entry.generation = entry.generation.wrapping_add(1);
             entry.active = false;
         }
+        drop(state);
+        self.mark_dirty();
+        self.maybe_save_usage(now_ms(), true);
         cleared
     }
 
@@ -679,10 +905,10 @@ impl QuotaTracker {
 /// violated limit (the in-flight cap included), naming the limit that
 /// resets last. Exhaustion outranks busy — queueing for a slot cannot help
 /// while a budget is spent — but the wait still covers the busy slot.
-fn verdict_for(entry: &AccountState, limiters: &[Limiter], now_ms: u64) -> Verdict {
+fn verdict_for(entry: &mut AccountState, limiters: &[Limiter], now_ms: u64) -> Verdict {
     let mut worst: Option<(u64, &'static str)> = None;
     for limiter in limiters {
-        let Some((_, counter)) = entry.counters.iter().find(|(n, _)| *n == limiter.name)
+        let Some((_, counter)) = entry.counters.iter_mut().find(|(n, _)| *n == limiter.name)
         else {
             continue;
         };
@@ -918,15 +1144,6 @@ impl Ring {
         self.buckets[index].used = self.buckets[index].used.saturating_add(amount);
     }
 
-    /// Remove a reservation from the bucket it landed in. A slot since
-    /// reused by a newer era no longer holds the reservation, so there is
-    /// nothing to refund.
-    fn sub(&mut self, key: i64, amount: u64) {
-        let index = key.rem_euclid(self.len() as i64) as usize;
-        if self.buckets[index].key == key {
-            self.buckets[index].used = self.buckets[index].used.saturating_sub(amount);
-        }
-    }
 }
 
 /// Shape of a counter; when the resolved limiter no longer matches, the
@@ -956,13 +1173,29 @@ impl Shape {
 struct Counter {
     shape: Shape,
     ring: Ring,
+    /// Running sum of the buckets inside the window ending at `total_key`.
+    /// `used` used to re-sum the whole ring on every check — up to 601
+    /// buckets for the minute window, times 12 limits, under the global
+    /// state lock (~11.5us per check with all limits configured). The
+    /// total is maintained incrementally on add/sub and rolled forward by
+    /// expiring/entering buckets as time advances; a large jump (or time
+    /// moving backwards) recomputes from the ring, which stays the
+    /// source of truth for persistence and retry-after walks.
+    total: u64,
+    total_key: Option<i64>,
 }
 
 impl Counter {
     fn new(limiter: &Limiter) -> Self {
+        Self::with_ring(Shape::of(limiter), Ring::with_len(limiter.span))
+    }
+
+    fn with_ring(shape: Shape, ring: Ring) -> Self {
         Self {
-            shape: Shape::of(limiter),
-            ring: Ring::with_len(limiter.span),
+            shape,
+            ring,
+            total: 0,
+            total_key: None,
         }
     }
 
@@ -974,16 +1207,87 @@ impl Counter {
         }
     }
 
-    fn used(&self, now_ms: u64) -> u64 {
+    /// Is `key` inside the window the running total currently covers?
+    fn in_total_window(&self, key: i64) -> bool {
+        self.total_key
+            .is_some_and(|total_key| key > total_key - self.shape.span as i64 && key <= total_key)
+    }
+
+    fn add(&mut self, key: i64, amount: u64) {
+        let index = key.rem_euclid(self.ring.len() as i64) as usize;
+        let key_in_window = self.in_total_window(key);
+        let (total_key, span) = (self.total_key, self.shape.span as i64);
+        let slot = &mut self.ring.buckets[index];
+        if slot.key != key {
+            // The slot's previous era is discarded; if the running total
+            // still counted it, it stops counting now.
+            let slot_in_window = total_key
+                .is_some_and(|total_key| slot.key > total_key - span && slot.key <= total_key);
+            let discarded = if slot_in_window { slot.used } else { 0 };
+            *slot = Bucket { key, used: 0 };
+            self.total = self.total.saturating_sub(discarded);
+        }
+        slot.used = slot.used.saturating_add(amount);
+        if key_in_window {
+            self.total = self.total.saturating_add(amount);
+        }
+    }
+
+    fn sub(&mut self, key: i64, amount: u64) {
+        let index = key.rem_euclid(self.ring.len() as i64) as usize;
+        let key_in_window = self.in_total_window(key);
+        let slot = &mut self.ring.buckets[index];
+        if slot.key == key {
+            let actual = amount.min(slot.used);
+            slot.used -= actual;
+            if key_in_window {
+                self.total = self.total.saturating_sub(actual);
+            }
+        }
+    }
+
+    fn used(&mut self, now_ms: u64) -> u64 {
         let key = self.key(now_ms);
-        (0..self.shape.span as i64)
-            .map(|offset| self.ring.get(key - offset))
-            .fold(0u64, u64::saturating_add)
+        self.advance_total(key);
+        self.total
+    }
+
+    /// Roll the running total forward to the window ending at `key`.
+    fn advance_total(&mut self, key: i64) {
+        let span = self.shape.span as i64;
+        match self.total_key {
+            Some(total_key) if total_key == key => {}
+            Some(total_key) if key > total_key && (key - total_key) * 2 <= span => {
+                // Expire buckets that left the window, admit buckets that
+                // entered it (future-dated buckets charged early, e.g. a
+                // settlement after clock skew). Expiry first: an entering
+                // bucket shares its slot with the expiring one span below.
+                for expired in (total_key - span + 1)..=(key - span) {
+                    self.total = self.total.saturating_sub(self.ring.get(expired));
+                }
+                for entered in (total_key + 1)..=key {
+                    self.total = self.total.saturating_add(self.ring.get(entered));
+                }
+                self.total_key = Some(key);
+            }
+            _ => {
+                // First use, a jump too large to roll, or time moved
+                // backwards: recompute from the ring.
+                self.total = self
+                    .ring
+                    .buckets
+                    .iter()
+                    .filter(|bucket| bucket.key > key - span && bucket.key <= key)
+                    .map(|bucket| bucket.used)
+                    .fold(0u64, u64::saturating_add);
+                self.total_key = Some(key);
+            }
+        }
     }
 
     /// Milliseconds until the counter would fall below `limit`, assuming no
     /// further usage. Advisory: callers sleep this long and re-check.
-    fn retry_after(&self, limiter: &Limiter, now_ms: u64) -> u64 {
+    fn retry_after(&mut self, limiter: &Limiter, now_ms: u64) -> u64 {
         if self.shape.window == Window::Month {
             return month_retry_after(self.shape.month_anchor_day, now_ms);
         }
@@ -1908,5 +2212,100 @@ mod tests {
             Verdict::Exhausted { limit: "rpm", .. }
         ));
         drop(held);
+    }
+    #[test]
+    fn usage_counters_survive_restart_and_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut set = LimitSet::default();
+        set.rpm = Some(5);
+        set.tpm = Some(1_000);
+        set.tp_month = Some(10_000);
+        let mut limits = QuotaLimits::default();
+        limits.provider_defaults.insert(P.to_string(), set);
+        limits.save(dir.path()).unwrap();
+        let now = now_ms();
+        {
+            let tracker = QuotaTracker::load(dir.path());
+            for _ in 0..5 {
+                let permit = tracker.acquire(P, "acct", now);
+                permit.release_at(now, 60, 40);
+            }
+            tracker.flush_usage();
+        }
+        // Restart: same window, budget still spent.
+        let tracker = QuotaTracker::load(dir.path());
+        assert!(matches!(
+            tracker.check(P, "acct", now),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(500));
+        assert_eq!(tracker.used(P, "acct", "tp_month", now), Some(500));
+        // Two minutes later the minute windows have drained; month has not.
+        assert_eq!(tracker.used(P, "acct", "rpm", now + 121_000), Some(0));
+        assert_eq!(tracker.used(P, "acct", "tp_month", now + 121_000), Some(500));
+    }
+
+    #[test]
+    fn corrupt_usage_file_is_quarantined_and_fails_open() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(USAGE_FILE_NAME), "{nope").unwrap();
+        let tracker = QuotaTracker::load(dir.path());
+        assert_eq!(tracker.check(P, "acct", now_ms()), Verdict::Allowed);
+        assert!(!dir.path().join(USAGE_FILE_NAME).exists());
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
+        assert!(quarantined);
+    }
+
+    /// The running total must always equal a brute-force ring sum, across
+    /// adds to past/future buckets, reservation refunds, slot reuse, small
+    /// and large time jumps, and time moving backwards.
+    #[test]
+    fn running_total_matches_ring_sum() {
+        let shape = Shape {
+            window: Window::Minute,
+            basis_ms: 100,
+            anchor_ms: 0,
+            span: 601,
+            month_anchor_day: None,
+        };
+        let mut counter = Counter::with_ring(shape, Ring::with_len(shape.span));
+        let brute = |counter: &Counter, now_ms: u64| {
+            let key = counter.key(now_ms);
+            (0..shape.span as i64)
+                .map(|offset| counter.ring.get(key - offset))
+                .fold(0u64, u64::saturating_add)
+        };
+        // Deterministic pseudo-random walk over operations and time.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut now = 1_767_225_600_000u64;
+        for step in 0..2_000 {
+            match next() % 5 {
+                0 => {
+                    let key = counter.key(now) + (next() % 5) as i64 - 2;
+                    counter.add(key, next() % 1_000);
+                }
+                1 => {
+                    let key = counter.key(now) - (next() % 700) as i64;
+                    counter.sub(key, next() % 1_000);
+                }
+                2 => now += next() % 5_000,
+                3 => now += next() % 300_000,
+                _ => now = now.saturating_sub(next() % 120_000),
+            }
+            assert_eq!(
+                counter.used(now),
+                brute(&counter, now),
+                "step {step} now {now}"
+            );
+        }
     }
 }

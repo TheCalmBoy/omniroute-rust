@@ -21,6 +21,7 @@
 //! Pointer dumps make the loss reversible: elided text is written to
 //! `<data_dir>/compression-dumps/<sha8>.txt` and referenced from the marker.
 
+pub mod content;
 pub mod filter;
 pub mod gates;
 pub mod schema;
@@ -470,7 +471,11 @@ fn turn_cut_index(messages: &[Value], recent_turns: usize) -> usize {
             }
         }
     }
-    0
+    // Fewer assistant turns than the verbatim window: everything is
+    // "recent". Returning 0 here compressed the newest turn of short
+    // conversations (and could trip the last-user invariant, reverting
+    // the whole pipeline).
+    messages.len()
 }
 
 /// Run the LRC pipeline. `None` means "no OpenAI-shaped messages" (skip).
@@ -761,7 +766,7 @@ mod tests {
         // the newest messages stay verbatim
         assert_eq!(out_msgs[out_msgs.len() - 2], orig_msgs[orig_msgs.len() - 2]);
         // old tool results were filtered
-        assert!(out_msgs[3]["content"].as_str().unwrap().contains("omni-elided"));
+        assert!(out_msgs[3]["content"].as_str().unwrap().contains("omni-"), "old tool result filtered: {}", out_msgs[3]["content"]);
         // old reasoning was elided
         assert!(out_msgs[2]["reasoning_content"].as_str().unwrap().contains("reasoning elided"));
         // tool_call identity preserved

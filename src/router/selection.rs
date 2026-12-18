@@ -1,0 +1,1069 @@
+//! Cache-aware smart account selection ("best of all worlds").
+//!
+//! Prompt caches live on the provider side, scoped to one account/org and
+//! model. Rotating a multi-turn conversation across keys from different
+//! accounts therefore re-ingests the whole prefix cold on every turn, while
+//! pinning everything to one key burns that key's quota. This module is the
+//! scored middle ground: one selection pass over the accounts that already
+//! passed the hard filters (cooldown, pacing, user quota, model ban — those
+//! stay in `chat_core::admit_account` and always win over affinity).
+//!
+//! Score components, highest first in influence:
+//!   * cache affinity — a conversation pinned to this account (or to a
+//!     configured same-org cache group) gets a bonus that grows with the
+//!     estimated cached-prefix size: a 100k-token context is worth pinning
+//!     hard, a 200-token one-shot is not worth distorting quota spread for;
+//!   * quota headroom from the smart-429 learner + user limits (0..=1);
+//!   * in-flight load, recent latency and error rate (EWMA per account);
+//!   * relative provider cost (small tiebreak term);
+//!   * rendezvous (highest-random-weight) assignment for *new*
+//!     conversations, weighted by headroom, so fresh conversations spread
+//!     deterministically across the pool instead of hammering key #1, and
+//!     the same conversation keeps landing on the same account even before
+//!     a pin is recorded.
+//!
+//! Hysteresis: the pinned account's bonus is the hysteresis. A challenger
+//! only wins when its headroom/load advantage outweighs the affinity bonus,
+//! or when the pinned account's headroom falls below the configured break
+//! threshold (then affinity is ignored — quota survival beats cache). A
+//! 429/quota failover re-pins to the sibling that served, recording the
+//! cold-ingest cost; there is no automatic return to the original account
+//! until its score clearly wins again, which prevents flapping.
+//!
+//! Privacy: pins are keyed by a SHA-256 hash of session id / prompt-cache
+//! key / stable prefix (system + tools + first messages). Prompt text is
+//! never stored, logged, or persisted — only the hash, the account key,
+//! timestamps and an estimated prefix token count.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub const FILE_NAME: &str = "selection-affinity.json";
+const MAX_PINS: usize = 4096;
+const MAX_ACCOUNT_STATS: usize = 4096;
+const SAVE_THROTTLE_MS: u64 = 5_000;
+/// Assumed cache-read discount vs fresh ingestion, for savings estimates.
+const CACHE_READ_DISCOUNT: f64 = 0.9;
+
+/// How accounts are picked from the eligible pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelectionMode {
+    /// Scored: affinity + headroom + load + latency + error + cost.
+    #[default]
+    Smart,
+    /// Pre-smart behaviour: most headroom, then least recently used.
+    Headroom,
+    /// Plain rotation through the pool in declared order.
+    RoundRobin,
+}
+
+impl SelectionMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "smart" => Some(Self::Smart),
+            "headroom" => Some(Self::Headroom),
+            "round-robin" | "roundrobin" | "rr" => Some(Self::RoundRobin),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Headroom => "headroom",
+            Self::RoundRobin => "round-robin",
+        }
+    }
+}
+
+/// Operator-tunable selection knobs (dashboard settings group `selection`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelectionConfig {
+    pub mode: SelectionMode,
+    /// How long a conversation pin stays warm. Aligned to provider prompt
+    /// cache lifetimes (minutes to an hour); 0 disables affinity.
+    pub affinity_ttl_seconds: u64,
+    /// Pinned account headroom (0..=1) below which affinity is ignored and
+    /// the conversation moves before the key 429s.
+    pub break_headroom_threshold: f64,
+    /// Extra score margin a challenger needs over the pinned account.
+    pub hysteresis: f64,
+    /// connection_id -> cache group label. Accounts sharing a group label
+    /// are treated as one org for cache warmth (same-org keys share the
+    /// provider-side cache). Unlisted accounts are their own group.
+    pub cache_groups: HashMap<String, String>,
+}
+
+impl Default for SelectionConfig {
+    fn default() -> Self {
+        Self {
+            mode: SelectionMode::Smart,
+            affinity_ttl_seconds: 1_800,
+            break_headroom_threshold: 0.05,
+            hysteresis: 0.35,
+            cache_groups: HashMap::new(),
+        }
+    }
+}
+
+impl SelectionConfig {
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.affinity_ttl_seconds > 86_400 {
+            errors.push("selection.affinity_ttl_seconds: must be at most 86400".into());
+        }
+        if !(0.0..=1.0).contains(&self.break_headroom_threshold) {
+            errors.push("selection.break_headroom_threshold: must be between 0.0 and 1.0".into());
+        }
+        if !(0.0..=5.0).contains(&self.hysteresis) {
+            errors.push("selection.hysteresis: must be between 0.0 and 5.0".into());
+        }
+        if self.cache_groups.len() > 4096 {
+            errors.push("selection.cache_groups: at most 4096 entries".into());
+        }
+        for (id, group) in &self.cache_groups {
+            if id.trim().is_empty() || group.trim().is_empty() || group.len() > 128 {
+                errors.push("selection.cache_groups: ids and labels must be non-empty, labels at most 128 chars".into());
+                break;
+            }
+        }
+        errors
+    }
+
+    fn group_of<'a>(&'a self, account_key: &'a str) -> &'a str {
+        self.cache_groups
+            .get(account_key)
+            .map(String::as_str)
+            .unwrap_or(account_key)
+    }
+}
+
+/// Why an account was chosen; recorded in request log/history + stats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionReason {
+    /// Pinned account kept (cache warm).
+    AffinityHit,
+    /// Same cache group as the pin (org-shared cache warm).
+    AffinityGroup,
+    /// New conversation assigned by weighted rendezvous spread.
+    NewConversation,
+    /// Pin existed but headroom/load clearly beat it, or pin account was
+    /// hard-filtered; conversation moved (cold ingest).
+    AffinityBroken,
+    /// Tiny/one-shot request: affinity deliberately not applied.
+    Spread,
+    /// Legacy headroom mode.
+    Headroom,
+    /// Legacy round-robin mode.
+    RoundRobin,
+    /// Only one eligible account.
+    OnlyAccount,
+}
+
+impl SelectionReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AffinityHit => "affinity-hit",
+            Self::AffinityGroup => "affinity-group",
+            Self::NewConversation => "new-conversation",
+            Self::AffinityBroken => "affinity-broken",
+            Self::Spread => "spread",
+            Self::Headroom => "headroom",
+            Self::RoundRobin => "round-robin",
+            Self::OnlyAccount => "only-account",
+        }
+    }
+}
+
+/// Identity of one conversation for affinity purposes. Hash only.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AffinityKey(pub String);
+
+fn hash_hex(parts: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    hex16(&hasher.finalize())
+}
+
+fn hex16(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xF) as usize] as char);
+    }
+    out
+}
+
+/// Derive the affinity key + estimated cacheable-prefix tokens for a request.
+///
+/// Identity precedence: explicit session id (header) > `prompt_cache_key` >
+/// body `user`/`metadata.user_id` combined with the stable prefix hash >
+/// stable prefix hash alone. The stable prefix is system + tools + the
+/// first two messages: identical across turns of one conversation, distinct
+/// across conversations sharing a system prompt only when early turns differ.
+/// `est_prefix_tokens` approximates everything except the final message —
+/// the part a warm cache would serve.
+pub fn affinity_for_request(
+    session_id: Option<&str>,
+    body: &Value,
+    est_prompt_tokens: u64,
+) -> (AffinityKey, u64) {
+    let prefix_hash = stable_prefix_hash(body);
+    let explicit = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            body.get("prompt_cache_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let key = match explicit {
+        Some(id) => hash_hex(&[b"session", id.as_bytes(), prefix_hash.as_bytes()]),
+        None => {
+            let user = body
+                .get("user")
+                .and_then(Value::as_str)
+                .or_else(|| body.pointer("/metadata/user_id").and_then(Value::as_str))
+                .unwrap_or("");
+            hash_hex(&[b"prefix", user.as_bytes(), prefix_hash.as_bytes()])
+        }
+    };
+    let last_tokens = last_message_tokens(body);
+    let est_prefix = est_prompt_tokens.saturating_sub(last_tokens);
+    (AffinityKey(key), est_prefix)
+}
+
+/// Hash the stable prefix: each component's JSON spelling appended to one
+/// reusable buffer, hashed once. The old path built a String per
+/// component and copied them into a Vec; streaming into the hasher
+/// through a `Write` sink was measured slower (serde_json's writer emits
+/// many small fragments). Buffer-append keeps the fast Vec serializer and
+/// the original hash values, so existing pins stay valid.
+fn stable_prefix_hash(body: &Value) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
+    if let Some(system) = body.get("system") {
+        let _ = serde_json::to_writer(&mut out, system);
+    }
+    if let Some(tools) = body.get("tools") {
+        let _ = serde_json::to_writer(&mut out, tools);
+    }
+    if let Some(instructions) = body.get("instructions") {
+        let _ = serde_json::to_writer(&mut out, instructions);
+    }
+    // OpenAI/Claude messages, Gemini contents, Responses input.
+    for field in ["messages", "contents", "input"] {
+        if let Some(items) = body.get(field).and_then(Value::as_array) {
+            // System/developer turns + first user turn: stable across the
+            // conversation's life. Later turns grow the prefix but the head
+            // identifies the conversation.
+            for item in items {
+                let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+                let _ = serde_json::to_writer(&mut out, item);
+                if role != "system" && role != "developer" {
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if out.is_empty() {
+        // Legacy completions prompt / unknown shape: hash a bounded head.
+        if let Some(prompt) = body.get("prompt").and_then(Value::as_str) {
+            out.extend_from_slice(&prompt.as_bytes()[..prompt.len().min(4096)]);
+        }
+    }
+    hash_hex(&[&out])
+}
+
+fn last_message_tokens(body: &Value) -> u64 {
+    /// Counts serialized bytes without materialising them.
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 += data.len() as u64;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for field in ["messages", "contents", "input"] {
+        if let Some(items) = body.get(field).and_then(Value::as_array) {
+            if let Some(last) = items.last() {
+                let mut counter = Counter(0);
+                let _ = serde_json::to_writer(&mut counter, last);
+                return counter.0 / 4;
+            }
+        }
+    }
+    0
+}
+
+/// Affinity bonus scale: negligible under ~1k prefix tokens, saturating
+/// around 64k+. Log scale because cache value is proportional to tokens
+/// saved while headroom is a fraction.
+pub fn affinity_bonus(est_prefix_tokens: u64) -> f64 {
+    if est_prefix_tokens < 1_024 {
+        return 0.0;
+    }
+    ((est_prefix_tokens as f64 / 1_024.0).log2()).clamp(0.0, 6.0) * 0.55
+}
+
+/// Signals for one eligible account at selection time.
+#[derive(Debug, Clone)]
+pub struct AccountSignals {
+    /// Stable account identity (quota key / connection id).
+    pub account_key: String,
+    /// Learned+user-limit headroom 0..=1 (1 = empty windows).
+    pub headroom: f64,
+    pub inflight: i64,
+    pub last_used_ms: u64,
+    /// Relative unit cost (0 local .. 2 premium), tiebreak only.
+    pub cost: u64,
+    /// Declared pool position, final tiebreak.
+    pub index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Warmth {
+    Same,
+    Group,
+    Cold,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Pin {
+    provider: String,
+    model: String,
+    account_key: String,
+    group: String,
+    est_prefix_tokens: u64,
+    created_ms: u64,
+    last_seen_ms: u64,
+    hits: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AccountStats {
+    ewma_latency_ms: f64,
+    ewma_error_rate: f64,
+    samples: u64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct SelectionStats {
+    selections: u64,
+    affinity_hits: u64,
+    affinity_group_hits: u64,
+    new_conversations: u64,
+    affinity_broken: u64,
+    spreads: u64,
+    cold_ingest_tokens: u64,
+    est_cache_saved_tokens: u64,
+    reason_counts: HashMap<String, u64>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Persisted {
+    pins: HashMap<String, Pin>,
+    #[serde(default)]
+    stats: SelectionStats,
+}
+
+#[derive(Default)]
+struct Inner {
+    pins: HashMap<String, Pin>,
+    account_stats: HashMap<String, AccountStats>,
+    stats: SelectionStats,
+    dirty: bool,
+    last_save_ms: u64,
+}
+
+/// Affinity pins + per-account EWMA + selection stats, persisted bounded.
+pub struct SelectionStore {
+    inner: Mutex<Inner>,
+    path: Option<PathBuf>,
+}
+
+impl Default for SelectionStore {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl SelectionStore {
+    pub fn new(data_dir: Option<&Path>) -> Self {
+        let path = data_dir.map(|dir| dir.join(FILE_NAME));
+        let mut inner = Inner::default();
+        if let Some(path) = &path {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                match serde_json::from_str::<Persisted>(&text) {
+                    Ok(persisted) => {
+                        inner.pins = persisted.pins;
+                        inner.stats = persisted.stats;
+                    }
+                    Err(error) => {
+                        let quarantine = path.with_extension(format!(
+                            "json.corrupt-{}",
+                            crate::router::quota::now_ms()
+                        ));
+                        let _ = std::fs::rename(path, &quarantine);
+                        tracing::warn!(%error, quarantined = %quarantine.display(),
+                            "selection affinity state corrupt; quarantined, starting fresh");
+                    }
+                }
+            }
+        }
+        Self { inner: Mutex::new(inner), path }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn maybe_save(&self, inner: &mut Inner, now_ms: u64, force: bool) {
+        if !inner.dirty {
+            return;
+        }
+        if !force && now_ms.saturating_sub(inner.last_save_ms) < SAVE_THROTTLE_MS {
+            return;
+        }
+        let Some(path) = &self.path else {
+            inner.dirty = false;
+            return;
+        };
+        let persisted = Persisted {
+            pins: inner.pins.clone(),
+            stats: inner.stats.clone(),
+        };
+        let Ok(text) = serde_json::to_string(&persisted) else { return };
+        if crate::write_secret_file(path, &text).is_ok() {
+            inner.dirty = false;
+            inner.last_save_ms = now_ms;
+        }
+    }
+
+    pub fn flush(&self, now_ms: u64) {
+        let mut inner = self.lock();
+        inner.dirty = true;
+        self.maybe_save(&mut inner, now_ms, true);
+    }
+
+    fn pin_key(provider: &str, model: &str, key: &AffinityKey) -> String {
+        format!("{provider}\u{1f}{model}\u{1f}{}", key.0)
+    }
+
+    /// Live pin for this conversation, expiring stale entries on read.
+    fn live_pin(
+        inner: &mut Inner,
+        provider: &str,
+        model: &str,
+        key: &AffinityKey,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Option<Pin> {
+        if ttl_ms == 0 {
+            return None;
+        }
+        let pin_key = Self::pin_key(provider, model, key);
+        let expired = inner
+            .pins
+            .get(&pin_key)
+            .is_some_and(|pin| now_ms.saturating_sub(pin.last_seen_ms) > ttl_ms);
+        if expired {
+            inner.pins.remove(&pin_key);
+            inner.dirty = true;
+            return None;
+        }
+        inner.pins.get(&pin_key).cloned()
+    }
+
+    /// Record that `account_key` served this conversation. Creates or
+    /// moves the pin; a move counts the cold ingest. `warm` says the
+    /// serving account already held the cache (same account/group), so no
+    /// cold cost is charged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_served(
+        &self,
+        config: &SelectionConfig,
+        provider: &str,
+        model: &str,
+        key: &AffinityKey,
+        account_key: &str,
+        est_prefix_tokens: u64,
+        now_ms: u64,
+    ) {
+        if config.affinity_ttl_seconds == 0 {
+            return;
+        }
+        let mut inner = self.lock();
+        let pin_key = Self::pin_key(provider, model, key);
+        let group = config.group_of(account_key).to_string();
+        let existing_warm = inner
+            .pins
+            .get(&pin_key)
+            .map(|pin| pin.account_key == account_key || pin.group == group);
+        match existing_warm {
+            Some(warm) => {
+                if !warm {
+                    inner.stats.cold_ingest_tokens = inner
+                        .stats
+                        .cold_ingest_tokens
+                        .saturating_add(est_prefix_tokens);
+                } else {
+                    inner.stats.est_cache_saved_tokens = inner
+                        .stats
+                        .est_cache_saved_tokens
+                        .saturating_add((est_prefix_tokens as f64 * CACHE_READ_DISCOUNT) as u64);
+                }
+                let pin = inner.pins.get_mut(&pin_key).unwrap();
+                if warm {
+                    pin.hits += 1;
+                }
+                pin.account_key = account_key.to_string();
+                pin.group = group;
+                pin.est_prefix_tokens = pin.est_prefix_tokens.max(est_prefix_tokens);
+                pin.last_seen_ms = now_ms;
+            }
+            None => {
+                if inner.pins.len() >= MAX_PINS {
+                    if let Some(victim) = inner
+                        .pins
+                        .iter()
+                        .min_by_key(|(_, pin)| pin.last_seen_ms)
+                        .map(|(k, _)| k.clone())
+                    {
+                        inner.pins.remove(&victim);
+                    }
+                }
+                inner.pins.insert(
+                    pin_key,
+                    Pin {
+                        provider: provider.to_string(),
+                        model: model.to_string(),
+                        account_key: account_key.to_string(),
+                        group,
+                        est_prefix_tokens,
+                        created_ms: now_ms,
+                        last_seen_ms: now_ms,
+                        hits: 0,
+                    },
+                );
+            }
+        }
+        inner.dirty = true;
+        self.maybe_save(&mut inner, now_ms, false);
+    }
+
+    /// EWMA latency/error per account, fed from dispatch outcomes.
+    pub fn record_outcome(&self, account_key: &str, latency_ms: u64, success: bool) {
+        let mut inner = self.lock();
+        if inner.account_stats.len() >= MAX_ACCOUNT_STATS
+            && !inner.account_stats.contains_key(account_key)
+        {
+            if let Some(victim) = inner
+                .account_stats
+                .iter()
+                .min_by_key(|(_, s)| s.samples)
+                .map(|(k, _)| k.clone())
+            {
+                inner.account_stats.remove(&victim);
+            }
+        }
+        let stats = inner.account_stats.entry(account_key.to_string()).or_default();
+        let alpha = if stats.samples == 0 { 1.0 } else { 0.2 };
+        stats.ewma_latency_ms += alpha * (latency_ms as f64 - stats.ewma_latency_ms);
+        let error = if success { 0.0 } else { 1.0 };
+        stats.ewma_error_rate += alpha * (error - stats.ewma_error_rate);
+        stats.samples += 1;
+    }
+
+    /// Pick one account from the eligible pool. Hard filters already ran;
+    /// every entry here may serve. Returns (index into `accounts`, reason).
+    #[allow(clippy::too_many_arguments)]
+    pub fn select(
+        &self,
+        config: &SelectionConfig,
+        provider: &str,
+        model: &str,
+        key: &AffinityKey,
+        est_prefix_tokens: u64,
+        accounts: &[AccountSignals],
+        rotation_offset: usize,
+        now_ms: u64,
+    ) -> (usize, SelectionReason) {
+        debug_assert!(!accounts.is_empty());
+        if accounts.len() == 1 {
+            self.note_reason(SelectionReason::OnlyAccount, now_ms);
+            return (0, SelectionReason::OnlyAccount);
+        }
+        let (index, reason) = match config.mode {
+            SelectionMode::RoundRobin => {
+                let start = rotation_offset % accounts.len();
+                let index = accounts
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, a)| (a.index + accounts.len() - start) % accounts.len())
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                (index, SelectionReason::RoundRobin)
+            }
+            SelectionMode::Headroom => {
+                let index = accounts
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| {
+                        a.headroom
+                            .partial_cmp(&b.headroom)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(b.last_used_ms.cmp(&a.last_used_ms))
+                            .then(b.index.cmp(&a.index))
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                (index, SelectionReason::Headroom)
+            }
+            SelectionMode::Smart => self.select_smart(
+                config,
+                provider,
+                model,
+                key,
+                est_prefix_tokens,
+                accounts,
+                now_ms,
+            ),
+        };
+        self.note_reason(reason, now_ms);
+        (index, reason)
+    }
+
+    fn note_reason(&self, reason: SelectionReason, now_ms: u64) {
+        let mut inner = self.lock();
+        inner.stats.selections += 1;
+        *inner
+            .stats
+            .reason_counts
+            .entry(reason.as_str().to_string())
+            .or_default() += 1;
+        match reason {
+            SelectionReason::AffinityHit => inner.stats.affinity_hits += 1,
+            SelectionReason::AffinityGroup => inner.stats.affinity_group_hits += 1,
+            SelectionReason::NewConversation => inner.stats.new_conversations += 1,
+            SelectionReason::AffinityBroken => inner.stats.affinity_broken += 1,
+            SelectionReason::Spread => inner.stats.spreads += 1,
+            _ => {}
+        }
+        inner.dirty = true;
+        self.maybe_save(&mut inner, now_ms, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_smart(
+        &self,
+        config: &SelectionConfig,
+        provider: &str,
+        model: &str,
+        key: &AffinityKey,
+        est_prefix_tokens: u64,
+        accounts: &[AccountSignals],
+        now_ms: u64,
+    ) -> (usize, SelectionReason) {
+        let ttl_ms = config.affinity_ttl_seconds.saturating_mul(1_000);
+        let (pin, account_stats) = {
+            let mut inner = self.lock();
+            let pin = Self::live_pin(&mut inner, provider, model, key, ttl_ms, now_ms);
+            let stats: HashMap<String, AccountStats> = accounts
+                .iter()
+                .filter_map(|a| {
+                    inner
+                        .account_stats
+                        .get(&a.account_key)
+                        .map(|s| (a.account_key.clone(), s.clone()))
+                })
+                .collect();
+            (pin, stats)
+        };
+        let bonus = affinity_bonus(est_prefix_tokens);
+        let warmth = |account: &AccountSignals| -> Warmth {
+            match &pin {
+                None => Warmth::Cold,
+                Some(pin) if pin.account_key == account.account_key => Warmth::Same,
+                Some(pin) if pin.group == config.group_of(&account.account_key) => {
+                    Warmth::Group
+                }
+                Some(_) => Warmth::Cold,
+            }
+        };
+        // Quota survival beats cache: a pinned account about to run dry
+        // loses its bonus entirely so the conversation moves *before* 429.
+        let pin_critical = pin.as_ref().is_some_and(|pin| {
+            accounts
+                .iter()
+                .find(|a| a.account_key == pin.account_key)
+                .is_some_and(|a| a.headroom < config.break_headroom_threshold)
+        });
+        let score = |account: &AccountSignals| -> f64 {
+            let mut score = account.headroom.clamp(0.0, 1.0) * 3.0;
+            score -= (account.inflight.max(0) as f64) * 0.35;
+            if let Some(stats) = account_stats.get(&account.account_key) {
+                if stats.samples > 0 {
+                    // 0 at <=200ms, -1 at ~3.2s, capped.
+                    score -= ((stats.ewma_latency_ms.max(1.0) / 200.0).log2() * 0.25)
+                        .clamp(0.0, 1.0);
+                    score -= stats.ewma_error_rate.clamp(0.0, 1.0) * 1.5;
+                }
+            }
+            score -= account.cost as f64 * 0.05;
+            if !pin_critical {
+                match warmth(account) {
+                    Warmth::Same => score += bonus + config.hysteresis,
+                    Warmth::Group => score += bonus * 0.9 + config.hysteresis * 0.5,
+                    Warmth::Cold => {}
+                }
+            }
+            if pin.is_none() && bonus > 0.0 {
+                // Weighted rendezvous for conversations worth pinning:
+                // deterministic per conversation, spread proportional to
+                // headroom across the pool. Tiny one-shots skip it and
+                // spread by headroom / least-recently-used instead.
+                score += rendezvous(key, &account.account_key)
+                    * (0.25 + account.headroom.clamp(0.0, 1.0));
+            }
+            score
+        };
+        let index = accounts
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                score(a)
+                    .partial_cmp(&score(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(b.last_used_ms.cmp(&a.last_used_ms))
+                    .then(b.index.cmp(&a.index))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let reason = match (&pin, warmth(&accounts[index])) {
+            (Some(_), Warmth::Same) => SelectionReason::AffinityHit,
+            (Some(_), Warmth::Group) => SelectionReason::AffinityGroup,
+            (Some(_), Warmth::Cold) => SelectionReason::AffinityBroken,
+            (None, _) if bonus == 0.0 => SelectionReason::Spread,
+            (None, _) => SelectionReason::NewConversation,
+        };
+        (index, reason)
+    }
+
+    pub fn snapshot_json(&self, config: &SelectionConfig, now_ms: u64) -> Value {
+        let mut inner = self.lock();
+        let ttl_ms = config.affinity_ttl_seconds.saturating_mul(1_000);
+        if ttl_ms > 0 {
+            inner
+                .pins
+                .retain(|_, pin| now_ms.saturating_sub(pin.last_seen_ms) <= ttl_ms);
+        }
+        let stats = &inner.stats;
+        let pinned_selections = stats.affinity_hits
+            + stats.affinity_group_hits
+            + stats.affinity_broken;
+        let hit_rate = if pinned_selections > 0 {
+            (stats.affinity_hits + stats.affinity_group_hits) as f64
+                / pinned_selections as f64
+        } else {
+            0.0
+        };
+        json!({
+            "mode": config.mode.as_str(),
+            "affinityTtlSeconds": config.affinity_ttl_seconds,
+            "breakHeadroomThreshold": config.break_headroom_threshold,
+            "hysteresis": config.hysteresis,
+            "pins": inner.pins.len(),
+            "selections": stats.selections,
+            "affinityHits": stats.affinity_hits,
+            "affinityGroupHits": stats.affinity_group_hits,
+            "affinityBroken": stats.affinity_broken,
+            "newConversations": stats.new_conversations,
+            "spreads": stats.spreads,
+            "affinityHitRate": hit_rate,
+            "coldIngestTokens": stats.cold_ingest_tokens,
+            "estCacheSavedTokens": stats.est_cache_saved_tokens,
+            "reasonCounts": stats.reason_counts,
+        })
+    }
+}
+
+/// Highest-random-weight component in [0, 1): stable for a given
+/// (conversation, account) pair, independent across accounts.
+fn rendezvous(key: &AffinityKey, account_key: &str) -> f64 {
+    let digest = hash_hex(&[key.0.as_bytes(), account_key.as_bytes()]);
+    let head = u64::from_str_radix(&digest[..16], 16).unwrap_or(0);
+    (head >> 11) as f64 / (1u64 << 53) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accounts(n: usize, headroom: f64) -> Vec<AccountSignals> {
+        (0..n)
+            .map(|i| AccountSignals {
+                account_key: format!("conn-{i}"),
+                headroom,
+                inflight: 0,
+                last_used_ms: 0,
+                cost: 1,
+                index: i,
+            })
+            .collect()
+    }
+
+    fn key(id: &str) -> AffinityKey {
+        AffinityKey(hash_hex(&[id.as_bytes()]))
+    }
+
+    #[test]
+    fn affinity_key_is_stable_across_turns_and_hides_text() {
+        let turn1 = json!({"model":"m","system":"secret system","tools":[{"name":"t"}],
+            "messages":[{"role":"user","content":"hello secret"}]});
+        let turn2 = json!({"model":"m","system":"secret system","tools":[{"name":"t"}],
+            "messages":[{"role":"user","content":"hello secret"},
+                        {"role":"assistant","content":"hi"},
+                        {"role":"user","content":"next question"}]});
+        let (k1, _) = affinity_for_request(None, &turn1, 10_000);
+        let (k2, prefix2) = affinity_for_request(None, &turn2, 10_000);
+        assert_eq!(k1, k2);
+        assert!(!k1.0.contains("secret"));
+        assert!(prefix2 < 10_000);
+        let (k3, _) = affinity_for_request(Some("sess-1"), &turn1, 10_000);
+        let (k4, _) = affinity_for_request(Some("sess-1"), &turn2, 10_000);
+        assert_eq!(k3, k4);
+        assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn same_conversation_stays_pinned_and_new_ones_spread() {
+        let store = SelectionStore::default();
+        let config = SelectionConfig::default();
+        let pool = accounts(5, 0.9);
+        let mut first_picks = std::collections::HashSet::new();
+        for conv in 0..40 {
+            let k = key(&format!("conv-{conv}"));
+            let (index, reason) =
+                store.select(&config, "p", "m", &k, 50_000, &pool, conv, 1_000);
+            assert_eq!(reason, SelectionReason::NewConversation);
+            first_picks.insert(index);
+            store.record_served(&config, "p", "m", &k, &pool[index].account_key, 50_000, 1_000);
+            for turn in 0..5 {
+                let (again, reason) = store.select(
+                    &config, "p", "m", &k, 50_000, &pool, conv + turn, 2_000,
+                );
+                assert_eq!(again, index, "turn {turn} moved accounts");
+                assert_eq!(reason, SelectionReason::AffinityHit);
+            }
+        }
+        assert!(first_picks.len() >= 3, "spread too narrow: {first_picks:?}");
+    }
+
+    #[test]
+    fn huge_prefix_pins_harder_than_tiny() {
+        let store = SelectionStore::default();
+        let config = SelectionConfig::default();
+        let k = key("conv");
+        store.record_served(&config, "p", "m", &k, "conn-0", 100_000, 1_000);
+        let mut pool = accounts(2, 0.9);
+        pool[0].headroom = 0.25; // pinned account much busier
+        pool[1].headroom = 0.95;
+        let (index, reason) = store.select(&config, "p", "m", &k, 100_000, &pool, 0, 2_000);
+        assert_eq!((index, reason), (0, SelectionReason::AffinityHit));
+        // Same headroom gap, tiny prefix: affinity is worth nothing, move.
+        let (index, reason) = store.select(&config, "p", "m", &k, 200, &pool, 0, 2_000);
+        assert_eq!((index, reason), (1, SelectionReason::AffinityBroken));
+    }
+
+    #[test]
+    fn critical_headroom_breaks_pin_before_429() {
+        let store = SelectionStore::default();
+        let config = SelectionConfig::default();
+        let k = key("conv");
+        store.record_served(&config, "p", "m", &k, "conn-0", 100_000, 1_000);
+        let mut pool = accounts(2, 0.9);
+        pool[0].headroom = 0.01; // below break threshold
+        let (index, reason) = store.select(&config, "p", "m", &k, 100_000, &pool, 0, 2_000);
+        assert_eq!((index, reason), (1, SelectionReason::AffinityBroken));
+        // Failover re-pins; next turn sticks to the sibling.
+        store.record_served(&config, "p", "m", &k, "conn-1", 100_000, 3_000);
+        pool[0].headroom = 0.9;
+        let (index, reason) = store.select(&config, "p", "m", &k, 100_000, &pool, 0, 4_000);
+        assert_eq!((index, reason), (1, SelectionReason::AffinityHit));
+    }
+
+    #[test]
+    fn same_group_account_counts_as_warm() {
+        let store = SelectionStore::default();
+        let mut config = SelectionConfig::default();
+        config.cache_groups.insert("conn-0".into(), "org-a".into());
+        config.cache_groups.insert("conn-1".into(), "org-a".into());
+        let k = key("conv");
+        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 1_000);
+        // conn-0 hard-filtered out of the pool; conn-1 shares the org cache.
+        let pool = vec![accounts(3, 0.9)[1].clone(), accounts(3, 0.9)[2].clone()];
+        let (index, reason) = store.select(&config, "p", "m", &k, 50_000, &pool, 0, 2_000);
+        assert_eq!(pool[index].account_key, "conn-1");
+        assert_eq!(reason, SelectionReason::AffinityGroup);
+    }
+
+    #[test]
+    fn ttl_expiry_and_persistence_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "omniroute-selection-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = SelectionConfig {
+            affinity_ttl_seconds: 60,
+            ..SelectionConfig::default()
+        };
+        let k = key("conv");
+        {
+            let store = SelectionStore::new(Some(&dir));
+            store.record_served(&config, "p", "m", &k, "conn-2", 50_000, 10_000);
+            store.flush(10_000);
+        }
+        let text = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(!text.contains("secret"), "no prompt text persisted: {text}");
+        let store = SelectionStore::new(Some(&dir));
+        let pool = accounts(4, 0.9);
+        let (index, reason) = store.select(&config, "p", "m", &k, 50_000, &pool, 0, 20_000);
+        assert_eq!((index, reason), (2, SelectionReason::AffinityHit));
+        // Past TTL: pin gone, treated as new.
+        let (_, reason) = store.select(&config, "p", "m", &k, 50_000, &pool, 0, 200_000);
+        assert_eq!(reason, SelectionReason::NewConversation);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_modes_still_work() {
+        let store = SelectionStore::default();
+        let pool = accounts(3, 0.5);
+        let rr = SelectionConfig {
+            mode: SelectionMode::RoundRobin,
+            ..SelectionConfig::default()
+        };
+        let picks: Vec<usize> = (0..3)
+            .map(|offset| {
+                store
+                    .select(&rr, "p", "m", &key("c"), 50_000, &pool, offset, 1_000)
+                    .0
+            })
+            .collect();
+        assert_eq!(picks, vec![0, 1, 2]);
+        let mut pool = accounts(3, 0.5);
+        pool[2].headroom = 0.99;
+        let headroom = SelectionConfig {
+            mode: SelectionMode::Headroom,
+            ..SelectionConfig::default()
+        };
+        let (index, reason) =
+            store.select(&headroom, "p", "m", &key("c"), 50_000, &pool, 0, 1_000);
+        assert_eq!((index, reason), (2, SelectionReason::Headroom));
+    }
+
+    /// Multi-turn simulation: 24 conversations x 25 turns, 6 accounts,
+    /// per-account budget of 90 requests in the run window, cache warm only
+    /// on the account that served the previous turn (within TTL). Round
+    /// robin rotates every turn; smart pins conversations and spreads new
+    /// ones. Counts cache hits and quota refusals (429s).
+    #[test]
+    fn simulation_smart_beats_round_robin_on_cache_and_quota() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mode {
+            RoundRobin,
+            Smart,
+        }
+        fn run(mode: Mode) -> (u64, u64, u64) {
+            let store = SelectionStore::default();
+            let config = SelectionConfig {
+                mode: match mode {
+                    Mode::RoundRobin => SelectionMode::RoundRobin,
+                    Mode::Smart => SelectionMode::Smart,
+                },
+                ..SelectionConfig::default()
+            };
+            let n_accounts = 6usize;
+            let budget = 90u64;
+            let mut used = vec![0u64; n_accounts];
+            let mut warm_on: HashMap<usize, usize> = HashMap::new();
+            let (mut hits, mut refusals, mut served) = (0u64, 0u64, 0u64);
+            let mut cursor = 0usize;
+            for turn in 0..25u64 {
+                for conv in 0..25usize {
+                    let now = 1_000 + turn * 60_000;
+                    // Eligible = budget left; headroom = remaining fraction.
+                    let pool: Vec<AccountSignals> = (0..n_accounts)
+                        .filter(|&i| used[i] < budget)
+                        .map(|i| AccountSignals {
+                            account_key: format!("conn-{i}"),
+                            headroom: 1.0 - used[i] as f64 / budget as f64,
+                            inflight: 0,
+                            last_used_ms: 0,
+                            cost: 1,
+                            index: i,
+                        })
+                        .collect();
+                    if pool.is_empty() {
+                        refusals += 1;
+                        continue;
+                    }
+                    let k = key(&format!("conv-{conv}"));
+                    let (pick, _) =
+                        store.select(&config, "p", "m", &k, 60_000, &pool, cursor, now);
+                    cursor += 1;
+                    let account = pool[pick].index;
+                    if warm_on.get(&conv) == Some(&account) {
+                        hits += 1;
+                    }
+                    used[account] += 1;
+                    served += 1;
+                    warm_on.insert(conv, account);
+                    store.record_served(
+                        &config,
+                        "p",
+                        "m",
+                        &k,
+                        &format!("conn-{account}"),
+                        60_000,
+                        now,
+                    );
+                }
+            }
+            (hits, refusals, served)
+        }
+        let (rr_hits, rr_refusals, rr_served) = run(Mode::RoundRobin);
+        let (smart_hits, smart_refusals, smart_served) = run(Mode::Smart);
+        eprintln!(
+            "simulation: rr hits={rr_hits} refusals={rr_refusals} served={rr_served};              smart hits={smart_hits} refusals={smart_refusals} served={smart_served}"
+        );
+        // 625 requests, 540 budget: both refuse the overflow; smart must
+        // not refuse more, and must keep conversations cache-warm.
+        assert_eq!(rr_served, smart_served);
+        assert!(smart_refusals <= rr_refusals);
+        assert!(
+            smart_hits > rr_hits * 4,
+            "smart hits {smart_hits} vs rr {rr_hits}"
+        );
+        assert!(
+            smart_hits > 400,
+            "smart should keep most turns warm: {smart_hits}/600 repeat turns"
+        );
+    }
+}

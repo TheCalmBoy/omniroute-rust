@@ -122,6 +122,15 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
 
     let listener = tokio::net::TcpListener::bind(&addr).await.context(format!("bind {addr}"))?;
     tracing::info!("omniroute-rust v{} listening on http://{}", crate::VERSION, addr);
+    // TCP_NODELAY on every accepted socket: with Nagle left on, a small
+    // first SSE frame (headers + first token) waits for the client's ACK
+    // of the previous segment — measured ~40ms held on loopback, the
+    // classic Nagle/delayed-ACK stall. Streaming tokens are exactly the
+    // small, latency-sensitive writes Nagle hurts.
+    use axum::serve::ListenerExt;
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
