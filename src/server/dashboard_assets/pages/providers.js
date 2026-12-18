@@ -796,7 +796,7 @@
                   bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete<//>
                 <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
               </div>`}
-              <span class="ui-small ui-muted">Requests rotate across accounts; cooling or out-of-quota accounts are skipped. List order is not a priority order. Add many accounts at once from Add account → Bulk Add.</span>
+              <span class="ui-small ui-muted">Smart selection picks an account per request (cache affinity, quota headroom, load); cooling or out-of-quota accounts are skipped. List order is not a priority order. Add many accounts at once from Add account → Bulk Add.</span>
               ${panel === 'proxies' && html`<${Distribute} g=${g} reload=${reload} />`}
               ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
                 Reorder is not persisted yet: the backend stores connections in file order and exposes
@@ -996,6 +996,12 @@
         const [models, setModels] = useState(firstConn ? cModels(firstConn).join(', ') : '');
         const customId = PREFIX[protocol] + (slugify(name) || 'my-gateway');
         const save = () => act('save-provider', async () => {
+          if (source === 'known' && isEdit) {
+            // Known-service edit patches nothing: catalogue providers have
+            // no provider-level base/models to save, and rewriting every
+            // account from the first would destroy per-account overrides.
+            setDrawer(null); openDetail(provider); return;
+          }
           if (source === 'known' && !isEdit) {
             // Known services already exist in the catalogue: adding the
             // provider just opens it. Keys are accounts, added in detail.
@@ -1005,8 +1011,17 @@
           const modelList = models.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
           if (isEdit) {
             if (!existing || !existing.conns.length) throw new Error('no account record to update yet — add an account first');
-            for (const c of existing.conns) await patchConn(c.id, { baseUrl:base.trim(), models:modelList });
-            say('Provider saved — base URL and models updated on ' + existing.conns.length + ' account(s)');
+            const origBase = firstConn ? cBase(firstConn) : '';
+            const setup = existing.conns.find((c) => !c.enabled && !c.hasKey && cBase(c));
+            const targets = setup ? [setup]
+              : existing.conns.filter((c) => cBase(c) === origBase);
+            for (const c of targets) {
+              const patch = {};
+              if (base.trim() !== cBase(c)) patch.baseUrl = base.trim();
+              if (setup && modelList.join('\n') !== cModels(c).join('\n')) patch.models = modelList;
+              if (Object.keys(patch).length) await patchConn(c.id, patch);
+            }
+            say('Provider saved — updated ' + targets.length + ' setup/account record(s); per-account overrides untouched');
             setDrawer(null); load(); return;
           }
           if (!slugify(name)) throw new Error('a custom provider name is required');
@@ -1064,7 +1079,7 @@
                 <textarea class="ui-textarea" id="pv2-p-models" rows="3" value=${models}
                   placeholder="comma or newline separated — optional"
                   onInput=${(e) => setModels(e.currentTarget.value)} /><//>
-              ${isEdit && html`<span class="ui-small ui-muted">Protocol is fixed by the provider id (${protocolOf(dr.provider)}). Base URL and models apply to every account on this provider.</span>`}
+              ${isEdit && html`<span class="ui-small ui-muted">Protocol is fixed by the provider id (${protocolOf(dr.provider)}). Base URL and models live on the provider setup record; per-account overrides are untouched.</span>`}
             </div>`}
           </div>
         <//>`;
@@ -1102,6 +1117,16 @@
               name: f.name.trim() || ((meta(provider).name || provider) + ' account'), models, enabled:true };
             if (f.key.trim()) body.api_key = f.key.trim();
             if (f.base.trim()) body.base_url = f.base.trim();
+            else if (isCompat(provider)) {
+              // Backend does not inherit a sibling's base_url for compat
+              // providers, so copy it (and models if blank) from the
+              // provider setup/existing account or the account is unreachable.
+              const grp = groups.find((g) => g.id === provider);
+              const donor = grp && (grp.conns.find((x) => !x.enabled && !x.hasKey && cBase(x))
+                || grp.conns.find((x) => cBase(x)));
+              if (donor) { body.base_url = cBase(donor);
+                if (!models.length && cModels(donor).length) body.models = cModels(donor); }
+            }
             if (f.apitype.trim()) body.api_type = f.apitype.trim();
             if (f.proxy.trim()) body.proxy_url = f.proxy.trim();
             await api('/v1/provider-connections', { method:'POST',
