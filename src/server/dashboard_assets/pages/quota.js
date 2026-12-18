@@ -55,6 +55,8 @@
 .pq-acct-tools .ui-search { flex: 1 1 220px; max-width: 340px; }
 .pq-density-compact .pq-group-body { gap: 6px; }
 .pq-density-compact .pq-win { font-size: 11px; }
+.pq-subrow td { background: var(--color-bg-alt); }
+.pq-subrow .pq-name { padding-left: 18px; }
 .pq-density-compact .ui-tbl td { padding-top: 4px; padding-bottom: 4px; }
 
 .pq-pool { display: grid; gap: 6px; }
@@ -99,6 +101,8 @@
     listShown: 50,
     openGroups: {},
     groupShown: {},
+    topOpen: {},
+    topShown: {},
     selection: null,
     learned: null,
     pools: null,
@@ -154,20 +158,72 @@
       <span class="pq-bar ${SEV_CLS[a.severity] || ''}"><span style="width:${pct}%"></span></span>`;
   }
 
-  function rowHtml(a) {
-    const note = a.note ? ` title="${esc(a.note)}"` : '';
-    return `<tr data-p="${esc(a.provider)}">
-      <td><span class="pq-name"${note}>${esc(a.provider)}</span>
-        <div class="ui-small ui-muted">${esc(a.format || '—')}${a.hasKey ? '' : ' · no key'}</div></td>
+  // Top table: one aggregate row per provider (accounts summed), expanding
+  // to the individual accounts on demand — never one row per account.
+  function providerGroups(rows) {
+    const by = new Map();
+    for (const a of rows) {
+      const k = a.provider || 'unknown';
+      if (!by.has(k)) by.set(k, []);
+      by.get(k).push(a);
+    }
+    return [...by.entries()].map(([provider, accts]) => {
+      const hits = accts.reduce((x, a) => x + (Number(a.windowHits) || 0), 0);
+      const cutoff = accts.reduce((x, a) => x + (Number(a.cutoff) || 0), 0);
+      const sev = accts.reduce((w, a) => (SEV_ORDER[a.severity] ?? 2) < (SEV_ORDER[w] ?? 2) ? (a.severity || 'unknown') : w, 'healthy');
+      return { provider, accts, hits, cutoff,
+        pct: cutoff ? Math.max(0, Math.min(100, Math.round((hits / cutoff) * 100))) : null,
+        flight: accts.reduce((x, a) => x + (Number(a.concurrent) || 0), 0),
+        cooling: accts.filter((a) => Number(a.cooldownMs) > 0),
+        maxCooldown: Math.max(0, ...accts.map((a) => Number(a.cooldownMs) || 0)),
+        auths: [...new Set(accts.map((a) => a.authKind || 'apikey'))],
+        formats: [...new Set(accts.map((a) => a.format).filter(Boolean))],
+        counts: { critical: 0, warning: 0, healthy: 0, unknown: 0 },
+        sev };
+    }).map((g) => { for (const a of g.accts) g.counts[a.severity in g.counts ? a.severity : 'unknown']++; return g; })
+      .sort((a, b) => (SEV_ORDER[a.sev] ?? 2) - (SEV_ORDER[b.sev] ?? 2)
+        || (b.pct ?? -1) - (a.pct ?? -1) || a.provider.localeCompare(b.provider));
+  }
+
+  function acctSubRow(a, i) {
+    return `<tr class="pq-subrow">
+      <td><span class="pq-name">${esc(a.account || a.name || ('account ' + (i + 1)))}</span>
+        <div class="ui-small ui-muted">${esc(a.format || '—')}${a.hasKey === false ? ' · no key' : ''}</div></td>
       <td class="pq-hide-sm">${esc(a.authKind || 'apikey')}</td>
       <td class="num pq-col-num">${usageCell(a)}</td>
       <td class="num pq-col-num pq-hide-sm">${Number(a.concurrent) || 0}</td>
       <td class="num pq-col-num pq-hide-sm">${Number(a.cooldownMs) > 0 ? Math.round(Number(a.cooldownMs) / 1000) + 's' : '—'}</td>
       <td class="pq-col-sev">${sevChip(a.severity)}</td>
+      <td class="pq-col-acts"></td>
+    </tr>`;
+  }
+
+  function groupRowHtml(g) {
+    const open = !!state.topOpen[g.provider];
+    const shownN = state.topShown[g.provider] || 25;
+    const counts = ['critical', 'warning', 'healthy', 'unknown']
+      .filter((k) => g.counts[k]).map((k) => g.counts[k] + ' ' + k).join(' · ');
+    const bar = g.pct === null ? '' :
+      `<span class="pq-bar ${SEV_CLS[g.sev] || ''}"><span style="width:${g.pct}%"></span></span>`;
+    let html = `<tr data-p="${esc(g.provider)}">
+      <td><span class="pq-name"><b>${esc(g.provider)}</b></span>
+        <div class="ui-small ui-muted">${g.accts.length} account${g.accts.length === 1 ? '' : 's'}${g.formats.length ? ' · ' + esc(g.formats.join(', ')) : ''}</div></td>
+      <td class="pq-hide-sm">${esc(g.auths.join(', '))}</td>
+      <td class="num pq-col-num"><span class="num" title="${g.hits} of ${g.cutoff} across ${g.accts.length} accounts">${g.hits.toLocaleString()}</span>${bar}</td>
+      <td class="num pq-col-num pq-hide-sm">${g.flight}</td>
+      <td class="num pq-col-num pq-hide-sm">${g.cooling.length ? g.cooling.length + ' cooling · max ' + Math.round(g.maxCooldown / 1000) + 's' : '—'}</td>
+      <td class="pq-col-sev">${sevChip(g.sev)}<div class="ui-small ui-muted">${esc(counts)}</div></td>
       <td class="pq-col-acts"><div class="pq-acts">
-        <button class="ui-iconbtn" data-act="edit" data-p="${esc(a.provider)}" title="Edit quota override">${icon('edit')}</button>
+        <button class="ui-btn ghost sm" data-act="top-toggle" data-group="${esc(g.provider)}" aria-expanded="${open}">${open ? 'Hide' : 'Accounts'}</button>
+        <button class="ui-iconbtn" data-act="edit" data-p="${esc(g.provider)}" title="Edit quota override">${icon('edit')}</button>
       </div></td>
     </tr>`;
+    if (open) {
+      html += g.accts.slice(0, shownN).map(acctSubRow).join('');
+      if (g.accts.length > shownN) html += `<tr><td colspan="7">
+        <button class="ui-btn ghost" data-act="top-more" data-group="${esc(g.provider)}">Show ${Math.min(50, g.accts.length - shownN)} more of ${g.accts.length} accounts</button></td></tr>`;
+    }
+    return html;
   }
 
   function kpiHtml() {
@@ -210,7 +266,8 @@
     if (state.error) return errorState();
     const rows = visible();
     if (!rows.length) return emptyState();
-    const shown = rows.slice(0, state.listShown);
+    const groups = providerGroups(rows);
+    const shown = groups.slice(0, state.listShown);
     return `<div class="ui-card">
       <table class="ui-tbl">
         <thead><tr>
@@ -222,10 +279,10 @@
           <th class="pq-col-sev">Severity</th>
           <th class="pq-col-acts"><span class="sr-only">Actions</span></th>
         </tr></thead>
-        <tbody>${shown.map(rowHtml).join('')}</tbody>
+        <tbody>${shown.map(groupRowHtml).join('')}</tbody>
       </table>
-      <div class="ui-card-foot"><span class="ui-small ui-muted">Showing ${shown.length} of ${rows.length} matching (${state.accounts.length} total) · critical first · severity is computed from window hits against the cutoff</span>
-      ${rows.length > shown.length ? `<button class="ui-btn ghost" data-act="list-more">Show ${Math.min(50, rows.length - shown.length)} more</button>` : ''}</div>
+      <div class="ui-card-foot"><span class="ui-small ui-muted">${groups.length} provider${groups.length === 1 ? '' : 's'} · ${rows.length} matching accounts (${state.accounts.length} total) · totals summed across accounts, critical first · expand a provider for its accounts</span>
+      ${groups.length > shown.length ? `<button class="ui-btn ghost" data-act="list-more">Show ${Math.min(50, groups.length - shown.length)} more providers</button>` : ''}</div>
     </div>`;
   }
 
@@ -863,6 +920,8 @@
     'group-more': (el) => { const g = el.dataset.group;
       state.groupShown[g] = (state.groupShown[g] || 25) + 50; paint(); },
     'list-more': () => { state.listShown += 50; paint(); },
+    'top-toggle': (el) => { const g = el.dataset.group; state.topOpen[g] = !state.topOpen[g]; paint(); },
+    'top-more': (el) => { const g = el.dataset.group; state.topShown[g] = (state.topShown[g] || 25) + 50; paint(); },
     'refresh-free': () => refreshDetail('free'),
     'pool-toggle': async (el) => {
       const pool = (state.pools || []).find((x) => x.id === el.dataset.pool);
