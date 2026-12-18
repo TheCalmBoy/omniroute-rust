@@ -707,7 +707,12 @@ mod last_user_protection_tests {
             "IMPORTANT: {} compute the answer for request 42 exactly as specified",
             "A".repeat(120)
         );
-        let history = format!("earlier you did things and stuff here {}", "B".repeat(120));
+        // A real rule trigger: a message no rule fires on now stays
+        // byte-identical by design (cleanup alone must not rewrite it).
+        let history = format!(
+            "thanks, please earlier you did things and stuff here {}",
+            "B".repeat(120)
+        );
         let msgs = json!([
             {"role": "system", "content": "you are a bot"},
             {"role": "user", "content": history},
