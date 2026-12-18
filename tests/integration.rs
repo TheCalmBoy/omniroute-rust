@@ -4220,7 +4220,7 @@ async fn multimodal_passthrough_endpoints() {
     let v = r.json::<Value>().await.unwrap();
     assert!(v["data"][0]["url"].as_str().unwrap().starts_with("https://mock.test/"));
     let last = seen.lock().unwrap().clone().unwrap();
-    assert_eq!(last["model"], "openai-compatible-beta/img-4", "body forwarded verbatim");
+    assert_eq!(last["model"], "img-4", "routing id rewritten to the native model id");
 
     // 2) audio/transcriptions — multipart raw passthrough, provider from form field
     let form = "--BOUNDARY\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nopenai-compatible-beta/whisper-1\r\n--BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF-WAVEFAKE\r\n--BOUNDARY--\r\n";

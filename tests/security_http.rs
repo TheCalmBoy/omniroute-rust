@@ -576,13 +576,16 @@ async fn passthrough_forwards_verbatim_until_masking_changes_body() {
     let session = body["token"].as_str().unwrap().to_string();
     // Duplicate keys + a >2^53 integer: reserialization would collapse
     // the first and round the second.
-    let raw = "{ \"model\": \"openai-compatible-beta/mock-model\", \"input\": [\"hello\"], \"n\": 9007199254740993, \"n\": 9007199254740993 }";
+    // Native model id + provider header: neither masking (off / no
+    // detection) nor the native-model rewrite may touch the bytes.
+    let raw = "{ \"model\": \"mock-model\", \"input\": [\"hello\"], \"n\": 9007199254740993, \"n\": 9007199254740993 }";
     let send = |body: &'static str| {
         let base = gw.base.clone();
         async move {
             reqwest::Client::new()
                 .post(format!("{base}/v1/embeddings"))
                 .bearer_auth("master-test-key")
+                .header("x-omniroute-provider", "openai-compatible-beta")
                 .header("content-type", "application/json")
                 .body(body)
                 .send()
@@ -611,7 +614,7 @@ async fn passthrough_forwards_verbatim_until_masking_changes_body() {
     // object is injected into the array.
     let dirty: &'static str = Box::leak(
         format!(
-            "{{\"model\":\"openai-compatible-beta/mock-model\",\"input\":[\"key {SECRET}\"]}}"
+            "{{\"model\":\"mock-model\",\"input\":[\"key {SECRET}\"]}}"
         )
         .into_boxed_str(),
     );

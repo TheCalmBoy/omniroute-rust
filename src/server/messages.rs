@@ -88,13 +88,17 @@ pub async fn count_tokens(
             }
         }
     }
+    // Anthropic bills system + messages + tool definitions. The old
+    // estimate counted only a string `system` and the messages, so an
+    // array-of-blocks system prompt and every tool schema counted as
+    // zero — a large undercount exactly where prompts are biggest.
     let mut total = 0usize;
-    if let Some(s) = body.get("system").and_then(|s| s.as_str()) {
-        total += s.len();
-    }
-    if let Some(msgs) = body.get("messages").and_then(|m| m.as_array()) {
-        for m in msgs {
-            total += serde_json::to_string(m).map(|s| s.len()).unwrap_or(0);
+    for field in ["system", "messages", "tools", "tool_choice"] {
+        if let Some(v) = body.get(field) {
+            total += match v.as_str() {
+                Some(s) => s.len(),
+                None => serde_json::to_string(v).map(|s| s.len()).unwrap_or(0),
+            };
         }
     }
     let tokens = (total as f64 / 4.0).ceil() as i64;

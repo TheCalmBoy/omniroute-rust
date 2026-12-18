@@ -2023,6 +2023,7 @@ PAGES.storage = {
         <div class="st-export-groups">
           <fieldset class="st-export-group"><legend>Configuration</legend>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="settings.json" data-secret="1" checked><span><b>Gateway settings</b><small>settings.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="secret-redaction.json" checked><span><b>Secret redaction</b><small>secret-redaction.json · config and counters only, no vault</small></span></label>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="custom-system-prompt.txt" checked><span><b>Custom system prompt</b><small>custom-system-prompt.txt · exactly as written</small></span></label>
           </fieldset>
           <fieldset class="st-export-group"><legend>Routing &amp; quota</legend>
