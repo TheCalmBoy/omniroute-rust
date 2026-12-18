@@ -202,7 +202,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // own Router for the same `require_management` reason.
         .merge(aa_quality_admin::router())
         .fallback(misc::not_found)
-        .method_not_allowed_fallback(misc::method_not_allowed)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::Extension(body::MaxBodyBytes(max_body_bytes)))
         .layer(cors)
