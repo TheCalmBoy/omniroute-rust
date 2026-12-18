@@ -15,8 +15,13 @@ makedepends=('rust' 'cargo')
 options=('!lto')
 
 _repo_root() {
-  # packaging/arch/gui -> repo root, when building from a checkout.
-  cd "$startdir/../../.." && pwd
+  # CI builds from a copied PKGBUILD and passes the checkout explicitly;
+  # locally, packaging/arch/gui -> repo root.
+  if [[ -n "${OMNIROUTE_REPO_ROOT:-}" ]]; then
+    echo "$OMNIROUTE_REPO_ROOT"
+  else
+    cd "$startdir/../../.." && pwd
+  fi
 }
 
 build() {

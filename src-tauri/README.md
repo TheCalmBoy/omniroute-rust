@@ -25,7 +25,9 @@ cd packaging/arch/gui && makepkg -si
 ```
 
 Depends on `omniroute-rust-bin` for the gateway, `webkit2gtk-4.1`, `gtk3`,
-`libayatana-appindicator` (tray).
+`libayatana-appindicator` (tray). CI also builds `omniroute-rust-gui`
+alongside the gateway package on version tags / manual workflow runs and
+attaches it to the GitHub release when the GUI build succeeds.
 
 ## Behaviour
 
