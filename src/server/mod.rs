@@ -10,6 +10,7 @@ pub mod proxies_admin;
 pub mod combos_admin;
 pub mod capability_overrides;
 pub mod discovery_admin;
+pub mod free_catalog_admin;
 pub mod quota_admin;
 pub mod resilience_admin;
 pub mod security;
@@ -184,6 +185,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // `require_management` reason.
         .merge(resilience_admin::router())
         .merge(capability_overrides::router())
+        // free-provider catalog read API (baseline + overlay/local merge);
+        // own Router for the same `require_management` reason.
+        .merge(free_catalog_admin::router())
         .fallback(misc::not_found)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::Extension(body::MaxBodyBytes(max_body_bytes)))
