@@ -1132,7 +1132,7 @@ async fn forward_single_provider_owned(
     method: reqwest::Method,
 ) -> axum::response::Response {
     let Some(entry) = state.registry.get(&provider) else {
-        return ApiError::new(404, format!("unknown provider '{provider}'")).into_response();
+        return ApiError::unknown_provider(404, &provider).into_response();
     };
     let Some(base) = state.base_url_for(&state.registry, &provider) else {
         return ApiError::new(
@@ -1244,7 +1244,7 @@ async fn forward_single_provider_owned(
                 .body(axum::body::Body::from_stream(r.bytes_stream()))
                 .unwrap()
         }
-        Err(e) => ApiError::new(502, format!("network error: {e}")).into_response(),
+        Err(e) => ApiError::network_error(&e).into_response(),
     }
 }
 

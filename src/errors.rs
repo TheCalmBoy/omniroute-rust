@@ -1,6 +1,7 @@
 //! Unified error type + OpenAI error shape mapping (parity with
 //! `open-sse/config/errorConfig.ts#ERROR_TYPES`).
 
+use crate::format::Format;
 use serde_json::{Value, json};
 use std::fmt;
 
@@ -12,6 +13,7 @@ pub fn error_type_for(status: u16) -> (&'static str, &'static str) {
         402 => ("payment_required", "payment_required"),
         403 => ("insufficient_quota", "insufficient_quota"),
         404 => ("invalid_request_error", "model_not_found"),
+        405 => ("invalid_request_error", "method_not_allowed"),
         408 => ("invalid_request_error", "request_timeout"),
         413 => ("invalid_request_error", "context_length_exceeded"),
         422 => ("invalid_request_error", "unprocessable_entity"),
@@ -32,6 +34,7 @@ pub fn default_error_message(status: u16) -> &'static str {
         402 => "Payment required: the provider account has no active billing.",
         403 => "Quota or permission denied for this request.",
         404 => "The requested resource or model was not found.",
+        405 => "The method is not allowed for this route.",
         413 => "Request body exceeds the maximum context length accepted by this endpoint.",
         429 => "Rate limit exceeded, please retry later.",
         499 => "Client disconnected before the response completed.",
@@ -168,14 +171,194 @@ impl ApiError {
         }
     }
 
+    /// The resolved model exists but cannot take this request's attachment
+    /// kind. Its own code (not a bare `bad_request`) so clients can tell a
+    /// fixable input apart from a malformed request; the code used to ride
+    /// only inside the message text, where no client branches on it.
+    pub fn unsupported_modality(model: &str, modality: &str) -> Self {
+        Self {
+            status: 400,
+            message: format!("model '{model}' does not accept {modality}"),
+            etype: "invalid_request_error".into(),
+            code: "unsupported_modality".into(),
+            rate_limit: None,
+        }
+    }
+
+    /// A combo whose steps are all outside their active hours: it will serve
+    /// again later, so this is a retryable 503 with its own code, not a
+    /// generic `service_unavailable` (and not a missing model).
+    pub fn combo_schedule_inactive(combo: &str) -> Self {
+        Self {
+            status: 503,
+            message: format!("combo '{combo}' has no active targets at this time"),
+            etype: "server_error".into(),
+            code: "combo_schedule_inactive".into(),
+            rate_limit: None,
+        }
+    }
+
+    /// A provider id the gateway cannot resolve. The status depends on who
+    /// named it (a client naming one on a passthrough route gets 404; a
+    /// combo step pointing at a deleted provider is a server-side 500), but
+    /// the code is the same either way — never `model_not_found`, which
+    /// blames the model id.
+    pub fn unknown_provider(status: u16, provider: &str) -> Self {
+        let mut e = Self::new(status, format!("unknown provider '{provider}'"));
+        e.code = "provider_not_found".into();
+        e
+    }
+
+    /// Transport failure talking to an upstream. The raw transport error
+    /// embeds the full request URL (`error sending request for url (...)`),
+    /// and a configured base URL can carry credentials in its userinfo or
+    /// query — that must never reach an inference client, so the URL (and
+    /// anything past a bounded length) is stripped here, once, for every
+    /// network/read error site.
+    pub fn network_error(detail: impl fmt::Display) -> Self {
+        Self::new(502, format!("network error: {}", sanitize_transport_detail(&detail.to_string())))
+    }
+
+    /// Upstream body read failure; same URL-stripping as `network_error`.
+    pub fn upstream_read_error(detail: impl fmt::Display) -> Self {
+        Self::new(
+            502,
+            format!("upstream read error: {}", sanitize_transport_detail(&detail.to_string())),
+        )
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "error": {
                 "message": self.message,
                 "type": self.etype,
+                "param": Value::Null,
                 "code": self.code,
             }
         })
+    }
+
+    /// Render in the inbound API's own error shape. An Anthropic client
+    /// (`/v1/messages`) parses `{"type":"error","error":{"type","message"}}`
+    /// with Anthropic's type vocabulary; handing it the OpenAI envelope
+    /// (and types like `insufficient_quota` / `server_error`) makes SDKs and
+    /// agent harnesses misclassify the failure. The gateway `code` rides
+    /// along as an extra field so code-branching clients (context
+    /// compaction on `context_length_exceeded`, quota waits) keep working.
+    /// Gemini has no inbound route today; its shape is rendered anyway so a
+    /// future Gemini funnel cannot silently inherit the OpenAI envelope.
+    pub fn to_json_for(&self, format: Format) -> Value {
+        match format {
+            Format::Claude => json!({
+                "type": "error",
+                "error": {
+                    "type": anthropic_error_type(self.status, &self.etype),
+                    "message": self.message,
+                    "code": self.code,
+                }
+            }),
+            Format::Gemini => json!({
+                "error": {
+                    "code": self.status,
+                    "message": self.message,
+                    "status": google_error_status(self.status),
+                }
+            }),
+            _ => self.to_json(),
+        }
+    }
+
+    /// `IntoResponse` in the inbound format's error shape (see `to_json_for`).
+    pub fn into_response_for(self, format: Format) -> axum::response::Response {
+        use axum::http::StatusCode;
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut resp = axum::response::Response::builder()
+            .status(status)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(self.to_json_for(format).to_string()))
+            .unwrap();
+        resp.headers_mut().insert("x-accel-buffering", "no".parse().unwrap());
+        resp
+    }
+}
+
+/// Anthropic's error-type vocabulary, by status. An upstream/gateway type
+/// that is already Anthropic vocabulary (`overloaded_error`,
+/// `permission_error`, `rate_limit_error`, ...) stands; OpenAI-only types
+/// (`insufficient_quota`, `server_error`, `not_found`) are translated.
+fn anthropic_error_type(status: u16, etype: &str) -> &str {
+    const ANTHROPIC_TYPES: [&str; 9] = [
+        "invalid_request_error",
+        "authentication_error",
+        "billing_error",
+        "permission_error",
+        "not_found_error",
+        "request_too_large",
+        "rate_limit_error",
+        "api_error",
+        "overloaded_error",
+    ];
+    if ANTHROPIC_TYPES.contains(&etype) {
+        return etype;
+    }
+    match status {
+        400 | 405 | 422 => "invalid_request_error",
+        401 => "authentication_error",
+        402 => "billing_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        529 => "overloaded_error",
+        _ => "api_error",
+    }
+}
+
+/// Google's canonical error status string for an HTTP status (Gemini shape).
+fn google_error_status(status: u16) -> &'static str {
+    match status {
+        400 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        409 => "ABORTED",
+        429 => "RESOURCE_EXHAUSTED",
+        499 => "CANCELLED",
+        501 => "UNIMPLEMENTED",
+        503 => "UNAVAILABLE",
+        504 => "DEADLINE_EXCEEDED",
+        _ => "INTERNAL",
+    }
+}
+
+/// Strip URLs (which may embed credentials) and bound the length of a
+/// transport-error detail before it is shown to a client. The operator
+/// still gets the full error in the gateway log at the call site.
+fn sanitize_transport_detail(detail: &str) -> String {
+    let mut out = String::with_capacity(detail.len());
+    let mut rest = detail;
+    loop {
+        let Some(start) = rest.find("http://").or_else(|| rest.find("https://")) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let url = &rest[start..];
+        let end = url
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\''))
+            .unwrap_or(url.len());
+        out.push_str("<upstream>");
+        rest = &url[end..];
+    }
+    // reqwest appends ` for url (<upstream>)`; drop the now-empty husk.
+    let out = out.replace(" for url (<upstream>)", "").replace(" (<upstream>)", "");
+    let out = out.trim();
+    if out.chars().count() > 300 {
+        let mut capped: String = out.chars().take(300).collect();
+        capped.push('…');
+        capped
+    } else {
+        out.to_string()
     }
 }
 
@@ -205,16 +388,9 @@ impl axum::response::IntoResponse for ApiError {
 
 impl From<ApiError> for axum::response::Response {
     fn from(e: ApiError) -> Self {
-        use axum::http::StatusCode;
-        let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut resp = axum::response::Response::builder()
-            .status(status)
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(e.to_json().to_string()))
-            .unwrap();
-        // X-Accel-Buffering off so proxies do not buffer SSE.
-        resp.headers_mut().insert("x-accel-buffering", "no".parse().unwrap());
-        resp
+        // Default envelope is OpenAI's; inbound-format-aware callers use
+        // `into_response_for` so Anthropic clients get Anthropic's shape.
+        e.into_response_for(Format::OpenAI)
     }
 }
 
@@ -722,6 +898,64 @@ mod tests {
         // 400 is client-fixable: not a fallback trigger, no provider penalty.
         assert!(!FailureKind::Client.is_fallback_trigger());
         assert!(FailureKind::Server.is_fallback_trigger());
+    }
+
+    #[test]
+    fn anthropic_shape_uses_anthropic_types_and_keeps_the_code() {
+        // 403 maps to OpenAI `insufficient_quota`; Anthropic clients must see
+        // `permission_error` in the `{"type":"error",...}` envelope instead.
+        let v = ApiError::new(403, "denied").to_json_for(Format::Claude);
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "permission_error");
+        assert_eq!(v["error"]["message"], "denied");
+        assert_eq!(v["error"]["code"], "insufficient_quota");
+        // A 5xx is Anthropic `api_error`, never OpenAI `server_error`.
+        let v = ApiError::new(503, "down").to_json_for(Format::Claude);
+        assert_eq!(v["error"]["type"], "api_error");
+        // Already-Anthropic vocabulary stands (model allow-list refusal).
+        let v = ApiError::model_not_allowed("k", "m").to_json_for(Format::Claude);
+        assert_eq!(v["error"]["type"], "permission_error");
+        assert_eq!(v["error"]["code"], "model_not_allowed");
+        // Context refusal keeps its compaction-triggering code.
+        let v = ApiError::context_window_exceeded(10, 5, "m").to_json_for(Format::Claude);
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(v["error"]["code"], "context_length_exceeded");
+    }
+
+    #[test]
+    fn gemini_shape_uses_google_status_vocabulary() {
+        let v = ApiError::new(429, "slow down").to_json_for(Format::Gemini);
+        assert_eq!(v["error"]["code"], 429);
+        assert_eq!(v["error"]["status"], "RESOURCE_EXHAUSTED");
+        assert_eq!(v["error"]["message"], "slow down");
+    }
+
+    #[test]
+    fn openai_shape_carries_param_null() {
+        let v = ApiError::new(400, "bad").to_json();
+        assert!(v["error"]["param"].is_null());
+    }
+
+    #[test]
+    fn network_error_never_leaks_the_upstream_url() {
+        let e = ApiError::network_error(
+            "error sending request for url (https://user:secret@internal.example:8443/v1/chat?key=abc123)",
+        );
+        assert_eq!(e.status, 502);
+        assert!(!e.message.contains("secret"), "{}", e.message);
+        assert!(!e.message.contains("internal.example"), "{}", e.message);
+        assert!(!e.message.contains("abc123"), "{}", e.message);
+        assert!(e.message.contains("error sending request"), "{}", e.message);
+    }
+
+    #[test]
+    fn modality_and_schedule_codes_are_fields_not_message_text() {
+        let e = ApiError::unsupported_modality("m", "image input");
+        assert_eq!((e.status, e.code.as_str()), (400, "unsupported_modality"));
+        let e = ApiError::combo_schedule_inactive("nightly");
+        assert_eq!((e.status, e.code.as_str()), (503, "combo_schedule_inactive"));
+        let e = ApiError::unknown_provider(404, "nope");
+        assert_eq!(e.code, "provider_not_found");
     }
 
     #[test]

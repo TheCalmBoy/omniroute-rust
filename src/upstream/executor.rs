@@ -1123,6 +1123,7 @@ pub fn upstream_error_with_text(
         .and_then(|b| {
             b.pointer("/error/message")
                 .and_then(|m| m.as_str())
+                .or_else(|| b.pointer("/error").and_then(|m| m.as_str()))
                 .or_else(|| b.get("message").and_then(|m| m.as_str()))
                 .map(str::to_string)
         })
@@ -1130,10 +1131,56 @@ pub fn upstream_error_with_text(
             raw_text
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
-                .map(|text| text.chars().take(500).collect::<String>())
+                .map(str::to_string)
         })
         .unwrap_or_else(|| format!("upstream error {status}"));
-    ApiError::new(status, message)
+    // Bound every path, not just plain text: a JSON `error.message` was
+    // forwarded unbounded, so a broken/hostile upstream could hand clients
+    // an arbitrarily large (or internal-detail-laden) error body.
+    let message: String = message.trim().chars().take(500).collect();
+    let mut error = ApiError::new(status, message);
+    // Preserve the upstream's own structured verdict instead of re-deriving
+    // type/code from the status alone: `insufficient_quota` on a 429,
+    // Anthropic `overloaded_error`, Gemini `RESOURCE_EXHAUSTED` and friends
+    // are what clients (and this gateway's terminal-quota classification,
+    // which reads `code`/`etype`) branch on. Dropping them made every
+    // upstream failure look like the generic status mapping. Only
+    // token-shaped values are trusted — a code/type is an identifier, never
+    // free text.
+    if let Some(b) = body.as_ref() {
+        // String code first, then Gemini's canonical status, then a numeric
+        // code (which merely repeats the HTTP status).
+        let code = b
+            .pointer("/error/code")
+            .and_then(|c| c.as_str())
+            .map(str::to_string)
+            .or_else(|| b.pointer("/error/status").and_then(|c| c.as_str()).map(str::to_string))
+            .or_else(|| {
+                b.pointer("/error/code")
+                    .and_then(|c| c.as_i64())
+                    .map(|n| n.to_string())
+            });
+        if let Some(code) = code.filter(|c| is_error_token(c)) {
+            error.code = code;
+        }
+        if let Some(etype) = b
+            .pointer("/error/type")
+            .and_then(|t| t.as_str())
+            .filter(|t| is_error_token(t))
+        {
+            error.etype = etype.to_string();
+        }
+    }
+    error
+}
+
+/// A structured error code/type worth forwarding: short identifier chars only.
+fn is_error_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 #[cfg(test)]
@@ -1561,6 +1608,47 @@ mod tests {
             error.message,
             "stream_options is only valid with stream=true"
         );
+    }
+
+    #[test]
+    fn upstream_error_preserves_structured_code_and_type() {
+        // OpenAI-style: the quota code must survive, not collapse to the
+        // generic 429 mapping.
+        let error = upstream_error(
+            429,
+            Some(serde_json::json!({"error": {"message": "quota", "type": "insufficient_quota", "code": "insufficient_quota"}})),
+        );
+        assert_eq!(error.code, "insufficient_quota");
+        assert_eq!(error.etype, "insufficient_quota");
+        // Anthropic-style: type only, no code — type stands, code falls back.
+        let error = upstream_error(
+            529,
+            Some(serde_json::json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})),
+        );
+        assert_eq!(error.etype, "overloaded_error");
+        assert_eq!(error.message, "busy");
+        // Gemini-style: canonical status string is the code.
+        let error = upstream_error(
+            429,
+            Some(serde_json::json!({"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}})),
+        );
+        assert_eq!(error.code, "RESOURCE_EXHAUSTED");
+        // Free-text / oversized identifiers are never trusted as code/type.
+        let error = upstream_error(
+            400,
+            Some(serde_json::json!({"error": {"message": "bad", "type": "not a type!", "code": "x".repeat(100)}})),
+        );
+        assert_eq!(error.code, "bad_request");
+        assert_eq!(error.etype, "invalid_request_error");
+    }
+
+    #[test]
+    fn upstream_error_bounds_json_messages_like_plain_text() {
+        let error = upstream_error(
+            500,
+            Some(serde_json::json!({"error": {"message": "x".repeat(5000)}})),
+        );
+        assert_eq!(error.message.chars().count(), 500);
     }
 
     #[test]
