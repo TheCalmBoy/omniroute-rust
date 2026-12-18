@@ -844,17 +844,27 @@ fn csv_cell(s: &str) -> String {
     }
 }
 
-/// `GET /v1/stats/providers` — per-provider aggregates over the request log plus
-/// live circuit state (parity: provider-stats analytics page).
+/// `GET /v1/stats/providers[?range=all|24h|7d|…]` — per-provider aggregates
+/// over the same durable-history window as `/v1/usage/analytics` (see
+/// [`analytics_entries`]; previously ring-only, so a restart or 500 requests
+/// erased the page) plus live circuit state (parity: provider-stats
+/// analytics page). `sampled` is the number of entries in the window.
 pub async fn stats_providers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> impl IntoResponse {
     use axum::response::IntoResponse as _;
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let entries = state.request_log_snapshot(1000);
+    let q = Query::from_uri(&uri);
+    let range = match parse_analytics_range(q.get("range")) {
+        Ok(range) => range,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    let (entries, _, _) =
+        analytics_entries(&state, &range, crate::server::security::now_ms());
     // provider -> (requests, errors, latency sum, prompt tokens, completion tokens)
     let mut agg: std::collections::BTreeMap<String, (u64, u64, u64, u64, i64)> = std::collections::BTreeMap::new();
     for e in &entries {
@@ -888,7 +898,9 @@ pub async fn stats_providers(
     }
     (
         StatusCode::OK,
-        axum::Json(serde_json::json!({ "providers": providers, "sampled": entries.len() })),
+        axum::Json(serde_json::json!({
+            "providers": providers, "sampled": entries.len(), "range": range.label,
+        })),
     )
         .into_response()
 }
@@ -1701,20 +1713,146 @@ pub async fn provider_connections_import(
         .into_response()
 }
 
-/// `GET /v1/usage/analytics` — the Usage page aggregate. Mirrors the original's
-/// `/api/usage/analytics` response shape (summary / dailyTrend / activityMap /
-/// byModel / byProvider / byApiKey / byServiceTier / weekly* / errorBreakdown).
+/// A parsed `?range=` window for the analytics endpoints.
+///
+/// `all` (the default) is everything still on disk — bounded by the history
+/// retention window, not by the request ring. `24h` / `7d` / `30d` (a bare
+/// number means days, matching the Usage page's 1/7/all selector) are rolling
+/// windows ending now, not calendar days: `range=1` is the last 24 hours.
+struct AnalyticsRange {
+    /// Normalised label echoed back (`all`, `24h`, `7d`, …).
+    label: String,
+    /// Rolling window length; `None` for `all`.
+    window_ms: Option<u128>,
+    /// Day files to read: a rolling window spans one more calendar day than
+    /// its length, and `all` must not stop at an arbitrary horizon.
+    read_days: u64,
+}
+
+fn parse_analytics_range(raw: Option<&str>) -> Result<AnalyticsRange, String> {
+    let invalid = || {
+        format!(
+            "invalid range {:?}: use all, <n>h (1-8760), or <n>d / <n> (1-365 days)",
+            raw.unwrap_or_default()
+        )
+    };
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(AnalyticsRange { label: "all".into(), window_ms: None, read_days: 36_500 });
+    };
+    if raw.eq_ignore_ascii_case("all") {
+        return Ok(AnalyticsRange { label: "all".into(), window_ms: None, read_days: 36_500 });
+    }
+    let lower = raw.to_ascii_lowercase();
+    if let Some(hours) = lower.strip_suffix('h') {
+        let hours: u64 = hours.parse().map_err(|_| invalid())?;
+        if !(1..=8_760).contains(&hours) {
+            return Err(invalid());
+        }
+        return Ok(AnalyticsRange {
+            label: format!("{hours}h"),
+            window_ms: Some(hours as u128 * 3_600_000),
+            read_days: hours / 24 + 2,
+        });
+    }
+    let days = lower.strip_suffix('d').unwrap_or(&lower);
+    let days: u64 = days.parse().map_err(|_| invalid())?;
+    if !(1..=365).contains(&days) {
+        return Err(invalid());
+    }
+    Ok(AnalyticsRange {
+        label: format!("{days}d"),
+        window_ms: Some(days as u128 * 86_400_000),
+        read_days: days + 1,
+    })
+}
+
+/// Entries for an analytics window, oldest first: the durable JSONL history
+/// plus any ring entries not yet flushed to it.
+///
+/// Neither source alone is complete. The ring forgets past its capacity and
+/// on restart; the history writer flushes on a ~1s cadence, so the newest
+/// requests exist only in the ring. Merging naively would double-count
+/// everything present in both, so ring rows are matched against durable
+/// rows as a multiset on their full serialised shape (`api_key_id` is never
+/// serialised, and history round-trips every other field): a ring row that
+/// consumes a durable twin is already counted, a leftover is genuinely
+/// ring-only (unflushed, dropped line, or history disabled). Identical
+/// duplicate requests still count correctly because matching is by count,
+/// not by presence. `noLog` keys are in neither source, as before.
+///
+/// Returns `(entries, durable_count, ring_only_count)`.
+fn analytics_entries(
+    state: &AppState,
+    range: &AnalyticsRange,
+    now_ms: u128,
+) -> (Vec<crate::state::RequestLogEntry>, usize, usize) {
+    let cutoff = range.window_ms.map(|w| now_ms.saturating_sub(w));
+    let in_window = |ts_ms: u128| cutoff.is_none_or(|c| ts_ms >= c);
+
+    let mut entries: Vec<crate::state::RequestLogEntry> = state
+        .recent_history(range.read_days)
+        .iter()
+        .map(|r| r.to_entry())
+        .filter(|e| in_window(e.ts_ms))
+        .collect();
+    let durable_count = entries.len();
+
+    let mut durable_twins: HashMap<String, usize> = HashMap::new();
+    for e in &entries {
+        if let Ok(key) = serde_json::to_string(e) {
+            *durable_twins.entry(key).or_insert(0) += 1;
+        }
+    }
+    let mut ring_only = 0usize;
+    for e in state.request_log_snapshot(usize::MAX) {
+        if !in_window(e.ts_ms) {
+            continue;
+        }
+        let twin = serde_json::to_string(&e)
+            .ok()
+            .and_then(|key| durable_twins.get_mut(&key))
+            .filter(|count| **count > 0);
+        match twin {
+            Some(count) => *count -= 1,
+            None => {
+                ring_only += 1;
+                entries.push(e);
+            }
+        }
+    }
+    entries.sort_by_key(|e| e.ts_ms);
+    (entries, durable_count, ring_only)
+}
+
+/// `GET /v1/usage/analytics[?range=all|24h|7d|30d|…]` — the Usage page
+/// aggregate over durable history (see [`analytics_entries`]), not just the
+/// request ring. Mirrors the original's `/api/usage/analytics` response
+/// shape (summary / dailyTrend / activityMap / byModel / byProvider /
+/// byApiKey / byServiceTier / weekly* / errorBreakdown). No USD cost is
+/// reported: `summary.totalCost` and the per-day/model/provider `cost`
+/// fields were hardcoded 0, so they are removed rather than computed —
+/// absence is honest, 0 was not (Pedro does not want a cost card).
+/// `byApiKey[].cost` is the exception: it is each key's tracked lifetime
+/// spend, kept and labelled via `byApiKeyScope: "lifetime"` because
+/// history carries the key's display name, not its id, so it cannot be
+/// windowed. `range: "all"` means everything still retained on disk;
+/// `source.retentionDays` says how far that reaches.
 pub async fn usage_analytics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> impl IntoResponse {
     use axum::response::IntoResponse as _;
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    // ring is newest-first; analyze oldest→newest
-    let mut entries = state.request_log_snapshot(1000);
-    entries.reverse();
+    let q = Query::from_uri(&uri);
+    let range = match parse_analytics_range(q.get("range")) {
+        Ok(range) => range,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    let now_ms = crate::server::security::now_ms();
+    let (entries, durable_count, ring_only_count) = analytics_entries(&state, &range, now_ms);
 
     let mut prompt: u64 = 0;
     let mut completion: u64 = 0;
@@ -1723,11 +1861,13 @@ pub async fn usage_analytics(
     let mut fallbacks: u64 = 0;
     let mut models: std::collections::BTreeSet<String> = Default::default();
     let mut providers: std::collections::BTreeSet<String> = Default::default();
-    let mut daily: std::collections::BTreeMap<String, (u64, u64, u64, u64, f64)> = Default::default();
+    // day -> (requests, prompt, completion, total)
+    let mut daily: std::collections::BTreeMap<String, (u64, u64, u64, u64)> = Default::default();
     let mut activity: std::collections::BTreeMap<String, u64> = Default::default();
     // model -> (provider, requests, prompt, completion, total, last ts, latency sum)
     type ModelAgg = (String, u64, u64, u64, u64, u128, u64);
     let mut by_model: std::collections::BTreeMap<String, ModelAgg> = Default::default();
+    // provider -> (requests, prompt, completion, total, latency sum, last ts)
     let mut by_provider: std::collections::BTreeMap<String, (u64, u64, u64, u64, u64, u128)> = Default::default();
     let mut errors: std::collections::BTreeMap<String, u64> = Default::default();
     let mut weekly_tokens = [0u64; 7];
@@ -1762,7 +1902,7 @@ pub async fn usage_analytics(
         let provider = e.provider.clone().unwrap_or_else(|| "(unrouted)".into());
         providers.insert(provider.clone());
         let day = day_key(e.ts_ms);
-        let d = daily.entry(day.clone()).or_insert((0, 0, 0, 0, 0.0));
+        let d = daily.entry(day.clone()).or_insert((0, 0, 0, 0));
         d.0 += 1;
         d.1 += e.prompt_tokens;
         d.2 += e.completion_tokens;
@@ -1806,7 +1946,6 @@ pub async fn usage_analytics(
         "successfulRequests": ok,
         "successRatePct": if total_requests > 0 { ((ok as f64 / total_requests as f64) * 10000.0).round() / 100.0 } else { 0.0 },
         "avgLatencyMs": lat_sum.checked_div(total_requests).unwrap_or(0),
-        "totalCost": 0.0,
         "firstRequest": first_ts.map(iso_from_ms),
         "lastRequest": last_ts.map(iso_from_ms),
         "fallbackCount": fallbacks,
@@ -1814,10 +1953,10 @@ pub async fn usage_analytics(
 
     let daily_trend: Vec<serde_json::Value> = daily
         .iter()
-        .map(|(date, (req, pt, ct, tt, cost))| {
+        .map(|(date, (req, pt, ct, tt))| {
             serde_json::json!({
                 "date": date, "requests": req, "promptTokens": pt,
-                "completionTokens": ct, "totalTokens": tt, "cost": cost,
+                "completionTokens": ct, "totalTokens": tt,
             })
         })
         .collect();
@@ -1828,7 +1967,7 @@ pub async fn usage_analytics(
             serde_json::json!({
                 "model": model, "provider": provider, "requests": req,
                 "promptTokens": pt, "completionTokens": ct, "totalTokens": tt,
-                "avgLatencyMs": lat_sum.checked_div(*req).unwrap_or(0), "lastUsed": iso_from_ms(*last), "cost": 0,
+                "avgLatencyMs": lat_sum.checked_div(*req).unwrap_or(0), "lastUsed": iso_from_ms(*last),
             })
         })
         .collect();
@@ -1838,7 +1977,7 @@ pub async fn usage_analytics(
             serde_json::json!({
                 "provider": provider, "requests": req, "promptTokens": pt,
                 "completionTokens": ct, "totalTokens": tt,
-                "avgLatencyMs": lat_sum.checked_div(*req).unwrap_or(0), "lastUsed": iso_from_ms(*last), "cost": 0,
+                "avgLatencyMs": lat_sum.checked_div(*req).unwrap_or(0), "lastUsed": iso_from_ms(*last),
             })
         })
         .collect();
@@ -1886,7 +2025,11 @@ pub async fn usage_analytics(
             "weeklyCounts": weekly_counts.to_vec(),
             "modelNames": models.iter().cloned().collect::<Vec<_>>(),
             "errorBreakdown": error_rows,
-            "range": "all",
+            "range": range.label,
+            "windowStart": range.window_ms.map(|w| iso_from_ms(now_ms.saturating_sub(w))),
+            "windowEnd": iso_from_ms(now_ms),
+            "source": { "durable": durable_count, "ringOnly": ring_only_count, "retentionDays": state.history_stats().retention_days },
+            "byApiKeyScope": "lifetime",
         })),
     )
         .into_response()
@@ -3162,5 +3305,117 @@ fn sidebar_item_path_sections_are_served_routes() {
         assert!(is_dashboard_route(section), "{section} must serve the shell");
     }
     assert!(!is_dashboard_route("no-such-section"));
+}
+
+#[test]
+fn analytics_range_parses_ui_and_explicit_forms_and_rejects_junk() {
+    // No param and `all` are the full durable window.
+    for raw in [None, Some(""), Some("all"), Some("ALL")] {
+        let r = parse_analytics_range(raw).unwrap();
+        assert_eq!(r.label, "all");
+        assert_eq!(r.window_ms, None);
+    }
+    // The Usage selector's bare numbers mean days; 1 is a rolling 24h.
+    let r = parse_analytics_range(Some("1")).unwrap();
+    assert_eq!(r.label, "1d");
+    assert_eq!(r.window_ms, Some(86_400_000));
+    let r = parse_analytics_range(Some("7d")).unwrap();
+    assert_eq!(r.label, "7d");
+    assert_eq!(r.window_ms, Some(7 * 86_400_000));
+    assert_eq!(r.read_days, 8, "rolling 7d spans 8 calendar day files");
+    let r = parse_analytics_range(Some("24h")).unwrap();
+    assert_eq!(r.label, "24h");
+    assert_eq!(r.window_ms, Some(86_400_000));
+    // Junk is a 400, never a silent fall-back to all.
+    for raw in ["bogus", "0", "0d", "-7d", "366d", "8761h", "7w", "1.5d"] {
+        assert!(parse_analytics_range(Some(raw)).is_err(), "{raw} rejected");
+    }
+}
+
+fn analytics_test_entry(
+    ts_ms: u128,
+    provider: Option<&str>,
+    routed: Option<&str>,
+    status: u16,
+    prompt: u64,
+    completion: u64,
+) -> crate::state::RequestLogEntry {
+    crate::state::RequestLogEntry {
+        ts_ms,
+        model: routed.unwrap_or("combo-x").into(),
+        combo: None,
+        combo_known: true,
+        routed_model: routed.map(str::to_string),
+        provider: provider.map(str::to_string),
+        account: None,
+        requester: None,
+        api_key_id: None,
+        endpoint: "/v1/chat/completions".into(),
+        reasoning_effort: None,
+        client_ip: None,
+        status,
+        latency_ms: 10,
+        tokens_saved: 0,
+        compressed: false,
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+        neurons: 0.0,
+        stream: false,
+        selection_reason: None,
+    }
+}
+
+#[test]
+fn analytics_entries_merge_durable_and_ring_without_double_counting() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    let now = crate::server::security::now_ms();
+    let day = 86_400_000u128;
+
+    // One entry in both sources (flushed), one only on disk (10 days old,
+    // past ring/restart), one only in the ring (not yet flushed).
+    // Just over a day old: inside 7d, outside the rolling 24h window
+    // (an entry exactly 24h old is on the inclusive boundary).
+    let both = analytics_test_entry(now - day - 60_000, Some("ollama"), Some("ollama/m"), 200, 10, 5);
+    let disk_only = analytics_test_entry(now - 10 * day, Some("ollama"), Some("ollama/m"), 200, 20, 5);
+    let ring_only = analytics_test_entry(now - 60_000, Some("ollama"), Some("ollama/m"), 200, 30, 5);
+
+    let history_dir = dir.path().join("history");
+    std::fs::create_dir_all(&history_dir).unwrap();
+    for (seq, e) in [&both, &disk_only].iter().enumerate() {
+        let record = crate::history::HistoryRecord::from_entry(e, seq as u64, 1);
+        let file = history_dir.join(format!("{}.jsonl", crate::history::day_key(e.ts_ms)));
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+        writeln!(f, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+    }
+    state.log_request(both);
+    state.log_request(ring_only);
+
+    let all = parse_analytics_range(Some("all")).unwrap();
+    let (entries, durable, ring) = analytics_entries(&state, &all, now);
+    assert_eq!((durable, ring), (2, 1));
+    assert_eq!(entries.len(), 3, "flushed entry counted once, not twice");
+    assert_eq!(
+        entries.iter().map(|e| e.prompt_tokens).sum::<u64>(),
+        60,
+        "oldest first, all three windows' tokens"
+    );
+
+    // Rolling 7d excludes the 10-day-old disk entry but keeps both recent
+    // sources merged.
+    let week = parse_analytics_range(Some("7d")).unwrap();
+    let (entries, durable, ring) = analytics_entries(&state, &week, now);
+    assert_eq!((durable, ring), (1, 1));
+    assert_eq!(entries.len(), 2);
+
+    // 24h excludes yesterday's flushed entry too.
+    let day_range = parse_analytics_range(Some("24h")).unwrap();
+    let (entries, _, _) = analytics_entries(&state, &day_range, now);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].prompt_tokens, 30);
 }
 }
