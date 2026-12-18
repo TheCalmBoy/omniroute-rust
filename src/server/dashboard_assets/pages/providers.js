@@ -226,9 +226,13 @@
         say(s.failed ? (s.passed || 0) + ' passed, ' + s.failed + ' failed of ' + (s.total || 0)
           : 'All ' + (s.total || 0) + ' tests passed', !s.failed);
         setDrawer({ kind:'test', results:arr(d && d.results), summary:s, mode:m || 'all' }); load(); });
-      const openDetail = (id) => { setDetail(id);
+      // Detail is breadcrumb-only: hide the host Providers/Local tab bar
+      // on the in-page transition too (deep links omit it in app.js).
+      const hostTabs = (show) => { const b = document.getElementById('ht-bar-providers');
+        if (b) b.style.display = show ? '' : 'none'; };
+      const openDetail = (id) => { setDetail(id); hostTabs(false);
         try { history.pushState(null, '', '/dashboard/providers/' + encodeURIComponent(id)); } catch (e) {} };
-      const closeDetail = () => { setDetail(null);
+      const closeDetail = () => { setDetail(null); hostTabs(true);
         try { history.pushState(null, '', '/dashboard/providers'); } catch (e) {} };
       const nokey = data.conns.filter((c) => rowStatus(c, meta(c.provider)).k === 'nokey').length;
       const sub = data.loading ? 'Loading connections…' : data.error ? 'Connections unavailable'
@@ -670,10 +674,13 @@
             </dl><//>
           <${Card} title="Routing">
             <div class="pv2-stack">
-              <${Field} id="pv2-strategy" label="Account strategy — smart (default)"
-                help="Smart selection (cache affinity + quota headroom + load) is the gateway-wide default; change the mode in Settings. This per-provider control is disabled because the setting is global, not per-provider.">
-                <select class="ui-select" id="pv2-strategy" aria-label="Account strategy (smart default, configured in Settings)" disabled>
-                  <option value="smart">Smart — cache-aware (default)</option>
+              <${Field} id="pv2-strategy" label="Account strategy"
+                help="Inherit uses the gateway-wide mode from Settings. Per-provider override is pending backend support (flagged for eris) — this control stays disabled until the gateway can store and enforce it, so it never pretends to save.">
+                <select class="ui-select" id="pv2-strategy" aria-label="Account strategy for this provider (pending backend support)" disabled>
+                  <option value="">Inherit gateway default</option>
+                  <option value="smart">Smart — cache affinity + quota headroom + load</option>
+                  <option value="headroom">Headroom — most quota left first</option>
+                  <option value="round-robin">Round-robin — rotate accounts in order</option>
                 </select><//>
               <${Field} id="pv2-egress" label="Egress proxy"
                 help="Requests for this provider leave through this pool entry, or inherit the global upstream chain. Manage the pool and the chain on the Proxies page.">
