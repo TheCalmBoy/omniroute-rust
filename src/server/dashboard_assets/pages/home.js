@@ -1,10 +1,10 @@
 // pages/home.js — Gateway Overview, Preact + htm (the one component model).
 //
-// Home is a live cockpit + money/quota board: traffic right now, provider
-// lights, per-account quota windows with reset countdowns, OpenCode
-// subscription + free-lane headroom, cache/compression savings, burn
-// forecast, and what needs attention. Historical analytics lives on Usage;
-// recent requests are demoted to a recent-errors strip.
+// Home is a live cockpit + money/quota board: usage summary up top, traffic
+// right now, per-account quota windows with reset countdowns, OpenCode
+// subscription, cache/compression savings, burn forecast, and what needs
+// attention. Historical analytics lives on Usage; recent requests are
+// demoted to a recent-errors strip.
 //
 // Exposure: /v1/account-quotas, /v1/opencode-usage, /v1/opencode-free,
 // /v1/quotas (free/subscription lanes) and /v1/cache/health were returned
@@ -227,7 +227,7 @@ function Overview() {
     attention.push({ tone: 'warn', icon: 'battery_alert',
       text: `${freeExhausted} free-lane credential${freeExhausted === 1 ? '' : 's'} exhausted`,
       sub: free?.budget?.windowResetAtMs
-        ? 'window ' + untilLabel(free.budget.windowResetAtMs) : 'see free lane card' });
+        ? 'window ' + untilLabel(free.budget.windowResetAtMs) : 'see quota page' });
   }
   if (writer && numOr(writer.dropped, 0) > 0) {
     attention.push({ tone: 'err', icon: 'history',
@@ -247,6 +247,20 @@ function Overview() {
       sub: `${fmtExact(live60.err)} errors in sample — open logs` });
   }
 
+  const summary = analytics.data?.summary || {};
+  const periodTokens = trend.reduce((s2, d) => s2 + numOr(d.totalTokens, 0), 0);
+  const periodReqs = trend.reduce((s2, d) => s2 + numOr(d.requests, 0), 0);
+  const periodIn = trend.reduce((s2, d) => s2 + numOr(d.promptTokens ?? d.inputTokens, 0), 0);
+  const periodOut = trend.reduce((s2, d) => s2 + numOr(d.completionTokens ?? d.outputTokens, 0), 0);
+  // dailyTrend buckets carry no errors or cache-token fields. Window errors
+  // derive from the analytics summary (same window); cache reads only exist
+  // per history entry, so they stay in the labelled sample figure below.
+  const summaryReqs = numOr(summary.totalRequests);
+  const summaryOk = numOr(summary.successfulRequests);
+  const periodErrs = summaryReqs != null && summaryOk != null
+    ? Math.max(0, summaryReqs - summaryOk) : null;
+  const topProvider = arr(analytics.data?.byProvider).slice()
+    .sort((a, b) => numOr(b.totalTokens, 0) - numOr(a.totalTokens, 0))[0] || null;
   const topModels = arr(analytics.data?.byModel)
     .slice().sort((a, b) => numOr(b.totalTokens, 0) - numOr(a.totalTokens, 0)).slice(0, 5);
   const modelTotal = topModels.reduce((s, m) => s + numOr(m.totalTokens, 0), 0);
@@ -298,27 +312,39 @@ function Overview() {
                 : 'no history sample yet'} />`}
       </div>
 
-      <${Card} title="Provider lights" sub="Worst first · cooldowns and in-flight are live"
-        chip=${html`<${Badge}>${activeCount} active</${Badge}>`}
-        actions=${html`<${Button} variant="ghost" sm icon="dns"
-          onClick=${go('/dashboard/providers')}>Manage</${Button}>`}>
-        ${healthRows.length
-          ? html`<div style="display:flex;flex-wrap:wrap;gap:8px">
-              ${healthRows.map((r) => html`
-                <span key=${r.provider || r.id || r.name}
-                  style="display:inline-flex;align-items:center;gap:6px">
-                  <${Badge} tone=${STATUS_TONE[r._status]} dot>
-                    ${r.name || r.provider || r.id}
-                  </${Badge}>
-                  <span class="ui-small ui-muted">${r._status === 'cooldown'
-                    ? fmtDur(numOr(r.cooldownMs ?? r.cooldown_ms, 0))
-                    : STATUS_LABEL[r._status]}${numOr(r.in_flight ?? r.inFlight, 0) > 0
-                      ? ` · ${r.in_flight ?? r.inFlight} flying` : ''}</span>
-                </span>`)}
-            </div>`
-          : html`<${Empty} icon="dns" text="No providers configured yet."
-              action=${html`<${Button} variant="primary" icon="add"
-                onClick=${go('/dashboard/providers')}>Add a provider</${Button}>`} />`}
+      <${Card} title="Usage" sub=${today ? `Latest day ${today.date} · ${fmtExact(trend.length)}-day analytics window` : 'Analytics window'}
+        actions=${html`<${Button} variant="ghost" sm icon="analytics"
+          onClick=${go('/dashboard/analytics')}>Full usage</${Button}>`}>
+        ${loadingMain
+          ? html`<${Skeleton} rows=${3} />`
+          : trend.length
+            ? html`<div class="ui-stack">
+                <div class="ui-kpi-grid" aria-label="Usage summary">
+                  <${Kpi} icon="token" label=${today ? `Tokens · ${today.date}` : 'Tokens'}
+                    value=${fmtCompact(today?.totalTokens)} title=${fmtExact(today?.totalTokens)}
+                    sub=${`${fmtCompact(periodTokens)} in window · in ${fmtCompact(periodIn)} · out ${fmtCompact(periodOut)}`}
+                    spark=${trend.map((d) => numOr(d.totalTokens, 0))} />
+                  <${Kpi} icon="swap_horiz" label=${today ? `Requests · ${today.date}` : 'Requests'}
+                    value=${fmtCompact(today?.requests)} title=${fmtExact(today?.requests)}
+                    sub=${`${fmtCompact(periodReqs)} in window${summary.successRatePct != null ? ' · ' + fmtPct(summary.successRatePct) + ' success' : ''}`}
+                    spark=${trend.map((d) => numOr(d.requests, 0))} />
+                  <${Kpi} icon="error" label="Errors · window"
+                    value=${fmtCompact(periodErrs)} title=${fmtExact(periodErrs)}
+                    tone=${summaryReqs && periodErrs != null && periodErrs / summaryReqs >= 0.05 ? 'err' : null}
+                    sub=${periodErrs == null ? 'error count not reported'
+                      : summaryReqs ? fmtPct((periodErrs / summaryReqs) * 100) + ' of window requests'
+                      : 'no requests in window'} />
+                  <${Kpi} icon="payments" label="Est. cost · window"
+                    value=${numOr(summary.totalCost, 0) > 0 ? '$' + numOr(summary.totalCost).toFixed(2) : '—'}
+                    sub=${numOr(summary.totalCost, 0) > 0 ? 'reported by gateway' : 'cost not tracked by gateway'} />
+                </div>
+                <div class="ui-small ui-muted">
+                  ${topModels[0] ? `Top model ${topModels[0].model} (${fmtCompact(topModels[0].totalTokens)} tokens)` : 'No top model yet'}
+                  ${topProvider ? ` · top provider ${topProvider.provider || topProvider.name} (${fmtCompact(topProvider.totalTokens)} tokens)` : ''}
+                  ${summary.avgLatencyMs != null ? ` · avg latency ${msLabel(summary.avgLatencyMs)}` : ''}
+                </div>
+              </div>`
+            : html`<${Empty} icon="analytics" text="No usage in the analytics window yet." />`}
       </${Card}>
 
       <div style=${grid2}>
@@ -385,57 +411,6 @@ function Overview() {
             of ${fmtExact(quotaSummary.total)} accounts</div>` : null}
         </${Card}>
 
-        <${Card} title="Free lane headroom" sub="OpenCode anonymous lane, learned budget"
-          chip=${free?.status || laneFree?.status
-            ? html`<${Badge}>${free?.status || laneFree.status}</${Badge}>` : null}
-          actions=${html`<${Button} variant="ghost" sm icon="dns"
-            onClick=${go('/dashboard/providers')}>Providers</${Button}>`}>
-          ${opencodeFree.loading && !opencodeFree.data && !laneFree
-            ? html`<${Skeleton} rows=${4} />`
-            : freeCreds.length
-              ? html`<div class="ui-stack">
-                  <div class="ui-small ui-muted">
-                    ${fmtExact(freeRemaining)} requests of headroom across
-                    ${fmtExact(freeCreds.length)} credential${freeCreds.length === 1 ? '' : 's'}
-                    ${live15.req > 0
-                      ? ` · ≈${fmtDur((freeRemaining / live15.req) * 60000)} at current rate` : ''}
-                    ${free.budget?.windowResetAtMs
-                      ? ` · window ${untilLabel(free.budget.windowResetAtMs)}` : ''}
-                  </div>
-                  ${freeCreds.slice(0, 4).map((c) => {
-                    const limit = numOr(c.effectiveLimit ?? c.limit, 0);
-                    const used = numOr(c.used, 0);
-                    return html`<${ShareBar} key=${c.id} label=${c.label || 'credential'}
-                      value=${`${fmtExact(used)} / ${fmtExact(limit)}${c.exhausted ? ' · exhausted' : ''}${
-                        numOr(c.cooldownUntilMs, 0) > Date.now()
-                          ? ' · cooldown ' + fmtDur(c.cooldownUntilMs - Date.now()) : ''}${
-                        numOr(c.inFlight, 0) ? ` · ${c.inFlight} in flight` : ''}`}
-                      pct=${limit ? (used / limit) * 100 : 0}
-                      tone=${c.exhausted ? 'err' : limit && used / limit >= 0.75 ? 'warn' : null} />`;
-                  })}
-                  <div class="ui-small ui-muted">
-                    Roster ${fmtExact(rosterVerified)} allowed · ${fmtExact(rosterDenied)} denied
-                    ${free.totals ? ` · ${fmtExact(free.totals.successes)} successes, ${fmtExact(free.totals.failures)} failures` : ''}
-                    ${free.directory ? ` · directory ${fmtExact(free.directory.count)} models` : ''}
-                    ${egressExits.length ? ` · ${fmtExact(egressExits.length)} egress exits` : ''}
-                  </div>
-                </div>`
-              : laneFree
-                ? html`<div class="ui-stack">
-                    <div class="ui-small ui-muted">
-                      ${arr(laneFree.models).length} free models exposed ·
-                      ${fmtExact(rosterVerified)} verified · ${fmtExact(rosterDenied)} denied ·
-                      ${fmtExact(laneFree.successes)} successes, ${fmtExact(laneFree.failures)} failures
-                    </div>
-                    ${arr(laneFree.denied).slice(0, 3).map((d) => html`
-                      <div key=${d.model} class="ui-small">
-                        <span class="ui-mono">${d.model}</span>
-                        <span class="ui-muted"> denied (${d.reason || d.status || 'learned'})</span>
-                      </div>`)}
-                  </div>`
-                : html`<${Empty} icon="battery_charging_full"
-                    text="Free lane status unavailable from /v1/opencode-free." />`}
-        </${Card}>
       </div>
 
       <div style=${grid2}>

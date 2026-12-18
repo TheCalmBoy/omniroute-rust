@@ -48,6 +48,68 @@
   }
   const wait = (ms) => (ms >= 60000 ? `${Math.round(ms / 60000)}m` : ms >= 1000 ? `${Math.round(ms / 1000)}s` : `${Math.max(0, Math.round(ms))}ms`);
 
+  // ── /v1/models capability metadata ──────────────────────────────────
+  // Rows carry contextWindow/contextLength, maxOutputTokens/maxTokens,
+  // supportsVision/Pdf/Reasoning, thinkingLevels[] (reasoningEfforts is an
+  // object keyed by level), modalities/input, isCombo, free/freeLane.
+  // Keep the whole row keyed by id; the picker used to throw all but id away.
+  const fmtCtx = (n) => {
+    const v = Number(n) || 0;
+    if (!v) return '';
+    const cut = (x) => x.toFixed(x >= 100 ? 0 : 1).replace(/\.0$/, '');
+    if (v >= 1048576) return cut(v / 1048576) + 'M';
+    if (v >= 1024) return cut(v / 1024) + 'K';
+    return String(v);
+  };
+  function capParts(meta) {
+    if (!meta || typeof meta !== 'object') return [];
+    const parts = [];
+    const ctx = fmtCtx(meta.contextWindow || meta.contextLength);
+    if (ctx) parts.push(ctx + ' ctx');
+    const out = fmtCtx(meta.maxOutputTokens || meta.maxTokens);
+    if (out) parts.push(out + ' out');
+    if (meta.supportsVision) parts.push('vision');
+    if (meta.supportsPdf) parts.push('pdf');
+    if (meta.supportsReasoning || meta.reasoning || meta.supportsThinking) {
+      const levels = Array.isArray(meta.thinkingLevels) && meta.thinkingLevels.length
+        ? meta.thinkingLevels
+        : (meta.reasoningEfforts && typeof meta.reasoningEfforts === 'object'
+          ? Object.keys(meta.reasoningEfforts) : []);
+      parts.push(levels.length ? 'reasoning: ' + levels.join('/') : 'reasoning');
+    }
+    if (meta.isCombo) parts.push('combo');
+    if (meta.free || meta.freeLane) parts.push('free lane');
+    return parts;
+  }
+  const capLabel = (meta) => capParts(meta).join(' · ');
+  const modelMetaOf = (id) => (id && C.modelMeta.get(String(id).trim())) || null;
+
+  // ── save-time truth: POST /v1/combos/managed → { combo, resolved[] } ──
+  // resolved[] is the expanded provider/model chain right now; empty means
+  // the saved combo routes to nothing (unknown/hidden/disabled steps, a
+  // disabled combo, or every step out of schedule). Never toast plain
+  // success for that.
+  const resolvedOf = (res) => (res && Array.isArray(res.resolved)
+    ? res.resolved.filter((r) => typeof r === 'string' && r) : null);
+  function resolvedNames(resolved, max) {
+    const shown = resolved.slice(0, max || 3).join(' → ');
+    return resolved.length > (max || 3) ? `${shown} → +${resolved.length - (max || 3)} more` : shown;
+  }
+  function saveOutcome(name, verb, res) {
+    const resolved = resolvedOf(res);
+    if (!resolved) return { dead: false, resolved: null, msg: `Combo ${name} ${verb}` };
+    if (!resolved.length) {
+      return {
+        dead: true, resolved,
+        msg: `Combo ${name} ${verb}, but it resolves to nothing right now — requests naming it will fail. Check for unknown, hidden or disabled targets, a disabled combo, or steps outside their active hours.`,
+      };
+    }
+    return {
+      dead: false, resolved,
+      msg: `Combo ${name} ${verb} — resolves to ${resolved.length} target${resolved.length === 1 ? '' : 's'}: ${resolvedNames(resolved)}`,
+    };
+  }
+
   function cloneSchedule(s) {
     if (!s || typeof s !== 'object') return null;
     return {
@@ -177,6 +239,13 @@
       .cb-checklist { list-style: none; margin: 0 0 var(--sp-3); padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-3); }
       .cb-checklist .material-symbols-outlined { font-size: 16px; vertical-align: -3px; color: var(--color-primary); }
       .cb-editor-foot { display: flex; gap: var(--sp-2); justify-content: flex-end; padding: var(--sp-3) 0; position: sticky; bottom: 0; background: var(--color-bg); }
+      .cb-caps { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 0; }
+      .cb-add-hint { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; font-size: var(--fs-2); color: var(--color-text-muted); }
+      .cb-dead { border: 1px solid var(--ui-err); background: var(--ui-err-bg); border-radius: var(--r-1); padding: var(--sp-3) var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-2); }
+      .cb-dead:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2px; }
+      .cb-dead h3 { margin: 0; font-size: var(--fs-3); font-weight: 650; display: flex; align-items: center; gap: 6px; }
+      .cb-dead p { margin: 0; font-size: var(--fs-2); line-height: 1.55; }
+      .cb-dead-acts { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
       @media (max-width: 560px) { .cb-step-head .cb-weight { order: 3; } }
 
       /* combos: preset catalog */
@@ -220,7 +289,7 @@
   // ════════════════════════════════════════════════════════════════════
   // Combos list
   // ════════════════════════════════════════════════════════════════════
-  const C = { status: 'loading', error: '', combos: [], presets: [], models: [], lastUsed: new Map(), q: '', filter: 'all', sort: 'last', dir: -1 };
+  const C = { status: 'loading', error: '', combos: [], presets: [], models: [], modelMeta: new Map(), lastUsed: new Map(), q: '', filter: 'all', sort: 'last', dir: -1 };
   let COMBO_HEALTH = new Map();
 
   function sortTh(key, text, cls) {
@@ -362,7 +431,10 @@
     C.combos = Array.isArray(managed && managed.combos) ? managed.combos : [];
     COMBO_HEALTH = new Map(((health && health.combos) || []).map((h) => [h.combo, h]));
     C.lastUsed = lastUsedFrom(trace);
-    C.models = [...new Set(((models && models.data) || []).map((m) => m && m.id).filter(Boolean))].sort();
+    C.modelMeta = new Map(((models && models.data) || [])
+      .filter((m) => m && m.id)
+      .map((m) => [String(m.id), m]));
+    C.models = [...C.modelMeta.keys()].sort();
     C.presets = (presets && presets.templates) || [];
     C.status = 'ready';
     C.error = '';
@@ -486,14 +558,15 @@
     function Editor() {
       const [st, setSt] = useState(initial);
       const [err, setErr] = useState('');
+      const [saveWarn, setSaveWarn] = useState(null);
       const [saving, setSaving] = useState(false);
       const [addQ, setAddQ] = useState('');
       const [openUid, setOpenUid] = useState(null);
       const [test, setTest] = useState(null);
       const [testing, setTesting] = useState(false);
       const dragUid = useRef(null);
-      const patch = (p) => setSt((s) => ({ ...s, ...p }));
-      const patchTarget = (uid, p) => setSt((s) => ({ ...s, targets: s.targets.map((t) => (t.uid === uid ? { ...t, ...p } : t)) }));
+      const patch = (p) => { setSaveWarn(null); setSt((s) => ({ ...s, ...p })); };
+      const patchTarget = (uid, p) => { setSaveWarn(null); setSt((s) => ({ ...s, targets: s.targets.map((t) => (t.uid === uid ? { ...t, ...p } : t)) })); };
       const unsupported = !STRATEGIES.some(([id]) => id === st.strategy);
       const weightTotal = st.targets.reduce((a, t) => a + (Number(t.weight) || 0), 0);
       const enabledCount = st.targets.filter((t) => t.enabled !== false).length;
@@ -532,7 +605,7 @@
       const save = async () => {
         const problem = validate();
         if (problem) { setErr(problem); return; }
-        setErr(''); setSaving(true);
+        setErr(''); setSaveWarn(null); setSaving(true);
         const name = st.name.trim();
         const payload = {
           id: st.id,
@@ -554,8 +627,26 @@
           })),
         };
         try {
-          await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
-          toast(isNew ? `Combo ${name} created` : `Combo ${name} saved`);
+          const res = await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+          const outcome = saveOutcome(name, st.id ? 'saved' : 'created', res);
+          if (outcome.dead) {
+            /* Saved but routes to nothing: stay in the editor with a
+               prominent warning instead of a plain success toast + exit.
+               Adopt the saved id so fixing and re-saving updates this
+               combo rather than creating a second one. */
+            if (res && res.combo && res.combo.id) {
+              setSt((s) => ({ ...s, id: res.combo.id }));
+            }
+            setSaving(false);
+            setSaveWarn(outcome.msg);
+            toast(outcome.msg, false);
+            setTimeout(() => {
+              const el = document.getElementById('cb-save-warn');
+              if (el) el.focus();
+            }, 0);
+            return;
+          }
+          toast(outcome.msg);
           setPage('combos');
         } catch (e) {
           setErr((e && e.message) || 'Save failed');
@@ -572,18 +663,19 @@
         setTesting(false);
       };
 
-      const move = (uid, dir) => setSt((s) => {
+      const move = (uid, dir) => { setSaveWarn(null); setSt((s) => {
         const i = s.targets.findIndex((t) => t.uid === uid);
         const j = i + dir;
         if (i < 0 || j < 0 || j >= s.targets.length) return s;
         const targets = [...s.targets];
         [targets[i], targets[j]] = [targets[j], targets[i]];
         return { ...s, targets };
-      });
+      }); };
       const dropOn = (uid) => {
         const from = dragUid.current;
         dragUid.current = null;
         if (from == null || from === uid) return;
+        setSaveWarn(null);
         setSt((s) => {
           const targets = [...s.targets];
           const fi = targets.findIndex((t) => t.uid === from);
@@ -603,6 +695,15 @@
         patch({ targets: [...st.targets, { uid, target: id, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }] });
         setAddQ(''); setOpenUid(uid);
       };
+
+      const capChips = (id) => {
+        const parts = capParts(modelMetaOf(id));
+        if (!parts.length) return null;
+        return html`<span class="cb-caps" aria-label=${'Capabilities: ' + parts.join(', ')}>
+          ${parts.map((p) => html`<${Badge}>${p}<//>`)}
+        </span>`;
+      };
+      const addMeta = modelMetaOf(addQ);
 
       const groups = [['Deterministic', ['priority', 'failover', 'round-robin', 'fill-first', 'weighted']],
         ['Smart', ['random', 'least-used', 'p2c', 'cost-optimized', 'lkgp', 'auto']]];
@@ -624,6 +725,15 @@
             <${Button} variant="ghost" icon="bolt" disabled=${testing || !st.name.trim()} onClick=${runTest}>${testing ? 'Testing…' : 'Test cascade'}<//>
             `} />
         ${err ? html`<div class="ui-error" role="alert">${err}</div>` : null}
+        ${saveWarn ? html`
+        <div class="cb-dead" id="cb-save-warn" role="alert" tabindex="-1">
+          <h3><${Icon} name="warning" /> Saved, but this combo resolves to nothing</h3>
+          <p>${saveWarn}</p>
+          <div class="cb-dead-acts">
+            <${Button} variant="ghost" onClick=${() => setSaveWarn(null)}>Keep editing<//>
+            <${Button} variant="ghost" onClick=${() => setPage('combos')}>Back to combos anyway<//>
+          </div>
+        </div>` : null}
         ${unsupported ? html`<div class="ui-error" role="alert">This combo uses “${st.strategy}”, which this gateway does not implement — it silently routes as priority. Pick a supported strategy before saving.</div>` : null}
 
         <${Card} title="Basics">
@@ -652,7 +762,10 @@
               <label for="cb-f-defmodel">Default model</label>
               <select class="ui-select" id="cb-f-defmodel" value=${st.defModel} onChange=${(e) => patch({ defModel: e.currentTarget.value })}>
                 <option value="">First reachable target</option>
-                ${[...new Set([...st.targets.map((t) => t.target), ...C.models])].map((id) => html`<option value=${id}>${id}</option>`)}
+                ${[...new Set([...st.targets.map((t) => t.target), ...C.models])].map((id) => {
+                  const caps = capLabel(modelMetaOf(id));
+                  return html`<option value=${id}>${caps ? `${id} — ${caps}` : id}</option>`;
+                })}
               </select>
               <span class="ui-help">What a caller receives when it names the combo without picking a member.</span>
             </div>
@@ -673,6 +786,7 @@
               <div class="cb-step-head">
                 <span class="cb-grip" title="Drag to reorder"><${Icon} name="drag_indicator" /><b class="cb-ord">${i + 1}</b></span>
                 <code class="cb-target" title=${t.target}>${t.label ? `${t.label} · ` : ''}${t.target}</code>
+                ${capChips(t.target)}
                 ${t.enabled === false ? html`<${Badge}>disabled<//>` : null}
                 ${t.schedule ? html`<${Badge} tone=${scheduleActiveNow(t.schedule) ? 'ok' : 'warn'}>schedule ${scheduleActiveNow(t.schedule) ? 'active' : 'inactive'}<//>` : null}
                 ${t.hidden ? html`<${Badge}>hidden<//>` : null}
@@ -700,7 +814,7 @@
                     <label for=${`cb-target-${t.uid}`}>Target</label>
                     <input class="ui-input" id=${`cb-target-${t.uid}`} value=${t.target} spellcheck="false"
                       onInput=${(e) => patchTarget(t.uid, { target: e.currentTarget.value })} />
-                    <span class="ui-help">provider or provider/model</span>
+                    <span class="ui-help">provider or provider/model${capLabel(modelMetaOf(t.target)) ? ` · ${capLabel(modelMetaOf(t.target))}` : ''}</span>
                   </div>
                 </div>
                 <div class="cb-flags">
@@ -753,8 +867,15 @@
               autocomplete="off" spellcheck="false"
               onInput=${(e) => setAddQ(e.currentTarget.value)}
               onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); addTarget(); } }} />
-            <datalist id="cb-models">${C.models.map((id) => html`<option value=${id}></option>`)}</datalist>
+            <datalist id="cb-models">${C.models.map((id) => {
+              const caps = capLabel(modelMetaOf(id));
+              return html`<option value=${id} label=${caps}></option>`;
+            })}</datalist>
             <${Button} variant="ghost" icon="add" onClick=${addTarget}>Add target<//>
+            ${addMeta && capParts(addMeta).length ? html`
+            <div class="cb-add-hint" aria-live="polite">
+              <span><code>${addQ.trim()}</code></span>${capChips(addQ)}
+            </div>` : null}
           </div>
         <//>
 
@@ -773,7 +894,7 @@
         <//>
         <div class="cb-editor-foot">
           <${Button} variant="ghost" onClick=${() => setPage('combos')}>Cancel<//>
-          <${Button} variant="primary" disabled=${saving} onClick=${save}>${saving ? 'Saving…' : isNew ? 'Create combo' : 'Save combo'}<//>
+          <${Button} variant="primary" disabled=${saving} onClick=${save}>${saving ? 'Saving…' : st.id ? 'Save combo' : 'Create combo'}<//>
         </div>
       </div>`;
     }
@@ -1104,8 +1225,9 @@
               if (!chain.length) { toast(`Nothing connected resolves ${id}`, false); b.disabled = false; return; }
               const providers = [...new Set(chain.map((c) => (c.model ? `${c.provider}/${c.model}` : c.provider)))];
               const name = `${id.replace(/^auto\//, '')}-snapshot`;
-              await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, strategy: b.dataset.strategy || 'priority', providers, models: [], enabled: true }) });
-              toast(`Created ${name} from ${id}`);
+              const res = await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, strategy: b.dataset.strategy || 'priority', providers, models: [], enabled: true }) });
+              const outcome = saveOutcome(name, 'created', res);
+              toast(outcome.dead ? outcome.msg : `${outcome.msg} (from ${id})`, !outcome.dead);
               loadCombos();
             } catch (err) {
               toast((err && err.message) || 'Snapshot failed', false);
@@ -1140,7 +1262,7 @@
               const parsed = JSON.parse(await file.text());
               const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.combos) ? parsed.combos : [parsed]);
               const existingNames = new Set(C.combos.map((c) => c.name));
-              let ok = 0; const failures = [];
+              let ok = 0; const failures = []; const dead = [];
               for (const raw of list) {
                 if (!raw || typeof raw !== 'object' || !raw.name) { failures.push('entry without a name'); continue; }
                 let name = String(raw.name);
@@ -1158,11 +1280,16 @@
                     fallback_only_on_quota_exhaustion: !!t.quota, enabled: t.enabled !== false,
                     ...(t.label ? { label: t.label } : {}), ...(t.schedule ? { schedule: t.schedule } : {}) })),
                 };
-                try { await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }); ok++; }
+                try {
+                  const res = await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+                  ok++;
+                  if (saveOutcome(name, 'imported', res).dead) dead.push(name);
+                }
                 catch (e) { failures.push(`${name}: ${(e && e.message) || 'failed'}`); }
               }
-              toast(`Imported ${ok} combo${ok === 1 ? '' : 's'}${failures.length ? `, ${failures.length} failed` : ''}`, !failures.length);
+              toast(`Imported ${ok} combo${ok === 1 ? '' : 's'}${failures.length ? `, ${failures.length} failed` : ''}${dead.length ? ` — warning: ${dead.join(', ')} resolve${dead.length === 1 ? 's' : ''} to nothing right now` : ''}`, !failures.length && !dead.length);
               if (failures.length) console.warn('combo import failures', failures);
+              if (dead.length) console.warn('combo import: saved but resolves to nothing', dead);
               loadCombos();
             } catch (e) { toast(`Import failed — ${(e && e.message) || 'invalid JSON'}`, false); }
           });

@@ -1278,3 +1278,5 @@ html[data-theme="light"] .ch-page .s-err { color: var(--bad); }
   .pg-toolbar .ui-btn.primary { margin-left: 0; }
   .pg-toolbar #pg-model { flex: 1 1 100%; }
 }
+
+.lm-defaults{margin:12px 0}.lm-defaults>summary{cursor:pointer;padding:8px 0}.lm-defaults>summary:focus-visible{outline:2px solid var(--color-primary);outline-offset:2px}
