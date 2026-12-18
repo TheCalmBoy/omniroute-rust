@@ -381,7 +381,7 @@ export const SwitchField = ({ id, label, help, checked, disabled, onChange }) =>
     <label class="ui-switch">
       <input id=${id || null} type="checkbox" checked=${!!checked} disabled=${disabled || null}
         onChange=${(e) => onChange && onChange(e.currentTarget.checked)} />
-      ${label}
+      <span>${label}</span>
     </label>
     ${help ? html`<span class="ui-help">${help}</span>` : null}
   </div>`;

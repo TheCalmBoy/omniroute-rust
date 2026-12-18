@@ -939,3 +939,9 @@ input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate
 .ui-quota-meter > div.err { background: var(--ui-err); }
 .ui-quota-reset { font-size: var(--fs-2); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
 .ui-quota-severity { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--sp-3); }
+
+/* switch label never overlaps its track (auto-refresh toolbars) */
+.ui-switch { flex: none; max-width: 100%; }
+.ui-switch input { flex: 0 0 38px; }
+.ui-switch > span { min-width: 0; overflow-wrap: anywhere; }
+.ui-toolbar .ui-field { min-width: min(180px,100%); }
