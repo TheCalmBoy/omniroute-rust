@@ -1654,10 +1654,17 @@ PAGES.compression = {
       // recreates the (empty) #c-lrc-values host, so snapshot before it does
       // and refill from here in renderLrcFields.
       let lrcKeep = {};
+      let dropPresetBools = false;
       const snapshotLrc = () => {
         const host = $('c-lrc-values'); if (!host) return;
         host.querySelectorAll('[data-lrc],[data-lrc-bool],[data-lrc-text]').forEach((el) => {
-          lrcKeep[el.dataset.lrc || el.dataset.lrcBool || el.dataset.lrcText] = el.type === 'checkbox' ? el.checked : el.value;
+          const k = el.dataset.lrc || el.dataset.lrcBool || el.dataset.lrcText;
+          // On a profile change, a checkbox sitting at the old preset
+          // is not an override: drop it so the new profile's preset
+          // renders instead of pinning the old value.
+          if (dropPresetBools && el.type === 'checkbox' && k !== 'lrc_dump'
+              && el.checked === (el.dataset.lrcPreset === '1')) { delete lrcKeep[k]; return; }
+          lrcKeep[k] = el.type === 'checkbox' ? el.checked : el.value;
         });
       };
       const renderEngines = () => {
@@ -1725,7 +1732,9 @@ PAGES.compression = {
           renderEngines(); refreshPresetState();
         }));
         const lrcEngineSel = $('cp-lrc-profile');
-        if (lrcEngineSel) lrcEngineSel.addEventListener('change', () => { renderLrcFields(); });
+        if (lrcEngineSel) lrcEngineSel.addEventListener('change', () => {
+          dropPresetBools = true; renderLrcFields(); dropPresetBools = false;
+        });
         // Refill the recreated LRC host on every engine render (toggle,
         // Make-main, preset click) so the fields never vanish.
         renderLrcFields();
@@ -1771,8 +1780,11 @@ PAGES.compression = {
             min_message_length: Number($('cp-minlen').value) || 0,
             preserve_system_prompt: $('cp-preserve').checked,
           };
-          document.querySelectorAll('[data-lrc]').forEach((el) => { if (el.value !== 'preset' && el.value !== '') config[el.dataset.lrc] = el.type === 'number' ? Number(el.value) : el.value; });
-          document.querySelectorAll('[data-lrc-bool]').forEach((el) => { if (el.dataset.lrcBool !== 'lrc_dump') config[el.dataset.lrcBool] = el.checked; });
+          // "preset" / emptied numbers / a checkbox left at its preset
+          // value send null: clear the stored override instead of
+          // silently keeping (or pinning) it.
+          document.querySelectorAll('[data-lrc]').forEach((el) => { if (el.dataset.lrc === 'lrc_profile') return; config[el.dataset.lrc] = (el.value === 'preset' || el.value === '') ? null : el.type === 'number' ? Number(el.value) : el.value; });
+          document.querySelectorAll('[data-lrc-bool]').forEach((el) => { if (el.dataset.lrcBool !== 'lrc_dump') config[el.dataset.lrcBool] = el.checked === (el.dataset.lrcPreset === '1') ? null : el.checked; });
           if (new Blob([pv.value]).size > 512 * 1024) {
             out.textContent = '';
             host.innerHTML = '<div class="ui-error" role="alert"><b>Sample too large.</b> Preview accepts at most 512 KiB of sample text.</div>';
@@ -1856,7 +1868,7 @@ PAGES.compression = {
         const boolF = (k, label, brief) => {
           const preset = (BOOL_PRESET[profile] || BOOL_PRESET.balanced)[k];
           const current = val(k, preset === undefined ? false : preset);
-          return `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="${k}" ${current ? 'checked' : ''}> <span>${label}</span></label>
+          return `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="${k}" data-lrc-preset="${preset ? '1' : '0'}" ${current ? 'checked' : ''}> <span>${label}</span></label>
           <span class="muted small">${brief}</span></div>`;
         };
         const textF = (k, label, brief, placeholder) => `<div class="cp-field"><label for="cp-${k}">${label}</label>
@@ -1966,16 +1978,30 @@ PAGES.compression = {
       document.querySelectorAll('[data-lrc]').forEach((el) => {
         const k = el.dataset.lrc;
         if (k === 'lrc_profile') return;
-        if (/^lrc_(schema|reasoning|filter)$/.test(k)) { if (el.value !== 'preset') body[k] = el.value; return; }
-        if (el.type === 'number') { if (el.value !== '') body[k] = Number(el.value); return; }
+        // Explicit null clears the override back to the profile
+        // preset; omitting the key would keep the stored value, so
+        // "preset" and emptied numbers must send null, not nothing.
+        if (/^lrc_(schema|reasoning|filter)$/.test(k)) { body[k] = el.value === 'preset' ? null : el.value; return; }
+        if (el.type === 'number') { body[k] = el.value === '' ? null : Number(el.value); return; }
         if (el.value) body[k] = el.value;
       });
-      document.querySelectorAll('[data-lrc-bool]').forEach((el) => { body[el.dataset.lrcBool] = el.checked; });
+      document.querySelectorAll('[data-lrc-bool]').forEach((el) => {
+        // A checkbox sitting at its preset value is not an override:
+        // send null so a later profile change moves it. lrc_dump is a
+        // plain toggle with no preset, so it always sends its state.
+        body[el.dataset.lrcBool] = el.dataset.lrcBool !== 'lrc_dump'
+          && el.checked === (el.dataset.lrcPreset === '1') ? null : el.checked;
+      });
       document.querySelectorAll('[data-lrc-text]').forEach((el) => { body[el.dataset.lrcText] = el.value.trim(); });
       try {
         await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         c.enabled = body.enabled;
         c.default_mode = body.default_mode;
+        c.lrc_profile = body.lrc_profile;
+        // Reflect cleared/set LRC overrides locally, or a later profile
+        // change would resurrect the pre-save override from stale `c`.
+        Object.keys(body).filter((k) => k.startsWith('lrc_') && k !== 'lrc_profile')
+          .forEach((k) => { c[k] = body[k] === null && /^lrc_(schema|reasoning|filter)$/.test(k) ? 'preset' : body[k]; });
         c.pipeline = body.pipeline;
         if (body.auto_trigger_pipeline) c.auto_trigger_pipeline = body.auto_trigger_pipeline;
         autoDirty = false;

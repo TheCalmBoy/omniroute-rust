@@ -5,6 +5,7 @@ use crate::state::AppState;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
+use serde::Deserialize as _;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -1037,6 +1038,19 @@ pub async fn compression_config(State(state): State<Arc<AppState>>, headers: Hea
     (axum::http::StatusCode::OK, axum::Json(body)).into_response()
 }
 
+/// Deserialize a clearable override field: absent = leave alone
+/// (`None`), explicit `null` = clear back to the preset
+/// (`Some(None)`), a value = set (`Some(Some(v))`). Plain
+/// `Option<T>` cannot tell absent from null, which made every LRC
+/// override a one-way ratchet once set.
+fn de_clearable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(serde::Deserialize)]
 pub struct CompressionUpdate {
     #[serde(default)]
@@ -1068,28 +1082,28 @@ pub struct CompressionUpdate {
     // LRC fields
     #[serde(default, rename = "lrc_profile")]
     pub lrc_profile: Option<String>,
-    #[serde(default, rename = "lrc_schema")]
-    pub lrc_schema_mode: Option<String>,
-    #[serde(default, rename = "lrc_reasoning")]
-    pub lrc_trim_reasoning: Option<String>,
-    #[serde(default, rename = "lrc_filter")]
-    pub lrc_filter: Option<String>,
-    #[serde(default, rename = "lrc_retire_args")]
-    pub lrc_retire_args: Option<bool>,
-    #[serde(default, rename = "lrc_dedupe_results")]
-    pub lrc_dedupe_results: Option<bool>,
-    #[serde(default, rename = "lrc_trim_assistant_text")]
-    pub lrc_trim_assistant_text: Option<bool>,
-    #[serde(default, rename = "lrc_args_min_tokens")]
-    pub lrc_args_min_tokens: Option<i64>,
-    #[serde(default, rename = "lrc_text_min_tokens")]
-    pub lrc_text_min_tokens: Option<i64>,
-    #[serde(default, rename = "lrc_recent_turns")]
-    pub lrc_recent_turns: Option<usize>,
-    #[serde(default, rename = "lrc_head_lines")]
-    pub lrc_head_lines: Option<usize>,
-    #[serde(default, rename = "lrc_tail_lines")]
-    pub lrc_tail_lines: Option<usize>,
+    #[serde(default, rename = "lrc_schema", deserialize_with = "de_clearable")]
+    pub lrc_schema_mode: Option<Option<String>>,
+    #[serde(default, rename = "lrc_reasoning", deserialize_with = "de_clearable")]
+    pub lrc_trim_reasoning: Option<Option<String>>,
+    #[serde(default, rename = "lrc_filter", deserialize_with = "de_clearable")]
+    pub lrc_filter: Option<Option<String>>,
+    #[serde(default, rename = "lrc_retire_args", deserialize_with = "de_clearable")]
+    pub lrc_retire_args: Option<Option<bool>>,
+    #[serde(default, rename = "lrc_dedupe_results", deserialize_with = "de_clearable")]
+    pub lrc_dedupe_results: Option<Option<bool>>,
+    #[serde(default, rename = "lrc_trim_assistant_text", deserialize_with = "de_clearable")]
+    pub lrc_trim_assistant_text: Option<Option<bool>>,
+    #[serde(default, rename = "lrc_args_min_tokens", deserialize_with = "de_clearable")]
+    pub lrc_args_min_tokens: Option<Option<i64>>,
+    #[serde(default, rename = "lrc_text_min_tokens", deserialize_with = "de_clearable")]
+    pub lrc_text_min_tokens: Option<Option<i64>>,
+    #[serde(default, rename = "lrc_recent_turns", deserialize_with = "de_clearable")]
+    pub lrc_recent_turns: Option<Option<usize>>,
+    #[serde(default, rename = "lrc_head_lines", deserialize_with = "de_clearable")]
+    pub lrc_head_lines: Option<Option<usize>>,
+    #[serde(default, rename = "lrc_tail_lines", deserialize_with = "de_clearable")]
+    pub lrc_tail_lines: Option<Option<usize>>,
     #[serde(default, rename = "lrc_dump")]
     pub lrc_dump: Option<bool>,
     #[serde(default, rename = "lrc_dump_dir")]
@@ -1165,18 +1179,18 @@ pub async fn compression_config_update(
             errors.push(format!("unknown lrc_profile: {p}"));
         }
     }
-    if let Some(m) = &b.lrc_schema_mode {
-        if crate::compression::lrc::schema::SchemaMode::parse(m).is_none() {
+    if let Some(Some(m)) = &b.lrc_schema_mode {
+        if m != "preset" && crate::compression::lrc::schema::SchemaMode::parse(m).is_none() {
             errors.push(format!("unknown lrc_schema: {m}"));
         }
     }
-    if let Some(m) = &b.lrc_trim_reasoning {
-        if crate::compression::lrc::TrimReasoning::parse(m).is_none() {
+    if let Some(Some(m)) = &b.lrc_trim_reasoning {
+        if m != "preset" && crate::compression::lrc::TrimReasoning::parse(m).is_none() {
             errors.push(format!("unknown lrc_reasoning: {m}"));
         }
     }
-    if let Some(m) = &b.lrc_filter {
-        if crate::compression::lrc::filter::FilterMode::parse(m).is_none() {
+    if let Some(Some(m)) = &b.lrc_filter {
+        if m != "preset" && crate::compression::lrc::filter::FilterMode::parse(m).is_none() {
             errors.push(format!("unknown lrc_filter: {m}"));
         }
     }
@@ -1247,37 +1261,40 @@ pub async fn compression_config_update(
             c.lrc_profile = v;
         }
         if let Some(v) = b.lrc_schema_mode {
-            c.lrc_schema_mode = Some(v);
+            // "preset" is the dashboard's spelling of clear.
+            c.lrc_schema_mode = v.filter(|v| v != "preset");
         }
         if let Some(v) = b.lrc_trim_reasoning {
-            c.lrc_trim_reasoning = Some(v);
+            // "preset" is the dashboard's spelling of clear.
+            c.lrc_trim_reasoning = v.filter(|v| v != "preset");
         }
         if let Some(v) = b.lrc_filter {
-            c.lrc_filter = Some(v);
+            // "preset" is the dashboard's spelling of clear.
+            c.lrc_filter = v.filter(|v| v != "preset");
         }
         if let Some(v) = b.lrc_retire_args {
-            c.lrc_retire_args = Some(v);
+            c.lrc_retire_args = v;
         }
         if let Some(v) = b.lrc_dedupe_results {
-            c.lrc_dedupe_results = Some(v);
+            c.lrc_dedupe_results = v;
         }
         if let Some(v) = b.lrc_trim_assistant_text {
-            c.lrc_trim_assistant_text = Some(v);
+            c.lrc_trim_assistant_text = v;
         }
         if let Some(v) = b.lrc_args_min_tokens {
-            c.lrc_args_min_tokens = Some(v);
+            c.lrc_args_min_tokens = v;
         }
         if let Some(v) = b.lrc_text_min_tokens {
-            c.lrc_text_min_tokens = Some(v);
+            c.lrc_text_min_tokens = v;
         }
         if let Some(v) = b.lrc_recent_turns {
-            c.lrc_recent_turns = Some(v);
+            c.lrc_recent_turns = v;
         }
         if let Some(v) = b.lrc_head_lines {
-            c.lrc_head_lines = Some(v);
+            c.lrc_head_lines = v;
         }
         if let Some(v) = b.lrc_tail_lines {
-            c.lrc_tail_lines = Some(v);
+            c.lrc_tail_lines = v;
         }
         if let Some(v) = b.lrc_dump {
             c.lrc_dump = v;
@@ -1405,7 +1422,33 @@ pub async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{budget_credential_label, context_length_for};
+    use super::{budget_credential_label, context_length_for, CompressionUpdate};
+
+    #[test]
+    fn lrc_overrides_distinguish_absent_null_and_value() {
+        // Absent: leave the stored override alone.
+        let u: CompressionUpdate = serde_json::from_str("{}").unwrap();
+        assert_eq!(u.lrc_schema_mode, None);
+        assert_eq!(u.lrc_recent_turns, None);
+        assert_eq!(u.lrc_retire_args, None);
+        // Explicit null: clear back to the profile preset. This is
+        // what the dashboard sends for "preset" / an emptied number.
+        let u: CompressionUpdate = serde_json::from_str(
+            r#"{"lrc_schema":null,"lrc_recent_turns":null,"lrc_retire_args":null}"#,
+        )
+        .unwrap();
+        assert_eq!(u.lrc_schema_mode, Some(None));
+        assert_eq!(u.lrc_recent_turns, Some(None));
+        assert_eq!(u.lrc_retire_args, Some(None));
+        // A value sets the override.
+        let u: CompressionUpdate = serde_json::from_str(
+            r#"{"lrc_schema":"stub","lrc_recent_turns":3,"lrc_retire_args":false}"#,
+        )
+        .unwrap();
+        assert_eq!(u.lrc_schema_mode, Some(Some("stub".to_string())));
+        assert_eq!(u.lrc_recent_turns, Some(Some(3)));
+        assert_eq!(u.lrc_retire_args, Some(Some(false)));
+    }
     use crate::opencode_free_budget::BucketView;
 
     fn bucket_view(id: &str, anonymous: bool) -> BucketView {

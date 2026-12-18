@@ -143,15 +143,27 @@ fn preview_config(
         }
         c.lrc_profile = v.to_string();
     }
+    // Explicit null (or "preset" for the enum knobs) clears a stored
+    // override back to the profile preset, matching POST
+    // /v1/compression; absent keys leave the live value alone. Without
+    // this, previewing "preset" silently previewed the old override.
     for (key, slot) in [
         ("lrc_schema", &mut c.lrc_schema_mode),
         ("lrc_reasoning", &mut c.lrc_trim_reasoning),
         ("lrc_filter", &mut c.lrc_filter),
     ] {
-        if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
-            if v != "preset" {
-                *slot = Some(v.to_string());
+        match obj.get(key) {
+            Some(Value::Null) => *slot = None,
+            Some(v) => {
+                if let Some(v) = v.as_str() {
+                    *slot = if v == "preset" {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                }
             }
+            None => {}
         }
     }
     for (key, slot) in [
@@ -159,16 +171,28 @@ fn preview_config(
         ("lrc_dedupe_results", &mut c.lrc_dedupe_results),
         ("lrc_trim_assistant_text", &mut c.lrc_trim_assistant_text),
     ] {
-        if let Some(v) = obj.get(key).and_then(|v| v.as_bool()) {
-            *slot = Some(v);
+        match obj.get(key) {
+            Some(Value::Null) => *slot = None,
+            Some(v) => {
+                if let Some(v) = v.as_bool() {
+                    *slot = Some(v);
+                }
+            }
+            None => {}
         }
     }
     for (key, slot) in [
         ("lrc_args_min_tokens", &mut c.lrc_args_min_tokens),
         ("lrc_text_min_tokens", &mut c.lrc_text_min_tokens),
     ] {
-        if let Some(v) = obj.get(key).and_then(|v| v.as_i64()) {
-            *slot = Some(v);
+        match obj.get(key) {
+            Some(Value::Null) => *slot = None,
+            Some(v) => {
+                if let Some(v) = v.as_i64() {
+                    *slot = Some(v);
+                }
+            }
+            None => {}
         }
     }
     for (key, slot) in [
@@ -176,8 +200,14 @@ fn preview_config(
         ("lrc_head_lines", &mut c.lrc_head_lines),
         ("lrc_tail_lines", &mut c.lrc_tail_lines),
     ] {
-        if let Some(v) = obj.get(key).and_then(|v| v.as_u64()) {
-            *slot = Some(v as usize);
+        match obj.get(key) {
+            Some(Value::Null) => *slot = None,
+            Some(v) => {
+                if let Some(v) = v.as_u64() {
+                    *slot = Some(v as usize);
+                }
+            }
+            None => {}
         }
     }
     if let Some(v) = obj.get("rtk_max_lines").and_then(|v| v.as_u64()) {
@@ -316,5 +346,25 @@ mod tests {
         assert!(!config.lrc_dump, "preview must never write dump files");
         assert_eq!(config.lrc_profile, "extreme");
         assert!(preview_config(&base, &json!({"caveman_intensity": "ultra"})).is_err());
+    }
+
+    #[test]
+    fn preview_config_null_clears_overrides_to_preset() {
+        let mut base = crate::compression::CompressionConfig::default();
+        base.lrc_schema_mode = Some("prune".into());
+        base.lrc_recent_turns = Some(9);
+        base.lrc_retire_args = Some(false);
+        let config = preview_config(
+            &base,
+            &json!({"lrc_schema": "preset", "lrc_recent_turns": null, "lrc_retire_args": null}),
+        )
+        .unwrap();
+        assert_eq!(config.lrc_schema_mode, None);
+        assert_eq!(config.lrc_recent_turns, None);
+        assert_eq!(config.lrc_retire_args, None);
+        // Absent keys keep the stored override.
+        let config = preview_config(&base, &json!({})).unwrap();
+        assert_eq!(config.lrc_schema_mode.as_deref(), Some("prune"));
+        assert_eq!(config.lrc_recent_turns, Some(9));
     }
 }
