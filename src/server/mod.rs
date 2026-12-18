@@ -6,6 +6,7 @@ pub mod auth;
 pub mod backup;
 pub mod backup_admin;
 pub mod body;
+pub mod provider_prefixes;
 pub mod providers_admin;
 pub mod proxies_admin;
 pub mod combos_admin;
@@ -187,6 +188,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // `require_management` reason.
         .merge(resilience_admin::router())
         .merge(capability_overrides::router())
+        .merge(provider_prefixes::router())
         // free-provider catalog read API (baseline + overlay/local merge);
         // own Router for the same `require_management` reason.
         .merge(free_catalog_admin::router())
