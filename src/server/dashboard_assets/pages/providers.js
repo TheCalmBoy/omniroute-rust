@@ -889,7 +889,7 @@
             <textarea class="ui-textarea" id="pv2-batch-keys" rows="4" spellcheck="false"
               placeholder=${'sk-aaa…\nsk-bbb…'} value=${keys}
               onInput=${(e) => setKeys(e.currentTarget.value)} /><//>
-          <div class="pv2-bulk"><input class="ui-input" aria-label="Name prefix" value=${prefix}
+          <div class="pv2-bulk"><label class="ui-small ui-muted" for="pv2-batch-prefix">Account name prefix — labels become “prefix 1”, “prefix 2”, …</label><input class="ui-input" id="pv2-batch-prefix" aria-label="Account name prefix" value=${prefix}
               onInput=${(e) => setPrefix(e.currentTarget.value)} style="width:160px" />
             <${Button} variant="primary" sm disabled=${busy2} onClick=${go}>Add accounts<//></div>
           ${out && html`<div class="ui-small" role="status">${out.text}
@@ -967,7 +967,7 @@
         const [f, setF] = useState({ kind:initKind,
           provider: c ? c.provider : (dr.provider || (data.catalog[0] && data.catalog[0].id) || ''),
           slug: isEdit && PREFIX[initKind] ? c.provider.slice(PREFIX[initKind].length) : '',
-          name: c ? (c.name || '') : (meta(dr.provider || '').name || ''),
+          name: c ? (c.name || '') : '',
           key:'', base: c ? cBase(c) : '', apitype: c ? (c.apiType || c.api_type || '') : '',
           models: c ? cModels(c).join(', ') : '', proxy:'', proxyClear:false });
         const set = (k, v) => setF((s) => ({ ...s, [k]:v }));
@@ -993,7 +993,7 @@
               provider = PREFIX[f.kind] + slug; }
             if (!provider) throw new Error('pick a provider first');
             const body = { id:'conn-' + Math.random().toString(36).slice(2, 10), provider,
-              name: f.name.trim() || provider, models, enabled:true };
+              name: f.name.trim() || ((meta(provider).name || provider) + ' account'), models, enabled:true };
             if (f.key.trim()) body.api_key = f.key.trim();
             if (f.base.trim()) body.base_url = f.base.trim();
             if (f.apitype.trim()) body.api_type = f.apitype.trim();
@@ -1012,7 +1012,7 @@
             ${!isEdit && html`<${Segmented} label="Add mode" value=${tab} onChange=${setTab}
               options=${[{ value:'single', label:'Single' }, { value:'bulk', label:'Bulk Add' }]} />`}
             ${!isEdit && tab === 'bulk' ? html`<div class="pv2-stack">
-              <${Field} id="pv2-bulk-prov" label="Provider" help="Every key below becomes an account on this provider.">
+              <${Field} id="pv2-bulk-prov" label="Service (provider)" help="The known service these keys belong to. Every key below becomes a separate account on it; account names are generated from the prefix below.">
                 <select class="ui-select" id="pv2-bulk-prov" value=${f.provider}
                   onChange=${(e) => set('provider', e.currentTarget.value)}>
                   ${data.catalog.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))
@@ -1020,28 +1020,29 @@
                 </select><//>
               <${BatchAdd} provider=${f.provider} reload=${() => { load(); }} />
             </div>` : html`<div class="pv2-stack">
-            <fieldset class="pv2-adv"><legend>Identity</legend><div class="pv2-stack">
-              <${Field} id="pv2-kind" label="Endpoint type">
+            <fieldset class="pv2-adv"><legend>Identity — service vs your account label</legend><div class="pv2-stack">
+              <${Field} id="pv2-kind" label="What are you connecting?" help=${f.kind === 'catalog' ? 'A known service from the catalogue — pick it below, no URL needed.' : 'A custom endpoint you run or rent that speaks a known API shape — you give it a name and a base URL below.'}>
                 <select class="ui-select" id="pv2-kind" disabled=${isEdit} value=${f.kind}
                   onChange=${(e) => set('kind', e.currentTarget.value)}>
-                  <option value="catalog">Catalogue provider</option>
-                  <option value="openai">OpenAI-compatible endpoint</option>
-                  <option value="anthropic">Anthropic-compatible endpoint</option>
-                  <option value="cc">Claude Code-compatible endpoint</option></select><//>
-              ${f.kind === 'catalog' ? html`<${Field} id="pv2-prov" label="Provider"
-                  help=${data.catalog.length + ' providers in the catalogue.'}>
+                  <option value="catalog">Known service (catalogue)</option>
+                  <option value="openai">Custom endpoint — OpenAI-compatible</option>
+                  <option value="anthropic">Custom endpoint — Anthropic-compatible</option>
+                  <option value="cc">Custom endpoint — Claude Code-compatible</option></select><//>
+              ${f.kind === 'catalog' ? html`<${Field} id="pv2-prov" label="Service (provider)"
+                  help=${'The service this key belongs to, e.g. Anthropic or OpenRouter. ' + data.catalog.length + ' known services in the catalogue. This is not your account name — that is below.'}>
                   <select class="ui-select" id="pv2-prov" disabled=${isEdit} value=${f.provider}
                     onChange=${(e) => { set('provider', e.currentTarget.value);
-                      if (!isEdit) set('name', meta(e.currentTarget.value).name || ''); }}>
+                      /* account label stays the user's own, not the provider name */ }}>
                     ${data.catalog.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))
                       .map((p) => html`<option value=${p.id}>${p.name}${p.deprecated ? ' (deprecated)' : ''}</option>`)}
                   </select><//>`
-                : html`<${Field} id="pv2-slug" label="Endpoint slug"
-                    help=${'Gateway id: ' + PREFIX[f.kind] + (slugify(f.slug) || 'my-gateway')}>
+                : html`<${Field} id="pv2-slug" label="Custom endpoint name"
+                    help=${'Your name for this custom service. Gateway id: ' + PREFIX[f.kind] + (slugify(f.slug) || 'my-gateway') + ' — model ids will start with it. Distinct from the account label below.'}>
                     <input class="ui-input" id="pv2-slug" value=${f.slug} placeholder="my-gateway"
                       spellcheck="false" onInput=${(e) => set('slug', e.currentTarget.value)} /><//>`}
-              <${Field} id="pv2-name" label="Account name">
-                <input class="ui-input" id="pv2-name" value=${f.name} placeholder="main"
+              <${Field} id="pv2-name" label="Account name — your label for this key"
+                help="Only for telling your keys apart, e.g. main, backup-2, personal. Shown in account lists, logs and quota. It does not change the provider or model ids, and many accounts can share one provider.">
+                <input class="ui-input" id="pv2-name" value=${f.name} placeholder="e.g. main"
                   onInput=${(e) => set('name', e.currentTarget.value)} /><//>
             </div></fieldset>
             <fieldset class="pv2-adv"><legend>Credentials</legend><div class="pv2-stack">
