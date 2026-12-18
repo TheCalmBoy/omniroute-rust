@@ -103,6 +103,12 @@ fn main() {
     // Owned variant when present is benched via apply on a clone-free path in
     // chat_core; here clone+apply_owned approximates the old cost minus clone.
     bench("clone body small (reference)", 2_000, || black_box(&small).clone());
+    // Owned apply on an already-owned body: clone cost is the caller's
+    // input here, so compare against the clone reference above — the
+    // delta is what apply itself adds (should be ~0 when off).
+    bench("compression::apply_owned off small", 2_000, || {
+        compression::apply_owned(black_box(&small).clone(), &off_cfg, None).body
+    });
 
     // Caveman-lite (standard mode) over the small body.
     let std_cfg = CompressionConfig {
@@ -134,6 +140,22 @@ fn main() {
         schema_guard::normalize_claude_request_tool_schemas_in_place(&mut b);
         b
     });
+    // Repeat normalize on an already-normalized body (no clone in the
+    // loop): the clean-catalogue walk cost alone.
+    {
+        let mut clean = json!({"tools": small["tools"].clone(), "messages": []});
+        schema_guard::normalize_request_for_wire_in_place(&mut clean, false, true, "openai", "gpt-x");
+        bench("schema normalize openai repeat (no clone)", 2_000, || {
+            schema_guard::normalize_request_for_wire_in_place(
+                black_box(&mut clean), false, true, "openai", "gpt-x")
+        });
+        let mut clean = json!({"tools": small["tools"].clone(), "messages": []});
+        schema_guard::normalize_request_for_wire_in_place(&mut clean, true, false, "openai", "gpt-x");
+        bench("schema normalize responses repeat (no clone)", 2_000, || {
+            schema_guard::normalize_request_for_wire_in_place(
+                black_box(&mut clean), true, false, "openai", "gpt-x")
+        });
+    }
     bench("coerce_tool_schemas alone", 2_000, || {
         schema_guard::coerce_tool_schemas(black_box(&small["tools"]))
     });
