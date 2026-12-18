@@ -21,6 +21,21 @@
 
 use super::settings::Settings;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Serialises settings read-modify-write cycles (PATCH/POST handlers).
+///
+/// The store is stateless and re-reads the file on every access, so two
+/// concurrent PATCHes would otherwise both merge onto the same base document
+/// and the second write would silently drop the first edit. One process-wide
+/// lock is enough: edits are rare, and different data dirs (tests) merely
+/// serialise against each other.
+pub async fn write_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
 
 /// File name of the persisted settings document, resolved under `$DATA_DIR`.
 pub const SETTINGS_FILE: &str = "settings.json";
@@ -47,14 +62,32 @@ impl SettingsStore {
     }
 
     /// Load the persisted settings, falling back to `Settings::default()` when
-    /// the file is missing or unreadable. A corrupt document degrades to
-    /// defaults rather than poisoning every request; the next successful write
-    /// repairs it.
+    /// the file is missing or unreadable.
+    ///
+    /// A *corrupt* document (present but unparseable) is quarantined —
+    /// renamed aside to `settings.json.corrupt-<ms>` and logged at error
+    /// level — instead of being silently treated as defaults: the next
+    /// successful write would otherwise overwrite the only copy of whatever
+    /// the operator had configured, with no trace of why it vanished.
     pub fn load(&self) -> Settings {
-        let mut settings: Settings = std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let mut settings: Settings = match std::fs::read_to_string(&self.path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(settings) => settings,
+                Err(e) => {
+                    self.quarantine_corrupt(&e);
+                    Settings::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(e) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %e,
+                    "settings file could not be read; using defaults"
+                );
+                Settings::default()
+            }
+        };
         // A stored unknown strategy must not break boot (or poison every
         // later PATCH through validation): warn and fall back in memory.
         // The file is left untouched; the next successful write repairs it.
@@ -66,6 +99,49 @@ impl SettingsStore {
             settings.proxy_defaults.default_strategy = "priority".into();
         }
         settings
+    }
+
+    /// Move an unparseable settings file aside so a later write cannot
+    /// destroy it. Best effort: if the rename fails the file stays put and
+    /// the failure is logged, rather than failing every settings read.
+    fn quarantine_corrupt(&self, parse_error: &serde_json::Error) {
+        let stamp = crate::server::security::now_ms();
+        for attempt in 0..100 {
+            let suffix = if attempt == 0 {
+                format!("corrupt-{stamp}")
+            } else {
+                format!("corrupt-{stamp}-{attempt}")
+            };
+            let target = self.path.with_extension(format!("json.{suffix}"));
+            if target.exists() {
+                continue;
+            }
+            match std::fs::rename(&self.path, &target) {
+                Ok(()) => {
+                    tracing::error!(
+                        path = %self.path.display(),
+                        quarantined_to = %target.display(),
+                        error = %parse_error,
+                        "settings file is corrupt; quarantined it and fell back to defaults"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        path = %self.path.display(),
+                        error = %parse_error,
+                        rename_error = %e,
+                        "settings file is corrupt and could not be quarantined;                          using defaults, next write will replace it"
+                    );
+                    return;
+                }
+            }
+        }
+        tracing::error!(
+            path = %self.path.display(),
+            error = %parse_error,
+            "settings file is corrupt and no quarantine name was free; using defaults"
+        );
     }
 
     /// Atomically persist `settings`. Returns the path written.
@@ -164,6 +240,35 @@ pub fn redacted(settings: &Settings) -> Settings {
         settings.proxy_defaults.egress_proxy_url.as_deref(),
     );
     out
+}
+
+/// Resolve an incoming `egress_proxy_url` against the stored value.
+///
+/// Reads mask the password (`http://user:****@host`), so a client that
+/// round-trips the document it was shown — a settings form saving every
+/// field, a scripted GET→PATCH — would otherwise overwrite the real
+/// credential with the literal mask. An incoming value that is exactly the
+/// mask of the stored one therefore means "unchanged" and keeps the stored
+/// secret. Any other mask-bearing value is rejected: it is either a stale
+/// mask (the secret rotated since the read) or a placeholder, and storing
+/// it would silently break egress. Send the real value, or `null` to clear.
+pub fn resolve_masked_proxy_url(
+    incoming: Option<String>,
+    stored: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(value) = incoming else {
+        return Ok(None);
+    };
+    if !value.contains("****") {
+        return Ok(Some(value));
+    }
+    if mask_proxy_url(stored).as_deref() == Some(value.trim()) {
+        return Ok(stored.map(str::to_string));
+    }
+    Err(
+        "proxy_defaults.egress_proxy_url: value contains a masked placeholder (****)          that does not match the stored secret; send the real URL or null to clear it"
+            .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -340,5 +445,69 @@ mod store_tests {
         assert!(settings::validate(&doc)
             .iter()
             .any(|e| e.contains("max_entries")));
+    }
+
+    #[test]
+    fn corrupt_settings_are_quarantined_not_clobbered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        std::fs::write(&path, "{not json").unwrap();
+        let store = SettingsStore::new(dir.path());
+
+        assert_eq!(store.load(), Settings::default());
+        // Original bytes survive under a quarantine name; the live path is
+        // free for the next write instead of overwriting the corrupt copy.
+        assert!(!path.exists());
+        let quarantined: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("settings.json.corrupt-"))
+            .collect();
+        assert_eq!(quarantined.len(), 1, "entries: {quarantined:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(&quarantined[0])).unwrap(),
+            "{not json"
+        );
+        // A later write repairs the live file and leaves the quarantine alone.
+        store
+            .update(|s| s.provider_defaults.request_timeout_ms = 9_000)
+            .unwrap();
+        assert_eq!(store.load().provider_defaults.request_timeout_ms, 9_000);
+        assert!(dir.path().join(&quarantined[0]).exists());
+    }
+
+    #[test]
+    fn masked_egress_round_trip_keeps_the_stored_secret() {
+        let stored = Some("http://user:s3cr3t@proxy.internal:8080");
+        // The exact mask a GET returned means "unchanged".
+        assert_eq!(
+            resolve_masked_proxy_url(
+                Some("http://user:****@proxy.internal:8080".into()),
+                stored,
+            )
+            .unwrap()
+            .as_deref(),
+            stored
+        );
+        // A real new value passes through; null clears.
+        assert_eq!(
+            resolve_masked_proxy_url(Some("socks5://other:1080".into()), stored)
+                .unwrap()
+                .as_deref(),
+            Some("socks5://other:1080")
+        );
+        assert_eq!(resolve_masked_proxy_url(None, stored).unwrap(), None);
+        // A stale/foreign mask is rejected, never stored.
+        assert!(resolve_masked_proxy_url(
+            Some("http://user:****@elsewhere:8080".into()),
+            stored,
+        )
+        .is_err());
+        assert!(resolve_masked_proxy_url(
+            Some("http://user:****@proxy.internal:8080".into()),
+            None,
+        )
+        .is_err());
     }
 }

@@ -16,7 +16,7 @@
 //! `$DATA_DIR/settings.json`, written atomically (temp file + rename) so it
 //! survives a restart.
 
-use super::settings_store::{redacted, SettingsStore};
+use super::settings_store::{redacted, resolve_masked_proxy_url, SettingsStore};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -306,12 +306,10 @@ pub fn validate(settings: &Settings) -> Vec<String> {
             c.default_mode
         ));
     }
-    if !(0.0..=1.0).contains(&c.ultra_compression_rate) {
-        errors.push("compression_defaults.ultra_compression_rate: must be between 0.0 and 1.0".into());
-    }
-    if !(0.0..=1.0).contains(&c.ultra_min_score) {
-        errors.push("compression_defaults.ultra_min_score: must be between 0.0 and 1.0".into());
-    }
+    // `ultra_compression_rate` / `ultra_min_score` are deprecated (the ultra
+    // engine was removed) and deliberately not validated: an old document
+    // carrying an out-of-range value must not poison every later PATCH.
+    // The fields are accepted and ignored.
     if !(0..=10_000_000).contains(&c.auto_trigger_tokens) {
         errors.push("compression_defaults.auto_trigger_tokens: must be between 0 and 10000000".into());
     }
@@ -381,6 +379,19 @@ impl Settings {
 // HTTP payloads
 // ---------------------------------------------------------------------------
 
+/// Deserialize a present-but-nullable patch field: absent → `None`
+/// (leave unchanged, via `#[serde(default)]`), explicit `null` →
+/// `Some(None)` (clear), value → `Some(Some(value))`. Plain
+/// `Option<Option<T>>` cannot express this — serde maps `null` to the
+/// outer `None`, so a clear would silently keep the stored value.
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// `PATCH` body: every field optional; only the present ones are applied. A
 /// `null` clears an optional field (`default_combo`, `egress_proxy_url`).
 #[derive(Debug, Default, Deserialize)]
@@ -430,6 +441,7 @@ pub struct PromptCachePatch {
 pub struct ProxyDefaultsPatch {
     pub default_strategy: Option<String>,
     pub sticky_session_window_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "double_option")]
     pub egress_proxy_url: Option<Option<String>>,
 }
 
@@ -448,6 +460,7 @@ pub struct UiPreferencesPatch {
     pub theme: Option<String>,
     pub locale: Option<String>,
     pub log_page_size: Option<u32>,
+    #[serde(default, deserialize_with = "double_option")]
     pub default_combo: Option<Option<String>>,
     pub show_token_breakdown: Option<bool>,
 }
@@ -519,6 +532,10 @@ pub async fn patch_settings(
         Ok(p) => p,
         Err(e) => return bad_request(format!("invalid JSON body: {e}")),
     };
+    // Serialise the whole read-modify-write: without the lock two concurrent
+    // PATCHes merge onto the same base and the second write drops the first.
+    let _guard = super::settings_store::write_lock().await;
+
     // Validate the *result*, not just the patch: merge first onto a scratch
     // copy so a patch cannot produce an internally inconsistent document.
     let mut next = store(&state).load();
@@ -539,7 +556,9 @@ pub async fn patch_settings(
         }
     }
     seed_inert_groups(&state, &mut next);
-    apply_patch(&mut next, &patch);
+    if let Err(e) = apply_patch(&mut next, &patch) {
+        return bad_request(e);
+    }
     mark_patched_groups(&mut next, &patch);
     next.updated_at_ms = crate::server::security::now_ms();
 
@@ -579,6 +598,19 @@ pub async fn replace_settings(
     // so all of them go live with the supplied values.
     incoming.mark_all_groups_live();
 
+    let _guard = super::settings_store::write_lock().await;
+
+    // A full replace built from a GET response carries the masked egress
+    // URL; that mask means "keep the stored secret", not a new credential.
+    let stored = store(&state).load();
+    match resolve_masked_proxy_url(
+        incoming.proxy_defaults.egress_proxy_url.take(),
+        stored.proxy_defaults.egress_proxy_url.as_deref(),
+    ) {
+        Ok(resolved) => incoming.proxy_defaults.egress_proxy_url = resolved,
+        Err(e) => return bad_request(e),
+    }
+
     let errors = validate(&incoming);
     if !errors.is_empty() {
         return bad_request(errors.join("; "));
@@ -597,7 +629,11 @@ pub async fn replace_settings(
     }
 }
 
-fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) {
+/// Merge `patch` into `settings`. Errors are caller errors (400): a masked
+/// egress placeholder that does not match the stored secret, or an unknown
+/// `selection.mode` — silently keeping the old mode would report success for
+/// an edit that never happened.
+fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) -> Result<(), String> {
     if let Some(p) = &patch.compression_defaults {
         let c = &mut settings.compression_defaults;
         if let Some(v) = p.enabled { c.enabled = v; }
@@ -618,8 +654,12 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) {
         let c = &mut settings.proxy_defaults;
         if let Some(ref v) = p.default_strategy { c.default_strategy = v.clone(); }
         if let Some(v) = p.sticky_session_window_seconds { c.sticky_session_window_seconds = v; }
-        // `Some(None)` is the explicit "clear this credential" signal.
-        if let Some(v) = p.egress_proxy_url.clone() { c.egress_proxy_url = v; }
+        // `Some(None)` is the explicit "clear this credential" signal. A
+        // masked value round-tripped from a GET keeps the stored secret.
+        if let Some(v) = p.egress_proxy_url.clone() {
+            c.egress_proxy_url =
+                resolve_masked_proxy_url(v, c.egress_proxy_url.as_deref())?;
+        }
     }
     if let Some(p) = &patch.provider_defaults {
         let c = &mut settings.provider_defaults;
@@ -644,10 +684,13 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) {
     if let Some(p) = &patch.selection {
         let c = &mut settings.selection;
         if let Some(ref v) = p.mode {
-            // Unknown modes keep the current value; validate() cannot see
-            // the raw string, so parse-or-keep is the safe merge.
-            if let Some(mode) = crate::router::selection::SelectionMode::parse(v) {
-                c.mode = mode;
+            match crate::router::selection::SelectionMode::parse(v) {
+                Some(mode) => c.mode = mode,
+                None => {
+                    return Err(format!(
+                        "selection.mode: unknown mode \"{v}\" (expected smart|headroom|round-robin)"
+                    ))
+                }
             }
         }
         if let Some(v) = p.affinity_ttl_seconds { c.affinity_ttl_seconds = v; }
@@ -655,6 +698,7 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) {
         if let Some(v) = p.hysteresis { c.hysteresis = v; }
         if let Some(ref v) = p.cache_groups { c.cache_groups = v.clone(); }
     }
+    Ok(())
 }
 /// Seed every not-yet-live group from the live runtime. This is the
 /// migration for documents edited while these groups were inert (and
@@ -740,6 +784,68 @@ fn refresh_selection_config(state: &AppState, settings: &Settings) {
     // Publish the whole document: selection, provider timeouts and every
     // other wired group read from the live copy, not just selection.
     state.refresh_settings(settings);
+}
+
+#[cfg(test)]
+mod settings_patch_tests {
+    use super::*;
+
+    fn patch(json: serde_json::Value) -> SettingsPatch {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn unknown_selection_mode_is_rejected_not_silently_kept() {
+        let mut doc = Settings::default();
+        let err = apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({"selection": {"mode": "banana"}})),
+        )
+        .unwrap_err();
+        assert!(err.contains("selection.mode"), "unexpected error: {err}");
+        // A known mode still applies.
+        apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({"selection": {"mode": "round-robin"}})),
+        )
+        .unwrap();
+        assert_eq!(
+            doc.selection.mode,
+            crate::router::selection::SelectionMode::RoundRobin
+        );
+    }
+
+    #[test]
+    fn masked_egress_patch_keeps_stored_secret_and_null_clears() {
+        let mut doc = Settings::default();
+        doc.proxy_defaults.egress_proxy_url =
+            Some("http://user:s3cr3t@proxy.internal:8080".into());
+        apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({
+                "proxy_defaults": {"egress_proxy_url": "http://user:****@proxy.internal:8080"}
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            doc.proxy_defaults.egress_proxy_url.as_deref(),
+            Some("http://user:s3cr3t@proxy.internal:8080")
+        );
+        apply_patch(
+            &mut doc,
+            &patch(serde_json::json!({"proxy_defaults": {"egress_proxy_url": null}})),
+        )
+        .unwrap();
+        assert_eq!(doc.proxy_defaults.egress_proxy_url, None);
+    }
+
+    #[test]
+    fn deprecated_ultra_fields_no_longer_fail_validation() {
+        let mut doc = Settings::default();
+        doc.compression_defaults.ultra_compression_rate = 42.0;
+        doc.compression_defaults.ultra_min_score = -1.0;
+        assert!(validate(&doc).is_empty(), "{:?}", validate(&doc));
+    }
 }
 
 #[cfg(test)]
