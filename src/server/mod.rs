@@ -12,6 +12,7 @@ pub mod combos_admin;
 pub mod capability_overrides;
 pub mod discovery_admin;
 pub mod free_catalog_admin;
+pub mod free_catalog_onboarding;
 pub mod quota_admin;
 pub mod resilience_admin;
 pub mod security;
@@ -189,6 +190,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // free-provider catalog read API (baseline + overlay/local merge);
         // own Router for the same `require_management` reason.
         .merge(free_catalog_admin::router())
+        .merge(free_catalog_onboarding::router())
         // Artificial Analysis quality status (opt-in decision-router data);
         // own Router for the same `require_management` reason.
         .merge(aa_quality_admin::router())
