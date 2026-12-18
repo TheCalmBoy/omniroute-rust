@@ -374,8 +374,9 @@ impl UpstreamResponse {
 }
 
 pub struct UpstreamClient {
-    http: Client,
-    connect_timeout_ms: u64,
+    http: std::sync::RwLock<Client>,
+    connect_timeout_ms: std::sync::RwLock<u64>,
+    request_timeout_ms: std::sync::RwLock<u64>,
 }
 
 /// The concrete way one dispatch leaves this host, after egress resolution.
@@ -763,17 +764,66 @@ impl UpstreamClient {
         // `403 error code: 1010` to it. The opencode lanes overwrite this with
         // their official client string, so this default only decides what the
         // remaining providers identify themselves as.
-        let http = Client::builder()
+        Self {
+            http: std::sync::RwLock::new(Self::build_client(
+                config.connect_timeout_ms,
+                config.request_timeout_ms,
+            )),
+            connect_timeout_ms: std::sync::RwLock::new(config.connect_timeout_ms),
+            request_timeout_ms: std::sync::RwLock::new(config.request_timeout_ms),
+        }
+    }
+
+    fn build_client(connect_timeout_ms: u64, request_timeout_ms: u64) -> Client {
+        Client::builder()
             .redirect(same_origin_redirect_policy())
             .user_agent(DEFAULT_USER_AGENT)
-            .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
-            .timeout(Duration::from_millis(config.request_timeout_ms))
+            .connect_timeout(Duration::from_millis(connect_timeout_ms))
+            .timeout(Duration::from_millis(request_timeout_ms))
             .build()
-            .expect("reqwest client");
-        Self {
-            http,
-            connect_timeout_ms: config.connect_timeout_ms,
+            .expect("reqwest client")
+    }
+
+    /// Adopt edited provider-default timeouts without a restart. The
+    /// direct client bakes both values in, so it is rebuilt; in-flight
+    /// requests keep the client they started with.
+    pub fn set_timeouts(&self, connect_timeout_ms: u64, request_timeout_ms: u64) {
+        let unchanged = self
+            .connect_timeout_ms
+            .read()
+            .map(|v| *v == connect_timeout_ms)
+            .unwrap_or(false)
+            && self
+                .request_timeout_ms
+                .read()
+                .map(|v| *v == request_timeout_ms)
+                .unwrap_or(false);
+        if unchanged {
+            return;
         }
+        if let Ok(mut v) = self.connect_timeout_ms.write() {
+            *v = connect_timeout_ms;
+        }
+        if let Ok(mut v) = self.request_timeout_ms.write() {
+            *v = request_timeout_ms;
+        }
+        if let Ok(mut http) = self.http.write() {
+            *http = Self::build_client(connect_timeout_ms, request_timeout_ms);
+        }
+    }
+
+    fn http(&self) -> Client {
+        self.http
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    fn connect_timeout_ms(&self) -> u64 {
+        self.connect_timeout_ms
+            .read()
+            .map(|v| *v)
+            .unwrap_or_else(|e| *e.into_inner())
     }
 
     /// Dispatch through reqwest (every provider except the free lane).
@@ -785,7 +835,7 @@ impl UpstreamClient {
         body: Option<Bytes>,
         timeout_ms: u64,
     ) -> Result<UpstreamResponse, UpstreamError> {
-        let mut req = self.http.request(method, url);
+        let mut req = self.http().request(method, url);
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -824,7 +874,7 @@ impl UpstreamClient {
         timeout_ms: u64,
     ) -> Result<UpstreamResponse, UpstreamError> {
         let (client, url, tunnel_url) = match exit {
-            Exit::Direct => (self.http.clone(), target_url.to_string(), None),
+            Exit::Direct => (self.http(), target_url.to_string(), None),
             Exit::Pinned {
                 client,
                 url_override,
@@ -850,7 +900,7 @@ impl UpstreamClient {
                     headers,
                     body,
                     timeout_ms,
-                    self.connect_timeout_ms,
+                    self.connect_timeout_ms(),
                 )
                 .await;
             }
@@ -1289,7 +1339,7 @@ mod egress_dispatch_tests {
         // the (unreachable here) worker host is the expected failure, and it
         // names the worker host.
         let err = client
-            .send(client.http.clone(), &url, Method::POST, headers, None, 500)
+            .send(client.http(), &url, Method::POST, headers, None, 500)
             .await
             .unwrap_err();
         let rendered = err.to_string();
@@ -1371,7 +1421,7 @@ mod egress_dispatch_tests {
         let err = client
             .execute_via(
                 Exit::Pinned {
-                    client: client.http.clone(),
+                    client: client.http(),
                     url_override: None,
                     egress_key: "https://127.0.0.1".into(),
                     tunnel_url: Some(format!("https://user:pw@127.0.0.1:{port}")),
@@ -2003,7 +2053,7 @@ mod tests {
         let client = UpstreamClient::new(&cfg());
         // The reply is irrelevant; only the request head matters. An Err here
         // is expected: the peer reads the head and drops the socket.
-        let _ = client.http.get(format!("http://{addr}/")).send().await;
+        let _ = client.http().get(format!("http://{addr}/")).send().await;
         let head = seen.await.unwrap();
         let ua = head
             .lines()

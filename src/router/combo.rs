@@ -185,6 +185,18 @@ pub fn normalize_strategy(s: &str) -> &'static str {
     try_normalize_strategy(s).unwrap_or("priority")
 }
 
+/// Whether a strategy id/alias keeps a fixed candidate order (the
+/// dashboard's "deterministic" category) rather than scoring candidates.
+/// Judged on the canonical id, so aliases (`failover`, `rr`,
+/// `roundrobin`) label exactly like the strategy they route as; unknown
+/// stored names fall back to `priority` routing, hence deterministic.
+pub fn is_deterministic_strategy(s: &str) -> bool {
+    matches!(
+        normalize_strategy(s),
+        "priority" | "round-robin" | "fill-first" | "weighted"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     pub provider: String,
@@ -2099,6 +2111,16 @@ mod tests {
         assert_eq!(normalize_strategy("context-optimized"), "context-optimized");
         assert_eq!(normalize_strategy("context"), "context-optimized");
         assert_eq!(normalize_strategy(" Cache-Optimized "), "smart");
+    }
+
+    #[test]
+    fn deterministic_label_follows_strategy_aliases() {
+        for s in ["priority", "failover", "round-robin", "rr", "roundrobin", " RR ", "fill-first", "weighted"] {
+            assert!(is_deterministic_strategy(s), "{s}");
+        }
+        for s in ["smart", "cache-optimized", "quota-weighted", "reset-aware", "usage", "least-used", "context", "cost", "random", "auto", "decision"] {
+            assert!(!is_deterministic_strategy(s), "{s}");
+        }
     }
 
     #[test]

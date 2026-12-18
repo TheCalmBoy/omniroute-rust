@@ -152,6 +152,64 @@ pub fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Res
     }
 }
 
+/// Percent-decode `value` to raw bytes, leaving an invalid `%` sequence
+/// as-is. `plus_as_space` is the query/form convention (`+` means space);
+/// path segments keep `+` literal.
+///
+/// This is the one implementation: the copies it replaced sliced
+/// `&value[i + 1..i + 3]` to read the hex pair, which panics when the two
+/// bytes after `%` split a multi-byte UTF-8 character (`%a\u{e9}`) — a
+/// caller-controlled query string could crash the handler task. Working
+/// on bytes cannot split a character.
+pub fn percent_decode_bytes(value: &str, plus_as_space: bool) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' if plus_as_space => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 2;
+                    }
+                    Err(_) => out.push(bytes[i]),
+                }
+            }
+            byte => out.push(byte),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// [`percent_decode_bytes`] as a lossy UTF-8 string.
+pub fn percent_decode(value: &str, plus_as_space: bool) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(value, plus_as_space)).into_owned()
+}
+
+/// Parse a management request body that must be a JSON object.
+///
+/// An empty body is `{}` (several probe endpoints take an optional body),
+/// but a non-empty body that is not a JSON object is an error the handler
+/// must surface as 400. The old `unwrap_or(json!({}))` shape turned a
+/// malformed body into a default action: test-batch probed every
+/// provider, custom-system-prompt cleared the prompt, a key PATCH
+/// reported success while changing nothing.
+pub fn parse_json_object_body(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(serde_json::json!({}));
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON body: {e}"))?;
+    if !value.is_object() {
+        return Err("request body must be a JSON object".to_string());
+    }
+    Ok(value)
+}
+
 pub fn is_json_output() -> bool {
     JSON_OUTPUT.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -216,5 +274,27 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
+    }
+
+    #[test]
+    fn percent_decode_never_panics_on_multibyte_after_percent() {
+        // The old &value[i+1..i+3] slicing panicked on these.
+        assert_eq!(super::percent_decode("%a\u{e9}", true), "%a\u{e9}");
+        assert_eq!(super::percent_decode("%\u{e9}x", true), "%\u{e9}x");
+        assert_eq!(super::percent_decode("a%2Fb", false), "a/b");
+        assert_eq!(super::percent_decode("a+b", true), "a b");
+        assert_eq!(super::percent_decode("a+b", false), "a+b");
+        assert_eq!(super::percent_decode("%zz%", true), "%zz%");
+        assert_eq!(super::percent_decode("%4", true), "%4");
+    }
+
+    #[test]
+    fn json_object_body_rejects_malformed_and_non_object() {
+        assert_eq!(super::parse_json_object_body(b"").unwrap(), serde_json::json!({}));
+        assert_eq!(super::parse_json_object_body(b"  ").unwrap(), serde_json::json!({}));
+        assert!(super::parse_json_object_body(br#"{"a":1}"#).is_ok());
+        assert!(super::parse_json_object_body(b"{oops").is_err());
+        assert!(super::parse_json_object_body(b"[1,2]").is_err());
+        assert!(super::parse_json_object_body(b"\"text\"").is_err());
     }
 }

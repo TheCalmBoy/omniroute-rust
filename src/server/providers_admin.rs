@@ -1003,8 +1003,10 @@ pub async fn provider_connection_probe(
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
-    let request: serde_json::Value =
-        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let request: serde_json::Value = match crate::parse_json_object_body(&body) {
+        Ok(request) => request,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
     let pinned_model = request
         .get("model")
         .and_then(|m| m.as_str())

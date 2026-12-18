@@ -67,6 +67,7 @@ impl OpenaiToClaudeStream {
             let delta = choice.get("delta").cloned().unwrap_or(json!({}));
             if let Some(reasoning) = delta
                 .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
                 .and_then(|v| v.as_str())
                 .filter(|v| !v.is_empty())
             {
@@ -96,7 +97,12 @@ impl OpenaiToClaudeStream {
                            "delta": {"type": "thinking_delta", "thinking": reasoning}}),
                 ));
             }
-            if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
+            if let Some(text) = delta
+                .get("content")
+                .and_then(|c| c.as_str())
+                .filter(|t| !t.is_empty())
+                .or_else(|| delta.get("refusal").and_then(|c| c.as_str()))
+            {
                 if !text.is_empty() {
                     let idx = if self.has_text_block {
                         self.text_index
@@ -251,6 +257,8 @@ pub struct ClaudeToOpenaiStream {
     finish: Option<String>,
     input_tokens: i64,
     output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
 }
 
 impl ClaudeToOpenaiStream {
@@ -278,6 +286,14 @@ impl ClaudeToOpenaiStream {
                     .to_string();
                 self.input_tokens = data
                     .pointer("/message/usage/input_tokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                self.cache_read_tokens = data
+                    .pointer("/message/usage/cache_read_input_tokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                self.cache_write_tokens = data
+                    .pointer("/message/usage/cache_creation_input_tokens")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 let cid = self.cid();
@@ -355,7 +371,7 @@ impl ClaudeToOpenaiStream {
                             Vec::new()
                         } else {
                             vec![openai_chunk(
-                                &self.chunk_id,
+                                &self.cid(),
                                 self.created,
                                 &self.model,
                                 json!({"content": text}),
@@ -375,7 +391,7 @@ impl ClaudeToOpenaiStream {
                             return Vec::new();
                         }
                         vec![openai_chunk(
-                            &self.chunk_id,
+                            &self.cid(),
                             self.created,
                             &self.model,
                             json!({"tool_calls": [{"index": tool_idx, "function": {"arguments": args}}]}),
@@ -391,7 +407,7 @@ impl ClaudeToOpenaiStream {
                             Vec::new()
                         } else {
                             vec![openai_chunk(
-                                &self.chunk_id,
+                                &self.cid(),
                                 self.created,
                                 &self.model,
                                 json!({"reasoning_content": thinking}),
@@ -415,13 +431,31 @@ impl ClaudeToOpenaiStream {
                 Vec::new()
             }
             "message_stop" => {
-                vec![openai_chunk(
-                    &self.chunk_id,
+                // Emit usage on the finish chunk: it was tracked in state
+                // and never sent, so streamed Claude turns reported no
+                // token usage to OpenAI clients (and prompt_tokens must
+                // include cache tokens, as in the non-streaming lane).
+                let prompt = self.input_tokens
+                    + self.cache_read_tokens
+                    + self.cache_write_tokens;
+                let mut usage = json!({
+                    "prompt_tokens": prompt,
+                    "completion_tokens": self.output_tokens,
+                    "total_tokens": prompt + self.output_tokens,
+                });
+                if self.cache_read_tokens > 0 {
+                    usage["prompt_tokens_details"] =
+                        json!({"cached_tokens": self.cache_read_tokens});
+                }
+                let mut chunk = openai_chunk(
+                    &self.cid(),
                     self.created,
                     &self.model,
                     json!({}),
                     Some(self.finish.clone().unwrap_or_else(|| "stop".to_string())),
-                )]
+                );
+                chunk["usage"] = usage;
+                vec![chunk]
             }
             "ping" | "content_block_stop" => Vec::new(),
             "error" => {
@@ -430,7 +464,7 @@ impl ClaudeToOpenaiStream {
                     .and_then(|m| m.as_str())
                     .unwrap_or("upstream error");
                 vec![openai_chunk(
-                    &self.chunk_id,
+                    &self.cid(),
                     self.created,
                     &self.model,
                     json!({"content": format!("[error] {msg}")}),
@@ -667,6 +701,48 @@ mod tests {
         assert_eq!(
             chunks[0]["choices"][0]["delta"]["reasoning_content"],
             "plan"
+        );
+    }
+}
+
+#[cfg(test)]
+mod api_compat_edge_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ev(data: Value) -> SseEvent {
+        SseEvent {
+            event: None,
+            data: data.to_string(),
+        }
+    }
+
+    #[test]
+    fn claude_stream_chunks_share_one_id_and_carry_usage() {
+        let mut t = ClaudeToOpenaiStream::new();
+        let start = t.translate(&ev(json!({
+            "type": "message_start",
+            "message": {"id": "msg_9", "model": "claude-3",
+                        "usage": {"input_tokens": 5, "cache_read_input_tokens": 95}}
+        })));
+        let delta = t.translate(&ev(json!({
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "ok"}
+        })));
+        let _ = t.translate(&ev(json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 7}
+        })));
+        let stop = t.translate(&ev(json!({"type": "message_stop"})));
+        assert_eq!(start[0]["id"], "chatcmpl-9");
+        assert_eq!(delta[0]["id"], "chatcmpl-9", "mid-stream id must not flip back to msg_");
+        assert_eq!(stop[0]["id"], "chatcmpl-9");
+        assert_eq!(stop[0]["usage"]["prompt_tokens"], 100);
+        assert_eq!(stop[0]["usage"]["completion_tokens"], 7);
+        assert_eq!(stop[0]["usage"]["total_tokens"], 107);
+        assert_eq!(
+            stop[0]["usage"]["prompt_tokens_details"]["cached_tokens"], 95
         );
     }
 }

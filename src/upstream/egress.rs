@@ -653,6 +653,18 @@ impl ProxyPool {
         }
     }
 
+    /// Adopt new connect/request timeouts (settings edit). Cached clients
+    /// bake the old values in, so they are dropped and rebuilt lazily.
+    pub fn set_timeouts(&mut self, connect_timeout_ms: u64, request_timeout_ms: u64) {
+        if self.connect_timeout_ms != connect_timeout_ms
+            || self.request_timeout_ms != request_timeout_ms
+        {
+            self.connect_timeout_ms = connect_timeout_ms;
+            self.request_timeout_ms = request_timeout_ms;
+            self.clients.clear();
+        }
+    }
+
     pub fn entries(&self) -> &[ProxyEntry] {
         &self.entries
     }
