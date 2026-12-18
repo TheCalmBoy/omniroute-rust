@@ -543,6 +543,9 @@ pub struct Config {
     pub model_catalog_auto_update: bool,
     pub model_catalog_ttl_hours: u64,
     pub model_catalog_url: String,
+    /// mnfst data.json URL for opt-in free-catalog sync (phase 3). The
+    /// URL alone never enables sync; the persisted opt-in does.
+    pub free_catalog_sync_url: String,
     /// Discover the anonymous OpenCode Zen free roster from the live directory.
     pub opencode_free_auto_update: bool,
     pub opencode_free_ttl_seconds: u64,
@@ -805,6 +808,7 @@ impl Default for Config {
             model_catalog_auto_update: true,
             model_catalog_ttl_hours: 24,
             model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
+            free_catalog_sync_url: crate::free_catalog_sync::MNFST_DATA_URL.to_string(),
             opencode_free_auto_update: true,
             opencode_free_ttl_seconds: crate::opencode_free::DEFAULT_REFRESH_SECONDS,
             opencode_free_url: crate::opencode_free::ZEN_BASE_URL.to_string(),
@@ -942,6 +946,8 @@ impl Config {
             .unwrap_or(24);
         let model_catalog_url = env_get("OMNIROUTE_MODEL_CATALOG_URL")
             .unwrap_or_else(|| crate::model_catalog::CATALOG_URL.to_string());
+        let free_catalog_sync_url = env_get("OMNIROUTE_FREE_CATALOG_SYNC_URL")
+            .unwrap_or_else(|| crate::free_catalog_sync::MNFST_DATA_URL.to_string());
         // OpenCode lanes: the anonymous Zen free roster is discovered from the
         // live directory (~7 KB), so its cadence can be much shorter than the
         // models.dev capability catalog.
@@ -1051,6 +1057,7 @@ impl Config {
             model_catalog_auto_update,
             model_catalog_ttl_hours,
             model_catalog_url,
+            free_catalog_sync_url,
             opencode_free_auto_update,
             opencode_free_ttl_seconds,
             opencode_free_url,

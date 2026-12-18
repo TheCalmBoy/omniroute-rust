@@ -81,6 +81,13 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
             crate::aa_quality::spawn_background(config.data_dir.clone(), aa_key);
         }
     }
+    // Free-provider catalog sync (phase 3, opt-in): the job checks the
+    // persisted opt-in hourly and only ever stages a diff preview for
+    // operator review; while off it fetches nothing.
+    crate::free_catalog_sync::spawn_background(
+        config.data_dir.clone(),
+        config.free_catalog_sync_url.clone(),
+    );
     // OpenCode Zen free lane: warm the roster from the on-disk snapshot (so a
     // cold boot answers immediately) and keep the live directory fresh.
     let free_cached = crate::opencode_free::bootstrap(&config.data_dir);

@@ -1,5 +1,6 @@
-//! Free-provider catalog read API (phase 1: baseline + merge, no sync,
-//! no probing — see `docs/free-provider-catalog.md` for the full contract
+//! Free-provider catalog read API (baseline + overlay/local merge;
+//! sync lives in `free_catalog_sync_admin` — see
+//! `docs/free-provider-catalog.md` for the full contract
 //! the dashboard catalog page builds against).
 //!
 //! * `GET /v1/free-catalog` — merged provider list, filterable by
@@ -111,7 +112,7 @@ pub(crate) fn render_provider(
     value
 }
 
-fn meta(merged: &MergedCatalog, returned: usize) -> Value {
+fn meta(merged: &MergedCatalog, returned: usize, sync_enabled: bool) -> Value {
     let mut by_category: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_status: BTreeMap<String, usize> = BTreeMap::new();
     let mut models_by_category: BTreeMap<String, usize> = BTreeMap::new();
@@ -139,7 +140,7 @@ fn meta(merged: &MergedCatalog, returned: usize) -> Value {
         "overlayFetchedAt": merged.overlay_fetched_at,
         "hasOverlay": merged.has_overlay,
         "hasLocalOverrides": merged.has_local,
-        "syncEnabled": false,
+        "syncEnabled": sync_enabled,
         "sources": merged.sources,
         "providerCount": merged.providers.len(),
         "returnedCount": returned,
@@ -219,7 +220,7 @@ pub async fn catalog_list(
     let returned = providers.len();
     Json(json!({
         "providers": providers,
-        "meta": meta(&merged, returned),
+        "meta": meta(&merged, returned, crate::free_catalog_sync::load_state(&state.config.data_dir).enabled),
     }))
     .into_response()
 }
@@ -246,7 +247,7 @@ pub async fn catalog_provider(
     let today = today_iso();
     Json(json!({
         "provider": render_provider(&state, provider, &connections, true, &today),
-        "meta": meta(&merged, 1),
+        "meta": meta(&merged, 1, crate::free_catalog_sync::load_state(&state.config.data_dir).enabled),
     }))
     .into_response()
 }
@@ -259,6 +260,6 @@ pub async fn catalog_meta(State(state): State<Arc<AppState>>, headers: HeaderMap
     let merged = merged_from_data_dir(&state.config.data_dir);
     let total = merged.providers.len();
     let mut body = Map::new();
-    body.insert("meta".into(), meta(&merged, total));
+    body.insert("meta".into(), meta(&merged, total, crate::free_catalog_sync::load_state(&state.config.data_dir).enabled));
     Json(Value::Object(body)).into_response()
 }
