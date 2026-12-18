@@ -488,6 +488,10 @@
 .sys-note code{font-family:ui-monospace,monospace;color:var(--color-primary)}
 .sys-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
 .sys-search{flex:1 1 200px;max-width:340px;min-width:0}
+.sys-redact{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:var(--sp-3)}
+.sys-redact .sys-form{max-width:none}
+.sys-checks{display:grid;gap:8px;font-size:var(--fs-2)}
+.sys-checks label{display:flex;gap:8px;align-items:flex-start;color:var(--color-text-muted)}
 @media(max-width:700px){.sys-facts{grid-template-columns:1fr auto}}
 `;
   if (typeof window.uiStyle === 'function') { try { window.uiStyle('system-pages', CSS); } catch (e) {} }
@@ -882,8 +886,14 @@
       const [msg, setMsg] = useState(null);
       const load = useLoad(() => Promise.all([
         api('/v1/auth/me'), api('/v1/settings').catch(() => null),
-      ]).then(([me, settings]) => ({ me: obj(me), settings: obj(settings) })));
-      const d = load.data || { me: {}, settings: {} };
+        api('/v1/security/secret-redaction').catch(() => null),
+      ]).then(([me, settings, redaction]) => ({ me: obj(me), settings: obj(settings),
+        redaction: redaction && typeof redaction === 'object' ? redaction : null })));
+      const d = load.data || { me: {}, settings: {}, redaction: null };
+      const redactReady = !!(d.redaction && typeof d.redaction.enabled === 'boolean'
+        && typeof d.redaction.mode === 'string' && d.redaction.categories
+        && typeof d.redaction.categories === 'object');
+      const counters = obj(d.redaction && d.redaction.counters);
       const valid = cur.length > 0 && next.length >= 8 && next !== cur;
       async function change() {
         if (!valid || busy) return;
@@ -947,7 +957,50 @@
               <p class="sys-note">Backend gap flagged for eris: no session list, last-login
                 or failed-attempt data is returned, so they cannot be shown here.</p>
             <//>
-          </div>`}
+          </div>
+          <${Card} title="Secret redaction" sub="Hide API keys and other secrets from providers">
+            <p class="sys-note">${redactReady
+              ? 'Secrets are replaced with short labels before a request leaves this gateway. The real value is restored only in the final answer to you.'
+              : 'Pending backend support — flagged for eris, so these controls stay disabled rather than pretend to save. Design: secrets are replaced with short labels before a request leaves this gateway; the real value is restored only in the final answer to you.'}</p>
+            <div class="sys-redact">
+              <div class="sys-form">
+                <${SwitchField} id="sys-redact-on" label="Mask secrets in prompts"
+                  help="Off by default. Applies per API key once the backend lands."
+                  checked=${!!(d.redaction && d.redaction.enabled)} disabled=${!redactReady}
+                  onChange=${() => {}} />
+                <${Field} id="sys-redact-mode" label="When a secret is found"
+                  help="Replace with a label and restore in your answer, replace permanently, or block the request.">
+                  <select class="ui-select" id="sys-redact-mode" disabled=${!redactReady}
+                    value=${(d.redaction && d.redaction.mode) || 'vault'}>
+                    <option value="vault">Label it, restore in my answer</option>
+                    <option value="placeholder">Label it, never restore</option>
+                    <option value="block">Block the request</option>
+                  </select><//>
+                <${SwitchField} id="sys-redact-tools" label="Restore secrets into tool calls"
+                  help="Off by default and dangerous: a poisoned reply could send the real secret to an attacker address through your own tools."
+                  checked=${!!(d.redaction && d.redaction.restore_tool_args)} disabled=${!redactReady}
+                  onChange=${() => {}} />
+              </div>
+              <div class="sys-checks" aria-label="Secret types to mask">
+                ${[['provider_keys', 'Provider API keys (OpenAI, Anthropic, GitHub, AWS…)'],
+                   ['generic', 'Unknown keys and tokens — labelled generically, never guessed as a provider'],
+                   ['passwords', 'Passwords and connection strings'],
+                   ['pii', 'Personal data (email, card, phone…)']].map(([k, label]) => html`
+                  <label key=${k}><input type="checkbox" disabled=${!redactReady}
+                    checked=${!!(d.redaction && obj(d.redaction.categories)[k])} />${label}</label>`)}
+                <p class="sys-note">Unknown type? The label stays generic —
+                  <code>[SECRET:unknown:1]</code> — with nearby words used only as a hint
+                  (for example “token router key” becomes <code>[SECRET:token-router:1]</code>),
+                  never a guessed provider name like openai.</p>
+                <p class="sys-note">The explanatory note to the model is added <strong>only when a secret was actually found</strong> in that request.
+                  No secret, no note, no wasted tokens.</p>
+                ${Object.keys(counters).length ? html`<p class="sys-note">Masked so far:
+                  ${Object.entries(counters).map(([k, v]) => k + ' ' + v).join(' · ')}</p>` : null}
+                <p class="sys-note">Detection is risk reduction, not a guarantee:
+                  split, encoded or novel-format secrets can slip through.</p>
+              </div>
+            </div>
+          <//>`}
       <//>`;
     }
 
