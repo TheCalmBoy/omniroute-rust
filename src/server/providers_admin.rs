@@ -111,6 +111,15 @@ pub struct ProviderConnection {
     pub hidden_models: Vec<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Operator-set priority within the provider (1 = preferred), stamped
+    /// only by `POST /v1/provider-connections/reorder`. `None` = never
+    /// reordered: file order applies and selection gives no priority bonus,
+    /// so an untouched pool behaves exactly as before this field existed.
+    /// Priority is a preference, not strict failover — hard filters
+    /// (cooling/quota/dead auth) and cache affinity still win; see
+    /// `router::selection::priority_bonus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u32>,
     #[serde(default)]
     pub created_at_ms: u128,
 }
@@ -929,6 +938,82 @@ impl ProviderConnectionStore {
         Ok(outcomes)
     }
 
+    /// Explicit priorities for one provider's connections, by id. Only
+    /// connections the operator has reordered appear; selection treats a
+    /// missing entry as "no preference expressed".
+    pub fn priorities_for(&self, provider: &str) -> std::collections::HashMap<String, u32> {
+        self.connections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|c| c.provider == provider)
+            .filter_map(|c| c.priority.map(|p| (c.id.clone(), p)))
+            .collect()
+    }
+
+    /// Reorder one provider's connections into `ids` order and stamp
+    /// priorities 1..=n. `ids` must be an exact permutation of the
+    /// provider's current connection ids — a partial or stale list is
+    /// refused whole rather than silently dropping or inventing accounts.
+    /// Other providers keep their positions in the file. The in-memory
+    /// list is only replaced after the persist succeeds.
+    pub fn reorder(&self, provider: &str, ids: &[String]) -> Result<(), String> {
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let current: Vec<String> = connections
+            .iter()
+            .filter(|c| c.provider == provider)
+            .map(|c| c.id.clone())
+            .collect();
+        if current.is_empty() {
+            return Err(format!("no connections for provider '{provider}'"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                return Err(format!("duplicate connection id '{id}' in reorder"));
+            }
+            if !current.iter().any(|c| c == id) {
+                return Err(format!(
+                    "connection '{id}' does not belong to provider '{provider}'"
+                ));
+            }
+        }
+        if ids.len() != current.len() {
+            return Err(format!(
+                "reorder for provider '{provider}' must list all {} connections, got {}",
+                current.len(),
+                ids.len()
+            ));
+        }
+        let rank: std::collections::HashMap<&str, u32> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i as u32 + 1))
+            .collect();
+        let mut snapshot = connections.clone();
+        for conn in snapshot.iter_mut().filter(|c| c.provider == provider) {
+            conn.priority = rank.get(conn.id.as_str()).copied();
+        }
+        // Provider slots keep their places in the file; the provider's own
+        // rows fill them in the requested order.
+        let mut ordered: std::collections::VecDeque<ProviderConnection> = ids
+            .iter()
+            .map(|id| {
+                snapshot
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .expect("permutation validated above")
+                    .clone()
+            })
+            .collect();
+        for slot in snapshot.iter_mut().filter(|c| c.provider == provider) {
+            *slot = ordered.pop_front().expect("permutation validated above");
+        }
+        self.persist(&snapshot)?;
+        *connections = snapshot;
+        Ok(())
+    }
+
     pub fn upsert(&self, conn: ProviderConnection) -> Result<(), String> {
         let mut snapshot = self
             .connections
@@ -1402,6 +1487,65 @@ mod header_guard_tests {
     }
 
     #[test]
+    fn reorder_stamps_priorities_and_refuses_partial_or_stale_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        let conn = |id: &str, provider: &str| -> ProviderConnection {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "provider": provider, "name": id, "enabled": true
+            }))
+            .unwrap()
+        };
+        store.upsert(conn("conn-a", "prov")).unwrap();
+        store.upsert(conn("conn-x", "other")).unwrap();
+        store.upsert(conn("conn-b", "prov")).unwrap();
+        store.upsert(conn("conn-c", "prov")).unwrap();
+        // Never reordered: no priorities expressed.
+        assert!(store.priorities_for("prov").is_empty());
+
+        store
+            .reorder("prov", &["conn-c".into(), "conn-a".into(), "conn-b".into()])
+            .unwrap();
+        let listed: Vec<(String, Option<u32>)> = store
+            .list(false)
+            .into_iter()
+            .map(|c| (c.id, c.priority))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("conn-c".to_string(), Some(1)),
+                ("conn-x".to_string(), None),
+                ("conn-a".to_string(), Some(2)),
+                ("conn-b".to_string(), Some(3)),
+            ],
+            "provider slots keep their file positions, rows fill in priority order"
+        );
+        assert_eq!(store.priorities_for("prov").len(), 3);
+        // Persisted: a fresh store over the same dir sees the same order.
+        let reopened = ProviderConnectionStore::new(dir.path());
+        assert_eq!(reopened.list(false)[0].id, "conn-c");
+        assert_eq!(reopened.list(false)[0].priority, Some(1));
+
+        // Partial, duplicate, foreign and unknown-provider lists refuse whole.
+        assert!(store.reorder("prov", &["conn-a".into()]).is_err());
+        assert!(store
+            .reorder(
+                "prov",
+                &["conn-a".into(), "conn-a".into(), "conn-b".into()]
+            )
+            .is_err());
+        assert!(store
+            .reorder(
+                "prov",
+                &["conn-a".into(), "conn-b".into(), "conn-x".into()]
+            )
+            .is_err());
+        assert!(store.reorder("nope", &[]).is_err());
+        assert_eq!(store.list(false)[0].id, "conn-c", "refusals change nothing");
+    }
+
+    #[test]
     fn the_extras_sidecar_persists_masks_and_drops_on_remove() {
         let dir = tempfile::tempdir().unwrap();
         let store = ProviderConnectionStore::new(dir.path());
@@ -1424,6 +1568,7 @@ mod header_guard_tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         }).unwrap();
@@ -1816,6 +1961,7 @@ mod base_url_validation_tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
@@ -1858,6 +2004,7 @@ mod secret_file_permission_tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         })
@@ -1901,6 +2048,7 @@ mod connection_serialization_tests {
             synced_at_ms: 0,
             hidden_models: Vec::new(),
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         }

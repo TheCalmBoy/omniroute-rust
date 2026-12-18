@@ -5325,6 +5325,7 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
         synced_at_ms: 0,
         hidden_models: Vec::new(),
         enabled: true,
+        priority: None,
         created_at_ms: 0,
         requires_plain_string_content: false,
     };

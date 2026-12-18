@@ -3250,6 +3250,7 @@ mod tests {
             synced_at_ms: 0,
             hidden_models: vec!["a".into()],
             enabled: true,
+            priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
         });
@@ -3762,6 +3763,7 @@ mod tests {
                 synced_at_ms: 0,
                 hidden_models: vec!["gpt-4o".into()],
                 enabled: true,
+                priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
             }).unwrap();
@@ -3848,6 +3850,7 @@ mod tests {
                 synced_at_ms: 0,
                 hidden_models: vec!["glm-5.3-flash".into()],
                 enabled: true,
+                priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
             }).unwrap();

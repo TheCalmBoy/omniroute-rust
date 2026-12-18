@@ -2966,6 +2966,9 @@ async fn admit_account(
             // load/latency/error/cost, or a legacy mode). Affinity never
             // overrides a hard filter.
             let accounts = state.accounts_for(provider);
+            // Operator priorities (explicit reorder only); empty for a pool
+            // nobody reordered, which keeps selection unchanged there.
+            let priorities = state.provider_connections.priorities_for(provider);
             let offset = state.next_account_cursor() as usize;
             let mut eligible: Vec<crate::router::selection::AccountSignals> = Vec::new();
             let mut soonest_block: Option<u64> = None;
@@ -3048,6 +3051,7 @@ async fn admit_account(
                         .last_used_ms(provider, model_name, &quota_key),
                     cost: combo::provider_cost(provider),
                     index,
+                    priority: priorities.get(&account.connection_id).copied(),
                 });
             }
             if eligible.is_empty() {

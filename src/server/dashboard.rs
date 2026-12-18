@@ -1690,6 +1690,12 @@ pub async fn provider_connections_import(
                 if conn.name.is_empty() {
                     conn.name = conn.provider.clone();
                 }
+                // Priority is local operator state stamped by reorder:
+                // keep this gateway's rank for a known id, never import one.
+                conn.priority = state
+                    .provider_connections
+                    .get(&conn.id)
+                    .and_then(|existing| existing.priority);
                 if let Err(e) = crate::server::admin::apply_connection(&state, &mut conn) {
                     errors.push(serde_json::json!({ "index": i, "error": e }));
                     continue;
