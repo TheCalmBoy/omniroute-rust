@@ -65,13 +65,19 @@ fn has_command_marker(text: &str) -> bool {
 }
 
 /// Head+tail cap with an elided marker (parity: smartTruncate/maxLines).
+/// The marker counts against `max_lines`, so the output is exactly
+/// `max_lines` lines and capping capped output is a no-op — the
+/// idempotence a stacked pipeline (or the post-translation second pass)
+/// relies on. Before this the marker pushed output to `max_lines + 1`
+/// and every re-application elided one more line.
 fn cap_lines(text: &str, max_lines: usize) -> (String, bool) {
     let lines: Vec<&str> = text.split('\n').collect();
-    if lines.len() <= max_lines {
+    if max_lines == 0 || lines.len() <= max_lines {
         return (text.to_string(), false);
     }
-    let head = max_lines * 2 / 3;
-    let tail = max_lines - head;
+    let kept = max_lines - 1;
+    let head = kept * 2 / 3;
+    let tail = kept - head;
     let elided = lines.len() - head - tail;
     let out = format!(
         "{}\n... [{} lines elided] ...\n{}",

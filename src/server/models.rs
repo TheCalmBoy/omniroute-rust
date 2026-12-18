@@ -989,6 +989,9 @@ pub async fn compression_config(State(state): State<Arc<AppState>>, headers: Hea
         "default_mode": c.default_mode.as_str(),
         "auto_trigger_tokens": c.auto_trigger_tokens,
         "auto_trigger_mode": c.auto_trigger_mode.as_str(),
+        "pipeline": c.pipeline,
+        "auto_trigger_pipeline": c.auto_trigger_pipeline,
+        "pipeline_syntax": "stage+stage (max 8); stage = standard|rtk|lrc[:conservative|balanced|aggressive|extreme]; legacy lite|aggressive|ultra map to surviving presets",
         "preserve_system_prompt": c.preserve_system_prompt,
         "caveman_intensity": c.caveman_intensity,
         "compress_roles": c.compress_roles,
@@ -1033,6 +1036,12 @@ pub struct CompressionUpdate {
     pub auto_trigger_tokens: Option<i64>,
     #[serde(default)]
     pub auto_trigger_mode: Option<String>,
+    /// Stacked preset set; `[]` clears back to single-mode. Entries may
+    /// be stage specs or `a+b` sets.
+    #[serde(default)]
+    pub pipeline: Option<Vec<String>>,
+    #[serde(default)]
+    pub auto_trigger_pipeline: Option<Vec<String>>,
     #[serde(default)]
     pub preserve_system_prompt: Option<bool>,
     #[serde(default)]
@@ -1100,6 +1109,16 @@ pub async fn compression_config_update(
             errors.push(format!("unknown auto_trigger_mode: {m}"));
         }
     }
+    for (field, value) in [
+        ("pipeline", &b.pipeline),
+        ("auto_trigger_pipeline", &b.auto_trigger_pipeline),
+    ] {
+        if let Some(list) = value {
+            if let Err(error) = crate::compression::parse_pipeline_list(list) {
+                errors.push(format!("invalid {field}: {error}"));
+            }
+        }
+    }
     if let Some(i) = &b.caveman_intensity {
         if !["lite", "full", "ultra"].contains(&i.as_str()) {
             errors.push(format!("unknown caveman_intensity: {i}"));
@@ -1158,6 +1177,17 @@ pub async fn compression_config_update(
         }
         if let Some(v) = b.preserve_system_prompt {
             c.preserve_system_prompt = v;
+        }
+        if let Some(list) = &b.pipeline {
+            if let Ok(stages) = crate::compression::parse_pipeline_list(list) {
+                c.pipeline = stages.iter().map(|stage| stage.spec.clone()).collect();
+            }
+        }
+        if let Some(list) = &b.auto_trigger_pipeline {
+            if let Ok(stages) = crate::compression::parse_pipeline_list(list) {
+                c.auto_trigger_pipeline =
+                    stages.iter().map(|stage| stage.spec.clone()).collect();
+            }
         }
         if let Some(i) = &b.caveman_intensity {
             c.caveman_intensity = "lite".to_string(); let _ = i;
@@ -1253,6 +1283,8 @@ pub async fn compression_config_update(
             "persisted_path": persisted_path.display().to_string(),
             "enabled": applied.enabled,
             "default_mode": applied.default_mode.as_str(),
+            "pipeline": applied.pipeline,
+            "auto_trigger_pipeline": applied.auto_trigger_pipeline,
             "auto_trigger_tokens": applied.auto_trigger_tokens,
             "caveman_intensity": applied.caveman_intensity,
             "lrc_profile": applied.lrc_profile,

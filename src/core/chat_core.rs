@@ -63,6 +63,10 @@ pub struct ChatRequest {
     pub api_key: Option<String>,
     /// `x-omniroute-compression` request header value (per-request override)
     pub compression_header: Option<String>,
+    /// A stacked compression pipeline already ran on the inbound body;
+    /// its bytes are frozen, so the post-translation pass must not
+    /// re-run compression over the translated shape.
+    pub compression_pipeline_ran: bool,
     /// Client session/conversation id header, for cache-affinity pinning.
     pub session_id: Option<String>,
     /// `estimate_body_tokens` of `body`, computed once in `handle_chat`
@@ -769,6 +773,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         reasoning_effort: req.reasoning_effort,
         requester: req.requester,
         compression_header: req.compression_header,
+        compression_pipeline_ran: compression.pipeline_ran,
         session_id: req.session_id,
         body_tokens,
     };
@@ -4414,7 +4419,9 @@ async fn try_candidate(
     // documented no-op (`apply` hands back the body clone with no stats and no
     // header), so no second `resolve_mode` probe is needed here.
     let mut post_tx = PostTx::default();
-    if post_translation_gate(req.inbound_format, wire_format) {
+    if post_translation_gate(req.inbound_format, wire_format)
+        && !req.compression_pipeline_ran
+    {
         let post_cfg = state
             .compression_config
             .read()
@@ -9309,6 +9316,7 @@ mod quota_dispatch_tests {
             requester: None,
             api_key: None,
             compression_header: None,
+            compression_pipeline_ran: false,
             session_id: None,
             body_tokens: 0,
         }
