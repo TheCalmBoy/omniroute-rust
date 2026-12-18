@@ -57,6 +57,15 @@
 .pv2-route-card{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);align-content:start;background:var(--color-surface)}
 .pv2-route-card h3{margin:0;font-size:var(--fs-3)} .pv2-actual{font-size:var(--fs-2);color:var(--color-text-muted)}
 .pv2-actual b{color:var(--color-primary)} .pv2-cap-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:var(--sp-3)}
+.pv2-kindrow{display:flex;flex-wrap:wrap;gap:4px}
+.pv2-kind{border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:999px;padding:4px 10px;font:inherit;font-size:var(--fs-2);font-weight:600;cursor:pointer;min-height:28px}
+.pv2-kind:hover{color:var(--color-text-main);border-color:var(--color-primary)}
+.pv2-kind[aria-pressed="true"]{color:var(--color-primary);border-color:var(--color-primary);background:var(--ci-color-accent-surface-subtle)}
+.pv2-matrix{display:grid;grid-template-columns:minmax(92px,1fr) 92px 92px;gap:2px 8px;align-items:center;font-size:var(--fs-2)}
+.pv2-matrix .h{font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--color-text-muted);font-weight:650}
+.pv2-matrix label{display:flex;align-items:center;gap:6px;min-height:28px;cursor:pointer}
+.pv2-limits{display:grid;grid-template-columns:1fr 1fr;gap:var(--sp-3)}
+@media(max-width:560px){.pv2-limits{grid-template-columns:1fr}}
 .pv2-cap{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:6px;align-content:start}
 .pv2-cap h4{margin:0;font-size:var(--fs-3)} .pv2-cap .pv2-check{font-size:var(--fs-2)} .pv2-grow{flex:1;min-width:0}
 .pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-3);padding:var(--sp-3) var(--sp-4)}
@@ -1531,12 +1540,24 @@
           } catch (e) { say((e && e.message) || 'Remove failed', false); }
           setBusy2(false);
         };
-        const triField = (id, label, key) => html`<${Field} id=${id} label=${label}>
-          <select class="ui-select" id=${id} value=${f[key]}
-            onChange=${(e) => set(key, e.currentTarget.value)}>
-            <option value="">Inferred / unknown</option>
-            <option value="yes">Yes</option><option value="no">No</option>
-          </select><//>`;
+        const KINDS = [
+          ['chat','Chat',['text'],['text']],
+          ['vision','Vision chat',['text','image','pdf'],['text']],
+          ['omni','Omni',['text','image','pdf','audio','video'],['text','audio']],
+          ['image','Image gen',['text','image'],['image']],
+          ['embedding','Embedding',['text'],['embeddings']],
+          ['rerank','Rerank',['text'],['reranking']],
+          ['tts','Voice (TTS)',['text'],['voice']],
+          ['stt','Transcription',['audio'],['text']],
+          ['video','Video',['text','image'],['video']],
+          ['music','Music',['text'],['music']],
+          ['search','Search',['text'],['search']],
+        ];
+        const [kind, setKind] = useState('');
+        const applyKind = (k) => { setKind(k[0]);
+          setF((s) => ({ ...s, input:k[2].filter((m) => ['text','image','pdf','audio','video'].includes(m)),
+            inputTouched:true })); };
+        const creates = (KINDS.find((k) => k[0] === kind) || [null,null,null,[]])[3];
         return html`<${Drawer} open title=${'Edit details · ' + dr.model}
           onClose=${() => setDrawer(null)}
           footer=${html`<span class="pv2-bulk">
@@ -1546,46 +1567,62 @@
           <div class="pv2-stack">
             <p class="ui-small ui-muted" style="margin:0">Manual details for
               <span class="ui-mono"> ${dr.provider}/${dr.model}</span> override the catalogue
-              and name-inferred tags everywhere — routing context checks, pickers and cards.
-              Blank fields stay inferred.</p>
-            <${Field} id="pv2-me-ctx" label="Context window (tokens)">
-              <input class="ui-input" id="pv2-me-ctx" type="number" min="1" inputmode="numeric"
-                placeholder="e.g. 200000" value=${f.contextWindow}
-                onInput=${(e) => set('contextWindow', e.currentTarget.value)} /><//>
-            <${Field} id="pv2-me-out" label="Max output (tokens)">
-              <input class="ui-input" id="pv2-me-out" type="number" min="1" inputmode="numeric"
-                placeholder="e.g. 8192" value=${f.maxOutputTokens}
-                onInput=${(e) => set('maxOutputTokens', e.currentTarget.value)} /><//>
+              and name-inferred tags everywhere. Blank fields stay inferred.
+              Pick a kind to fill the matrix in one click, then tweak exceptions.</p>
+            <div>
+              <div class="ui-small" style="font-weight:650;margin-bottom:6px">Model kind</div>
+              <div class="pv2-kindrow" role="group" aria-label="Model kind presets">
+                ${KINDS.map((k) => html`<button type="button" key=${k[0]} class="pv2-kind"
+                  aria-pressed=${String(kind === k[0])} onClick=${() => applyKind(k)}>${k[1]}</button>`)}
+              </div>
+            </div>
             <fieldset class="pv2-adv" style="margin:0">
               <legend>Capabilities</legend>
-              <div class="pv2-cap-grid">
-                <div class="pv2-cap">
-                  <h4>Understands (input)</h4>
-                  ${[['text','Text'],['image','Images (vision)'],['pdf','PDF documents'],
-                     ['audio','Audio (transcription)'],['video','Video']].map(([m, label]) => html`
-                    <label class="pv2-check" key=${m}><input type="checkbox"
-                      checked=${f.input.includes(m)} onChange=${() => toggleInput(m)} />${label}</label>`)}
-                  <span class="ui-small ui-muted">Saved to the gateway; drives directional tags and routing checks.</span>
-                </div>
-                <div class="pv2-cap">
-                  <h4>Creates (output)</h4>
-                  ${['Text','Images','Voice / audio','Video','Music','Embeddings','Reranking','Search results'].map((label) => html`
-                    <label class="pv2-check" key=${label}><input type="checkbox" disabled />${label}</label>`)}
-                  <span class="ui-small ui-muted">Pending backend support — output kind still comes from the catalogue/name, so these stay disabled rather than pretend to save. Flagged for eris.</span>
-                </div>
-                <div class="pv2-cap">
-                  <h4>Behaviour</h4>
-                  ${triField('pv2-me-reasoning', 'Thinking / reasoning', 'reasoning')}
-                  <${Field} id="pv2-me-efforts" label="Thinking effort levels"
-                    help="Comma separated, e.g. low, medium, high. Blank = unknown.">
-                    <input class="ui-input" id="pv2-me-efforts" spellcheck="false"
-                      placeholder="low, medium, high" value=${f.efforts}
-                      onInput=${(e) => set('efforts', e.currentTarget.value)} /><//>
-                  <label class="pv2-check"><input type="checkbox" disabled />Tool calling (pending backend)</label>
-                  <label class="pv2-check"><input type="checkbox" disabled />Structured / JSON output (pending backend)</label>
-                </div>
+              <div class="pv2-matrix" role="group" aria-label="Modality matrix">
+                <span class="h">Modality</span><span class="h">Understands</span><span class="h">Creates</span>
+                ${[['text','Text'],['image','Images'],['pdf','PDF'],['audio','Audio'],['video','Video'],
+                   ['voice','Voice'],['music','Music'],['embeddings','Embeddings'],
+                   ['reranking','Reranking'],['search','Search']].map(([m,label]) => html`
+                  <span key=${m + '-l'}>${label}</span>
+                  ${['text','image','pdf','audio','video'].includes(m)
+                    ? html`<label key=${m + '-in'}><input type="checkbox"
+                        aria-label=${'Understands ' + label}
+                        checked=${f.input.includes(m)} onChange=${() => toggleInput(m)} /></label>`
+                    : html`<span key=${m + '-in'} class="ui-muted">—</span>`}
+                  <label key=${m + '-out'}><input type="checkbox" disabled
+                    aria-label=${'Creates ' + label + ' (pending backend)'}
+                    checked=${creates.includes(m)} /></label>`)}
               </div>
+              <span class="ui-small ui-muted">Understands is saved and drives directional tags
+                (image-in = vision, audio-in = transcription). Creates is pending backend
+                output-kind support — shown from the kind preset, disabled rather than
+                pretending to save. Flagged for eris.</span>
             </fieldset>
+            <div class="pv2-limits">
+              <${Field} id="pv2-me-ctx" label="Context window (tokens)">
+                <input class="ui-input" id="pv2-me-ctx" type="number" min="1" inputmode="numeric"
+                  placeholder="e.g. 200000" value=${f.contextWindow}
+                  onInput=${(e) => set('contextWindow', e.currentTarget.value)} /><//>
+              <${Field} id="pv2-me-out" label="Max output (tokens)">
+                <input class="ui-input" id="pv2-me-out" type="number" min="1" inputmode="numeric"
+                  placeholder="e.g. 8192" value=${f.maxOutputTokens}
+                  onInput=${(e) => set('maxOutputTokens', e.currentTarget.value)} /><//>
+              <${Field} id="pv2-me-reasoning" label="Thinking / reasoning">
+                <select class="ui-select" id="pv2-me-reasoning" value=${f.reasoning}
+                  onChange=${(e) => set('reasoning', e.currentTarget.value)}>
+                  <option value="">Inferred / unknown</option>
+                  <option value="yes">Yes</option><option value="no">No</option>
+                </select><//>
+              <${Field} id="pv2-me-efforts" label="Thinking effort levels"
+                help="Comma separated, e.g. low, medium, high. Blank = unknown.">
+                <input class="ui-input" id="pv2-me-efforts" spellcheck="false"
+                  placeholder="low, medium, high" value=${f.efforts}
+                  onInput=${(e) => set('efforts', e.currentTarget.value)} /><//>
+            </div>
+            <div style="display:flex;gap:var(--sp-4);flex-wrap:wrap">
+              <label class="pv2-check"><input type="checkbox" disabled />Tool calling (pending backend)</label>
+              <label class="pv2-check"><input type="checkbox" disabled />Structured / JSON output (pending backend)</label>
+            </div>
           </div>
         <//>`;
       }
