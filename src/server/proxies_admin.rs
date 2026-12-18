@@ -1083,7 +1083,10 @@ pub async fn proxies_test(
     if state.proxies.get(&id).is_none() {
         return not_found(format!("proxy '{id}' not found"));
     }
-    let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let request: serde_json::Value = match crate::parse_json_object_body(&body) {
+        Ok(request) => request,
+        Err(e) => return bad_request(e),
+    };
     let probe_url = request
         .get("url")
         .and_then(|value| value.as_str())
