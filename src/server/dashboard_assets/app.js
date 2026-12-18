@@ -1431,19 +1431,19 @@ PAGES.compression = {
     // synthetic corpus, chars/4 estimator, canary = exact-substring fidelity.
     const PRESETS = [
       ['off', 'Off', 'none', 'Compression disabled. Measured 0% smaller · 100% canary fidelity.',
-        'Exact prompts, debugging', 'No savings', { enabled: false, engines: [] }],
+        'Exact prompts, debugging', 'No savings', { enabled: false, autoTokens: 0, engines: [] }],
       ['conservative', 'Conservative', 'low', 'LRC conservative only. Measured 12.1% smaller · 97% canary · ~5.5ms. Default-safe.',
-        'Bucket-aware, fail-open gates', 'Modest savings', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
+        'Bucket-aware, fail-open gates', 'Modest savings', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
       ['balanced', 'Balanced', 'low', 'LRC balanced only. Measured 30.1% smaller · 97% canary · ~9ms. Recommended default for agent/tool traffic.',
-        'Best general savings/fidelity', 'Does nothing for plain prose', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
+        'Best general savings/fidelity', 'Does nothing for plain prose', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
       ['coding', 'Coding', 'low', 'LRC aggressive only. Measured 28.2% smaller · 100% canary · ~9ms. Best fidelity-adjusted; never caveman/ultra/aggressive on code.',
-        'Code and identifiers preserved', 'Slightly less reduction than Balanced', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
-      ['chat', 'Chat / prose', 'medium', 'Caveman lite only, opt-in for prose. Measured ~1.6% (user) to 5.4% (full) · 78–100% canary · slow 71–151ms. LRC does nothing for prose.',
-        'Only engine that touches prose', 'Slow; meaning drift at full intensity', { enabled: true, mode: 'standard', engines: ['standard'], caveman: 'lite' }],
+        'Code and identifiers preserved', 'Slightly less reduction than Balanced', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
+      ['chat', 'Chat / prose', 'low', 'Caveman lite only, opt-in for prose. Measured 1.6% smaller · 100% canary · slow ~71ms. LRC does nothing for prose.',
+        'Only engine that touches prose', 'Slow, and savings are tiny', { enabled: true, autoTokens: 0, mode: 'standard', engines: ['standard'], caveman: 'lite' }],
       ['tool-logs', 'Tool-logs only', 'low', 'RTK capped at 40 lines only. Measured 8.9% smaller · 97% canary · ~2.5ms. Safe cheap tool-output cap.',
-        'Fast, targeted', 'Only helps tool output', { enabled: true, mode: 'rtk', engines: ['rtk'], rtkLines: 40 }],
+        'Fast, targeted', 'Only helps tool output', { enabled: true, autoTokens: 0, mode: 'rtk', engines: ['rtk'], rtkLines: 40 }],
       ['max', 'Max savings', 'high', 'LRC extreme only, explicit opt-in lossy. Measured 29.7% smaller · 92% canary · ~10ms. MCP namespace prune can make tools uncallable.',
-        'Maximum measured LRC reduction', 'Lossy — review outputs, tool risk', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
+        'Maximum measured LRC reduction', 'Lossy — review outputs, tool risk', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
     ];
     // Preset is chosen by clicking its card — no separate Default mode select. Held in closure state,
     // persisted as default_mode on Save.
