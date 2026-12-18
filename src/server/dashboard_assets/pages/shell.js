@@ -591,6 +591,27 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
         });
       }
     }
+    const TABS = [
+      ['quota-limits', 'limits', 'Quota · Limits', 'Budgets you configure', 'tune'],
+      ['quota-share', 'quotashare', 'Quota · Sharing', 'Per-key split', 'tune'],
+      ['logs-export', 'logexport', 'Logs · Export', 'Download request logs', 'description'],
+      ['usage-providers', 'providerstats', 'Usage · Providers', 'Provider stats section', 'analytics'],
+      ['usage-combos', 'combohealth', 'Usage · Combos', 'Combo health section', 'analytics'],
+      ['usage-compression', 'compressionstats', 'Usage · Compression & cache', 'Savings section', 'analytics'],
+      ['usage-utilization', 'utilization', 'Usage · Utilization', 'Rate-limit windows', 'analytics'],
+      ['combos-live', 'combostudio', 'Combos · Live cascade', 'Resolved chain', 'layers'],
+      ['endpoints-connect', 'clicode', 'Endpoints · Connect a client', 'CLI Code catalog', 'terminal'],
+      ['playground-translator', 'translator', 'Playground · Translator probe', 'Format conversion', 'translate'],
+      ['batch-files', 'batchfiles', 'Batch · Upload files', 'Files API', 'folder'],
+      ['settings-appearance', 'appearance', 'Settings · Appearance', 'Theme & language', 'palette'],
+      ['settings-sidebar', 'sidebarsettings', 'Settings · Sidebar', 'Visible sections', 'view_sidebar'],
+      ['providers-local', 'embeddedservices', 'Providers · Local & executors', 'Local models', 'deployed_code'],
+    ];
+    for (const [tid, page, label, sub, icon] of TABS) {
+      if (seen.has(tid)) continue;
+      out.push({ id: tid, page, icon, label, sub, section: 'Sections',
+        hay: [label, sub, tid, page].join(' ').replace(/[·/]/g, ' ') });
+    }
     return out;
   }
 

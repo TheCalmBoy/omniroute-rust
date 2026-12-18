@@ -237,6 +237,8 @@
       .cb-strategy input { margin-top: 2px; flex: 0 0 18px; width: 18px; height: 18px; }
       .cb-strategy .ui-help { display: block; }
       .cb-presets { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+      .cb-picklist { display: grid; gap: 4px; max-height: 220px; overflow: auto; margin: var(--sp-2) 0; }
+      .cb-bulk textarea { width: 100%; margin: var(--sp-2) 0; }
       .cb-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
       .cb-step { border-bottom: 1px solid var(--table-cell-border); padding: var(--sp-2); }
       .cb-step.is-off .cb-target { color: var(--color-text-muted); }
@@ -534,7 +536,7 @@
       host.innerHTML = `<div class="ui-page"><div class="ui-error">Editor failed to load — ${esc((e && e.message) || e)}</div></div>`;
       return;
     }
-    const { html, useState, useRef, PageHeader, Card, Button, Badge, Empty, ErrorBox, Icon, ShareBar, SwitchField } = kit;
+    const { html, useState, useEffect, useRef, PageHeader, Card, Button, Badge, Empty, ErrorBox, Icon, ShareBar, SwitchField } = kit;
     const isNew = !(existing && existing.id && !String(existing.id).startsWith('config:'));
     const initial = {
       id: isNew ? '' : existing.id,
@@ -577,6 +579,11 @@
       const [openUid, setOpenUid] = useState(null);
       const [test, setTest] = useState(null);
       const [testing, setTesting] = useState(false);
+      const [probe, setProbe] = useState(null);
+      const [picked, setPicked] = useState([]);
+      const [bulk, setBulk] = useState('');
+      const [bulkErr, setBulkErr] = useState('');
+      const dirty = JSON.stringify(st) !== JSON.stringify(initial);
       const dragUid = useRef(null);
       const patch = (p) => { setSaveWarn(null); setSt((s) => ({ ...s, ...p })); };
       const patchTarget = (uid, p) => { setSaveWarn(null); setSt((s) => ({ ...s, targets: s.targets.map((t) => (t.uid === uid ? { ...t, ...p } : t)) })); };
@@ -602,6 +609,12 @@
           seen.add(key);
         }
         if (st.targets.length > 64) return 'A combo accepts at most 64 steps.';
+        if (C.combos.some((c) => c.name.toLowerCase() === name.toLowerCase() && String(c.id) !== String(st.id)))
+          return `A combo named “${name}” already exists — pick another name.`;
+        if (st.defModel && !st.targets.some((t) => t.target === st.defModel))
+          return 'Default model is not one of the steps — add it as a step or choose “First reachable target”.';
+        if (st.targets[0] && st.targets[0].quota)
+          return 'First step is quota-only, so it can never trigger — move it after a normal step.';
         for (let i = 0; i < st.targets.length; i++) {
           const t = st.targets[i];
           if (!t.target.trim() || t.target.trim().length > 200) return `Step ${i + 1} target is empty or longer than 200 characters.`;
@@ -685,6 +698,20 @@
         setTesting(false);
       };
 
+      const runProbe = async () => {
+        if (!window.confirm('Probe targets sends a 1-token request to each candidate account. Continue?')) return;
+        setTesting(true); setProbe(null);
+        try {
+          const r = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: st.name.trim(), execute: true }) });
+          setProbe({ candidates: (r && r.candidates) || [] });
+        } catch (e) { setProbe({ error: (e && e.message) || 'Probe failed' }); }
+        setTesting(false);
+      };
+      useEffect(() => {
+        const onKey = (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save(); } };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+      });
       const move = (uid, dir) => { setSaveWarn(null); setSt((s) => {
         const i = s.targets.findIndex((t) => t.uid === uid);
         const j = i + dir;
@@ -717,6 +744,36 @@
         setAddQ(''); setOpenUid(uid);
       };
 
+      const addMany = (ids) => {
+        const fresh = ids.filter((id) => id && !st.targets.some((t) => t.target === id));
+        if (!fresh.length) { setErr('Nothing new to add — those targets are already steps.'); return 0; }
+        if (st.targets.length + fresh.length > 64) { setErr('A combo accepts at most 64 steps.'); return 0; }
+        setErr('');
+        patch({ targets: [...st.targets, ...fresh.map((id) => ({ uid: ++editorSeq, target: id, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }))] });
+        return fresh.length;
+      };
+      const addBulk = () => {
+        const lines = bulk.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+        const ids = []; const errs = [];
+        lines.forEach((line, i) => {
+          const m = line.match(/^([A-Za-z0-9_\-.]+\/[A-Za-z0-9_\-./:]+)(?:\s*=\s*(\d+(?:\.\d+)?))?$/);
+          if (!m) errs.push(`Line ${i + 1}: “${line}” is not provider/model`);
+          else ids.push(m[1]);
+        });
+        setBulkErr(errs.join(' · '));
+        if (ids.length && addMany(ids)) setBulk('');
+      };
+      const warnings = [
+        ...(['p2c', 'random', 'least-used'].includes(st.strategy) && enabledCount < 3
+          ? [`${stratLabel(st.strategy)} needs at least 3 enabled targets to mean anything (you have ${enabledCount}).`] : []),
+        ...(st.strategy === 'weighted' && weightTotal === 0
+          ? ['All weights are 0 — every step gets the tiny floor share, effectively equal. Set weights or pick Round robin.'] : []),
+        ...(st.strategy === 'round-robin' && st.targets.some((t) => t.quota)
+          ? ['Round robin with quota-only steps: the cursor still lands on them; they only serve after quota exhaustion.'] : []),
+        ...(st.defModel && !st.targets.some((t) => t.target === st.defModel)
+          ? ['Default model is outside the chain.'] : []),
+        ...(dirty && !isNew ? ['Unsaved changes — Test cascade and Probe use the saved combo, not these edits.'] : []),
+      ];
       const capChips = (id) => {
         const parts = capParts(modelMetaOf(id));
         if (!parts.length) return null;
@@ -741,8 +798,10 @@
           title=${isNew ? 'New combo' : `Edit ${initial.name}`}
           sub="Ordered targets under one model id. Only settings the gateway honours are editable here."
           actions=${html`
-            <${Button} variant="ghost" onClick=${() => setPage('combos')}>Cancel<//>
-            <${Button} variant="ghost" icon="bolt" disabled=${testing || !st.name.trim()} onClick=${runTest}>${testing ? 'Testing…' : 'Test cascade'}<//>
+            <${Button} variant="ghost" onClick=${() => { if (!dirty || window.confirm('Discard unsaved changes?')) setPage('combos'); }}>Cancel<//>
+            ${dirty ? html`<${Badge} tone="warn">unsaved changes<//>` : null}
+            <${Button} variant="ghost" icon="bolt" disabled=${testing || !st.name.trim()} onClick=${runTest}>${testing ? 'Testing…' : 'Test saved cascade'}<//>
+            <${Button} variant="ghost" icon="send" disabled=${testing || !st.name.trim()} onClick=${runProbe}>Probe targets (1 token each)<//>
             `} />
         ${err ? html`<div class="ui-error" role="alert">${err}</div>` : null}
         ${saveWarn ? html`
@@ -761,6 +820,7 @@
           <${Button} variant="ghost" sm onClick=${() => patch({ strategy: 'priority' })}>Switch to Priority<//>
         </div>` : null}
 
+        ${warnings.length ? html`<div class="ui-error" role="status"><ul>${warnings.map((w) => html`<li>${w}</li>`)}</ul></div>` : null}
         <${Card} title="Basics">
           <div class="cb-form-grid">
             <div class="ui-field">
@@ -819,6 +879,11 @@
                 patch({ targets: st.targets.map((t) => ({ ...t,
                   weight: Math.round(((Number(t.weight) || 1) / total) * 1000) / 10 })) }); }}>
               Normalize weights to 100<//>
+            <${Button} variant="ghost" onClick=${() => patch({ strategy: 'weighted',
+              targets: st.targets.map((t) => ({ ...t, weight: st.targets.length ? Math.round(1000 / st.targets.length) / 10 : 0 })) })}>Equal split — weighted<//>
+            <${Button} variant="ghost" onClick=${() => patch({ strategy: 'round-robin', tags: [...new Set([...st.tags, 'many-accounts'])] })}>Many accounts, one model<//>
+            <${Button} variant="ghost" onClick=${() => patch({ strategy: 'priority',
+              targets: st.targets.map((t, i) => ({ ...t, quota: i === st.targets.length - 1 && st.targets.length > 1 })) })}>Free-tier stack — paid quota-only last<//>
           </div>
         <//>
 
@@ -847,6 +912,13 @@
                   <button type="button" class="ui-iconbtn" aria-label=${`Move step ${i + 1} down`} disabled=${i === st.targets.length - 1} onClick=${() => move(t.uid, 1)}><${Icon} name="arrow_downward" /></button>
                   <button type="button" class="ui-iconbtn" aria-label=${`${openUid === t.uid ? 'Collapse' : 'Expand'} step ${i + 1} settings`} aria-expanded=${openUid === t.uid}
                     onClick=${() => setOpenUid(openUid === t.uid ? null : t.uid)}><${Icon} name=${openUid === t.uid ? 'expand_less' : 'expand_more'} /></button>
+                  <button type="button" class="ui-iconbtn" aria-label=${`Duplicate step ${i + 1}`}
+                    onClick=${() => { const uid = ++editorSeq;
+                      const copy = { ...t, uid, label: ((t.label || t.target) + ' copy').slice(0, 120),
+                        schedule: t.schedule ? JSON.parse(JSON.stringify(t.schedule)) : null };
+                      patch({ targets: [...st.targets.slice(0, i + 1), copy, ...st.targets.slice(i + 1)] });
+                      setOpenUid(uid); setErr('Duplicated step — change its target before saving (duplicate targets are blocked).'); }}>
+                    <${Icon} name="content_copy" /></button>
                   <button type="button" class="ui-iconbtn" aria-label=${`Remove step ${i + 1}`} onClick=${() => patch({ targets: st.targets.filter((x) => x.uid !== t.uid) })}><${Icon} name="close" /></button>
                 </span>
               </div>
@@ -925,6 +997,29 @@
               <span><code>${addQ.trim()}</code></span>${capChips(addQ)}
             </div>` : null}
           </div>
+          <div class="cb-picker">
+            <div class="ui-small ui-muted">Pick several${addQ.trim() ? ` matching “${addQ.trim()}”` : ''}:</div>
+            <div class="cb-picklist" role="group" aria-label="Pick targets to add">
+              ${C.models.filter((id) => !addQ.trim() || id.toLowerCase().includes(addQ.trim().toLowerCase())).slice(0, 12).map((id) => {
+                const inCombo = st.targets.some((t) => t.target === id);
+                return html`<label class="ui-check" key=${id}><input type="checkbox" disabled=${inCombo}
+                  checked=${picked.includes(id)}
+                  onChange=${(e) => setPicked(e.currentTarget.checked ? [...picked, id] : picked.filter((x) => x !== id))} />
+                  <code>${id}</code>${inCombo ? ' (already a step)' : ''}</label>`;
+              })}
+            </div>
+            <${Button} variant="ghost" icon="add" disabled=${!picked.length}
+              onClick=${() => { if (addMany(picked)) setPicked([]); }}>Add ${picked.length || ''} selected<//>
+          </div>
+          <details class="cb-bulk">
+            <summary>Bulk paste targets</summary>
+            <label class="sr-only" for="cb-bulk">Bulk paste provider/model lines</label>
+            <textarea class="ui-input" id="cb-bulk" rows="4" value=${bulk} spellcheck="false"
+              placeholder=${'provider/model\nprovider/other-model = 20'}
+              onInput=${(e) => setBulk(e.currentTarget.value)}></textarea>
+            ${bulkErr ? html`<div class="ui-error" role="alert">${bulkErr}</div>` : null}
+            <${Button} variant="ghost" icon="add" disabled=${!bulk.trim()} onClick=${addBulk}>Add pasted targets<//>
+          </details>
         <//>
 
         <${Card} title="Review">
@@ -938,10 +1033,17 @@
                 <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code></span>
                 <span class="cs-chips"><${Badge} tone=${c.available === false || c.modelBanned ? 'err' : 'ok'}>${c.available === false || c.modelBanned ? 'unavailable' : 'reachable'}<//></span></li>`)}</ol>`)
             : html`<div class="ui-small ui-muted">Test cascade resolves the saved combo against live circuit state.</div>`}
+          ${probe ? (probe.error
+            ? html`<${ErrorBox} message=${`Probe failed — ${probe.error}`} />`
+            : html`<div class="ui-small ui-muted">Probe results (1-token request per candidate):</div>
+              <ol class="cs-chain">${probe.candidates.map((c, i) => html`<li class="cs-node"><span class="cs-ord">${i + 1}</span>
+                <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code>
+                ${c.latency_ms != null ? ` · ${c.latency_ms} ms` : ''}${c.detail ? ` · ${c.detail}` : ''}</span>
+                <span class="cs-chips"><${Badge} tone=${c.ok === false || c.available === false ? 'err' : 'ok'}>${c.ok === false || c.available === false ? 'failed' : 'ok'}<//></span></li>`)}</ol>`) : null}
           <div class="ui-small ui-muted">More strategies (strict-random, context-optimized, reset-aware/headroom quota-aware, latency-aware p2c, real-price cost) and runtime controls (retries, failover-on-429, concurrency, stickiness, per-step timeouts) need gateway support and are not shown as fake controls — flagged for eris in this PR, prioritised.</div>
         <//>
         <div class="cb-editor-foot">
-          <${Button} variant="ghost" onClick=${() => setPage('combos')}>Cancel<//>
+          <${Button} variant="ghost" onClick=${() => { if (!dirty || window.confirm('Discard unsaved changes?')) setPage('combos'); }}>Cancel<//>
           <${Button} variant="primary" disabled=${saving} onClick=${save}>${saving ? 'Saving…' : st.id ? 'Save combo' : 'Create combo'}<//>
         </div>
       </div>`;

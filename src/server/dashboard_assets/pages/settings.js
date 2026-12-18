@@ -1992,6 +1992,7 @@
       <//>`;
     }
 
+
     const App = { appearance: Appearance, embeddedservices: Embedded,
       freetiers: FreeTiers, quotashare: QuotaShare, routingtrace: RoutingTrace }[kind];
     render(html`<${App} />`, host);
