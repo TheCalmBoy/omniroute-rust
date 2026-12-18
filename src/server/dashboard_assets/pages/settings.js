@@ -560,6 +560,108 @@
         ${children}
       </div>`;
 
+    const whenMs = (ms) => (N(ms) ? new Date(N(ms)).toLocaleString() : '—');
+    /* #138 /v1/stats detail: per-route latency over a labelled ring sample,
+       live circuits, and ring occupancy. Absent on older gateways — say so
+       instead of rendering zeroes. */
+    function StatsDetail({ stats }) {
+      const st = obj(stats);
+      const routes = arr(st.routes).map(obj);
+      const lat = obj(st.latency);
+      const circ = obj(st.circuits);
+      const cooling = arr(circ.cooling).map(obj);
+      const modelCooling = arr(circ.model_cooling).map(obj);
+      const reqLog = obj(st.request_log);
+      const auditRing = obj(st.audit);
+      if (!routes.length && !st.circuits && !st.request_log) {
+        return html`<p class="sys-note">Per-route latency, circuits and ring occupancy
+          need the newer /v1/stats — this gateway does not return them yet.</p>`;
+      }
+      const occ = (o) => o.entries == null ? '—'
+        : fmtExact(o.entries) + ' / ' + fmtExact(o.capacity) +
+          (o.occupancy_pct != null ? ' (' + N(o.occupancy_pct).toFixed(1) + '%)' : '');
+      return html`
+        <div class="sys-grid">
+          <div style="grid-column:1/-1;min-width:0">
+          <${Card} title="Latency by route"
+            sub=${'Newest ' + fmtExact(st.routes_sampled) + ' ring entries' +
+              (st.routes_sample_limit ? ' (sample cap ' + fmtExact(st.routes_sample_limit) + ')' : '') +
+              ' · overall avg ' + fmtMs(lat.avg_ms) + ' · p50 ' + fmtMs(lat.p50_ms) +
+              ' · p95 ' + fmtMs(lat.p95_ms) + ' · p99 ' + fmtMs(lat.p99_ms) +
+              ' · max ' + fmtMs(lat.max_ms) + ' over ' + fmtExact(lat.sampled) + ' sampled'}>
+            <${DataTable} caption="Latency by route" wrapLabel="Latency by route, scrollable"
+              cols=${[{ key: 'route', label: 'Route' },
+                { key: 'requests', label: 'Requests', align: 'right' },
+                { key: 'errors', label: 'Errors', align: 'right' },
+                { key: 'p50', label: 'p50', align: 'right' },
+                { key: 'p95', label: 'p95', align: 'right' },
+                { key: 'p99', label: 'p99', align: 'right' },
+                { key: 'max', label: 'Max', align: 'right' },
+                { key: 'last', label: 'Last', align: 'right' }]}
+              rows=${routes} rowKey=${(r) => r.route}
+              empty=${html`<${Empty} text="No requests in the ring sample yet." />`}
+              render=${(r, c) => c.key === 'route' ? html`<code>${r.route || '(unknown)'}</code>`
+                : c.key === 'requests' ? fmtExact(r.requests)
+                : c.key === 'errors' ? fmtExact(r.errors) + (r.error_rate != null ? ' (' + N(r.error_rate).toFixed(1) + '%)' : '')
+                : c.key === 'p50' ? fmtMs(r.p50_latency_ms)
+                : c.key === 'p95' ? fmtMs(r.p95_latency_ms)
+                : c.key === 'p99' ? fmtMs(r.p99_latency_ms)
+                : c.key === 'max' ? fmtMs(r.max_latency_ms)
+                : whenMs(r.last_ts_ms)} />
+          <//>
+          </div>
+          <${Card} title="Circuits" sub="Live connection cooldowns, breakers and model bans">
+            <${Facts} rows=${[
+              ['Tracked connections', fmtExact(circ.tracked_connections)],
+              ['In flight', fmtExact(circ.in_flight)],
+              ['Cooling connections', fmtExact(circ.cooling_connections)],
+              ['Open breakers', fmtExact(circ.open_breakers)],
+              ['Model cooldowns', fmtExact(circ.model_cooldowns)],
+              ['Account-model cooldowns', fmtExact(circ.account_model_cooldowns)],
+              ['Model bans', fmtExact(circ.model_bans)],
+            ]} />
+            ${cooling.length ? html`
+              <${DataTable} caption="Cooling connections" wrapLabel="Cooling connections, scrollable"
+                cols=${[{ key: 'provider', label: 'Provider' },
+                  { key: 'conn', label: 'Connection' },
+                  { key: 'cool', label: 'Cooldown left', align: 'right' },
+                  { key: 'breaker', label: 'Breaker left', align: 'right' },
+                  { key: 'backoff', label: 'Backoff', align: 'right' },
+                  { key: 'flight', label: 'In flight', align: 'right' }]}
+                rows=${cooling.slice(0, 10)} rowKey=${(r, i) => (r.connection_id || '') + i}
+                render=${(r, c) => c.key === 'provider' ? (r.provider || '—')
+                  : c.key === 'conn' ? html`<code>${r.connection_id || '—'}</code>`
+                  : c.key === 'cool' ? fmtMs(r.cooldown_remaining_ms)
+                  : c.key === 'breaker' ? fmtMs(r.breaker_remaining_ms)
+                  : c.key === 'backoff' ? fmtExact(r.backoff_level)
+                  : fmtExact(r.in_flight)} />
+              ${cooling.length > 10 ? html`<p class="sys-note">+ ${fmtExact(cooling.length - 10)} more cooling connections</p>` : null}` : null}
+            ${modelCooling.length ? html`
+              <${DataTable} caption="Model cooldowns and bans" wrapLabel="Model cooldowns and bans, scrollable"
+                cols=${[{ key: 'provider', label: 'Provider' },
+                  { key: 'model', label: 'Model' },
+                  { key: 'kind', label: 'Kind' },
+                  { key: 'cool', label: 'Left', align: 'right' }]}
+                rows=${modelCooling.slice(0, 10)} rowKey=${(r, i) => (r.provider || '') + (r.model || '') + i}
+                render=${(r, c) => c.key === 'provider' ? (r.provider || '—')
+                  : c.key === 'model' ? (r.model || '—')
+                  : c.key === 'kind' ? html`<${Badge} status=${r.kind === 'model-ban' ? 'error' : 'cooldown'} dot>${r.kind || '—'}<//>`
+                  : fmtMs(r.cooldown_remaining_ms)} />
+              ${modelCooling.length > 10 ? html`<p class="sys-note">+ ${fmtExact(modelCooling.length - 10)} more model cooldowns/bans</p>` : null}` : null}
+          <//>
+          <${Card} title="Ring occupancy" sub="What the in-memory rings still retain; older history is in durable files">
+            <${Facts} rows=${[
+              ['Request log', occ(reqLog)],
+              ['Request log oldest', whenMs(reqLog.oldest_ts_ms)],
+              ['Request log newest', whenMs(reqLog.newest_ts_ms)],
+              ['Audit ring', occ(auditRing)],
+              ['Audit oldest', whenMs(auditRing.oldest_ts_ms)],
+              ['Audit newest', whenMs(auditRing.newest_ts_ms)],
+            ]} />
+          <//>
+        </div>`;
+    }
+
     function Health() {
       const [auto, setAuto] = useState(false);
       const load = useLoad(async () => {
@@ -631,7 +733,8 @@
                 ['Routable models', fmtExact(d.stats.models)],
               ]} />
             <//>
-          </div>`}
+          </div>
+          <${StatsDetail} stats=${d.stats} />`}
       <//>`;
     }
 
@@ -690,8 +793,34 @@
               ]} />
             <//>
           </div>
-          <p class="sys-note">Backend gap flagged for eris: no CPU, heap breakdown, connection
-            pool or per-route latency in /v1/stats, so this page cannot show them honestly.</p>`}
+          ${d.stats.routes || d.stats.circuits ? html`
+            <div class="sys-grid">
+              <${Card} title="Latency & circuits" sub="From /v1/stats; full route table on System health">
+                <${Facts} rows=${[
+                  ['Latency p50 / p95 / p99',
+                    fmtMs(obj(d.stats.latency).p50_ms) + ' / ' + fmtMs(obj(d.stats.latency).p95_ms) +
+                    ' / ' + fmtMs(obj(d.stats.latency).p99_ms) +
+                    ' (' + fmtExact(obj(d.stats.latency).sampled) + ' sampled)'],
+                  ['Routes in sample', fmtExact(arr(d.stats.routes).length) +
+                    ' over ' + fmtExact(d.stats.routes_sampled) + ' entries'],
+                  ['In flight', fmtExact(obj(d.stats.circuits).in_flight)],
+                  ['Cooling / open breakers',
+                    fmtExact(obj(d.stats.circuits).cooling_connections) + ' / ' +
+                    fmtExact(obj(d.stats.circuits).open_breakers)],
+                  ['Model cooldowns / bans',
+                    fmtExact(obj(d.stats.circuits).model_cooldowns) + ' / ' +
+                    fmtExact(obj(d.stats.circuits).model_bans)],
+                  ['Request ring', fmtExact(obj(d.stats.request_log).entries) + ' / ' +
+                    fmtExact(obj(d.stats.request_log).capacity)],
+                  ['Audit ring', fmtExact(obj(d.stats.audit).entries) + ' / ' +
+                    fmtExact(obj(d.stats.audit).capacity)],
+                ]} />
+              <//>
+            </div>
+            <p class="sys-note">Still not in /v1/stats: CPU and heap breakdown, so those
+              cannot be shown honestly.</p>`
+          : html`<p class="sys-note">Per-route latency and circuits need the newer
+              /v1/stats — this gateway does not return them yet.</p>`}`}
       <//>`;
     }
 
@@ -1167,7 +1296,7 @@
     catch (e) { host.innerHTML = '<div class="ui-error" role="alert">Could not load the page module. Reload to retry.</div>'; return; }
     const { html, useState, useEffect, PageHeader, Card, Toolbar, Spacer, Search,
       Segmented, Button, Badge, Kpi, DataTable, Empty, ErrorBox, Skeleton,
-      Field, SwitchField, fmtCompact, fmtExact } = kit;
+      Field, SwitchField, Pager, fmtCompact, fmtExact } = kit;
 
     function useLoad(loader, deps) {
       const [st, setSt] = useState({ loading: true, error: null, data: null });
@@ -1191,16 +1320,43 @@
     }
 
     function Audit() {
-      const [q, setQ] = useState(''); const [result, setResult] = useState('all');
+      /* Server-side search/result/action filters + pagination (#138):
+         one 50-row page per fetch, total over the whole matched set.
+         Older gateways return only {audit[]} — labelled sample fallback. */
+      const PAGE = 50;
+      const [qInput, setQInput] = useState(''); const [q, setQ] = useState('');
+      const [result, setResult] = useState('all');
       const [action, setAction] = useState('');
-      const load = useLoad(async () => obj(await api('/v1/audit?limit=200')));
-      const all = arr(load.data && load.data.audit).map(obj);
-      const actions = [...new Set(all.map((a) => a.action).filter(Boolean))].sort();
-      const rows = all.filter((a) => (!action || a.action === action)
-        && (result === 'all' || (result === 'ok') === !!a.ok)
-        && (!q.trim() || (String(a.action || '') + ' ' + String(a.detail || ''))
-          .toLowerCase().includes(q.trim().toLowerCase())));
-      const denied = all.filter((a) => !a.ok).length;
+      const [page, setPage] = useState(0);
+      const [seenActions, setSeenActions] = useState([]);
+      useEffect(() => {
+        const t = setTimeout(() => { setPage(0); setQ(qInput.trim()); }, 350);
+        return () => clearTimeout(t);
+      }, [qInput]);
+      const load = useLoad(async () => {
+        const p = new URLSearchParams({ limit: String(PAGE), offset: String(page * PAGE) });
+        if (q) p.set('q', q);
+        if (action) p.set('action', action);
+        if (result !== 'all') p.set('ok', result === 'ok' ? 'true' : 'false');
+        return obj(await api('/v1/audit?' + p.toString()));
+      }, [q, result, action, page]);
+      const data = load.data || {};
+      const rows = arr(data.audit).map(obj);
+      const server = typeof data.total === 'number';
+      const total = server ? data.total : rows.length;
+      const pages = Math.max(1, Math.ceil(total / PAGE));
+      useEffect(() => {
+        const found = rows.map((a) => a.action).filter(Boolean);
+        if (found.some((a) => !seenActions.includes(a))) {
+          setSeenActions((prev) => [...new Set([...prev, ...found])].sort());
+        }
+      }, [load.data]);
+      const actions = [...new Set([...seenActions, ...(action ? [action] : [])])].sort();
+      const deniedPage = rows.filter((a) => !a.ok).length;
+      const paged = { page: Math.min(page, pages - 1), pages,
+        setPage: (n) => setPage(Math.max(0, Math.min(pages - 1, n))),
+        from: total ? page * PAGE + 1 : 0,
+        to: Math.min(total, page * PAGE + rows.length), total };
       const download = () => {
         const csv = 'time,action,detail,ok\n' + rows.map((a) =>
           [new Date(N(a.ts_ms)).toISOString(), a.action, a.detail, a.ok]
@@ -1212,32 +1368,42 @@
       return html`<${Shell} title="Audit log"
         sub="Management actions (login, keys, providers, password, service)"
         actions=${html`<${Button} variant="primary" icon="download" onClick=${download}
-          disabled=${!rows.length}>Export CSV<//>`}>
+          disabled=${!rows.length}>Export page CSV<//>`}>
         <${Toolbar} label="Audit controls" standalone wrap>
           <div class="lb-search"><${Search} id="lb-au-q" label="Search audit log"
-            placeholder="Search action or detail…" value=${q} onInput=${setQ} /></div>
-          <${Segmented} label="Result" value=${result} onChange=${setResult}
+            placeholder="Search action or detail…" value=${qInput} onInput=${setQInput} /></div>
+          <${Segmented} label="Result" value=${result}
+            onChange=${(v) => { setPage(0); setResult(v); }}
             options=${[{ value: 'all', label: 'All' }, { value: 'ok', label: 'OK' },
-              { value: 'denied', label: 'Denied', count: denied || null }]} />
+              { value: 'denied', label: 'Denied' }]} />
           <${Field} id="lb-au-action" label="Action">
             <select class="ui-select" id="lb-au-action" value=${action}
-              onChange=${(e) => setAction(e.currentTarget.value)}>
+              onChange=${(e) => { setPage(0); setAction(e.currentTarget.value); }}>
               <option value="">All actions</option>
               ${actions.map((a) => html`<option key=${a} value=${a}>${a}</option>`)}
             </select><//>
           <${Spacer} />
           <${Button} variant="ghost" icon="refresh" onClick=${load.reload}>Refresh<//>
-          <span class="ui-small ui-muted" role="status">${rows.length} of ${all.length} entries</span>
+          <span class="ui-small ui-muted" role="status">${load.loading && !load.data ? 'Loading…'
+            : fmtExact(total) + ' matching entries' + (server ? '' : ' (sample)')}</span>
         <//>
         ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
         : load.loading && !load.data ? html`<${Skeleton} rows=${6} label="Loading audit log" />`
         : html`
           <div class="lb-kpis">
-            <${Kpi} icon="policy" label="Entries" value=${fmtExact(all.length)} sub="latest 200 from the audit ring" />
-            <${Kpi} icon="check_circle" label="Succeeded" value=${fmtExact(all.length - denied)} sub="management actions ok" />
-            <${Kpi} icon="block" label="Denied" value=${fmtExact(denied)}
-              tone=${denied ? 'warn' : null} sub="failed or rejected actions" />
-            <${Kpi} icon="category" label="Action types" value=${fmtExact(actions.length)} sub="distinct actions in window" />
+            <${Kpi} icon="policy" label="Matching entries" value=${fmtExact(total)}
+              sub=${server ? 'whole audit ring, filters applied on the gateway'
+                : 'older gateway — sample page only'} />
+            <${Kpi} icon="database" label="Audit ring"
+              value=${data.ring_entries != null
+                ? fmtExact(data.ring_entries) + ' / ' + fmtExact(data.ring_capacity) : '—'}
+              sub=${data.ring_capacity
+                ? Math.round((N(data.ring_entries) / N(data.ring_capacity)) * 100) + '% full · older history in durable files'
+                : 'occupancy not returned by this gateway'} />
+            <${Kpi} icon="check_circle" label="Succeeded (this page)"
+              value=${fmtExact(rows.length - deniedPage)} sub="management actions ok" />
+            <${Kpi} icon="block" label="Denied (this page)" value=${fmtExact(deniedPage)}
+              tone=${deniedPage ? 'warn' : null} sub="failed or rejected actions" />
           </div>
           <${Card} title="Management actions" sub="Newest first, as returned by /v1/audit">
             <${DataTable} caption="Audit log" wrapLabel="Audit log, scrollable"
@@ -1245,14 +1411,17 @@
                 { key: 'detail', label: 'Detail' }, { key: 'ok', label: 'Result' }]}
               rows=${rows} rowKey=${(r, i) => (r.ts_ms || '') + '-' + (r.action || '') + '-' + i}
               empty=${html`<${Empty} icon="policy" title="Nothing matches"
-                text=${all.length ? 'No entries match these filters.' : 'No management actions recorded yet.'} />`}
+                text=${total || q || action || result !== 'all'
+                  ? 'No entries match these filters.' : 'No management actions recorded yet.'} />`}
               render=${(r, c) => c.key === 'ts' ? when(r.ts_ms)
                 : c.key === 'action' ? html`<b>${r.action || '—'}</b>`
                 : c.key === 'detail' ? html`<span class="lb-detail">${r.detail || '—'}</span>`
                 : html`<${Badge} status=${r.ok ? 'ok' : 'error'} dot>${r.ok ? 'ok' : 'denied'}<//>`} />
+            <${Pager} paged=${paged} label="Audit log pages" />
           <//>
-          <p class="lb-note">Backend gap flagged for eris: audit ring occupancy/capacity and
-            actor/IP are not returned, so coverage and who acted cannot be shown.</p>`}
+          <p class="lb-note">${server
+            ? 'Action list grows from pages you have viewed — the gateway returns no action facet. Actor/IP are not recorded in audit entries.'
+            : 'Older gateway: filters and paging need the newer /v1/audit; showing one sample page.'}</p>`}
       <//>`;
     }
 
@@ -1870,6 +2039,271 @@
       <//>`;
     }
 
+    // Catalog sync (phase 3): opt-in mnfst overlay refresh with a diff the
+    // operator reviews before anything applies. Contract:
+    // docs/free-provider-catalog.md "Sync API". GET status carries a pending
+    // *summary* (counts only), so reviewing a waiting update re-runs preview
+    // to load the full diff — what is on screen is what Apply will use.
+    const FT_SECTIONS = [
+      ['providersAdded', 'Providers added', 'New providers the source lists that your catalog does not have yet.'],
+      ['providersChanged', 'Providers changed', 'Existing providers whose details (links, limits, gates…) changed.'],
+      ['modelsAdded', 'Models added', 'New free models, under existing or newly added providers.'],
+      ['modelsChanged', 'Models changed', 'Existing models whose details changed.'],
+      ['modelsRetired', 'Models retired', 'Models the source says are discontinued. They stay visible, marked retired — never silently deleted.'],
+      ['removedFromSource', 'Removed from source', 'Models mnfst no longer lists. Baseline-claimed ones stay in your catalog; only overlay-only ones retire.'],
+      ['maskedByLocal', 'Hidden by your local override', 'Entries sync found but your local override/tombstone hides. Sync cannot bring these back — they are not counted as adds.'],
+    ];
+    const FT_CAT = { permanent: 'permanent free', keyless: 'keyless', trial: 'trial', credits: 'credits', unknown: 'unknown terms' };
+    const ftDate = (v) => {
+      if (!v) return 'never';
+      const d = new Date(v);
+      return Number.isNaN(d.getTime()) ? String(v)
+        : d.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
+    };
+    const ftVal = (v) => {
+      if (v === null || v === undefined || v === '') return '—';
+      if (Array.isArray(v)) return v.length ? v.map(ftVal).join(', ') : '—';
+      if (typeof v === 'object') { const s = JSON.stringify(v); return s.length > 90 ? s.slice(0, 90) + '…' : s; }
+      return String(v);
+    };
+    const ftCatBadge = (c) => c ? html`<${Badge} key=${c}
+      tone=${c === 'permanent' ? 'ok' : c === 'keyless' ? 'accent' : (c === 'trial' || c === 'credits') ? 'warn' : ''}
+      title=${c === 'trial' ? 'Time-boxed offer — not a recurring free tier'
+        : c === 'credits' ? 'Credit grant — not counted as recurring budget' : null}>${FT_CAT[c] || c}<//>` : null;
+    const ftCall = (path, body) => apiDetailed(path, body === undefined ? { method: 'POST' }
+      : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const ftScrub = (e) => (typeof scrubDetail === 'function'
+      ? scrubDetail((e && e.message) || e) : String((e && e.message) || e));
+
+    function CatalogSync() {
+      const load = useLoad(async () => {
+        const [sync, meta] = await Promise.all([
+          apiDetailed('/v1/free-catalog/sync'),
+          apiDetailed('/v1/free-catalog/meta').catch(() => null),
+        ]);
+        return { sync: obj(sync), meta: meta ? obj(obj(meta).meta) : null };
+      });
+      const [diff, setDiff] = useState(null);
+      const [previewId, setPreviewId] = useState(null);
+      const [warnings, setWarnings] = useState([]);
+      const [busy, setBusy] = useState('');
+      const [notice, setNotice] = useState('');
+      const [actionError, setActionError] = useState('');
+      const [confirm, setConfirm] = useState('');
+      const [applied, setApplied] = useState(false);
+      const [filter, setFilter] = useState('');
+      const [expanded, setExpanded] = useState({});
+      const [enabledOverride, setEnabledOverride] = useState(null);
+      const s = obj(load.data && load.data.sync);
+      const meta = load.data && load.data.meta;
+      const src = obj(s.source);
+      const srcUrl = typeof safeHttpUrl === 'function' ? safeHttpUrl(src.url) : '';
+      const enabled = enabledOverride === null ? !!s.enabled : enabledOverride;
+      const pending = s.pending ? obj(s.pending) : null;
+      const counts = obj(diff ? obj(diff).counts : (pending && pending.counts));
+      const total = FT_SECTIONS.reduce((n, [k]) => n + N(counts[k]), 0);
+      const setSync = (sync) => load.setData((d) => ({ ...obj(d), sync: obj(sync) }));
+
+      async function toggle(enabled) {
+        setEnabledOverride(enabled);
+        setBusy('settings'); setActionError(''); setNotice('');
+        try {
+          setSync(await ftCall('/v1/free-catalog/sync/settings', { enabled }));
+          if (!enabled) { setDiff(null); setPreviewId(null); setConfirm(''); }
+          setNotice(enabled
+            ? 'Sync on. Nothing is fetched until you check (or the daily background check runs) — and nothing applies without your review.'
+            : 'Sync off. Any waiting update was discarded; your current catalog is unchanged.');
+        } catch (e) { setActionError('Could not change sync setting: ' + ftScrub(e)); }
+        setEnabledOverride(null);
+        setBusy('');
+      }
+      async function preview() {
+        setBusy('preview'); setActionError(''); setNotice(''); setConfirm(''); setApplied(false);
+        try {
+          const r = obj(await ftCall('/v1/free-catalog/sync/preview'));
+          setDiff(obj(r.diff)); setPreviewId(r.previewId || null);
+          setWarnings(arr(r.warnings).map(String));
+          if (r.sync) setSync(r.sync);
+          const n = FT_SECTIONS.reduce((a, [k]) => a + N(obj(obj(r.diff).counts)[k]), 0);
+          setNotice(n ? `Checked — ${fmtExact(n)} change${n === 1 ? '' : 's'} waiting for your review below. Nothing applied yet.`
+            : 'Checked — the source matches your catalog. Nothing to apply.');
+        } catch (e) {
+          setActionError(/409/.test((e && e.message) || '')
+            ? 'Sync is off, so nothing was fetched. Turn it on first.'
+            : 'Check failed: ' + ftScrub(e) + ' Your current catalog is unchanged.');
+          load.reload();
+        }
+        setBusy('');
+      }
+      async function apply() {
+        setBusy('apply'); setActionError('');
+        try {
+          const r = obj(await ftCall('/v1/free-catalog/sync/apply', { previewId }));
+          if (r.sync) setSync(r.sync);
+          if (r.diff) setDiff(obj(r.diff));
+          setApplied(true); setConfirm('');
+          setNotice('Update applied. The catalog now uses the synced overlay; your local overrides still win.');
+          load.reload();
+        } catch (e) {
+          setConfirm('');
+          if (/409/.test((e && e.message) || '')) {
+            setActionError('This preview is stale — a newer check replaced it. Check for updates again and review the current changes before applying.');
+            setDiff(null); setPreviewId(null); load.reload();
+          } else setActionError('Apply failed: ' + ftScrub(e));
+        }
+        setBusy('');
+      }
+      async function discard() {
+        setBusy('discard'); setActionError('');
+        try {
+          const id = previewId || (pending && pending.previewId);
+          const r = obj(await ftCall('/v1/free-catalog/sync/discard', id ? { previewId: id } : {}));
+          if (r.sync) setSync(r.sync);
+          setDiff(null); setPreviewId(null); setConfirm(''); setWarnings([]);
+          setNotice('Update discarded. Your catalog is unchanged.');
+        } catch (e) {
+          setConfirm('');
+          setActionError(/409/.test((e && e.message) || '')
+            ? 'That preview is no longer the waiting one — it may already have been replaced. Refreshing status.'
+            : 'Discard failed: ' + ftScrub(e));
+          load.reload();
+        }
+        setBusy('');
+      }
+      const countsHtml = html`<div class="ft-counts">${FT_SECTIONS.map(([k, label]) => html`
+        <div class=${'ft-count' + (N(counts[k]) ? ' has' : '')} key=${k}>
+          <b>${fmtExact(counts[k] || 0)}</b><span>${label}</span></div>`)}</div>`;
+      const confirmHtml = (id) => confirm === 'apply' ? html`
+        <div class="ft-confirm" role="alertdialog" aria-label="Confirm apply">
+          <span>Apply this update to your catalog? Local overrides keep winning, and you can turn sync off any time.</span>
+          <button type="button" class="ui-btn primary" id="ft-apply-yes" disabled=${!!busy} onClick=${apply}>${busy === 'apply' ? 'Applying…' : 'Yes, apply'}</button>
+          <button type="button" class="ui-btn ghost" disabled=${!!busy} onClick=${() => setConfirm('')}>Cancel</button></div>`
+        : confirm === 'discard' ? html`
+        <div class="ft-confirm" role="alertdialog" aria-label="Confirm discard">
+          <span>Discard this update? Your catalog stays exactly as it is.</span>
+          <button type="button" class="ui-btn danger" id="ft-discard-yes" disabled=${!!busy} onClick=${discard}>${busy === 'discard' ? 'Discarding…' : 'Yes, discard'}</button>
+          <button type="button" class="ui-btn ghost" disabled=${!!busy} onClick=${() => setConfirm('')}>Cancel</button></div>`
+        : html`<div class="ft-actions">
+          ${diff ? html`<button type="button" class="ui-btn primary" id="ft-apply" disabled=${!!busy} onClick=${() => setConfirm('apply')}>
+              <span class="material-symbols-outlined" aria-hidden="true">check</span>Apply update</button>`
+            : html`<button type="button" class="ui-btn primary" id="ft-review" disabled=${!!busy} onClick=${preview}>Review changes</button>`}
+          <button type="button" class="ui-btn danger" id="ft-discard" disabled=${!!busy} onClick=${() => setConfirm('discard')}>Discard</button>
+          ${id ? html`<span class="ui-muted ft-mono">preview ${String(id).slice(0, 12)}…</span>` : null}</div>`;
+      const rowHtml = (key, e, i) => {
+        e = obj(e);
+        const cats = arr(e.categories).length ? arr(e.categories) : (e.category ? [e.category] : []);
+        const title = key === 'maskedByLocal'
+          ? (e.providerName || e.providerId || '') + (e.modelId ? ' · ' + e.modelId : ' (whole provider)')
+          : e.modelId ? (e.displayName || e.modelId) : (e.providerName || e.providerId || '');
+        const sub = [e.modelId && e.providerName ? e.providerName : '',
+          e.providerId ? e.providerId + (e.modelId ? '/' + e.modelId : '') : '',
+          e.modelCount != null ? fmtExact(e.modelCount) + ' model' + (e.modelCount === 1 ? '' : 's') : '',
+          e.status && key !== 'modelsRetired' ? e.status : '',
+          key === 'removedFromSource' ? (e.retired ? 'retired by this sync' : 'kept — another source still lists it') : '',
+          key === 'maskedByLocal' ? (e.reason || 'local override') : ''].filter(Boolean).join(' · ');
+        return html`<div class="ft-row" key=${key + i}>
+          <div class="ft-row-main"><span class="ft-row-title">${title}</span>${cats.map(ftCatBadge)}</div>
+          ${sub ? html`<div class="ft-row-sub">${sub}</div>` : null}
+          ${arr(e.changes).map((c, j) => html`<div class="ft-change" key=${j}>
+            <span class="ft-field">${obj(c).field || ''}</span>
+            <span class="ft-from">${ftVal(obj(c).from)}</span><span aria-hidden="true">→</span>
+            <span class="ft-to">${ftVal(obj(c).to)}</span></div>`)}
+        </div>`;
+      };
+
+      if (load.loading && !load.data) return html`<${Card} title="Catalog updates">
+        <${Skeleton} rows=${4} label="Loading catalog sync status" /><//>`;
+      if (load.error && !load.data) return html`<${Card} title="Catalog updates">
+        <${ErrorBox} message=${'Catalog sync status unavailable. ' + load.error} onRetry=${load.reload} /><//>`;
+      const byCat = obj(meta && meta.modelsByCategory);
+      return html`<div class="ft-page">
+        ${meta ? html`<div class="ft-stats" aria-label="Catalog summary">
+          <div class="ft-stat"><b>${fmtExact(meta.providerCount || 0)}</b><span>providers in catalog</span></div>
+          ${['permanent', 'keyless', 'trial', 'credits', 'unknown'].filter((c) => byCat[c]).map((c) => html`
+            <div class="ft-stat" key=${c}><b>${fmtExact(byCat[c])}</b><span>${FT_CAT[c]} models</span></div>`)}
+          <div class="ft-stat"><b>${meta.baselineGeneratedAt ? String(meta.baselineGeneratedAt).slice(0, 10) : '—'}</b><span>built-in catalog date</span></div>
+          <div class="ft-stat"><b>${meta.hasLocalOverrides ? 'yes' : 'none'}</b><span>local overrides</span></div>
+        </div>
+        ${arr(meta.warnings).map((w, i) => html`<div class="ui-error ft-warn" role="alert" key=${i}>${String(w)}</div>`)}` : null}
+        <${Card} title="Catalog updates" labelledBy="ft-sync-h"
+          sub="Opt-in sync from a public free-provider list — you review every change before it applies"
+          chip=${html`<span class="lb3-chips">
+            <${Badge} tone=${enabled ? 'ok' : ''}>${enabled ? 'sync on' : 'sync off'}<//>
+            ${pending ? html`<${Badge} tone="warn">update waiting for review<//>` : null}
+            ${s.hasOverlay ? html`<${Badge} tone="accent">synced overlay in use<//>`
+              : html`<${Badge}>built-in catalog only<//>`}</span>`}
+          actions=${html`<label class="ui-switch">
+            <input type="checkbox" id="ft-enabled" checked=${enabled} disabled=${!!busy}
+              onChange=${(e) => toggle(e.currentTarget.checked)} />
+            <span>Check for catalog updates</span></label>`}>
+          <p class="ft-brief">Off by default. When on, the gateway <b>fetches</b> the free-provider list from
+            ${' '}${srcUrl ? html`<a href=${srcUrl} target="_blank" rel="noopener noreferrer">${src.name || 'mnfst/awesome-free-llm-apis'}</a>`
+              : (src.name || 'mnfst')} (${src.license || 'CC0-1.0'}) at most once a day and stages it for your review.
+            It <b>never applies on its own</b> — you see exactly what would change first, and your local
+            overrides always win over anything sync brings in.</p>
+          <p class="ft-brief ui-muted">${s.privacy || 'GET-only; no prompts, credentials, config, or telemetry are sent'}
+            — the source only sees your IP address.
+            ${src.dataUrl ? html` Data file: <span class="ft-mono">${src.dataUrl}</span>` : null}</p>
+          <div class="ft-facts">
+            ${[['Last checked', ftDate(s.lastPreviewAt)], ['Last applied', ftDate(s.lastAppliedAt)],
+               ['Synced data dated', s.overlayGeneratedAt ? ftDate(s.overlayGeneratedAt) : 'no overlay yet'],
+               ['Synced data fetched', s.overlayFetchedAt ? ftDate(s.overlayFetchedAt) : 'never']]
+              .map(([label, value]) => html`<div class="ft-fact" key=${label}><span>${label}</span><b>${value}</b></div>`)}
+          </div>
+          ${s.lastError ? html`<div class="ui-error ft-warn" role="alert">
+            <b>Last sync problem</b> (${ftDate(s.lastErrorAt)}): ${typeof scrubDetail === 'function' ? scrubDetail(s.lastError) : s.lastError}
+            <div class="ui-muted">Your current catalog keeps serving as-is — a failed check changes nothing.</div></div>` : null}
+          <div class="ft-actions">
+            <button type="button" class="ui-btn primary" id="ft-check" disabled=${!enabled || !!busy} onClick=${preview}>
+              <span class="material-symbols-outlined" aria-hidden="true">sync</span>${busy === 'preview' ? 'Checking…' : 'Check for updates'}</button>
+            ${!enabled ? html`<span class="ui-muted">Turn sync on first — while it is off, nothing is fetched, ever.</span>` : null}
+            ${pending && !diff ? html`<button type="button" class="ui-btn" id="ft-review-top" disabled=${!!busy} onClick=${preview}>
+              Review waiting update (${fmtExact(total)} change${total === 1 ? '' : 's'})</button>` : null}
+          </div>
+          <p class="ft-brief ui-muted">A catalog is a phone book, not proof: it lists who <i>claims</i> to be free.
+            Trial and credit offers are badged separately from permanent free tiers, and credits never count as recurring budget.
+            Please don't abuse free tiers — one account per provider, within each provider's terms.</p>
+        <//>
+        ${notice ? html`<div class="ft-notice" role="status">${notice}</div>` : null}
+        ${actionError ? html`<div class="ui-error" role="alert">${actionError}</div>` : null}
+        ${pending && !diff ? html`<${Card} title="Update waiting for review" labelledBy="ft-pending-h"
+            sub=${'fetched ' + ftDate(pending.fetchedAt) + ' · data dated ' + ftDate(pending.generatedAt)}>
+            ${countsHtml}
+            ${arr(pending.warnings).map((w, i) => html`<div class="ui-error ft-warn" role="alert" key=${i}>${String(w)}</div>`)}
+            <p class="ft-brief">Nothing has been applied yet. Review loads the full list of changes (it re-checks the source,
+              so what you review is exactly what Apply would use).</p>
+            ${confirmHtml(pending.previewId)}
+          <//>` : null}
+        ${diff ? html`<${Card} title=${applied ? 'Applied update' : 'Review update'} labelledBy="ft-diff-h"
+            chip=${html`<${Badge} tone=${total ? 'warn' : 'ok'}>${fmtExact(total)} change${total === 1 ? '' : 's'}<//>`}
+            actions=${html`<label class="ui-search"><span class="material-symbols-outlined" aria-hidden="true">search</span>
+              <input id="ft-filter" type="search" placeholder="Filter changes…" value=${filter}
+                aria-label="Filter changes" onInput=${(e) => setFilter(e.currentTarget.value)} /></label>`}>
+            ${applied ? html`<p class="ft-brief"><b>Applied.</b> Your local overrides still win over everything below.</p>`
+              : html`<p class="ft-brief">This is a preview — <b>nothing has changed yet</b>. Apply writes only the synced overlay; your local overrides file is never touched.</p>`}
+            ${countsHtml}
+            ${obj(diff).truncated ? html`<p class="ft-brief ui-muted">Long lists are capped at 500 entries each below — the counts above are exact.</p>` : null}
+            ${warnings.map((w, i) => html`<div class="ui-error ft-warn" role="alert" key=${i}>${w}</div>`)}
+            ${FT_SECTIONS.map(([key, label, blurb]) => {
+              const all = arr(obj(diff)[key]);
+              const q = filter.trim().toLowerCase();
+              const rows = q ? all.filter((e) => JSON.stringify(e).toLowerCase().includes(q)) : all;
+              const shown = expanded[key] ? rows : rows.slice(0, 100);
+              return html`<details class="ft-section" key=${key} open=${N(counts[key]) > 0}>
+                <summary><span>${label}</span>
+                  <${Badge} tone=${N(counts[key]) ? 'accent' : ''}>${fmtExact(counts[key] || 0)}<//>
+                  ${q ? html`<span class="ui-muted">${fmtExact(rows.length)} match filter</span>` : null}</summary>
+                <p class="ft-brief ui-muted">${blurb}</p>
+                ${rows.length ? shown.map((e, i) => rowHtml(key, e, i)) : html`<p class="ui-muted">None.</p>`}
+                ${rows.length > shown.length ? html`<button type="button" class="ui-btn ghost sm"
+                  onClick=${() => setExpanded((x) => ({ ...x, [key]: true }))}>Show all ${fmtExact(rows.length)} listed</button>` : null}
+              </details>`;
+            })}
+            ${applied ? null : confirmHtml(previewId)}
+          <//>` : null}
+      </div>`;
+    }
+
     function FreeTiers() {
       const [q, setQ] = useState(''); const [cat, setCat] = useState('all');
       const [conn, setConn] = useState('all');
@@ -1978,6 +2412,7 @@
           <${Spacer} />
           <span class="ui-small ui-muted" role="status">${shown.length} of ${tiers.length} providers</span>
         <//>
+        <${CatalogSync} />
         ${tiersLoad.error ? html`<${ErrorBox} message=${tiersLoad.error} onRetry=${tiersLoad.reload} />`
         : tiersLoad.loading && !tiersLoad.data ? html`<${Skeleton} rows=${6} label="Loading free tiers" />`
         : html`

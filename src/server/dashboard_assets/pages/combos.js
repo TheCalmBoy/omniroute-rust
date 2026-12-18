@@ -147,12 +147,14 @@
         enabled: !t || t.enabled !== false,
         schedule: cloneSchedule(t && t.schedule),
         connectionId: String((t && (t.connection_id || t.connectionId || t.account_id || t.accountId)) || ''),
+        allowedConnectionIds: Array.isArray(t && (t.allowed_connection_ids || t.allowedConnectionIds))
+          ? (t.allowed_connection_ids || t.allowedConnectionIds).map(String).filter(Boolean) : [],
       })).filter((t) => t.target);
     }
     const flat = [];
     (combo.providers || []).forEach((p) => flat.push(String(p)));
     (combo.models || []).forEach((m) => flat.push(String(m)));
-    return flat.filter(Boolean).map((target) => ({ target, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null, connectionId: '' }));
+    return flat.filter(Boolean).map((target) => ({ target, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null, connectionId: '', allowedConnectionIds: [] }));
   }
 
   // ── nested combos ───────────────────────────────────────────────────
@@ -420,6 +422,7 @@
     const flags = [];
     if (t.enabled === false) flags.push('off');
     if (t.connectionId) flags.push('pinned account');
+    if (t.allowedConnectionIds && t.allowedConnectionIds.length) flags.push(`${t.allowedConnectionIds.length}-account subset`);
     if (nestedNameOf(t.target)) flags.push('nested combo');
     if (t.quota) flags.push('backup only');
     if (t.hidden) flags.push('hidden');
@@ -435,6 +438,7 @@
     const enabled = targets.filter((t) => t.enabled !== false);
     const providers = new Set(targets.map((t) => String(t.target).split('/')[0]).filter(Boolean));
     const pinned = targets.filter((t) => t.connectionId).length;
+    const subset = targets.filter((t) => t.allowedConnectionIds && t.allowedConnectionIds.length).length;
     const nested = targets.filter((t) => nestedNameOf(t.target)).length;
     const ro = c.source === 'config';
     const tags = Array.isArray(c.tags) ? c.tags.filter(Boolean) : [];
@@ -454,6 +458,7 @@
             <span class="ui-chip">${targets.length} step${targets.length === 1 ? '' : 's'}</span>
             <span class="ui-chip">${providers.size} provider${providers.size === 1 ? '' : 's'}</span>
             ${pinned ? `<span class="ui-chip">${pinned} pinned</span>` : ''}
+            ${subset ? `<span class="ui-chip">${subset} subset</span>` : ''}
             ${nested ? `<span class="ui-chip">${nested} nested</span>` : ''}
             ${ro ? '<span class="ui-chip">config</span>' : ''}
             ${tags.slice(0, 3).map((t) => `<span class="ui-chip">${esc(t)}</span>`).join('')}
@@ -466,6 +471,7 @@
         </label>
       </div>
       <div class="cb-strategy-line"><b>${esc(stratLabel(c.strategy))}.</b> ${esc(stratDesc(c.strategy) || 'Strategy reported by the gateway.')}</div>
+      ${c.description ? `<div class="ui-small ui-muted">${esc(c.description)}</div>` : ''}
       ${targets.length ? `<ol class="cb-steps-preview">${preview.map((t, i) => {
         const flags = stepFlags(t);
         return `<li><span class="cb-step-no">${i + 1}</span>
@@ -687,6 +693,10 @@
       // comma (or a trailing space) is not eaten by a re-render.
       tagsText: existing ? (existing.tags || []).join(', ') : '',
       defModel: (existing && existing.default_model) || '',
+      description: (existing && existing.description) || '',
+      maxRetries: Number(existing && (existing.max_retries ?? existing.maxRetries)) || 0,
+      retryDelayMs: Number(existing && (existing.retry_delay_ms ?? existing.retryDelayMs)) || 0,
+      failoverOn429: !existing || (existing.failover_on_429 ?? existing.failoverOn429) !== false,
       targets: editorTargets(existing),
     };
     const zones = (() => {
@@ -755,12 +765,15 @@
         if (cycle) return `Nested combo cycle: ${cycle.join(' → ')}. The gateway silently skips cyclic steps, so remove one link before saving.`;
         const seen = new Set();
         for (const t of st.targets) {
-          const key = [t.target.trim().toLowerCase(), t.connectionId || '', t.quota ? 'quota' : '',
+          const key = [t.target.trim().toLowerCase(), t.connectionId || '', (t.allowedConnectionIds || []).join(','), t.quota ? 'quota' : '',
             t.schedule ? JSON.stringify(t.schedule) : ''].join('|');
           if (seen.has(key)) return `Duplicate step “${t.target.trim()}” — same target, pinned account, quota flag and schedule as an earlier step. Pin a different account, or vary the schedule or quota flag, to split it.`;
           seen.add(key);
         }
         if (st.targets.length > 64) return 'A combo accepts at most 64 steps.';
+        if ((st.description || '').length > 500) return 'Description is longer than 500 characters.';
+        if (!(Number(st.maxRetries) >= 0 && Number(st.maxRetries) <= 5)) return 'Retries must be between 0 and 5.';
+        if (!(Number(st.retryDelayMs) >= 0 && Number(st.retryDelayMs) <= 30000)) return 'Retry delay must be between 0 and 30000 ms.';
         if (C.combos.some((c) => c.name.toLowerCase() === name.toLowerCase() && String(c.id) !== String(st.id)))
           return `A combo named “${name}” already exists — pick another name.`;
         if (st.targets[0] && st.targets[0].quota)
@@ -771,6 +784,8 @@
           if (!(Number(t.weight) >= 0 && Number(t.weight) <= 100)) return `Step ${i + 1} weight must be between 0 and 100.`;
           if ((t.label || '').length > 120) return `Step ${i + 1} label is longer than 120 characters.`;
           if ((t.connectionId || '').length > 200) return `Step ${i + 1} pinned account id is longer than 200 characters.`;
+          if (t.connectionId && t.allowedConnectionIds && t.allowedConnectionIds.length)
+            return `Step ${i + 1} sets both a pinned account and an account subset — keep only one.`;
           if (t.schedule) {
             const s = t.schedule;
             if (!s.timezone.trim() || s.timezone.trim().length > 80) return `Step ${i + 1}: active hours need a time zone (max 80 characters).`;
@@ -788,31 +803,40 @@
         return '';
       };
 
+      // One payload shape for save and for the unsaved dry-run, so Test
+      // cascade resolves exactly what Save would store.
+      const comboPayload = () => ({
+        id: st.id,
+        name: st.name.trim(),
+        strategy: st.strategy,
+        enabled: st.enabled,
+        tags: st.tagsText.split(',').map((s) => s.trim()).filter(Boolean),
+        ...(st.defModel ? { default_model: st.defModel } : {}),
+        ...(st.description && st.description.trim() ? { description: st.description.trim() } : {}),
+        max_retries: Math.trunc(Number(st.maxRetries) || 0),
+        retry_delay_ms: Math.trunc(Number(st.retryDelayMs) || 0),
+        failover_on_429: st.failoverOn429 !== false,
+        providers: st.targets.filter((t) => t.enabled !== false).map((t) => t.target.trim()),
+        models: [],
+        targets: st.targets.map((t) => ({
+          target: t.target.trim(),
+          weight: Number(t.weight) || 0,
+          hidden: !!t.hidden,
+          fallback_only_on_quota_exhaustion: !!t.quota,
+          enabled: t.enabled !== false,
+          ...(t.label && t.label.trim() ? { label: t.label.trim() } : {}),
+          ...(t.connectionId ? { connection_id: t.connectionId } : {}),
+          ...(t.allowedConnectionIds && t.allowedConnectionIds.length
+            ? { allowed_connection_ids: [...t.allowedConnectionIds] } : {}),
+          ...(t.schedule ? { schedule: { timezone: t.schedule.timezone.trim(), ...(t.schedule.mode ? { mode: t.schedule.mode } : {}), windows: t.schedule.windows.map((w) => ({ days: [...w.days], start: w.start, end: w.end })) } } : {}),
+        })),
+      });
       const save = async () => {
         const problem = validate();
         if (problem) { setErr(problem); return; }
         setErr(''); setSaveWarn(null); setSaving(true);
         const name = st.name.trim();
-        const payload = {
-          id: st.id,
-          name,
-          strategy: st.strategy,
-          enabled: st.enabled,
-          tags: st.tagsText.split(',').map((s) => s.trim()).filter(Boolean),
-          ...(st.defModel ? { default_model: st.defModel } : {}),
-          providers: st.targets.map((t) => t.target.trim()),
-          models: [],
-          targets: st.targets.map((t) => ({
-            target: t.target.trim(),
-            weight: Number(t.weight) || 0,
-            hidden: !!t.hidden,
-            fallback_only_on_quota_exhaustion: !!t.quota,
-            enabled: t.enabled !== false,
-            ...(t.label && t.label.trim() ? { label: t.label.trim() } : {}),
-            ...(t.connectionId ? { connection_id: t.connectionId } : {}),
-            ...(t.schedule ? { schedule: { timezone: t.schedule.timezone.trim(), ...(t.schedule.mode ? { mode: t.schedule.mode } : {}), windows: t.schedule.windows.map((w) => ({ days: [...w.days], start: w.start, end: w.end })) } } : {}),
-          })),
-        };
+        const payload = comboPayload();
         try {
           const res = await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
           const outcome = saveOutcome(name, st.id ? 'saved' : 'created', res);
@@ -844,8 +868,8 @@
       const runTest = async () => {
         setTesting(true); setTest(null);
         try {
-          const r = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: st.name.trim() }) });
-          setTest({ candidates: (r && r.candidates) || [] });
+          const r = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ combo: comboPayload() }) });
+          setTest({ candidates: (r && r.candidates) || [], skipReasons: (r && r.skipReasons) || [] });
         } catch (e) { setTest({ error: (e && e.message) || 'Resolve failed' }); }
         setTesting(false);
       };
@@ -854,7 +878,7 @@
         if (!await window.uiConfirmDialog('Probe targets', 'Probe sends a 1-token request to each candidate account. Continue?', 'Probe')) return;
         setTesting(true); setProbe(null);
         try {
-          const r = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: st.name.trim(), execute: true }) });
+          const r = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ combo: comboPayload(), execute: true }) });
           setProbe({ candidates: (r && r.candidates) || [] });
         } catch (e) { setProbe({ error: (e && e.message) || 'Probe failed' }); }
         setTesting(false);
@@ -893,7 +917,7 @@
         if (nestedNameOf(id) && nestedNameOf(id) === st.name.trim()) { setErr('A combo cannot contain itself as a step.'); return; }
         setErr('');
         const uid = ++editorSeq;
-        patch({ targets: [...st.targets, { uid, target: id, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }] });
+        patch({ targets: [...st.targets, { uid, target: id, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null, connectionId: '', allowedConnectionIds: [] }] });
         setAddQ(''); setOpenUid(uid);
       };
 
@@ -903,7 +927,7 @@
         if (!fresh.length) { setErr('Nothing new to add — those targets are already steps.'); return 0; }
         if (st.targets.length + fresh.length > 64) { setErr('A combo accepts at most 64 steps.'); return 0; }
         setErr('');
-        patch({ targets: [...st.targets, ...fresh.map((it) => ({ uid: ++editorSeq, target: it.id, weight: Number(it.weight) || 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }))] });
+        patch({ targets: [...st.targets, ...fresh.map((it) => ({ uid: ++editorSeq, target: it.id, weight: Number(it.weight) || 0, quota: false, hidden: false, label: '', enabled: true, schedule: null, connectionId: '', allowedConnectionIds: [] }))] });
         return fresh.length;
       };
       const addBulk = () => {
@@ -928,7 +952,7 @@
           ? ['All weights are 0 — every step gets the tiny floor share, effectively equal. Set weights or pick Round robin.'] : []),
         ...(st.strategy === 'round-robin' && st.targets.some((t) => t.quota)
           ? ['Round robin with quota-only steps: the cursor still lands on them; they only serve after quota exhaustion.'] : []),
-        ...(dirty && !isNew ? ['Unsaved changes — Test cascade and Probe use the saved combo, not these edits.'] : []),
+        ...(dirty && !isNew ? ['Unsaved changes — Test cascade and Probe dry-run these edits; nothing is saved until you press Save.'] : []),
         ...st.targets.map((t) => nestedOf(t.target)).filter((n) => n && !n.virtual && n.strategy !== 'priority')
           .map((n) => `Nested combo “${n.name}” uses ${stratLabel(n.strategy)}, and applies its own strategy to its members when this combo reaches it.`),
         ...(() => { const c = cyclePath(st.name.trim(), st.targets);
@@ -979,7 +1003,7 @@
           actions=${html`
             <${Button} variant="ghost" onClick=${(e) => { if (!dirty || window.uiArmConfirm(e.currentTarget, 'Confirm discard')) setPage('combos'); }}>Cancel<//>
             ${dirty ? html`<${Badge} tone="warn">unsaved changes<//>` : null}
-            <${Button} variant="ghost" icon="bolt" disabled=${testing || !st.name.trim()} onClick=${runTest}>${testing ? 'Testing…' : 'Test saved cascade'}<//>
+            <${Button} variant="ghost" icon="bolt" disabled=${testing || !st.name.trim()} onClick=${runTest}>${testing ? 'Testing…' : 'Test cascade'}<//>
             <${Button} variant="ghost" icon="send" disabled=${testing || !st.name.trim()} onClick=${runProbe}>Probe targets (1 token each)<//>
             `} />
         ${err ? html`<div class="ui-error" role="alert">${err}</div>` : null}
@@ -1035,6 +1059,29 @@
               <span class="ui-help">Comma separated, for grouping related chains.</span>
             </div>
             <div class="ui-field">
+              <label for="cb-f-description">Description (optional)</label>
+              <input class="ui-input" id="cb-f-description" value=${st.description} maxlength="500" placeholder="What this chain is for" autocomplete="off"
+                onInput=${(e) => patch({ description: e.currentTarget.value })} />
+              <span class="ui-help">Shown on the combo card. Display only — routing never reads it.</span>
+            </div>
+            <div class="ui-field">
+              <label for="cb-f-retries">Retries per step</label>
+              <input class="ui-input" id="cb-f-retries" type="number" min="0" max="5" step="1" value=${st.maxRetries}
+                onInput=${(e) => patch({ maxRetries: Number(e.currentTarget.value) })} />
+              <span class="ui-help">Extra attempts on the same step after a 429, timeout or 5xx, before failing over. 0 = fail over immediately. Client errors (other 4xx) are never retried.</span>
+            </div>
+            <div class="ui-field">
+              <label for="cb-f-retry-delay">Retry delay (ms)</label>
+              <input class="ui-input" id="cb-f-retry-delay" type="number" min="0" max="30000" step="50" value=${st.retryDelayMs}
+                onInput=${(e) => patch({ retryDelayMs: Number(e.currentTarget.value) })} />
+              <span class="ui-help">Pause before each retry of the same step.</span>
+            </div>
+            <div class="ui-field">
+              <${SwitchField} id="cb-f-failover-429" label="Fail over on 429" checked=${st.failoverOn429 !== false}
+                onChange=${(v) => patch({ failoverOn429: v })} />
+              <span class="ui-help">On: a rate-limited step hands over to the next step. Off: after retries, the 429 is returned to the caller instead. Sibling-account rotation inside a step happens either way.</span>
+            </div>
+            <div class="ui-field">
               <span>When a caller names this combo</span>
               <span class="ui-help">Callers send the combo name as the model id. There is no separate default model: the strategy picks a step, that step's model serves the request, and the response and logs report the actual provider/model that answered. If that step fails, the next step in the chain is tried.</span>
             </div>
@@ -1076,6 +1123,7 @@
                 ${t.hidden ? html`<${Badge}>hidden<//>` : null}
                 ${t.quota ? html`<${Badge} tone="warn">quota-only<//>` : null}
                 ${t.connectionId ? html`<${Badge} tone=${connById(t.connectionId) ? 'ok' : 'err'}>pinned: ${connById(t.connectionId) ? (connById(t.connectionId).name || t.connectionId) : t.connectionId + ' (missing)'}<//>` : null}
+                ${t.allowedConnectionIds && t.allowedConnectionIds.length ? html`<${Badge} tone=${t.allowedConnectionIds.some((id) => connById(id)) ? 'ok' : 'err'}>subset: ${t.allowedConnectionIds.length} account${t.allowedConnectionIds.length === 1 ? '' : 's'}<//>` : null}
                 ${st.strategy === 'weighted' ? html`<label class="cb-weight"><span class="sr-only">Weight for step ${i + 1}</span>
                   <input type="number" min="0" max="100" step="0.5" value=${t.weight} aria-label=${`Weight for step ${i + 1}`}
                     onInput=${(e) => patchTarget(t.uid, { weight: Number(e.currentTarget.value) })} />
@@ -1121,12 +1169,26 @@
                 <div class="ui-field">
                   <label for=${`cb-pin-${t.uid}`}>Pinned account (optional)</label>
                   <select class="ui-select" id=${`cb-pin-${t.uid}`} value=${t.connectionId || ''}
-                    onChange=${(e) => patchTarget(t.uid, { connectionId: e.currentTarget.value })}>
+                    onChange=${(e) => patchTarget(t.uid, { connectionId: e.currentTarget.value, allowedConnectionIds: e.currentTarget.value ? [] : (t.allowedConnectionIds || []) })}>
                     <option value="">Any account — smart selection</option>
                     ${t.connectionId && !connById(t.connectionId) ? html`<option value=${t.connectionId}>${t.connectionId} (missing — step will be skipped)</option>` : null}
                     ${pinOptions(t).map((c) => html`<option value=${c.id} key=${c.id}>${connLabel(c)}</option>`)}
                   </select>
                   <span class="ui-help">Only this account may serve the step; if it is disabled, cooling down or out of quota the step is skipped and the chain falls over — a sibling account is never substituted. Same model pinned to different accounts makes separate steps.</span>
+                </div>
+                <div class="ui-field">
+                  <span id=${`cb-subset-${t.uid}-label`}>Allowed accounts — subset (optional)</span>
+                  <div role="group" aria-labelledby=${`cb-subset-${t.uid}-label`}>
+                    ${pinOptions(t).length ? pinOptions(t).map((c) => html`<label class="ui-check" key=${c.id}><input type="checkbox"
+                      checked=${(t.allowedConnectionIds || []).includes(String(c.id))}
+                      onChange=${(e) => { const cur = t.allowedConnectionIds || [];
+                        const next = e.currentTarget.checked ? [...cur, String(c.id)] : cur.filter((id) => id !== String(c.id));
+                        patchTarget(t.uid, { allowedConnectionIds: next, connectionId: next.length ? '' : (t.connectionId || '') }); }} /> ${connLabel(c)}</label>`)
+                      : html`<span class="ui-help">No connections for this provider yet — add one under Providers first.</span>`}
+                    ${(t.allowedConnectionIds || []).filter((id) => !connById(id)).map((id) => html`<label class="ui-check" key=${id}><input type="checkbox" checked
+                      onChange=${() => patchTarget(t.uid, { allowedConnectionIds: (t.allowedConnectionIds || []).filter((x) => x !== id) })} /> ${id} (missing — ignored until it exists)</label>`)}
+                  </div>
+                  <span class="ui-help">Tick accounts to restrict this step to that subset; smart selection (cache affinity, quota headroom, load) chooses among them, and an account outside the subset is never substituted. None ticked = any account. A subset and a pinned account are alternatives — choosing one clears the other.</span>
                 </div>
                 <div class="cb-flags">
                   <${SwitchField} id=${`cb-en-${t.uid}`} label="Step on" checked=${t.enabled !== false}
@@ -1241,11 +1303,12 @@
           </ul>
           ${test ? (test.error
             ? html`<${ErrorBox} message=${`Resolve failed — ${test.error}`} />`
-            : html`<div class="ui-small ui-muted">Saved combo resolves to ${test.candidates.length} candidate${test.candidates.length === 1 ? '' : 's'}${isNew ? ' (test uses the saved combo, so create it first for a live chain)' : ''}:</div>
+            : html`<div class="ui-small ui-muted">These edits resolve to ${test.candidates.length} candidate${test.candidates.length === 1 ? '' : 's'} (dry-run — nothing saved):</div>
               <ol class="cs-chain">${test.candidates.map((c, i) => html`<li class="cs-node"><span class="cs-ord">${i + 1}</span>
-                <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code></span>
-                <span class="cs-chips"><${Badge} tone=${c.available === false || c.modelBanned ? 'err' : 'ok'}>${c.available === false || c.modelBanned ? 'unavailable' : 'reachable'}<//></span></li>`)}</ol>`)
-            : html`<div class="ui-small ui-muted">Test cascade resolves the saved combo against live circuit state.</div>`}
+                <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code>${c.skipReason ? ` · ${c.skipReason}` : ''}</span>
+                <span class="cs-chips"><${Badge} tone=${c.skipReason ? 'warn' : 'ok'}>${c.skipReason ? 'would skip' : 'reachable'}<//></span></li>`)}</ol>
+              ${test.skipReasons && test.skipReasons.length ? html`<div class="ui-small ui-muted">Skipped steps: ${test.skipReasons.map((r) => `${r.target} — ${r.reason}`).join(' · ')}</div>` : null}`)
+            : html`<div class="ui-small ui-muted">Test cascade dry-runs the edits above against live circuit state, with a reason for every skipped step. Nothing is saved.</div>`}
           ${probe ? (probe.error
             ? html`<${ErrorBox} message=${`Probe failed — ${probe.error}`} />`
             : html`<div class="ui-small ui-muted">Probe results (1-token request per candidate):</div>
@@ -1253,7 +1316,7 @@
                 <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code>
                 ${c.latency_ms != null ? ` · ${c.latency_ms} ms` : ''}${c.detail ? ` · ${c.detail}` : ''}</span>
                 <span class="cs-chips"><${Badge} tone=${c.ok === false || c.available === false ? 'err' : 'ok'}>${c.ok === false || c.available === false ? 'failed' : 'ok'}<//></span></li>`)}</ol>`) : null}
-          <div class="ui-small ui-muted">More strategies (strict-random, latency-aware p2c, real-price cost) and runtime controls (retries, failover-on-429, concurrency, stickiness, per-step timeouts) need gateway support and are not shown as fake controls — flagged for eris, prioritised. Unknown strategy names are rejected by the gateway (400) instead of silently becoming Priority.</div>
+          <div class="ui-small ui-muted">Retries, retry delay, failover-on-429, description and per-step account subsets are honoured by the gateway. Concurrency limits, stickiness and per-step timeouts are not implemented and are not shown as fake controls — sending them is rejected (400). Unknown strategy names are also rejected instead of silently becoming Priority.</div>
         <//>
         <div class="cb-editor-foot">
           <${Button} variant="ghost" onClick=${(e) => { if (!dirty || window.uiArmConfirm(e.currentTarget, 'Confirm discard')) setPage('combos'); }}>Cancel<//>
@@ -1659,10 +1722,16 @@
                   enabled: raw.enabled !== false,
                   tags: Array.isArray(raw.tags) ? raw.tags : [],
                   ...(raw.default_model ? { default_model: raw.default_model } : {}),
-                  providers: targets.map((t) => t.target), models: [],
+                  ...(raw.description ? { description: raw.description } : {}),
+                  max_retries: Number(raw.max_retries ?? raw.maxRetries) || 0,
+                  retry_delay_ms: Number(raw.retry_delay_ms ?? raw.retryDelayMs) || 0,
+                  failover_on_429: (raw.failover_on_429 ?? raw.failoverOn429) !== false,
+                  providers: targets.filter((t) => t.enabled !== false).map((t) => t.target), models: [],
                   targets: targets.map((t) => ({ target: t.target, weight: Number(t.weight) || 0, hidden: !!t.hidden,
                     fallback_only_on_quota_exhaustion: !!t.quota, enabled: t.enabled !== false,
-                    ...(t.label ? { label: t.label } : {}), ...(t.schedule ? { schedule: t.schedule } : {}) })),
+                    ...(t.label ? { label: t.label } : {}), ...(t.schedule ? { schedule: t.schedule } : {}),
+                    ...(t.connectionId ? { connection_id: t.connectionId } : {}),
+                    ...(t.allowedConnectionIds && t.allowedConnectionIds.length ? { allowed_connection_ids: t.allowedConnectionIds } : {}) })),
                 };
                 try {
                   const res = await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });

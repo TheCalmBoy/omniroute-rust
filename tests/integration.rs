@@ -2422,6 +2422,7 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         model_catalog_auto_update: false,
         model_catalog_ttl_hours: 24,
         model_catalog_url: omniroute_rust::model_catalog::CATALOG_URL.to_string(),
+        free_catalog_sync_url: omniroute_rust::free_catalog_sync::MNFST_DATA_URL.to_string(),
         opencode_free_auto_update: false,
         opencode_free_ttl_seconds: omniroute_rust::opencode_free::DEFAULT_REFRESH_SECONDS,
         opencode_free_url: omniroute_rust::opencode_free::ZEN_BASE_URL.to_string(),
@@ -3530,6 +3531,7 @@ async fn nonstandard_400_rate_limit_text_cools_only_managed_connection() {
         strategy: Some("priority".into()),
         providers: vec![format!("{provider}/{model}")],
         models: vec![],
+        ..Default::default()
     };
     let mut state = AppState::new(test_config(&mock_base, vec![combo]));
     state.refresh_account_pool(
@@ -4802,6 +4804,49 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     assert!(v["summary"]["totalTokens"].is_number());
     assert!(v["summary"]["successRatePct"].is_number());
     assert_eq!(v["weeklyPattern"].as_array().unwrap().len(), 7);
+    // Default range is the full retained durable window, labelled with the
+    // retention horizon. No USD cost is reported: the old hardcoded
+    // totalCost/cost 0 fields are removed, not computed (Pedro does not
+    // want a cost card; absence is honest, 0 was not).
+    assert_eq!(v["range"], "all");
+    assert!(v["summary"].get("totalCost").is_none(), "totalCost removed");
+    assert!(v["source"]["retentionDays"].is_number());
+    for row in v["dailyTrend"].as_array().unwrap() {
+        assert!(row.get("cost").is_none(), "dailyTrend cost removed");
+    }
+    for row in v["byModel"].as_array().unwrap() {
+        assert!(row.get("cost").is_none(), "byModel cost removed");
+    }
+    for row in v["byProvider"].as_array().unwrap() {
+        assert!(row.get("cost").is_none(), "byProvider cost removed");
+    }
+    assert_eq!(v["byApiKeyScope"], "lifetime");
+    // Explicit ranges are honoured and echoed normalised; junk is a 400,
+    // never a silent fall-back to all.
+    for (query, label) in [("range=7d", "7d"), ("range=1", "1d"), ("range=24h", "24h")] {
+        let r = client
+            .get(format!("{gw}/v1/usage/analytics?{query}"))
+            .header("authorization", format!("Bearer {token}"))
+            .send().await.unwrap();
+        assert_eq!(r.status(), 200, "analytics {query}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["range"], label);
+        assert!(v["windowStart"].is_string());
+        assert!(v["source"]["durable"].is_number());
+        assert!(v["source"]["ringOnly"].is_number());
+    }
+    let r = client
+        .get(format!("{gw}/v1/usage/analytics?range=bogus"))
+        .header("authorization", format!("Bearer {token}"))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 400, "invalid analytics range rejected");
+    let r = client
+        .get(format!("{gw}/v1/stats/providers?range=7d"))
+        .header("authorization", format!("Bearer {token}"))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200, "provider stats range");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["range"], "7d");
 
     // log export: CSV header + JSON array, with filters applied
     let r = client

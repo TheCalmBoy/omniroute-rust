@@ -331,12 +331,113 @@ pub async fn root_redirect() -> impl IntoResponse {
     )
 }
 
-/// `GET /v1/stats` — gateway runtime stats (uptime, request counters, RSS).
+/// Newest ring rows `/v1/stats` aggregates per-route latency over. The ring
+/// can be configured far larger; percentiles over an unbounded clone on every
+/// dashboard poll would cost more than the answer is worth, so the sample is
+/// capped and its size reported (`routes_sampled`) instead of implied total.
+const STATS_ROUTE_SAMPLE: usize = 5_000;
+
+/// Newest ring rows one `/v1/logs` query scans for filtering, facet counts
+/// and pagination totals. Reported as `scanned`/`scan_truncated` so a total
+/// computed over a truncated scan never masquerades as a whole-ring total.
+const LOG_SCAN_MAX: usize = 50_000;
+
+/// Distinct values listed per log facet; `distinct` still reports the true
+/// count when the list itself is truncated.
+const LOG_FACET_LIMIT: usize = 50;
+
+/// Nearest-rank percentile of an ascending-sorted sample; 0 when empty.
+fn percentile_ms(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let rank = (pct * sorted.len()).div_ceil(100).clamp(1, sorted.len());
+    sorted[rank - 1]
+}
+
+/// avg/p50/p95/p99/max over one latency sample. `sampled` is the number of
+/// rows behind the figures — percentiles without it read as exact.
+fn latency_summary(mut latencies: Vec<u64>) -> serde_json::Value {
+    latencies.sort_unstable();
+    let n = latencies.len() as u64;
+    let sum: u64 = latencies.iter().sum();
+    serde_json::json!({
+        "sampled": n,
+        "avg_ms": sum.checked_div(n).unwrap_or(0),
+        "p50_ms": percentile_ms(&latencies, 50),
+        "p95_ms": percentile_ms(&latencies, 95),
+        "p99_ms": percentile_ms(&latencies, 99),
+        "max_ms": latencies.last().copied().unwrap_or(0),
+    })
+}
+
+/// Per-route (endpoint) request/error/latency aggregates over a ring sample,
+/// busiest route first. Rows written before `endpoint` existed group under
+/// `(unknown)` rather than vanishing or inventing a route.
+fn route_latency(entries: &[crate::state::RequestLogEntry]) -> Vec<serde_json::Value> {
+    let mut by_route: std::collections::BTreeMap<&str, Vec<&crate::state::RequestLogEntry>> =
+        std::collections::BTreeMap::new();
+    for e in entries {
+        let route = if e.endpoint.is_empty() { "(unknown)" } else { e.endpoint.as_str() };
+        by_route.entry(route).or_default().push(e);
+    }
+    let mut routes: Vec<serde_json::Value> = by_route
+        .into_iter()
+        .map(|(route, rows)| {
+            let requests = rows.len() as u64;
+            let errors = rows.iter().filter(|e| e.status >= 400).count() as u64;
+            let mut lat: Vec<u64> = rows.iter().map(|e| e.latency_ms).collect();
+            lat.sort_unstable();
+            serde_json::json!({
+                "route": route,
+                "requests": requests,
+                "errors": errors,
+                "error_rate": if requests == 0 { 0.0 } else { ((errors as f64 / requests as f64) * 1000.0).round() / 10.0 },
+                "avg_latency_ms": lat.iter().sum::<u64>().checked_div(requests).unwrap_or(0),
+                "p50_latency_ms": percentile_ms(&lat, 50),
+                "p95_latency_ms": percentile_ms(&lat, 95),
+                "p99_latency_ms": percentile_ms(&lat, 99),
+                "max_latency_ms": lat.last().copied().unwrap_or(0),
+                "last_ts_ms": rows.iter().map(|e| e.ts_ms).max().unwrap_or(0),
+            })
+        })
+        .collect();
+    routes.sort_by(|a, b| {
+        b["requests"].as_u64().cmp(&a["requests"].as_u64())
+            .then_with(|| a["route"].as_str().cmp(&b["route"].as_str()))
+    });
+    routes
+}
+
+fn occupancy_pct(entries: usize, capacity: usize) -> f64 {
+    if capacity == 0 {
+        0.0
+    } else {
+        ((entries as f64 / capacity as f64) * 1000.0).round() / 10.0
+    }
+}
+
+/// `GET /v1/stats` — gateway runtime stats (uptime, request counters, RSS)
+/// plus honest observability detail: per-route latency percentiles over a
+/// labelled ring sample, live circuit rows (cooling connections, open
+/// breakers, model cooldowns/bans), and request-log / audit-ring occupancy.
+/// Every aggregate names the sample or ring behind it; lifetime counters
+/// (`requests`/`failures`) stay distinct from what the rings still retain.
 pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     use axum::response::IntoResponse as _;
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let providers = state.providers_with_keys();
+    let models: usize = providers.iter().map(|id| state.models_for_provider(id).len()).sum();
+    let sample = state.request_log_snapshot(STATS_ROUTE_SAMPLE);
+    let ring_entries = state.request_log_len();
+    let ring_capacity = state.request_log_capacity();
+    let (audit_entries, audit_oldest, audit_newest) = state.audit_occupancy();
+    let tracked = state.circuits.snapshot();
+    let cooling = state.circuits.cooldown_snapshot();
+    let model_cooling = state.circuits.model_cooldown_snapshot();
+    let count_kind = |kind: &str| model_cooling.iter().filter(|r| r.kind == kind).count();
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({
@@ -344,19 +445,72 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
             "uptime_s": state.started_at.elapsed().as_secs(),
             "requests": state.request_log_total.load(std::sync::atomic::Ordering::Relaxed),
             "failures": state.request_log_failures.load(std::sync::atomic::Ordering::Relaxed),
-            "providers_with_keys": state.providers_with_keys().len(),
-            "models": state
-                .providers_with_keys()
-                .iter()
-                .map(|id| state.models_for_provider(id).len())
-                .sum::<usize>(),
+            "providers_with_keys": providers.len(),
+            "models": models,
             "memory_kb": read_self_rss_kb(),
+            "latency": latency_summary(sample.iter().map(|e| e.latency_ms).collect()),
+            "routes": route_latency(&sample),
+            "routes_sampled": sample.len(),
+            "routes_sample_limit": STATS_ROUTE_SAMPLE,
+            "request_log": {
+                "entries": ring_entries,
+                "capacity": ring_capacity,
+                "occupancy_pct": occupancy_pct(ring_entries, ring_capacity),
+                "oldest_ts_ms": sample.last().map(|e| e.ts_ms),
+                "newest_ts_ms": sample.first().map(|e| e.ts_ms),
+            },
+            "audit": {
+                "entries": audit_entries,
+                "capacity": crate::state::AUDIT_LOG_CAPACITY,
+                "occupancy_pct": occupancy_pct(audit_entries, crate::state::AUDIT_LOG_CAPACITY),
+                "oldest_ts_ms": audit_oldest,
+                "newest_ts_ms": audit_newest,
+            },
+            "circuits": {
+                "tracked_connections": tracked.len(),
+                "in_flight": tracked.iter().map(|(_, n, _)| (*n).max(0)).sum::<i64>(),
+                "cooling_connections": cooling.len(),
+                "open_breakers": cooling.iter().filter(|r| r.breaker_remaining_ms > 0).count(),
+                "model_cooldowns": count_kind("model-cooldown"),
+                "account_model_cooldowns": count_kind("account-model-cooldown"),
+                "model_bans": count_kind("model-ban"),
+                "cooling": cooling.iter().map(|r| serde_json::json!({
+                    "provider": r.provider,
+                    "connection_id": r.connection_id,
+                    "cooldown_remaining_ms": r.cooldown_remaining_ms,
+                    "breaker_remaining_ms": r.breaker_remaining_ms,
+                    "backoff_level": r.backoff_level,
+                    "in_flight": r.in_flight,
+                })).collect::<Vec<_>>(),
+                "model_cooling": model_cooling.iter().map(|r| serde_json::json!({
+                    "provider": r.provider,
+                    "model": r.model,
+                    "kind": r.kind,
+                    "connection_id": r.connection_id,
+                    "cooldown_remaining_ms": r.cooldown_remaining_ms,
+                })).collect::<Vec<_>>(),
+            },
         })),
     )
         .into_response()
 }
 
-/// `GET /v1/logs` — recent request log ring buffer.
+/// `GET /v1/logs` — recent request log ring buffer, newest first.
+///
+/// Pagination: `limit` (default 100, max 1000) + `offset` (default 0) over
+/// the *filtered* set; the response reports `total` matched, `returned`,
+/// `has_more` and `next_offset` (null on the last page) so a caller can page
+/// without guessing from a short page. Filters (AND across facets, OR within
+/// a comma-separated facet): `provider`, `combo`, `endpoint`, `account`,
+/// `requester`, `status`, `class` (2/4/5…), `model` (substring of the asked
+/// or routed model), `q` (substring across model/routed/provider/combo/
+/// account/requester/endpoint/status), `errors`, `stream`, `since_ms`,
+/// `until_ms`, `min_latency_ms`. `facets` counts provider/combo/endpoint/
+/// status-class/stream over the whole matched set (before pagination), each
+/// as `{values: [{value, count}], distinct}` capped at [`LOG_FACET_LIMIT`]
+/// values. `scanned`/`ring_entries`/`scan_truncated` state exactly which
+/// slice of the ring the totals describe. The legacy `{logs: [...]}` shape
+/// is preserved; everything else is additive.
 pub async fn logs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -367,11 +521,31 @@ pub async fn logs(
         return e.into();
     }
     let q = Query::from_uri(&uri);
-    let limit: usize = q.parse("limit").unwrap_or(100).min(1000);
-    let entries = filter_logs(&state.request_log_snapshot(1000), &q, limit);
+    let limit: usize = q.parse("limit").unwrap_or(100).clamp(1, 1000);
+    let offset: usize = q.parse("offset").unwrap_or(0);
+    let ring_entries = state.request_log_len();
+    let ring_capacity = state.request_log_capacity();
+    let entries = state.request_log_snapshot(LOG_SCAN_MAX);
+    let scanned = entries.len();
+    let (page, total, facets) = logs_page(&entries, &q, offset, limit);
+    let returned = page.len();
+    let has_more = offset.saturating_add(returned) < total;
     (
         StatusCode::OK,
-        axum::Json(serde_json::json!({ "logs": entries })),
+        axum::Json(serde_json::json!({
+            "logs": page,
+            "total": total,
+            "returned": returned,
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "next_offset": if has_more { Some(offset + returned) } else { None },
+            "facets": facets,
+            "scanned": scanned,
+            "ring_entries": ring_entries,
+            "ring_capacity": ring_capacity,
+            "scan_truncated": ring_entries > scanned,
+        })),
     )
         .into_response()
 }
@@ -403,6 +577,16 @@ impl Query {
     pub fn has(&self, k: &str) -> bool {
         self.0.get(k).map(|v| v != "false" && v != "0").unwrap_or(false)
     }
+    /// Comma-separated facet values (`provider=a,b`): trimmed, empties
+    /// dropped, so a single legacy value parses as a one-element list.
+    pub fn list(&self, k: &str) -> Vec<&str> {
+        self.get(k)
+            .map(|v| v.split(',').map(str::trim).filter(|v| !v.is_empty()).collect())
+            .unwrap_or_default()
+    }
+    pub fn list_parse<T: std::str::FromStr>(&self, k: &str) -> Vec<T> {
+        self.list(k).into_iter().filter_map(|v| v.parse().ok()).collect()
+    }
 }
 
 
@@ -431,42 +615,154 @@ pub(crate) fn combo_hit(
     }
 }
 
-/// Apply the request-log filters (provider / model / status class / errors only).
-fn filter_logs(
-    entries: &[crate::state::RequestLogEntry],
-    q: &Query,
-    limit: usize,
-) -> Vec<crate::state::RequestLogEntry> {
-    let provider = q.get("provider").filter(|p| !p.is_empty());
-    let model = q.get("model").filter(|m| !m.is_empty()).map(str::to_lowercase);
+/// Does one ring row match every filter in the query? Shared by `/v1/logs`
+/// (pagination + facets) and the export, so both describe the same set.
+fn log_matches(e: &crate::state::RequestLogEntry, q: &Query) -> bool {
+    let providers = q.list("provider");
+    if !providers.is_empty() && !e.provider.as_deref().is_some_and(|p| providers.contains(&p)) {
+        return false;
+    }
     // Filter by combo *server-side*. The combo-health page used to fetch the
     // newest N rows for the whole gateway and narrow them in the browser, so a
     // low-traffic combo's rows were pushed out of that window by unrelated
     // traffic and the page claimed "no requests recorded yet" while its own
     // totals showed requests. Filtering here scans the full ring first.
-    let combo = q.get("combo").filter(|c| !c.is_empty());
-    let status = q.get("status").and_then(|s| s.parse::<u16>().ok());
-    let status_class = q.get("class").and_then(|c| c.parse::<u16>().ok()); // 2/4/5
-    let errors_only = q.has("errors");
-    let stream = q.get("stream").map(|s| s == "true" || s == "1");
-    entries
-        .iter()
-        .filter(|e| provider.is_none_or(|p| e.provider.as_deref() == Some(p)))
-        .filter(|e| model.as_ref().is_none_or(|m| {
-            // A combo request logs the combo name as `model` and the concrete
-            // model that served as `routed_model`; searching for either must
-            // find the row.
-            e.model.to_lowercase().contains(m)
-                || e.routed_model.as_deref().is_some_and(|r| r.to_lowercase().contains(m))
-        }))
-        .filter(|e| combo.is_none_or(|c| e.combo.as_deref() == Some(c)))
-        .filter(|e| status.is_none_or(|s| e.status == s))
-        .filter(|e| status_class.is_none_or(|c| e.status / 100 == c))
-        .filter(|e| !errors_only || e.status >= 400)
-        .filter(|e| stream.is_none_or(|s| e.stream == s))
-        .take(limit)
-        .cloned()
-        .collect()
+    let combos = q.list("combo");
+    if !combos.is_empty() && !e.combo.as_deref().is_some_and(|c| combos.contains(&c)) {
+        return false;
+    }
+    let endpoints = q.list("endpoint");
+    if !endpoints.is_empty() && !endpoints.contains(&e.endpoint.as_str()) {
+        return false;
+    }
+    let accounts = q.list("account");
+    if !accounts.is_empty() && !e.account.as_deref().is_some_and(|a| accounts.contains(&a)) {
+        return false;
+    }
+    let requesters = q.list("requester");
+    if !requesters.is_empty() && !e.requester.as_deref().is_some_and(|r| requesters.contains(&r)) {
+        return false;
+    }
+    if let Some(model) = q.get("model").filter(|m| !m.is_empty()).map(str::to_lowercase) {
+        // A combo request logs the combo name as `model` and the concrete
+        // model that served as `routed_model`; searching for either must
+        // find the row.
+        if !e.model.to_lowercase().contains(&model)
+            && !e.routed_model.as_deref().is_some_and(|r| r.to_lowercase().contains(&model))
+        {
+            return false;
+        }
+    }
+    if let Some(text) = q.get("q").filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_lowercase()) {
+        let haystack = [
+            e.model.as_str(),
+            e.routed_model.as_deref().unwrap_or(""),
+            e.provider.as_deref().unwrap_or(""),
+            e.combo.as_deref().unwrap_or(""),
+            e.account.as_deref().unwrap_or(""),
+            e.requester.as_deref().unwrap_or(""),
+            e.endpoint.as_str(),
+        ]
+        .join(" ")
+        .to_lowercase();
+        if !haystack.contains(&text) && e.status.to_string() != text {
+            return false;
+        }
+    }
+    let statuses: Vec<u16> = q.list_parse("status");
+    if !statuses.is_empty() && !statuses.contains(&e.status) {
+        return false;
+    }
+    let classes: Vec<u16> = q.list_parse("class"); // 2/4/5
+    if !classes.is_empty() && !classes.contains(&(e.status / 100)) {
+        return false;
+    }
+    if q.has("errors") && e.status < 400 {
+        return false;
+    }
+    if let Some(stream) = q.get("stream").map(|v| v == "true" || v == "1") {
+        if e.stream != stream {
+            return false;
+        }
+    }
+    if let Some(since) = q.parse::<u128>("since_ms") {
+        if e.ts_ms < since {
+            return false;
+        }
+    }
+    if let Some(until) = q.parse::<u128>("until_ms") {
+        if e.ts_ms > until {
+            return false;
+        }
+    }
+    if let Some(min_latency) = q.parse::<u64>("min_latency_ms") {
+        if e.latency_ms < min_latency {
+            return false;
+        }
+    }
+    true
+}
+
+/// Apply the request-log filters (provider / model / status class / errors
+/// only), newest first, capped at `limit`. Export path; `/v1/logs` pages
+/// through [`logs_page`] instead so its totals cover the matched set.
+fn filter_logs(
+    entries: &[crate::state::RequestLogEntry],
+    q: &Query,
+    limit: usize,
+) -> Vec<crate::state::RequestLogEntry> {
+    entries.iter().filter(|e| log_matches(e, q)).take(limit).cloned().collect()
+}
+
+/// One facet's value counts over the matched set, busiest first.
+fn facet_counts<'a>(values: impl Iterator<Item = &'a str>) -> serde_json::Value {
+    let mut counts: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for v in values {
+        *counts.entry(v).or_default() += 1;
+    }
+    let distinct = counts.len();
+    let mut rows: Vec<(&str, u64)> = counts.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    serde_json::json!({
+        "values": rows.into_iter().take(LOG_FACET_LIMIT)
+            .map(|(value, count)| serde_json::json!({ "value": value, "count": count }))
+            .collect::<Vec<_>>(),
+        "distinct": distinct,
+    })
+}
+
+/// Facet counts over the matched set (before pagination). Absent dimensions
+/// get explicit buckets — `(unrouted)`, `(none)`, `(unknown)` — so the
+/// counts sum to `total` instead of silently dropping rows.
+fn log_facets(matched: &[&crate::state::RequestLogEntry]) -> serde_json::Value {
+    // Status-class / stream labels are computed, so they need owned strings
+    // before the shared counter can borrow them.
+    let classes: Vec<String> = matched.iter().map(|e| format!("{}xx", e.status / 100)).collect();
+    let streams: Vec<&str> = matched.iter().map(|e| if e.stream { "true" } else { "false" }).collect();
+    serde_json::json!({
+        "provider": facet_counts(matched.iter().map(|e| e.provider.as_deref().unwrap_or("(unrouted)"))),
+        "combo": facet_counts(matched.iter().map(|e| e.combo.as_deref().unwrap_or("(none)"))),
+        "endpoint": facet_counts(matched.iter().map(|e| if e.endpoint.is_empty() { "(unknown)" } else { e.endpoint.as_str() })),
+        "status_class": facet_counts(classes.iter().map(String::as_str)),
+        "stream": facet_counts(streams.into_iter()),
+    })
+}
+
+/// Filter, count, facet and page the ring in one pass over the matched set:
+/// `(page, total_matched, facets)`. An offset past the end is an empty page
+/// with the true total, never an error or a wrapped first page.
+fn logs_page(
+    entries: &[crate::state::RequestLogEntry],
+    q: &Query,
+    offset: usize,
+    limit: usize,
+) -> (Vec<crate::state::RequestLogEntry>, usize, serde_json::Value) {
+    let matched: Vec<&crate::state::RequestLogEntry> =
+        entries.iter().filter(|e| log_matches(e, q)).collect();
+    let total = matched.len();
+    let facets = log_facets(&matched);
+    let page = matched.into_iter().skip(offset).take(limit).cloned().collect();
+    (page, total, facets)
 }
 
 /// `GET /v1/logs/export?format=csv|json[&provider=&model=&errors=]`
@@ -548,17 +844,27 @@ fn csv_cell(s: &str) -> String {
     }
 }
 
-/// `GET /v1/stats/providers` — per-provider aggregates over the request log plus
-/// live circuit state (parity: provider-stats analytics page).
+/// `GET /v1/stats/providers[?range=all|24h|7d|…]` — per-provider aggregates
+/// over the same durable-history window as `/v1/usage/analytics` (see
+/// [`analytics_entries`]; previously ring-only, so a restart or 500 requests
+/// erased the page) plus live circuit state (parity: provider-stats
+/// analytics page). `sampled` is the number of entries in the window.
 pub async fn stats_providers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> impl IntoResponse {
     use axum::response::IntoResponse as _;
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let entries = state.request_log_snapshot(1000);
+    let q = Query::from_uri(&uri);
+    let range = match parse_analytics_range(q.get("range")) {
+        Ok(range) => range,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    let (entries, _, _) =
+        analytics_entries(&state, &range, crate::server::security::now_ms());
     // provider -> (requests, errors, latency sum, prompt tokens, completion tokens)
     let mut agg: std::collections::BTreeMap<String, (u64, u64, u64, u64, i64)> = std::collections::BTreeMap::new();
     for e in &entries {
@@ -592,7 +898,9 @@ pub async fn stats_providers(
     }
     (
         StatusCode::OK,
-        axum::Json(serde_json::json!({ "providers": providers, "sampled": entries.len() })),
+        axum::Json(serde_json::json!({
+            "providers": providers, "sampled": entries.len(), "range": range.label,
+        })),
     )
         .into_response()
 }
@@ -834,7 +1142,38 @@ pub async fn combo_health(
         .into_response()
 }
 
+/// Filter + page the audit ring: `(page, total_matched)`. `action` accepts
+/// a comma list, `ok=true|false` splits successes from failures, and `q`
+/// substring-matches action and detail.
+fn audit_page(
+    entries: &[crate::state::AuditEntry],
+    q: &Query,
+    offset: usize,
+    limit: usize,
+) -> (Vec<crate::state::AuditEntry>, usize) {
+    let actions = q.list("action");
+    let ok = q.get("ok").map(|v| v == "true" || v == "1");
+    let text = q.get("q").filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_lowercase());
+    let matched: Vec<&crate::state::AuditEntry> = entries
+        .iter()
+        .filter(|e| actions.is_empty() || actions.contains(&e.action.as_str()))
+        .filter(|e| ok.is_none_or(|want| e.ok == want))
+        .filter(|e| {
+            text.as_ref().is_none_or(|t| {
+                e.action.to_lowercase().contains(t) || e.detail.to_lowercase().contains(t)
+            })
+        })
+        .collect();
+    let total = matched.len();
+    (matched.into_iter().skip(offset).take(limit).cloned().collect(), total)
+}
+
 /// `GET /v1/audit` — management-action audit ring (parity: audit-log page).
+/// Same pagination contract as `/v1/logs` (`limit`/`offset`/`total`/
+/// `has_more`/`next_offset`); the whole ring is scanned before filtering —
+/// the old `limit * 4` pre-truncation dropped matches older than that window
+/// while reporting nothing about it. `ring_entries`/`ring_capacity` name
+/// the retained window; older history lives in the durable daily JSONL.
 pub async fn audit(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -845,17 +1184,26 @@ pub async fn audit(
         return e.into();
     }
     let q = Query::from_uri(&uri);
-    let limit = q.parse("limit").unwrap_or(200).min(1000);
-    let action = q.get("action").filter(|a| !a.is_empty());
-    let entries: Vec<_> = state
-        .audit_snapshot(limit * 4)
-        .into_iter()
-        .filter(|e| action.is_none_or(|a| e.action == a))
-        .take(limit)
-        .collect();
+    let limit: usize = q.parse("limit").unwrap_or(200).clamp(1, 1000);
+    let offset: usize = q.parse("offset").unwrap_or(0);
+    let entries = state.audit_snapshot(crate::state::AUDIT_LOG_CAPACITY);
+    let ring_entries = entries.len();
+    let (page, total) = audit_page(&entries, &q, offset, limit);
+    let returned = page.len();
+    let has_more = offset.saturating_add(returned) < total;
     (
         StatusCode::OK,
-        axum::Json(serde_json::json!({ "audit": entries })),
+        axum::Json(serde_json::json!({
+            "audit": page,
+            "total": total,
+            "returned": returned,
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "next_offset": if has_more { Some(offset + returned) } else { None },
+            "ring_entries": ring_entries,
+            "ring_capacity": crate::state::AUDIT_LOG_CAPACITY,
+        })),
     )
         .into_response()
 }
@@ -1365,20 +1713,146 @@ pub async fn provider_connections_import(
         .into_response()
 }
 
-/// `GET /v1/usage/analytics` — the Usage page aggregate. Mirrors the original's
-/// `/api/usage/analytics` response shape (summary / dailyTrend / activityMap /
-/// byModel / byProvider / byApiKey / byServiceTier / weekly* / errorBreakdown).
+/// A parsed `?range=` window for the analytics endpoints.
+///
+/// `all` (the default) is everything still on disk — bounded by the history
+/// retention window, not by the request ring. `24h` / `7d` / `30d` (a bare
+/// number means days, matching the Usage page's 1/7/all selector) are rolling
+/// windows ending now, not calendar days: `range=1` is the last 24 hours.
+struct AnalyticsRange {
+    /// Normalised label echoed back (`all`, `24h`, `7d`, …).
+    label: String,
+    /// Rolling window length; `None` for `all`.
+    window_ms: Option<u128>,
+    /// Day files to read: a rolling window spans one more calendar day than
+    /// its length, and `all` must not stop at an arbitrary horizon.
+    read_days: u64,
+}
+
+fn parse_analytics_range(raw: Option<&str>) -> Result<AnalyticsRange, String> {
+    let invalid = || {
+        format!(
+            "invalid range {:?}: use all, <n>h (1-8760), or <n>d / <n> (1-365 days)",
+            raw.unwrap_or_default()
+        )
+    };
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(AnalyticsRange { label: "all".into(), window_ms: None, read_days: 36_500 });
+    };
+    if raw.eq_ignore_ascii_case("all") {
+        return Ok(AnalyticsRange { label: "all".into(), window_ms: None, read_days: 36_500 });
+    }
+    let lower = raw.to_ascii_lowercase();
+    if let Some(hours) = lower.strip_suffix('h') {
+        let hours: u64 = hours.parse().map_err(|_| invalid())?;
+        if !(1..=8_760).contains(&hours) {
+            return Err(invalid());
+        }
+        return Ok(AnalyticsRange {
+            label: format!("{hours}h"),
+            window_ms: Some(hours as u128 * 3_600_000),
+            read_days: hours / 24 + 2,
+        });
+    }
+    let days = lower.strip_suffix('d').unwrap_or(&lower);
+    let days: u64 = days.parse().map_err(|_| invalid())?;
+    if !(1..=365).contains(&days) {
+        return Err(invalid());
+    }
+    Ok(AnalyticsRange {
+        label: format!("{days}d"),
+        window_ms: Some(days as u128 * 86_400_000),
+        read_days: days + 1,
+    })
+}
+
+/// Entries for an analytics window, oldest first: the durable JSONL history
+/// plus any ring entries not yet flushed to it.
+///
+/// Neither source alone is complete. The ring forgets past its capacity and
+/// on restart; the history writer flushes on a ~1s cadence, so the newest
+/// requests exist only in the ring. Merging naively would double-count
+/// everything present in both, so ring rows are matched against durable
+/// rows as a multiset on their full serialised shape (`api_key_id` is never
+/// serialised, and history round-trips every other field): a ring row that
+/// consumes a durable twin is already counted, a leftover is genuinely
+/// ring-only (unflushed, dropped line, or history disabled). Identical
+/// duplicate requests still count correctly because matching is by count,
+/// not by presence. `noLog` keys are in neither source, as before.
+///
+/// Returns `(entries, durable_count, ring_only_count)`.
+fn analytics_entries(
+    state: &AppState,
+    range: &AnalyticsRange,
+    now_ms: u128,
+) -> (Vec<crate::state::RequestLogEntry>, usize, usize) {
+    let cutoff = range.window_ms.map(|w| now_ms.saturating_sub(w));
+    let in_window = |ts_ms: u128| cutoff.is_none_or(|c| ts_ms >= c);
+
+    let mut entries: Vec<crate::state::RequestLogEntry> = state
+        .recent_history(range.read_days)
+        .iter()
+        .map(|r| r.to_entry())
+        .filter(|e| in_window(e.ts_ms))
+        .collect();
+    let durable_count = entries.len();
+
+    let mut durable_twins: HashMap<String, usize> = HashMap::new();
+    for e in &entries {
+        if let Ok(key) = serde_json::to_string(e) {
+            *durable_twins.entry(key).or_insert(0) += 1;
+        }
+    }
+    let mut ring_only = 0usize;
+    for e in state.request_log_snapshot(usize::MAX) {
+        if !in_window(e.ts_ms) {
+            continue;
+        }
+        let twin = serde_json::to_string(&e)
+            .ok()
+            .and_then(|key| durable_twins.get_mut(&key))
+            .filter(|count| **count > 0);
+        match twin {
+            Some(count) => *count -= 1,
+            None => {
+                ring_only += 1;
+                entries.push(e);
+            }
+        }
+    }
+    entries.sort_by_key(|e| e.ts_ms);
+    (entries, durable_count, ring_only)
+}
+
+/// `GET /v1/usage/analytics[?range=all|24h|7d|30d|…]` — the Usage page
+/// aggregate over durable history (see [`analytics_entries`]), not just the
+/// request ring. Mirrors the original's `/api/usage/analytics` response
+/// shape (summary / dailyTrend / activityMap / byModel / byProvider /
+/// byApiKey / byServiceTier / weekly* / errorBreakdown). No USD cost is
+/// reported: `summary.totalCost` and the per-day/model/provider `cost`
+/// fields were hardcoded 0, so they are removed rather than computed —
+/// absence is honest, 0 was not (Pedro does not want a cost card).
+/// `byApiKey[].cost` is the exception: it is each key's tracked lifetime
+/// spend, kept and labelled via `byApiKeyScope: "lifetime"` because
+/// history carries the key's display name, not its id, so it cannot be
+/// windowed. `range: "all"` means everything still retained on disk;
+/// `source.retentionDays` says how far that reaches.
 pub async fn usage_analytics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> impl IntoResponse {
     use axum::response::IntoResponse as _;
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    // ring is newest-first; analyze oldest→newest
-    let mut entries = state.request_log_snapshot(1000);
-    entries.reverse();
+    let q = Query::from_uri(&uri);
+    let range = match parse_analytics_range(q.get("range")) {
+        Ok(range) => range,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    let now_ms = crate::server::security::now_ms();
+    let (entries, durable_count, ring_only_count) = analytics_entries(&state, &range, now_ms);
 
     let mut prompt: u64 = 0;
     let mut completion: u64 = 0;
@@ -1387,11 +1861,13 @@ pub async fn usage_analytics(
     let mut fallbacks: u64 = 0;
     let mut models: std::collections::BTreeSet<String> = Default::default();
     let mut providers: std::collections::BTreeSet<String> = Default::default();
-    let mut daily: std::collections::BTreeMap<String, (u64, u64, u64, u64, f64)> = Default::default();
+    // day -> (requests, prompt, completion, total)
+    let mut daily: std::collections::BTreeMap<String, (u64, u64, u64, u64)> = Default::default();
     let mut activity: std::collections::BTreeMap<String, u64> = Default::default();
     // model -> (provider, requests, prompt, completion, total, last ts, latency sum)
     type ModelAgg = (String, u64, u64, u64, u64, u128, u64);
     let mut by_model: std::collections::BTreeMap<String, ModelAgg> = Default::default();
+    // provider -> (requests, prompt, completion, total, latency sum, last ts)
     let mut by_provider: std::collections::BTreeMap<String, (u64, u64, u64, u64, u64, u128)> = Default::default();
     let mut errors: std::collections::BTreeMap<String, u64> = Default::default();
     let mut weekly_tokens = [0u64; 7];
@@ -1426,7 +1902,7 @@ pub async fn usage_analytics(
         let provider = e.provider.clone().unwrap_or_else(|| "(unrouted)".into());
         providers.insert(provider.clone());
         let day = day_key(e.ts_ms);
-        let d = daily.entry(day.clone()).or_insert((0, 0, 0, 0, 0.0));
+        let d = daily.entry(day.clone()).or_insert((0, 0, 0, 0));
         d.0 += 1;
         d.1 += e.prompt_tokens;
         d.2 += e.completion_tokens;
@@ -1470,7 +1946,6 @@ pub async fn usage_analytics(
         "successfulRequests": ok,
         "successRatePct": if total_requests > 0 { ((ok as f64 / total_requests as f64) * 10000.0).round() / 100.0 } else { 0.0 },
         "avgLatencyMs": lat_sum.checked_div(total_requests).unwrap_or(0),
-        "totalCost": 0.0,
         "firstRequest": first_ts.map(iso_from_ms),
         "lastRequest": last_ts.map(iso_from_ms),
         "fallbackCount": fallbacks,
@@ -1478,10 +1953,10 @@ pub async fn usage_analytics(
 
     let daily_trend: Vec<serde_json::Value> = daily
         .iter()
-        .map(|(date, (req, pt, ct, tt, cost))| {
+        .map(|(date, (req, pt, ct, tt))| {
             serde_json::json!({
                 "date": date, "requests": req, "promptTokens": pt,
-                "completionTokens": ct, "totalTokens": tt, "cost": cost,
+                "completionTokens": ct, "totalTokens": tt,
             })
         })
         .collect();
@@ -1492,7 +1967,7 @@ pub async fn usage_analytics(
             serde_json::json!({
                 "model": model, "provider": provider, "requests": req,
                 "promptTokens": pt, "completionTokens": ct, "totalTokens": tt,
-                "avgLatencyMs": lat_sum.checked_div(*req).unwrap_or(0), "lastUsed": iso_from_ms(*last), "cost": 0,
+                "avgLatencyMs": lat_sum.checked_div(*req).unwrap_or(0), "lastUsed": iso_from_ms(*last),
             })
         })
         .collect();
@@ -1502,7 +1977,7 @@ pub async fn usage_analytics(
             serde_json::json!({
                 "provider": provider, "requests": req, "promptTokens": pt,
                 "completionTokens": ct, "totalTokens": tt,
-                "avgLatencyMs": lat_sum.checked_div(*req).unwrap_or(0), "lastUsed": iso_from_ms(*last), "cost": 0,
+                "avgLatencyMs": lat_sum.checked_div(*req).unwrap_or(0), "lastUsed": iso_from_ms(*last),
             })
         })
         .collect();
@@ -1550,7 +2025,11 @@ pub async fn usage_analytics(
             "weeklyCounts": weekly_counts.to_vec(),
             "modelNames": models.iter().cloned().collect::<Vec<_>>(),
             "errorBreakdown": error_rows,
-            "range": "all",
+            "range": range.label,
+            "windowStart": range.window_ms.map(|w| iso_from_ms(now_ms.saturating_sub(w))),
+            "windowEnd": iso_from_ms(now_ms),
+            "source": { "durable": durable_count, "ringOnly": ring_only_count, "retentionDays": state.history_stats().retention_days },
+            "byApiKeyScope": "lifetime",
         })),
     )
         .into_response()
@@ -1611,7 +2090,10 @@ pub async fn combos_managed(
         .combos
         .iter()
         .map(|c| {
-            let strategy = c.strategy.clone().unwrap_or_else(|| "priority".into());
+            let strategy = c
+                .strategy
+                .clone()
+                .unwrap_or_else(|| state.default_combo_strategy());
             let supports_vision = crate::router::combo::resolve_candidates(&state, &c.name)
                 .iter()
                 .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_vision);
@@ -1628,6 +2110,10 @@ pub async fn combos_managed(
                 "source": "config",
                 "category": if crate::router::combo::is_deterministic_strategy(&strategy) { "deterministic" } else { "smart" },
                 "tags": [],
+                "description": c.description,
+                "max_retries": c.max_retries,
+                "retry_delay_ms": c.retry_delay_ms,
+                "failover_on_429": c.failover_on_429.unwrap_or(true),
                 "default_model": c.models.first(),
                 "supportsVision": supports_vision,
                 "supportsPdf": supports_pdf,
@@ -1638,7 +2124,10 @@ pub async fn combos_managed(
         })
         .collect();
     for c in state.combos.list() {
-        let strategy = c.strategy.clone().unwrap_or_else(|| "priority".into());
+        let strategy = c
+            .strategy
+            .clone()
+            .unwrap_or_else(|| state.default_combo_strategy());
         let supports_vision = crate::router::combo::resolve_candidates(&state, &c.name)
             .iter()
             .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_vision);
@@ -1651,8 +2140,12 @@ pub async fn combos_managed(
             // The step list the editor hydrates from (steps.ts@v3.8.55).
             "targets": c.targets,
             "source": "managed",
-            "category": if c.is_deterministic() { "deterministic" } else { "smart" },
+            "category": if crate::router::combo::is_deterministic_strategy(&strategy) { "deterministic" } else { "smart" },
             "tags": c.tags, "default_model": c.default_model,
+            "description": c.description,
+            "max_retries": c.max_retries,
+            "retry_delay_ms": c.retry_delay_ms,
+            "failover_on_429": c.failover_on_429,
             "supportsVision": supports_vision,
             "supportsPdf": supports_pdf,
             "modalities": if supports_pdf { serde_json::json!(["text", "image", "pdf"]) } else if supports_vision { serde_json::json!(["text", "image"]) } else { serde_json::json!(["text"]) },
@@ -1676,6 +2169,22 @@ pub async fn combos_upsert(
     use axum::response::IntoResponse as _;
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
+    }
+    // Reject fields the gateway does not honour (concurrency, per-step
+    // timeouts, …) instead of silently dropping them: a saved control
+    // that does nothing is worse than a 400 that says so.
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        let unknown = crate::server::combos_admin::unknown_combo_fields(&value);
+        if !unknown.is_empty() {
+            return crate::errors::ApiError::new(
+                400,
+                format!(
+                    "unknown combo field(s): {} (the gateway does not honour them; remove them instead of saving a control that does nothing)",
+                    unknown.join(", ")
+                ),
+            )
+            .into();
+        }
     }
     let mut combo: crate::server::combos_admin::ManagedCombo = match serde_json::from_slice(&bytes) {
         Ok(c) => c,
@@ -2486,6 +2995,125 @@ pub async fn custom_system_prompt_set(
 }
 
 #[cfg(test)]
+mod observability_tests {
+    use super::{audit_page, latency_summary, logs_page, percentile_ms, route_latency, Query};
+    use crate::state::{AuditEntry, RequestLogEntry};
+
+    fn row(ts: u128, provider: &str, status: u16, latency: u64) -> RequestLogEntry {
+        RequestLogEntry {
+            ts_ms: ts,
+            model: format!("{provider}/m{ts}"),
+            combo: if ts % 2 == 0 { Some("even".into()) } else { None },
+            combo_known: true,
+            routed_model: Some(format!("{provider}/m{ts}")),
+            provider: Some(provider.into()),
+            account: Some(format!("acct-{provider}")),
+            requester: Some("key-a".into()),
+            api_key_id: None,
+            endpoint: "/v1/chat/completions".into(),
+            reasoning_effort: None,
+            client_ip: None,
+            status,
+            latency_ms: latency,
+            tokens_saved: 0,
+            compressed: false,
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            neurons: 0.0,
+            stream: ts % 3 == 0,
+            selection_reason: None,
+        }
+    }
+
+    fn query(path: &str) -> Query {
+        Query::from_uri(&path.parse().unwrap())
+    }
+
+    #[test]
+    fn logs_page_reports_total_facets_and_pages_without_overlap() {
+        // Newest first, as the snapshot delivers them.
+        let rows: Vec<_> = (0..10u128).rev().map(|i| {
+            row(i, if i % 2 == 0 { "alpha" } else { "beta" }, if i == 9 { 500 } else { 200 }, i as u64 * 10)
+        }).collect();
+        let q = query("/v1/logs?provider=alpha,beta&limit=4");
+        let (page1, total, facets) = logs_page(&rows, &q, 0, 4);
+        assert_eq!(total, 10);
+        assert_eq!(page1.iter().map(|e| e.ts_ms).collect::<Vec<_>>(), vec![9, 8, 7, 6]);
+        let (page3, _, _) = logs_page(&rows, &q, 8, 4);
+        assert_eq!(page3.iter().map(|e| e.ts_ms).collect::<Vec<_>>(), vec![1, 0]);
+        // Past-the-end offset: empty page, true total (no wrap, no error).
+        let (past, total, _) = logs_page(&rows, &q, 50, 4);
+        assert!(past.is_empty() && total == 10);
+        // Facets cover the matched set, not the page, and sum to total.
+        let providers = facets["provider"]["values"].as_array().unwrap();
+        assert_eq!(providers.iter().map(|v| v["count"].as_u64().unwrap()).sum::<u64>(), 10);
+        assert_eq!(facets["provider"]["distinct"], 2);
+        assert_eq!(facets["status_class"]["values"][0], serde_json::json!({"value": "2xx", "count": 9}));
+        assert_eq!(facets["combo"]["distinct"], 2, "(none) bucket keeps plain rows counted");
+    }
+
+    #[test]
+    fn logs_query_searches_text_and_bounds_time_and_latency() {
+        let rows = vec![row(100, "alpha", 200, 50), row(200, "beta", 429, 900), row(300, "alpha", 200, 5)];
+        let (_, total, _) = logs_page(&rows, &query("/v1/logs?q=BETA"), 0, 10);
+        assert_eq!(total, 1, "q matches provider case-insensitively");
+        let (_, total, _) = logs_page(&rows, &query("/v1/logs?q=429"), 0, 10);
+        assert_eq!(total, 1, "q matches the status code");
+        let (_, total, _) = logs_page(&rows, &query("/v1/logs?since_ms=150&until_ms=250"), 0, 10);
+        assert_eq!(total, 1);
+        let (_, total, _) = logs_page(&rows, &query("/v1/logs?min_latency_ms=100&class=4"), 0, 10);
+        assert_eq!(total, 1);
+        let (_, total, _) = logs_page(&rows, &query("/v1/logs?account=acct-alpha&endpoint=/v1/chat/completions"), 0, 10);
+        assert_eq!(total, 2);
+        let (_, total, _) = logs_page(&rows, &query("/v1/logs?status=200,429"), 0, 10);
+        assert_eq!(total, 3, "comma facet is OR within the facet");
+    }
+
+    #[test]
+    fn route_latency_groups_by_endpoint_with_percentiles() {
+        let mut rows: Vec<_> = (1..=100u128).map(|i| row(i, "alpha", if i > 90 { 500 } else { 200 }, i as u64)).collect();
+        let mut legacy = row(0, "alpha", 200, 7);
+        legacy.endpoint = String::new();
+        rows.push(legacy);
+        let routes = route_latency(&rows);
+        assert_eq!(routes.len(), 2);
+        let chat = &routes[0];
+        assert_eq!(chat["route"], "/v1/chat/completions");
+        assert_eq!(chat["requests"], 100);
+        assert_eq!(chat["errors"], 10);
+        assert_eq!(chat["error_rate"], 10.0);
+        assert_eq!(chat["p50_latency_ms"], 50);
+        assert_eq!(chat["p95_latency_ms"], 95);
+        assert_eq!(chat["p99_latency_ms"], 99);
+        assert_eq!(chat["max_latency_ms"], 100);
+        assert_eq!(routes[1]["route"], "(unknown)", "pre-endpoint rows stay visible");
+        assert_eq!(percentile_ms(&[], 95), 0);
+        assert_eq!(latency_summary(vec![])["sampled"], 0);
+        assert_eq!(latency_summary(vec![10, 20, 30])["avg_ms"], 20);
+    }
+
+    #[test]
+    fn audit_page_filters_and_pages_the_whole_ring() {
+        let rows: Vec<_> = (0..6u128).map(|i| AuditEntry {
+            ts_ms: i,
+            action: if i % 2 == 0 { "key.create".into() } else { "combo.upsert".into() },
+            detail: format!("thing {i}"),
+            ok: i != 5,
+        }).collect();
+        let (page, total) = audit_page(&rows, &query("/v1/audit?action=key.create,combo.upsert&ok=false"), 0, 10);
+        assert_eq!(total, 1);
+        assert_eq!(page[0].ts_ms, 5);
+        let (page, total) = audit_page(&rows, &query("/v1/audit?q=THING%203"), 0, 10);
+        assert_eq!((total, page[0].ts_ms), (1, 3));
+        let (page, total) = audit_page(&rows, &query("/v1/audit"), 4, 10);
+        assert_eq!((total, page.len()), (6, 2));
+    }
+}
+
+#[cfg(test)]
 mod combo_log_filter_tests {
     use crate::state::RequestLogEntry;
 
@@ -2707,5 +3335,117 @@ fn sidebar_item_path_sections_are_served_routes() {
         assert!(is_dashboard_route(section), "{section} must serve the shell");
     }
     assert!(!is_dashboard_route("no-such-section"));
+}
+
+#[test]
+fn analytics_range_parses_ui_and_explicit_forms_and_rejects_junk() {
+    // No param and `all` are the full durable window.
+    for raw in [None, Some(""), Some("all"), Some("ALL")] {
+        let r = parse_analytics_range(raw).unwrap();
+        assert_eq!(r.label, "all");
+        assert_eq!(r.window_ms, None);
+    }
+    // The Usage selector's bare numbers mean days; 1 is a rolling 24h.
+    let r = parse_analytics_range(Some("1")).unwrap();
+    assert_eq!(r.label, "1d");
+    assert_eq!(r.window_ms, Some(86_400_000));
+    let r = parse_analytics_range(Some("7d")).unwrap();
+    assert_eq!(r.label, "7d");
+    assert_eq!(r.window_ms, Some(7 * 86_400_000));
+    assert_eq!(r.read_days, 8, "rolling 7d spans 8 calendar day files");
+    let r = parse_analytics_range(Some("24h")).unwrap();
+    assert_eq!(r.label, "24h");
+    assert_eq!(r.window_ms, Some(86_400_000));
+    // Junk is a 400, never a silent fall-back to all.
+    for raw in ["bogus", "0", "0d", "-7d", "366d", "8761h", "7w", "1.5d"] {
+        assert!(parse_analytics_range(Some(raw)).is_err(), "{raw} rejected");
+    }
+}
+
+fn analytics_test_entry(
+    ts_ms: u128,
+    provider: Option<&str>,
+    routed: Option<&str>,
+    status: u16,
+    prompt: u64,
+    completion: u64,
+) -> crate::state::RequestLogEntry {
+    crate::state::RequestLogEntry {
+        ts_ms,
+        model: routed.unwrap_or("combo-x").into(),
+        combo: None,
+        combo_known: true,
+        routed_model: routed.map(str::to_string),
+        provider: provider.map(str::to_string),
+        account: None,
+        requester: None,
+        api_key_id: None,
+        endpoint: "/v1/chat/completions".into(),
+        reasoning_effort: None,
+        client_ip: None,
+        status,
+        latency_ms: 10,
+        tokens_saved: 0,
+        compressed: false,
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+        neurons: 0.0,
+        stream: false,
+        selection_reason: None,
+    }
+}
+
+#[test]
+fn analytics_entries_merge_durable_and_ring_without_double_counting() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    let now = crate::server::security::now_ms();
+    let day = 86_400_000u128;
+
+    // One entry in both sources (flushed), one only on disk (10 days old,
+    // past ring/restart), one only in the ring (not yet flushed).
+    // Just over a day old: inside 7d, outside the rolling 24h window
+    // (an entry exactly 24h old is on the inclusive boundary).
+    let both = analytics_test_entry(now - day - 60_000, Some("ollama"), Some("ollama/m"), 200, 10, 5);
+    let disk_only = analytics_test_entry(now - 10 * day, Some("ollama"), Some("ollama/m"), 200, 20, 5);
+    let ring_only = analytics_test_entry(now - 60_000, Some("ollama"), Some("ollama/m"), 200, 30, 5);
+
+    let history_dir = dir.path().join("history");
+    std::fs::create_dir_all(&history_dir).unwrap();
+    for (seq, e) in [&both, &disk_only].iter().enumerate() {
+        let record = crate::history::HistoryRecord::from_entry(e, seq as u64, 1);
+        let file = history_dir.join(format!("{}.jsonl", crate::history::day_key(e.ts_ms)));
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+        writeln!(f, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+    }
+    state.log_request(both);
+    state.log_request(ring_only);
+
+    let all = parse_analytics_range(Some("all")).unwrap();
+    let (entries, durable, ring) = analytics_entries(&state, &all, now);
+    assert_eq!((durable, ring), (2, 1));
+    assert_eq!(entries.len(), 3, "flushed entry counted once, not twice");
+    assert_eq!(
+        entries.iter().map(|e| e.prompt_tokens).sum::<u64>(),
+        60,
+        "oldest first, all three windows' tokens"
+    );
+
+    // Rolling 7d excludes the 10-day-old disk entry but keeps both recent
+    // sources merged.
+    let week = parse_analytics_range(Some("7d")).unwrap();
+    let (entries, durable, ring) = analytics_entries(&state, &week, now);
+    assert_eq!((durable, ring), (1, 1));
+    assert_eq!(entries.len(), 2);
+
+    // 24h excludes yesterday's flushed entry too.
+    let day_range = parse_analytics_range(Some("24h")).unwrap();
+    let (entries, _, _) = analytics_entries(&state, &day_range, now);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].prompt_tokens, 30);
 }
 }

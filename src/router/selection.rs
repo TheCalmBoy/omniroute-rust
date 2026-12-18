@@ -212,6 +212,9 @@ pub enum SelectionReason {
     /// Combo step pinned this connection (`connection_id` on the step);
     /// smart selection was not consulted for the step.
     StepPinned,
+    /// Combo step restricted dispatch to an account subset
+    /// (`allowed_connection_ids`); smart selection chose within it.
+    StepSubset,
 }
 
 impl SelectionReason {
@@ -226,6 +229,7 @@ impl SelectionReason {
             Self::RoundRobin => "round-robin",
             Self::OnlyAccount => "only-account",
             Self::StepPinned => "step-pinned",
+            Self::StepSubset => "step-subset",
         }
     }
 }

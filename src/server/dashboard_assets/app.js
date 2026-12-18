@@ -194,7 +194,7 @@ const NAV = [
   ]},
   { title: 'Quota & cost', k: 'quotaCostSection', items: [
     { id: 'quota', p: 'quota', k: 'quotaMerged', icon: 'tune', label: 'Quota', sub: 'Provider quota · limits · sharing' },
-    { id: 'costs-free-tiers', p: 'freetiers', k: 'costsFreeTiers', icon: 'request_quote', label: 'Free tiers', sub: 'Free-tier catalog', pending: true },
+    { id: 'costs-free-tiers', p: 'freetiers', k: 'costsFreeTiers', icon: 'request_quote', label: 'Free tiers', sub: 'Free-tier catalog · updates' },
   ]},
   { title: 'Observe', k: 'observeSection', items: [
     { id: 'analytics', p: 'usage', k: 'usage', icon: 'analytics', label: 'Usage', sub: 'Analytics · providers · combos · cache' },

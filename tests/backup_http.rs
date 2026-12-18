@@ -43,6 +43,7 @@ fn test_config(dir: &std::path::Path) -> Config {
         model_catalog_auto_update: false,
         model_catalog_ttl_hours: 24,
         model_catalog_url: omniroute_rust::model_catalog::CATALOG_URL.to_string(),
+        free_catalog_sync_url: omniroute_rust::free_catalog_sync::MNFST_DATA_URL.to_string(),
         provider_sync_auto_update: false,
         provider_sync_ttl_seconds: omniroute_rust::config::DEFAULT_PROVIDER_SYNC_TTL_SECONDS,
         aa_api_key: None,
@@ -54,6 +55,7 @@ fn test_config(dir: &std::path::Path) -> Config {
             strategy: Some("priority".into()),
             providers: vec![],
             models: vec![],
+            ..Default::default()
         }],
         log_level: "info".into(),
         ..Default::default()

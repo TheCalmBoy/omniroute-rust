@@ -95,6 +95,37 @@ pub struct ComboConfig {
     pub providers: Vec<String>,
     #[serde(default)]
     pub models: Vec<String>,
+    /// Operator note shown on the combo row (display only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Extra same-candidate attempts after a retryable failure
+    /// (429/408/5xx), 0..=5; see `ComboRuntimeConfig`.
+    #[serde(default, alias = "maxRetries", alias = "retries")]
+    pub max_retries: u32,
+    /// Pause before each same-candidate retry, milliseconds, 0..=30000.
+    #[serde(default, alias = "retryDelayMs")]
+    pub retry_delay_ms: u64,
+    /// `false` returns a surviving 429 instead of trying the next
+    /// candidate. Absent = fail over (the historical behaviour).
+    #[serde(default, alias = "failoverOn429", skip_serializing_if = "Option::is_none")]
+    pub failover_on_429: Option<bool>,
+}
+
+impl ComboConfig {
+    /// The runtime behaviour the dispatch loop honours for this combo.
+    /// Out-of-range TOML values are clamped to the validated bounds
+    /// rather than failing config load.
+    pub fn runtime_config(&self) -> crate::server::combos_admin::ComboRuntimeConfig {
+        crate::server::combos_admin::ComboRuntimeConfig {
+            max_retries: self
+                .max_retries
+                .min(crate::server::combos_admin::MAX_COMBO_RETRIES),
+            retry_delay_ms: self
+                .retry_delay_ms
+                .min(crate::server::combos_admin::MAX_COMBO_RETRY_DELAY_MS),
+            failover_on_429: self.failover_on_429.unwrap_or(true),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -543,6 +574,9 @@ pub struct Config {
     pub model_catalog_auto_update: bool,
     pub model_catalog_ttl_hours: u64,
     pub model_catalog_url: String,
+    /// mnfst data.json URL for opt-in free-catalog sync (phase 3). The
+    /// URL alone never enables sync; the persisted opt-in does.
+    pub free_catalog_sync_url: String,
     /// Discover the anonymous OpenCode Zen free roster from the live directory.
     pub opencode_free_auto_update: bool,
     pub opencode_free_ttl_seconds: u64,
@@ -805,6 +839,7 @@ impl Default for Config {
             model_catalog_auto_update: true,
             model_catalog_ttl_hours: 24,
             model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
+            free_catalog_sync_url: crate::free_catalog_sync::MNFST_DATA_URL.to_string(),
             opencode_free_auto_update: true,
             opencode_free_ttl_seconds: crate::opencode_free::DEFAULT_REFRESH_SECONDS,
             opencode_free_url: crate::opencode_free::ZEN_BASE_URL.to_string(),
@@ -942,6 +977,8 @@ impl Config {
             .unwrap_or(24);
         let model_catalog_url = env_get("OMNIROUTE_MODEL_CATALOG_URL")
             .unwrap_or_else(|| crate::model_catalog::CATALOG_URL.to_string());
+        let free_catalog_sync_url = env_get("OMNIROUTE_FREE_CATALOG_SYNC_URL")
+            .unwrap_or_else(|| crate::free_catalog_sync::MNFST_DATA_URL.to_string());
         // OpenCode lanes: the anonymous Zen free roster is discovered from the
         // live directory (~7 KB), so its cadence can be much shorter than the
         // models.dev capability catalog.
@@ -1051,6 +1088,7 @@ impl Config {
             model_catalog_auto_update,
             model_catalog_ttl_hours,
             model_catalog_url,
+            free_catalog_sync_url,
             opencode_free_auto_update,
             opencode_free_ttl_seconds,
             opencode_free_url,

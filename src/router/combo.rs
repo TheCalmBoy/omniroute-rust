@@ -5,7 +5,7 @@
 //! The strategy decides the candidate ordering; MAX_COMBO_DEPTH bounds how
 //! deep a chain may recurse; MAX_GLOBAL_ATTEMPTS bounds total upstream tries.
 
-use crate::server::combos_admin::ComboTarget;
+use crate::server::combos_admin::{ComboRuntimeConfig, ComboTarget, ManagedCombo};
 use crate::state::AppState;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -229,6 +229,32 @@ pub struct Candidate {
     /// this managed connection may serve the candidate. `None` = any
     /// account of the provider, chosen by smart selection as before.
     pub pinned_connection_id: Option<String>,
+    /// Per-step account subset (`allowed_connection_ids` on the dashboard
+    /// step): only these managed connections may serve the candidate,
+    /// smart selection choosing among them. Empty = unrestricted. When
+    /// both a pin and a subset reach one candidate (nested steps of
+    /// different kinds), both must be satisfied.
+    pub allowed_connection_ids: Vec<String>,
+}
+
+impl Candidate {
+    /// May this managed connection serve the candidate? The pin (if any)
+    /// and the subset (if non-empty) both apply.
+    pub fn account_allowed(&self, connection_id: &str) -> bool {
+        self.pinned_connection_id
+            .as_deref()
+            .is_none_or(|pin| pin == connection_id)
+            && (self.allowed_connection_ids.is_empty()
+                || self
+                    .allowed_connection_ids
+                    .iter()
+                    .any(|id| id == connection_id))
+    }
+
+    /// Is the candidate restricted to specific account(s) at all?
+    pub fn account_restricted(&self) -> bool {
+        self.pinned_connection_id.is_some() || !self.allowed_connection_ids.is_empty()
+    }
 }
 
 /// Shared round-robin cursor across combos.
@@ -1320,6 +1346,12 @@ fn expand_groups(
                     if candidate.pinned_connection_id.is_none() {
                         candidate.pinned_connection_id = meta.connection_id.clone();
                     }
+                    // Innermost subset wins: an outer step's subset only
+                    // applies when the expanded candidate carries none.
+                    if candidate.allowed_connection_ids.is_empty() {
+                        candidate.allowed_connection_ids =
+                            meta.allowed_connection_ids.clone();
+                    }
                 }
                 out.push(StepGroup {
                     weight: candidate.weight,
@@ -1380,6 +1412,12 @@ fn expand_groups(
                         if candidate.pinned_connection_id.is_none() {
                             candidate.pinned_connection_id = meta.connection_id.clone();
                         }
+                        // Innermost subset wins: an outer step's subset only
+                        // applies when the expanded candidate carries none.
+                        if candidate.allowed_connection_ids.is_empty() {
+                            candidate.allowed_connection_ids =
+                                meta.allowed_connection_ids.clone();
+                        }
                     }
                 }
                 let block_weight = candidates.iter().map(|c| c.weight).sum();
@@ -1414,6 +1452,9 @@ fn expand_groups(
                 quota_only: meta.is_some_and(|t| t.fallback_only_on_quota_exhaustion),
                 decision_reason: None,
                 pinned_connection_id: meta.and_then(|t| t.connection_id.clone()),
+                allowed_connection_ids: meta
+                    .map(|t| t.allowed_connection_ids.clone())
+                    .unwrap_or_default(),
             }],
         });
     }
@@ -1557,6 +1598,7 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
                 quota_only: false,
                 decision_reason: None,
                 pinned_connection_id: None,
+                allowed_connection_ids: Vec::new(),
             });
         }
         out
@@ -1685,6 +1727,7 @@ pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
             quota_only: false,
             decision_reason: None,
             pinned_connection_id: None,
+            allowed_connection_ids: Vec::new(),
         })
         .collect()
 }
@@ -1866,6 +1909,7 @@ pub fn resolve_candidates_with_features(
             quota_only: false,
             decision_reason: None,
             pinned_connection_id: None,
+            allowed_connection_ids: Vec::new(),
         });
         // fallback chain: other keyed providers with the same wire format
         //
@@ -1901,6 +1945,7 @@ pub fn resolve_candidates_with_features(
                     quota_only: false,
                     decision_reason: None,
                     pinned_connection_id: None,
+                    allowed_connection_ids: Vec::new(),
                 });
             }
         }
@@ -1926,6 +1971,210 @@ pub fn resolve_candidates_with_features(
                 quota_only: false,
                 decision_reason: None,
                 pinned_connection_id: None,
+                allowed_connection_ids: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+
+/// Runtime behaviour (retries / retry delay / failover-on-429) of the
+/// named combo: dashboard-managed first, then `omniroute.toml`, else the
+/// historical defaults (no retries, fail over on 429). The outermost
+/// combo a request names owns these values; a nested combo's own values
+/// do not apply while it is a step of another combo.
+pub fn combo_runtime_config(state: &AppState, name: &str) -> ComboRuntimeConfig {
+    let bare = name.strip_prefix("combo/").unwrap_or(name);
+    if let Some(combo) = state.combos.list().into_iter().find(|c| c.name == bare) {
+        return combo.runtime_config();
+    }
+    if let Some(combo) = state.config.combos.iter().find(|c| c.name == bare) {
+        return combo.runtime_config();
+    }
+    ComboRuntimeConfig::default()
+}
+
+/// Resolve an *unsaved* combo definition (the editor's dry-run): the same
+/// expansion and ordering a request naming it would get, without storing
+/// anything and without advancing round-robin cursors or rolling the
+/// random strategies (`PreviewGuard`), so previewing edits never changes
+/// where the next real request starts.
+pub fn resolve_unsaved_combo(state: &AppState, combo: &ManagedCombo) -> Vec<Candidate> {
+    let _preview = PreviewGuard::enter();
+    let name = combo.name.trim();
+    let providers = if combo.targets.is_empty() {
+        combo.providers.clone()
+    } else {
+        combo.member_specs()
+    };
+    if providers.is_empty() {
+        return Vec::new();
+    }
+    let parsed = parse_with_registry(state, name);
+    candidates_for_combo(
+        state,
+        name,
+        combo.strategy.as_deref(),
+        &providers,
+        &combo.models,
+        &combo.targets,
+        name,
+        &parsed,
+        None,
+        None,
+    )
+    .unwrap_or_default()
+}
+
+/// Why one step of a combo would not serve right now (dry-run output).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComboSkipReason {
+    pub target: String,
+    pub reason: String,
+}
+
+/// Why a resolved candidate would be skipped at dispatch right now, if it
+/// would: circuit/cooldown, model ban or cooldown, a missing pinned
+/// connection, or the quota-only reserve gate.
+pub fn candidate_skip_reason(state: &AppState, candidate: &Candidate) -> Option<String> {
+    if candidate.quota_only {
+        return Some(
+            "quota-only fallback held until an earlier candidate exhausts quota".to_string(),
+        );
+    }
+    if let Some(pin) = &candidate.pinned_connection_id {
+        match state.provider_connections.get(pin) {
+            None => return Some(format!("pinned connection {pin} does not exist")),
+            Some(connection) if !connection.enabled => {
+                return Some(format!("pinned connection {pin} is disabled"))
+            }
+            _ => {}
+        }
+    }
+    if !candidate.allowed_connection_ids.is_empty() && candidate.pinned_connection_id.is_none() {
+        let any_usable = candidate.allowed_connection_ids.iter().any(|id| {
+            state
+                .provider_connections
+                .get(id)
+                .is_some_and(|connection| connection.enabled)
+        });
+        if !any_usable {
+            return Some(format!(
+                "none of the {} allowed connections exists and is enabled",
+                candidate.allowed_connection_ids.len()
+            ));
+        }
+    }
+    if state.circuits.is_model_banned(&candidate.provider, &candidate.model) {
+        return Some("model banned".to_string());
+    }
+    if !state.circuits.is_available(&candidate.provider) {
+        let wait = state.circuits.cooldown_remaining_ms(&candidate.provider);
+        return Some(format!("provider unavailable, retry in {wait}ms"));
+    }
+    if state.circuits.is_model_cooling(&candidate.provider, &candidate.model) {
+        let wait = state
+            .circuits
+            .model_cooldown_remaining_ms(&candidate.provider, &candidate.model);
+        return Some(format!("model cooling, retry in {wait}ms"));
+    }
+    None
+}
+
+/// Per-step skip reasons for a combo definition (saved or unsaved), so a
+/// dry-run explains steps that never reach the candidate chain — disabled,
+/// outside active hours, self-referencing, unknown, hidden — as well as
+/// resolved steps a live gate would skip. Steps that would serve are
+/// omitted.
+pub fn combo_step_skip_reasons(
+    state: &AppState,
+    combo: &ManagedCombo,
+    candidates: &[Candidate],
+) -> Vec<ComboSkipReason> {
+    let now = crate::router::schedule::now_unix();
+    let mut out = Vec::new();
+    // Structured steps when present; otherwise the legacy provider specs
+    // as enabled, unscheduled steps.
+    let steps: Vec<ComboTarget> = if combo.targets.is_empty() {
+        combo
+            .providers
+            .iter()
+            .map(|spec| ComboTarget { target: spec.clone(), enabled: true, ..Default::default() })
+            .collect()
+    } else {
+        combo.targets.clone()
+    };
+    for step in &steps {
+        let spec = step.target.trim();
+        if spec.is_empty() {
+            continue;
+        }
+        let mut reasons: Vec<String> = Vec::new();
+        if !step.enabled {
+            reasons.push("step disabled".to_string());
+        }
+        if let Some(schedule) = &step.schedule {
+            if !schedule.is_active_at(now) {
+                reasons.push("outside its active hours".to_string());
+            }
+        }
+        let bare = spec
+            .rsplit_once('=')
+            .map(|(head, _)| head)
+            .filter(|head| !head.is_empty())
+            .unwrap_or(spec);
+        let nested_name = bare.strip_prefix("combo/").unwrap_or(bare);
+        if nested_name == combo.name.trim() {
+            reasons.push("self-reference (skipped at dispatch)".to_string());
+        }
+        let (provider, model, _) = parse_provider_spec(spec);
+        let is_leaf = state.registry.contains(&provider)
+            || state.registry.contains(&state.resolve_provider_token(&provider));
+        if !is_leaf
+            && !AUTO_COMBO_NAMES.contains(&bare)
+            && combo_reference(state, bare).is_none()
+            && nested_name != combo.name.trim()
+        {
+            reasons.push("unknown provider or combo".to_string());
+        }
+        if is_leaf {
+            if let Some(model) = &model {
+                let provider = state.resolve_provider_token(&provider);
+                if state.model_is_hidden(&provider, model) {
+                    reasons.push("model hidden".to_string());
+                }
+            }
+        }
+        if reasons.is_empty() {
+            // The step resolves; report a live gate on its candidate(s).
+            // A nested/auto step expands to several candidates: it is only
+            // skipped when every expanded candidate is gated.
+            let expanded: Vec<&Candidate> = candidates
+                .iter()
+                .filter(|c| {
+                    format!("{}/{}", c.provider, c.model) == bare
+                        || (!is_leaf && c.combo.as_deref() == Some(combo.name.trim()))
+                })
+                .collect();
+            if is_leaf {
+                if let Some(candidate) = expanded.first() {
+                    if let Some(reason) = candidate_skip_reason(state, candidate) {
+                        reasons.push(reason);
+                    }
+                }
+            } else if !expanded.is_empty()
+                && expanded
+                    .iter()
+                    .all(|c| candidate_skip_reason(state, c).is_some())
+            {
+                reasons.push("every expanded candidate is currently gated".to_string());
+            }
+        }
+        if !reasons.is_empty() {
+            out.push(ComboSkipReason {
+                target: spec.to_string(),
+                reason: reasons.join("; "),
             });
         }
     }
@@ -1949,6 +2198,7 @@ mod load_order_tests {
             quota_only: false,
             decision_reason: None,
             pinned_connection_id: None,
+            allowed_connection_ids: Vec::new(),
         }
     }
 
@@ -2444,6 +2694,7 @@ mod tests {
             quota_only: false,
             decision_reason: None,
             pinned_connection_id: None,
+            allowed_connection_ids: Vec::new(),
         };
         let features = RequestFeatures {
             needs_vision: true,
@@ -2493,6 +2744,7 @@ mod tests {
             quota_only: false,
             decision_reason: None,
             pinned_connection_id: None,
+            allowed_connection_ids: Vec::new(),
         };
         let _busy: Vec<_> = (0..3)
             .map(|_| state.circuits.begin_request_guard("busy"))
@@ -2599,6 +2851,7 @@ mod tests {
             quota_only: false,
             decision_reason: None,
             pinned_connection_id: None,
+            allowed_connection_ids: Vec::new(),
         };
         for strategy in ["context-optimized", "context"] {
             let ordered = order_candidates(
@@ -2794,6 +3047,7 @@ mod tests {
                 default_model: None,
                 tags: vec![],
                 created_at_ms: 0,
+                ..Default::default()
             });
     }
 
@@ -2813,6 +3067,7 @@ mod tests {
                 default_model: None,
                 tags: vec![],
                 created_at_ms: 0,
+                ..Default::default()
             });
     }
 
@@ -3086,6 +3341,7 @@ mod tests {
                 default_model: None,
                 tags: vec![],
                 created_at_ms: 0,
+                ..Default::default()
             });
         };
         store(
@@ -3120,6 +3376,131 @@ mod tests {
         );
         assert_eq!(pin_of("claude-sonnet-4"), Some("conn-leaf"));
         assert_eq!(pin_of("gpt-4o-mini"), None, "unpinned stays unpinned");
+    }
+
+
+    #[test]
+    fn a_step_subset_rides_on_the_candidate_and_innermost_wins() {
+        use crate::server::combos_admin::{ComboTarget, ManagedCombo};
+        let state = AppState::for_tests(Vec::new(), None);
+        let subset = |spec: &str, ids: &[&str]| ComboTarget {
+            target: spec.to_string(),
+            enabled: true,
+            allowed_connection_ids: ids.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        };
+        let store = |name: &str, targets: Vec<ComboTarget>| {
+            state.combos.upsert(ManagedCombo {
+                id: format!("combo_test_{name}"),
+                name: name.to_string(),
+                strategy: Some("priority".into()),
+                providers: vec![],
+                models: vec![],
+                targets,
+                enabled: true,
+                default_model: None,
+                tags: vec![],
+                created_at_ms: 0,
+                ..Default::default()
+            });
+        };
+        store(
+            "inner-sub",
+            vec![
+                subset("openai/gpt-4o", &["conn-a", "conn-b"]),
+                subset("groq/llama-3.1-8b-instant", &[]),
+            ],
+        );
+        store(
+            "outer-sub",
+            vec![
+                subset("inner-sub", &["conn-outer"]),
+                subset("anthropic/claude-sonnet-4", &["conn-leaf"]),
+                subset("openai/gpt-4o-mini", &[]),
+            ],
+        );
+        let candidates = resolve_candidates(&state, "outer-sub");
+        let subset_of = |model: &str| {
+            candidates
+                .iter()
+                .find(|c| c.model == model)
+                .unwrap_or_else(|| panic!("{model} in {candidates:?}"))
+                .allowed_connection_ids
+                .clone()
+        };
+        assert_eq!(
+            subset_of("gpt-4o"),
+            vec!["conn-a", "conn-b"],
+            "innermost subset wins over the outer step's"
+        );
+        assert_eq!(
+            subset_of("llama-3.1-8b-instant"),
+            vec!["conn-outer"],
+            "outer subset fills an unrestricted nested step"
+        );
+        assert_eq!(subset_of("claude-sonnet-4"), vec!["conn-leaf"]);
+        assert!(subset_of("gpt-4o-mini").is_empty(), "empty stays unrestricted");
+
+        // account_allowed: subset membership, pin intersection.
+        let restricted = candidates.iter().find(|c| c.model == "gpt-4o").unwrap();
+        assert!(restricted.account_allowed("conn-a"));
+        assert!(!restricted.account_allowed("conn-outer"));
+        assert!(restricted.account_restricted());
+        let open = candidates.iter().find(|c| c.model == "gpt-4o-mini").unwrap();
+        assert!(open.account_allowed("anything"));
+        assert!(!open.account_restricted());
+    }
+
+    #[test]
+    fn an_unsaved_combo_dry_runs_with_skip_reasons_and_stores_nothing() {
+        use crate::server::combos_admin::{ComboTarget, ManagedCombo};
+        let state = AppState::for_tests(Vec::new(), None);
+        let step = |spec: &str, enabled: bool| ComboTarget {
+            target: spec.to_string(),
+            enabled,
+            ..Default::default()
+        };
+        let draft = ManagedCombo {
+            name: "draft".into(),
+            strategy: Some("priority".into()),
+            targets: vec![
+                step("openai/gpt-4o", true),
+                step("groq/llama-3.1-8b-instant", false),
+                step("draft", true),
+                step("no-such-provider/model", true),
+            ],
+            max_retries: 2,
+            failover_on_429: false,
+            ..Default::default()
+        };
+        let candidates = resolve_unsaved_combo(&state, &draft);
+        let ids: Vec<String> = candidates
+            .iter()
+            .map(|c| format!("{}/{}", c.provider, c.model))
+            .collect();
+        assert!(ids.contains(&"openai/gpt-4o".to_string()), "{ids:?}");
+        assert!(
+            !ids.iter().any(|id| id.starts_with("groq/")),
+            "disabled step stays out: {ids:?}"
+        );
+        assert!(
+            state.combos.list().iter().all(|c| c.name != "draft"),
+            "dry-run must not persist the draft"
+        );
+        let reasons = combo_step_skip_reasons(&state, &draft, &candidates);
+        let reason_for = |target: &str| {
+            reasons
+                .iter()
+                .find(|r| r.target == target)
+                .map(|r| r.reason.clone())
+        };
+        assert!(reason_for("groq/llama-3.1-8b-instant")
+            .is_some_and(|r| r.contains("disabled")), "{reasons:?}");
+        assert!(reason_for("draft").is_some_and(|r| r.contains("self-reference")), "{reasons:?}");
+        assert!(reason_for("no-such-provider/model")
+            .is_some_and(|r| r.contains("unknown")), "{reasons:?}");
+        assert_eq!(draft.runtime_config().max_retries, 2);
+        assert!(!draft.runtime_config().failover_on_429);
     }
 
     #[test]
@@ -3305,6 +3686,7 @@ mod tests {
             strategy: Some("priority".into()),
             providers: vec!["anthropic/claude-sonnet-4-5".into(), "openai/gpt-4o".into()],
             models: vec!["claude-sonnet-4-5".into()],
+            ..Default::default()
         };
         let mut st = AppState::for_tests(vec![combo], None);
         st.config
@@ -3346,6 +3728,7 @@ mod tests {
             strategy: Some("priority".into()),
             providers: vec!["openai/gpt-4o".into(), "groq/gpt-4o".into()],
             models: vec![],
+            ..Default::default()
         };
         let mut st = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
         st.config.credentials.insert(
@@ -3502,6 +3885,7 @@ mod tests {
             strategy: Some("priority".into()),
             providers: vec![],
             models: vec![],
+            ..Default::default()
         };
         let mut state = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
         state.config.credentials.insert(
@@ -3531,6 +3915,7 @@ mod tests {
             strategy: Some("priority".into()),
             providers: vec![],
             models: vec!["gpt-4o-mini".into()],
+            ..Default::default()
         };
         let mut state = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
         state.config.credentials.insert(
@@ -3559,6 +3944,7 @@ mod tests {
             strategy: Some("priority".into()),
             providers: vec!["groq/custom-model-x".into()],
             models: vec![],
+            ..Default::default()
         };
         let state = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
         managed_combo_with_strategy(
@@ -3592,6 +3978,7 @@ mod preview_guard_tests {
             quota_only: false,
             decision_reason: None,
             pinned_connection_id: None,
+            allowed_connection_ids: Vec::new(),
         }
     }
 

@@ -57,7 +57,32 @@ pub struct ComboTarget {
         alias = "accountId"
     )]
     pub connection_id: Option<String>,
+    /// Per-step account subset: only these managed connections may serve
+    /// this step, chosen among themselves by smart selection (cache
+    /// affinity, quota headroom, load). Empty/absent = unrestricted (any
+    /// account of the provider). Mutually exclusive with the single
+    /// `connection_id` pin on the same step — setting both is rejected
+    /// at write time so the effective restriction is never ambiguous.
+    /// When every listed connection is missing, disabled, cooling, or
+    /// out of quota, the step is skipped and the chain fails over; an
+    /// account outside the subset is never substituted. On a nested
+    /// step the innermost combo's subset wins over an outer step's; an
+    /// outer pin/subset still intersects with an inner restriction of
+    /// the other kind.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "allowedConnectionIds",
+        alias = "allowed_account_ids",
+        alias = "allowedAccountIds"
+    )]
+    pub allowed_connection_ids: Vec<String>,
 }
+
+/// Cap on one step's account subset; a longer list is a config mistake,
+/// not a routing plan (the provider's whole pool is the unrestricted
+/// spelling).
+pub const MAX_ALLOWED_CONNECTION_IDS: usize = 64;
 
 /// Step cap for one combo. The dashboard editor grows a row per step, and a
 /// stored chain longer than this is a config mistake, not a routing plan.
@@ -99,6 +124,14 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
             ));
         }
     }
+    if let Some(description) = &combo.description {
+        if description.chars().count() > MAX_COMBO_DESCRIPTION_CHARS {
+            return Err(format!(
+                "combo description is longer than {MAX_COMBO_DESCRIPTION_CHARS} characters"
+            ));
+        }
+    }
+    combo.runtime_config().validate()?;
     if combo.targets.is_empty() && combo.providers.is_empty() && combo.models.is_empty() {
         return Err("a combo needs at least one provider or model".to_string());
     }
@@ -127,30 +160,51 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
         if let Some(schedule) = &target.schedule {
             schedule.validate().map_err(|e| format!("step {step}: {e}"))?;
         }
+        let check_connection_id = |field: &str, raw: &str| -> Result<(), String> {
+            let id = raw.trim();
+            if id.is_empty() {
+                return Err(format!("step {step} {field} must not be empty"));
+            }
+            if id.chars().count() > 200 {
+                return Err(format!(
+                    "step {step} {field} is longer than 200 characters"
+                ));
+            }
+            if id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!(
+                    "step {step} {field} must not contain whitespace or control characters"
+                ));
+            }
+            Ok(())
+        };
         if let Some(pin) = &target.connection_id {
-            let pin = pin.trim();
-            if pin.is_empty() {
-                return Err(format!("step {step} connection_id must not be empty"));
-            }
-            if pin.chars().count() > 200 {
-                return Err(format!(
-                    "step {step} connection_id is longer than 200 characters"
-                ));
-            }
-            if pin.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return Err(format!(
-                    "step {step} connection_id must not contain whitespace or control characters"
-                ));
-            }
+            check_connection_id("connection_id", pin)?;
+        }
+        if target.allowed_connection_ids.len() > MAX_ALLOWED_CONNECTION_IDS {
+            return Err(format!(
+                "step {step} allowed_connection_ids accepts at most {MAX_ALLOWED_CONNECTION_IDS} connections"
+            ));
+        }
+        for id in &target.allowed_connection_ids {
+            check_connection_id("allowed_connection_ids", id)?;
+        }
+        // Pin vs subset: one restriction spelling per step, explicitly.
+        // Both set would leave the operator guessing whether the pin must
+        // also be in the subset or overrides it.
+        if target.connection_id.is_some() && !target.allowed_connection_ids.is_empty() {
+            return Err(format!(
+                "step {step} sets both connection_id (single-account pin) and allowed_connection_ids (account subset); keep only one"
+            ));
         }
     }
     Ok(())
 }
 
-/// Write-time pin check against the live connection store.
+/// Write-time pin/subset check against the live connection store.
 ///
 /// [`validate_combo`] is pure shape validation; this is the stateful half
-/// the upsert handler runs before storing: a pin must name a connection
+/// the upsert handler runs before storing: a pin (and every subset
+/// member) must name a connection
 /// that exists, and when the step target is a leaf `provider/model` of a
 /// registered provider, that connection must belong to the provider —
 /// otherwise the step could never dispatch and the operator would only
@@ -166,20 +220,29 @@ pub fn validate_combo_pins(
     is_registered_provider: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
     for (index, target) in combo.targets.iter().enumerate() {
-        let Some(pin) = target
+        let step = index + 1;
+        // (field name for errors, connection id) for the pin and for
+        // every subset member: both spellings get the same existence and
+        // provider checks, so a subset cannot name a connection that
+        // could never serve the step.
+        let mut restricted: Vec<(&str, &str)> = Vec::new();
+        if let Some(pin) = target
             .connection_id
             .as_deref()
             .map(str::trim)
             .filter(|pin| !pin.is_empty())
-        else {
+        {
+            restricted.push(("connection_id", pin));
+        }
+        for id in &target.allowed_connection_ids {
+            let id = id.trim();
+            if !id.is_empty() {
+                restricted.push(("allowed_connection_ids", id));
+            }
+        }
+        if restricted.is_empty() {
             continue;
-        };
-        let step = index + 1;
-        let Some(provider) = connection_provider(pin) else {
-            return Err(format!(
-                "step {step} pins unknown connection_id '{pin}'"
-            ));
-        };
+        }
         let spec = target.target.trim();
         let spec = spec
             .rsplit_once('=')
@@ -187,13 +250,137 @@ pub fn validate_combo_pins(
             .filter(|head| !head.is_empty())
             .unwrap_or(spec);
         let target_provider = spec.split('/').next().unwrap_or(spec);
-        if is_registered_provider(target_provider) && provider != target_provider {
-            return Err(format!(
-                "step {step} pins connection '{pin}' of provider '{provider}', but the step targets provider '{target_provider}'"
-            ));
+        for (field, id) in restricted {
+            let Some(provider) = connection_provider(id) else {
+                return Err(format!(
+                    "step {step} {field} names unknown connection '{id}'"
+                ));
+            };
+            if is_registered_provider(target_provider) && provider != target_provider {
+                return Err(format!(
+                    "step {step} {field} names connection '{id}' of provider '{provider}', but the step targets provider '{target_provider}'"
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// Extra same-candidate attempts one combo may make after a retryable
+/// failure (429 / 408 / 5xx). Bounded so a combo cannot turn one client
+/// request into an unbounded upstream fan-out; the per-request attempt
+/// budget (`MAX_GLOBAL_ATTEMPTS`) still applies on top.
+pub const MAX_COMBO_RETRIES: u32 = 5;
+/// Longest pause between two attempts of the same candidate.
+pub const MAX_COMBO_RETRY_DELAY_MS: u64 = 30_000;
+/// Operator note shown on the combo row; display only, never routed on.
+pub const MAX_COMBO_DESCRIPTION_CHARS: usize = 500;
+
+/// Runtime behaviour of one combo, as the dispatch loop honours it.
+///
+/// Semantics (the outermost combo named by the request owns these; a
+/// nested combo's own values do not apply while it is a step):
+/// * `max_retries` — after a candidate fails with a retryable status
+///   (429, 408, or 5xx), dispatch that same candidate again, up to this
+///   many extra times, before failing over to the next candidate. The
+///   retry bypasses the cooldown the failure just recorded (the operator
+///   asked for the same candidate again) but not model bans or the quota
+///   gate. Client errors (other 4xx) are never retried: the next
+///   candidate gets its chance instead.
+/// * `retry_delay_ms` — pause before each such retry.
+/// * `failover_on_429` — when `false`, a 429 that survives the retries
+///   above ends the chain and is returned to the caller instead of
+///   trying the next candidate. Sibling-account rotation inside the
+///   candidate still happens first; this only governs moving on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComboRuntimeConfig {
+    #[serde(default)]
+    pub max_retries: u32,
+    #[serde(default)]
+    pub retry_delay_ms: u64,
+    #[serde(default = "yes")]
+    pub failover_on_429: bool,
+}
+
+impl Default for ComboRuntimeConfig {
+    fn default() -> Self {
+        Self { max_retries: 0, retry_delay_ms: 0, failover_on_429: true }
+    }
+}
+
+impl ComboRuntimeConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_retries > MAX_COMBO_RETRIES {
+            return Err(format!(
+                "max_retries must be between 0 and {MAX_COMBO_RETRIES}"
+            ));
+        }
+        if self.retry_delay_ms > MAX_COMBO_RETRY_DELAY_MS {
+            return Err(format!(
+                "retry_delay_ms must be between 0 and {MAX_COMBO_RETRY_DELAY_MS}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Statuses worth another attempt on the same candidate: rate limit,
+    /// request timeout, and server/transport failures. Other 4xx answer
+    /// the request shape, so repeating them only burns quota.
+    pub fn is_retryable_status(status: u16) -> bool {
+        status == 429 || status == 408 || status >= 500
+    }
+
+    /// May this candidate be dispatched again after `retries_done`
+    /// retries already ran for it in this request?
+    pub fn should_retry(&self, status: u16, retries_done: u32) -> bool {
+        Self::is_retryable_status(status) && retries_done < self.max_retries
+    }
+
+    /// Does this failure end the chain instead of failing over?
+    pub fn stops_chain(&self, status: u16) -> bool {
+        status == 429 && !self.failover_on_429
+    }
+}
+
+/// Keys a combo write may carry. Anything else is rejected at the API
+/// boundary instead of being silently dropped: an operator who sends
+/// `concurrency` or a per-step `timeout_ms` must learn the gateway does
+/// not honour it, not discover it from behaviour. (The stored file keeps
+/// the lenient parser, so an old/hand-edited combos.json still boots.)
+pub fn unknown_combo_fields(value: &serde_json::Value) -> Vec<String> {
+    const COMBO_KEYS: &[&str] = &[
+        "id", "name", "description", "strategy", "providers", "models",
+        "targets", "enabled", "default_model", "tags", "created_at_ms",
+        "max_retries", "maxRetries", "retries",
+        "retry_delay_ms", "retryDelayMs",
+        "failover_on_429", "failoverOn429",
+    ];
+    const TARGET_KEYS: &[&str] = &[
+        "target", "weight", "label", "hidden",
+        "fallback_only_on_quota_exhaustion", "schedule", "enabled",
+        "connection_id", "connectionId", "account_id", "accountId",
+        "allowed_connection_ids", "allowedConnectionIds",
+        "allowed_account_ids", "allowedAccountIds",
+    ];
+    let mut unknown = Vec::new();
+    let Some(obj) = value.as_object() else { return unknown };
+    for key in obj.keys() {
+        if !COMBO_KEYS.contains(&key.as_str()) {
+            unknown.push(key.clone());
+        }
+    }
+    if let Some(targets) = obj.get("targets").and_then(|t| t.as_array()) {
+        for (index, target) in targets.iter().enumerate() {
+            if let Some(step) = target.as_object() {
+                for key in step.keys() {
+                    if !TARGET_KEYS.contains(&key.as_str()) {
+                        unknown.push(format!("targets[{}].{key}", index));
+                    }
+                }
+            }
+        }
+    }
+    unknown
 }
 
 /// One dashboard-managed combo.
@@ -202,6 +389,9 @@ pub struct ManagedCombo {
     #[serde(default)]
     pub id: String,
     pub name: String,
+    /// Operator note shown on the combo row (display only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// priority | round-robin | fill-first | weighted | random | least-used |
     /// p2c | cost-optimized | lkgp | auto
     #[serde(default)]
@@ -223,8 +413,40 @@ pub struct ManagedCombo {
     /// context-handoff / thinking badges shown on the row
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Extra same-candidate attempts after a retryable failure; see
+    /// [`ComboRuntimeConfig`].
+    #[serde(default, alias = "maxRetries", alias = "retries")]
+    pub max_retries: u32,
+    /// Pause before each same-candidate retry, milliseconds.
+    #[serde(default, alias = "retryDelayMs")]
+    pub retry_delay_ms: u64,
+    /// `false` returns a surviving 429 to the caller instead of trying
+    /// the next candidate.
+    #[serde(default = "yes", alias = "failoverOn429")]
+    pub failover_on_429: bool,
     #[serde(default)]
     pub created_at_ms: u128,
+}
+
+impl Default for ManagedCombo {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            description: None,
+            strategy: None,
+            providers: Vec::new(),
+            models: Vec::new(),
+            targets: Vec::new(),
+            enabled: true,
+            default_model: None,
+            tags: Vec::new(),
+            max_retries: 0,
+            retry_delay_ms: 0,
+            failover_on_429: true,
+            created_at_ms: 0,
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -252,6 +474,12 @@ impl ManagedCombo {
     /// step order, so config readers and older clients still see the chain.
     fn normalize(&mut self) {
         self.name = self.name.trim().to_string();
+        if let Some(description) = self.description.as_mut() {
+            *description = description.trim().to_string();
+        }
+        if self.description.as_deref() == Some("") {
+            self.description = None;
+        }
         for target in &mut self.targets {
             target.target = target.target.trim().to_string();
             if let Some(label) = target.label.as_mut() {
@@ -266,6 +494,14 @@ impl ManagedCombo {
             if target.connection_id.as_deref() == Some("") {
                 target.connection_id = None;
             }
+            let mut seen: Vec<String> = Vec::new();
+            for id in target.allowed_connection_ids.drain(..) {
+                let id = id.trim().to_string();
+                if !id.is_empty() && !seen.contains(&id) {
+                    seen.push(id);
+                }
+            }
+            target.allowed_connection_ids = seen;
         }
         self.targets.retain(|t| !t.target.is_empty());
         if !self.targets.is_empty() {
@@ -276,6 +512,15 @@ impl ManagedCombo {
     /// Metadata attached to one member, matched on its spec string.
     pub fn target_for(&self, spec: &str) -> Option<&ComboTarget> {
         self.targets.iter().find(|t| t.target == spec)
+    }
+
+    /// The runtime behaviour the dispatch loop honours for this combo.
+    pub fn runtime_config(&self) -> ComboRuntimeConfig {
+        ComboRuntimeConfig {
+            max_retries: self.max_retries,
+            retry_delay_ms: self.retry_delay_ms,
+            failover_on_429: self.failover_on_429,
+        }
     }
 
     /// Deterministic strategies keep a fixed order; the rest are smart routers.
@@ -521,6 +766,7 @@ mod validation_tests {
             default_model: None,
             tags: Vec::new(),
             created_at_ms: 0,
+            ..Default::default()
         }
     }
 
@@ -622,7 +868,7 @@ mod validation_tests {
         assert!(validate_combo_pins(&pinned("conn-alpha"), lookup, registered).is_ok());
         let unknown = validate_combo_pins(&pinned("conn-gone"), lookup, registered)
             .expect_err("unknown pin must be refused on write");
-        assert!(unknown.contains("unknown connection_id"), "{unknown}");
+        assert!(unknown.contains("unknown connection"), "{unknown}");
         let mismatch = validate_combo_pins(&pinned("conn-beta"), lookup, registered)
             .expect_err("a pin from another provider can never dispatch");
         assert!(mismatch.contains("targets provider 'alpha'"), "{mismatch}");
@@ -635,6 +881,134 @@ mod validation_tests {
         );
     }
 
+
+
+
+    #[test]
+    fn an_account_subset_round_trips_and_is_validated() {
+        let parsed: ManagedCombo = serde_json::from_value(serde_json::json!({
+            "name": "coding",
+            "targets": [
+                {"target": "alpha/m", "allowedConnectionIds": ["conn-1", "conn-2"], "enabled": true},
+                {"target": "beta/m", "enabled": true}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.targets[0].allowed_connection_ids, vec!["conn-1", "conn-2"]);
+        assert!(parsed.targets[1].allowed_connection_ids.is_empty(), "empty = unrestricted");
+        let out = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(out["targets"][0]["allowed_connection_ids"], serde_json::json!(["conn-1", "conn-2"]));
+        assert!(out["targets"][1].get("allowed_connection_ids").is_none(), "unrestricted stays absent: {out}");
+        assert!(validate_combo(&parsed).is_ok());
+
+        let subset = |ids: Vec<&str>| {
+            let mut target = step("alpha/m");
+            target.allowed_connection_ids = ids.into_iter().map(str::to_string).collect();
+            combo("coding", vec![target])
+        };
+        assert!(validate_combo(&subset(vec!["conn-1"])).is_ok());
+        assert!(validate_combo(&subset(vec!["  "])).is_err(), "blank subset id");
+        assert!(validate_combo(&subset(vec!["conn 1"])).is_err(), "whitespace subset id");
+        let too_many: Vec<String> = (0..=MAX_ALLOWED_CONNECTION_IDS).map(|i| format!("c{i}")).collect();
+        let mut target = step("alpha/m");
+        target.allowed_connection_ids = too_many;
+        assert!(validate_combo(&combo("coding", vec![target])).is_err(), "subset cap");
+
+        // Pin vs subset on one step: explicit rejection, even when the
+        // pin is a member of the subset.
+        let mut both = step("alpha/m");
+        both.connection_id = Some("conn-1".to_string());
+        both.allowed_connection_ids = vec!["conn-1".to_string(), "conn-2".to_string()];
+        let err = validate_combo(&combo("coding", vec![both]))
+            .expect_err("pin + subset must be rejected");
+        assert!(err.contains("keep only one"), "{err}");
+
+        // Stateful checks cover every subset member.
+        let lookup = |pin: &str| match pin {
+            "conn-alpha" | "conn-alpha-2" => Some("alpha".to_string()),
+            "conn-beta" => Some("beta".to_string()),
+            _ => None,
+        };
+        let registered = |provider: &str| matches!(provider, "alpha" | "beta");
+        assert!(validate_combo_pins(&subset(vec!["conn-alpha", "conn-alpha-2"]), lookup, registered).is_ok());
+        let unknown = validate_combo_pins(&subset(vec!["conn-alpha", "conn-gone"]), lookup, registered)
+            .expect_err("unknown subset member must be refused on write");
+        assert!(unknown.contains("allowed_connection_ids"), "{unknown}");
+        let mismatch = validate_combo_pins(&subset(vec!["conn-beta"]), lookup, registered)
+            .expect_err("a subset member from another provider can never dispatch");
+        assert!(mismatch.contains("targets provider 'alpha'"), "{mismatch}");
+
+        // Normalize trims and dedupes, preserving order.
+        let mut saved = subset(vec![" conn-2 ", "conn-1", "conn-2", ""]);
+        saved.normalize();
+        assert_eq!(saved.targets[0].allowed_connection_ids, vec!["conn-2", "conn-1"]);
+    }
+
+    #[test]
+    fn runtime_config_is_validated_and_round_trips_with_aliases() {
+        let parsed: ManagedCombo = serde_json::from_value(serde_json::json!({
+            "name": "coding",
+            "description": "  prod chain  ",
+            "maxRetries": 2,
+            "retryDelayMs": 250,
+            "failoverOn429": false,
+            "targets": [{"target": "alpha/m", "enabled": true}]
+        }))
+        .unwrap();
+        assert_eq!(parsed.max_retries, 2);
+        assert_eq!(parsed.retry_delay_ms, 250);
+        assert!(!parsed.failover_on_429);
+        assert_eq!(parsed.description.as_deref(), Some("  prod chain  "));
+        assert!(validate_combo(&parsed).is_ok());
+        let runtime = parsed.runtime_config();
+        assert!(runtime.should_retry(500, 1));
+        assert!(runtime.should_retry(429, 0));
+        assert!(!runtime.should_retry(500, 2), "retry budget spent");
+        assert!(!runtime.should_retry(400, 0), "client errors are not retried");
+        assert!(runtime.stops_chain(429));
+        assert!(!runtime.stops_chain(500));
+
+        // Defaults preserve the historical behaviour exactly.
+        let plain: ManagedCombo = serde_json::from_value(serde_json::json!({
+            "name": "plain", "targets": [{"target": "alpha/m", "enabled": true}]
+        }))
+        .unwrap();
+        assert_eq!(plain.runtime_config(), ComboRuntimeConfig::default());
+        assert!(plain.failover_on_429);
+        assert!(plain.description.is_none());
+
+        for (field, value) in [
+            ("max_retries", serde_json::json!(MAX_COMBO_RETRIES + 1)),
+            ("retry_delay_ms", serde_json::json!(MAX_COMBO_RETRY_DELAY_MS + 1)),
+            ("description", serde_json::json!("x".repeat(MAX_COMBO_DESCRIPTION_CHARS + 1))),
+        ] {
+            let mut bad = combo("coding", vec![step("alpha/m")]);
+            match field {
+                "max_retries" => bad.max_retries = value.as_u64().unwrap() as u32,
+                "retry_delay_ms" => bad.retry_delay_ms = value.as_u64().unwrap(),
+                _ => bad.description = Some(value.as_str().unwrap().to_string()),
+            }
+            let err = validate_combo(&bad).expect_err("out-of-range runtime field");
+            assert!(err.contains(field), "{err}");
+        }
+    }
+
+    #[test]
+    fn unknown_combo_fields_are_named_not_silently_dropped() {
+        let unknown = unknown_combo_fields(&serde_json::json!({
+            "name": "coding",
+            "concurrency": 4,
+            "sticky": true,
+            "max_retries": 1,
+            "targets": [{"target": "alpha/m", "timeout_ms": 1000, "enabled": true}]
+        }));
+        assert_eq!(unknown, vec!["concurrency", "sticky", "targets[0].timeout_ms"]);
+        assert!(unknown_combo_fields(&serde_json::json!({
+            "name": "coding", "description": "d", "failoverOn429": false,
+            "targets": [{"target": "alpha/m", "connectionId": "c1"}]
+        }))
+        .is_empty());
+    }
 
     #[test]
     fn concurrent_combo_upserts_lose_nothing_and_persist_atomically() {
