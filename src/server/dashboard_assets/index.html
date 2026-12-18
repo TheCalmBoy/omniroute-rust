@@ -15,7 +15,7 @@
 <div id="app" style="display:none">
   <aside id="sidebar">
     <div class="sb-head">
-      <div class="logo-box"><svg width="18" height="18" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <div class="logo-box"><svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
         <circle cx="16" cy="16" r="3" fill="currentColor"/>
         <circle cx="8" cy="8" r="2" fill="currentColor"/>
         <circle cx="24" cy="8" r="2" fill="currentColor"/>
@@ -35,16 +35,16 @@
     <div class="sb-search"><input type="search" id="nav-search" aria-label="Search navigation" placeholder="Search" autocomplete="off"></div>
     <nav id="sidebar-nav" aria-label="Primary"></nav>
     <div class="sb-actions">
-      <a id="sb-settings" href="/dashboard/settings"><span class="material-symbols-outlined">settings</span><span>Settings</span></a>
-      <button id="svc-restart"><span class="material-symbols-outlined">restart_alt</span><span id="svc-restart-label">Restart</span></button>
-      <button id="svc-stop"><span class="material-symbols-outlined">power_settings_new</span><span id="svc-stop-label">Stop</span></button>
+      <button id="svc-restart"><span class="material-symbols-outlined" aria-hidden="true">restart_alt</span><span id="svc-restart-label">Restart</span></button>
+      <button id="svc-stop"><span class="material-symbols-outlined" aria-hidden="true">power_settings_new</span><span id="svc-stop-label">Stop</span></button>
+      <a id="sb-settings" href="/dashboard/settings"><span class="material-symbols-outlined" aria-hidden="true">settings</span><span>Settings</span></a>
     </div>
   </aside>
   <div id="main">
     <header id="topbar">
-      <button id="sidebar-toggle" class="icon-btn" title="collapse sidebar"><span class="material-symbols-outlined">menu</span></button>
+      <button id="sidebar-toggle" class="icon-btn" title="collapse sidebar" aria-label="Toggle sidebar"><span class="material-symbols-outlined" aria-hidden="true">menu</span></button>
       <div class="page-head">
-        <span class="page-icon"><span class="material-symbols-outlined" id="page-icon">home</span></span>
+        <span class="page-icon" aria-hidden="true"><span class="material-symbols-outlined" id="page-icon">home</span></span>
         <div>
           <div class="page-title" id="page-title">Home</div>
           <div class="page-sub" id="page-sub">OmniRoute gateway</div>
@@ -52,23 +52,24 @@
       </div>
       <span class="spacer"></span>
       <div class="quick-nav" id="quick-nav">
-        <span class="material-symbols-outlined" style="font-size:16px">search</span>
+        <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">search</span>
         <span id="quick-nav-label">Quick navigation</span>
         <kbd>Ctrl+K</kbd>
       </div>
       <span id="health-dot" class="dot"></span>
-      <button class="icon-btn" id="theme-toggle" title="theme"><span class="material-symbols-outlined" id="theme-icon">light_mode</span></button>
+      <button class="icon-btn" id="theme-toggle" title="theme" aria-label="Toggle theme"><span class="material-symbols-outlined" id="theme-icon" aria-hidden="true">light_mode</span></button>
       <div id="lang-selector" style="display:none">
-        <span id="lang-flag">🇺🇸</span><span class="code" id="lang-label">EN</span>
-        <span class="material-symbols-outlined" style="font-size:15px">expand_more</span>
+        <span id="lang-flag" aria-hidden="true">🇺🇸</span><span class="code" id="lang-label">EN</span>
+        <span class="material-symbols-outlined" style="font-size:15px" aria-hidden="true">expand_more</span>
       </div>
-      <button class="icon-btn" id="power-btn" title="service"><span class="material-symbols-outlined">power_settings_new</span></button>
-      <button id="logout" class="icon-btn hidden" title="log out"><span class="material-symbols-outlined">logout</span></button>
+      <button class="icon-btn" id="power-btn" title="service" aria-label="Restart service"><span class="material-symbols-outlined" aria-hidden="true">power_settings_new</span></button>
+      <button id="logout" class="icon-btn hidden" title="log out" aria-label="Log out"><span class="material-symbols-outlined" aria-hidden="true">logout</span></button>
     </header>
-    <div id="default-pw-banner">⚠ Default admin password <b>CHANGEME</b> is active —
-      <input type="password" id="new-pw" placeholder="new password (min 8)" style="width:190px;margin:0 8px">
+    <div id="default-pw-banner" role="region" aria-label="Default password warning"><span aria-hidden="true">⚠</span> Default admin password <b>CHANGEME</b> is active —
+      <label class="sr-only" for="new-pw">New admin password (minimum 8 characters)</label>
+      <input type="password" id="new-pw" placeholder="new password (min 8)" autocomplete="new-password" style="width:min(190px,calc(100vw - 32px));margin:0 8px">
       <button id="pw-change" class="mini">change now</button>
-      <span id="pw-msg"></span>
+      <span id="pw-msg" role="status" aria-live="polite"></span>
     </div>
     <main id="page" tabindex="-1"></main>
   </div>
@@ -77,9 +78,10 @@
   <div class="login-card">
     <h2>OmniRoute</h2>
     <p class="muted small">dashboard login</p>
+    <label class="sr-only" for="login-password">Admin password</label>
     <input type="password" id="login-password" placeholder="admin password" autocomplete="current-password">
     <button class="save" id="login-btn">Log in</button>
-    <p id="login-error" class="s-err"></p>
+    <p id="login-error" class="s-err" role="alert"></p>
   </div>
 </div>
 <div id="modal" style="display:none"><div id="modal-card" class="card"></div></div>

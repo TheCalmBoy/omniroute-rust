@@ -45,6 +45,8 @@ fn test_config(dir: &std::path::Path) -> Config {
         model_catalog_url: omniroute_rust::model_catalog::CATALOG_URL.to_string(),
         provider_sync_auto_update: false,
         provider_sync_ttl_seconds: omniroute_rust::config::DEFAULT_PROVIDER_SYNC_TTL_SECONDS,
+        aa_api_key: None,
+        aa_auto_update: true,
         credentials: std::collections::HashMap::new(),
         tuning: std::collections::HashMap::new(),
         combos: vec![ComboConfig {

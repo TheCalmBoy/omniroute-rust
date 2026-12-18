@@ -39,7 +39,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/v1/free-catalog/providers/{id}", get(catalog_provider))
 }
 
-fn host_of(url: &str) -> Option<String> {
+pub(crate) fn host_of(url: &str) -> Option<String> {
     let rest = url.split("://").nth(1)?;
     let host = rest.split(['/', ':', '?', '#']).next()?;
     if host.is_empty() {
@@ -54,7 +54,7 @@ fn host_of(url: &str) -> Option<String> {
 /// family) or when its base URL host matches the catalog base URL host —
 /// the latter is how a hand-added compatible connection to a provider the
 /// registry does not know (e.g. 100milionseek) still shows as connected.
-fn connection_state(
+pub(crate) fn connection_state(
     provider: &CatalogProvider,
     connections: &[crate::server::providers_admin::ProviderConnection],
 ) -> (Vec<String>, usize, usize) {
@@ -78,7 +78,7 @@ fn connection_state(
 /// Render one provider with the runtime annotations the dashboard needs.
 /// `include_discontinued_models` false trims retired models from list
 /// payloads; counts always describe the full entry.
-fn render_provider(
+pub(crate) fn render_provider(
     state: &AppState,
     provider: &CatalogProvider,
     connections: &[crate::server::providers_admin::ProviderConnection],

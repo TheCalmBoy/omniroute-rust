@@ -787,7 +787,7 @@ select:focus, textarea:focus, .ui-input:focus, .ui-select:focus, .ui-textarea:fo
   border-color: var(--color-primary); outline: none;
   box-shadow: inset 0 1px 2px rgba(0,0,0,.25), 0 0 0 3px var(--ci-color-accent-surface-subtle);
 }
-::placeholder { color: var(--color-text-muted); opacity: .75; }
+::placeholder { color: var(--color-text-muted); opacity: 1; }
 select, .ui-select {
   appearance: none; -webkit-appearance: none; padding-right: 30px; cursor: pointer;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23c87f4a' stroke-width='2.5' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");

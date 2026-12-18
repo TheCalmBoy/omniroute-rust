@@ -348,6 +348,9 @@ pub struct AppState {
     /// operator model-capability overrides, applied last in
     /// `capabilities_for_model`
     pub capability_overrides: crate::server::capability_overrides::CapabilityOverrideStore,
+    /// Operator-customised provider model-id prefixes over the catalogue
+    /// defaults (`cf/model`); consulted by every model-string parse.
+    pub provider_prefixes: crate::server::provider_prefixes::ProviderPrefixStore,
     /// gateway-wide system prompt injected into every chat request
     system_prompt: RwLock<Option<String>>,
     /// runtime credential overlays (managed connections) consulted first
@@ -616,6 +619,10 @@ impl AppState {
                 crate::server::capability_overrides::CapabilityOverrideStore::new(
                     &data_dir_for_stores,
                 ),
+            provider_prefixes:
+                crate::server::provider_prefixes::ProviderPrefixStore::new(
+                    &data_dir_for_stores,
+                ),
             system_prompt: RwLock::new(load_custom_system_prompt(&data_dir_for_stores)),
             credentials_overlay: std::sync::RwLock::new(credential_overlays),
             account_pools: std::sync::RwLock::new(account_pools),
@@ -627,6 +634,27 @@ impl AppState {
             selection,
             selection_config: std::sync::RwLock::new(selection_config),
         }
+    }
+
+    /// Parse a model string against the live prefix registry: custom
+    /// prefixes, static aliases, catalogue defaults, and dynamic
+    /// registry ids (`openai-compatible-*`) all resolve as the provider.
+    /// This is the one parse every request entry point must use, so a
+    /// prefix the dashboard displays is a prefix that routes.
+    pub fn parse_model(&self, input: &str) -> crate::model::ParsedModel {
+        crate::model::parse_model_resolved(input, |token| {
+            self.provider_prefixes
+                .resolve(token)
+                .or_else(|| self.registry.contains(token).then(|| token.to_string()))
+        })
+    }
+
+    /// Resolve a bare provider token (header form, no `/model`) through
+    /// the same registry; unknown tokens pass through unchanged.
+    pub fn resolve_provider_token(&self, token: &str) -> String {
+        self.provider_prefixes
+            .resolve(token)
+            .unwrap_or_else(|| token.to_string())
     }
 
     /// Test constructor: no env dependency, optional explicit data dir.
@@ -702,6 +730,8 @@ impl AppState {
             opencode_quota_ttl_seconds: 300,
             provider_sync_auto_update: false,
             provider_sync_ttl_seconds: crate::config::DEFAULT_PROVIDER_SYNC_TTL_SECONDS,
+            aa_api_key: None,
+            aa_auto_update: true,
             credentials: std::collections::HashMap::new(),
             tuning: std::collections::HashMap::new(),
             combos,
@@ -1455,7 +1485,13 @@ impl AppState {
                         egress_key: plan.throttle_key(),
                         tunnel_url: plan
                             .proxy_url()
-                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                            .filter(|u| {
+                                // Scheme case is operator-typed; parse it
+                                // rather than prefix-matching, or an
+                                // `HTTP://` pin silently skips the tunnel.
+                                reqwest::Url::parse(u)
+                                    .is_ok_and(|p| matches!(p.scheme(), "http" | "https"))
+                            })
                             .map(str::to_string),
                     },
                     headers,

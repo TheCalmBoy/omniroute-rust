@@ -27,7 +27,7 @@ original's visual shell with an honest "not ported to Rust yet" empty state
 | `/dashboard/quota` | Provider Quota | done | cutoffs/balances/tiers, severity |
 | `/dashboard/costs/quota-share` | Quota share | done | budget across keys |
 | `/dashboard/context/settings\|combos\|caveman\|rtk\|headroom\|lite\|aggressive\|ultra` | Compression | done | runtime editor + per-engine views (multiple sidebar entries alias the same page) |
-| `/dashboard/context/session-dedup\|ccr\|llmlingua\|omniglyph`, `/compression/studio\|exclusions` | Compression (aliases) | partial | sidebar entries registered, all route to the Compression page; per-engine views remain a gap (see PARITY §6: only lite/standard/aggressive/ultra/rtk) |
+| `/dashboard/context/session-dedup\|ccr\|llmlingua\|omniglyph`, `/compression/studio\|exclusions` | Compression (aliases) | partial | sidebar entries registered, all route to the Compression page; per-engine views remain a gap (see PARITY §6: surviving modes are standard/rtk/lrc; lite/aggressive/ultra were removed 2026-12-18 and their names map to rtk/lrc presets) |
 | `/dashboard/cli-code` | CLI Code | partial | static replica of the upstream tool catalog (code tools with base-URL support); no detection/profile-sync hooks |
 | `/dashboard/cli-agents`, `/acp-agents`, `/cloud-agents`, `/conductor`, `/orchestration`, `/tools/agent-bridge` | stub pages | stub | agent runtimes/fleets need executors the Rust gateway does not ship |
 | `/dashboard/tools/traffic-inspector` | Logs (row-detail drawer) | done | full-entry modal from the request ring |

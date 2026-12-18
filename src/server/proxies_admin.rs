@@ -761,9 +761,9 @@ impl ProxyStore {
             connect_timeout_ms.min(PROBE_TIMEOUT_MS),
             request_timeout_ms.min(PROBE_TIMEOUT_MS),
         )?;
-        let target = plan
-            .relay_url_for(probe_url)
-            .unwrap_or_else(|_| probe_url.to_string());
+        // Fail closed: falling back to the raw probe URL would send the
+        // relay token straight to the probe target, around the relay.
+        let target = plan.relay_url_for(probe_url)?;
         let started = std::time::Instant::now();
         let result = async {
             let mut request = client.get(&target);
@@ -771,6 +771,9 @@ impl ProxyStore {
                 request = request.header(name, value);
             }
             let response = request
+                .timeout(std::time::Duration::from_millis(
+                    request_timeout_ms.min(PROBE_TIMEOUT_MS).max(1),
+                ))
                 .send()
                 .await
                 .map_err(|e| format!("probe failed: {}", mask_proxy_url_error(&e)))?;
@@ -828,7 +831,13 @@ impl ProxyStore {
         request_timeout_ms: u64,
     ) -> Result<reqwest::Client, String> {
         const MAX_CLIENTS: usize = 256;
-        let key = plan.client_cache_key();
+        // Timeouts are baked into the client, so they are part of its
+        // identity: a probe's 5s-capped client must not be handed to a
+        // chat dispatch (or a 600s dispatch client to a probe).
+        let key = format!(
+            "{}|{connect_timeout_ms}|{request_timeout_ms}",
+            plan.client_cache_key()
+        );
         if let Some(client) = self
             .clients
             .read()
@@ -1473,6 +1482,40 @@ mod store_tests {
         // The stored error must not carry the proxy credential.
         let error = row.last_error.unwrap();
         assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn probe_clients_do_not_poison_the_dispatch_cache_and_relay_probes_fail_closed() {
+        let (_dir, store) = temp_store();
+        store
+            .upsert(record("proxy-p", ProxyKind::Http, "http://127.0.0.1:3128"))
+            .unwrap();
+        let plan = crate::upstream::egress::EgressPlan::resolve_parts(
+            &store,
+            "openai",
+            Some("http://127.0.0.1:3128"),
+        )
+        .unwrap();
+        store.client_for(&plan, 30_000, 600_000).unwrap();
+        store.client_for(&plan, PROBE_TIMEOUT_MS, PROBE_TIMEOUT_MS).unwrap();
+        assert_eq!(
+            store.client_count(),
+            2,
+            "different timeouts are different clients"
+        );
+        store.client_for(&plan, 30_000, 600_000).unwrap();
+        assert_eq!(store.client_count(), 2, "same timeouts reuse the client");
+
+        // A relay probe whose target cannot be rewritten must error, not
+        // dial the raw target with the relay token attached.
+        let mut relay = record("proxy-relay", ProxyKind::CfRelay, "https://relay.example");
+        relay.relay_token = Some("relay-s3cret".to_string());
+        store.upsert(relay).unwrap();
+        let err = store
+            .probe("proxy-relay", "not a url", PROBE_TIMEOUT_MS, PROBE_TIMEOUT_MS)
+            .await
+            .unwrap_err();
+        assert!(!err.contains("relay-s3cret"), "{err}");
     }
 
     #[test]

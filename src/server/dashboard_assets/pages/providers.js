@@ -151,7 +151,7 @@
       else say(t); };
 
     function App() {
-      const [data, setData] = useState({ loading:true, error:null, catalog:[], compat:[], conns:[],
+      const [data, setData] = useState({ loading:true, error:null, catalog:[], compat:[], conns:[], prefixes:{},
         quotas:{}, acct:{}, live:new Map(), modelCount:0, models:[], stats:null });
       const [q, setQ] = useState(''); const [mode, setMode] = useState('all');
       const [filt, setFilt] = useState({ cat:'', media:'', model:'', free:false });
@@ -182,11 +182,12 @@
       // Model-id prefix (TS style): each provider owns a short prefix so
       // the same model on two providers never mixes — cf/glm-4.7-flash vs
       // glm/glm-4.7-flash. Aggregators keep their inner prefix, so a model
-      // already carrying one nests: cf/GLM/glm-4.7-flash. The catalogue
-      // alias is today's prefix; a user-customised prefix needs backend
-      // storage + routing (flagged for eris in the PR), so editing is
-      // shown disabled rather than pretending to save.
-      const prefixOf = (id) => { const a = meta(id).alias; return a || id; };
+      // already carrying one nests: cf/GLM/glm-4.7-flash. The backend
+      // prefix registry (GET /v1/provider-prefixes) is the source of
+      // truth — catalogue-alias defaults, operator-customised overrides —
+      // so what is displayed here is exactly what routes.
+      const prefixRow = (id) => data.prefixes[id] || null;
+      const prefixOf = (id) => { const r = prefixRow(id); return (r && r.prefix) || id; };
       const gatewayId = (id, model) => { const m = String(model || '');
         const pre = prefixOf(id);
         return m === pre || m.indexOf(pre + '/') === 0 ? m : pre + '/' + m; };
@@ -200,18 +201,21 @@
       async function load() {
         setData((d) => ({ ...d, loading:true, error:null }));
         try {
-          const [cat, conn, quota, live, models, acct] = await Promise.all([
+          const [cat, conn, quota, live, models, acct, prefixDoc] = await Promise.all([
             api('/v1/provider-catalog'), api('/v1/provider-connections'),
             api('/v1/provider-quotas').catch(() => ({ accounts:[] })),
             api('/v1/providers').catch(() => []),
             api('/v1/models').catch(() => ({ data:[] })),
-            api('/v1/account-quotas').catch(() => null) ]);
+            api('/v1/account-quotas').catch(() => null),
+            api('/v1/provider-prefixes').catch(() => ({ prefixes:[] })) ]);
           const quotas = {}; arr(quota && quota.accounts).forEach((a) => { if (a && a.provider) quotas[a.provider] = a; });
           const acctQ = {};
           arr(acct && acct.accounts).forEach((a) => {
             arr(a.accounts).forEach((x) => { if (x && x.connectionId) acctQ[x.connectionId] = a; });
             if (a && a.connectionId) acctQ[a.connectionId] = a; });
-          setData({ loading:false, error:null, catalog:arr(cat && cat.providers),
+          const prefixes = {};
+          arr(prefixDoc && prefixDoc.prefixes).forEach((r) => { if (r && r.provider) prefixes[r.provider] = r; });
+          setData({ loading:false, error:null, catalog:arr(cat && cat.providers), prefixes,
             compat:arr(cat && cat.compatibleNodes), stats:(cat && cat.stats) || null,
             conns: Array.isArray(conn) ? conn : arr(conn && conn.connections), quotas, acct:acctQ,
             live:new Map((Array.isArray(live) ? live : arr(live && live.providers)).map((p) => [p.id, p])),
@@ -822,7 +826,7 @@
                   bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete<//>
                 <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
               </div>`}
-              <span class="ui-small ui-muted">Requests rotate across accounts; cooling or out-of-quota accounts are skipped. List order is not a priority order. Add many accounts at once from Add account → Bulk Add.</span>
+              <span class="ui-small ui-muted">Smart selection picks an account per request (cache affinity, quota headroom, load); cooling or out-of-quota accounts are skipped. List order is not a priority order. Add many accounts at once from Add account → Bulk Add.</span>
               ${panel === 'proxies' && html`<${Distribute} g=${g} reload=${reload} />`}
               ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
                 Reorder is not persisted yet: the backend stores connections in file order and exposes
@@ -1020,8 +1024,26 @@
           : isEdit && String(dr.provider).indexOf('anthropic-compatible') === 0 ? 'anthropic' : 'openai');
         const [base, setBase] = useState(firstConn ? cBase(firstConn) : '');
         const [models, setModels] = useState(firstConn ? cModels(firstConn).join(', ') : '');
+        const [prefixInput, setPrefixInput] = useState(null);
+        const prefixTargetOf = () => isEdit ? dr.provider : (source === 'known' ? provider : customId);
+        const savePrefix = async () => {
+          if (prefixInput === null) return;
+          if (!isEdit && source !== 'known' && !slugify(name)) return;
+          const next = prefixInput.trim();
+          if (next === prefixOf(prefixTargetOf())) return;
+          await api('/v1/provider-prefixes', { method:'PUT',
+            headers:{ 'content-type':'application/json' },
+            body: JSON.stringify({ provider:prefixTargetOf(), prefix: next || null }) });
+          await load();
+        };
         const customId = PREFIX[protocol] + (slugify(name) || 'my-gateway');
         const save = () => act('save-provider', async () => {
+          if (source === 'known' && isEdit) {
+            // Known-service edit patches nothing: catalogue providers have
+            // no provider-level base/models to save, and rewriting every
+            // account from the first would destroy per-account overrides.
+            setDrawer(null); openDetail(provider); return;
+          }
           if (source === 'known' && !isEdit) {
             // Known services already exist in the catalogue: adding the
             // provider just opens it. Keys are accounts, added in detail.
@@ -1031,8 +1053,17 @@
           const modelList = models.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
           if (isEdit) {
             if (!existing || !existing.conns.length) throw new Error('no account record to update yet — add an account first');
-            for (const c of existing.conns) await patchConn(c.id, { baseUrl:base.trim(), models:modelList });
-            say('Provider saved — base URL and models updated on ' + existing.conns.length + ' account(s)');
+            const origBase = firstConn ? cBase(firstConn) : '';
+            const setup = existing.conns.find((c) => !c.enabled && !c.hasKey && cBase(c));
+            const targets = setup ? [setup]
+              : existing.conns.filter((c) => cBase(c) === origBase);
+            for (const c of targets) {
+              const patch = {};
+              if (base.trim() !== cBase(c)) patch.baseUrl = base.trim();
+              if (setup && modelList.join('\n') !== cModels(c).join('\n')) patch.models = modelList;
+              if (Object.keys(patch).length) await patchConn(c.id, patch);
+            }
+            say('Provider saved — updated ' + targets.length + ' setup/account record(s); per-account overrides untouched');
             setDrawer(null); load(); return;
           }
           if (!slugify(name)) throw new Error('a custom provider name is required');
@@ -1050,7 +1081,8 @@
         return html`<${Drawer} open title=${isEdit ? 'Edit provider' : 'Add provider'}
           onClose=${() => setDrawer(null)}
           footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Cancel<//>
-            <${Button} variant="primary" disabled=${busy === 'save-provider'} onClick=${save}>
+            <${Button} variant="primary" disabled=${busy === 'save-provider'}
+              onClick=${async () => { try { await savePrefix(); } catch (e) { say((e && e.message) || 'Prefix save failed', false); return; } save(); }}>
               ${isEdit ? 'Save provider' : source === 'known' ? 'Open provider' : 'Create custom provider'}<//>`}>
           <div class="pv2-stack">
             <span class="ui-small ui-muted">A provider is the service. API keys belong to accounts inside the provider — no key is asked for here; add accounts from the provider page.</span>
@@ -1091,13 +1123,17 @@
                 <textarea class="ui-textarea" id="pv2-p-models" rows="3" value=${models}
                   placeholder="comma or newline separated — optional"
                   onInput=${(e) => setModels(e.currentTarget.value)} /><//>
-              ${isEdit && html`<span class="ui-small ui-muted">Protocol is fixed by the provider id (${protocolOf(dr.provider)}). Base URL and models apply to every account on this provider.</span>`}
+              ${isEdit && html`<span class="ui-small ui-muted">Protocol is fixed by the provider id (${protocolOf(dr.provider)}). Base URL and models live on the provider setup record; per-account overrides are untouched.</span>`}
             </div>`}
             <${Field} id="pv2-p-prefix" label="Custom model prefix"
-              help=${'Model ids for this provider start with ' + prefixOf(isEdit ? dr.provider : provider) + '/ so the same model on another provider never mixes. Changing the prefix is pending backend support (flagged for eris) — disabled until the gateway can store it and route by it, so it never pretends to save.'}>
-              <input class="ui-input" id="pv2-p-prefix" disabled
-                aria-label="Custom model prefix (pending backend support)"
-                value=${prefixOf(isEdit ? dr.provider : provider)} spellcheck="false" /><//>
+              help=${'Model ids for this provider start with ' + prefixOf(prefixTargetOf()) + '/ so the same model on another provider never mixes. '
+                + ((prefixRow(prefixTargetOf()) && prefixRow(prefixTargetOf()).custom)
+                  ? 'Custom prefix (default: ' + prefixRow(prefixTargetOf()).defaultPrefix + '). Clear the field and save to reset to the default.'
+                  : 'This is the catalogue default. Edit and save to use your own; the gateway routes by it immediately.')}>
+              <input class="ui-input" id="pv2-p-prefix"
+                aria-label="Custom model prefix"
+                value=${prefixInput === null ? prefixOf(prefixTargetOf()) : prefixInput}
+                onInput=${(e) => setPrefixInput(e.currentTarget.value)} spellcheck="false" /><//>
           </div>
         <//>`;
       }
@@ -1134,6 +1170,16 @@
               name: f.name.trim() || ((meta(provider).name || provider) + ' account'), models, enabled:true };
             if (f.key.trim()) body.api_key = f.key.trim();
             if (f.base.trim()) body.base_url = f.base.trim();
+            else if (isCompat(provider)) {
+              // Backend does not inherit a sibling's base_url for compat
+              // providers, so copy it (and models if blank) from the
+              // provider setup/existing account or the account is unreachable.
+              const grp = groups.find((g) => g.id === provider);
+              const donor = grp && (grp.conns.find((x) => !x.enabled && !x.hasKey && cBase(x))
+                || grp.conns.find((x) => cBase(x)));
+              if (donor) { body.base_url = cBase(donor);
+                if (!models.length && cModels(donor).length) body.models = cModels(donor); }
+            }
             if (f.apitype.trim()) body.api_type = f.apitype.trim();
             if (f.proxy.trim()) body.proxy_url = f.proxy.trim();
             await api('/v1/provider-connections', { method:'POST',
@@ -1460,16 +1506,17 @@
           input: arr(meta0.input).length ? arr(meta0.input) : ['text'],
         });
         const [busy2, setBusy2] = useState(false);
+        const [f0] = useState(f);
         const set = (k, v) => setF((s) => ({ ...s, [k]: v }));
         const toggleInput = (m) => setF((s) => ({ ...s, inputTouched: true,
           input: s.input.includes(m) ? s.input.filter((x) => x !== m) : [...s.input, m] }));
         const save = async () => {
           const body = { provider: dr.provider, model: dr.model };
-          if (f.contextWindow) body.contextWindow = num(f.contextWindow);
-          if (f.maxOutputTokens) body.maxOutputTokens = num(f.maxOutputTokens);
-          if (f.reasoning) body.supportsReasoning = f.reasoning === 'yes';
+          if (f.contextWindow !== f0.contextWindow && f.contextWindow) body.contextWindow = num(f.contextWindow);
+          if (f.maxOutputTokens !== f0.maxOutputTokens && f.maxOutputTokens) body.maxOutputTokens = num(f.maxOutputTokens);
+          if (f.reasoning !== f0.reasoning && f.reasoning) body.supportsReasoning = f.reasoning === 'yes';
           const efforts = f.efforts.split(',').map((s) => s.trim()).filter(Boolean);
-          if (efforts.length) body.reasoningEfforts = efforts;
+          if (f.efforts !== f0.efforts && efforts.length) body.reasoningEfforts = efforts;
           if (f.inputTouched) { body.input = f.input;
             body.supportsVision = f.input.includes('image');
             body.supportsPdf = f.input.includes('pdf'); }

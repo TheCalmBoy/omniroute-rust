@@ -526,15 +526,22 @@ pub fn request_features(
 /// The candidate-side inputs to decision scoring, separated from
 /// [`Candidate`] so scoring is a pure function that unit tests can drive
 /// without an `AppState`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecisionProfile {
     pub context_window: i64,
     pub max_output_tokens: i64,
     pub supports_vision: bool,
     pub supports_pdf: bool,
     pub supports_reasoning: bool,
-    pub free: bool,
-    pub provider_cost: u64,
+    /// Retained list pricing (`None` = unknown, scores neutral). Resolved
+    /// by [`model_cost`]: catalog pricing first, then a `-free` id, then
+    /// local inference as explicit zero.
+    pub cost: Option<crate::model_catalog::ModelCost>,
+    /// Artificial Analysis quality indices, when the operator opted in
+    /// (own API key configured) and this model matched the cached
+    /// snapshot. `None` — feature off, unmatched, or unmeasured — scores
+    /// exactly neutral. See `crate::aa_quality`.
+    pub quality: Option<crate::aa_quality::AaQuality>,
     pub load: i64,
     pub coding_name: bool,
     pub small_tier: bool,
@@ -576,16 +583,48 @@ pub fn small_tier_model_name(model: &str) -> bool {
         .any(|token| matches!(token, "mini" | "nano" | "lite" | "small" | "tiny"))
 }
 
+/// The decision router's cost term for one candidate.
+///
+/// Free dominates: explicit zero pricing earns +50, more than any single
+/// capability match and at least 35 clear of the cheapest paid bonus, so a
+/// paid model only leads when it is eligible and the free ones are not
+/// (vision/context), or when several matches stack (coding + reasoning +
+/// tools). Priced models score on a log scale over the blended price (see
+/// [`crate::model_catalog::ModelCost::blended_per_1m`]: 75% cache-aware
+/// input / 25% output) — $0.50/1M blended is neutral, each 10x step costs
+/// 12 points, clamped to [-40, +15] so a near-free paid model is favoured
+/// but never mistaken for free, and a frontier-priced one is pushed back
+/// without becoming unreachable. Unknown pricing (no catalog row, partial
+/// figures, or a legacy known-paid row without amounts) is exactly neutral:
+/// missing data must neither reward nor punish a candidate.
+pub fn decision_cost_score(cost: Option<&crate::model_catalog::ModelCost>) -> (i64, Option<&'static str>) {
+    let Some(cost) = cost else {
+        return (0, None);
+    };
+    if cost.free_verdict() == Some(true) {
+        return (50, Some("free"));
+    }
+    let Some(blended) = cost.blended_per_1m().filter(|blended| *blended > 0.0) else {
+        return (0, None);
+    };
+    let score = (-12.0 * (blended / 0.5).log10()).round() as i64;
+    let score = score.clamp(-40, 15);
+    let reason = if score > 0 {
+        Some("cheap")
+    } else if score <= -12 {
+        Some("pricey")
+    } else {
+        None
+    };
+    (score, reason)
+}
+
 /// Score one candidate for one request. Pure and deterministic.
 ///
-/// Weights (cost-sensitive, mostly-free operation): free +50 dominates any
-/// single capability match, so a paid model only leads when it is eligible
-/// and the free ones are not (vision/context), or when several matches stack
-/// (coding + reasoning + tools). Hard requirements gate eligibility, never
-/// existence. Load reuses the existing candidate-ordering health input
-/// (in-flight count, as `smart`/`least-used` use); per-account quota
-/// headroom stays with account selection (`admit_account`), which already
-/// scores it after this ordering.
+/// Hard requirements gate eligibility, never existence. Load reuses the
+/// existing candidate-ordering health input (in-flight count, as
+/// `smart`/`least-used` use); per-account quota headroom stays with account
+/// selection (`admit_account`), which already scores it after this ordering.
 pub fn decision_score(features: &RequestFeatures, profile: &DecisionProfile) -> DecisionVerdict {
     let mut eligible = true;
     let mut score: i64 = 0;
@@ -633,11 +672,23 @@ pub fn decision_score(features: &RequestFeatures, profile: &DecisionProfile) -> 
     }
     // Unknown window (<= 0) is missing data, not a small window: fail open.
 
-    if profile.free {
-        score += 50;
-        reasons.push("free");
-    } else {
-        score -= 10 * profile.provider_cost as i64;
+    let (cost_score, cost_reason) = decision_cost_score(profile.cost.as_ref());
+    score += cost_score;
+    if let Some(reason) = cost_reason {
+        reasons.push(reason);
+    }
+    // Quality term (opt-in Artificial Analysis data): coding index for
+    // code, agentic for tools, intelligence otherwise; unmatched models
+    // are neutral. Recorded as `aa-quality` / `aa-quality-low` so the
+    // request log shows when benchmark data moved the order.
+    let (quality_score, quality_reason) = crate::aa_quality::quality_score(
+        features.code,
+        features.has_tools,
+        profile.quality,
+    );
+    score += quality_score;
+    if let Some(reason) = quality_reason {
+        reasons.push(reason);
     }
     if features.code {
         if profile.coding_name {
@@ -697,8 +748,15 @@ fn decision_profile(state: &AppState, candidate: &Candidate) -> DecisionProfile 
         supports_vision: caps.supports_vision,
         supports_pdf: caps.supports_pdf,
         supports_reasoning: caps.supports_reasoning,
-        free: is_free_model(&candidate.provider, &candidate.model),
-        provider_cost: provider_cost(&candidate.provider),
+        cost: model_cost(&candidate.provider, &candidate.model),
+        // Quality only when the operator opted in with their own key; a
+        // snapshot left on disk after the key is removed must not keep
+        // steering routing.
+        quality: state
+            .config
+            .aa_api_key
+            .as_ref()
+            .and_then(|_| crate::aa_quality::lookup(&candidate.model)),
         load: state.circuits.inflight(&candidate.provider),
         coding_name: coding_model_name(&candidate.model),
         small_tier: small_tier_model_name(&candidate.model),
@@ -898,7 +956,16 @@ fn order_groups_with_features(
                 )
             });
         }
-        "decision" if features.is_some_and(|f| f.has_signal()) => {
+        "decision"
+            if features.is_some_and(|f| {
+                f.has_signal()
+                    // With Artificial Analysis quality data opted in and
+                    // loaded, a plain request still has something to
+                    // decide on: general intelligence + cost. Without it,
+                    // no-signal traffic keeps failing open to `smart`.
+                    || (state.config.aa_api_key.is_some() && crate::aa_quality::is_active())
+            }) =>
+        {
             // Deterministic content-aware scoring (see RequestFeatures):
             // eligible candidates first, then score, declared order as the
             // stable tiebreak. A nested block is judged by its best member
@@ -1006,7 +1073,7 @@ fn candidates_for_combo(
     features: Option<&RequestFeatures>,
 ) -> Option<Vec<Candidate>> {
     let requested_name = model_str.strip_prefix("combo/").unwrap_or(model_str);
-    let parsed_name = crate::model::parse_model(model_str).model;
+    let parsed_name = parsed.model.clone();
     // A combo matches when the request *names* it, or names a model the combo
     // declares — either in `models` or in a provider spec (`alpha/m` declares
     // `m` for this combo, which is how the config-only combos below work).
@@ -1039,7 +1106,7 @@ fn candidates_for_combo(
     let named_lane = named_provider.is_none()
         || providers.iter().any(|spec| {
             let p = spec.split('/').next().unwrap_or(spec);
-            Some(p) == named_provider
+            Some(state.resolve_provider_token(p).as_str()) == named_provider
                 || p.starts_with("openai-compatible-")
                 || p.starts_with("anthropic-compatible-")
         })
@@ -1309,6 +1376,11 @@ fn expand_groups(
             }
         }
 
+        // A combo step may name a provider by its model-id prefix
+        // (`cf/model`); the candidate carries the canonical provider.
+        // Combo/auto steps already expanded above, so this only ever
+        // rewrites a leaf provider token.
+        let provider = state.resolve_provider_token(&provider);
         out.push(StepGroup {
             weight,
             order_locked: false,
@@ -1481,41 +1553,63 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
     filtered
 }
 
-/// parse_model extended with the live registry: any `prefix/model` whose
-/// prefix is a registered provider id resolves as provider/model even when it
-/// is not in the static alias table (dynamic `openai-compatible-*` families).
+/// Parse against the live prefix registry (custom prefixes, catalogue
+/// defaults, static aliases, dynamic registry ids) — see
+/// [`AppState::parse_model`].
 fn parse_with_registry(state: &AppState, model_str: &str) -> crate::model::ParsedModel {
-    let parsed = crate::model::parse_model(model_str);
-    if parsed.provider.is_none() {
-        if let Some(idx) = model_str.find('/') {
-            let (prov, rest) = model_str.split_at(idx);
-            let rest = &rest[1..];
-            if !prov.is_empty() && !rest.is_empty() && state.registry.contains(prov) {
-                return crate::model::ParsedModel {
-                    provider: Some(prov.to_string()),
-                    model: rest.to_string(),
-                    extended_context: parsed.extended_context,
-                    is_alias: false,
-                };
-            }
-        }
-    }
-    parsed
+    state.parse_model(model_str)
 }
 
 /// Is this `provider/model` a zero-cost model?
 ///
-/// Two sources, in order of authority: the OpenCode Zen free lane's discovered
-/// roster (live directory ∩ models.dev zero cost, minus learned denials), and
-/// for every other provider the model id (`-free` suffix / `free` name) or the
-/// models.dev cost verdict.
+/// The catalog verdict wins whenever it speaks: a `-free` id the catalog
+/// charges for is paid, and a deprecated id is never free, whatever its
+/// name says. The id's shape (`-free` suffix / `free` name) is only the
+/// fallback for ids the catalog has no pricing verdict for — the same
+/// authority order [`model_cost`] already uses, so the free chain and
+/// cost-aware ordering can never disagree about a model.
 pub fn is_free_model(provider: &str, model: &str) -> bool {
-    if is_free_name(model) {
-        return true;
+    free_verdict(
+        crate::model_catalog::lookup(provider, model).as_ref(),
+        model,
+    )
+}
+
+/// [`is_free_model`] against one already-resolved catalog row, split out so
+/// the authority order is testable without installing a process-wide index.
+fn free_verdict(entry: Option<&crate::model_catalog::CatalogEntry>, model: &str) -> bool {
+    if let Some(entry) = entry {
+        if entry.deprecated {
+            return false;
+        }
+        if let Some(free) = entry.free() {
+            return free;
+        }
     }
-    crate::model_catalog::lookup(provider, model)
-        .map(|entry| entry.free == Some(true))
-        .unwrap_or(false)
+    is_free_name(model)
+}
+
+/// List pricing for one `provider/model`, for cost-aware ordering.
+///
+/// Authority order: local inference (ollama/lmstudio/vllm) is explicit
+/// zero whatever the same id costs elsewhere; then the models.dev catalog
+/// row (exact provider first, then the model-first fallback) — a published
+/// price that settles the free verdict, free or paid, beats the id's
+/// shape, so a `-free` name the catalog charges for is priced, not free.
+/// With no speaking catalog pricing, a `-free` id is explicit zero.
+/// Anything else is unknown (`None`) and must score neutral.
+pub fn model_cost(provider: &str, model: &str) -> Option<crate::model_catalog::ModelCost> {
+    if matches!(provider, "ollama" | "lmstudio" | "vllm") {
+        return Some(crate::model_catalog::ModelCost::FREE);
+    }
+    let catalog = crate::model_catalog::lookup(provider, model).and_then(|entry| entry.cost);
+    if let Some(cost) = catalog.filter(|cost| cost.free_verdict().is_some()) {
+        return Some(cost);
+    }
+    if is_free_name(model) {
+        return Some(crate::model_catalog::ModelCost::FREE);
+    }
+    catalog
 }
 
 /// A zero-cost model id by name: a `-free` suffix or the literal `free`.
@@ -1540,44 +1634,74 @@ pub fn rank_models(state: &AppState, provider: &str, models: Vec<String>) -> Vec
 }
 
 /// Candidate pool for `auto/free`: every provider's zero-cost ids, best-first.
+///
+/// The whole pool is collected before ranking: capping per provider (or
+/// returning as soon as the cap filled) let whichever provider sorted
+/// first spend the entire chain on its own ids, so a wider-context free
+/// model on a later provider never made the cut. Rank globally, then cap.
 pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
-    let mut candidates: Vec<Candidate> = Vec::new();
-    // The same id can reach this list twice: once from the provider's configured
-    // model_list and once from the discovered directory. A duplicate candidate
-    // is not a second chance at the same model, it is the same attempt retried
-    // on the same account, so each (provider, model) is taken once.
-    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut pool: Vec<(String, String)> = Vec::new();
     for provider in state.providers_with_keys() {
-        let free: Vec<String> = state
-            .models_for_provider(&provider)
-            .into_iter()
-            .filter(|model| {
-                is_free_model(&provider, model) && !state.model_is_hidden(&provider, model)
-            })
-            .collect();
-        for model in rank_models(state, &provider, free) {
-            if !seen.insert((provider.clone(), model.clone())) {
-                continue;
-            }
-            candidates.push(Candidate {
-                provider: provider.clone(),
-                model,
-                combo: Some(combo_name.to_string()),
-                position: candidates.len(),
-                weight: 1.0,
-                order_locked: false,
-                label: None,
-                hidden: false,
-                quota_only: false,
-                decision_reason: None,
-                pinned_connection_id: None,
-            });
-            if candidates.len() >= AUTO_FREE_MAX_CANDIDATES {
-                return candidates;
+        for model in state.models_for_provider(&provider) {
+            if is_free_model(&provider, &model) && !state.model_is_hidden(&provider, &model) {
+                pool.push((provider.clone(), model));
             }
         }
     }
-    candidates
+    let ranked = rank_free_pool(pool, |provider, model| {
+        let caps = state.capabilities_for_model(provider, model);
+        (caps.context_window, caps.supports_reasoning)
+    });
+    ranked
+        .into_iter()
+        .enumerate()
+        .map(|(position, (provider, model))| Candidate {
+            provider,
+            model,
+            combo: Some(combo_name.to_string()),
+            position,
+            weight: 1.0,
+            order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
+            decision_reason: None,
+            pinned_connection_id: None,
+        })
+        .collect()
+}
+
+/// Dedupe, rank and cap the free pool: widest context first, then reasoning
+/// support, then provider and model name so equal scores resolve stably.
+/// The same id can reach the pool twice (configured model_list plus the
+/// discovered directory); a duplicate is not a second chance at the same
+/// model, it is the same attempt retried on the same account, so each
+/// `(provider, model)` is taken once. The cap applies only after the
+/// global ranking, never while collecting.
+fn rank_free_pool(
+    pool: Vec<(String, String)>,
+    score: impl Fn(&str, &str) -> (i64, bool),
+) -> Vec<(String, String)> {
+    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut scored: Vec<(i64, bool, String, String)> = pool
+        .into_iter()
+        .filter(|pair| seen.insert(pair.clone()))
+        .map(|(provider, model)| {
+            let (context, reasoning) = score(&provider, &model);
+            (context, reasoning, provider, model)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+    });
+    scored.truncate(AUTO_FREE_MAX_CANDIDATES);
+    scored
+        .into_iter()
+        .map(|(_, _, provider, model)| (provider, model))
+        .collect()
 }
 
 /// Build the candidate list for an incoming model string.
@@ -1995,8 +2119,8 @@ mod tests {
             supports_vision: false,
             supports_pdf: false,
             supports_reasoning: false,
-            free: false,
-            provider_cost: 1,
+            cost: None,
+            quality: None,
             load: 0,
             coding_name: false,
             small_tier: false,
@@ -2047,7 +2171,7 @@ mod tests {
         let free_blind = decision_score(
             &vision,
             &DecisionProfile {
-                free: true,
+                cost: Some(crate::model_catalog::ModelCost::FREE),
                 ..decision_profile_for_test()
             },
         );
@@ -2055,7 +2179,7 @@ mod tests {
             &vision,
             &DecisionProfile {
                 supports_vision: true,
-                provider_cost: 2,
+                cost: Some(crate::model_catalog::ModelCost::priced(3.0, 15.0, Some(0.3))),
                 ..decision_profile_for_test()
             },
         );
@@ -2134,7 +2258,7 @@ mod tests {
         let free = decision_score(
             &tools,
             &DecisionProfile {
-                free: true,
+                cost: Some(crate::model_catalog::ModelCost::FREE),
                 supports_reasoning: true,
                 ..decision_profile_for_test()
             },
@@ -2144,13 +2268,137 @@ mod tests {
         let busy_free = decision_score(
             &tools,
             &DecisionProfile {
-                free: true,
+                cost: Some(crate::model_catalog::ModelCost::FREE),
                 supports_reasoning: true,
                 load: 6,
                 ..decision_profile_for_test()
             },
         );
         assert!(busy_free.score < free.score);
+    }
+
+    #[test]
+    fn decision_cost_term_is_log_scale_free_dominant_and_unknown_neutral() {
+        use crate::model_catalog::ModelCost;
+        let priced = |input: f64, output: f64| Some(ModelCost::priced(input, output, None));
+        let score = |cost: Option<ModelCost>| decision_cost_score(cost.as_ref());
+
+        // Free dominates: +50, far clear of even a near-free paid bonus.
+        assert_eq!(score(Some(ModelCost::FREE)), (50, Some("free")));
+        let near_free = score(priced(0.001, 0.001)).0;
+        assert!(near_free <= 15 && 50 - near_free >= 35, "near-free paid: {near_free}");
+
+        // Unknown is exactly neutral — no data, no reward, no punishment —
+        // and so is known-paid without amounts (legacy/partial pricing).
+        assert_eq!(score(None), (0, None));
+        assert_eq!(score(Some(ModelCost::default())), (0, None));
+
+        // Log scale around the $0.50/1M blended neutral point: each 10x
+        // step moves the term by the same 12 points, cheap earns a bonus,
+        // pricey is pushed back, and the clamp bounds both ends.
+        assert_eq!(score(priced(0.05, 0.05)), (12, Some("cheap")));
+        assert_eq!(score(priced(0.5, 0.5)).0, 0);
+        assert_eq!(score(priced(5.0, 5.0)), (-12, Some("pricey")));
+        assert_eq!(score(priced(50.0, 50.0)).0, -24);
+        assert_eq!(score(priced(10_000.0, 10_000.0)).0, -40, "penalty is clamped");
+        // Monotonic in price, and the 75/25 blend weights input heavier:
+        // swapping input/output prices moves the term.
+        assert!(score(priced(1.0, 1.0)).0 > score(priced(2.0, 2.0)).0);
+        assert!(score(priced(4.0, 0.0)).0 < score(priced(0.0, 4.0)).0);
+
+        // Cache-aware: identical list prices, the model with cheap cache
+        // reads scores better on input-heavy traffic.
+        let no_cache = score(priced(3.0, 15.0)).0;
+        let cheap_cache = score(Some(ModelCost::priced(3.0, 15.0, Some(0.3)))).0;
+        assert!(cheap_cache > no_cache, "{cheap_cache} vs {no_cache}");
+
+        // End to end through decision_score: with equal capability, free
+        // beats cheap beats unknown beats pricey.
+        let features = RequestFeatures { code: true, ..Default::default() };
+        let verdict = |cost: Option<ModelCost>| {
+            decision_score(&features, &DecisionProfile { cost, ..decision_profile_for_test() }).score
+        };
+        assert!(verdict(Some(ModelCost::FREE)) > verdict(priced(0.05, 0.05)));
+        assert!(verdict(priced(0.05, 0.05)) > verdict(None));
+        assert!(verdict(None) > verdict(priced(5.0, 5.0)));
+    }
+
+    #[test]
+    fn decision_quality_term_orders_matched_and_unmatched_is_neutral() {
+        use crate::aa_quality::AaQuality;
+        let quality = |intelligence: f64, coding: f64, agentic: f64| {
+            Some(AaQuality {
+                intelligence: Some(intelligence),
+                coding: Some(coding),
+                agentic: Some(agentic),
+            })
+        };
+        let verdict = |features: &RequestFeatures, quality: Option<AaQuality>| {
+            decision_score(features, &DecisionProfile { quality, ..decision_profile_for_test() })
+        };
+
+        // General request: intelligence index orders, reason recorded.
+        let general = RequestFeatures { reasoning: true, ..Default::default() };
+        let strong = verdict(&general, quality(55.0, 30.0, 30.0));
+        let weak = verdict(&general, quality(15.0, 90.0, 90.0));
+        assert!(strong.score > weak.score, "{strong:?} vs {weak:?}");
+        assert!(strong.reasons.contains(&"aa-quality"));
+        assert!(weak.reasons.contains(&"aa-quality-low"));
+
+        // Code request reads the coding index, not intelligence: the
+        // coding-strong model wins despite weaker general intelligence.
+        let code = RequestFeatures { code: true, ..Default::default() };
+        let coder = verdict(&code, quality(30.0, 65.0, 30.0));
+        let generalist = verdict(&code, quality(60.0, 35.0, 30.0));
+        assert!(coder.score > generalist.score, "{coder:?} vs {generalist:?}");
+
+        // Tool request reads the agentic index.
+        let tools = RequestFeatures { has_tools: true, ..Default::default() };
+        let agent = verdict(&tools, quality(30.0, 30.0, 60.0));
+        let talker = verdict(&tools, quality(60.0, 60.0, 25.0));
+        assert!(agent.score > talker.score, "{agent:?} vs {talker:?}");
+
+        // Unmatched is exactly the no-quality verdict: neutral, no token,
+        // and a matched weak model ranks below it (measured weakness is
+        // information; absence of data is not).
+        let unmatched = verdict(&general, None);
+        assert_eq!(unmatched.score, verdict(&general, Some(AaQuality::default())).score);
+        assert!(!unmatched.reasons.iter().any(|reason| reason.starts_with("aa-")));
+        assert!(weak.score < unmatched.score && unmatched.score < strong.score);
+
+        // Quality never outranks free on its own: the +50 free term stays
+        // clear of the +30 quality clamp.
+        let free_weak = decision_score(
+            &general,
+            &DecisionProfile {
+                cost: Some(crate::model_catalog::ModelCost::FREE),
+                quality: quality(15.0, 15.0, 15.0),
+                ..decision_profile_for_test()
+            },
+        );
+        let paid_strong = decision_score(
+            &general,
+            &DecisionProfile {
+                cost: Some(crate::model_catalog::ModelCost::priced(0.5, 0.5, None)),
+                quality: quality(70.0, 70.0, 70.0),
+                ..decision_profile_for_test()
+            },
+        );
+        assert!(free_weak.score > paid_strong.score, "{free_weak:?} vs {paid_strong:?}");
+    }
+
+    #[test]
+    fn model_cost_resolution_local_and_free_name_are_zero_unknown_is_none() {
+        use crate::model_catalog::ModelCost;
+        // The built-in snapshot carries no pricing, so these exercise the
+        // non-catalog legs: local inference and `-free` ids are explicit
+        // zero (even for an id that is paid elsewhere), everything else is
+        // unknown rather than guessed.
+        assert_eq!(model_cost("ollama", "gpt-5"), Some(ModelCost::FREE));
+        assert_eq!(model_cost("lmstudio", "anything"), Some(ModelCost::FREE));
+        assert_eq!(model_cost("openrouter", "some-model-free"), Some(ModelCost::FREE));
+        assert_eq!(model_cost("openai", "gpt-5"), None);
+        assert_eq!(model_cost("no-such-provider", "no-such-model"), None);
     }
 
     #[test]
@@ -2890,7 +3138,7 @@ mod tests {
     }
 
     #[test]
-    fn free_model_detection_uses_the_name_then_the_catalog_verdict() {
+    fn free_model_detection_uses_the_name_only_as_a_fallback() {
         // The name rule: a `-free` suffix, a `free-` prefix, or the literal
         // `free`. This is what makes a free lane discoverable at all now that
         // there is no process-wide roster to consult.
@@ -2904,6 +3152,68 @@ mod tests {
         // An unknown model for an unknown provider has no catalog verdict, so
         // it is not free by accident.
         assert!(!is_free_model("no-such-provider", "no-such-model"));
+    }
+
+    #[test]
+    fn catalog_verdict_beats_a_free_name_and_deprecated_is_never_free() {
+        use crate::model_catalog::{CatalogEntry, ModelCost};
+        let entry = |cost: Option<ModelCost>, deprecated: bool| CatalogEntry {
+            context_window: 128_000,
+            max_output_tokens: 8_000,
+            modalities: vec!["text".to_string()],
+            reasoning: false,
+            cost,
+            deprecated,
+        };
+        // A `-free` id the catalog charges for is paid: the name must not
+        // smuggle it into the zero-cost chain.
+        let paid = entry(Some(ModelCost::priced(1.0, 2.0, None)), false);
+        assert!(!free_verdict(Some(&paid), "sneaky-free"));
+        // A zero-cost catalog row is free even without `free` in the name.
+        let free = entry(Some(ModelCost::FREE), false);
+        assert!(free_verdict(Some(&free), "plain-model"));
+        // Deprecated wins over both a zero price and a free name.
+        let retired_free = entry(Some(ModelCost::FREE), true);
+        assert!(!free_verdict(Some(&retired_free), "old-free"));
+        let retired_unpriced = entry(None, true);
+        assert!(!free_verdict(Some(&retired_unpriced), "old-free"));
+        // No pricing verdict (or no row at all): the name decides.
+        let unpriced = entry(None, false);
+        assert!(free_verdict(Some(&unpriced), "new-free"));
+        assert!(!free_verdict(Some(&unpriced), "new-model"));
+        assert!(free_verdict(None, "new-free"));
+        assert!(!free_verdict(None, "new-model"));
+    }
+
+    #[test]
+    fn free_pool_ranks_globally_before_the_cap() {
+        // The first provider alone fills the cap with narrow models; the
+        // widest model sits on a later provider. Per-provider ranking with
+        // an early cap return never reached it.
+        let mut pool: Vec<(String, String)> = (0..AUTO_FREE_MAX_CANDIDATES)
+            .map(|i| ("aaa".to_string(), format!("narrow-{i}-free")))
+            .collect();
+        pool.push(("zzz".to_string(), "wide-free".to_string()));
+        // A duplicate of an existing pair must not take a second slot.
+        pool.push(("aaa".to_string(), "narrow-0-free".to_string()));
+        let ranked = rank_free_pool(pool, |_, model| {
+            if model == "wide-free" {
+                (1_000_000, false)
+            } else {
+                (8_000, false)
+            }
+        });
+        assert_eq!(ranked.len(), AUTO_FREE_MAX_CANDIDATES);
+        assert_eq!(
+            ranked.first().map(|(p, m)| (p.as_str(), m.as_str())),
+            Some(("zzz", "wide-free")),
+            "the widest free model leads the chain wherever it lives: {ranked:?}"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(
+            ranked.iter().all(|pair| seen.insert(pair.clone())),
+            "no (provider, model) pair repeats: {ranked:?}"
+        );
     }
 
     #[test]

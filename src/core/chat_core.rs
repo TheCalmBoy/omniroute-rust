@@ -650,7 +650,7 @@ pub fn responses_skeleton(response_id: &str, model: &str, created: i64) -> Value
 /// the same model as the bare id, and `combo/x` is a legacy alias for the combo
 /// `x` — not a provider named "combo".
 pub(crate) fn scope_target(state: &AppState, model_str: &str) -> (String, bool) {
-    let parsed = crate::model::parse_model(model_str);
+    let parsed = state.parse_model(model_str);
     // The requested model minus any provider prefix and context suffix, plus
     // the original string for combo lookups (combos are bare names).
     let bare = parsed.model.clone();
@@ -9258,6 +9258,8 @@ mod quota_dispatch_tests {
             model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
             provider_sync_auto_update: false,
             provider_sync_ttl_seconds: DEFAULT_PROVIDER_SYNC_TTL_SECONDS,
+            aa_api_key: None,
+            aa_auto_update: true,
             credentials,
             tuning: HashMap::new(),
             combos,

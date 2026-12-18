@@ -321,7 +321,7 @@ button.mini:hover { background: var(--color-surface); border-color: rgba(255, 25
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
   padding: 28px 30px;
-  width: 360px;
+  width: min(360px, calc(100vw - 32px));
 }
 .login-card h2 { text-transform: none; letter-spacing: -0.01em; font-size: 18px; color: var(--color-text-main); margin: 0 0 4px; }
 .login-card input { width: 100%; margin: 12px 0; }
@@ -336,7 +336,8 @@ button.mini:hover { background: var(--color-surface); border-color: rgba(255, 25
   display: none;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
 }
 #default-pw-banner b { color: #ff9d3d; }
 #toast {
@@ -368,7 +369,8 @@ button.mini:hover { background: var(--color-surface); border-color: rgba(255, 25
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
   padding: 20px 24px;
-  min-width: 320px;
+  min-width: min(320px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
   /* A tall body (a combo with many steps) must never push the footer buttons
      off-screen: the card scrolls inside the viewport instead of growing past
      it, and `align-items: center` on the overlay would otherwise clip both
@@ -433,6 +435,9 @@ html[data-theme="light"] #topbar { background: rgba(249, 249, 251, 0.85); }
 html[data-theme="light"] #sidebar-nav a:hover { background: rgba(0, 0, 0, 0.04); }
 html[data-theme="light"] input, html[data-theme="light"] select { background: #fff; }
 html[data-theme="light"] .login-card, html[data-theme="light"] #modal-card { background: #fff; }
+/* Light --ok/--bad are dark fills; the dark-theme near-black toast text
+   fails contrast on them, white clears AA on both. */
+html[data-theme="light"] #toast { color: #fff; }
 html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { background: rgba(20, 20, 30, 0.4); }
 
 /* ── sidebar search (Sidebar.tsx type=search, common.search) ── */

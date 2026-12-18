@@ -1617,10 +1617,10 @@ pub fn metadata_decision(model: &str, entry: Option<&crate::model_catalog::Catal
             denial: None,
         };
     }
-    if entry.free == Some(true) {
+    if entry.free() == Some(true) {
         return Decision { allowed: true, source: DecisionSource::LiveAndFree, denial: None };
     }
-    if entry.free == Some(false) {
+    if entry.free() == Some(false) {
         return Decision { allowed: false, source: DecisionSource::Paid, denial: None };
     }
     // Metadata present but silent on cost: keep the documented name fallback.
@@ -1969,7 +1969,7 @@ pub fn decide_for(model: &str, provider: &str, account: Option<&str>) -> Decisio
     }
     // The caller's own account-scoped rate-limit cooldown.
     if let Some(account) = named_account {
-        let key = denial_key(model, Some(account));
+        let key = denial_key(model, Some(account), DenyReason::RateLimited);
         if let Some(denial) = state.denials.get(&key) {
             if denial.until_ms > now {
                 return Decision {
@@ -2095,10 +2095,31 @@ pub fn clear_consent_rejection() {
 /// keys keep serving while one is throttled. Region blocks, delisted ids and
 /// protocol rejections are properties of the model (or model+country), so they
 /// stay model-scoped — `None` (the anonymous lane) also keys on the model alone.
-fn denial_key(model: &str, account: Option<&str>) -> String {
+fn denial_key(model: &str, account: Option<&str>, reason: DenyReason) -> String {
     match account {
-        Some(account) if !account.is_empty() => format!("{model}\u{0}{account}"),
+        Some(account) if !account.is_empty() && reason == DenyReason::RateLimited => {
+            format!("{model}\u{0}{account}")
+        }
         _ => model.to_string(),
+    }
+}
+
+/// Clear what a 2xx disproves: this account's own rate-limit cooldown, and
+/// any model-scoped verdict (the model just answered). A bare-model
+/// rate-limit entry belongs to the anonymous lane, so a keyed success —
+/// which proves nothing about the anonymous budget — leaves it in place.
+fn clear_denials_on_success(state: &mut State, model: &str, account: Option<&str>) {
+    state
+        .denials
+        .remove(&denial_key(model, account, DenyReason::RateLimited));
+    let anonymous = account.is_none_or(|a| a.is_empty());
+    if anonymous
+        || state
+            .denials
+            .get(model)
+            .is_some_and(|denial| !is_rate_limit_denial(denial))
+    {
+        state.denials.remove(model);
     }
 }
 
@@ -2124,9 +2145,7 @@ pub fn record_verdict(
     }
     if go_tier {
         if (200..300).contains(&status) {
-            write_state(|state| {
-                state.denials.remove(&denial_key(model, account));
-            });
+            write_state(|state| clear_denials_on_success(state, model, account));
             return;
         }
         if let Some(reason) = classify_failure(status, body) {
@@ -2134,7 +2153,7 @@ pub fn record_verdict(
             write_state(|state| {
                 state
                     .denials
-                    .insert(denial_key(model, account), Denial { reason, status, until_ms: until });
+                    .insert(denial_key(model, account, reason), Denial { reason, status, until_ms: until });
             });
             tracing::warn!(
                 "opencode go tier: {model} denied for {} ms (status {status}, {})",
@@ -2149,7 +2168,7 @@ pub fn record_verdict(
         write_state(|state| {
             state.verified.insert(model.to_string(), now);
             state.first_seen.entry(model.to_string()).or_insert(now);
-            state.denials.remove(model);
+            clear_denials_on_success(state, model, account);
             state.last_success_ms = now;
             state.success_count += 1;
         });
@@ -2196,7 +2215,7 @@ pub fn record_verdict(
     write_state(|state| {
         state
             .denials
-            .insert(denial_key(model, account), Denial { reason, status, until_ms });
+            .insert(denial_key(model, account, reason), Denial { reason, status, until_ms });
         state.verified.remove(model);
     });
     tracing::warn!(
@@ -2770,19 +2789,22 @@ mod tests {
             max_output_tokens: 100,
             modalities: vec!["text".into()],
             reasoning: true,
-            free: Some(true),
+            cost: Some(crate::model_catalog::ModelCost::FREE),
             deprecated: false,
         };
         assert_eq!(metadata_decision("some-model", Some(&free)).source, DecisionSource::LiveAndFree);
 
-        let paid = crate::model_catalog::CatalogEntry { free: Some(false), ..free.clone() };
+        let paid = crate::model_catalog::CatalogEntry {
+            cost: Some(crate::model_catalog::ModelCost::priced(1.0, 2.0, None)),
+            ..free.clone()
+        };
         let decision = metadata_decision("some-model", Some(&paid));
         assert!(!decision.allowed);
         assert_eq!(decision.source, DecisionSource::Paid);
         // ...and a `-free` name never overrides a paid metadata verdict
         assert!(!metadata_decision("weird-free", Some(&paid)).allowed);
 
-        let deprecated = crate::model_catalog::CatalogEntry { free: Some(true), deprecated: true, ..free };
+        let deprecated = crate::model_catalog::CatalogEntry { deprecated: true, ..free };
         assert!(!metadata_decision("dead-free", Some(&deprecated)).allowed);
         assert!(metadata_decision("big-pickle", Some(&deprecated)).allowed);
     }
@@ -2899,6 +2921,38 @@ mod tests {
                 "a region block is model+country, not account-scoped"
             );
         }
+    }
+
+    /// The mirror image of the rate-limit rule: a model verdict recorded
+    /// *through* a named account must still park the model for everyone.
+    /// Keying every denial by account leaked region/protocol/gone verdicts
+    /// to sibling accounts and the anonymous lane, which kept retrying a
+    /// model already known to be unusable.
+    #[test]
+    fn a_model_verdict_recorded_through_an_account_parks_everyone() {
+        let _guard = serial();
+        write_state(reset);
+        let model = STATIC_VERIFIED_FREE[0];
+
+        record_verdict(
+            model,
+            "opencode-go",
+            403,
+            r#"{"error":{"type":"RegionError"}}"#,
+            Some("opencode-go1"),
+        );
+        for account in [Some("opencode-go1"), Some("opencode-go2"), None] {
+            assert!(
+                !decide_for(model, "opencode-go", account).allowed,
+                "a region block learned via one account applies to {account:?} too"
+            );
+        }
+        assert!(!decide(model, "opencode").allowed);
+
+        // A success through any account disproves the model verdict.
+        record_verdict(model, "opencode-go", 200, "", Some("opencode-go2"));
+        assert!(decide_for(model, "opencode-go", Some("opencode-go1")).allowed);
+        assert!(decide(model, "opencode").allowed);
     }
 
     #[test]
