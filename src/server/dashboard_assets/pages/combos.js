@@ -221,25 +221,53 @@
   function pageCss() {
     if (typeof window.uiStyle !== 'function') return;
     window.uiStyle('combos', `
-      /* combos list */
-      .cb-scroll { overflow-x: auto; }
-      .cb-tbl { min-width: 420px; }
-      .cb-tbl .cb-col-last { width: 96px; }
-      .cb-sort { background: none; border: 0; color: inherit; font: inherit; cursor: pointer; padding: 0; display: inline-flex; align-items: center; gap: 3px; }
-      .cb-sort .material-symbols-outlined { font-size: 13px; opacity: .55; }
-      .cb-sort[data-active="true"] { color: var(--color-text-main); }
-      .cb-sort[data-active="true"] .material-symbols-outlined { opacity: 1; color: var(--color-primary); }
-      .cb-name { display: flex; align-items: center; gap: 6px; min-width: 0; }
-      .cb-name-btn { background: none; border: 0; padding: 0; font: inherit; font-size: var(--fs-3); font-weight: 550; color: var(--color-text-main); cursor: pointer; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      /* combos list: grid cards, aggregate first */
+      .cb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr)); gap: var(--sp-3); padding: var(--sp-3); }
+      .cb-card { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; padding: var(--sp-4);
+        border: 1px solid var(--color-border); border-radius: var(--r-2, 10px); background: var(--color-bg-alt); }
+      .cb-card:hover { border-color: var(--color-text-muted); }
+      .cb-card.is-off { border-style: dashed; }
+      .cb-card-head { display: flex; align-items: flex-start; gap: var(--sp-2); min-width: 0; }
+      .cb-card-title { flex: 1 1 auto; min-width: 0; }
+      .cb-name-btn { display: block; max-width: 100%; background: none; border: 0; padding: 0; font: inherit; font-size: var(--fs-4);
+        font-weight: 650; color: var(--color-text-main); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
       .cb-name-btn:hover { color: var(--color-primary); }
-      .cb-tbl tbody td { white-space: nowrap; }
-      .cb-empty-row { padding: var(--sp-3) var(--sp-2); border: 0; height: auto; }
-      @media (max-width: 860px) {
-        .cb-tbl .cb-col-strategy, .cb-tbl .cb-col-last { display: none; }
-      }
+      .cb-card-sub { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+      .cb-switch-wrap { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; font-size: var(--fs-2); color: var(--color-text-muted); }
+      .cb-strategy-line { font-size: var(--fs-2); line-height: 1.5; color: var(--color-text-muted); }
+      .cb-strategy-line b { color: var(--color-text-main); font-weight: 600; }
+      .cb-steps-preview { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+      .cb-steps-preview li { display: flex; align-items: center; gap: var(--sp-2); min-height: 28px; padding: 3px 0;
+        border-bottom: 1px solid var(--table-cell-border); font-size: var(--fs-2); min-width: 0; }
+      .cb-steps-preview li:last-child { border-bottom: 0; }
+      .cb-step-no { flex: 0 0 18px; text-align: right; color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+      .cb-step-target { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--color-text-main); }
+      .cb-step-more { color: var(--color-text-muted); padding-left: 26px !important; }
+      .cb-health { display: flex; flex-direction: column; gap: 5px; }
+      .cb-health-row { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-2); color: var(--color-text-muted); }
+      .cb-health-row .ui-chip { flex: 0 0 auto; }
+      .cb-health-bar { height: 5px; border-radius: 999px; background: var(--color-border); overflow: hidden; }
+      .cb-health-bar span { display: block; height: 100%; border-radius: inherit; background: var(--color-primary); }
+      .cb-health-bar.ok span { background: var(--ui-ok); }
+      .cb-health-bar.warn span { background: var(--ui-warn); }
+      .cb-health-bar.err span { background: var(--ui-err); }
+      .cb-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--sp-2); }
+      .cb-stat { min-width: 0; }
+      .cb-stat span { display: block; font-size: 10px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-muted); }
+      .cb-stat b { display: block; margin-top: 2px; font-size: var(--fs-3); font-variant-numeric: tabular-nums;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .cb-card-foot { display: flex; align-items: center; gap: 4px; margin-top: auto; padding-top: var(--sp-2);
+        border-top: 1px solid var(--table-cell-border); }
+      .cb-test-btn { min-height: 32px; padding: 0 var(--sp-3); gap: 6px; font-weight: 600; }
+      .cb-test-btn .material-symbols-outlined { font-size: 17px; }
+      .cb-card-foot .ui-spacer { flex: 1 1 auto; }
+      .cb-skel-card { min-height: 250px; }
+      .cb-sort-wrap { display: inline-flex; align-items: center; gap: 4px; }
+      .cb-sort-wrap select { height: 32px; }
       @media (max-width: 560px) {
-        .cb-tbl .cb-col-targets { display: none; }
-        .cb-name-btn { max-width: 150px; }
+        .cb-grid { padding: var(--sp-2); }
+        .cb-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       }
 
       /* toolbar: one row on desktop, two on a phone */
@@ -365,14 +393,8 @@
   // ════════════════════════════════════════════════════════════════════
   // Combos list
   // ════════════════════════════════════════════════════════════════════
-  const C = { status: 'loading', error: '', combos: [], presets: [], models: [], modelMeta: new Map(), connections: [], lastUsed: new Map(), q: '', filter: 'all', sort: 'last', dir: -1, page: 0 };
+  const C = { status: 'loading', error: '', combos: [], presets: [], models: [], modelMeta: new Map(), connections: [], lastUsed: new Map(), q: '', filter: 'all', sort: 'last', dir: -1, page: 0, sampled: 0 };
   let COMBO_HEALTH = new Map();
-
-  function sortTh(key, text, cls) {
-    const active = C.sort === key;
-    const icon = active ? (C.dir > 0 ? 'arrow_upward' : 'arrow_downward') : 'unfold_more';
-    return `<th class="${cls || ''}" aria-sort="${active ? (C.dir > 0 ? 'ascending' : 'descending') : 'none'}"><button type="button" class="cb-sort" data-sort="${key}" data-active="${active}">${text}${ICON(icon)}</button></th>`;
-  }
 
   function visibleCombos() {
     const q = C.q.trim().toLowerCase();
@@ -394,55 +416,99 @@
     return rows;
   }
 
-  function rowHtml(c) {
+  function stepFlags(t) {
+    const flags = [];
+    if (t.enabled === false) flags.push('off');
+    if (t.connectionId) flags.push('pinned account');
+    if (nestedNameOf(t.target)) flags.push('nested combo');
+    if (t.quota) flags.push('backup only');
+    if (t.hidden) flags.push('hidden');
+    if (t.schedule) flags.push('set hours');
+    if (Number(t.weight) > 0) flags.push(`weight ${t.weight}`);
+    return flags;
+  }
+
+  function cardHtml(c) {
     const h = healthOf(c);
+    const health = COMBO_HEALTH.get(c.name) || null;
     const targets = targetsOf(c);
-    const chain = targets.map((t) => t.target).join(' → ');
+    const enabled = targets.filter((t) => t.enabled !== false);
+    const providers = new Set(targets.map((t) => String(t.target).split('/')[0]).filter(Boolean));
+    const pinned = targets.filter((t) => t.connectionId).length;
+    const nested = targets.filter((t) => nestedNameOf(t.target)).length;
     const ro = c.source === 'config';
-    const nameBtn = `<button type="button" class="cb-name-btn" data-act="open" title="${esc(chain || c.name)}">${esc(c.name)}</button>`;
-    return `<tr data-id="${esc(c.id)}">
-      <td><div class="cb-name">${nameBtn}${ro ? '<span class="ui-chip">config</span>' : ''}</div></td>
-      <td class="num cb-col-targets">${targets.length}</td>
-      <td class="cb-col-strategy">${esc(stratLabel(c.strategy))}</td>
-      <td><span class="ui-chip ${chipClass(h)}">${dot(h)}${esc(h.label)}${h.total ? ` ${h.reach}/${h.total}` : ''}</span></td>
-      <td class="num ui-muted cb-col-last">${esc(ago(C.lastUsed.get(c.name)))}</td>
-      <td><div class="ui-row-actions">
-        <label class="ui-switch cb-list-switch" title="${ro ? 'Config combos are read-only' : (c.enabled === false ? 'Enable combo' : 'Disable combo')}">
-          <input type="checkbox" data-act="toggle" role="switch" ${c.enabled === false ? '' : 'checked'} ${ro ? 'disabled' : ''}
-            aria-label="${c.enabled === false ? 'Enable' : 'Disable'} ${esc(c.name)}" />
-          <span class="sr-only">${c.enabled === false ? 'Disabled' : 'Enabled'}</span>
+    const tags = Array.isArray(c.tags) ? c.tags.filter(Boolean) : [];
+    const preview = targets.slice(0, 4);
+    const resolved = health && Array.isArray(health.resolved) ? health.resolved.length : null;
+    const requests = health ? Number(health.requests) || 0 : null;
+    const success = health && requests ? pct(health.success_rate) : '—';
+    const latency = health && requests ? `${nf(health.avg_latency_ms)} ms` : '—';
+    const errors = health ? nf(health.errors) : '—';
+    const reachPct = h.total ? Math.round((h.reach / h.total) * 100) : 0;
+    return `<article class="cb-card${c.enabled === false ? ' is-off' : ''}" data-id="${esc(c.id)}">
+      <div class="cb-card-head">
+        <div class="cb-card-title">
+          <button type="button" class="cb-name-btn" data-act="open" title="Open live cascade for ${esc(c.name)}">${esc(c.name)}</button>
+          <div class="cb-card-sub">
+            <span class="ui-chip accent">${esc(stratLabel(c.strategy))}</span>
+            <span class="ui-chip">${targets.length} step${targets.length === 1 ? '' : 's'}</span>
+            <span class="ui-chip">${providers.size} provider${providers.size === 1 ? '' : 's'}</span>
+            ${pinned ? `<span class="ui-chip">${pinned} pinned</span>` : ''}
+            ${nested ? `<span class="ui-chip">${nested} nested</span>` : ''}
+            ${ro ? '<span class="ui-chip">config</span>' : ''}
+            ${tags.slice(0, 3).map((t) => `<span class="ui-chip">${esc(t)}</span>`).join('')}
+          </div>
+        </div>
+        <label class="cb-switch-wrap" title="${ro ? 'Config combos are read-only' : (c.enabled === false ? 'Enable combo' : 'Disable combo')}">
+          <span>${c.enabled === false ? 'Off' : 'On'}</span>
+          <span class="ui-switch"><input type="checkbox" data-act="toggle" role="switch" ${c.enabled === false ? '' : 'checked'} ${ro ? 'disabled' : ''}
+            aria-label="${c.enabled === false ? 'Enable' : 'Disable'} ${esc(c.name)}" /></span>
         </label>
-        <button type="button" class="ui-iconbtn" data-act="test" title="Test cascade" aria-label="Test ${esc(c.name)}">${ICON('bolt')}</button>
+      </div>
+      <div class="cb-strategy-line"><b>${esc(stratLabel(c.strategy))}.</b> ${esc(stratDesc(c.strategy) || 'Strategy reported by the gateway.')}</div>
+      ${targets.length ? `<ol class="cb-steps-preview">${preview.map((t, i) => {
+        const flags = stepFlags(t);
+        return `<li><span class="cb-step-no">${i + 1}</span>
+          <span class="cb-step-target" title="${esc(t.target)}">${esc(t.label || t.target)}</span>
+          ${flags.length ? `<span class="ui-chip">${esc(flags.join(' · '))}</span>` : ''}</li>`;
+      }).join('')}${targets.length > preview.length ? `<li class="cb-step-more">+${targets.length - preview.length} more steps${enabled.length !== targets.length ? ` · ${enabled.length} on` : ''}</li>` : ''}</ol>`
+        : '<div class="ui-small ui-muted">No steps yet — this combo routes to nothing.</div>'}
+      <div class="cb-health">
+        <div class="cb-health-row">
+          <span class="ui-chip ${chipClass(h)}">${dot(h)}${esc(h.label)}${h.total ? ` ${h.reach}/${h.total}` : ''}</span>
+          <span>${resolved == null ? 'Resolved chain not reported' : `Resolves to ${resolved} target${resolved === 1 ? '' : 's'} now`}</span>
+        </div>
+        ${h.total ? `<div class="cb-health-bar ${chipClass(h)}" role="img" aria-label="${h.reach} of ${h.total} targets reachable"><span style="width:${reachPct}%"></span></div>` : ''}
+      </div>
+      <div class="cb-stats" aria-label="Usage for ${esc(c.name)}">
+        <div class="cb-stat"><span>Requests</span><b>${requests == null ? '—' : nf(requests)}</b></div>
+        <div class="cb-stat"><span>Success</span><b>${esc(success)}</b></div>
+        <div class="cb-stat"><span>Avg latency</span><b>${esc(latency)}</b></div>
+        <div class="cb-stat"><span>Last used</span><b>${esc(ago(C.lastUsed.get(c.name)))}</b></div>
+      </div>
+      <div class="ui-small ui-muted">${health ? `${errors} error${Number(health.errors) === 1 ? '' : 's'} in the health sample${C.sampled ? ` (${nf(C.sampled)} recent requests)` : ''}` : 'No health sample for this combo yet'}</div>
+      <div class="cb-card-foot">
+        <button type="button" class="ui-btn ghost cb-test-btn" data-act="test" aria-label="Test cascade for ${esc(c.name)}">${ICON('bolt')}Test cascade</button>
+        <button type="button" class="ui-btn ghost sm" data-act="open">Live</button>
+        <span class="ui-spacer"></span>
         <button type="button" class="ui-iconbtn" data-act="dup" title="Duplicate" aria-label="Duplicate ${esc(c.name)}">${ICON('content_copy')}</button>
         <button type="button" class="ui-iconbtn" data-act="edit" title="${ro ? 'Config combos are read-only' : 'Edit'}" aria-label="Edit ${esc(c.name)}" ${ro ? 'disabled' : ''}>${ICON('edit')}</button>
         <button type="button" class="ui-iconbtn" data-act="del" title="${ro ? 'Config combos are read-only' : 'Delete'}" aria-label="Delete ${esc(c.name)}" ${ro ? 'disabled' : ''}>${ICON('delete')}</button>
-      </div></td>
-    </tr>`;
+      </div>
+    </article>`;
   }
 
-  function skeletonRows(n) {
-    const bar = (w) => `<div class="ui-skel" style="width:${w}"></div>`;
-    return Array.from({ length: n }, () => `<tr>${[70, 24, 60, 54, 44, 60].map((w, i) => `<td class="${i === 1 || i === 4 ? 'num' : ''}">${bar(w + '%')}</td>`).join('')}</tr>`).join('');
-  }
-
-  function tableShell(inner) {
-    return `<div class="cb-scroll"><table class="ui-tbl cb-tbl">
-      <thead><tr>
-        ${sortTh('name', 'Name')}
-        ${sortTh('targets', 'Targets', 'num cb-col-targets')}
-        ${sortTh('strategy', 'Strategy', 'cb-col-strategy')}
-        ${sortTh('status', 'Status')}
-        ${sortTh('last', 'Last used', 'num cb-col-last')}
-        <th class="num"><span class="sr-only">Actions</span></th>
-      </tr></thead>
-      <tbody>${inner}</tbody>
-    </table></div>`;
+  function skeletonCards(n) {
+    return `<div class="cb-grid" aria-hidden="true">${Array.from({ length: n }, () => `<div class="cb-card cb-skel-card">
+      <div class="ui-skel" style="width:55%"></div><div class="ui-skel" style="width:80%"></div>
+      <div class="ui-skel" style="width:100%"></div><div class="ui-skel" style="width:90%"></div>
+      <div class="ui-skel" style="width:65%"></div></div>`).join('')}</div>`;
   }
 
   function renderCombosBody() {
     const host = $('cb-body');
     if (!host) return;
-    if (C.status === 'loading') { host.innerHTML = tableShell(skeletonRows(5)); return; }
+    if (C.status === 'loading') { host.innerHTML = skeletonCards(6); return; }
     if (C.status === 'error') {
       host.innerHTML = `<div style="padding:var(--sp-4)">
         <div class="ui-error">Could not load combos — ${esc(C.error)}</div>
@@ -465,9 +531,9 @@
       </div>`;
       return;
     }
-    const win = window.ui.window(rows, C.page, 50);
+    const win = window.ui.window(rows, C.page, 24);
     C.page = win.page;
-    host.innerHTML = tableShell(win.rows.map(rowHtml).join('')) + window.ui.pager(win, 'Combo pages');
+    host.innerHTML = `<div class="cb-grid">${win.rows.map(cardHtml).join('')}</div>` + window.ui.pager(win, 'Combo pages');
   }
 
   function renderPresets() {
@@ -514,6 +580,7 @@
     C.connections = Array.isArray(conns) ? conns : ((conns && conns.connections) || []);
     C.combos = Array.isArray(managed && managed.combos) ? managed.combos : [];
     COMBO_HEALTH = new Map(((health && health.combos) || []).map((h) => [h.combo, h]));
+    C.sampled = Number(health && health.sampled) || 0;
     C.lastUsed = lastUsedFrom(trace);
     C.modelMeta = new Map(((models && models.data) || [])
       .filter((m) => m && m.id)
@@ -1401,6 +1468,16 @@
               <button type="button" data-f="healthy" aria-pressed="false">Healthy</button>
               <button type="button" data-f="degraded" aria-pressed="false">Degraded</button>
             </div>
+            <label class="cb-sort-wrap"><span class="ui-small ui-muted">Sort</span>
+              <select class="ui-input" id="cb-sort" aria-label="Sort combos">
+                <option value="last" selected>Last used</option>
+                <option value="name">Name</option>
+                <option value="targets">Steps</option>
+                <option value="strategy">Strategy</option>
+                <option value="status">Health</option>
+              </select>
+              <button type="button" class="ui-iconbtn" id="cb-sort-dir" title="Reverse sort" aria-label="Reverse sort">${ICON('arrow_downward')}</button>
+            </label>
             <span class="ui-spacer"></span>
             <button type="button" class="ui-btn ghost" id="cb-live">${ICON('account_tree')}Live cascade</button>
             <button type="button" class="ui-btn ghost" id="cb-export">${ICON('download')}Export</button>
@@ -1450,18 +1527,10 @@
               renderCombosBody();
               return;
             }
-            const sortBtn = e.target.closest('.cb-sort');
-            if (sortBtn) {
-              const key = sortBtn.dataset.sort;
-              C.dir = C.sort === key ? -C.dir : (key === 'last' ? -1 : 1);
-              C.sort = key; C.page = 0;
-              renderCombosBody();
-              return;
-            }
             const btn = e.target.closest('[data-act]');
             if (!btn) return;
-            const tr = btn.closest('tr[data-id]');
-            const combo = tr && C.combos.find((c) => c.id === tr.dataset.id);
+            const card = btn.closest('[data-id]');
+            const combo = card && C.combos.find((c) => c.id === card.dataset.id);
             if (!combo) return;
             const act = btn.dataset.act;
             if (act === 'open') { focusCombo = combo.name; setPage('combostudio'); return; }
@@ -1504,6 +1573,15 @@
 
         const q = $('cb-q');
         if (q) q.addEventListener('input', () => { C.q = q.value; C.page = 0; renderCombosBody(); });
+        const sortSel = $('cb-sort');
+        if (sortSel) sortSel.addEventListener('change', () => {
+          C.sort = sortSel.value;
+          C.dir = C.sort === 'last' || C.sort === 'targets' ? -1 : 1;
+          C.page = 0;
+          renderCombosBody();
+        });
+        const sortDir = $('cb-sort-dir');
+        if (sortDir) sortDir.addEventListener('click', () => { C.dir = -C.dir; C.page = 0; renderCombosBody(); });
 
         const tplToggle = $('cb-tpl-toggle');
         const tplBody = $('cb-tpl-body');
