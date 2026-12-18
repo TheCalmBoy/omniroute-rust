@@ -2690,7 +2690,6 @@ async fn post_json(url: &str, key: Option<&str>, body: Value) -> reqwest::Respon
 /// vocabulary), `/v1/chat/completions` in OpenAI's. Same failure, both
 /// funnels — a client SDK for either must be able to parse its own.
 #[tokio::test]
-#[ignore = "bisect"]
 async fn error_envelope_matches_the_inbound_api() {
     let (mock_base, _seen) = spawn_mock().await;
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
@@ -2708,6 +2707,14 @@ async fn error_envelope_matches_the_inbound_api() {
     assert_eq!(e["type"], "error", "{e}");
     assert_eq!(e["error"]["type"], "not_found_error", "{e}");
     assert_eq!(e["error"]["code"], "model_not_found", "{e}");
+}
+
+#[tokio::test]
+#[ignore = "bisect"]
+async fn error_envelope_rest_bisect() {
+    let (mock_base, _seen) = spawn_mock().await;
+    let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
+    let client = reqwest::Client::new();
 
     // Auth failure on the Anthropic funnel, before any handler logic.
     let r = client
