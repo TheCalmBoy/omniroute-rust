@@ -17,6 +17,34 @@ fn claude_wire_tool_id(raw: Option<&str>) -> Value {
     }
 }
 
+/// Clamp a numeric sampling parameter into the target dialect's range.
+/// OpenAI accepts temperature 0..=2, Anthropic only 0..=1, so forwarding an
+/// OpenAI client's 1.5 verbatim is a guaranteed Anthropic 400. Non-numeric
+/// values are dropped rather than forwarded to a strict validator.
+pub(crate) fn clamped_param(v: Option<&Value>, lo: f64, hi: f64) -> Option<Value> {
+    let n = v.and_then(Value::as_f64).filter(|n| n.is_finite())?;
+    Some(json!(n.clamp(lo, hi)))
+}
+
+/// Tool-call arguments as the object Anthropic/Gemini require in
+/// `tool_use.input` / `functionCall.args`. Arguments may arrive as a JSON
+/// string (the OpenAI wire form), as an already-parsed object (several
+/// OpenAI-compatible providers and replayed transcripts), or as a JSON
+/// scalar/array from a misbehaving model — the last is wrapped so the wire
+/// stays valid and the payload is not silently lost.
+pub(crate) fn tool_arguments_object(arguments: Option<&Value>) -> Value {
+    let parsed = match arguments {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(json!({})),
+        Some(v) => v.clone(),
+        None => json!({}),
+    };
+    if parsed.is_object() {
+        parsed
+    } else {
+        json!({"value": parsed})
+    }
+}
+
 pub fn reasoning_budget_for_effort(effort: &str) -> i64 {
     match effort.to_ascii_lowercase().as_str() {
         "minimal" | "low" => 1_024,
@@ -49,7 +77,13 @@ pub fn claude_request_to_openai(body: &Value) -> Value {
             },
         ));
     }
-    for key in ["temperature", "top_p", "stop", "user", "metadata", "stream"] {
+    if let Some(t) = clamped_param(body.get("temperature"), 0.0, 2.0) {
+        out["temperature"] = t;
+    }
+    if let Some(p) = clamped_param(body.get("top_p"), 0.0, 1.0) {
+        out["top_p"] = p;
+    }
+    for key in ["stop", "user", "metadata", "stream"] {
         if let Some(v) = body.get(key) {
             if !v.is_null() {
                 out[key] = v.clone();
@@ -60,11 +94,32 @@ pub fn claude_request_to_openai(body: &Value) -> Value {
         out["stop"] = ss.clone();
     }
     if let Some(thinking) = body.get("thinking") {
-        if thinking.get("type").and_then(|v| v.as_str()) == Some("enabled") {
-            out["reasoning"] = json!({
-                "enabled": true,
-                "max_tokens": thinking.get("budget_tokens").cloned().unwrap_or(json!(1024)),
-            });
+        match thinking.get("type").and_then(|v| v.as_str()) {
+            Some("enabled") => {
+                out["reasoning"] = json!({
+                    "enabled": true,
+                    "max_tokens": thinking.get("budget_tokens").cloned().unwrap_or(json!(1024)),
+                });
+            }
+            // Adaptive thinking (newer Claude models) carries its depth in
+            // `output_config.effort`, not a token budget; dropping it turned
+            // an explicit reasoning request into a plain completion.
+            Some("adaptive") => {
+                let mut reasoning = json!({"enabled": true});
+                if let Some(effort) = body
+                    .pointer("/output_config/effort")
+                    .and_then(Value::as_str)
+                {
+                    reasoning["effort"] = json!(effort);
+                    out["reasoning_effort"] = json!(effort);
+                }
+                out["reasoning"] = reasoning;
+            }
+            Some("disabled") => {
+                out["reasoning"] = json!({"enabled": false});
+                out["reasoning_effort"] = json!("none");
+            }
+            _ => {}
         }
     }
 
@@ -121,6 +176,9 @@ pub fn claude_request_to_openai(body: &Value) -> Value {
             _ => json!("auto"),
         };
         out["tool_choice"] = mapped;
+        if tc.get("disable_parallel_tool_use").and_then(Value::as_bool) == Some(true) {
+            out["parallel_tool_calls"] = json!(false);
+        }
     }
 
     // drop openai-incompatible keys already handled
@@ -157,10 +215,52 @@ fn push_claude_user_to_openai(messages: &mut Vec<Value>, content: &Value) {
                         }
                         let tool_use_id = b.get("tool_use_id").cloned().unwrap_or(json!(""));
                         let inner = b.get("content").cloned().unwrap_or(json!(""));
+                        // `is_error` has no OpenAI field; without a marker the
+                        // model reads a failed tool call as a successful
+                        // result and builds on it. Image/document blocks in a
+                        // tool result (screenshot tools) were flattened away
+                        // entirely — keep them as content parts.
+                        let is_error =
+                            b.get("is_error").and_then(Value::as_bool) == Some(true);
+                        let media: Vec<Value> = inner
+                            .as_array()
+                            .map(|blocks| {
+                                blocks
+                                    .iter()
+                                    .filter_map(|blk| {
+                                        match blk.get("type").and_then(Value::as_str) {
+                                            Some("image") => Some(json!({
+                                                "type": "image_url",
+                                                "image_url": claude_image_source_to_url(&blk["source"]),
+                                            })),
+                                            Some("document") => {
+                                                Some(claude_document_to_openai_part(blk))
+                                            }
+                                            _ => None,
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let text = flatten_content(&inner);
+                        let text = if is_error && !text.is_empty() {
+                            format!("[tool error] {text}")
+                        } else if is_error {
+                            "[tool error]".to_string()
+                        } else {
+                            text
+                        };
+                        let content = if media.is_empty() {
+                            json!(text)
+                        } else {
+                            let mut parts = vec![json!({"type": "text", "text": text})];
+                            parts.extend(media);
+                            Value::Array(parts)
+                        };
                         messages.push(json!({
                             "role": "tool",
                             "tool_call_id": tool_use_id,
-                            "content": flatten_content(&inner),
+                            "content": content,
                         }));
                     }
                     _ => text_parts.push(json!({"type": "text", "text": flatten_content(b)})),
@@ -331,10 +431,18 @@ pub fn openai_response_to_claude(oai: &Value, model: &str) -> Value {
     let mut blocks: Vec<Value> = Vec::new();
     if let Some(reasoning) = message
         .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty())
     {
         blocks.push(json!({"type": "thinking", "thinking": reasoning}));
+    }
+    if let Some(refusal) = message
+        .get("refusal")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+    {
+        blocks.push(json!({"type": "text", "text": refusal}));
     }
     if let Some(text) = message.get("content").and_then(|c| c.as_str()) {
         if !text.is_empty() {
@@ -350,11 +458,7 @@ pub fn openai_response_to_claude(oai: &Value, model: &str) -> Value {
     if let Some(tcs) = message.get("tool_calls").and_then(|t| t.as_array()) {
         for tc in tcs {
             let f = tc.get("function").cloned().unwrap_or(json!({}));
-            let input: Value = f
-                .get("arguments")
-                .and_then(|a| a.as_str())
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(json!({}));
+            let input = tool_arguments_object(f.get("arguments"));
             blocks.push(json!({
                 "type": "tool_use",
                 // Anthropic accepts `[a-zA-Z0-9_-]` in `tool_use.id` only
@@ -375,7 +479,36 @@ pub fn openai_response_to_claude(oai: &Value, model: &str) -> Value {
         .get("finish_reason")
         .and_then(|f| f.as_str())
         .unwrap_or("stop");
+    // Some OpenAI-compatible providers emit tool calls with
+    // finish_reason "stop"; Anthropic clients key on stop_reason, so a
+    // tool_use block must not be reported as end_turn or the call is lost.
+    let has_tool_use = blocks
+        .iter()
+        .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"));
+    let stop_reason = if has_tool_use && finish == "stop" {
+        "tool_use"
+    } else {
+        finish_reason_to_claude_stop(finish)
+    };
     let usage = oai.get("usage").cloned().unwrap_or(json!({}));
+    // OpenAI prompt_tokens includes cached tokens; Anthropic input_tokens
+    // excludes cache reads. Split them back out when the detail is present.
+    let prompt_tokens = usage
+        .get("prompt_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let cached_tokens = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, prompt_tokens.max(0));
+    let mut claude_usage = json!({
+        "input_tokens": prompt_tokens - cached_tokens,
+        "output_tokens": usage.get("completion_tokens").cloned().unwrap_or(json!(0)),
+    });
+    if cached_tokens > 0 {
+        claude_usage["cache_read_input_tokens"] = json!(cached_tokens);
+    }
     let id = oai
         .get("id")
         .and_then(|i| i.as_str())
@@ -391,12 +524,9 @@ pub fn openai_response_to_claude(oai: &Value, model: &str) -> Value {
         "role": "assistant",
         "model": model,
         "content": blocks,
-        "stop_reason": finish_reason_to_claude_stop(finish),
+        "stop_reason": stop_reason,
         "stop_sequence": Value::Null,
-        "usage": {
-            "input_tokens": usage.get("prompt_tokens").cloned().unwrap_or(json!(0)),
-            "output_tokens": usage.get("completion_tokens").cloned().unwrap_or(json!(0)),
-        }
+        "usage": claude_usage
     })
 }
 
@@ -412,12 +542,67 @@ pub fn finish_reason_to_claude_stop(finish: &str) -> &'static str {
 
 pub fn claude_stop_to_finish_reason(stop: &str) -> &'static str {
     match stop {
-        "end_turn" | "stop_sequence" => "stop",
-        "max_tokens" => "length",
+        "end_turn" | "stop_sequence" | "pause_turn" => "stop",
+        // The model ran out of context window mid-turn: that is a length
+        // truncation, not a clean stop the client should accept as final.
+        "max_tokens" | "model_context_window_exceeded" => "length",
         "tool_use" => "tool_calls",
         "refusal" => "content_filter",
         _ => "stop",
     }
+}
+
+/// OpenAI content parts → Anthropic content blocks. Shared by user turns and
+/// tool results: a tool result carrying an `image_url` part used to be
+/// forwarded verbatim inside `tool_result.content`, which Anthropic rejects.
+/// Responses-API spellings (`input_text`/`input_image`) appear in replayed
+/// histories and are accepted too. Empty text blocks are dropped —
+/// Anthropic rejects them ("text content blocks must be non-empty").
+fn openai_parts_to_claude_blocks(parts: &[Value]) -> Vec<Value> {
+    let mut blocks: Vec<Value> = Vec::new();
+    for p in parts {
+        let ptype = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+        match ptype {
+            "text" | "input_text" | "output_text" => {
+                if let Some(text) = p.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        blocks.push(json!({"type": "text", "text": text}));
+                    }
+                }
+            }
+            "image_url" => {
+                let url = p
+                    .pointer("/image_url/url")
+                    .or_else(|| p.get("image_url"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("");
+                if !url.is_empty() {
+                    blocks.push(openai_image_to_claude_block(url));
+                }
+            }
+            "input_image" => {
+                let url = p
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !url.is_empty() {
+                    blocks.push(openai_image_to_claude_block(url));
+                }
+            }
+            "file" | "input_file" => {
+                if let Some(block) = openai_file_to_claude_block(p) {
+                    blocks.push(block);
+                }
+            }
+            _ => {
+                let text = flatten_content(p);
+                if !text.is_empty() {
+                    blocks.push(json!({"type": "text", "text": text}));
+                }
+            }
+        }
+    }
+    blocks
 }
 
 // ---------- requests: openai → claude ----------
@@ -438,18 +623,43 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
         "model": body.get("model").cloned().unwrap_or(json!("claude")),
         "max_tokens": max_tokens,
     });
-    for key in ["temperature", "top_p", "metadata", "user"] {
-        if let Some(v) = body.get(key) {
-            if !v.is_null() {
-                out[key] = v.clone();
-            }
-        }
+    // Anthropic's ranges are narrower than OpenAI's (temperature 0..=1);
+    // an OpenAI client at 1.5 was forwarded verbatim and 400'd.
+    if let Some(t) = clamped_param(body.get("temperature"), 0.0, 1.0) {
+        out["temperature"] = t;
+    }
+    if let Some(p) = clamped_param(body.get("top_p"), 0.0, 1.0) {
+        out["top_p"] = p;
+    }
+    if let Some(k) = body.get("top_k").and_then(Value::as_i64).filter(|k| *k > 0) {
+        out["top_k"] = json!(k);
+    }
+    // Anthropic metadata accepts only `user_id`, and there is no top-level
+    // `user` field: forwarding either verbatim is a validation error on the
+    // strict API. Map `user` into metadata.user_id instead.
+    let mut metadata = json!({});
+    if let Some(uid) = body.pointer("/metadata/user_id").and_then(Value::as_str) {
+        metadata["user_id"] = json!(uid);
+    } else if let Some(user) = body.get("user").and_then(Value::as_str) {
+        metadata["user_id"] = json!(user);
+    }
+    if metadata.get("user_id").is_some() {
+        out["metadata"] = metadata;
     }
     if let Some(stop) = body.get("stop") {
-        match stop {
-            Value::String(s) => out["stop_sequences"] = json!([s]),
-            Value::Array(_a) => out["stop_sequences"] = stop.clone(),
-            _ => {}
+        // Anthropic rejects empty stop sequences; OpenAI clients do send
+        // `stop: [""]` / `stop: ""` as a no-op spelling.
+        let seqs: Vec<Value> = match stop {
+            Value::String(s) if !s.is_empty() => vec![json!(s)],
+            Value::Array(a) => a
+                .iter()
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !seqs.is_empty() {
+            out["stop_sequences"] = Value::Array(seqs);
         }
     }
     // OpenAI-compatible clients use reasoning fields. Anthropic needs an
@@ -459,7 +669,24 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
     // refuses a body whose `thinking.budget_tokens` exceeds `max_tokens`
     // (an effort-derived budget of 8192 against a default 4096 was a
     // guaranteed 400).
-    if let Some(reasoning) = body.get("reasoning") {
+    let effort_none = body
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("none"))
+        || body
+            .pointer("/reasoning/effort")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.eq_ignore_ascii_case("none"));
+    if effort_none
+        || body
+            .pointer("/reasoning/enabled")
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        // "none" used to fall through to the default 1024-token thinking
+        // budget: asking for no reasoning switched reasoning on.
+        out["thinking"] = json!({"type": "disabled"});
+    } else if let Some(reasoning) = body.get("reasoning") {
         if reasoning
             .get("enabled")
             .and_then(|v| v.as_bool())
@@ -524,15 +751,36 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
             match role {
                 "system" | "developer" => {
-                    system_parts.push(flatten_content(
+                    let text = flatten_content(
                         &msg.get("content").cloned().unwrap_or(json!("")),
-                    ));
+                    );
+                    if !text.is_empty() {
+                        system_parts.push(text);
+                    }
                 }
-                "tool" => {
+                "tool" | "function" => {
+                    // Legacy `role: "function"` names the tool instead of
+                    // carrying a call id; mint the same deterministic id the
+                    // assistant `function_call` arm below uses.
+                    let call_id = msg
+                        .get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            msg.get("name")
+                                .and_then(Value::as_str)
+                                .map(|n| format!("call_{n}"))
+                        });
                     let inner = msg.get("content").cloned().unwrap_or(json!(""));
+                    let content = match &inner {
+                        Value::Array(parts) => {
+                            Value::Array(openai_parts_to_claude_blocks(parts))
+                        }
+                        other => other.clone(),
+                    };
                     messages.push(json!({
                         "role": "user",
-                        "content": [{"type": "tool_result", "tool_use_id": claude_wire_tool_id(msg.get("tool_call_id").and_then(|v| v.as_str())), "content": inner}],
+                        "content": [{"type": "tool_result", "tool_use_id": claude_wire_tool_id(call_id.as_deref()), "content": content}],
                     }));
                 }
                 "assistant" => {
@@ -543,8 +791,18 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                         }
                         Some(Value::Array(parts)) => {
                             for p in parts {
-                                if p.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                    blocks.push(json!({"type": "text", "text": p["text"].clone()}));
+                                let ptype =
+                                    p.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                                if matches!(ptype, "text" | "output_text" | "refusal") {
+                                    if let Some(text) =
+                                        p.get("text").and_then(Value::as_str)
+                                    {
+                                        if !text.is_empty() {
+                                            blocks.push(
+                                                json!({"type": "text", "text": text}),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -553,44 +811,40 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                     if let Some(tcs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
                         for tc in tcs {
                             let f = tc.get("function").cloned().unwrap_or(json!({}));
-                            let input: Value = f
-                                .get("arguments")
-                                .and_then(|a| a.as_str())
-                                .and_then(|s| serde_json::from_str(s).ok())
-                                .unwrap_or(json!({}));
                             blocks.push(json!({
                                 "type": "tool_use",
                                 // Same sanitiser as the tool_result below, so a
                                 // replayed call and its result keep one id.
                                 "id": claude_wire_tool_id(tc.get("id").and_then(|i| i.as_str())),
                                 "name": f.get("name").cloned().unwrap_or(json!("")),
-                                "input": input,
+                                "input": tool_arguments_object(f.get("arguments")),
                             }));
                         }
                     }
-                    messages.push(json!({"role": "assistant", "content": blocks}));
+                    // Legacy single `function_call` (pre-tool_calls clients).
+                    if let Some(fc) = msg.get("function_call") {
+                        let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": claude_wire_tool_id(Some(&format!("call_{name}"))),
+                            "name": name,
+                            "input": tool_arguments_object(fc.get("arguments")),
+                        }));
+                    }
+                    // An assistant turn with no surviving blocks (null
+                    // content, no calls) is an empty content array, which
+                    // Anthropic rejects; the turn carries nothing anyway.
+                    if !blocks.is_empty() {
+                        messages.push(json!({"role": "assistant", "content": blocks}));
+                    }
                 }
                 _ => match msg.get("content") {
                     Some(Value::String(s)) => messages.push(json!({"role": "user", "content": s})),
                     Some(Value::Array(parts)) => {
-                        let mut blocks: Vec<Value> = Vec::new();
-                        for p in parts {
-                            let ptype = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
-                            match ptype {
-                                    "text" => blocks.push(json!({"type": "text", "text": p.get("text").cloned().unwrap_or(json!(""))})),
-                                    "image_url" => {
-                                        let url = p.pointer("/image_url/url").and_then(|u| u.as_str()).unwrap_or("");
-                                        blocks.push(openai_image_to_claude_block(url));
-                                    }
-                                    "file" | "input_file" => {
-                                        if let Some(block) = openai_file_to_claude_block(p) {
-                                            blocks.push(block);
-                                        }
-                                    }
-                                     _ => blocks.push(json!({"type": "text", "text": flatten_content(p)})),
-                                }
+                        let blocks = openai_parts_to_claude_blocks(parts);
+                        if !blocks.is_empty() {
+                            messages.push(json!({"role": "user", "content": blocks}));
                         }
-                        messages.push(json!({"role": "user", "content": blocks}));
                     }
                     other => messages.push(
                         json!({"role": "user", "content": other.cloned().unwrap_or(json!(""))}),
@@ -645,6 +899,16 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
             _ => {}
         }
     }
+    if body.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
+        // Anthropic spells this on tool_choice; without it a client that
+        // forbade parallel calls still got batched tool_use blocks.
+        let mut tc = out
+            .get("tool_choice")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "auto"}));
+        tc["disable_parallel_tool_use"] = json!(true);
+        out["tool_choice"] = tc;
+    }
     out
 }
 
@@ -683,11 +947,22 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
             }
         }
     }
+    // Some Anthropic-compatible providers return plain-string content.
+    if text_parts.is_empty() {
+        if let Some(s) = cl.get("content").and_then(Value::as_str) {
+            text_parts.push(s.to_string());
+        }
+    }
+    let has_tool_calls = !tool_calls.is_empty();
     let mut message = json!({"role": "assistant"});
     if !text_parts.is_empty() {
         message["content"] = Value::String(text_parts.join(""));
+    } else if has_tool_calls {
+        // OpenAI's shape for a pure tool-call turn is content: null; a
+        // missing key breaks strict client deserializers.
+        message["content"] = Value::Null;
     }
-    if !tool_calls.is_empty() {
+    if has_tool_calls {
         message["tool_calls"] = Value::Array(tool_calls);
     }
     if !reasoning_parts.is_empty() {
@@ -697,7 +972,34 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
         .get("stop_reason")
         .and_then(|s| s.as_str())
         .unwrap_or("end_turn");
+    let finish = if has_tool_calls && stop == "end_turn" {
+        "tool_calls"
+    } else {
+        claude_stop_to_finish_reason(stop)
+    };
     let usage = cl.get("usage").cloned().unwrap_or(json!({}));
+    // Anthropic input_tokens excludes cache creation/read tokens, OpenAI
+    // prompt_tokens includes everything the prompt cost. Reporting only
+    // input_tokens undercounts cached prompts (often to near zero).
+    let input = usage.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let cache_write = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let output = usage.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+    let prompt_tokens = input + cache_read + cache_write;
+    let mut openai_usage = json!({
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": output,
+        "total_tokens": prompt_tokens + output,
+    });
+    if cache_read > 0 {
+        openai_usage["prompt_tokens_details"] = json!({"cached_tokens": cache_read});
+    }
     let id = cl
         .get("id")
         .and_then(|i| i.as_str())
@@ -712,13 +1014,8 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
         "object": "chat.completion",
         "created": cl.get("created").cloned().unwrap_or(json!(0)),
         "model": model,
-        "choices": [{"index": 0, "message": message, "finish_reason": claude_stop_to_finish_reason(stop)}],
-        "usage": {
-            "prompt_tokens": usage.get("input_tokens").cloned().unwrap_or(json!(0)),
-            "completion_tokens": usage.get("output_tokens").cloned().unwrap_or(json!(0)),
-            "total_tokens": usage.get("input_tokens").cloned().unwrap_or(json!(0)).as_i64().unwrap_or(0)
-                + usage.get("output_tokens").cloned().unwrap_or(json!(0)).as_i64().unwrap_or(0),
-        }
+        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+        "usage": openai_usage
     })
 }
 
@@ -1075,5 +1372,206 @@ mod claude_lane_fidelity_tests {
     fn tool_choice_required_becomes_any() {
         let out = openai_request_to_claude(&json!({"messages": [], "tool_choice": "required"}));
         assert_eq!(out["tool_choice"]["type"], "any");
+    }
+}
+
+#[cfg(test)]
+mod api_compat_edge_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn openai_temperature_is_clamped_to_the_anthropic_range() {
+        let cl = openai_request_to_claude(&json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 1.5, "top_p": 1.2, "top_k": 40,
+            "user": "u-1", "metadata": {"trace": "abc"}
+        }));
+        assert_eq!(cl["temperature"], 1.0);
+        assert_eq!(cl["top_p"], 1.0);
+        assert_eq!(cl["top_k"], 40);
+        // No top-level `user`, and metadata carries only user_id.
+        assert!(cl.get("user").is_none());
+        assert_eq!(cl["metadata"], json!({"user_id": "u-1"}));
+    }
+
+    #[test]
+    fn reasoning_effort_none_disables_thinking_instead_of_enabling_it() {
+        let cl = openai_request_to_claude(&json!({
+            "messages": [], "reasoning_effort": "none"
+        }));
+        assert_eq!(cl["thinking"], json!({"type": "disabled"}));
+        let cl = openai_request_to_claude(&json!({
+            "messages": [], "reasoning": {"enabled": false}
+        }));
+        assert_eq!(cl["thinking"], json!({"type": "disabled"}));
+    }
+
+    #[test]
+    fn adaptive_thinking_and_disable_parallel_survive_claude_to_openai() {
+        let oai = claude_request_to_openai(&json!({
+            "model": "claude", "max_tokens": 100,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "f", "input_schema": {"type": "object"}}],
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": true}
+        }));
+        assert_eq!(oai["reasoning"]["enabled"], true);
+        assert_eq!(oai["reasoning_effort"], "high");
+        assert_eq!(oai["parallel_tool_calls"], false);
+    }
+
+    #[test]
+    fn parallel_tool_calls_false_maps_to_disable_parallel_tool_use() {
+        let cl = openai_request_to_claude(&json!({
+            "messages": [], "parallel_tool_calls": false,
+            "tools": [{"type": "function", "function": {"name": "f"}}]
+        }));
+        assert_eq!(cl["tool_choice"]["disable_parallel_tool_use"], true);
+    }
+
+    #[test]
+    fn tool_result_error_and_image_survive_claude_to_openai() {
+        let oai = claude_request_to_openai(&json!({
+            "model": "claude", "max_tokens": 10,
+            "messages": [{"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": "t1", "is_error": true,
+                "content": [
+                    {"type": "text", "text": "boom"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+                ]
+            }]}]
+        }));
+        let content = &oai["messages"][0]["content"];
+        assert_eq!(content[0]["text"], "[tool error] boom");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,QUJD");
+    }
+
+    #[test]
+    fn tool_result_image_url_becomes_a_claude_image_block() {
+        let cl = openai_request_to_claude(&json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "tool", "tool_call_id": "c1", "content": [
+                    {"type": "text", "text": "shot"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+                ]}
+            ]
+        }));
+        let blocks = &cl["messages"][1]["content"][0]["content"];
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+    }
+
+    #[test]
+    fn non_object_and_object_arguments_become_valid_tool_input() {
+        let cl = openai_request_to_claude(&json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "f", "arguments": "[1,2]"}},
+                    {"id": "b", "type": "function", "function": {"name": "g", "arguments": {"x": 1}}}
+                ]}
+            ]
+        }));
+        let blocks = cl["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["input"], json!({"value": [1, 2]}));
+        assert_eq!(blocks[1]["input"], json!({"x": 1}));
+    }
+
+    #[test]
+    fn legacy_function_call_and_function_role_pair_up() {
+        let cl = openai_request_to_claude(&json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null,
+                 "function_call": {"name": "get", "arguments": "{\"a\":1}"}},
+                {"role": "function", "name": "get", "content": "42"}
+            ]
+        }));
+        let msgs = cl["messages"].as_array().unwrap();
+        assert_eq!(msgs[1]["content"][0]["type"], "tool_use");
+        assert_eq!(msgs[1]["content"][0]["input"]["a"], 1);
+        assert_eq!(
+            msgs[2]["content"][0]["tool_use_id"],
+            msgs[1]["content"][0]["id"]
+        );
+    }
+
+    #[test]
+    fn empty_turns_and_empty_text_blocks_are_dropped() {
+        let cl = openai_request_to_claude(&json!({
+            "messages": [
+                {"role": "system", "content": ""},
+                {"role": "user", "content": [
+                    {"type": "text", "text": ""},
+                    {"type": "input_text", "text": "hello"},
+                    {"type": "input_image", "image_url": "https://x.test/i.png"}
+                ]},
+                {"role": "assistant", "content": null}
+            ]
+        }));
+        assert!(cl.get("system").is_none());
+        let msgs = cl["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["content"][0]["text"], "hello");
+        assert_eq!(msgs[0]["content"][1]["type"], "image");
+    }
+
+    #[test]
+    fn cache_tokens_are_counted_in_openai_usage() {
+        let oai = claude_response_to_openai(&json!({
+            "id": "msg_1", "content": [{"type": "text", "text": "hi"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 90,
+                      "cache_creation_input_tokens": 5, "output_tokens": 3}
+        }), "claude");
+        assert_eq!(oai["usage"]["prompt_tokens"], 105);
+        assert_eq!(oai["usage"]["total_tokens"], 108);
+        assert_eq!(oai["usage"]["prompt_tokens_details"]["cached_tokens"], 90);
+    }
+
+    #[test]
+    fn cached_tokens_are_split_out_of_claude_input_tokens() {
+        let cl = openai_response_to_claude(&json!({
+            "id": "chatcmpl-1",
+            "choices": [{"finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 3,
+                      "prompt_tokens_details": {"cached_tokens": 90}}
+        }), "claude");
+        assert_eq!(cl["usage"]["input_tokens"], 10);
+        assert_eq!(cl["usage"]["cache_read_input_tokens"], 90);
+    }
+
+    #[test]
+    fn tool_calls_win_over_a_stop_finish_reason() {
+        let cl = openai_response_to_claude(&json!({
+            "id": "chatcmpl-1",
+            "choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": null,
+                "tool_calls": [{"id": "c1", "type": "function",
+                                "function": {"name": "f", "arguments": "{}"}}]
+            }}]
+        }), "claude");
+        assert_eq!(cl["stop_reason"], "tool_use");
+
+        let oai = claude_response_to_openai(&json!({
+            "id": "msg_1", "stop_reason": "end_turn",
+            "content": [{"type": "tool_use", "id": "t1", "name": "f", "input": {}}]
+        }), "claude");
+        assert_eq!(oai["choices"][0]["finish_reason"], "tool_calls");
+        assert!(oai["choices"][0]["message"]["content"].is_null());
+    }
+
+    #[test]
+    fn context_window_exceeded_is_a_length_finish() {
+        assert_eq!(
+            claude_stop_to_finish_reason("model_context_window_exceeded"),
+            "length"
+        );
+        assert_eq!(claude_stop_to_finish_reason("pause_turn"), "stop");
     }
 }
