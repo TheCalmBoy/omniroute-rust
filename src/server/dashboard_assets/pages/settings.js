@@ -45,7 +45,7 @@
 `;
 
   const MODES = ['off', 'lite', 'standard', 'aggressive', 'ultra', 'rtk', 'lrc'];
-  const STRATEGIES = ['priority', 'round-robin', 'fill-first', 'weighted', 'random', 'least-used', 'p2c', 'cost-optimized', 'lkgp', 'auto'];
+  const STRATEGIES = ['priority', 'round-robin', 'weighted', 'random', 'least-used', 'p2c', 'cost-optimized', 'context-optimized', 'lkgp', 'smart', 'cache-optimized', 'quota-weighted', 'reset-aware'];
   const THEMES = ['system', 'dark', 'light'];
 
   const SECTIONS = [
@@ -638,10 +638,52 @@
       const [q, setQ] = useState('');
       const [onlyCool, setOnlyCool] = useState(false);
       const [sort, setSort] = useState({ key: 'cooldownMs', dir: 'desc' });
+      const [busy, setBusy] = useState('');
+      const [ov, setOv] = useState({ provider: '', model: '', contextWindow: '', maxOutputTokens: '', vision: '', pdf: '', reasoning: '' });
       const load = useLoad(() => Promise.all([
         api('/v1/quotas'), api('/v1/settings').catch(() => null),
-      ]).then(([quotas, settings]) => ({ quotas: obj(quotas), settings: obj(settings) })));
-      const d = load.data || { quotas: {}, settings: {} };
+        api('/v1/resilience/cooldowns').catch(() => null),
+        api('/v1/resilience/model-cooldowns').catch(() => null),
+        api('/v1/model-capability-overrides').catch(() => null),
+      ]).then(([quotas, settings, cd, mcd, ovr]) => ({ quotas: obj(quotas), settings: obj(settings),
+        cooldowns: arr(obj(cd).cooldowns).map(obj), modelCooldowns: arr(obj(mcd).modelCooldowns).map(obj),
+        overrides: arr(obj(ovr).overrides).map(obj) })));
+      const d = load.data || { quotas: {}, settings: {}, cooldowns: [], modelCooldowns: [], overrides: [] };
+      const post = (path, body, method) => api(path, { method: method || 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
+      const reset = async (scope, label) => {
+        if (!window.confirm('Clear cooldowns for ' + label + '? Parked accounts become eligible immediately.')) return;
+        setBusy(label);
+        try { const r = await post('/v1/resilience/reset', scope);
+          toast('Cooldowns cleared for ' + label + ' (' + fmtExact(obj(r).cleared) + ' entries)');
+          load.reload();
+        } catch (e) { toast((e && e.message) || 'Reset failed', false); }
+        setBusy('');
+      };
+      const saveOverride = async () => {
+        const body = { model: ov.model.trim() };
+        if (ov.provider.trim()) body.provider = ov.provider.trim();
+        if (ov.contextWindow) body.contextWindow = N(ov.contextWindow);
+        if (ov.maxOutputTokens) body.maxOutputTokens = N(ov.maxOutputTokens);
+        if (ov.vision) body.supportsVision = ov.vision === 'yes';
+        if (ov.pdf) body.supportsPdf = ov.pdf === 'yes';
+        if (ov.reasoning) body.supportsReasoning = ov.reasoning === 'yes';
+        setBusy('override');
+        try { await post('/v1/model-capability-overrides', body);
+          toast('Capability override saved for ' + body.model);
+          setOv({ provider: '', model: '', contextWindow: '', maxOutputTokens: '', vision: '', pdf: '', reasoning: '' });
+          load.reload();
+        } catch (e) { toast((e && e.message) || 'Override failed', false); }
+        setBusy('');
+      };
+      const dropOverride = async (o) => {
+        if (!window.confirm('Remove the capability override for ' + o.model + '? Inferred capabilities apply again.')) return;
+        setBusy('override');
+        try { await post('/v1/model-capability-overrides', { provider: o.provider, model: o.model }, 'DELETE');
+          toast('Override removed for ' + o.model); load.reload();
+        } catch (e) { toast((e && e.message) || 'Remove failed', false); }
+        setBusy('');
+      };
       const all = arr(d.quotas.quotas).map(obj);
       const rows = all.filter((x) => (!onlyCool || N(x.cooldownMs) > 0) &&
         (!q.trim() || String(x.provider || '').toLowerCase().includes(q.trim().toLowerCase())))
@@ -721,8 +763,74 @@
               : html`<${Empty} icon="subscriptions" text="No subscription usage reported." />`}
             <//>
           </div>
-          <p class="sys-note">Backend gap flagged for eris: circuit backoff level, failure
-            threshold, open-until and account-model cooldowns are collected but not returned.</p>`}
+          <div class="sys-grid">
+            <${Card} title="Account cooldowns" sub="Per-account circuit state; reset makes parked accounts eligible now"
+              actions=${html`<${Button} variant="ghost" sm disabled=${!!busy}
+                onClick=${() => reset({}, 'everything')}>Reset all<//>`}>
+              <${DataTable} caption="Account cooldowns" wrapLabel="Account cooldowns, scrollable"
+                cols=${[{ key: 'provider', label: 'Provider' }, { key: 'left', label: 'Cooldown', align: 'right' },
+                  { key: 'breaker', label: 'Breaker', align: 'right' }, { key: 'backoff', label: 'Backoff', align: 'right' },
+                  { key: 'act', label: '' }]}
+                rows=${d.cooldowns} rowKey=${(r, i) => (r.provider || '') + (r.connectionId || i)}
+                empty=${html`<${Empty} icon="ac_unit" text="No account is cooling down." />`}
+                render=${(r, c) => c.key === 'provider' ? r.provider
+                  : c.key === 'left' ? (N(r.cooldownRemainingMs) > 0 ? fmtMs(r.cooldownRemainingMs) + ' left' : 'ready')
+                  : c.key === 'breaker' ? (N(r.breakerRemainingMs) > 0 ? fmtMs(r.breakerRemainingMs) + ' left' : 'closed')
+                  : c.key === 'backoff' ? 'level ' + fmtExact(r.backoffLevel)
+                  : html`<${Button} variant="ghost" sm disabled=${!!busy}
+                      onClick=${() => reset({ provider: r.provider }, r.provider)}>Reset<//>`} />
+            <//>
+            <${Card} title="Model cooldowns" sub="Per-model cooldowns and expiring bans">
+              <${DataTable} caption="Model cooldowns" wrapLabel="Model cooldowns, scrollable"
+                cols=${[{ key: 'model', label: 'Model' }, { key: 'kind', label: 'Kind' },
+                  { key: 'left', label: 'Left', align: 'right' }, { key: 'act', label: '' }]}
+                rows=${d.modelCooldowns} rowKey=${(r, i) => (r.provider || '') + (r.model || i)}
+                empty=${html`<${Empty} icon="ac_unit" text="No model is cooling down." />`}
+                render=${(r, c) => c.key === 'model' ? (r.provider ? r.provider + '/' : '') + r.model
+                  : c.key === 'kind' ? (r.kind || 'cooldown')
+                  : c.key === 'left' ? fmtMs(r.cooldownRemainingMs)
+                  : html`<${Button} variant="ghost" sm disabled=${!!busy}
+                      onClick=${() => reset({ provider: r.provider, model: r.model }, r.model)}>Reset<//>`} />
+            <//>
+          </div>
+          <${Card} title="Model capability overrides"
+            sub="Correct inferred context/vision/pdf/reasoning; overrides beat catalog and discovery. Blank provider = every provider.">
+            <${DataTable} caption="Capability overrides" wrapLabel="Capability overrides, scrollable"
+              cols=${[{ key: 'model', label: 'Model' }, { key: 'caps', label: 'Override' }, { key: 'act', label: '' }]}
+              rows=${d.overrides} rowKey=${(r) => (r.provider || '*') + '/' + r.model}
+              empty=${html`<${Empty} icon="tune" text="No overrides — inferred capabilities apply." />`}
+              render=${(r, c) => c.key === 'model' ? ((r.provider && r.provider !== '*') ? r.provider + '/' : '') + r.model
+                : c.key === 'caps' ? [r.contextWindow ? fmtExact(r.contextWindow) + ' ctx' : null,
+                    r.maxOutputTokens ? fmtExact(r.maxOutputTokens) + ' out' : null,
+                    r.supportsVision != null ? 'vision ' + (r.supportsVision ? 'yes' : 'no') : null,
+                    r.supportsPdf != null ? 'pdf ' + (r.supportsPdf ? 'yes' : 'no') : null,
+                    r.supportsReasoning != null ? 'reasoning ' + (r.supportsReasoning ? 'yes' : 'no') : null,
+                  ].filter(Boolean).join(' · ') || '—'
+                : html`<${Button} variant="ghost" sm disabled=${!!busy}
+                    onClick=${() => dropOverride(r)}>Remove<//>`} />
+            <div class="sys-form" style="margin-top:var(--sp-3)">
+              <${Field} id="sys-ov-model" label="Model id">
+                <input class="ui-input" id="sys-ov-model" value=${ov.model} placeholder="e.g. claude-sonnet-4-5"
+                  onInput=${(e) => setOv({ ...ov, model: e.currentTarget.value })} /><//>
+              <${Field} id="sys-ov-provider" label="Provider (blank = all)">
+                <input class="ui-input" id="sys-ov-provider" value=${ov.provider} placeholder="e.g. anthropic"
+                  onInput=${(e) => setOv({ ...ov, provider: e.currentTarget.value })} /><//>
+              <${Field} id="sys-ov-ctx" label="Context window (tokens, blank = inferred)">
+                <input class="ui-input" id="sys-ov-ctx" type="number" min="1" value=${ov.contextWindow}
+                  onInput=${(e) => setOv({ ...ov, contextWindow: e.currentTarget.value })} /><//>
+              <${Field} id="sys-ov-out" label="Max output (tokens, blank = inferred)">
+                <input class="ui-input" id="sys-ov-out" type="number" min="1" value=${ov.maxOutputTokens}
+                  onInput=${(e) => setOv({ ...ov, maxOutputTokens: e.currentTarget.value })} /><//>
+              ${[['vision', 'Vision (image input)'], ['pdf', 'PDF input'], ['reasoning', 'Reasoning / thinking']].map(([k, label]) => html`
+                <${Field} key=${k} id=${'sys-ov-' + k} label=${label}>
+                  <select class="ui-select" id=${'sys-ov-' + k} value=${ov[k]}
+                    onChange=${(e) => setOv({ ...ov, [k]: e.currentTarget.value })}>
+                    <option value="">Inferred</option><option value="yes">Yes</option><option value="no">No</option>
+                  </select><//>`)}
+              <div><${Button} variant="primary" disabled=${busy === 'override' || !ov.model.trim()}
+                onClick=${saveOverride}>Save override<//></div>
+            </div>
+          <//>`}
       <//>`;
     }
 
