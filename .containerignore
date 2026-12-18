@@ -1,0 +1,33 @@
+# Build context exclusions for Containerfile. The build only needs
+# Cargo.toml, Cargo.lock and src/ — keep everything else (especially
+# secrets and the host target/ dir) out of the context.
+
+.git
+.github
+target
+**/target
+node_modules
+
+# Not needed to build the gateway binary
+catchup
+deploy
+design-options
+docs
+electron
+examples
+packaging
+src-tauri
+tests
+tools
+*.md
+
+# Runtime data / secrets — must never enter an image layer
+.env
+.env.*
+!.env.example
+data
+provider-credentials.json
+dashboard-auth.json
+*.pid
+.agent
+.tmp-gh
