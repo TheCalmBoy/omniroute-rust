@@ -146,12 +146,13 @@
         label: (t && t.label) || '',
         enabled: !t || t.enabled !== false,
         schedule: cloneSchedule(t && t.schedule),
+        connectionId: String((t && (t.connection_id || t.connectionId || t.account_id || t.accountId)) || ''),
       })).filter((t) => t.target);
     }
     const flat = [];
     (combo.providers || []).forEach((p) => flat.push(String(p)));
     (combo.models || []).forEach((m) => flat.push(String(m)));
-    return flat.filter(Boolean).map((target) => ({ target, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }));
+    return flat.filter(Boolean).map((target) => ({ target, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null, connectionId: '' }));
   }
 
   // ── nested combos ───────────────────────────────────────────────────
@@ -364,7 +365,7 @@
   // ════════════════════════════════════════════════════════════════════
   // Combos list
   // ════════════════════════════════════════════════════════════════════
-  const C = { status: 'loading', error: '', combos: [], presets: [], models: [], modelMeta: new Map(), lastUsed: new Map(), q: '', filter: 'all', sort: 'last', dir: -1, page: 0 };
+  const C = { status: 'loading', error: '', combos: [], presets: [], models: [], modelMeta: new Map(), connections: [], lastUsed: new Map(), q: '', filter: 'all', sort: 'last', dir: -1, page: 0 };
   let COMBO_HEALTH = new Map();
 
   function sortTh(key, text, cls) {
@@ -503,12 +504,14 @@
       renderCombosBody();
       return;
     }
-    const [health, trace, models, presets] = await Promise.all([
+    const [health, trace, models, presets, conns] = await Promise.all([
       api('/v1/combo-health').catch(() => null),
       api('/v1/routing/trace?limit=200').catch(() => null),
       api('/v1/models').catch(() => null),
       api('/v1/combo-presets').catch(() => null),
+      api('/v1/provider-connections').catch(() => null),
     ]);
+    C.connections = Array.isArray(conns) ? conns : ((conns && conns.connections) || []);
     C.combos = Array.isArray(managed && managed.combos) ? managed.combos : [];
     COMBO_HEALTH = new Map(((health && health.combos) || []).map((h) => [h.combo, h]));
     C.lastUsed = lastUsedFrom(trace);
@@ -654,6 +657,13 @@
       const dragUid = useRef(null);
       const patch = (p) => { setSaveWarn(null); setSt((s) => ({ ...s, ...p })); };
       const patchTarget = (uid, p) => { setSaveWarn(null); setSt((s) => ({ ...s, targets: s.targets.map((t) => (t.uid === uid ? { ...t, ...p } : t)) })); };
+      const connById = (id) => C.connections.find((c) => String(c.id) === String(id)) || null;
+      const connLabel = (c) => `${c.name || c.id} · ${c.provider}${c.enabled === false ? ' (disabled)' : ''}`;
+      const pinOptions = (t) => {
+        const prov = String(t.target || '').split('/')[0];
+        const same = C.connections.filter((c) => c.provider === prov);
+        return same.length ? same : C.connections;
+      };
       const unsupported = !STRATEGIES.some(([id]) => id === st.strategy);
       const weightTotal = st.targets.reduce((a, t) => a + (Number(t.weight) || 0), 0);
       const enabledCount = st.targets.filter((t) => t.enabled !== false).length;
@@ -674,9 +684,9 @@
         if (cycle) return `Nested combo cycle: ${cycle.join(' → ')}. The gateway silently skips cyclic steps, so remove one link before saving.`;
         const seen = new Set();
         for (const t of st.targets) {
-          const key = [t.target.trim().toLowerCase(), t.quota ? 'quota' : '',
+          const key = [t.target.trim().toLowerCase(), t.connectionId || '', t.quota ? 'quota' : '',
             t.schedule ? JSON.stringify(t.schedule) : ''].join('|');
-          if (seen.has(key)) return `Duplicate step “${t.target.trim()}” — same target, quota flag and schedule as an earlier step. Vary the schedule or quota flag to split it.`;
+          if (seen.has(key)) return `Duplicate step “${t.target.trim()}” — same target, pinned account, quota flag and schedule as an earlier step. Pin a different account, or vary the schedule or quota flag, to split it.`;
           seen.add(key);
         }
         if (st.targets.length > 64) return 'A combo accepts at most 64 steps.';
@@ -689,6 +699,7 @@
           if (!t.target.trim() || t.target.trim().length > 200) return `Step ${i + 1} target is empty or longer than 200 characters.`;
           if (!(Number(t.weight) >= 0 && Number(t.weight) <= 100)) return `Step ${i + 1} weight must be between 0 and 100.`;
           if ((t.label || '').length > 120) return `Step ${i + 1} label is longer than 120 characters.`;
+          if ((t.connectionId || '').length > 200) return `Step ${i + 1} pinned account id is longer than 200 characters.`;
           if (t.schedule) {
             const s = t.schedule;
             if (!s.timezone.trim() || s.timezone.trim().length > 80) return `Step ${i + 1}: active hours need a time zone (max 80 characters).`;
@@ -727,6 +738,7 @@
             fallback_only_on_quota_exhaustion: !!t.quota,
             enabled: t.enabled !== false,
             ...(t.label && t.label.trim() ? { label: t.label.trim() } : {}),
+            ...(t.connectionId ? { connection_id: t.connectionId } : {}),
             ...(t.schedule ? { schedule: { timezone: t.schedule.timezone.trim(), ...(t.schedule.mode ? { mode: t.schedule.mode } : {}), windows: t.schedule.windows.map((w) => ({ days: [...w.days], start: w.start, end: w.end })) } } : {}),
           })),
         };
@@ -943,7 +955,7 @@
                   <span><b>${label}</b><span class="ui-help">${desc}</span></span>
                 </label>`)}
               </div>
-              <span class="ui-help">Strategy orders the steps (provider/model targets), not accounts. Which account serves a step is separate: smart selection pins a conversation to one account for prompt-cache warmth and spreads new conversations by quota headroom, skipping any cooling down or out of quota, and retries the same step on a sibling account if one key refuses.</span>
+              <span class="ui-help">Strategy orders the steps (provider/model targets), not accounts. Which account serves a step is separate: smart selection pins a conversation to one account for prompt-cache warmth and spreads new conversations by quota headroom, skipping any cooling down or out of quota, and retries the same step on a sibling account if one key refuses — unless the step pins one account below, in which case only that account serves it.</span>
             </div>
             <div class="ui-field">
               <label for="cb-f-tags">Tags (labels for grouping)</label>
@@ -992,6 +1004,7 @@
                 ${t.schedule ? html`<${Badge} tone=${scheduleActiveNow(t.schedule) ? 'ok' : 'warn'}>schedule ${scheduleActiveNow(t.schedule) ? 'active' : 'inactive'}<//>` : null}
                 ${t.hidden ? html`<${Badge}>hidden<//>` : null}
                 ${t.quota ? html`<${Badge} tone="warn">quota-only<//>` : null}
+                ${t.connectionId ? html`<${Badge} tone=${connById(t.connectionId) ? 'ok' : 'err'}>pinned: ${connById(t.connectionId) ? (connById(t.connectionId).name || t.connectionId) : t.connectionId + ' (missing)'}<//>` : null}
                 ${st.strategy === 'weighted' ? html`<label class="cb-weight"><span class="sr-only">Weight for step ${i + 1}</span>
                   <input type="number" min="0" max="100" step="0.5" value=${t.weight} aria-label=${`Weight for step ${i + 1}`}
                     onInput=${(e) => patchTarget(t.uid, { weight: Number(e.currentTarget.value) })} />
@@ -1033,6 +1046,16 @@
                       onInput=${(e) => patchTarget(t.uid, { target: e.currentTarget.value })} />
                     <span class="ui-help">provider, provider/model, or another combo${capLabel(modelMetaOf(t.target)) ? ` · ${capLabel(modelMetaOf(t.target))}` : ''}</span>
                   </div>
+                </div>
+                <div class="ui-field">
+                  <label for=${`cb-pin-${t.uid}`}>Pinned account (optional)</label>
+                  <select class="ui-select" id=${`cb-pin-${t.uid}`} value=${t.connectionId || ''}
+                    onChange=${(e) => patchTarget(t.uid, { connectionId: e.currentTarget.value })}>
+                    <option value="">Any account — smart selection</option>
+                    ${t.connectionId && !connById(t.connectionId) ? html`<option value=${t.connectionId}>${t.connectionId} (missing — step will be skipped)</option>` : null}
+                    ${pinOptions(t).map((c) => html`<option value=${c.id} key=${c.id}>${connLabel(c)}</option>`)}
+                  </select>
+                  <span class="ui-help">Only this account may serve the step; if it is disabled, cooling down or out of quota the step is skipped and the chain falls over — a sibling account is never substituted. Same model pinned to different accounts makes separate steps.</span>
                 </div>
                 <div class="cb-flags">
                   <${SwitchField} id=${`cb-en-${t.uid}`} label="Step on" checked=${t.enabled !== false}
