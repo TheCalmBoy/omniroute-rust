@@ -101,6 +101,7 @@
     openGroups: {},
     selection: null,
     learned: null,
+    pools: null,
   };
 
   const SEVERITIES = [['', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['healthy', 'Healthy'], ['unknown', 'Unknown']];
@@ -322,6 +323,72 @@
       <div class="ui-card-body"><div class="pq-agg">${cards.join('')}</div></div></div>`;
   }
 
+
+  // Operator shared pools (#71): GET /v1/quota/pools — named connection
+  // groups sharing one budget set, charged atomically with each account's
+  // own limits. `used` is per limit window in display units; `unit` says
+  // what the t* budgets measure (tokens/requests/neurons/usd).
+  const POOL_WINDOWS = [['rps','req/sec'],['tps','tok/sec'],['rpm','req/min'],['tpm','tok/min'],
+    ['rph','req/hour'],['tph','tok/hour'],['rpd','req/day'],['tpd','tok/day'],
+    ['rpw','req/week'],['tpw','tok/week'],['rp_month','req/month'],['tp_month','tok/month']];
+  function poolsHtml() {
+    const pools = state.pools;
+    if (!pools) return '';
+    const fmt = (n) => (Math.round((Number(n) || 0) * 100) / 100).toLocaleString('en-US');
+    const cards = pools.map((pool) => {
+      const members = Array.isArray(pool.members) ? pool.members : [];
+      const limits = pool.limits || {};
+      const used = pool.used || {};
+      const unit = pool.unit || limits.unit || 'tokens';
+      const wins = POOL_WINDOWS.filter(([k]) => limits[k] != null).map(([k, label]) => {
+        const lim = Number(limits[k]) || 0;
+        const u = Number(used[k]) || 0;
+        const pctLeft = lim ? Math.max(0, Math.round((1 - u / lim) * 100)) : null;
+        const winUnit = k.startsWith('t') ? unit : 'requests';
+        return `<div class="pq-win"><span>${esc(label)}</span>
+          <span class="pq-bar ${pctLeft != null && pctLeft <= 10 ? 'critical' : pctLeft != null && pctLeft <= 25 ? 'warning' : ''}"><span style="width:${pctLeft == null ? 0 : pctLeft}%"></span></span>
+          <span class="num"><b>${fmt(Math.max(0, lim - u))} / ${fmt(lim)} ${esc(winUnit)} left${pctLeft == null ? '' : ' · ' + pctLeft + '%'}</b>
+          <span class="ui-muted">(${fmt(u)} used)</span></span></div>`;
+      }).join('');
+      return `<div class="pq-agg-card pq-pool">
+        <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
+          <b>${esc(pool.name || pool.id)}</b>
+          <span class="ui-muted ui-small mono">${esc(pool.id)}</span>
+          ${pool.enabled === false ? '<span class="ui-chip warn">disabled</span>' : '<span class="ui-chip ok">enabled</span>'}
+          <span class="ui-muted ui-small">${members.length} member${members.length === 1 ? '' : 's'} · unit ${esc(unit)}${pool.units_per_1k_tokens ? ' · ' + esc(pool.units_per_1k_tokens) + ' per 1k tokens' : ''}</span>
+          <span style="margin-left:auto;display:flex;gap:4px">
+            <button class="ui-btn ghost sm" data-act="pool-toggle" data-pool="${esc(pool.id)}">${pool.enabled === false ? 'Enable' : 'Disable'}</button>
+            <button class="ui-btn ghost sm" data-act="pool-reset" data-pool="${esc(pool.id)}">Reset usage</button>
+            <button class="ui-btn ghost sm" data-act="pool-delete" data-pool="${esc(pool.id)}">Delete</button>
+          </span>
+        </div>
+        ${wins || '<div class="ui-muted ui-small">No budgets set — this pool does not limit anything yet.</div>'}
+        ${members.length ? `<div class="ui-muted ui-small">Members: ${members.slice(0, 12).map((m) => esc((m.provider ? m.provider + '/' : '') + (m.connection_id || m))).join(', ')}${members.length > 12 ? ' +' + (members.length - 12) + ' more' : ''}</div>` : ''}
+      </div>`;
+    }).join('');
+    return `<div class="ui-card"><div class="ui-card-head"><h2>Shared budget pools</h2>
+      <span class="ui-muted ui-small">connections sharing one budget — charged together with each account's own limits; the tightest headroom wins</span></div>
+      <div class="ui-card-body">
+      ${pools.length ? `<div class="pq-agg">${cards}</div>`
+        : '<div class="ui-muted">No pools yet. A pool caps a group of accounts together — e.g. all Cloudflare accounts sharing one Neurons budget.</div>'}
+      <details style="margin-top:12px"><summary class="ui-small">Create a pool</summary>
+        <div class="pq-acct-tools" style="margin-top:8px">
+          <label class="ui-small">Id <input class="ui-input" id="pq-pool-id" placeholder="cf-neurons" autocomplete="off"></label>
+          <label class="ui-small">Name <input class="ui-input" id="pq-pool-name" placeholder="Cloudflare Neurons" autocomplete="off"></label>
+          <label class="ui-small">Unit <select class="ui-select" id="pq-pool-unit">
+            <option value="tokens">tokens</option><option value="requests">requests</option>
+            <option value="neurons">neurons</option><option value="usd">usd</option></select></label>
+          <label class="ui-small">Units per 1k tokens <input class="ui-input" id="pq-pool-rate" type="number" min="0" step="any" placeholder="neurons/usd only"></label>
+          <label class="ui-small">Daily budget (t* unit) <input class="ui-input" id="pq-pool-tpd" type="number" min="0" placeholder="10000"></label>
+          <label class="ui-small">Daily requests <input class="ui-input" id="pq-pool-rpd" type="number" min="0" placeholder="optional"></label>
+          <label class="ui-small" style="flex:1 1 260px">Member connection ids (comma separated) <input class="ui-input" id="pq-pool-members" placeholder="conn-a1, conn-a2" autocomplete="off"></label>
+          <button class="ui-btn primary" data-act="pool-create">Create pool</button>
+        </div>
+        <div class="ui-muted ui-small">Members may name connections that do not exist yet. Neurons/usd pools need the conversion rate when a daily budget is set.</div>
+      </details>
+      </div></div>`;
+  }
+
   const fmtInt = (n) => (Number(n) || 0).toLocaleString('en-US');
   const fmtTok = (n) => {
     const v = Number(n) || 0;
@@ -410,7 +477,7 @@
   }
 
   function detailHtml() {
-    if (state.detailError) return `<div class="pq-detail">${selectionHtml()}${learnedHtml()}<div class="ui-card"><div class="ui-card-body"><div class="ui-error" role="alert">${esc(state.detailError)}</div></div></div></div>`;
+    if (state.detailError) return `<div class="pq-detail">${selectionHtml()}${learnedHtml()}${poolsHtml()}<div class="ui-card"><div class="ui-card-body"><div class="ui-error" role="alert">${esc(state.detailError)}</div></div></div></div>`;
     const d = state.detail;
     if (!d) return '<div class="ui-card"><div class="ui-card-body ui-muted">Reading account quotas…</div></div>';
     const groups = (d.accountQuotas && d.accountQuotas.groups) || [];
@@ -569,18 +636,20 @@
         <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button><button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
         <div class="ui-card-body"><div class="ui-empty">${icon('account_balance_wallet')}<div>No per-account quota windows reported yet.</div></div></div></div>`;
 
-    return `<div class="pq-detail">${selectionHtml()}${learnedHtml()}${poolCardsHtml(acctRows)}${acct}</div>`;
+    return `<div class="pq-detail">${selectionHtml()}${learnedHtml()}${poolsHtml()}${poolCardsHtml(acctRows)}${acct}</div>`;
   }
 
   async function loadDetail() {
     try {
-      const [accountQuotas, opencodeUsage, opencodeFree, selection, learned] = await Promise.all([
+      const [accountQuotas, opencodeUsage, opencodeFree, selection, learned, pools] = await Promise.all([
         api('/v1/account-quotas').catch(() => null),
         api('/v1/opencode-usage').catch(() => null),
         api('/v1/opencode-free').catch(() => null),
         api('/v1/quota/selection').catch(() => null),
         api('/v1/quota/learned').catch(() => null),
+        api('/v1/quota/pools').catch(() => null),
       ]);
+      state.pools = pools && Array.isArray(pools.pools) ? pools.pools : null;
       state.selection = selection;
       state.learned = learned;
       state.detail = { accountQuotas, opencodeUsage, opencodeFree };
@@ -781,6 +850,52 @@
     'acct-more': () => { state.acctShown += 50; paint(); },
     'list-more': () => { state.listShown += 50; paint(); },
     'refresh-free': () => refreshDetail('free'),
+    'pool-toggle': async (el) => {
+      const pool = (state.pools || []).find((x) => x.id === el.dataset.pool);
+      try {
+        await api('/v1/quota/pools/' + encodeURIComponent(el.dataset.pool),
+          { method: 'PATCH', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ enabled: !(pool && pool.enabled !== false) }) });
+        say('Pool ' + el.dataset.pool + ' updated');
+      } catch (e) { say((e && e.message) || 'Pool update failed', false); }
+      await loadDetail();
+    },
+    'pool-reset': async (el) => {
+      if (!window.confirm('Reset usage counters for pool ' + el.dataset.pool + '?')) return;
+      try {
+        await api('/v1/quota/reset', { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ pool_id: el.dataset.pool }) });
+        say('Pool usage reset');
+      } catch (e) { say((e && e.message) || 'Reset failed', false); }
+      await loadDetail();
+    },
+    'pool-delete': async (el) => {
+      if (!window.confirm('Delete pool ' + el.dataset.pool + '? Members keep their own limits.')) return;
+      try {
+        await api('/v1/quota/pools/' + encodeURIComponent(el.dataset.pool), { method: 'DELETE' });
+        say('Pool deleted');
+      } catch (e) { say((e && e.message) || 'Delete failed', false); }
+      await loadDetail();
+    },
+    'pool-create': async () => {
+      const v = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+      const id = v('pq-pool-id');
+      if (!id) { say('Pool id is required', false); return; }
+      const limits = {};
+      if (v('pq-pool-tpd')) limits.tpd = Number(v('pq-pool-tpd'));
+      if (v('pq-pool-rpd')) limits.rpd = Number(v('pq-pool-rpd'));
+      const body = { id, name: v('pq-pool-name') || id, enabled: true,
+        unit: v('pq-pool-unit') || 'tokens', limits,
+        members: v('pq-pool-members').split(',').map((x) => x.trim()).filter(Boolean)
+          .map((connection_id) => ({ connection_id })) };
+      if (v('pq-pool-rate')) body.units_per_1k_tokens = Number(v('pq-pool-rate'));
+      try {
+        await api('/v1/quota/pools', { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body) });
+        say('Pool ' + id + ' created');
+      } catch (e) { say((e && e.message) || 'Create failed', false); return; }
+      await loadDetail();
+    },
     edit: (el) => {
       const a = state.accounts.find((x) => x.provider === el.dataset.p);
       if (a) openQuotaDrawer(a);
