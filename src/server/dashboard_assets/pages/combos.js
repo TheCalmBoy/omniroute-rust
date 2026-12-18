@@ -589,8 +589,9 @@
         if (!st.targets.length) return 'Add at least one target before saving.';
         const seen = new Set();
         for (const t of st.targets) {
-          const key = t.target.trim().toLowerCase();
-          if (seen.has(key)) return `Duplicate target “${t.target.trim()}” — each step should be a distinct target.`;
+          const key = [t.target.trim().toLowerCase(), t.quota ? 'quota' : '',
+            t.schedule ? JSON.stringify(t.schedule) : ''].join('|');
+          if (seen.has(key)) return `Duplicate step “${t.target.trim()}” — same target, quota flag and schedule as an earlier step. Vary the schedule or quota flag to split it.`;
           seen.add(key);
         }
         if (st.targets.length > 64) return 'A combo accepts at most 64 steps.';
@@ -703,7 +704,6 @@
       const addTarget = () => {
         const id = addQ.trim();
         if (!id) return;
-        if (st.targets.some((t) => t.target === id)) { setErr(`${id} is already a step.`); return; }
         setErr('');
         const uid = ++editorSeq;
         patch({ targets: [...st.targets, { uid, target: id, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }] });
