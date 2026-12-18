@@ -184,24 +184,116 @@ opencode|trinity-large-preview-free|131072|131072|text|-
 opencode|x-preview-f-free|1000000|131072|text+image|R
 ";
 
+/// models.dev list pricing for one model, USD per 1M tokens.
+///
+/// Each field is retained independently: a feed row that publishes only
+/// `cost.input` keeps that figure instead of collapsing to "unknown", and a
+/// missing field stays `None` rather than becoming a guessed zero. An
+/// entirely empty `ModelCost` is never produced by the feed parser; it only
+/// arises when migrating a pre-pricing disk cache whose row recorded the old
+/// boolean `free: false` verdict without amounts, and means "known to
+/// charge, amount unknown".
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelCost {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_1m: Option<f64>,
+}
+
+impl ModelCost {
+    /// Explicit zero pricing (a genuinely free model, or local inference).
+    pub const FREE: Self = Self {
+        input_per_1m: Some(0.0),
+        output_per_1m: Some(0.0),
+        cache_read_per_1m: None,
+        cache_write_per_1m: None,
+    };
+
+    pub fn priced(input_per_1m: f64, output_per_1m: f64, cache_read_per_1m: Option<f64>) -> Self {
+        Self {
+            input_per_1m: Some(input_per_1m),
+            output_per_1m: Some(output_per_1m),
+            cache_read_per_1m,
+            cache_write_per_1m: None,
+        }
+    }
+
+    /// The old boolean verdict, derived from the retained pricing:
+    /// `Some(true)` only when input and output are both published as zero,
+    /// `Some(false)` when any published price charges (or the empty
+    /// known-paid migration sentinel above), `None` when the published
+    /// fields cannot settle it (e.g. input zero, output unpublished).
+    pub fn free_verdict(&self) -> Option<bool> {
+        let prices = [
+            self.input_per_1m,
+            self.output_per_1m,
+            self.cache_read_per_1m,
+            self.cache_write_per_1m,
+        ];
+        if prices.iter().flatten().any(|price| *price > 0.0) {
+            return Some(false);
+        }
+        match (self.input_per_1m, self.output_per_1m) {
+            (Some(input), Some(output)) => Some(input == 0.0 && output == 0.0),
+            // No amounts at all: the legacy known-paid sentinel.
+            _ if prices.iter().all(Option::is_none) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Blended USD per 1M tokens for cost comparisons: 75% input / 25%
+    /// output (agentic traffic is input-heavy), with the input leg
+    /// cache-aware — when a cache-read price is published, half the input
+    /// is assumed served from cache at that price (capped at the fresh
+    /// input price, so a cache premium never penalises a model). `None`
+    /// when input or output pricing is unpublished: an unknown price must
+    /// score neutral, never as zero.
+    pub fn blended_per_1m(&self) -> Option<f64> {
+        let input = self.input_per_1m?;
+        let output = self.output_per_1m?;
+        if !input.is_finite() || !output.is_finite() || input < 0.0 || output < 0.0 {
+            return None;
+        }
+        let effective_input = match self.cache_read_per_1m {
+            Some(cache_read) if cache_read.is_finite() && cache_read >= 0.0 => {
+                0.5 * input + 0.5 * cache_read.min(input)
+            }
+            _ => input,
+        };
+        Some(0.75 * effective_input + 0.25 * output)
+    }
+}
+
 /// One resolved catalog row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CatalogEntry {
     pub context_window: i64,
     pub max_output_tokens: i64,
     pub modalities: Vec<String>,
     pub reasoning: bool,
-    /// models.dev cost verdict: `Some(true)` when `cost.input` and
-    /// `cost.output` are both zero, `Some(false)` when the model charges,
-    /// `None` when the metadata does not speak for this id (built-in snapshot
-    /// rows, or an id models.dev does not list). Drives the OpenCode free lane.
-    pub free: Option<bool>,
+    /// Retained models.dev pricing; `None` when the metadata does not speak
+    /// for this id (built-in snapshot rows, or an id models.dev does not
+    /// list). Drives the OpenCode free lane (via [`CatalogEntry::free`])
+    /// and the decision router's cost term.
+    pub cost: Option<ModelCost>,
     /// models.dev `deprecated` marker (also set for a retired/disabled status
     /// or a published retirement date).
     pub deprecated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+impl CatalogEntry {
+    /// Derived free verdict; see [`ModelCost::free_verdict`].
+    pub fn free(&self) -> Option<bool> {
+        self.cost.and_then(|cost| cost.free_verdict())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Row {
     pub provider: String,
     pub model: String,
@@ -209,11 +301,29 @@ pub struct Row {
     pub max_output_tokens: i64,
     pub modalities: Vec<String>,
     pub reasoning: bool,
-    /// Defaulted so caches written before the cost verdict existed still load.
+    /// Defaulted so caches written before pricing retention still load.
     #[serde(default)]
-    pub free: Option<bool>,
+    pub cost: Option<ModelCost>,
+    /// Pre-pricing caches stored only the boolean verdict. Read once at
+    /// load and migrated into `cost` by [`Index::from_rows`]; never
+    /// written back.
+    #[serde(default, skip_serializing, rename = "free")]
+    pub legacy_free: Option<bool>,
     #[serde(default)]
     pub deprecated: bool,
+}
+
+impl Row {
+    /// Pricing with the legacy boolean verdict migrated in: `free: true`
+    /// is exactly zero pricing, `free: false` is the empty known-paid
+    /// sentinel (see [`ModelCost`]).
+    fn resolved_cost(&self) -> Option<ModelCost> {
+        self.cost.or(match self.legacy_free {
+            Some(true) => Some(ModelCost::FREE),
+            Some(false) => Some(ModelCost::default()),
+            None => None,
+        })
+    }
 }
 
 /// Model-keyed capability index.
@@ -225,7 +335,11 @@ pub struct Index {
 impl Index {
     fn from_rows(rows: Vec<Row>) -> Self {
         let mut by_model: std::collections::BTreeMap<String, Vec<Row>> = std::collections::BTreeMap::new();
-        for row in rows {
+        for mut row in rows {
+            // Migrate the legacy boolean verdict into retained pricing once,
+            // so a re-saved cache keeps the verdict in its new form.
+            row.cost = row.resolved_cost();
+            row.legacy_free = None;
             by_model.entry(row.model.clone()).or_default().push(row);
         }
         Self { by_model }
@@ -282,19 +396,7 @@ impl Index {
                 .map(str::to_string)
                 .collect(),
             reasoning,
-            // Only a unanimous cost verdict survives the model-first fallback:
-            // a model free on one relay and charged on another is unknown, not
-            // free (the exact `provider|model` row above is the precise path).
-            free: {
-                let spoken: Vec<bool> = rows.iter().filter_map(|row| row.free).collect();
-                if spoken.is_empty() {
-                    None
-                } else if spoken.iter().all(|value| *value) {
-                    Some(true)
-                } else {
-                    Some(false)
-                }
-            },
+            cost: fallback_cost(rows),
             deprecated: rows.iter().all(|row| row.deprecated),
         })
     }
@@ -352,7 +454,8 @@ impl Index {
                     max_output_tokens: output.max(0),
                     modalities,
                     reasoning: model.get("reasoning").and_then(|value| value.as_bool()).unwrap_or(false),
-                    free: cost_free(model),
+                    cost: parse_cost(model),
+                    legacy_free: None,
                     deprecated: metadata_deprecated(model),
                 });
             }
@@ -362,14 +465,52 @@ impl Index {
     }
 }
 
-/// models.dev cost verdict (`model_metadata.go Decide`, ported): a model is
-/// free when both `cost.input` and `cost.output` are exactly zero. `None` when
-/// either field is missing, so an unknown price is never mistaken for free.
-fn cost_free(model: &serde_json::Value) -> Option<bool> {
+/// Retain the models.dev `cost` object (USD per 1M tokens): `input`,
+/// `output`, `cache_read`, `cache_write`, each kept independently. A field
+/// that is missing, non-numeric, negative, or non-finite stays unpublished
+/// (`None`); a cost object with no usable field at all is `None`, so an
+/// unknown price is never mistaken for free.
+fn parse_cost(model: &serde_json::Value) -> Option<ModelCost> {
     let cost = model.get("cost")?;
-    let input = cost.get("input").and_then(|value| value.as_f64())?;
-    let output = cost.get("output").and_then(|value| value.as_f64())?;
-    Some(input == 0.0 && output == 0.0)
+    let price = |field: &str| {
+        cost.get(field)
+            .and_then(|value| value.as_f64())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    let parsed = ModelCost {
+        input_per_1m: price("input"),
+        output_per_1m: price("output"),
+        cache_read_per_1m: price("cache_read"),
+        cache_write_per_1m: price("cache_write"),
+    };
+    (parsed != ModelCost::default()).then_some(parsed)
+}
+
+/// Pricing for the model-first fallback (same id, no exact provider row).
+///
+/// Only a unanimous free verdict survives: a model free on one relay and
+/// charged on another must never resolve as free, so when any row charges,
+/// the representative price is drawn from the charging rows only. Among
+/// the eligible rows the median blended price wins (one coherent row's
+/// figures, not per-field medians), so a single relay's markup or discount
+/// does not set the price. Rows with no blended figure (partial or legacy
+/// known-paid) sort last; if none has one, the first eligible row stands.
+fn fallback_cost(rows: &[Row]) -> Option<ModelCost> {
+    let spoken: Vec<ModelCost> = rows.iter().filter_map(|row| row.cost).collect();
+    let charging: Vec<ModelCost> = spoken
+        .iter()
+        .copied()
+        .filter(|cost| cost.free_verdict() == Some(false))
+        .collect();
+    let mut eligible = if charging.is_empty() { spoken } else { charging };
+    if eligible.is_empty() {
+        return None;
+    }
+    eligible.sort_by(|a, b| {
+        let key = |cost: &ModelCost| cost.blended_per_1m().unwrap_or(f64::INFINITY);
+        key(a).total_cmp(&key(b))
+    });
+    Some(eligible[eligible.len() / 2])
 }
 
 /// models.dev deprecation markers: the boolean flag, a retired/disabled
@@ -393,12 +534,13 @@ fn metadata_deprecated(model: &serde_json::Value) -> bool {
 
 impl From<Row> for CatalogEntry {
     fn from(row: Row) -> Self {
+        let cost = row.resolved_cost();
         Self {
             context_window: row.context_window,
             max_output_tokens: row.max_output_tokens,
             modalities: row.modalities,
             reasoning: row.reasoning,
-            free: row.free,
+            cost,
             deprecated: row.deprecated,
         }
     }
@@ -424,10 +566,11 @@ pub fn builtin_index() -> Index {
                         .map(str::to_string)
                         .collect(),
                     reasoning: parts.next()? == "R",
-                    // The built-in snapshot predates the cost verdict: the free
+                    // The built-in snapshot carries no pricing: the free
                     // decision falls back to the name/verified rules until the
                     // first models.dev refresh lands.
-                    free: None,
+                    cost: None,
+                    legacy_free: None,
                     deprecated: false,
                 })
             })
@@ -435,7 +578,7 @@ pub fn builtin_index() -> Index {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct CacheFile {
     fetched_at_ms: u128,
     rows: Vec<Row>,
@@ -782,6 +925,131 @@ mod tests {
 
         // Cross-provider resolution reads the same model id.
         assert_eq!(index.model_count(), 2);
+    }
+
+    #[test]
+    fn pricing_is_retained_per_field_not_collapsed_to_a_boolean() {
+        let payload = r#"{
+          "anthropic": {"models": {"priced": {
+              "cost": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
+              "limit": {"context": 200000, "output": 64000}}}},
+          "relay": {"models": {
+              "partial": {"cost": {"input": 0.5}, "limit": {"context": 1000, "output": 10}},
+              "zero-input-only": {"cost": {"input": 0}, "limit": {"context": 1000, "output": 10}},
+              "junk": {"cost": {"input": -1, "output": "free"}, "limit": {"context": 1000, "output": 10}},
+              "unpriced": {"limit": {"context": 1000, "output": 10}}}}
+        }"#;
+        let (index, _) = Index::from_models_dev(payload).unwrap();
+
+        let priced = index.lookup("anthropic", "priced").unwrap();
+        let cost = priced.cost.expect("pricing retained");
+        assert_eq!(cost.input_per_1m, Some(3.0));
+        assert_eq!(cost.output_per_1m, Some(15.0));
+        assert_eq!(cost.cache_read_per_1m, Some(0.3));
+        assert_eq!(cost.cache_write_per_1m, Some(3.75));
+        assert_eq!(priced.free(), Some(false));
+
+        // Partial pricing is kept as published, and a lone zero input
+        // cannot settle the free verdict.
+        let partial = index.lookup("relay", "partial").unwrap();
+        assert_eq!(partial.cost.unwrap().input_per_1m, Some(0.5));
+        assert_eq!(partial.cost.unwrap().output_per_1m, None);
+        assert_eq!(partial.free(), Some(false), "a charging input price is paid");
+        assert_eq!(index.lookup("relay", "zero-input-only").unwrap().free(), None);
+
+        // Unusable or absent cost data is unknown, never free.
+        assert_eq!(index.lookup("relay", "junk").unwrap().cost, None);
+        assert_eq!(index.lookup("relay", "unpriced").unwrap().free(), None);
+    }
+
+    #[test]
+    fn blended_price_is_75_25_and_cache_aware() {
+        // No cache price: 0.75*2 + 0.25*8 = 3.5.
+        let plain = ModelCost::priced(2.0, 8.0, None);
+        assert_eq!(plain.blended_per_1m(), Some(3.5));
+        // Cache reads at 0.2 halve the input leg: effective input
+        // 0.5*2 + 0.5*0.2 = 1.1, blended 0.75*1.1 + 0.25*8 = 2.825.
+        let cached = ModelCost::priced(2.0, 8.0, Some(0.2));
+        assert!((cached.blended_per_1m().unwrap() - 2.825).abs() < 1e-9);
+        // A cache price above the fresh price never penalises.
+        let premium = ModelCost::priced(2.0, 8.0, Some(9.0));
+        assert_eq!(premium.blended_per_1m(), Some(3.5));
+        // Unknown legs stay unknown; explicit zero blends to zero.
+        assert_eq!(ModelCost::default().blended_per_1m(), None);
+        assert_eq!(ModelCost::FREE.blended_per_1m(), Some(0.0));
+        assert_eq!(ModelCost::FREE.free_verdict(), Some(true));
+        assert_eq!(ModelCost::default().free_verdict(), Some(false));
+    }
+
+    #[test]
+    fn model_first_fallback_never_claims_free_and_takes_the_median_price() {
+        // Same id on four providers: free on one, charged on three. The
+        // fallback must not call it free, and the representative price is
+        // the median of the charging rows.
+        let payload = r#"{
+          "a": {"models": {"shared": {"cost": {"input": 0, "output": 0},
+              "limit": {"context": 1000, "output": 10}}}},
+          "b": {"models": {"shared": {"cost": {"input": 1, "output": 1},
+              "limit": {"context": 1000, "output": 10}}}},
+          "c": {"models": {"shared": {"cost": {"input": 9, "output": 9},
+              "limit": {"context": 1000, "output": 10}}}},
+          "d": {"models": {"shared": {"cost": {"input": 2, "output": 2},
+              "limit": {"context": 1000, "output": 10}}}}
+        }"#;
+        let (index, _) = Index::from_models_dev(payload).unwrap();
+        // Exact provider rows stay precise.
+        assert_eq!(index.lookup("a", "shared").unwrap().free(), Some(true));
+        assert_eq!(index.lookup("b", "shared").unwrap().cost.unwrap().input_per_1m, Some(1.0));
+        // Fallback: charging rows blend to 1, 2, 9 -> median 2.
+        let fallback = index.lookup("some-relay", "shared").unwrap();
+        assert_eq!(fallback.free(), Some(false));
+        assert_eq!(fallback.cost.unwrap().input_per_1m, Some(2.0));
+
+        // Unanimously free stays free through the fallback.
+        let payload = r#"{
+          "a": {"models": {"only-free": {"cost": {"input": 0, "output": 0},
+              "limit": {"context": 1000, "output": 10}}}},
+          "b": {"models": {"only-free": {"cost": {"input": 0, "output": 0},
+              "limit": {"context": 1000, "output": 10}}}}
+        }"#;
+        let (index, _) = Index::from_models_dev(payload).unwrap();
+        assert_eq!(index.lookup("some-relay", "only-free").unwrap().free(), Some(true));
+    }
+
+    #[test]
+    fn legacy_boolean_cache_rows_migrate_to_pricing() {
+        // A cache written before pricing retention: only `free` booleans.
+        let dir = tempfile::tempdir().unwrap();
+        let path = cache_path(dir.path());
+        std::fs::write(
+            &path,
+            r#"{"fetched_at_ms": 1, "rows": [
+                {"provider": "opencode", "model": "was-free", "context_window": 1000,
+                 "max_output_tokens": 10, "modalities": ["text"], "reasoning": true,
+                 "free": true, "deprecated": false},
+                {"provider": "opencode", "model": "was-paid", "context_window": 1000,
+                 "max_output_tokens": 10, "modalities": ["text"], "reasoning": true,
+                 "free": false, "deprecated": false},
+                {"provider": "opencode", "model": "was-unknown", "context_window": 1000,
+                 "max_output_tokens": 10, "modalities": ["text"], "reasoning": true,
+                 "deprecated": false}
+            ]}"#,
+        )
+        .unwrap();
+        let (index, _) = load_disk(&path).expect("legacy cache loads");
+        assert_eq!(index.lookup("opencode", "was-free").unwrap().free(), Some(true));
+        let paid = index.lookup("opencode", "was-paid").unwrap();
+        assert_eq!(paid.free(), Some(false), "known-paid must survive migration");
+        assert_eq!(paid.cost.unwrap().blended_per_1m(), None, "amount stays unknown");
+        assert_eq!(index.lookup("opencode", "was-unknown").unwrap().free(), None);
+
+        // Re-saving writes the migrated form, and it round-trips.
+        save_disk(&path, &index).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"free\""), "legacy field is not written back: {text}");
+        let (reloaded, _) = load_disk(&path).unwrap();
+        assert_eq!(reloaded.lookup("opencode", "was-paid").unwrap().free(), Some(false));
+        assert_eq!(reloaded.lookup("opencode", "was-free").unwrap().free(), Some(true));
     }
 
     #[test]

@@ -1617,10 +1617,10 @@ pub fn metadata_decision(model: &str, entry: Option<&crate::model_catalog::Catal
             denial: None,
         };
     }
-    if entry.free == Some(true) {
+    if entry.free() == Some(true) {
         return Decision { allowed: true, source: DecisionSource::LiveAndFree, denial: None };
     }
-    if entry.free == Some(false) {
+    if entry.free() == Some(false) {
         return Decision { allowed: false, source: DecisionSource::Paid, denial: None };
     }
     // Metadata present but silent on cost: keep the documented name fallback.
@@ -2770,19 +2770,22 @@ mod tests {
             max_output_tokens: 100,
             modalities: vec!["text".into()],
             reasoning: true,
-            free: Some(true),
+            cost: Some(crate::model_catalog::ModelCost::FREE),
             deprecated: false,
         };
         assert_eq!(metadata_decision("some-model", Some(&free)).source, DecisionSource::LiveAndFree);
 
-        let paid = crate::model_catalog::CatalogEntry { free: Some(false), ..free.clone() };
+        let paid = crate::model_catalog::CatalogEntry {
+            cost: Some(crate::model_catalog::ModelCost::priced(1.0, 2.0, None)),
+            ..free.clone()
+        };
         let decision = metadata_decision("some-model", Some(&paid));
         assert!(!decision.allowed);
         assert_eq!(decision.source, DecisionSource::Paid);
         // ...and a `-free` name never overrides a paid metadata verdict
         assert!(!metadata_decision("weird-free", Some(&paid)).allowed);
 
-        let deprecated = crate::model_catalog::CatalogEntry { free: Some(true), deprecated: true, ..free };
+        let deprecated = crate::model_catalog::CatalogEntry { deprecated: true, ..free };
         assert!(!metadata_decision("dead-free", Some(&deprecated)).allowed);
         assert!(metadata_decision("big-pickle", Some(&deprecated)).allowed);
     }

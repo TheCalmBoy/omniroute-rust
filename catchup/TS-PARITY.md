@@ -71,8 +71,12 @@ admission queue (row 18, 18 h).
   model call per request (which would spend the quota being saved) the
   `decision` combo strategy scores candidates deterministically from
   request signals (tools, vision/PDF parts, code content, context size vs
-  window, reasoning requested) and candidate capabilities (incl. overrides),
-  preferring free models. Fail-open: no signal or no features falls back to
+  window, reasoning requested) and candidate capabilities (incl. overrides).
+  Cost term: models.dev pricing is retained per model (input/output/cache
+  per 1M, no longer collapsed to a free boolean); free dominates (+50),
+  priced models score log-scale on the 75/25 cache-aware blended price
+  ($0.50/1M neutral, -12 per 10x, clamped [-40, +15]), unknown pricing is
+  neutral. Fail-open: no signal or no features falls back to
   `smart` ordering; hard modality/context mismatches sort last, never drop.
   Off by default; opt in per combo with `strategy: "decision"`. The chosen
   reason is recorded in history `selection_reason` as
