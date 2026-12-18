@@ -193,6 +193,46 @@ fn coerce_contains_count(value: &Value) -> Value {
     }
 }
 
+/// In-place [`coerce_numeric_string`]: assigns only on a real change, so a
+/// clean schema pays no clone per numeric field.
+fn coerce_numeric_string_in_place(field: &str, value: &mut Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !is_decimal_number(trimmed) {
+        return false;
+    }
+    let Ok(parsed) = trimmed.parse::<f64>() else {
+        return false;
+    };
+    if !parsed.is_finite()
+        || (SIZE_LIMIT_FIELDS.contains(&field) && parsed.abs() > MAX_SAFE_INTEGER)
+    {
+        return false;
+    }
+    *value = number_value(parsed);
+    true
+}
+
+/// In-place [`coerce_contains_count`].
+fn coerce_contains_count_in_place(value: &mut Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match trimmed.parse::<u64>() {
+        Ok(count) if (count as f64) <= MAX_SAFE_INTEGER => {
+            *value = Value::Number(count.into());
+            true
+        }
+        _ => false,
+    }
+}
+
 /// `hasUnsupportedRegexSyntax` — lookaround, or an unescaped `\p{`/`\P{`.
 fn has_unsupported_regex_syntax(pattern: &str) -> bool {
     has_lookaround(pattern) || has_unescaped_unicode_property(pattern)
@@ -650,53 +690,89 @@ fn coerce_schema_numeric_fields_in_place(schema: &mut Value) -> bool {
                 object.remove("pattern");
                 changed = true;
             }
-            for field in NUMERIC_FIELDS {
-                if let Some(value) = object.get_mut(field) {
-                    let coerced = coerce_numeric_string(field, value);
-                    if coerced != *value {
-                        *value = coerced;
+            // One pass over the entries, dispatching on the key. The
+            // previous form probed the map ~35 times per schema node
+            // (9 numeric + 2 contains + 5 object-map + 12 single-schema +
+            // 4 array fields, each a hash lookup, most of them misses);
+            // a clean 20-tool catalogue paid that at every node.
+            // `type`/`properties`/`additionalProperties` state for the
+            // opaque-object rule is gathered in the same pass.
+            let mut type_is_object = false;
+            let mut properties_state: Option<Option<bool>> = None;
+            let mut has_additional_properties = false;
+            for (key, value) in object.iter_mut() {
+                match key.as_str() {
+                    "type" => type_is_object = value.as_str() == Some("object"),
+                    "properties" => {
+                        properties_state = Some(match value {
+                            Value::Object(map) => Some(map.is_empty()),
+                            _ => None,
+                        });
+                        if let Value::Object(map) = value {
+                            for entry in map.values_mut() {
+                                changed |= coerce_schema_numeric_fields_in_place(entry);
+                            }
+                        }
+                    }
+                    "additionalProperties" => {
+                        has_additional_properties = true;
+                        // May be a boolean schema; only recurse into objects.
+                        if value.is_object() {
+                            changed |= coerce_schema_numeric_fields_in_place(value);
+                        }
+                    }
+                    "patternProperties" | "definitions" | "$defs" | "dependentSchemas" => {
+                        if let Value::Object(map) = value {
+                            for entry in map.values_mut() {
+                                changed |= coerce_schema_numeric_fields_in_place(entry);
+                            }
+                        }
+                    }
+                    "unevaluatedProperties" => {
+                        if value.is_object() {
+                            changed |= coerce_schema_numeric_fields_in_place(value);
+                        }
+                    }
+                    "items" | "contains" | "propertyNames" | "not" | "if" | "then"
+                    | "else" | "additionalItems" | "contentSchema" | "unevaluatedItems" => {
+                        if value.is_object() || value.is_array() {
+                            changed |= coerce_schema_numeric_fields_in_place(value);
+                        }
+                    }
+                    "prefixItems" | "anyOf" | "oneOf" | "allOf" => {
+                        if let Value::Array(entries) = value {
+                            for entry in entries {
+                                changed |= coerce_schema_numeric_fields_in_place(entry);
+                            }
+                        }
+                    }
+                    "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
+                    | "minLength" | "maxLength" | "minItems" | "maxItems" | "multipleOf" => {
+                        changed |= coerce_numeric_string_in_place(key, value);
+                    }
+                    "minContains" | "maxContains" => {
+                        changed |= coerce_contains_count_in_place(value);
+                    }
+                    _ => {}
+                }
+            }
+            // keep_opaque_object_schemas_open, from the state above.
+            if !has_additional_properties
+                && (type_is_object || matches!(properties_state, Some(Some(_))))
+            {
+                match properties_state {
+                    None => {
+                        object.insert("properties".into(), Value::Object(Map::new()));
+                        object.insert("additionalProperties".into(), Value::Bool(true));
                         changed = true;
                     }
-                }
-            }
-            for field in CONTAINS_COUNT_FIELDS {
-                if let Some(value) = object.get_mut(field) {
-                    let coerced = coerce_contains_count(value);
-                    if coerced != *value {
-                        *value = coerced;
+                    Some(Some(true)) => {
+                        object.insert("additionalProperties".into(), Value::Bool(true));
                         changed = true;
                     }
+                    _ => {}
                 }
             }
-            for field in OBJECT_MAP_FIELDS {
-                if let Some(Value::Object(map)) = object.get_mut(field) {
-                    for value in map.values_mut() {
-                        changed |= coerce_schema_numeric_fields_in_place(value);
-                    }
-                }
-            }
-            for field in SINGLE_SCHEMA_FIELDS {
-                let is_open_slot =
-                    matches!(field, "additionalProperties" | "unevaluatedProperties");
-                let recurse = match object.get(field) {
-                    Some(value) if is_open_slot => value.is_object(),
-                    Some(value) => value.is_object() || value.is_array(),
-                    None => false,
-                };
-                if recurse {
-                    if let Some(value) = object.get_mut(field) {
-                        changed |= coerce_schema_numeric_fields_in_place(value);
-                    }
-                }
-            }
-            for field in SCHEMA_ARRAY_FIELDS {
-                if let Some(Value::Array(entries)) = object.get_mut(field) {
-                    for entry in entries {
-                        changed |= coerce_schema_numeric_fields_in_place(entry);
-                    }
-                }
-            }
-            changed |= keep_opaque_object_schemas_open(object);
             changed
         }
         _ => false,
@@ -1101,6 +1177,108 @@ pub fn inject_optional_string_omission_for_tools(tools: &Value) -> Value {
     Value::Array(next)
 }
 
+/// In-place form of the omission sentinels: widen only the properties that
+/// qualify, in the schema that is already there. The copying forms clone
+/// the whole tool catalogue per request even when nothing widens.
+fn inject_omission_sentinel_in_place(
+    schema: &mut Value,
+    should_inject: fn(&str, &Value, Option<&Value>) -> bool,
+    widen: fn(&Map<String, Value>) -> Value,
+) -> bool {
+    let Some(map) = schema.as_object_mut() else {
+        return false;
+    };
+    // Decide first (needs `required` + `properties` borrowed together),
+    // then apply: widening replaces whole property values.
+    let keys: Vec<String> = {
+        let required = map.get("required");
+        let Some(Value::Object(properties)) = map.get("properties") else {
+            return false;
+        };
+        properties
+            .iter()
+            .filter(|(key, prop)| should_inject(key, prop, required))
+            .map(|(key, _)| key.clone())
+            .collect()
+    };
+    if keys.is_empty() {
+        return false;
+    }
+    let Some(Value::Object(properties)) = map.get_mut("properties") else {
+        return false;
+    };
+    let mut changed = false;
+    for key in keys {
+        if let Some(prop) = properties.get_mut(&key) {
+            if let Some(prop_map) = prop.as_object() {
+                let widened = widen(prop_map);
+                if widened != *prop {
+                    *prop = widened;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// In-place [`inject_optional_enum_omission_for_tools`] (flat shape only).
+fn inject_optional_enum_omission_for_tools_in_place(tools: &mut Value) -> bool {
+    let Some(entries) = tools.as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for tool in entries {
+        let Some(map) = tool.as_object_mut() else {
+            continue;
+        };
+        let is_flat = map.contains_key("parameters")
+            && !map.get("function").map(Value::is_object).unwrap_or(false);
+        if !is_flat {
+            continue;
+        }
+        if let Some(parameters) = map.get_mut("parameters") {
+            changed |= inject_omission_sentinel_in_place(
+                parameters,
+                should_inject_null_omission,
+                widen_property_for_null_omission,
+            );
+        }
+    }
+    changed
+}
+
+/// In-place [`inject_optional_string_omission_for_tools`] (both shapes).
+fn inject_optional_string_omission_for_tools_in_place(tools: &mut Value) -> bool {
+    let Some(entries) = tools.as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for tool in entries {
+        let Some(map) = tool.as_object_mut() else {
+            continue;
+        };
+        if let Some(Value::Object(function)) = map.get_mut("function") {
+            if let Some(parameters) = function.get_mut("parameters") {
+                changed |= inject_omission_sentinel_in_place(
+                    parameters,
+                    should_inject_string_null_omission,
+                    widen_string_property_for_null_omission,
+                );
+            }
+            continue;
+        }
+        if let Some(parameters) = map.get_mut("parameters") {
+            changed |= inject_omission_sentinel_in_place(
+                parameters,
+                should_inject_string_null_omission,
+                widen_string_property_for_null_omission,
+            );
+        }
+    }
+    changed
+}
+
 /// `sanitizeToolDescriptions` — the fork's per-tool sanitizer, mapped.
 pub fn sanitize_tool_descriptions(tools: &Value) -> Value {
     let Some(entries) = tools.as_array() else {
@@ -1255,6 +1433,41 @@ pub fn inject_empty_reasoning_content_for_tool_calls(
     Value::Array(next)
 }
 
+/// In-place [`inject_empty_reasoning_content_for_tool_calls`]: the copying
+/// form cloned the entire message history per request to add one key to
+/// (usually) zero messages.
+fn inject_empty_reasoning_content_in_place(
+    messages: &mut Value,
+    provider: &str,
+    model: &str,
+) -> bool {
+    if !requires_reasoning_replay(provider, model, true) {
+        return false;
+    }
+    let Some(entries) = messages.as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for message in entries {
+        let Some(map) = message.as_object_mut() else {
+            continue;
+        };
+        if map.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let has_calls = map
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty());
+        if !has_calls || map.contains_key("reasoning_content") {
+            continue;
+        }
+        map.insert("reasoning_content".into(), Value::String(String::new()));
+        changed = true;
+    }
+    changed
+}
+
 /// Format-aware pre-serialisation pass — `translator/index.ts:824-843`.
 ///
 /// Upstream fixes the order and the gates: string sentinels run **before**
@@ -1271,29 +1484,29 @@ pub fn normalize_request_for_wire_in_place(
     provider: &str,
     model: &str,
 ) -> bool {
+    // Every pass runs in place on the body's own tools/messages. The
+    // previous form cloned the tool catalogue twice up front, then each
+    // pass deep-cloned it again (coerce, sanitize, both sentinels), then
+    // deep-compared — ~1.2ms for a clean 20-tool catalogue that needed no
+    // changes at all. Pass order and gates are unchanged.
     let mut changed = false;
-    if let Some(tools) = body.get("tools").cloned() {
-        let mut next = tools.clone();
+    if let Some(tools) = body.get_mut("tools") {
         if responses_wire {
-            next = inject_optional_string_omission_for_tools(&next);
+            changed |= inject_optional_string_omission_for_tools_in_place(tools);
         }
-        next = coerce_tool_schemas(&next);
-        next = sanitize_tool_descriptions(&next);
+        changed |= coerce_tool_schemas_in_place(tools);
+        if let Some(entries) = tools.as_array_mut() {
+            for entry in entries {
+                changed |= sanitize_tool_description_in_place(entry);
+            }
+        }
         if responses_wire {
-            next = inject_optional_enum_omission_for_tools(&next);
-        }
-        if next != tools {
-            body["tools"] = next;
-            changed = true;
+            changed |= inject_optional_enum_omission_for_tools_in_place(tools);
         }
     }
     if openai_wire {
-        if let Some(messages) = body.get("messages").cloned() {
-            let next = inject_empty_reasoning_content_for_tool_calls(&messages, provider, model);
-            if next != messages {
-                body["messages"] = next;
-                changed = true;
-            }
+        if let Some(messages) = body.get_mut("messages") {
+            changed |= inject_empty_reasoning_content_in_place(messages, provider, model);
         }
     }
     changed
