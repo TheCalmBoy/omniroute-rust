@@ -23,7 +23,7 @@ re-checked against the fork state at the base above. Value is 1–5.
 | # | Candidate | TS reference | Fork today | Value | Effort h | Risk | Notes |
 |---|---|---|---|---|---|---|---|
 | 1 | Quota pools / plans / groups / preview | `src/app/api/quota/**` (11 routes) | Per-account limits + usage + reset (`quota_admin.rs`), flat provider-quota overrides; no pools/plans/preview | 4 | 22 | Med — enforcement point must be the same function dispatch uses, or preview lies | Operator-named area. Pool = member connections sharing a budget; plan = window template. Preview must call the dispatch verdict, not a copy |
-| 2 | Decision router | `open-sse/services/decision/*` (13 files), `autoCombo/decisionStrategy.ts`, `decision/comboModelDecider.ts` | Missing; `auto/*` is scored heuristics, `smart` is account scoring | 5 | 30 | **High** — candidate ordering + an extra model call per routed request | **Pedro decision needed** (below): extra call cost/latency, which model decides, fail-open vs fail-closed |
+| 2 | Decision router | `open-sse/services/decision/*` (13 files), `autoCombo/decisionStrategy.ts`, `decision/comboModelDecider.ts` | Implemented as opt-in combo strategy `decision`: deterministic local scoring, **no decider model call** (divergence below) | 5 | done | Med — candidate ordering only | Fail-open to `smart` with no signal; off unless a combo sets `strategy: "decision"`. Dashboard strategy picker label still needed (Eli) |
 | 3 | Fusion / pipeline strategies | `combo.ts#tryFusionDispatch/tryPipelineDispatch` | Rejected on write (400) since this change; no fan-out-and-merge dispatch | 4 | 24+ | **High** — N upstream calls per request, merge/judge semantics, streaming shape | **Pedro decision needed**: fan-out width, judge model, cost ceiling. Pipeline (sequential stages) is a separate, smaller slice than fusion |
 | 4 | MCP slice | `open-sse/mcp-server` (81 files) + 7 mgmt routes | Missing; dashboard stub page only | 3 | 40 full / ~12 slice | Med — new protocol surface, tool execution = credential exposure | Slice = read-only tools (models, combos, usage, health) over stdio/HTTP with audit; write tools later. Do not port all 81 files |
 | 5 | Webhooks | `src/app/api/webhooks/**` (5 routes) + dispatcher | Missing; `state.audit()` is the natural choke point | 3 | 5 | Low — off request path if queued | Bounded queue + fire-and-forget; signing secret per hook; events: request.failed, quota.exhausted, provider.down. A slow hook must never sit in a chat await chain |
@@ -66,12 +66,17 @@ admission queue (row 18, 18 h).
 
 ## Pedro decisions needed
 
-- **Decision router**: it spends one extra model call (latency + quota) on
-  every routed request to pick the target. Which model decides (a cheap
-  free-lane model? a pinned combo?), what latency budget, and fail-open
-  (fall back to `smart` ordering) vs fail-closed when the decider errors?
-  Recommendation: fail-open, decider = cheapest configured model, off by
-  default per combo.
+- **Decision router** — decided and implemented: Pedro chose it with a
+  mostly-free, cost-sensitive fleet, so instead of the TS extra decider
+  model call per request (which would spend the quota being saved) the
+  `decision` combo strategy scores candidates deterministically from
+  request signals (tools, vision/PDF parts, code content, context size vs
+  window, reasoning requested) and candidate capabilities (incl. overrides),
+  preferring free models. Fail-open: no signal or no features falls back to
+  `smart` ordering; hard modality/context mismatches sort last, never drop.
+  Off by default; opt in per combo with `strategy: "decision"`. The chosen
+  reason is recorded in history `selection_reason` as
+  `decision:<signals>+<account reason>`.
 - **Fusion**: fan-out width (how many models answer in parallel), who judges
   / merges (another model call), streaming behaviour (fusion answers usually
   can't stream token-by-token), and a hard cost ceiling per request.
