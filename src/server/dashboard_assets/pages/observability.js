@@ -208,8 +208,8 @@ html[data-theme="light"] .ua-section .s-err { color:var(--ui-err); }
 .ua-heat-legend { display: flex; gap: 4px; align-items: center; font-size: 11px; color: var(--color-text-muted); margin-top: 6px; }
 .ua-heat-legend i { width: 12px; height: 12px; border-radius: 3px; border: 1px solid var(--table-cell-border); display: inline-block; }
 .ua-heat { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 12px); gap: 3px; width: max-content; }
-.ua-heat button { width: 12px; height: 12px; padding: 0; border: 1px solid var(--table-cell-border); border-radius: 3px; background: var(--color-bg-alt); cursor: pointer; }
-.ua-heat button:focus-visible { outline: var(--ui-focus-ring); outline-offset: 1px; }
+.ua-heat > span { width: 12px; height: 12px; }
+.ua-heat .ua-heat-cell { display: block; border: 1px solid var(--table-cell-border); border-radius: 3px; background: var(--color-bg-alt); }
 .ua-heat .l1 { background: color-mix(in srgb, var(--color-primary) 25%, var(--color-bg-alt)); }
 .ua-heat .l2 { background: color-mix(in srgb, var(--color-primary) 45%, var(--color-bg-alt)); }
 .ua-heat .l3 { background: color-mix(in srgb, var(--color-primary) 70%, var(--color-bg-alt)); }
@@ -1567,7 +1567,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         <div class="ua-heat-row">
           <div class="ua-heat-days" aria-hidden="true"><span></span><span>Mon</span><span></span><span>Wed</span><span></span><span>Fri</span><span></span></div>
           <div class="ua-heat">${cells.map((e) => e
-            ? `<button type="button" class="${heatLevel(e.tokens, max)}" title="${esc(e.date)} · ${fmtTitle(e.tokens)} tokens${reqByDate[e.date] != null ? ' · ' + fmtTitle(reqByDate[e.date]) + ' requests' : ''}" aria-label="${esc(e.date)}, ${fmtTitle(e.tokens)} tokens${reqByDate[e.date] != null ? ', ' + fmtTitle(reqByDate[e.date]) + ' requests' : ''}"></button>`
+            ? `<span class="ua-heat-cell ${heatLevel(e.tokens, max)}" role="img" title="${esc(e.date)} · ${fmtTitle(e.tokens)} tokens${reqByDate[e.date] != null ? ' · ' + fmtTitle(reqByDate[e.date]) + ' requests' : ''}" aria-label="${esc(e.date)}, ${fmtTitle(e.tokens)} tokens${reqByDate[e.date] != null ? ', ' + fmtTitle(reqByDate[e.date]) + ' requests' : ''}"></span>`
             : '<span></span>').join('')}</div>
         </div>
         <div class="ua-heat-legend" aria-label="Legend: darker means more tokens, scale relative to busiest day ${fmtTitle(max)} tokens">
