@@ -172,13 +172,16 @@ const fn rule_all_map(name: &'static str, pattern: &'static str, pairs: &'static
     Rule { name, pattern, anchored_line: false, action: Action::Map(pairs), context, min_intensity }
 }
 
-static COMPILED: Lazy<Vec<(usize, Regex)>> = Lazy::new(|| {
+/// Compiled rules, index-aligned with [`RULES`] (`None` = pattern failed to
+/// compile and the rule is skipped, as before). Compiling fancy-regex
+/// patterns costs milliseconds each, so this happens once per process —
+/// never per message.
+static COMPILED: Lazy<Vec<Option<Regex>>> = Lazy::new(|| {
     RULES
         .iter()
-        .enumerate()
-        .filter_map(|(i, r)| {
+        .map(|r| {
             let flags = if r.anchored_line { "(?im)" } else { "(?i)" };
-            Some((i, Regex::new(&format!("{}{}", flags, r.pattern)).ok()?))
+            Regex::new(&format!("{}{}", flags, r.pattern)).ok()
         })
         .collect()
 });
@@ -224,50 +227,66 @@ fn rule_keywords(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-fn should_attempt_rule(name: &str, lower_text: &str) -> bool {
+/// `padded_lower` is the lowercased text wrapped in spaces, built once per
+/// message by the caller — rebuilding it per rule copied the whole message
+/// ~30 times.
+fn should_attempt_rule(name: &str, padded_lower: &str) -> bool {
     match rule_keywords(name) {
         None => true,
-        Some(kws) => {
-            let padded = format!(" {} ", lower_text);
-            kws.iter().any(|k| padded.contains(k))
-        }
+        Some(kws) => kws.iter().any(|k| padded_lower.contains(k)),
     }
 }
 
 /// Apply one rule with replacement semantics (parity: `applyRulesToText`).
-fn apply_one_rule(text: &str, re: &Regex, rule: &Rule) -> (String, bool) {
-    let mut out = String::new();
+///
+/// Returns `None` when the rule changed nothing, so the caller keeps its
+/// existing buffer instead of paying a full copy of the message per rule
+/// (most rules do not fire on most messages).
+fn apply_one_rule(text: &str, re: &Regex, rule: &Rule) -> Option<String> {
+    let mut out: Option<String> = None;
     let mut last = 0usize;
-    let mut changed = false;
     while let Ok(Some(m)) = re.find_from_pos(text, last) {
         let (s, e) = (m.start(), m.end());
-        if s > last {
-            out.push_str(&text[last..s]);
-        }
         let matched = &text[s..e];
-        let replacement = match rule.action {
-            Action::Remove => String::new(),
-            Action::Static(s) => s.to_string(),
+        let replacement: &str = match rule.action {
+            Action::Remove => "",
+            Action::Static(s) => s,
             Action::Map(pairs) => {
                 let key = matched.trim().to_lowercase();
                 pairs
                     .iter()
                     .find(|(k, _)| *k == key)
-                    .map(|(_, v)| v.to_string())
-                    .unwrap_or_else(|| matched.to_string())
+                    .map(|(_, v)| *v)
+                    .unwrap_or(matched)
             }
         };
-        out.push_str(&replacement);
-        if replacement != matched {
-            changed = true;
+        if replacement != matched && out.is_none() {
+            // First real change: materialise everything up to here verbatim.
+            // Earlier matches replaced themselves with themselves, so the
+            // original prefix is already correct.
+            let mut buf = String::with_capacity(text.len());
+            buf.push_str(&text[..s]);
+            out = Some(buf);
+            last = s;
+        }
+        if let Some(buf) = out.as_mut() {
+            if s > last {
+                buf.push_str(&text[last..s]);
+            }
+            buf.push_str(replacement);
+            last = e;
         }
         if e == s {
             break;
         }
-        last = e;
+        if out.is_none() {
+            last = e;
+        }
     }
-    out.push_str(&text[last.min(text.len())..]);
-    (out, changed)
+    out.map(|mut buf| {
+        buf.push_str(&text[last.min(text.len())..]);
+        buf
+    })
 }
 
 /// Artifact cleanup (parity: `cleanupArtifacts`).
@@ -275,45 +294,51 @@ pub fn cleanup_artifacts(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let re_spaces = Regex::new(r"[ \t]{2,}").unwrap();
-    let re_before_punct = Regex::new(r"[ \t]+([,.;:!?])").unwrap();
-    let re_repeat_punct = Regex::new(r"([.!?]){2,}").unwrap();
-    let mut out = re_spaces.replace_all(text, " ").to_string();
-    out = re_before_punct.replace_all(&out, "$1").to_string();
-    out = re_repeat_punct.replace_all(&out, "$1").to_string();
+    // Compiled once: fancy-regex compilation per message was the single
+    // largest caveman cost (five patterns x every message).
+    static RE_SPACES: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]{2,}").unwrap());
+    static RE_BEFORE_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]+([,.;:!?])").unwrap());
+    static RE_REPEAT_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"([.!?]){2,}").unwrap());
+    let out = RE_SPACES.replace_all(text, " ");
+    let out = RE_BEFORE_PUNCT.replace_all(&out, "$1");
+    let out = RE_REPEAT_PUNCT.replace_all(&out, "$1");
     let mut per_line = String::new();
     for line in out.split('\n') {
         per_line.push_str(line.trim_end());
         per_line.push('\n');
     }
-    let trimmed = per_line.trim_matches('\n').to_string();
-    let re_nl = Regex::new(r"\n{3,}").unwrap();
-    re_nl.replace_all(&trimmed, "\n\n").to_string()
+    let trimmed = per_line.trim_matches('\n');
+    static RE_NL: Lazy<Regex> = Lazy::new(|| Regex::new(r"\n{3,}").unwrap());
+    RE_NL.replace_all(trimmed, "\n\n").into_owned()
 }
 
 /// Sentence recapitalization (parity: `recapitalizeSentences`).
 pub fn recapitalize_sentences(text: &str) -> String {
-    let re = Regex::new(r"(^|[.!?][ \t]|\n[ \t]*)([a-z])").unwrap();
-    re.replace_all(text, |caps: &fancy_regex::Captures| {
+    static RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(^|[.!?][ \t]|\n[ \t]*)([a-z])").unwrap());
+    RE.replace_all(text, |caps: &fancy_regex::Captures| {
         let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let ch = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         format!("{prefix}{}", ch.to_uppercase())
     })
-    .to_string()
+    .into_owned()
 }
 
 /// Skip prose normalization when the text is dominated by raw code (parity:
 /// `isCodeDominantText` — conservative, biases toward less compression).
 pub fn is_code_dominant_text(text: &str) -> bool {
-    let lines: Vec<&str> = text.split('\n').filter(|l| !l.trim().is_empty()).collect();
-    if lines.len() < 3 {
+    let mut total = 0usize;
+    let mut code_like = 0usize;
+    for line in text.split('\n').filter(|l| !l.trim().is_empty()) {
+        total += 1;
+        if is_code_like_line(line) {
+            code_like += 1;
+        }
+    }
+    if total < 3 {
         return false;
     }
-    let code_like = lines
-        .iter()
-        .filter(|l| is_code_like_line(l))
-        .count();
-    code_like as f64 / lines.len() as f64 >= 0.3
+    code_like as f64 / total as f64 >= 0.3
 }
 
 fn is_code_like_line(line: &str) -> bool {
@@ -407,7 +432,7 @@ fn compress_text_for_role(text: &str, role: &str, config: &CavemanConfig, applie
         (text.to_string(), Vec::new())
     };
 
-    let lower = working.to_lowercase();
+    let padded_lower = format!(" {} ", working.to_lowercase());
     let mut text_out = working;
     for (idx, r) in RULES.iter().enumerate() {
         if !config.skip_rules.is_empty() && config.skip_rules.iter().any(|s| *s == r.name) {
@@ -422,15 +447,14 @@ fn compress_text_for_role(text: &str, role: &str, config: &CavemanConfig, applie
         if config.intensity.rank() < r.min_intensity.rank() {
             continue;
         }
-        if !should_attempt_rule(r.name, &lower) {
+        if !should_attempt_rule(r.name, &padded_lower) {
             continue;
         }
-        if let Some((_, re)) = COMPILED.iter().find(|(i, _)| *i == idx) {
-            let (next, changed) = apply_one_rule(&text_out, re, r);
-            if changed {
+        if let Some(Some(re)) = COMPILED.get(idx) {
+            if let Some(next) = apply_one_rule(&text_out, re, r) {
                 applied.push(r.name.to_string());
+                text_out = next;
             }
-            text_out = next;
         }
     }
 
