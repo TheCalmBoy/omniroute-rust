@@ -222,6 +222,36 @@ pub fn env_timeout_ms(
         .unwrap_or(default)
 }
 
+/// Log filter precedence: `RUST_LOG` (process env) > `OMNIROUTE_LOG`
+/// (process env) > `OMNIROUTE_LOG` from the `.env` layers `Config::load`
+/// reads. Split out so the precedence is testable without mutating the
+/// process environment. Empty values count as unset, matching `load`.
+pub fn resolve_log_filter(
+    rust_log: Option<String>,
+    omniroute_log: Option<String>,
+    file_log: Option<String>,
+) -> String {
+    [rust_log, omniroute_log, file_log]
+        .into_iter()
+        .flatten()
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
+        .unwrap_or_else(|| "info".to_string())
+}
+
+/// The log filter for process start, before `Config::load` runs: the
+/// tracing subscriber is installed first, so it must read the same
+/// `.env` layers itself or a file-only `OMNIROUTE_LOG` stays inert
+/// while `Config::log_level` reports it as configured.
+pub fn configured_log_filter() -> String {
+    let file = load_env_layers(&resolve_data_dir());
+    resolve_log_filter(
+        std::env::var("RUST_LOG").ok(),
+        std::env::var("OMNIROUTE_LOG").ok(),
+        file.get("OMNIROUTE_LOG").cloned(),
+    )
+}
+
 fn falsy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -1286,6 +1316,18 @@ mod tests {
         assert_eq!(m.get("BAZ").unwrap(), "quoted val");
         assert_eq!(m.get("Q").unwrap(), "single");
         assert_eq!(m.get("NUM").unwrap(), "123");
+    }
+
+    #[test]
+    fn log_filter_precedence_includes_env_file() {
+        let v = |s: &str| Some(s.to_string());
+        assert_eq!(resolve_log_filter(v("debug"), v("warn"), v("error")), "debug");
+        assert_eq!(resolve_log_filter(None, v("warn"), v("error")), "warn");
+        // The regression: a file-only OMNIROUTE_LOG used to be parsed
+        // into Config::log_level but never reach the subscriber.
+        assert_eq!(resolve_log_filter(None, None, v("error")), "error");
+        assert_eq!(resolve_log_filter(v(""), v("  "), None), "info");
+        assert_eq!(resolve_log_filter(None, None, None), "info");
     }
 
     #[test]
