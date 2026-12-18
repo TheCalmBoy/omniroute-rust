@@ -73,7 +73,7 @@
   const PREFIX = { openai:'openai-compatible-', anthropic:'anthropic-compatible-', cc:'anthropic-compatible-cc-' };
   const num = (v) => Number.isFinite(Number(v)) ? Number(v) : 0;
   const arr = (v) => Array.isArray(v) ? v : [];
-  const say = (m, ok) => { try { toast(m, ok !== false); } catch (e) {} };
+  const say = (m, ok, actionLabel, onAction) => { try { toast(m, ok !== false, actionLabel, onAction); } catch (e) {} };
   const isCompat = (id) => !!id && (id.indexOf('openai-compatible') === 0 || id.indexOf('anthropic-compatible') === 0);
   const slugify = (s) => String(s || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
   const fmtDur = (ms) => { const s = Math.round(num(ms) / 1000); if (!s || s < 0) return '—';
@@ -227,9 +227,9 @@
           : 'All ' + (s.total || 0) + ' tests passed', !s.failed);
         setDrawer({ kind:'test', results:arr(d && d.results), summary:s, mode:m || 'all' }); load(); });
       const openDetail = (id) => { setDetail(id);
-        try { history.replaceState(null, '', '/dashboard/providers/' + encodeURIComponent(id)); } catch (e) {} };
+        try { history.pushState(null, '', '/dashboard/providers/' + encodeURIComponent(id)); } catch (e) {} };
       const closeDetail = () => { setDetail(null);
-        try { history.replaceState(null, '', '/dashboard/providers'); } catch (e) {} };
+        try { history.pushState(null, '', '/dashboard/providers'); } catch (e) {} };
       const nokey = data.conns.filter((c) => rowStatus(c, meta(c.provider)).k === 'nokey').length;
       const sub = data.loading ? 'Loading connections…' : data.error ? 'Connections unavailable'
         : [groups.length + ' providers', data.conns.length + ' connections',
@@ -279,6 +279,7 @@
         </div>`}
         ${drawer && drawer.kind === 'conn' && html`<${ConnDrawer} drawer=${drawer} />`}
         ${drawer && drawer.kind === 'models' && html`<${ModelsDrawer} conn=${drawer.conn} />`}
+        ${drawer && drawer.kind === 'model-edit' && html`<${ModelEditDrawer} drawer=${drawer} />`}
         ${drawer && drawer.kind === 'import' && html`<${ImportDrawer} />`}
         ${drawer && drawer.kind === 'test' && html`<${Drawer} open title="Test results"
           onClose=${() => setDrawer(null)}
@@ -778,13 +779,21 @@
           <//>
           <${Card} title=${'Available models ' + modelNames.size}
             actions=${html`<span class="pv2-bulk">
+              <${Button} variant="ghost" sm icon="visibility" disabled=${!g.conns.length || !modelNames.size}
+                onClick=${() => doAct('showall', async () => {
+                  const r = await batchVisibility('show', Array.from(modelNames), { provider:g.id });
+                  say('All models shown on ' + r.connections_matched + ' account(s) · '
+                    + r.entries_changed + ' entries changed');
+                  reload(); })}>Show all<//>
               <${Button} variant="ghost" sm icon="visibility_off" disabled=${!g.conns.length || !modelNames.size}
-                onClick=${() => { if (!window.confirm('Hide all ' + modelNames.size
-                  + ' models on ' + g.conns.length + ' account(s)? They leave /v1/models and routing.')) return;
+                onClick=${() => { const names = Array.from(modelNames);
                   doAct('hideall', async () => {
-                    const r = await batchVisibility('hide', Array.from(modelNames), { provider:g.id });
+                    const r = await batchVisibility('hide', names, { provider:g.id });
                     say('All models hidden on ' + r.connections_matched + ' account(s) · '
-                      + r.entries_changed + ' entries changed');
+                      + r.entries_changed + ' entries changed — they leave /v1/models and routing',
+                      true, 'Undo', () => doAct('showall', async () => {
+                        await batchVisibility('show', names, { provider:g.id });
+                        say('Models shown again'); reload(); }));
                     reload(); }); }}>Hide all<//>
               <${Button} variant="ghost" sm icon="sync" disabled=${!g.conns.length}
               onClick=${() => doAct('syncall', async () => {
@@ -828,6 +837,8 @@
                     onClick=${() => setModelHidden(r.m, !r.hidden)} />
                   <${IconButton} icon="content_copy" title="Copy gateway id"
                     onClick=${() => copyText(g.id + '/' + r.m)} />
+                  <${IconButton} icon="edit" title="Edit model details"
+                    onClick=${() => od({ kind:'model-edit', provider:g.id, model:r.m, meta:r.meta })} />
                 </div>
               </article>`; })}</div>
               ${modelRows.length > mlimit && html`<div><${Button} variant="ghost" sm
@@ -874,13 +885,28 @@
       function Distribute({ g, reload }) {
         const [usePool, setUsePool] = useState(true); const [rotate, setRotate] = useState(true);
         const [list, setList] = useState(''); const [out, setOut] = useState(''); const [busy2, setBusy2] = useState(false);
-        const [poolInfo, setPoolInfo] = useState('Reading the pool…');
+        const [poolInfo, setPoolInfo] = useState('Reading the pool…'); const [poolCount, setPoolCount] = useState(null);
         const pool = async () => { try { const r = await api('/v1/proxies');
           return arr(r && r.proxies).filter((x) => x && x.url && x.enabled !== false
             && String(x.kind || '').toLowerCase() !== 'cf_relay'); } catch (e) { return []; } };
-        useEffect(() => { pool().then((pl) => setPoolInfo(pl.length
-          ? pl.length + ' usable proxies in the pool — picked at random, one per account.'
-          : 'Pool is empty — add proxies on the Proxies page, or untick "Use the proxy pool".')); }, []);
+        useEffect(() => { pool().then((pl) => { setPoolCount(pl.length); setPoolInfo(pl.length
+          ? pl.length + ' usable proxies in the pool. The pool is shared and reusable — '
+            + 'distributing here does not consume proxies or stop other providers using them.'
+          : 'Pool is empty — add proxies on the Proxies page, or untick "Use the proxy pool".'); }); }, []);
+        const manualCount = list.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean).length;
+        const proxyCount = usePool ? poolCount : manualCount;
+        const preview = proxyCount && g.conns.length
+          ? (rotate
+            ? g.conns.length + ' account(s) ÷ ' + proxyCount + ' prox' + (proxyCount === 1 ? 'y' : 'ies')
+              + ' — round-robin: each proxy carries '
+              + (Math.floor(g.conns.length / proxyCount) === Math.ceil(g.conns.length / proxyCount)
+                ? Math.ceil(g.conns.length / proxyCount)
+                : Math.floor(g.conns.length / proxyCount) + '–' + Math.ceil(g.conns.length / proxyCount))
+              + ' account(s)' + (g.conns.length > proxyCount
+                ? ' (more accounts than proxies is fine — proxies repeat)' : '')
+            : 'All ' + g.conns.length + ' account(s) share the first of ' + proxyCount + ' prox'
+              + (proxyCount === 1 ? 'y' : 'ies'))
+          : null;
         const go = async () => {
           if (!g.conns.length) { setOut('No accounts on this provider.'); return; }
           let urls = [];
@@ -907,8 +933,9 @@
           <div class="pv2-bulk">
             <label class="pv2-check"><input type="checkbox" checked=${rotate}
               onChange=${(e) => setRotate(e.currentTarget.checked)} />
-              One proxy per account (otherwise the same proxy for all)</label>
+              Round-robin across proxies (otherwise the same proxy for all)</label>
             <${Button} variant="ghost" sm disabled=${busy2} onClick=${go}>Distribute<//></div>
+          ${preview && html`<span class="ui-small" role="status">${preview}</span>`}
           <span class="ui-small ui-muted">Each account keeps its assigned proxy for every request
             until you redistribute or edit it — assignment is sticky, not rotated per request.</span>
           ${out && html`<span class="ui-small" role="status">${out}</span>`}
@@ -1154,6 +1181,10 @@
         const patchHidden = (action, models) => act('models', async () => {
           if (!models.length) return;
           await batchVisibility(action, models, { connection_ids:[c.id] });
+          if (action === 'hide' && models.length > 1) {
+            say(models.length + ' models hidden — they leave /v1/models and routing',
+              true, 'Undo', () => patchHidden('show', models));
+          }
           loadM(); load(); });
         const testOne = async (x) => {
           const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
@@ -1237,6 +1268,8 @@
                     onClick=${() => patchHidden(x.hidden ? 'show' : 'hide', [x.model])} />
                   <${IconButton} icon="content_copy" title="Copy gateway id"
                     onClick=${() => copyText(view.provider + '/' + x.model)} />
+                  <${IconButton} icon="edit" title="Edit model details"
+                    onClick=${() => setDrawer({ kind:'model-edit', provider:view.provider, model:x.model, meta:caps })} />
                   ${x.source === 'manual' && html`<${IconButton} icon="delete" title="Remove this manual model"
                     onClick=${() => { if (!window.confirm('Remove the manual model "' + x.model + '"?')) return;
                       act('mdel', async () => {
@@ -1260,6 +1293,100 @@
                     say('Model added'); setM((s) => ({ ...s, add:'' })); loadM(); load(); }); }}>Add<//>
               </div><//>
           </div>`}
+        <//>`;
+      }
+
+      function ModelEditDrawer({ drawer: dr }) {
+        const meta0 = dr.meta || {};
+        const tri = (v) => v === true ? 'yes' : v === false ? 'no' : '';
+        const [f, setF] = useState({
+          contextWindow: num(meta0.contextWindow) || '',
+          maxOutputTokens: num(meta0.maxOutputTokens) || '',
+          vision: tri(meta0.supportsVision), pdf: tri(meta0.supportsPdf),
+          reasoning: tri(meta0.supportsReasoning),
+          efforts: arr(meta0.reasoningEfforts).join(', '),
+          input: arr(meta0.input).length ? arr(meta0.input) : ['text'],
+        });
+        const [busy2, setBusy2] = useState(false);
+        const [f0] = useState(f);
+        const set = (k, v) => setF((s) => ({ ...s, [k]: v }));
+        const toggleInput = (m) => set('input', f.input.includes(m)
+          ? f.input.filter((x) => x !== m) : [...f.input, m]);
+        const save = async () => {
+          const body = { provider: dr.provider, model: dr.model };
+          if (f.contextWindow !== f0.contextWindow && f.contextWindow) body.contextWindow = num(f.contextWindow);
+          if (f.maxOutputTokens !== f0.maxOutputTokens && f.maxOutputTokens) body.maxOutputTokens = num(f.maxOutputTokens);
+          if (f.vision !== f0.vision && f.vision) body.supportsVision = f.vision === 'yes';
+          if (f.pdf !== f0.pdf && f.pdf) body.supportsPdf = f.pdf === 'yes';
+          if (f.reasoning !== f0.reasoning && f.reasoning) body.supportsReasoning = f.reasoning === 'yes';
+          const efforts = f.efforts.split(',').map((s) => s.trim()).filter(Boolean);
+          if (f.efforts !== f0.efforts && efforts.length) body.reasoningEfforts = efforts;
+          if (f.input.join() !== f0.input.join() && f.input.length) body.input = f.input;
+          setBusy2(true);
+          try {
+            await api('/v1/model-capability-overrides', { method:'POST',
+              headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
+            say('Model details saved for ' + dr.model);
+            setDrawer(null); load();
+          } catch (e) { say((e && e.message) || 'Save failed', false); }
+          setBusy2(false);
+        };
+        const clear = async () => {
+          setBusy2(true);
+          try {
+            await api('/v1/model-capability-overrides', { method:'DELETE',
+              headers:{ 'content-type':'application/json' },
+              body: JSON.stringify({ provider: dr.provider, model: dr.model }) });
+            say('Override removed — inferred details apply again');
+            setDrawer(null); load();
+          } catch (e) { say((e && e.message) || 'Remove failed', false); }
+          setBusy2(false);
+        };
+        const triField = (id, label, key) => html`<${Field} id=${id} label=${label}>
+          <select class="ui-select" id=${id} value=${f[key]}
+            onChange=${(e) => set(key, e.currentTarget.value)}>
+            <option value="">Inferred / unknown</option>
+            <option value="yes">Yes</option><option value="no">No</option>
+          </select><//>`;
+        return html`<${Drawer} open title=${'Edit details · ' + dr.model}
+          onClose=${() => setDrawer(null)}
+          footer=${html`<span class="pv2-bulk">
+            <${Button} variant="ghost" disabled=${busy2} onClick=${clear}>Remove override<//>
+            <${Button} variant="ghost" onClick=${() => setDrawer(null)}>Cancel<//>
+            <${Button} variant="primary" disabled=${busy2} onClick=${save}>Save details<//></span>`}>
+          <div class="pv2-stack">
+            <p class="ui-small ui-muted" style="margin:0">Manual details for
+              <span class="ui-mono"> ${dr.provider}/${dr.model}</span> override the catalogue
+              and name-inferred tags everywhere — routing context checks, pickers and cards.
+              Blank fields stay inferred.</p>
+            <${Field} id="pv2-me-ctx" label="Context window (tokens)">
+              <input class="ui-input" id="pv2-me-ctx" type="number" min="1" inputmode="numeric"
+                placeholder="e.g. 200000" value=${f.contextWindow}
+                onInput=${(e) => set('contextWindow', e.currentTarget.value)} /><//>
+            <${Field} id="pv2-me-out" label="Max output (tokens)">
+              <input class="ui-input" id="pv2-me-out" type="number" min="1" inputmode="numeric"
+                placeholder="e.g. 8192" value=${f.maxOutputTokens}
+                onInput=${(e) => set('maxOutputTokens', e.currentTarget.value)} /><//>
+            ${triField('pv2-me-vision', 'Vision — understands images', 'vision')}
+            ${triField('pv2-me-pdf', 'PDF — understands documents', 'pdf')}
+            ${triField('pv2-me-reasoning', 'Thinking / reasoning', 'reasoning')}
+            <${Field} id="pv2-me-efforts" label="Thinking effort levels"
+              help="Comma separated, e.g. low, medium, high. Blank = unknown.">
+              <input class="ui-input" id="pv2-me-efforts" spellcheck="false"
+                placeholder="low, medium, high" value=${f.efforts}
+                onInput=${(e) => set('efforts', e.currentTarget.value)} /><//>
+            <fieldset class="pv2-adv" style="margin:0">
+              <legend>Understands (input tags)</legend>
+              <div class="pv2-bulk">
+                ${['text','image','pdf','audio','video'].map((m) => html`
+                  <label class="pv2-check" key=${m}><input type="checkbox"
+                    checked=${f.input.includes(m)} onChange=${() => toggleInput(m)} />${m}</label>`)}
+              </div>
+              <span class="ui-small ui-muted">These drive the directional tags:
+                image-in is vision, audio-in is transcription. What the model creates
+                (image-out, voice) comes from its kind in the catalogue.</span>
+            </fieldset>
+          </div>
         <//>`;
       }
 

@@ -89,7 +89,6 @@
     totals: { total: 0, critical: 0, warning: 0, healthy: 0 },
     q: '',
     severity: '',
-    tier: '',
     detail: null,
     detailError: null,
     detailBusy: '',
@@ -99,13 +98,14 @@
     acctShown: 25,
     listShown: 50,
     openGroups: {},
+    groupShown: {},
     selection: null,
     learned: null,
     pools: null,
   };
 
   const SEVERITIES = [['', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['healthy', 'Healthy'], ['unknown', 'Unknown']];
-  const TIERS = [['', 'All tiers'], ['free', 'Free'], ['paid', 'Paid'], ['unknown', 'Unknown']];
+  const TIERS = [['free', 'Free'], ['paid', 'Paid'], ['unknown', 'Unknown']]; // edit-form only
   const SEV_CLS = { critical: 'err', warning: 'warn', healthy: 'ok', unknown: '' };
   const icon = (name) => `<span class="material-symbols-outlined">${name}</span>`;
 
@@ -131,9 +131,8 @@
     const q = state.q.trim().toLowerCase();
     return state.accounts.filter((a) => {
       if (state.severity && (a.severity || 'unknown') !== state.severity) return false;
-      if (state.tier && (a.tier || 'unknown') !== state.tier) return false;
       if (!q) return true;
-      return [a.provider, a.format, a.tier, a.authKind, a.note]
+      return [a.provider, a.format, a.authKind, a.note]
         .filter(Boolean).join(' ').toLowerCase().indexOf(q) >= 0;
     }).sort((a, b) =>
       (SEV_ORDER[a.severity] ?? 2) - (SEV_ORDER[b.severity] ?? 2) ||
@@ -161,7 +160,6 @@
       <td><span class="pq-name"${note}>${esc(a.provider)}</span>
         <div class="ui-small ui-muted">${esc(a.format || '—')}${a.hasKey ? '' : ' · no key'}</div></td>
       <td class="pq-hide-sm">${esc(a.authKind || 'apikey')}</td>
-      <td class="pq-hide-sm">${esc(a.tier || 'unknown')}</td>
       <td class="num pq-col-num">${usageCell(a)}</td>
       <td class="num pq-col-num pq-hide-sm">${Number(a.concurrent) || 0}</td>
       <td class="num pq-col-num pq-hide-sm">${Number(a.cooldownMs) > 0 ? Math.round(Number(a.cooldownMs) / 1000) + 's' : '—'}</td>
@@ -218,7 +216,6 @@
         <thead><tr>
           <th>Provider</th>
           <th class="pq-hide-sm">Auth</th>
-          <th class="pq-hide-sm">Tier</th>
           <th class="num pq-col-num">Window hits</th>
           <th class="num pq-col-num pq-hide-sm">In flight</th>
           <th class="num pq-col-num pq-hide-sm">Cooldown</th>
@@ -550,7 +547,6 @@
       const wb = Math.min(...b[1].map(worstOf).filter((v) => v != null), 101);
       return wa - wb || a[0].localeCompare(b[0]);
     });
-    let budget = state.acctShown;
     const acctRowHtml = (a) => {
       const wins = (a.windows || []).map((w) => `<div class="pq-win"><span style="min-width:64px">${esc(w.kind || '')}</span>
         <span class="pq-bar ${w.remainingPercent != null && w.remainingPercent <= 10 ? 'critical' : w.remainingPercent != null && w.remainingPercent <= 25 ? 'warning' : ''}"><span style="width:${Math.max(0, Math.min(100, Number(w.remainingPercent) || 0))}%"></span></span>
@@ -562,26 +558,44 @@
         <span class="ui-muted ui-small">${esc((a.providers || []).join(', '))}${a.source ? ' · ' + esc(a.source) : ''}${a.fetchedAtMs ? ' · read ' + esc(relTime(a.fetchedAtMs)) : ''}</span>${bal}${manual}</div>
         ${a.error ? `<div class="ui-error">${esc(a.error)}</div>` : wins || '<div class="ui-muted ui-small">No windows reported.</div>'}</div>`;
     };
-    const groupsHtml = groupList.map(([provider, rows]) => {
+    const groupsHtml = `<table class="ui-tbl"><thead><tr>
+        <th>Provider</th><th class="num">Accounts</th><th class="num">Critical</th>
+        <th class="num">Warning</th><th class="num">Healthy</th><th class="num">Lowest left</th>
+        <th>Combined per window</th><th><span class="sr-only">Expand</span></th></tr></thead><tbody>`
+      + groupList.map(([provider, rows]) => {
       const worst = Math.min(...rows.map(worstOf).filter((v) => v != null), 101);
       const crit = rows.filter((a) => { const w = worstOf(a); return w != null && w <= 10; }).length;
       const warn = rows.filter((a) => { const w = worstOf(a); return w != null && w > 10 && w <= 25; }).length;
-      const take = Math.max(0, Math.min(rows.length, budget));
-      budget -= take;
+      const healthy = rows.filter((a) => { const w = worstOf(a); return w != null && w > 25; }).length;
       const open = state.openGroups[provider] !== undefined ? state.openGroups[provider]
         : (crit > 0 || groupList.length <= 3);
-      return `<details class="pq-group" data-group="${esc(provider)}" ${open ? 'open' : ''}>
-        <summary><b>${esc(provider)}</b>
-          <span class="ui-chip">${rows.length} account${rows.length === 1 ? '' : 's'}</span>
-          ${crit ? `<span class="ui-chip err">${crit} critical</span>` : ''}
-          ${warn ? `<span class="ui-chip warn">${warn} warning</span>` : ''}
-          <span class="ui-muted ui-small">${worst <= 100 ? 'lowest ' + Math.round(worst) + '% left' : 'no window readings'}</span>
-        </summary>
-        <div class="pq-group-body">${rows.slice(0, take).map(acctRowHtml).join('')
-          || '<div class="ui-muted ui-small">Collapsed by pagination — use Show more below.</div>'}
-        ${rows.length > take ? `<div class="ui-muted ui-small">${rows.length - take} more in this provider — Show more below reveals them.</div>` : ''}
-        </div></details>`;
-    }).join('');
+      const shownN = state.groupShown[provider] || 25;
+      const byKind = new Map();
+      for (const a of rows) for (const w of (a.windows || [])) {
+        const k = (w.kind || 'window') + ' ' + (w.unit || '');
+        if (!byKind.has(k)) byKind.set(k, { used: 0, limit: 0, remaining: 0, counted: 0, pcts: [] });
+        const g = byKind.get(k);
+        if (w.limit != null) { g.used += Number(w.used || 0); g.limit += Number(w.limit || 0);
+          g.remaining += Number(w.remaining || 0); g.counted++; }
+        if (w.remainingPercent != null) g.pcts.push(Number(w.remainingPercent));
+      }
+      const combined = [...byKind.entries()].map(([k, g]) => g.counted
+        ? `${esc(k.trim())}: ${fmtInt(g.used)}/${fmtInt(g.limit)} used · ${fmtInt(g.remaining)} left`
+        : `${esc(k.trim())}: ${g.pcts.length ? Math.round(g.pcts.reduce((x, y) => x + y, 0) / g.pcts.length) + '% left avg (percent only)' : 'no readings'}`).join('<br>');
+      return `<tr data-group-row="${esc(provider)}">
+          <td><b>${esc(provider)}</b></td>
+          <td class="num">${rows.length}</td>
+          <td class="num">${crit ? `<span class="ui-chip err">${crit}</span>` : '0'}</td>
+          <td class="num">${warn ? `<span class="ui-chip warn">${warn}</span>` : '0'}</td>
+          <td class="num">${healthy}</td>
+          <td class="num">${worst <= 100 ? Math.round(worst) + '%' : '—'}</td>
+          <td class="ui-small">${combined || '—'}</td>
+          <td><button class="ui-btn ghost sm" data-act="group-toggle" data-group="${esc(provider)}"
+            aria-expanded="${open}">${open ? 'Hide accounts' : 'Show accounts'}</button></td></tr>`
+        + (open ? `<tr><td colspan="8"><div class="pq-group-body">${rows.slice(0, shownN).map(acctRowHtml).join('')}</div>
+          ${rows.length > shownN ? `<button class="ui-btn ghost" data-act="group-more" data-group="${esc(provider)}">Show ${Math.min(50, rows.length - shownN)} more of ${rows.length} accounts</button>` : ''}
+          </td></tr>` : '');
+    }).join('') + '</tbody></table>';
     const acct = acctRows.length ? `<div class="ui-card pq-density-${esc(state.density)}">
       <div class="ui-card-head"><h2>Account quotas</h2><span class="ui-muted ui-small">per credential, upstream-reported · grouped by provider, critical first</span><span class="ui-spacer"></span>
       <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button><button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
@@ -630,7 +644,6 @@
           <span class="ui-muted ui-small">${filtered.length} of ${acctRows.length} accounts · ${groupList.length} providers</span>
         </div>
         ${filtered.length ? groupsHtml : '<div class="ui-empty">No account matches this search.</div>'}
-        ${filtered.length > state.acctShown ? `<div><button class="ui-btn ghost" data-act="acct-more">Show ${Math.min(50, filtered.length - state.acctShown)} more accounts</button></div>` : ''}
       </div></div>`
       : `<div class="ui-card"><div class="ui-card-head"><h2>Account quotas</h2><span class="ui-spacer"></span>
         <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button><button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
@@ -695,7 +708,6 @@
     const tb = document.getElementById('pq-toolbar');
     if (tb) {
       tb.querySelectorAll('[data-sev]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.sev === state.severity ? 'true' : 'false'));
-      tb.querySelectorAll('[data-tier]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.tier === state.tier ? 'true' : 'false'));
     }
   }
 
@@ -837,17 +849,19 @@
     'clear-filters': () => {
       state.q = '';
       state.severity = '';
-      state.tier = '';
-      const q = document.getElementById('pq-q');
+            const q = document.getElementById('pq-q');
       if (q) q.value = '';
       paint();
     },
     sev: (el) => { state.severity = el.dataset.sev || ''; paint(); },
-    tier: (el) => { state.tier = el.dataset.tier || ''; paint(); },
     'refresh-usage': () => refreshDetail('usage'),
     'acct-sort': (el) => { state.acctSort = el.dataset.sort || 'critical'; state.acctShown = 25; paint(); },
     density: (el) => { state.density = el.dataset.density || 'comfortable'; paint(); },
-    'acct-more': () => { state.acctShown += 50; paint(); },
+    'group-toggle': (el) => { const g = el.dataset.group;
+      state.openGroups[g] = !(state.openGroups[g] !== undefined ? state.openGroups[g] : el.getAttribute('aria-expanded') === 'true');
+      paint(); },
+    'group-more': (el) => { const g = el.dataset.group;
+      state.groupShown[g] = (state.groupShown[g] || 25) + 50; paint(); },
     'list-more': () => { state.listShown += 50; paint(); },
     'refresh-free': () => refreshDetail('free'),
     'pool-toggle': async (el) => {
@@ -967,20 +981,15 @@
     overviewHtml() {
       const sevBtn = (id, label) =>
         `<button data-act="sev" data-sev="${esc(id)}" aria-pressed="${state.severity === id ? 'true' : 'false'}">${esc(label)}</button>`;
-      const tierBtn = (id, label) =>
-        `<button data-act="tier" data-tier="${esc(id)}" aria-pressed="${state.tier === id ? 'true' : 'false'}">${esc(label)}</button>`;
       return `
         <div class="ui-small ui-muted" id="pq-sub" role="status">${esc(subLine())}</div>
         <div class="ui-card ui-toolbar" id="pq-toolbar">
           <label class="ui-search pq-search" for="pq-q">
             <span class="material-symbols-outlined">search</span>
-            <input id="pq-q" type="search" placeholder="Search provider, tier, note" value="${esc(state.q)}" autocomplete="off" spellcheck="false">
+            <input id="pq-q" type="search" placeholder="Search provider or note" value="${esc(state.q)}" autocomplete="off" spellcheck="false">
           </label>
           <div class="ui-seg" role="group" aria-label="Severity">
             ${SEVERITIES.map(([id, label]) => sevBtn(id, label)).join('')}
-          </div>
-          <div class="ui-seg" role="group" aria-label="Tier">
-            ${TIERS.map(([id, label]) => tierBtn(id, label)).join('')}
           </div>
           <span class="ui-spacer"></span>
           <button class="ui-btn ghost" data-act="clear-filters">${icon('filter_alt_off')}Clear</button>
@@ -994,13 +1003,16 @@
       const root = document.getElementById('pq-page');
       const section = document.getElementById('pq-section');
       if (!root || !section) return;
-      const renderTab = async () => {
+      const renderTab = async (push = false) => {
         root.querySelectorAll('[data-qtab]').forEach((b) => {
           b.setAttribute('aria-selected', String(b.dataset.qtab === qtab));
         });
         section.setAttribute('aria-labelledby', 'pq-tab-' + qtab);
         window.__quotaTab = qtab;
-        history.replaceState(history.state, '', '/dashboard/quota' + (qtab === 'overview' ? '' : '?tab=' + qtab));
+        const want = '/dashboard/quota' + (qtab === 'overview' ? '' : '?tab=' + qtab);
+        if (location.pathname + location.search !== want) {
+          if (push) history.pushState(null, '', want); else history.replaceState(history.state, '', want);
+        }
         if (qtab === 'limits' && PAGES.limits) {
           section.innerHTML = PAGES.limits.body();
           await PAGES.limits.after();
@@ -1020,7 +1032,7 @@
         } else { loadDetail(); paint(); }
       };
       root.querySelectorAll('[data-qtab]').forEach((b) => {
-        b.addEventListener('click', () => { qtab = b.dataset.qtab; renderTab(); });
+        b.addEventListener('click', () => { qtab = b.dataset.qtab; renderTab(true); });
         b.addEventListener('keydown', (e) => {
           const ids = QTABS.map(([id]) => id);
           const i = ids.indexOf(qtab);
@@ -1029,7 +1041,7 @@
           if (e.key === 'ArrowLeft') next = ids[(i - 1 + ids.length) % ids.length];
           if (e.key === 'Home') next = ids[0];
           if (e.key === 'End') next = ids[ids.length - 1];
-          if (next) { e.preventDefault(); qtab = next; renderTab();
+          if (next) { e.preventDefault(); qtab = next; renderTab(true);
             const btn = document.getElementById('pq-tab-' + next); if (btn) btn.focus(); }
         });
       });

@@ -593,6 +593,10 @@
   }
 
   async function openEditor(existing) {
+    // The editor is a destination: push an entry so mouse/browser Back
+    // returns to the combos list instead of the previous page entirely.
+    try { history.pushState(null, '', location.pathname + '?edit='
+      + encodeURIComponent(existing && existing.name ? existing.name : 'new')); } catch (e) {}
     pageCss();
     const host = document.getElementById('cb-page') || document.getElementById('page');
     if (!host) return;

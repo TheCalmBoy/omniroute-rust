@@ -1605,7 +1605,7 @@
         actions=${html`<span class="lb3-actions">
           <${Button} variant="ghost" icon="dns" onClick=${() => { if (typeof setPage === 'function') setPage('providers'); }}>Manage connections<//>
           <${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//></span>`}>
-        <${Toolbar} label="Embedded service controls" standalone wrap>
+        ${load.data && !local.length && !execs.length ? null : html`<${Toolbar} label="Embedded service controls" standalone wrap>
           <div class="lb3-search"><${Search} id="lb3-es-q" label="Search embedded services"
             placeholder="Search providers or executors…" value=${q} onInput=${setQ} /></div>
           <${Segmented} label="Executor availability" value=${view} onChange=${setView}
@@ -1613,9 +1613,16 @@
               { value: 'unavailable', label: 'Unavailable' }]} />
           <${Spacer} />
           <span class="ui-small ui-muted" role="status">${shownLocal.length} local · ${shownExec.length} executors</span>
-        <//>
+        <//>`}
         ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
         : load.loading && !load.data ? html`<${Skeleton} rows=${6} label="Loading embedded services" />`
+        : !local.length && !execs.length ? html`
+          <${Empty} icon="memory" title="Nothing local yet"
+            text=${'This tab only matters if you run models on this machine (Ollama, LM Studio…) '
+              + 'or use bundled browser/CLI executors. None are registered, so there is nothing '
+              + 'to show — cloud providers live on the Providers tab and need nothing here. '
+              + 'To use a local model, add it as a provider connection (e.g. Ollama) and it will '
+              + 'appear here with live status.'} />`
         : html`
           <div class="lb3-kpis">
             <${Kpi} icon="memory" label="Local providers" value=${fmtExact(local.length)}

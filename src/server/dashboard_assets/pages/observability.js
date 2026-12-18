@@ -895,9 +895,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       const section = document.getElementById('lg-section');
       if (!section) return;
       let tab = window.__logsTab === 'export' ? 'export' : 'requests';
-      const renderTab = async () => {
+      const renderTab = async (push = false) => {
         window.__logsTab = tab;
-        history.replaceState(history.state, '', '/dashboard/logs' + (tab === 'requests' ? '' : '?tab=' + tab));
+        const want = '/dashboard/logs' + (tab === 'requests' ? '' : '?tab=' + tab);
+        if (location.pathname + location.search !== want) {
+          if (push) history.pushState(null, '', want); else history.replaceState(history.state, '', want);
+        }
         document.querySelectorAll('[data-lgtab]').forEach((b) =>
           b.setAttribute('aria-selected', String(b.dataset.lgtab === tab)));
         section.setAttribute('aria-labelledby', 'lg-tab-' + tab);
@@ -916,12 +919,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         }
       };
       document.querySelectorAll('[data-lgtab]').forEach((b) => {
-        b.addEventListener('click', () => { tab = b.dataset.lgtab; renderTab(); });
+        b.addEventListener('click', () => { tab = b.dataset.lgtab; renderTab(true); });
         b.addEventListener('keydown', (e) => {
           if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
           e.preventDefault();
           tab = tab === 'requests' ? 'export' : 'requests';
-          renderTab();
+          renderTab(true);
           const btn = document.getElementById('lg-tab-' + tab);
           if (btn) btn.focus();
         });
@@ -1816,7 +1819,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     if (section) section.hidden = tab === 'overview';
     if (actions) actions.hidden = tab !== 'overview';
     if (pushUrl && UA_SECTION_PATH[tab] && location.pathname !== UA_SECTION_PATH[tab]) {
-      history.replaceState(history.state, '', UA_SECTION_PATH[tab]);
+      history.pushState(null, '', UA_SECTION_PATH[tab]);
     }
     if (window.uiPrimitives) {
       const label = (UA_TABS.find(([id]) => id === tab) || [])[1] || tab;
@@ -1860,7 +1863,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       U.error = null;
       wireUsage();
       paintUsage();
-      activateTab(U.tab);
+      activateTab(U.tab, { pushUrl: false });
       await loadUsage(!U.data);
     },
   };
