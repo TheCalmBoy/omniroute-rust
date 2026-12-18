@@ -119,6 +119,13 @@
       const idx = new Map(data.catalog.map((p) => [p.id, p]));
       const meta = (id) => idx.get(id) || data.compat.find((n) => n.id === id)
         || { id, name:id, icon:'dns', serviceKinds:[], models:[] };
+      // Shared by List tiles and the Detail header — must live at App scope,
+      // not inside List, or Detail throws ReferenceError and renders blank.
+      const BAD_ICONS = new Set(['proxy','dahl','server','opencode','openference','vector_polygon','unorouter']);
+      const ProvIcon = ({ p }) => (p.iconText || BAD_ICONS.has(p.icon))
+        ? html`<span class="pv2-logo-text" aria-hidden="true">${p.iconText || (p.name || p.id || '?').slice(0, 2)}</span>`
+        : html`<${Icon} name=${p.icon || 'dns'} />`;
+
       async function load() {
         setData((d) => ({ ...d, loading:true, error:null }));
         try {
@@ -272,10 +279,6 @@
         const models = new Set(); gs.forEach((g) => arr(g.p.models).forEach((m) => models.add(g.id + '/' + m)));
         const keyed = gs.filter((g) => !arr(g.p.serviceKinds).some((k) => /oauth/i.test(k)));
         const oauth = gs.filter((g) => arr(g.p.serviceKinds).some((k) => /oauth/i.test(k)));
-        const BAD_ICONS = new Set(['proxy','dahl','server','opencode','openference','vector_polygon','unorouter']);
-        const ProvIcon = ({ p }) => (p.iconText || BAD_ICONS.has(p.icon))
-          ? html`<span class="pv2-logo-text" aria-hidden="true">${p.iconText || (p.name || p.id || '?').slice(0, 2)}</span>`
-          : html`<${Icon} name=${p.icon || 'dns'} />`;
         const tile = (g) => { const p = g.p, cd = num(p.cooldownMs);
           const synced = g.conns.map(cSynced).filter(Boolean);
           const quota = data.quotas[g.id] || {};
