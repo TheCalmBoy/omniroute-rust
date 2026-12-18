@@ -1041,10 +1041,9 @@ fn partial_label_suffix(text: &str, outcome: &MaskOutcome) -> usize {
     hold
 }
 
-/// Restore labels in reassembled delta text. Only JSON-safe secrets are
-/// restored here: the text is re-embedded into a JSON string by
-/// `set_delta_text` via serde, which escapes correctly, so in fact any
-/// secret is safe — the escaping is the serializer's job.
+/// Restore labels in reassembled delta text. The text is re-embedded
+/// into a JSON string by `set_delta_text` via serde, so escaping a
+/// secret containing quotes or newlines is the serializer's job.
 fn restore_sse_text(text: &str, outcome: &MaskOutcome) -> String {
     outcome.vault.restore_text(text)
 }
