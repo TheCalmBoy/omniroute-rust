@@ -674,6 +674,85 @@ pub(crate) fn scope_target(state: &AppState, model_str: &str) -> (String, bool) 
     (target, is_combo)
 }
 
+/// Inject the gateway-wide custom system prompt (Endpoints page) in
+/// the inbound format's own shape, only when the caller supplied no
+/// system/developer instruction of its own. Every inbound shape has a
+/// channel: OpenAI/Completions a system message, Claude `system`,
+/// Gemini `systemInstruction`, Responses `instructions`. Responses
+/// and Completions used to fall through the OpenAI-messages branch —
+/// a Responses body has no `messages`, and the Completions projection
+/// overwrote them — so the prompt silently vanished on those lanes.
+fn apply_custom_system_prompt(body: &mut Value, format: Format, prompt: &str) {
+    fn text_present(v: Option<&Value>) -> bool {
+        match v {
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(Value::Array(blocks)) => blocks.iter().any(|b| {
+                b.get("text")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| !t.trim().is_empty())
+                    || b.as_str().is_some_and(|t| !t.trim().is_empty())
+            }),
+            _ => false,
+        }
+    }
+    match format {
+        Format::Claude => {
+            if !text_present(body.get("system")) {
+                body["system"] = json!(prompt);
+            }
+        }
+        Format::Gemini => {
+            let existing = body
+                .get("systemInstruction")
+                .or_else(|| body.get("system_instruction"));
+            let has = existing.is_some_and(|v| {
+                text_present(v.get("parts")) || text_present(Some(v))
+            });
+            if !has {
+                body["systemInstruction"] = json!({"parts": [{"text": prompt}]});
+            }
+        }
+        Format::OpenAIResponses => {
+            let has_instructions = text_present(body.get("instructions"));
+            let has_system_item = body
+                .get("input")
+                .and_then(|i| i.as_array())
+                .is_some_and(|items| {
+                    items.iter().any(|m| {
+                        matches!(
+                            m.get("role").and_then(|r| r.as_str()),
+                            Some("system" | "developer")
+                        )
+                    })
+                });
+            if !has_instructions && !has_system_item {
+                body["instructions"] = json!(prompt);
+            }
+        }
+        Format::OpenAI | Format::Completions => {
+            let has_system = body
+                .get("messages")
+                .and_then(|m| m.as_array())
+                .is_some_and(|messages| {
+                    messages.iter().any(|m| {
+                        matches!(
+                            m.get("role").and_then(|r| r.as_str()),
+                            Some("system" | "developer")
+                        )
+                    })
+                });
+            if !has_system {
+                if body.get("messages").and_then(|m| m.as_array()).is_none() {
+                    body["messages"] = json!([]);
+                }
+                if let Some(arr) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                    arr.insert(0, json!({"role": "system", "content": prompt}));
+                }
+            }
+        }
+    }
+}
+
 /// Handle a chat-family request end-to-end and produce the downstream reply.
 pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::response::Response {
     req.reasoning_effort = req
@@ -723,51 +802,8 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 .into_response_for(req.inbound_format);
         }
     }
-    // gateway-wide custom system prompt (Endpoints page toggle): injected only
-    // when the caller did not supply a system message of its own, in the
-    // inbound format's own shape (OpenAI message, Claude `system`, Gemini
-    // `systemInstruction`).
     if let Some(prompt) = state.custom_system_prompt() {
-        match req.inbound_format {
-            Format::Claude => {
-                let has_system = match req.body.get("system") {
-                    Some(Value::String(s)) => !s.trim().is_empty(),
-                    Some(Value::Array(blocks)) => !blocks.is_empty(),
-                    _ => false,
-                };
-                if !has_system {
-                    req.body["system"] = json!(prompt);
-                }
-            }
-            Format::Gemini => {
-                if req.body.get("systemInstruction").is_none()
-                    && req.body.get("system_instruction").is_none()
-                {
-                    req.body["systemInstruction"] =
-                        json!({"parts": [{"text": prompt}]});
-                }
-            }
-            _ => {}
-        }
-        if matches!(
-            req.inbound_format,
-            Format::OpenAI | Format::OpenAIResponses | Format::Completions
-        ) {
-            let empty = Vec::new();
-            let messages = req
-                .body
-                .get("messages")
-                .and_then(|m| m.as_array())
-                .unwrap_or(&empty);
-            let has_system = messages
-                .iter()
-                .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"));
-            if !has_system {
-                if let Some(arr) = req.body.get_mut("messages").and_then(|m| m.as_array_mut()) {
-                    arr.insert(0, json!({"role": "system", "content": prompt}));
-                }
-            }
-        }
+        apply_custom_system_prompt(&mut req.body, req.inbound_format, &prompt);
     }
     apply_thinking_policy(
         &mut req.body,
@@ -5819,8 +5855,29 @@ pub fn completions_request_to_chat(body: &Value) -> Value {
         ),
         other => json!([{"role": "user", "content": other.clone()}]),
     };
+    // System/developer messages riding alongside `prompt` (the
+    // gateway custom system prompt lands there) survive the
+    // projection; overwriting `messages` wholesale dropped them.
+    let mut projected: Vec<Value> = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|m| {
+                    matches!(
+                        m.get("role").and_then(|r| r.as_str()),
+                        Some("system" | "developer")
+                    )
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Value::Array(user) = messages {
+        projected.extend(user);
+    }
     let mut out = body.clone();
-    out["messages"] = messages;
+    out["messages"] = Value::Array(projected);
     if let Some(o) = out.as_object_mut() {
         o.remove("prompt");
     }
@@ -6099,6 +6156,32 @@ fn upstream_stream_error(ev: &SseEvent) -> Option<String> {
     Some(message.chars().take(512).collect())
 }
 
+/// Remaining first-output budget. `STREAM_READINESS_TIMEOUT_MS` is the
+/// silence window before the first usable output; bytes that carry no
+/// output (role/usage/ping frames) restart that window, but never past
+/// `STREAM_READINESS_MAX_TIMEOUT_MS` from stream start — the ceiling
+/// used to be parsed and displayed without ever bounding anything, so
+/// a chatty-but-empty upstream fell through to the far larger idle
+/// timeout. A max of zero means "no separate ceiling" (the readiness
+/// window itself), and a max below the window caps it.
+fn readiness_remaining(
+    started: std::time::Instant,
+    last_progress: std::time::Instant,
+    readiness: Duration,
+    readiness_max: Duration,
+) -> Duration {
+    let ceiling = if readiness_max.is_zero() {
+        readiness
+    } else {
+        readiness_max
+    };
+    let window_end = last_progress + readiness;
+    let ceiling_end = started + ceiling;
+    window_end
+        .min(ceiling_end)
+        .saturating_duration_since(std::time::Instant::now())
+}
+
 /// Send one frame downstream, bounded by the disconnect grace. A client
 /// that stopped reading without disconnecting fills the channel and then
 /// blocks this send forever: the pump never reads upstream again, the
@@ -6158,6 +6241,7 @@ fn stream_response_pump(
     let idle = Duration::from_millis(timeouts.stream_idle_ms);
     let heartbeat = Duration::from_millis(timeouts.heartbeat_ms);
     let readiness = Duration::from_millis(state.config.readiness_timeout_ms);
+    let readiness_max = Duration::from_millis(state.config.readiness_max_timeout_ms);
     let disconnect_grace = Duration::from_millis(state.config.disconnect_grace_ms);
 
     let state_for_log = state.clone();
@@ -6166,7 +6250,6 @@ fn stream_response_pump(
         let mut parser = SseParser::default();
         let mut up = UpstreamSource::new(upstream_format, model.clone());
         let mut down = InboundSink::new(inbound, &model);
-        let mut got_first = false;
         // Whether the upstream has produced anything a client can use. A
         // provider that opens a stream and then answers `{"choices":[]}` has
         // not answered, and forwarding those frames makes the turn look
@@ -6209,8 +6292,15 @@ fn stream_response_pump(
         // forever instead of failing with 504.
         // `Sleep` is `!Unpin`, so the handle lives in a pinned box that the
         // loop re-points at a fresh timer whenever progress is made.
-        let mut gap_deadline: std::pin::Pin<Box<tokio::time::Sleep>> =
-            Box::pin(tokio::time::sleep(readiness));
+        let stream_started = std::time::Instant::now();
+        let mut gap_deadline: std::pin::Pin<Box<tokio::time::Sleep>> = Box::pin(
+            tokio::time::sleep(readiness_remaining(
+                stream_started,
+                stream_started,
+                readiness,
+                readiness_max,
+            )),
+        );
         // Labeled: a client disconnect is discovered deep inside nested
         // loops (parser → chunk → frame) and a bare `break` there would only
         // leave the innermost one, letting the pump keep hammering a dead
@@ -6351,10 +6441,21 @@ fn stream_response_pump(
                             break 'pump;
                         }
                     }
-                    got_first = true;
-                    // Progress restarts the idle window, and the first byte
-                    // retires the readiness budget.
-                    gap_deadline = Box::pin(tokio::time::sleep(idle));
+                    // Real output retires the readiness budget into the
+                    // idle window. Bytes without output only restart the
+                    // readiness window, capped by the readiness ceiling
+                    // from stream start.
+                    let budget = if saw_output {
+                        idle
+                    } else {
+                        readiness_remaining(
+                            stream_started,
+                            std::time::Instant::now(),
+                            readiness,
+                            readiness_max,
+                        )
+                    };
+                    gap_deadline = Box::pin(tokio::time::sleep(budget));
                 }
                 Some(Err(e)) => {
                     if disconnect_grace.is_zero() {
@@ -6426,7 +6527,7 @@ fn stream_response_pump(
         // clean tail here is what turned a hung upstream into a successful
         // truncated turn.
         if timed_out {
-            let (code, message) = if got_first {
+            let (code, message) = if saw_output {
                 ("stream_idle_timeout", "upstream stream idle timeout")
             } else {
                 ("stream_readiness_timeout", "upstream stream readiness timeout")
@@ -6647,11 +6748,15 @@ async fn accumulate_stream_json(
     let mut acc = CompletionAccumulator::default();
     let idle = Duration::from_millis(state.effective_timeouts().stream_idle_ms);
     let readiness = Duration::from_millis(state.config.readiness_timeout_ms);
-    let mut got_first = false;
+    let readiness_max = Duration::from_millis(state.config.readiness_max_timeout_ms);
+    let stream_started = std::time::Instant::now();
+    let mut last_progress = stream_started;
+    let mut saw_output = false;
     let mut eof_flushed = false;
 
     // Nothing is downstream yet on this path, so expiry is a plain 504 the
-    // combo can fall back from — first byte on the readiness budget, later
+    // combo can fall back from — first output on the readiness budget
+    // (empty frames restart it only up to the readiness ceiling), later
     // gaps on the idle budget, exactly like the streaming pump. `[DONE]`
     // ends the fold at once; waiting for EOF after it only adds a full
     // idle timeout (then a spurious 504) to a completed reply.
@@ -6659,12 +6764,16 @@ async fn accumulate_stream_json(
         if eof_flushed {
             break;
         }
-        let budget = if got_first { idle } else { readiness };
+        let budget = if saw_output {
+            idle
+        } else {
+            readiness_remaining(stream_started, last_progress, readiness, readiness_max)
+        };
         let buf = match tokio::time::timeout(budget, byte_stream.next()).await {
             Err(_) => {
                 return Err(ApiError::new(
                     504,
-                    if got_first {
+                    if saw_output {
                         "stream idle timeout"
                     } else {
                         "stream readiness timeout"
@@ -6681,7 +6790,7 @@ async fn accumulate_stream_json(
             Ok(Some(Err(e))) => return Err(ApiError::upstream_read_error(&e)),
             Ok(Some(Ok(buf))) => buf,
         };
-        got_first = true;
+        last_progress = std::time::Instant::now();
         let events = parser
             .feed(&buf)
             .map_err(|e| ApiError::new(502, e.to_string()))?;
@@ -6700,6 +6809,9 @@ async fn accumulate_stream_json(
                         502,
                         "upstream stream exceeded the translator retention limit",
                     ));
+                }
+                if value_has_output(&chunk) {
+                    saw_output = true;
                 }
                 acc.fold(&chunk);
                 if acc.overflowed {
@@ -9618,6 +9730,25 @@ mod quota_dispatch_tests {
         }))
     }
 
+    /// A role-only frame, then silence: bytes without output must not
+    /// retire the readiness budget into the idle window.
+    async fn lane_empty_then_hang() -> axum::response::Response {
+        sse_response(stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((
+                    Ok::<_, io::Error>(Bytes::from(
+                        "data: {\"id\":\"chatcmpl-q\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+                    )),
+                    1,
+                )),
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    None
+                }
+            }
+        }))
+    }
+
     /// Content, `[DONE]`, then silence: completion must not wait for EOF.
     async fn lane_done_then_hang() -> axum::response::Response {
         sse_response(stream::unfold(0u8, |step| async move {
@@ -9710,6 +9841,7 @@ mod quota_dispatch_tests {
             .route("/stream/v1/chat/completions", axum::routing::post(lane_stream))
             .route("/hang-after/v1/chat/completions", axum::routing::post(lane_hang_after_output))
             .route("/hang-none/v1/chat/completions", axum::routing::post(lane_hang_no_output))
+            .route("/empty-hang/v1/chat/completions", axum::routing::post(lane_empty_then_hang))
             .route("/done-hang/v1/chat/completions", axum::routing::post(lane_done_then_hang))
             .route("/no-trailing-blank/v1/chat/completions", axum::routing::post(lane_no_trailing_blank))
             .route("/mid-error/v1/chat/completions", axum::routing::post(lane_mid_stream_error))
@@ -10669,6 +10801,85 @@ mod quota_dispatch_tests {
             .insert(ALPHA.into(), vec![account("conn-a", base, lane)]);
         park_free_lane_mirrors(&state);
         state
+    }
+
+    #[test]
+    fn custom_system_prompt_reaches_every_inbound_shape() {
+        // Anthropic: `system`, not a messages entry.
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        apply_custom_system_prompt(&mut body, Format::Claude, "be terse");
+        assert_eq!(body["system"], "be terse");
+        // A caller system prompt wins.
+        let mut body = json!({"system": "mine", "messages": []});
+        apply_custom_system_prompt(&mut body, Format::Claude, "be terse");
+        assert_eq!(body["system"], "mine");
+        // Responses: `instructions` (there is no `messages` to insert into).
+        let mut body = json!({"input": "hi"});
+        apply_custom_system_prompt(&mut body, Format::OpenAIResponses, "be terse");
+        assert_eq!(body["instructions"], "be terse");
+        let mut body = json!({"input": [{"role": "developer", "content": "mine"}]});
+        apply_custom_system_prompt(&mut body, Format::OpenAIResponses, "be terse");
+        assert!(body.get("instructions").is_none(), "developer item wins");
+        // Completions: system message survives the prompt projection.
+        let mut body = json!({"prompt": "hi"});
+        apply_custom_system_prompt(&mut body, Format::Completions, "be terse");
+        let projected = completions_request_to_chat(&body);
+        assert_eq!(projected["messages"][0]["role"], "system");
+        assert_eq!(projected["messages"][0]["content"], "be terse");
+        assert_eq!(projected["messages"][1]["content"], "hi");
+        // OpenAI: inserted once, developer counts as already-system.
+        let mut body = json!({"messages": [{"role": "developer", "content": "mine"}]});
+        apply_custom_system_prompt(&mut body, Format::OpenAI, "be terse");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        // Gemini: systemInstruction.
+        let mut body = json!({"contents": []});
+        apply_custom_system_prompt(&mut body, Format::Gemini, "be terse");
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "be terse");
+    }
+
+    #[test]
+    fn readiness_ceiling_caps_empty_frame_extensions() {
+        let started = std::time::Instant::now();
+        let readiness = Duration::from_millis(80);
+        // No progress yet: the window itself.
+        let left = readiness_remaining(started, started, readiness, Duration::from_millis(180));
+        assert!(left <= readiness && left > Duration::from_millis(70), "{left:?}");
+        // A ceiling below the window caps it.
+        let left = readiness_remaining(started, started, readiness, Duration::from_millis(30));
+        assert!(left <= Duration::from_millis(30), "{left:?}");
+        // Zero max = no separate ceiling.
+        let left = readiness_remaining(started, started, readiness, Duration::ZERO);
+        assert!(left <= readiness && left > Duration::from_millis(70), "{left:?}");
+    }
+
+    /// Empty frames restart the readiness window only up to the
+    /// `STREAM_READINESS_MAX_TIMEOUT_MS` ceiling: with idle parked far
+    /// away, the turn still fails as a readiness timeout promptly.
+    #[tokio::test]
+    async fn empty_frames_do_not_escape_the_readiness_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _lanes) = spawn_lanes().await;
+        let mut cfg = quota_cfg(dir.path(), &base, vec![], false);
+        cfg.stream_idle_timeout_ms = 30_000;
+        cfg.readiness_timeout_ms = 100;
+        cfg.readiness_max_timeout_ms = 250;
+        cfg.heartbeat_ms = 60_000;
+        let state = state_for(cfg).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "empty-hang")]);
+        park_free_lane_mirrors(&state);
+        let mut request = req(&format!("{ALPHA}/m1"));
+        request.stream = true;
+        let resp = handle_chat(state, request).await;
+        let body = body_within(resp).await;
+        assert!(
+            body.contains("stream_readiness_timeout"),
+            "empty-frame hang fails on readiness, not idle: {body}"
+        );
+        assert!(!body.contains("[DONE]"), "no clean close on timeout: {body}");
     }
 
     async fn body_within(resp: axum::response::Response) -> String {
