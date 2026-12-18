@@ -1014,7 +1014,8 @@ pub async fn compression_config(State(state): State<Arc<AppState>>, headers: Hea
         "lrc_text_min_tokens": c.lrc_text_min_tokens,
         "lrc_head_lines": c.lrc_head_lines,
         "lrc_tail_lines": c.lrc_tail_lines,
-        "modes": ["off", "lite", "standard", "aggressive", "ultra", "rtk", "lrc"],
+        "modes": ["off", "standard", "rtk", "lrc"],
+        "legacy_modes": {"lite": "rtk", "aggressive": "lrc:aggressive", "ultra": "lrc:extreme"},
         "lrc_profiles": ["conservative", "balanced", "aggressive", "extreme"],
         "persisted_path": state.config.data_dir.join("omniroute.toml").display().to_string(),
         "per_request_header": "x-omniroute-compression",
@@ -1140,8 +1141,11 @@ pub async fn compression_config_update(
             c.enabled = v;
         }
         if let Some(m) = &b.default_mode {
-            if let Some(m) = crate::compression::CompressionMode::parse(m) {
-                c.default_mode = m;
+            if let Some(parsed) = crate::compression::CompressionMode::parse(m) {
+                c.default_mode = parsed;
+                if let Some(profile) = crate::compression::CompressionMode::legacy_profile(m) {
+                    c.lrc_profile = profile.to_string();
+                }
             }
         }
         if let Some(v) = b.auto_trigger_tokens {
@@ -1156,7 +1160,7 @@ pub async fn compression_config_update(
             c.preserve_system_prompt = v;
         }
         if let Some(i) = &b.caveman_intensity {
-            c.caveman_intensity = i.clone();
+            c.caveman_intensity = "lite".to_string(); let _ = i;
         }
         if let Some(v) = b.min_message_length {
             c.min_message_length = v;

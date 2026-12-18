@@ -1600,7 +1600,18 @@ PAGES.compression = {
              <span class="muted small">Sets the starting point for every setting below. Balanced suits most people; extreme saves the most but removes the most detail.</span></div>
            <div class="metric-grid cp-grid" id="c-lrc-values"></div>`],
       ];
+      // Unsaved LRC field edits, kept across engine re-renders: renderEngines
+      // recreates the (empty) #c-lrc-values host, so snapshot before it does
+      // and refill from here in renderLrcFields.
+      let lrcKeep = {};
+      const snapshotLrc = () => {
+        const host = $('c-lrc-values'); if (!host) return;
+        host.querySelectorAll('[data-lrc],[data-lrc-bool]').forEach((el) => {
+          lrcKeep[el.dataset.lrc || el.dataset.lrcBool] = el.type === 'checkbox' ? el.checked : el.value;
+        });
+      };
       const renderEngines = () => {
+        snapshotLrc();
         const keep = {};
         ['cp-caveman','cp-rtk-lines','cp-ultra-rate','cp-ultra-score','cp-lrc-profile'].forEach((id) => {
           const el = $(id); if (el && el.value !== '') keep[id] = el.value;
@@ -1655,6 +1666,9 @@ PAGES.compression = {
         }));
         const lrcEngineSel = $('cp-lrc-profile');
         if (lrcEngineSel) lrcEngineSel.addEventListener('change', () => { renderLrcFields(); });
+        // Refill the recreated LRC host on every engine render (toggle,
+        // Make-main, preset click) so the fields never vanish.
+        renderLrcFields();
       };
       renderEngines(); renderLrcFields();
       // Advanced fields (all backend-honoured)
@@ -1753,11 +1767,9 @@ PAGES.compression = {
           light: 'Light — trim only the longest tool output',
           full: 'Full — trim tool output to the useful lines',
         };
+        snapshotLrc();
         const host = $('c-lrc-values'); if (!host) return;
-        const keep = {};
-        host.querySelectorAll('[data-lrc],[data-lrc-bool]').forEach((el) => {
-          keep[el.dataset.lrc || el.dataset.lrcBool] = el.type === 'checkbox' ? el.checked : el.value;
-        });
+        const keep = { ...lrcKeep };
         const profile = ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced';
         const val = (k, fb) => keep[k] !== undefined ? keep[k] : (c[k] ?? fb);
         const sel = (k, label, opts, brief) => {

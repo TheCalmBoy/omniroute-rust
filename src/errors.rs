@@ -50,6 +50,10 @@ pub struct ApiError {
     pub message: String,
     pub etype: String,
     pub code: String,
+    /// Authoritative rate-limit signal parsed from the upstream response
+    /// (Retry-After / x-ratelimit-* / Gemini body), when present. Carried
+    /// for cooldown/estimation; never rendered to clients.
+    pub rate_limit: Option<crate::router::ratelimit::RateLimitSignal>,
 }
 
 impl ApiError {
@@ -60,6 +64,7 @@ impl ApiError {
             message: message.into(),
             etype: etype.to_string(),
             code: code.to_string(),
+            rate_limit: None,
         }
     }
 
@@ -77,6 +82,7 @@ impl ApiError {
             ),
             etype: "permission_error".into(),
             code: "model_not_allowed".into(),
+            rate_limit: None,
         }
     }
 
@@ -99,6 +105,7 @@ impl ApiError {
             ),
             etype: "invalid_request_error".into(),
             code: "context_length_exceeded".into(),
+            rate_limit: None,
         }
     }
 
@@ -117,6 +124,7 @@ impl ApiError {
             ),
             etype: "invalid_request_error".into(),
             code: "context_length_exceeded".into(),
+            rate_limit: None,
         }
     }
 
@@ -146,6 +154,7 @@ impl ApiError {
             ),
             etype: "service_unavailable".into(),
             code: "free_lane_unavailable".into(),
+            rate_limit: None,
         }
     }
 
@@ -155,6 +164,7 @@ impl ApiError {
             message: format!("Unknown route: {path}"),
             etype: "not_found".into(),
             code: "unknown_route".into(),
+            rate_limit: None,
         }
     }
 

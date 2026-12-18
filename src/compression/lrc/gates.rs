@@ -85,6 +85,14 @@ pub fn is_marked(text: &str) -> bool {
             || t.starts_with("[… omni-elided ")
             || t.starts_with("[reasoning elided ")
             || t.starts_with("[args elided ")
+            || t.starts_with("[omni-tabular ")
+            || t.starts_with("[omni-csv ")
+            || t.starts_with("[omni-drain ")
+            || t.starts_with("[omni-diff-context ")
+            || t.starts_with("[omni-duplicate ")
+            || t.starts_with("[omni-dedup ")
+            || t.starts_with("[identical to an earlier result")
+            || t.starts_with("\"[omni-elided-json ")
     });
     bracket_marker
         // The retired-argument marker is a JSON field, not a bracket note.
