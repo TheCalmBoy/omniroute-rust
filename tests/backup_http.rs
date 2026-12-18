@@ -55,6 +55,7 @@ fn test_config(dir: &std::path::Path) -> Config {
             strategy: Some("priority".into()),
             providers: vec![],
             models: vec![],
+            ..Default::default()
         }],
         log_level: "info".into(),
         ..Default::default()

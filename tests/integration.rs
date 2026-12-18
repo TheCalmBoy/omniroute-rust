@@ -3531,6 +3531,7 @@ async fn nonstandard_400_rate_limit_text_cools_only_managed_connection() {
         strategy: Some("priority".into()),
         providers: vec![format!("{provider}/{model}")],
         models: vec![],
+        ..Default::default()
     };
     let mut state = AppState::new(test_config(&mock_base, vec![combo]));
     state.refresh_account_pool(

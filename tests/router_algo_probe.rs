@@ -22,6 +22,7 @@ fn cand(provider: &str, weight: f64) -> Candidate {
         quota_only: false,
         decision_reason: None,
         pinned_connection_id: None,
+        allowed_connection_ids: Vec::new(),
     }
 }
 
@@ -131,6 +132,7 @@ fn d1_weighted_never_panics_on_three_candidates() {
                 quota_only: false,
                 decision_reason: None,
                 pinned_connection_id: None,
+                allowed_connection_ids: Vec::new(),
             })
             .collect();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
