@@ -1506,7 +1506,25 @@ mod tests {
             Vec::new(),
             Some(dir.path().to_path_buf()),
         ));
-        let headers = HeaderMap::new();
+        // Unauthenticated is refused before anything else.
+        let (status, _) = body_json(
+            provider_selection_get(
+                State(state.clone()),
+                HeaderMap::new(),
+                axum::extract::Path("anthropic".to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Management gate: dashboard session (fresh data dir = the
+        // documented default password, same as the HTTP suites).
+        let token = state.auth.login("CHANGEME").expect("default login");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
 
         // Inherit by default: mode null, effective = global (smart).
         let (status, body) = body_json(
