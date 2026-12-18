@@ -176,7 +176,7 @@ export const Kpi = ({ icon, label, value, sub, delta, deltaTone, tone, title, sp
     </div>
     ${sub ? html`<div class="ui-kpi-sub">${sub}</div>` : null}
     ${delta ? html`<div class=${cls('ui-kpi-delta', ['up', 'down'].includes(deltaTone) ? deltaTone : 'flat')}>${delta}</div>` : null}
-    ${spark ? html`<div class="ui-kpi-spark" aria-hidden="true">${spark}</div>` : null}
+    ${spark ? html`<div class="ui-kpi-spark">${Array.isArray(spark) ? html`<${Sparkline} values=${spark} label=${label + ' trend'} />` : spark}</div>` : null}
   </div>`;
 
 export const CompactStat = ({ icon, label, value, title }) => html`

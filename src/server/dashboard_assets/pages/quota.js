@@ -40,6 +40,9 @@
 .pq-empty-actions { display: flex; gap: var(--sp-2); justify-content: center; margin-top: var(--sp-1); }
 .pq-check { display: flex; align-items: center; gap: 6px; font-size: var(--fs-3); color: var(--color-text-main); }
 .pq-check input[type="checkbox"] { accent-color: var(--color-primary); }
+.pq-detail { display: grid; gap: var(--sp-3); margin-top: var(--sp-3); }
+.pq-win { display: flex; align-items: center; gap: 8px; font-size: var(--fs-2); }
+.pq-win .pq-bar { margin-left: 0; flex: 1 1 80px; }
 
 @media (max-width: 860px) {
   #pq-toolbar { flex-wrap: wrap; }
@@ -68,6 +71,9 @@
     q: '',
     severity: '',
     tier: '',
+    detail: null,
+    detailError: null,
+    detailBusy: '',
   };
 
   const SEVERITIES = [['', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['healthy', 'Healthy'], ['unknown', 'Unknown']];
@@ -202,6 +208,122 @@
     return parts.join(' · ');
   }
 
+  function resetText(ms) {
+    const n = Number(ms) || 0;
+    if (!n) return '';
+    const d = n - Date.now();
+    if (d <= 0) return 'reset due';
+    const h = Math.floor(d / 3600e3), m = Math.floor((d % 3600e3) / 60e3);
+    return 'resets in ' + (h ? h + 'h ' : '') + m + 'm';
+  }
+
+  function detailHtml() {
+    if (state.detailError) return `<div class="ui-card"><div class="ui-card-body"><div class="ui-error" role="alert">${esc(state.detailError)}</div></div></div>`;
+    const d = state.detail;
+    if (!d) return '<div class="ui-card"><div class="ui-card-body ui-muted">Reading account quotas…</div></div>';
+    const groups = (d.accountQuotas && d.accountQuotas.groups) || [];
+    const acctRows = [];
+    groups.forEach((g) => ((g && g.accounts) || []).forEach((a) => acctRows.push(a)));
+    const acct = acctRows.length ? `<div class="ui-card">
+      <div class="ui-card-head"><h2>Account quotas</h2><span class="ui-muted ui-small">per credential, upstream-reported</span><span class="ui-spacer"></span>
+      <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button></div>
+      <div class="ui-card-body" style="display:grid;gap:var(--sp-3)">${acctRows.map((a) => {
+        const label = ((a.accounts || []).map((x) => x.account).filter(Boolean).join(', ')) || (a.providers || []).join(', ') || 'account';
+        const wins = (a.windows || []).map((w) => `<div class="pq-win"><span style="min-width:64px">${esc(w.kind || '')}</span>
+          <span class="pq-bar ${w.remainingPercent != null && w.remainingPercent <= 10 ? 'critical' : w.remainingPercent != null && w.remainingPercent <= 25 ? 'warning' : ''}"><span style="width:${Math.max(0, Math.min(100, Number(w.remainingPercent) || 0))}%"></span></span>
+          <span class="num">${w.remainingPercent == null ? '—' : Math.round(w.remainingPercent) + '% left'}</span>
+          <span class="ui-muted">${esc(resetText(w.resetsAtMs))}${w.status ? ' · ' + esc(w.status) : ''}</span></div>`).join('');
+        const bal = a.balance != null ? `<span class="ui-chip">balance ${esc(a.balance)}${a.currency ? ' ' + esc(a.currency) : ''}</span>` : '';
+        const manual = a.manualBalance != null ? `<span class="ui-chip">manual ${esc(a.manualBalance)}</span>` : '';
+        return `<div><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"><b>${esc(label)}</b>
+          <span class="ui-muted ui-small">${esc((a.providers || []).join(', '))}${a.source ? ' · ' + esc(a.source) : ''}${a.fetchedAtMs ? ' · read ' + esc(relTime(a.fetchedAtMs)) : ''}</span>${bal}${manual}</div>
+          ${a.error ? `<div class="ui-error">${esc(a.error)}</div>` : wins || '<div class="ui-muted ui-small">No windows reported.</div>'}</div>`;
+      }).join('')}</div></div>`
+      : `<div class="ui-card"><div class="ui-card-head"><h2>Account quotas</h2><span class="ui-spacer"></span>
+        <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button></div>
+        <div class="ui-card-body"><div class="ui-empty">${icon('account_balance_wallet')}<div>No per-account quota windows reported yet.</div></div></div></div>`;
+
+    const sub = (d.opencodeUsage && d.opencodeUsage.usage) || null;
+    const gated = Number(d.opencodeUsage && d.opencodeUsage.gatedForMs) || 0;
+    const subWins = sub ? ['rolling', 'weekly', 'monthly'].map((k) => {
+      const w = sub[k]; if (!w) return '';
+      const used = w.used_percent != null ? w.used_percent : w.usedPercent;
+      const rem = used == null ? null : 100 - Number(used);
+      return `<div class="pq-win"><span style="min-width:64px">${k}</span>
+        <span class="pq-bar ${rem != null && rem <= 10 ? 'critical' : rem != null && rem <= 25 ? 'warning' : ''}"><span style="width:${Math.max(0, Math.min(100, rem || 0))}%"></span></span>
+        <span class="num">${rem == null ? '—' : Math.round(rem) + '% left'}</span>
+        <span class="ui-muted">${esc(resetText(w.resets_at_ms || w.resetsAtMs))}${w.status ? ' · ' + esc(w.status) : ''}</span></div>`;
+    }).join('') : '';
+    const subCard = `<div class="ui-card">
+      <div class="ui-card-head"><h2>OpenCode subscription</h2><span class="ui-muted ui-small">${sub && sub.fetchedAt ? 'read ' + esc(relTime(sub.fetchedAt)) : ''}${d.opencodeUsage && d.opencodeUsage.autoUpdate ? ' · auto-update ' + esc(d.opencodeUsage.ttlHours || '') + 'h' : ''}</span></div>
+      <div class="ui-card-body" style="display:grid;gap:6px">
+        ${gated > 0 ? `<div class="ui-error" role="alert">Lane gated for ${Math.ceil(gated / 60000)} min</div>` : ''}
+        ${sub && sub.error ? `<div class="ui-error">${esc(sub.error)}</div>` : subWins || '<div class="ui-muted">No subscription usage reported.</div>'}
+      </div></div>`;
+
+    const free = d.opencodeFree || null;
+    let freeCard = '';
+    if (free) {
+      const creds = (free.budget && free.budget.credentials) || [];
+      const roster = free.roster || [];
+      const denied = roster.filter((r) => !r.allowed);
+      const exits = (free.egress && free.egress.exits) || [];
+      freeCard = `<div class="ui-card">
+        <div class="ui-card-head"><h2>OpenCode free lane</h2><span class="ui-muted ui-small">${esc(free.status || '')}${free.credentialMode ? ' · ' + esc(free.credentialMode) : ''}</span><span class="ui-spacer"></span>
+        <button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
+        <div class="ui-card-body" style="display:grid;gap:var(--sp-3)">
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <span class="ui-chip">${roster.filter((r) => r.allowed).length} allowed</span>
+            <span class="ui-chip ${denied.length ? 'warn' : ''}">${denied.length} denied</span>
+            <span class="ui-chip">${exits.length} egress exits</span>
+            ${free.totals ? `<span class="ui-chip">${Number(free.totals.successes) || 0} ok · ${Number(free.totals.failures) || 0} failed</span>` : ''}
+            ${free.directory ? `<span class="ui-chip">directory ${Number(free.directory.count) || 0} models${free.directory.error ? ' · error' : ''}</span>` : ''}
+          </div>
+          ${creds.map((c) => {
+            const limit = Number(c.effectiveLimit != null ? c.effectiveLimit : c.limit) || 0;
+            const used = Number(c.used) || 0;
+            const rem = limit ? Math.max(0, Math.round((1 - used / limit) * 100)) : null;
+            return `<div class="pq-win"><span style="min-width:120px" class="ui-mono ui-small">${esc(c.label || c.id || 'credential')}</span>
+              <span class="pq-bar ${c.exhausted ? 'critical' : rem != null && rem <= 25 ? 'warning' : ''}"><span style="width:${rem == null ? 0 : rem}%"></span></span>
+              <span class="num">${used}/${limit || '—'}</span>
+              <span class="ui-muted">${c.exhausted ? 'exhausted' : ''}${c.cooldownMs ? ' cooldown ' + Math.ceil(c.cooldownMs / 1000) + 's' : ''}${c.inFlight ? ' · ' + c.inFlight + ' in flight' : ''} ${esc(resetText(c.resetsAtMs || c.resetAtMs))}</span></div>`;
+          }).join('') || '<div class="ui-muted">No free-lane credentials.</div>'}
+          ${denied.length ? `<div><div class="ui-eyebrow">Denied models</div>${denied.slice(0, 12).map((r) => `<div class="ui-small"><span class="ui-mono">${esc(r.id || r.model || '')}</span> <span class="ui-muted">${esc(r.reason || r.scoreReason || '')}${r.deniedUntil ? ' · until ' + esc(new Date(Number(r.deniedUntil)).toLocaleString()) : ''}</span></div>`).join('')}</div>` : ''}
+        </div></div>`;
+    }
+    return `<div class="pq-detail">${acct}${subCard}${freeCard}</div>`;
+  }
+
+  async function loadDetail() {
+    try {
+      const [accountQuotas, opencodeUsage, opencodeFree] = await Promise.all([
+        api('/v1/account-quotas').catch(() => null),
+        api('/v1/opencode-usage').catch(() => null),
+        api('/v1/opencode-free').catch(() => null),
+      ]);
+      state.detail = { accountQuotas, opencodeUsage, opencodeFree };
+      state.detailError = null;
+    } catch (e) {
+      state.detailError = (e && e.message) || 'Could not read account quotas';
+    }
+    paint();
+  }
+
+  async function refreshDetail(kind) {
+    state.detailBusy = kind; paint();
+    try {
+      if (kind === 'usage') {
+        const r = await api('/v1/opencode-usage/refresh', { method: 'POST' });
+        say(r && r.ok === false ? (r.detail || 'Usage refresh failed') : 'Usage refreshed', !(r && r.ok === false));
+      } else {
+        const r = await api('/v1/opencode-free/refresh', { method: 'POST' });
+        say(r && r.ok === false ? (r.detail || 'Directory refresh failed') : 'Free-lane directory refreshed', !(r && r.ok === false));
+      }
+    } catch (e) { say((e && e.message) || 'Refresh failed', false); }
+    state.detailBusy = '';
+    await loadDetail();
+  }
+
   function say(msg, ok) {
     if (typeof window.toast === 'function') { window.toast(msg, ok !== false); return; }
     const el = document.getElementById('pq-sub');
@@ -215,6 +337,8 @@
     if (sub) sub.textContent = subLine();
     const kpis = document.getElementById('pq-kpis');
     if (kpis) kpis.innerHTML = state.loading || state.error ? '' : kpiHtml();
+    const det = document.getElementById('pq-detail');
+    if (det) { det.innerHTML = detailHtml(); bind(det); }
     const list = document.getElementById('pq-list');
     if (list) { list.innerHTML = listHtml(); bind(list); }
     const tb = document.getElementById('pq-toolbar');
@@ -369,6 +493,8 @@
     },
     sev: (el) => { state.severity = el.dataset.sev || ''; paint(); },
     tier: (el) => { state.tier = el.dataset.tier || ''; paint(); },
+    'refresh-usage': () => refreshDetail('usage'),
+    'refresh-free': () => refreshDetail('free'),
     edit: (el) => {
       const a = state.accounts.find((x) => x.provider === el.dataset.p);
       if (a) openQuotaDrawer(a);
@@ -431,6 +557,7 @@
         </div>
         <div id="pq-kpis">${state.loading || state.error ? '' : kpiHtml()}</div>
         <div id="pq-list">${listHtml()}</div>
+        <div id="pq-detail">${detailHtml()}</div>
       </div>`;
     },
     async after() {
@@ -440,8 +567,8 @@
       if (state.loading || state.error || !state.accounts.length) {
         state.loading = true;
         paint();
-        await load();
-      } else {
+        await load(); loadDetail();
+      } else { loadDetail();
         paint();
       }
     },
