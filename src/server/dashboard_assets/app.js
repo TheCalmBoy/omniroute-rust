@@ -580,14 +580,20 @@ function wrapHostTabs(id) {
   };
   page.body = () => {
     const tab = curTab();
-    const bar = '<div class="ui-tabs" role="tablist" aria-label="' + esc(page.title || id) + ' sections">' +
+    // Provider detail is a sub-route, not the Providers list: breadcrumb
+    // only, no Providers/Local tab header above it.
+    const provDetail = id === 'providers' && tab === 'main'
+      && (/^\/dashboard\/providers\/[^/]+\/?$/.test(location.pathname)
+        && !location.pathname.endsWith('/services') || window.__dashboardProviderDetail);
+    const bar = provDetail ? '' : '<div class="ui-tabs" id="ht-bar-' + id + '" role="tablist" aria-label="' + esc(page.title || id) + ' sections">' +
       tabs.map(([tid, label]) => '<button type="button" role="tab" id="ht-' + id + '-' + tid +
         '" aria-selected="' + (tab === tid) + '" aria-controls="ht-section" data-hosttab="' + tid + '">' +
         esc(label) + '</button>').join('') + '</div>';
     const sub = tabs.find(([tid]) => tid === tab);
     const inner = tab !== 'main' && sub[2] && PAGES[sub[2]] ? PAGES[sub[2]].body() : origBody();
-    return '<div class="ui-page">' + bar + '<div id="ht-section" role="tabpanel" aria-labelledby="ht-' +
-      id + '-' + tab + '">' + inner + '</div></div>';
+    return '<div class="ui-page">' + bar + '<div id="ht-section"' +
+      (provDetail ? '' : ' role="tabpanel" aria-labelledby="ht-' + id + '-' + tab + '"') +
+      '>' + inner + '</div></div>';
   };
   page.after = async () => {
     document.querySelectorAll('[data-hosttab]').forEach((b) => {
