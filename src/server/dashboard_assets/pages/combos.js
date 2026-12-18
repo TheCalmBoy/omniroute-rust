@@ -358,7 +358,7 @@
   // ════════════════════════════════════════════════════════════════════
   // Combos list
   // ════════════════════════════════════════════════════════════════════
-  const C = { status: 'loading', error: '', combos: [], presets: [], models: [], modelMeta: new Map(), lastUsed: new Map(), q: '', filter: 'all', sort: 'last', dir: -1 };
+  const C = { status: 'loading', error: '', combos: [], presets: [], models: [], modelMeta: new Map(), lastUsed: new Map(), q: '', filter: 'all', sort: 'last', dir: -1, page: 0 };
   let COMBO_HEALTH = new Map();
 
   function sortTh(key, text, cls) {
@@ -458,7 +458,9 @@
       </div>`;
       return;
     }
-    host.innerHTML = tableShell(rows.map(rowHtml).join(''));
+    const win = window.ui.window(rows, C.page, 50);
+    C.page = win.page;
+    host.innerHTML = tableShell(win.rows.map(rowHtml).join('')) + window.ui.pager(win, 'Combo pages');
   }
 
   function renderPresets() {
@@ -1407,11 +1409,17 @@
               renderCombosBody();
               return;
             }
+            const pagerBtn = e.target.closest('[data-pager]');
+            if (pagerBtn && !pagerBtn.disabled) {
+              C.page += pagerBtn.dataset.pager === 'next' ? 1 : -1;
+              renderCombosBody();
+              return;
+            }
             const sortBtn = e.target.closest('.cb-sort');
             if (sortBtn) {
               const key = sortBtn.dataset.sort;
               C.dir = C.sort === key ? -C.dir : (key === 'last' ? -1 : 1);
-              C.sort = key;
+              C.sort = key; C.page = 0;
               renderCombosBody();
               return;
             }
@@ -1453,14 +1461,14 @@
           seg.addEventListener('click', (e) => {
             const b = e.target.closest('button[data-f]');
             if (!b) return;
-            C.filter = b.dataset.f;
+            C.filter = b.dataset.f; C.page = 0;
             syncFilter();
             renderCombosBody();
           });
         }
 
         const q = $('cb-q');
-        if (q) q.addEventListener('input', () => { C.q = q.value; renderCombosBody(); });
+        if (q) q.addEventListener('input', () => { C.q = q.value; C.page = 0; renderCombosBody(); });
 
         const tplToggle = $('cb-tpl-toggle');
         const tplBody = $('cb-tpl-body');
