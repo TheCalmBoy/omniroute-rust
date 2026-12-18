@@ -75,7 +75,7 @@ Provider connection 可主动刷新上游 `/models`；同步到的非敏感能�
 ## 2. Provider 体系
 
 - 原版 `providerRegistry.ts` ≈ 240 个 provider（OAuth/网页逆向 executor：antigravity/grok-web/deepseek-web/cursor/bedrock/vertex…）。
-- Rust 版静态注册 **146 个 provider**：24 个手写高频条目（anthropic/openai/gemini/glm/zai/kimi/deepseek/openrouter/groq/xai/mistral/together/fireworks/perplexity/minimax/siliconflow/dashscope/doubao/ollama/ollama-cloud/lmstudio/opencode/opencode-zen/opencode-go）另加 122 个批量提取的纯 HTTP API-key 条目（openai/openai-responses/claude/gemini 四格式、默认 executor、可表示的 key 头、base URL 逐字取自原版，含别名、claude `anthropic-version` 头与 `chatPath` 覆盖），URL/认证头/URL 后缀（`?beta=true`）与原版 registry 一致：
+- Rust 版默认静态注册 **151 个 provider**：25 个手写高频条目另加 122 个批量提取的纯 HTTP API-key 条目、codex/antigravity 订阅 OAuth 与 tavily/exa/brave/serper 搜索 provider（ollama/lmstudio 默认关闭，OMNIROUTE_ENABLE_LOCAL_AI=1 时共 153 个）（openai/openai-responses/claude/gemini 四格式、默认 executor、可表示的 key 头、base URL 逐字取自原版，含别名、claude `anthropic-version` 头与 `chatPath` 覆盖），URL/认证头/URL 后缀（`?beta=true`）与原版 registry 一致：
   - anthropic：`https://api.anthropic.com/v1/messages?beta=true` + `x-api-key` + `anthropic-version: 2023-06-01`
   - gemini：`{base}/models/{m}:streamGenerateContent?alt=sse` + `x-goog-api-key`
   - kimi：`forceStream`（上游强制 SSE，网关折叠回 JSON）
@@ -130,7 +130,7 @@ Rust 版已实现核心同步压缩模式，并通过网关到 mock provider 的
 | `stacked` / `omniglyph` / codex-responses | 引擎管道 | ❌ 未实现 |
 
 当前选择优先级为：总开关关闭 → 已识别请求头
-`x-omniroute-compression`（`off|default|lite|standard|aggressive|ultra|rtk`；未知值穿透不报错）
+`x-omniroute-compression`（`off|default|standard|rtk|lrc`；旧名 lite/aggressive/ultra 映射到 rtk/lrc:aggressive/lrc:extreme，未知值穿透不报错）
 → auto-trigger（估算 token ≥ `auto_trigger_tokens`）→ 配置的 `default_mode`。
 原版的路由组合 override、active named profile、engine-map 派生 pipeline，以及
 `engine:<id>`/组合名称请求头计划层仍未实现。压缩为**可选特性**（默认关闭），经
@@ -146,7 +146,7 @@ token 估算按原版结构化 body 回退逻辑：紧凑 JSON 的 UTF-16 长度
 OpenAI 兼容字段。`OMNIROUTE_THINKING_MODE` 支持 `passthrough`（默认）、
 `auto`/`adaptive`（移除客户端推理字段和历史 thinking 块）以及配合
 `OMNIROUTE_THINKING_BUDGET` 的 `custom`。客户端上下文空间较小时可使用
-`OMNIROUTE_THINKING_MODE=auto OMNIROUTE_COMPRESSION=lite`；当前策略也会由
+`OMNIROUTE_THINKING_MODE=auto OMNIROUTE_COMPRESSION=rtk`；当前策略也会由
 `GET /v1/settings` 返回。模型目录同时提供 `supportsThinking`、
 `reasoningEfforts`、`thinkingLevels` 等推理元数据。
 如果客户端维护独立的模型 profile，需要在客户端本地映射这些等级；发现协议只
@@ -162,7 +162,7 @@ opencode-go 这类混合协议 provider 则按已知模型选择出站格式。
 - 端口默认 **20128**（`--port` > `PORT` env > toml > 20128）——与原版一致（8317 只是原版 mitm 子系统端口）。
 - 凭据文件沿用原版 `provider-credentials.json`（camelCase `apiKey`/`baseUrl` 兼容，扁平 schema 也接受）。
 - `.env` 三层 first-wins 加载一致。
-- CLI：原版 88 子命令（ Electron tray、MCP stdio、dashboard 管理、backup/update 等）；Rust 版实现核心 **7 个**：serve(默认)/status/stop/models/providers/combos/doctor，通用 `--output json|table/--api-key/--base-url/--port` 对应原版全局 flag。pidfile 停启逻辑同原版 `processSupervisor`。
+- CLI：原版 88 子命令（ Electron tray、MCP stdio、dashboard 管理、backup/update 等）；Rust 版实现核心 **9 个**：serve(默认)/status/stop/models/providers/combos/mcp/doctor/reset-password，通用 `--output json|table/--api-key/--base-url`（`--port` 为子命令级）。pidfile 停启逻辑同原版 `processSupervisor`。
 
 ## 9. Web 仪表盘 / PWA / Electron 桌面壳
 
@@ -184,7 +184,7 @@ opencode-go 这类混合协议 provider 则按已知模型选择出站格式。
 ## 10. 明确未重写（超出核心网关）
 
 - 网页级逆向 executor（`open-sse/executors/*.ts` 数百个：chatgpt-web、claude-web、gemini-web、cursor、antigravity、grok-web、kiro…）
-- MCP/A2A 协议服务、WebSocket 路由事件流
+- A2A 协议服务、WebSocket 路由事件流（只读 MCP 已实现：POST /mcp + omniroute mcp）
 - 语义缓存/幂等缓存、服务端 tool-loop、streamRecovery、吞吐 watchdog（token 压缩已实现 — 见 §6）
 - SQLite 存储 + STORAGE_ENCRYPTION_KEY 加密列（Rust 版配置来自文件+环境变量）
 
