@@ -429,20 +429,23 @@ fn assistant_calls(msg: &Value) -> Vec<(String, String)> {
     out
 }
 
-fn result_id(msg: &Value) -> Option<String> {
+fn result_ids(msg: &Value) -> Vec<String> {
     if let Some(id) = msg.get("tool_call_id").and_then(|v| v.as_str()) {
-        return Some(id.to_string());
+        return vec![id.to_string()];
     }
-    // Claude: user message containing tool_result blocks
-    let parts = msg.get("content").and_then(|c| c.as_array())?;
-    for p in parts {
-        if p.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
-            if let Some(id) = p.get("tool_use_id").and_then(|v| v.as_str()) {
-                return Some(id.to_string());
+    // Claude: user message containing tool_result blocks — ALL of them,
+    // not just the first, or pairing breakage in later blocks is invisible.
+    let mut out = Vec::new();
+    if let Some(parts) = msg.get("content").and_then(|c| c.as_array()) {
+        for p in parts {
+            if p.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
+                if let Some(id) = p.get("tool_use_id").and_then(|v| v.as_str()) {
+                    out.push(id.to_string());
+                }
             }
         }
     }
-    None
+    out
 }
 
 impl Invariants {
@@ -459,14 +462,13 @@ impl Invariants {
                 }
                 "user" => {
                     inv.last_user = Some(serde_json::to_string(m).unwrap_or_default());
+                    inv.result_ids.extend(result_ids(m));
                 }
                 "assistant" => {
                     inv.calls.extend(assistant_calls(m));
                 }
                 "tool" | "function" => {
-                    if let Some(id) = result_id(m) {
-                        inv.result_ids.push(id);
-                    }
+                    inv.result_ids.extend(result_ids(m));
                 }
                 _ => {}
             }
