@@ -213,6 +213,10 @@ const DASHBOARD_SECTIONS: &[&str] = &[
     "combos",
     "quota",
     "limits",
+    // ITEM_PATH targets: free-tiers and radar are sidebar entries, so their
+    // deep links must serve the shell instead of 404ing on refresh.
+    "free-tiers",
+    "radar",
     "costs",
     "context",
     "compression",
@@ -290,7 +294,10 @@ pub async fn asset(Path(path): Path<String>, headers: HeaderMap) -> axum::respon
         "icon.svg" => ("image/svg+xml", ICON_SVG),
         "languages.json" => ("application/json", LANGUAGES_JSON),
         "providers.json" => ("application/json", PROVIDER_CATALOG),
-        "locales/zh.json" => ("application/json", LOCALE_PACKS.iter().find(|(c, _)| *c == "en").map(|(_, p)| *p).unwrap_or("{}")),
+        // Bare `zh` (stored by older builds / hand-typed) is Simplified
+        // Chinese, same pack as zh-CN — it used to serve the English pack,
+        // so a zh preference silently rendered English.
+        "locales/zh.json" => ("application/json", LOCALE_PACKS.iter().find(|(c, _)| *c == "zh-CN").map(|(_, p)| *p).unwrap_or("{}")),
         _ if is_asset_path(&path) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -2649,5 +2656,34 @@ fn asset_response_gzips_and_revalidates() {
     headers.insert(header::ACCEPT_ENCODING, "gzip;q=0".parse().unwrap());
     let refused = asset_response(&headers, "application/javascript", body, "no-cache");
     assert!(refused.headers().get(header::CONTENT_ENCODING).is_none());
+}
+
+#[test]
+fn advertised_locales_are_exactly_the_served_packs() {
+    // languages.json drives the picker; advertising a locale the binary
+    // does not embed makes loadPack 404 and silently fall back to English
+    // while the UI claims that language. Locale files stay on disk for
+    // when a pack is actually wired into LOCALE_PACKS.
+    let langs: serde_json::Value = serde_json::from_str(LANGUAGES_JSON).unwrap();
+    let mut advertised: Vec<&str> = langs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l.get("code").and_then(|c| c.as_str()))
+        .collect();
+    advertised.sort_unstable();
+    let mut served: Vec<&str> = LOCALE_PACKS.iter().map(|(c, _)| *c).collect();
+    served.sort_unstable();
+    assert_eq!(advertised, served);
+}
+
+#[test]
+fn sidebar_item_path_sections_are_served_routes() {
+    // Every ITEM_PATH section in app.js must be in DASHBOARD_SECTIONS or a
+    // refresh/deep link on that sidebar entry 404s (free-tiers, radar).
+    for section in ["free-tiers", "radar", "endpoint", "providers", "quota", "backup"] {
+        assert!(is_dashboard_route(section), "{section} must serve the shell");
+    }
+    assert!(!is_dashboard_route("no-such-section"));
 }
 }
