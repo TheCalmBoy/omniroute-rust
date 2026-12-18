@@ -993,7 +993,9 @@ mod tests {
             oai["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
             "f"
         );
-        assert_eq!(oai["choices"][0]["finish_reason"], "stop");
+        // Gemini says STOP for tool-call turns; OpenAI clients dispatch on
+        // finish_reason "tool_calls".
+        assert_eq!(oai["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(oai["usage"]["prompt_tokens"], 4);
         assert_eq!(oai["usage"]["completion_tokens"], 9);
     }
