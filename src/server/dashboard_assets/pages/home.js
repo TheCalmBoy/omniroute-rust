@@ -360,9 +360,11 @@ function Overview() {
                     sub=${periodErrs == null ? 'error count not reported'
                       : summaryReqs ? fmtPct((periodErrs / summaryReqs) * 100) + ' of window requests'
                       : 'no requests in window'} />
-                  <${Kpi} icon="payments" label="Est. cost · window"
-                    value=${numOr(summary.totalCost, 0) > 0 ? '$' + numOr(summary.totalCost).toFixed(2) : '—'}
-                    sub=${numOr(summary.totalCost, 0) > 0 ? 'reported by gateway' : 'cost not tracked by gateway'} />
+                  <${Kpi} icon="check_circle" label="Success · window"
+                    value=${summary.successRatePct != null && summaryReqs ? fmtPct(summary.successRatePct) : '—'}
+                    sub=${summary.successfulRequests != null && summaryReqs
+                      ? `${fmtExact(summary.successfulRequests)} of ${fmtExact(summaryReqs)} requests`
+                      : 'success count not reported'} />
                 </div>
                 <${CompactStatSection} title="Highlights">
                   <div class="ui-stat-grid">
