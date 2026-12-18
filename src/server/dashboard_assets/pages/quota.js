@@ -24,7 +24,7 @@
 .pq-col-num { width: 92px; text-align: right; }
 .pq-col-sev { width: 118px; }
 .pq-col-acts { width: 96px; }
-.pq-acts { display: flex; justify-content: flex-end; gap: 2px; opacity: .5; }
+.pq-acts { display: flex; justify-content: flex-end; gap: 2px; }
 .ui-tbl tbody tr:hover .pq-acts, .ui-tbl tbody tr:focus-within .pq-acts { opacity: 1; }
 .pq-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-bottom: var(--sp-3); }
 .pq-kpi { border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-surface); padding: 10px 12px; }
@@ -40,7 +40,23 @@
 .pq-empty-actions { display: flex; gap: var(--sp-2); justify-content: center; margin-top: var(--sp-1); }
 .pq-check { display: flex; align-items: center; gap: 6px; font-size: var(--fs-3); color: var(--color-text-main); }
 .pq-check input[type="checkbox"] { accent-color: var(--color-primary); }
-.pq-detail { display: grid; gap: var(--sp-3); margin-top: var(--sp-3); }
+.pq-detail { display: grid; gap: var(--sp-4); margin-top: var(--sp-4); }
+.pq-section { display: grid; gap: var(--sp-3); }
+.pq-section-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-top: var(--sp-2); }
+.pq-section-head h2 { margin: 0; font-size: var(--fs-5); }
+.pq-section-head .ui-muted { font-size: var(--fs-2); }
+.pq-source { margin-left: auto; }
+.pq-provider { display: flex; gap: 10px; align-items: center; min-width: 0; }
+.pq-provider-mark { width: 34px; height: 34px; flex: none; display: grid; place-items: center; border-radius: 9px; background: var(--ci-color-accent-surface-subtle); color: var(--color-primary); font-weight: 750; text-transform: uppercase; }
+.pq-usage { display: grid; gap: 3px; justify-items: end; }
+.pq-usage b { font-size: var(--fs-5); font-variant-numeric: tabular-nums; }
+.pq-usage .pq-bar { width: 110px; height: 6px; }
+.pq-health { display: flex; gap: 4px; flex-wrap: wrap; }
+.pq-acct-windows { display: grid; grid-template-columns: repeat(auto-fill,minmax(110px,170px)); gap: 14px; }
+.pq-acct-window .pq-bar { width: 100%; margin: 3px 0; }
+.pq-acct-left { font-size: var(--fs-6); font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.15; }
+.pq-acct-left small { font-size: var(--fs-2); font-weight: 500; color: var(--color-text-muted); }
+.pq-acct-left.critical { color: var(--ui-err); } .pq-acct-left.warning { color: var(--ui-warn); }
 .pq-win { display: flex; align-items: center; gap: 8px; font-size: var(--fs-2); }
 .pq-win .pq-bar { margin-left: 0; flex: 1 1 80px; }
 .pq-group { border: 1px solid var(--color-border); border-radius: 6px; }
@@ -60,7 +76,9 @@
 .pq-density-compact .ui-tbl td { padding-top: 4px; padding-bottom: 4px; }
 
 .pq-pool { display: grid; gap: 6px; }
-.pq-pool .pq-bar { margin-left: 0; width: 100%; height: 8px; }
+.pq-pool .pq-bar { margin-left: 0; width: min(340px,100%); height: 8px; }
+.pq-pool-wins { display: grid; grid-template-columns: repeat(auto-fill,minmax(150px,220px)); gap: 14px; }
+.pq-pool-win .pq-bar { width: 100%; margin: 3px 0; }
 .pq-pool-models { display: grid; gap: 4px; font-size: var(--fs-2); }
 .pq-pool-model { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
 .pq-pool-model .num { margin-left: auto; font-variant-numeric: tabular-nums; }
@@ -188,12 +206,9 @@
   function acctSubRow(a, i) {
     return `<tr class="pq-subrow">
       <td><span class="pq-name">${esc(a.account || a.name || ('account ' + (i + 1)))}</span>
-        <div class="ui-small ui-muted">${esc(a.format || '—')}${a.hasKey === false ? ' · no key' : ''}</div></td>
-      <td class="pq-hide-sm">${esc(a.authKind || 'apikey')}</td>
-      <td class="num pq-col-num">${usageCell(a)}</td>
-      <td class="num pq-col-num pq-hide-sm">${Number(a.concurrent) || 0}</td>
-      <td class="num pq-col-num pq-hide-sm">${Number(a.cooldownMs) > 0 ? Math.round(Number(a.cooldownMs) / 1000) + 's' : '—'}</td>
-      <td class="pq-col-sev">${sevChip(a.severity)}</td>
+        <div class="ui-small ui-muted">${esc(a.format || '—')} · ${esc(a.authKind || 'apikey')}${a.hasKey === false ? ' · no key' : ''}</div></td>
+      <td class="num pq-col-num"><div class="pq-usage">${usageCell(a)}</div></td>
+      <td class="pq-hide-sm">${sevChip(a.severity)} <span class="ui-small ui-muted">${Number(a.concurrent) || 0} in flight${Number(a.cooldownMs) > 0 ? ' · cooling ' + Math.round(Number(a.cooldownMs) / 1000) + 's' : ''}</span></td>
       <td class="pq-col-acts"></td>
     </tr>`;
   }
@@ -201,26 +216,26 @@
   function groupRowHtml(g) {
     const open = !!state.topOpen[g.provider];
     const shownN = state.topShown[g.provider] || 25;
-    const counts = ['critical', 'warning', 'healthy', 'unknown']
-      .filter((k) => g.counts[k]).map((k) => g.counts[k] + ' ' + k).join(' · ');
+    const counts = ['critical', 'warning', 'healthy', 'unknown'].filter((k) => g.counts[k])
+      .map((k) => `<span class="ui-chip ${SEV_CLS[k] || ''}">${g.counts[k]} ${k}</span>`).join('');
     const bar = g.pct === null ? '' :
       `<span class="pq-bar ${SEV_CLS[g.sev] || ''}"><span style="width:${g.pct}%"></span></span>`;
     let html = `<tr data-p="${esc(g.provider)}">
-      <td><span class="pq-name"><b>${esc(g.provider)}</b></span>
-        <div class="ui-small ui-muted">${g.accts.length} account${g.accts.length === 1 ? '' : 's'}${g.formats.length ? ' · ' + esc(g.formats.join(', ')) : ''}</div></td>
-      <td class="pq-hide-sm">${esc(g.auths.join(', '))}</td>
-      <td class="num pq-col-num"><span class="num" title="${g.hits} of ${g.cutoff} across ${g.accts.length} accounts">${g.hits.toLocaleString()}</span>${bar}</td>
-      <td class="num pq-col-num pq-hide-sm">${g.flight}</td>
-      <td class="num pq-col-num pq-hide-sm">${g.cooling.length ? g.cooling.length + ' cooling · max ' + Math.round(g.maxCooldown / 1000) + 's' : '—'}</td>
-      <td class="pq-col-sev">${sevChip(g.sev)}<div class="ui-small ui-muted">${esc(counts)}</div></td>
+      <td><div class="pq-provider"><span class="pq-provider-mark" aria-hidden="true">${esc(g.provider.slice(0, 2))}</span>
+        <span style="min-width:0"><span class="pq-name"><b>${esc(g.provider)}</b></span>
+        <span class="ui-small ui-muted">${g.accts.length} account${g.accts.length === 1 ? '' : 's'} · ${esc(g.auths.join(', '))}${g.formats.length ? ' · ' + esc(g.formats.join(', ')) : ''}</span></span></div></td>
+      <td class="num pq-col-num"><div class="pq-usage"><b>${g.hits.toLocaleString()}</b>
+        <span class="ui-small ui-muted">of ${g.cutoff.toLocaleString()} local window hits${g.pct == null ? '' : ' · ' + g.pct + '%'}</span>${bar}</div></td>
+      <td class="pq-hide-sm"><div class="pq-health">${counts || sevChip(g.sev)}</div>
+        <div class="ui-small ui-muted">${g.flight} in flight${g.cooling.length ? ' · ' + g.cooling.length + ' cooling · max ' + Math.round(g.maxCooldown / 1000) + 's' : ''}</div></td>
       <td class="pq-col-acts"><div class="pq-acts">
         <button class="ui-btn ghost sm" data-act="top-toggle" data-group="${esc(g.provider)}" aria-expanded="${open}">${open ? 'Hide' : 'Accounts'}</button>
-        <button class="ui-iconbtn" data-act="edit" data-p="${esc(g.provider)}" title="Edit quota override">${icon('edit')}</button>
+        <button class="ui-iconbtn" data-act="edit" data-p="${esc(g.provider)}" title="Edit quota override" aria-label="Edit ${esc(g.provider)} quota override">${icon('edit')}</button>
       </div></td>
     </tr>`;
     if (open) {
       html += g.accts.slice(0, shownN).map(acctSubRow).join('');
-      if (g.accts.length > shownN) html += `<tr><td colspan="7">
+      if (g.accts.length > shownN) html += `<tr><td colspan="4">
         <button class="ui-btn ghost" data-act="top-more" data-group="${esc(g.provider)}">Show ${Math.min(50, g.accts.length - shownN)} more of ${g.accts.length} accounts</button></td></tr>`;
     }
     return html;
@@ -268,22 +283,23 @@
     if (!rows.length) return emptyState();
     const groups = providerGroups(rows);
     const shown = groups.slice(0, state.listShown);
-    return `<div class="ui-card">
+    return `<section class="pq-section" aria-labelledby="pq-local-title">
+      <div class="pq-section-head"><h2 id="pq-local-title">Local provider windows</h2>
+        <span class="ui-muted">counted by this gateway · hits against your cutoff, not upstream billing quota</span>
+        <span class="ui-chip pq-source">local</span></div>
+      <div class="ui-card">
       <table class="ui-tbl">
         <thead><tr>
           <th>Provider</th>
-          <th class="pq-hide-sm">Auth</th>
-          <th class="num pq-col-num">Window hits</th>
-          <th class="num pq-col-num pq-hide-sm">In flight</th>
-          <th class="num pq-col-num pq-hide-sm">Cooldown</th>
-          <th class="pq-col-sev">Severity</th>
+          <th class="num pq-col-num">Local window</th>
+          <th class="pq-hide-sm">Health</th>
           <th class="pq-col-acts"><span class="sr-only">Actions</span></th>
         </tr></thead>
         <tbody>${shown.map(groupRowHtml).join('')}</tbody>
       </table>
       <div class="ui-card-foot"><span class="ui-small ui-muted">${groups.length} provider${groups.length === 1 ? '' : 's'} · ${rows.length} matching accounts (${state.accounts.length} total) · totals summed across accounts, critical first · expand a provider for its accounts</span>
       ${groups.length > shown.length ? `<button class="ui-btn ghost" data-act="list-more">Show ${Math.min(50, groups.length - shown.length)} more providers</button>` : ''}</div>
-    </div>`;
+      </div></section>`;
   }
 
   function subLine() {
@@ -399,10 +415,11 @@
         const u = Number(used[k]) || 0;
         const pctLeft = lim ? Math.max(0, Math.round((1 - u / lim) * 100)) : null;
         const winUnit = k.startsWith('t') ? unit : 'requests';
-        return `<div class="pq-win"><span>${esc(label)}</span>
-          <span class="pq-bar ${pctLeft != null && pctLeft <= 10 ? 'critical' : pctLeft != null && pctLeft <= 25 ? 'warning' : ''}"><span style="width:${pctLeft == null ? 0 : pctLeft}%"></span></span>
-          <span class="num"><b>${fmt(Math.max(0, lim - u))} / ${fmt(lim)} ${esc(winUnit)} left${pctLeft == null ? '' : ' · ' + pctLeft + '%'}</b>
-          <span class="ui-muted">(${fmt(u)} used)</span></span></div>`;
+        const tone = pctLeft != null && pctLeft <= 10 ? 'critical' : pctLeft != null && pctLeft <= 25 ? 'warning' : '';
+        return `<div class="pq-pool-win"><div class="ui-small ui-muted">${esc(label)}</div>
+          <div class="pq-acct-left ${tone}">${pctLeft == null ? '—' : pctLeft + '%'}<small> left</small></div>
+          <span class="pq-bar ${tone}"><span style="width:${pctLeft == null ? 0 : pctLeft}%"></span></span>
+          <div class="ui-small ui-muted num">${fmt(Math.max(0, lim - u))} / ${fmt(lim)} ${esc(winUnit)} left · ${fmt(u)} used</div></div>`;
       }).join('');
       return `<div class="pq-agg-card pq-pool">
         <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
@@ -416,7 +433,7 @@
             <button class="ui-btn ghost sm" data-act="pool-delete" data-pool="${esc(pool.id)}">Delete</button>
           </span>
         </div>
-        ${wins || '<div class="ui-muted ui-small">No budgets set — this pool does not limit anything yet.</div>'}
+        ${wins ? `<div class="pq-pool-wins">${wins}</div>` : '<div class="ui-muted ui-small">No budgets set — this pool does not limit anything yet.</div>'}
         ${members.length ? `<div class="ui-muted ui-small">Members: ${members.slice(0, 12).map((m) => esc((m.provider ? m.provider + '/' : '') + (m.connection_id || m))).join(', ')}${members.length > 12 ? ' +' + (members.length - 12) + ' more' : ''}</div>` : ''}
       </div>`;
     }).join('');
@@ -605,10 +622,15 @@
       return wa - wb || a[0].localeCompare(b[0]);
     });
     const acctRowHtml = (a) => {
-      const wins = (a.windows || []).map((w) => `<div class="pq-win"><span style="min-width:64px">${esc(w.kind || '')}</span>
-        <span class="pq-bar ${w.remainingPercent != null && w.remainingPercent <= 10 ? 'critical' : w.remainingPercent != null && w.remainingPercent <= 25 ? 'warning' : ''}"><span style="width:${Math.max(0, Math.min(100, Number(w.remainingPercent) || 0))}%"></span></span>
-        <span class="num">${w.remainingPercent == null ? '—' : Math.round(w.remainingPercent) + '% left'}${w.limit != null ? ' · ' + esc(w.used) + '/' + esc(w.limit) + ' ' + esc(w.unit || 'units') + ' used · ' + esc(w.remaining) + ' left' : ' · percent only (upstream gives no counts or unit)'}</span>
-        <span class="ui-muted">${esc(resetText(w.resetsAtMs))}${w.status ? ' · ' + esc(w.status) : ''}</span></div>`).join('');
+      const wins = `<div class="pq-acct-windows">` + (a.windows || []).map((w) => {
+        const tone = w.remainingPercent != null && w.remainingPercent <= 10 ? 'critical'
+          : w.remainingPercent != null && w.remainingPercent <= 25 ? 'warning' : '';
+        return `<div class="pq-acct-window"><div class="ui-small ui-muted">${esc(w.kind || '')}</div>
+        <div class="pq-acct-left ${tone}">${w.remainingPercent == null ? '—' : Math.round(w.remainingPercent) + '%'}<small> left</small></div>
+        <span class="pq-bar ${tone}"><span style="width:${Math.max(0, Math.min(100, Number(w.remainingPercent) || 0))}%"></span></span>
+        <div class="ui-small ui-muted">${w.limit != null ? esc(w.used) + '/' + esc(w.limit) + ' ' + esc(w.unit || 'units') + ' used · ' + esc(w.remaining) + ' left' : 'percent only'}
+        ${resetText(w.resetsAtMs) ? '<br>' + esc(resetText(w.resetsAtMs)) : ''}${w.status ? ' · ' + esc(w.status) : ''}</div></div>`;
+      }).join('') + '</div>';
       const bal = a.balance != null ? `<span class="ui-chip">balance ${esc(a.balance)}${a.currency ? ' ' + esc(a.currency) : ''}</span>` : '';
       const manual = a.manualBalance != null ? `<span class="ui-chip">manual ${esc(a.manualBalance)}</span>` : '';
       return `<div class="pq-acct-card"><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"><b>${esc(labelOf(a))}</b>
@@ -654,7 +676,7 @@
           </td></tr>` : '');
     }).join('') + '</tbody></table>';
     const acct = acctRows.length ? `<div class="ui-card pq-density-${esc(state.density)}">
-      <div class="ui-card-head"><h2>Account quotas</h2><span class="ui-muted ui-small">per credential, upstream-reported · grouped by provider, critical first</span><span class="ui-spacer"></span>
+      <div class="ui-card-head"><h3>Accounts by provider</h3><span class="ui-muted ui-small">critical first · expand a provider for its accounts</span><span class="ui-spacer"></span>
       <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button><button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
       <div class="ui-card-body" style="display:grid;gap:var(--sp-3)">
         ${(() => {
@@ -675,7 +697,7 @@
             const sums = counted.length ? ' · ' + counted.reduce((x, v) => x + Number(v.used || 0), 0)
               + '/' + counted.reduce((x, v) => x + Number(v.limit || 0), 0) + ' used · '
               + counted.reduce((x, v) => x + Number(v.remaining || 0), 0) + ' ' + (counted[0].unit || 'units') + ' left'
-              : ' · percent only (upstream gives no counts or unit; no learned limit to estimate from)';
+              : ' · percent only';
             return `<div class="pq-agg-card">
               <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
                 <b>${esc(provider)} · ${esc(kind)}</b><span class="ui-muted ui-small">combined across ${vals.length} account${vals.length === 1 ? '' : 's'}</span>
@@ -702,11 +724,25 @@
         </div>
         ${filtered.length ? groupsHtml : '<div class="ui-empty">No account matches this search.</div>'}
       </div></div>`
-      : `<div class="ui-card"><div class="ui-card-head"><h2>Account quotas</h2><span class="ui-spacer"></span>
+      : `<div class="ui-card"><div class="ui-card-head"><h3>Accounts by provider</h3><span class="ui-spacer"></span>
         <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button><button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
         <div class="ui-card-body"><div class="ui-empty">${icon('account_balance_wallet')}<div>No per-account quota windows reported yet.</div></div></div></div>`;
 
-    return `<div class="pq-detail">${selectionHtml()}${learnedHtml()}${poolsHtml()}${poolCardsHtml(acctRows)}${acct}</div>`;
+    const pools = poolsHtml() + poolCardsHtml(acctRows);
+    return `<div class="pq-detail">
+      <section class="pq-section" aria-labelledby="pq-upstream-title">
+        <div class="pq-section-head"><h2 id="pq-upstream-title">Upstream account quotas</h2>
+          <span class="ui-muted">what providers report per account · percent left and reset time</span>
+          <span class="ui-chip pq-source">upstream</span></div>${acct}</section>
+      ${pools ? `<section class="pq-section" aria-labelledby="pq-pools-title">
+        <div class="pq-section-head"><h2 id="pq-pools-title">Shared pools</h2>
+          <span class="ui-muted">one budget drained by many accounts or models · tightest headroom wins</span>
+          <span class="ui-chip pq-source">pools</span></div>${pools}</section>` : ''}
+      <section class="pq-section" aria-labelledby="pq-routing-title">
+        <div class="pq-section-head"><h2 id="pq-routing-title">How routing uses quota</h2>
+          <span class="ui-muted">account selection and limits learned from rate-limit responses</span></div>
+        ${selectionHtml()}${learnedHtml()}</section>
+    </div>`;
   }
 
   async function loadDetail() {
@@ -1055,8 +1091,8 @@
           <button class="ui-btn primary" data-act="clear">${icon('refresh')}Refresh</button>
         </div>
         <div id="pq-kpis">${state.loading || state.error ? '' : kpiHtml()}</div>
-        <div id="pq-list">${listHtml()}</div>
-        <div id="pq-detail">${detailHtml()}</div>`;
+        <div id="pq-detail">${detailHtml()}</div>
+        <div id="pq-list">${listHtml()}</div>`;
     },
     async after() {
       const root = document.getElementById('pq-page');
