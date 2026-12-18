@@ -727,9 +727,7 @@ impl AppState {
             if !c.enabled {
                 continue;
             }
-            let usable = (crate::oauth::is_subscription_provider(&c.provider)
-                && (c.oauth.access_token.as_ref().is_some_and(|t| !t.is_empty())
-                    || c.oauth.refresh_token.as_ref().is_some_and(|t| !t.is_empty())))
+            let usable = crate::oauth::has_oauth_credential(&c)
                 || c.api_key.as_ref().is_some_and(|k| crate::config::is_usable_api_key(k))
                 || c.base_url.as_ref().is_some_and(|b| crate::config::is_usable_base_url(b))
                 || self.registry.get(&c.provider).is_some_and(|e| e.is_local);

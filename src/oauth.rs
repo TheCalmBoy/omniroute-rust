@@ -1,6 +1,18 @@
-//! Managed OAuth credentials and serialized refresh for subscription providers.
-//! Protocols ported from OmniRoute's tokenRefresh/providers/codex.ts and
-//! src/lib/oauth/providers/antigravity.ts. Never open the npm data directory.
+//! Managed OAuth credentials and serialized token refresh.
+//!
+//! Codex and Antigravity keep their built-in token endpoints (protocols
+//! ported from OmniRoute's tokenRefresh/providers/codex.ts and
+//! src/lib/oauth/providers/antigravity.ts; never open the npm data
+//! directory). Any other connection becomes refreshable by storing a
+//! refresh token plus `oauth.providerSpecificData` metadata:
+//! `tokenUrl` (required), `clientId`, `clientSecret`, `scope`,
+//! `audience`, `tokenAuthMethod` (`body` default, or `basic` for
+//! HTTP Basic client auth), `refreshSkewMs` (refresh this early before
+//! expiry, default 60s) and `refreshParams` (extra form fields).
+//! Refresh is single-flight per account, happens before expiry and
+//! once after a 401 rejection, persists rotated tokens through
+//! `update_oauth`, and surfaces failures instead of retry-looping or
+//! silently locking the account out. Secrets are never logged.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,7 +58,45 @@ impl OAuthCredentials {
     pub fn metadata_str(&self, key: &str) -> Option<&str> {
         self.provider_specific_data.as_ref()?.get(key)?.as_str().filter(|s| !s.trim().is_empty())
     }
+
+    /// First present metadata string among `keys` (camelCase and
+    /// snake_case spellings both occur in stored connection files).
+    pub fn metadata_str_any(&self, keys: &[&str]) -> Option<&str> {
+        keys.iter().find_map(|key| self.metadata_str(key))
+    }
+
+    /// Configured token endpoint, if any.
+    pub fn token_url(&self) -> Option<&str> {
+        self.metadata_str_any(&["tokenUrl", "token_url", "tokenEndpoint"])
+    }
 }
+
+/// Whether this connection authenticates with OAuth at all: a stored
+/// token plus either a built-in subscription provider or an explicit
+/// token endpoint in its metadata.
+pub fn has_oauth_credential(
+    conn: &crate::server::providers_admin::ProviderConnection,
+) -> bool {
+    let has_token = conn
+        .oauth
+        .access_token
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty())
+        || conn
+            .oauth
+            .refresh_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+    has_token
+        && (is_subscription_provider(&conn.provider)
+            || conn.oauth.token_url().is_some())
+}
+
+/// Error code carried by every credential/refresh failure, so routing
+/// can tell "the token endpoint said no" (surface, fail over, do not
+/// cool the account — fixing the refresh token must work immediately)
+/// apart from an upstream auth verdict on the account itself.
+pub const REFRESH_ERROR_CODE: &str = "oauth_refresh_failed";
 
 pub fn is_subscription_provider(provider: &str) -> bool {
     matches!(provider, "codex" | "antigravity")
@@ -96,6 +146,28 @@ impl OAuthClientConfig {
             missing.join(", ")
         )))
     }
+
+    /// Like [`Self::validate_provider`], but per-connection metadata
+    /// (`clientId`/`clientSecret`) also satisfies the requirement.
+    #[allow(clippy::result_large_err)]
+    pub fn validate_connection(
+        &self,
+        conn: &crate::server::providers_admin::ProviderConnection,
+    ) -> Result<(), ApiError> {
+        let has_id = conn
+            .oauth
+            .metadata_str_any(&["clientId", "client_id"])
+            .is_some();
+        let has_secret = conn
+            .oauth
+            .metadata_str_any(&["clientSecret", "client_secret"])
+            .is_some();
+        match conn.provider.as_str() {
+            "codex" if has_id => Ok(()),
+            "antigravity" if has_id && has_secret => Ok(()),
+            _ => self.validate_provider(&conn.provider),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -117,50 +189,161 @@ impl OAuthRuntime {
     pub async fn credentials(
         &self, state: &Arc<AppState>, id: &str, rejected_token: Option<&str>,
     ) -> Result<OAuthCredentials, ApiError> {
+        self.credentials_inner(state, id, rejected_token)
+            .await
+            .map_err(|mut e| {
+                e.code = REFRESH_ERROR_CODE.to_string();
+                e
+            })
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn credentials_inner(
+        &self, state: &Arc<AppState>, id: &str, rejected_token: Option<&str>,
+    ) -> Result<OAuthCredentials, ApiError> {
         let lock = self.locks.entry(id.to_string()).or_default().clone();
         let _guard = lock.lock().await;
         let conn = state.provider_connections.get(id)
             .ok_or_else(|| ApiError::new(401, "OAuth connection no longer exists"))?;
-        self.validate_provider(&conn.provider)?;
         let mut oauth = conn.oauth.clone();
         let token = oauth.access_token.as_deref().filter(|s| !s.is_empty());
         let rejected = rejected_token.is_some() && rejected_token == token;
-        let expired = oauth.expires_at.is_some_and(|expiry| expiry <= now_ms().saturating_add(60_000));
+        // Refresh ahead of expiry by the configured skew (default
+        // 60s, clamped so a stored value cannot make every request
+        // refresh or none ever do).
+        let skew_ms = oauth
+            .provider_specific_data
+            .as_ref()
+            .and_then(|data| {
+                data.get("refreshSkewMs")
+                    .or_else(|| data.get("refresh_skew_ms"))
+            })
+            .and_then(Value::as_u64)
+            .unwrap_or(60_000)
+            .min(600_000);
+        let expired = oauth.expires_at.is_some_and(|expiry| expiry <= now_ms().saturating_add(skew_ms));
         if token.is_some() && !expired && !rejected { return Ok(oauth); }
+        // Client configuration is only demanded when a refresh is
+        // actually needed (checked after resolution below): a
+        // still-valid access token must keep working on a host where
+        // the client env vars are absent.
         let refresh = oauth.refresh_token.as_deref().filter(|s| !s.is_empty())
             .ok_or_else(|| ApiError::new(401, "OAuth token expired; reconnect this account"))?;
         let mut form = vec![
             ("grant_type", "refresh_token".to_string()),
             ("refresh_token", refresh.to_string()),
         ];
-        let endpoint = match conn.provider.as_str() {
-            "codex" => {
-                form.push(("client_id", self.clients.codex_client_id.clone().unwrap_or_default()));
-                "https://auth.openai.com/oauth/token"
-            }
-            "antigravity" => {
-                let client_id = self.clients.antigravity_client_id.clone().unwrap_or_default();
-                let client_secret = self.clients.antigravity_client_secret.clone().unwrap_or_default();
-                form.push(("client_id", client_id));
-                form.push(("client_secret", client_secret));
-                "https://oauth2.googleapis.com/token"
-            }
-            _ => return Err(ApiError::new(400, "Provider does not support OAuth refresh")),
-        };
-        // Only explicitly configured account metadata can replace a token URL;
+        // Built-in endpoints for the subscription providers; any other
+        // provider refreshes against its configured `tokenUrl`. Only
+        // explicitly configured account metadata can name a token URL;
         // request bodies cannot redirect refresh credentials.
-        let endpoint = oauth.metadata_str("tokenUrl").unwrap_or(endpoint);
+        let default_endpoint = match conn.provider.as_str() {
+            "codex" => Some("https://auth.openai.com/oauth/token"),
+            "antigravity" => Some("https://oauth2.googleapis.com/token"),
+            _ => None,
+        };
+        let endpoint = match oauth.token_url().or(default_endpoint) {
+            Some(endpoint) => endpoint.to_string(),
+            None => {
+                return Err(ApiError::new(400, format!(
+                    "provider '{}' does not support OAuth refresh: set oauth.providerSpecificData.tokenUrl on the connection",
+                    conn.provider
+                )))
+            }
+        };
+        let client_id = oauth
+            .metadata_str_any(&["clientId", "client_id"])
+            .map(str::to_string)
+            .or_else(|| match conn.provider.as_str() {
+                "codex" => self.clients.codex_client_id.clone(),
+                "antigravity" => self.clients.antigravity_client_id.clone(),
+                _ => None,
+            })
+            .filter(|v| !v.trim().is_empty());
+        let client_secret = oauth
+            .metadata_str_any(&["clientSecret", "client_secret"])
+            .map(str::to_string)
+            .or_else(|| match conn.provider.as_str() {
+                "antigravity" => self.clients.antigravity_client_secret.clone(),
+                _ => None,
+            })
+            .filter(|v| !v.trim().is_empty());
+        // Subscription providers cannot refresh without a client id
+        // (Antigravity also needs the secret); metadata or env both
+        // count. Generic providers may legitimately have neither.
+        match conn.provider.as_str() {
+            "codex" if client_id.is_none() => {
+                return Err(ApiError::new(422,
+                    "Missing OAuth client for codex: set CODEX_OAUTH_CLIENT_ID or oauth.providerSpecificData.clientId"));
+            }
+            "antigravity" if client_id.is_none() || client_secret.is_none() => {
+                return Err(ApiError::new(422,
+                    "Missing OAuth client for antigravity: set ANTIGRAVITY_OAUTH_CLIENT_ID/ANTIGRAVITY_OAUTH_CLIENT_SECRET or oauth.providerSpecificData.clientId/clientSecret"));
+            }
+            _ => {}
+        }
+        let basic_auth = matches!(
+            oauth
+                .metadata_str_any(&["tokenAuthMethod", "token_auth_method"])
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("basic") | Some("client_secret_basic")
+        );
+        let mut headers = vec![
+            ("accept".into(), "application/json".into()),
+            ("content-type".into(), "application/x-www-form-urlencoded".into()),
+        ];
+        if basic_auth {
+            let (Some(id), Some(secret)) = (&client_id, &client_secret) else {
+                return Err(ApiError::new(422,
+                    "OAuth tokenAuthMethod=basic requires clientId and clientSecret in oauth.providerSpecificData"));
+            };
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(format!("{id}:{secret}"));
+            headers.push(("authorization".into(), format!("Basic {encoded}")));
+        } else {
+            if let Some(id) = &client_id {
+                form.push(("client_id", id.clone()));
+            }
+            if let Some(secret) = &client_secret {
+                form.push(("client_secret", secret.clone()));
+            }
+        }
+        if let Some(scope) = oauth.metadata_str("scope") {
+            form.push(("scope", scope.to_string()));
+        }
+        if let Some(audience) = oauth.metadata_str("audience") {
+            form.push(("audience", audience.to_string()));
+        }
+        // Operator-configured extra form fields (some providers demand
+        // e.g. a resource or device id). Core grant fields win.
+        if let Some(extra) = oauth
+            .provider_specific_data
+            .as_ref()
+            .and_then(|data| data.get("refreshParams"))
+            .and_then(Value::as_object)
+        {
+            for (key, value) in extra {
+                if matches!(
+                    key.as_str(),
+                    "grant_type" | "refresh_token" | "client_id" | "client_secret"
+                ) {
+                    continue;
+                }
+                if let Some(value) = value.as_str() {
+                    form.push((key.as_str(), value.to_string()));
+                }
+            }
+        }
         // Refresh is subscription traffic: it leaves through the same
         // egress dispatch (pin/assignment/chain/relay, fail-closed,
         // per-egress throttle, cached clients) as the chat request it
         // unblocks, never around it.
         let response = crate::upstream::subscription::dispatch(
-            state, &conn.provider, id, conn.proxy_url.as_deref(), endpoint,
+            state, &conn.provider, id, conn.proxy_url.as_deref(), &endpoint,
             reqwest::Method::POST,
-            vec![
-                ("accept".into(), "application/json".into()),
-                ("content-type".into(), "application/x-www-form-urlencoded".into()),
-            ],
+            headers,
             Some(bytes::Bytes::from(form_body(&form))),
             state.config.request_timeout_ms,
             "OAuth token endpoint unavailable",
@@ -175,15 +358,15 @@ impl OAuthRuntime {
             .text_capped(crate::upstream::executor::MAX_CONTROL_BODY_BYTES)
             .await
             .map_err(|_| ApiError::new(502, "Invalid OAuth token response"))?;
-        let tokens: Value = serde_json::from_str(&text)
-            .map_err(|_| ApiError::new(502, "Invalid OAuth token response"))?;
+        let tokens: Value = parse_token_response(&text)
+            .ok_or_else(|| ApiError::new(502, "Invalid OAuth token response"))?;
         oauth.access_token = Some(tokens.get("access_token").and_then(Value::as_str)
             .filter(|s| !s.is_empty()).ok_or_else(|| ApiError::new(502, "OAuth response missing access token"))?.to_string());
         if let Some(refresh) = tokens.get("refresh_token").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             oauth.refresh_token = Some(refresh.to_string());
         }
         if let Some(id_token) = tokens.get("id_token").and_then(Value::as_str) { oauth.id_token = Some(id_token.to_string()); }
-        oauth.expires_at = Some(now_ms().saturating_add(tokens.get("expires_in").and_then(Value::as_u64).unwrap_or(3600).saturating_mul(1000)));
+        oauth.expires_at = Some(token_expiry_ms(&tokens, now_ms()));
         match state.provider_connections.update_oauth(id, oauth.clone()) {
             Ok(true) => {}
             Ok(false) => {
@@ -198,6 +381,78 @@ impl OAuthRuntime {
         }
         Ok(oauth)
     }
+}
+
+/// Token endpoints answer JSON, except the long tail that still
+/// answers form-encoded. Accept both; anything else is invalid.
+fn parse_token_response(text: &str) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        if value.is_object() {
+            return Some(value);
+        }
+    }
+    let mut object = serde_json::Map::new();
+    for pair in text.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        object.insert(
+            percent_decode(key),
+            Value::String(percent_decode(value)),
+        );
+    }
+    (!object.is_empty()).then(|| Value::Object(object))
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                match u8::from_str_radix(&value[i + 1..i + 3], 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 2;
+                    }
+                    Err(_) => out.push(bytes[i]),
+                }
+            }
+            byte => out.push(byte),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Absolute expiry from `expires_at` (epoch s or ms) when present,
+/// else `now + expires_in` (number or numeric string, default 1h,
+/// clamped to 30 days so a bogus value cannot pin a dead token).
+fn token_expiry_ms(tokens: &Value, now: u64) -> u64 {
+    if let Some(expires_at) = tokens
+        .get("expires_at")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+    {
+        // Seconds vs milliseconds by magnitude (year ~33658 in ms).
+        let ms = if expires_at < 10_000_000_000 {
+            expires_at.saturating_mul(1000)
+        } else {
+            expires_at
+        };
+        if ms > now {
+            return ms;
+        }
+    }
+    let expires_in = tokens
+        .get("expires_in")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+                .or_else(|| v.as_str()?.parse().ok())
+        })
+        .unwrap_or(3600)
+        .min(30 * 24 * 3600);
+    now.saturating_add(expires_in.saturating_mul(1000))
 }
 
 /// `application/x-www-form-urlencoded` body, as reqwest's `.form()` built
@@ -228,7 +483,8 @@ fn form_body(form: &[(&str, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::form_body;
+    use super::{form_body, parse_token_response, token_expiry_ms};
+    use serde_json::json;
 
     #[test]
     fn form_body_percent_encodes_credentials() {
@@ -237,5 +493,32 @@ mod tests {
             ("refresh_token", "a+b/c=d e&f".to_string()),
         ]);
         assert_eq!(body, "grant_type=refresh_token&refresh_token=a%2Bb%2Fc%3Dd+e%26f");
+    }
+
+    #[test]
+    fn token_response_accepts_json_and_form() {
+        let json = parse_token_response(r#"{"access_token":"a","expires_in":60}"#).unwrap();
+        assert_eq!(json["access_token"], "a");
+        let form = parse_token_response("access_token=a%2Bb&expires_in=60").unwrap();
+        assert_eq!(form["access_token"], "a+b");
+        assert!(parse_token_response("not a token response").is_none());
+    }
+
+    #[test]
+    fn token_expiry_prefers_absolute_and_clamps() {
+        let now = 1_700_000_000_000;
+        assert_eq!(
+            token_expiry_ms(&json!({"expires_at": 1_700_000_600u64}), now),
+            1_700_000_600_000
+        );
+        assert_eq!(
+            token_expiry_ms(&json!({"expires_in": "120"}), now),
+            now + 120_000
+        );
+        assert_eq!(
+            token_expiry_ms(&json!({"expires_in": 999_999_999u64}), now),
+            now + 30 * 24 * 3600 * 1000
+        );
+        assert_eq!(token_expiry_ms(&json!({}), now), now + 3_600_000);
     }
 }

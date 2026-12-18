@@ -2493,6 +2493,52 @@ fn build_static_registry() -> Vec<RegistryEntry> {
     ));
     v.last_mut().unwrap().aliases = vec!["volcengine".into(), "ark".into()];
 
+    // Search providers: no chat surface, one `search` model each so
+    // `/v1/search` routing, allow-lists and the catalogue can name them
+    // (`tavily/search`, …). The executor layer in `src/search.rs`
+    // translates the normalized request per provider; the registry row
+    // exists so env keys (`TAVILY_API_KEY`, …), connections and base
+    // URLs resolve through the same paths as every other provider.
+    // Brave's key header (`X-Subscription-Token`) is not representable
+    // as an `AuthHeader`, so the search layer adds it; `None` keeps
+    // generic passthrough from inventing a Bearer header for it.
+    let mut e = entry(
+        "tavily",
+        Format::OpenAI,
+        "https://api.tavily.com",
+        AuthHeader::Bearer,
+        &["search"],
+    );
+    e.aliases = vec!["tavily-search".into()];
+    v.push(e);
+    let mut e = entry(
+        "exa",
+        Format::OpenAI,
+        "https://api.exa.ai",
+        AuthHeader::XApiKey,
+        &["search"],
+    );
+    e.aliases = vec!["exa-search".into()];
+    v.push(e);
+    let mut e = entry(
+        "brave",
+        Format::OpenAI,
+        "https://api.search.brave.com/res/v1",
+        AuthHeader::None,
+        &["search"],
+    );
+    e.aliases = vec!["brave-search".into()];
+    v.push(e);
+    let mut e = entry(
+        "serper",
+        Format::OpenAI,
+        "https://google.serper.dev",
+        AuthHeader::XApiKey,
+        &["search"],
+    );
+    e.aliases = vec!["serper-search".into()];
+    v.push(e);
+
     // Local inference lanes ship **default-off**. The original lets a local
     // runtime be picked up implicitly; here every local provider is hidden
     // from the registry unless the operator opts in with
@@ -2580,6 +2626,14 @@ pub fn provider_aliases() -> &'static HashMap<&'static str, &'static str> {
     m.insert("dashscope", "dashscope");
     m.insert("qwen", "dashscope");
     m.insert("aliyun", "dashscope");
+    m.insert("tavily", "tavily");
+    m.insert("tavily-search", "tavily");
+    m.insert("exa", "exa");
+    m.insert("exa-search", "exa");
+    m.insert("brave", "brave");
+    m.insert("brave-search", "brave");
+    m.insert("serper", "serper");
+    m.insert("serper-search", "serper");
     m.insert("doubao", "doubao");
     m.insert("volcengine", "doubao");
     m.insert("ark", "doubao");
@@ -3300,16 +3354,28 @@ mod tests {
     fn bulk_extracted_catalog_stays_wired() {
         let reg = Registry::new(static_registry());
         // 25 hand-written + 122 bulk-extracted plain-HTTP entries, plus the two
-        // subscription OAuth executors (`codex`, `antigravity`). The two local
+        // subscription OAuth executors (`codex`, `antigravity`) and the four
+        // search providers (`tavily`, `exa`, `brave`, `serper`). The two local
         // lanes (`ollama`, `lmstudio`) are default-off, so they only contribute
         // to the total when the operator opted in.
         let expected = if crate::registry::local_ai_enabled() {
-            149
+            153
         } else {
-            147
+            151
         };
         assert_eq!(reg.ids().len(), expected);
         assert_eq!(reg.get("codex").unwrap().format, Format::OpenAIResponses);
+        for search in ["tavily", "exa", "brave", "serper"] {
+            assert_eq!(
+                reg.get(search).unwrap().default_models,
+                vec!["search".to_string()],
+                "{search} exposes its search model"
+            );
+        }
+        assert_eq!(
+            crate::registry::resolve_provider_alias("tavily-search"),
+            Some("tavily")
+        );
         assert_eq!(reg.get("antigravity").unwrap().format, Format::Gemini);
         let cerebras = reg.get("cerebras").unwrap();
         assert_eq!(cerebras.format, Format::OpenAI);

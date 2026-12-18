@@ -968,6 +968,7 @@ mod tests {
             state.provider_connections.upsert(ProviderConnection {
                 oauth: Default::default(),
                 chat_path: None,
+                search_provider: None,
                 force_responses_upstream: None,
                 requires_plain_string_content: false,
                 id: id.into(),
@@ -1002,6 +1003,7 @@ mod tests {
         state.provider_connections.upsert(ProviderConnection {
             oauth: Default::default(),
             chat_path: None,
+            search_provider: None,
             force_responses_upstream: None,
             requires_plain_string_content: false,
             id: "x".into(),

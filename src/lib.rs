@@ -29,6 +29,7 @@ pub mod oauth;
 pub mod provider_sync;
 pub mod registry;
 pub mod router;
+pub mod search;
 pub mod server;
 pub mod sse;
 pub mod state;
