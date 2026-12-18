@@ -1163,15 +1163,38 @@ pub fn upstream_error_with_text(
         if let Some(code) = code.filter(|c| is_error_token(c)) {
             error.code = code;
         }
+        // The type, unlike the code, is only preserved when it is standard
+        // OpenAI/Anthropic vocabulary: a provider-private type
+        // (`FreeUsageLimitError`, ...) must not replace the gateway
+        // taxonomy clients branch on (`rate_limit_error` for a 429).
         if let Some(etype) = b
             .pointer("/error/type")
             .and_then(|t| t.as_str())
-            .filter(|t| is_error_token(t))
+            .filter(|t| is_standard_error_type(t))
         {
             error.etype = etype.to_string();
         }
     }
     error
+}
+
+/// Standard OpenAI/Anthropic error types worth preserving verbatim.
+fn is_standard_error_type(value: &str) -> bool {
+    matches!(
+        value,
+        "invalid_request_error"
+            | "authentication_error"
+            | "permission_error"
+            | "not_found_error"
+            | "rate_limit_error"
+            | "api_error"
+            | "overloaded_error"
+            | "billing_error"
+            | "request_too_large"
+            | "server_error"
+            | "insufficient_quota"
+            | "payment_required"
+    )
 }
 
 /// A structured error code/type worth forwarding: short identifier chars only.
@@ -1633,6 +1656,12 @@ mod tests {
             Some(serde_json::json!({"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}})),
         );
         assert_eq!(error.code, "RESOURCE_EXHAUSTED");
+        // Provider-private types do not replace the gateway taxonomy.
+        let error = upstream_error(
+            429,
+            Some(serde_json::json!({"type": "error", "error": {"type": "FreeUsageLimitError", "message": "limit"}})),
+        );
+        assert_eq!(error.etype, "rate_limit_error");
         // Free-text / oversized identifiers are never trusted as code/type.
         let error = upstream_error(
             400,
