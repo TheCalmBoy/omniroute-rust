@@ -119,6 +119,21 @@
       Toolbar, Spacer, Search, Segmented, Drawer, Field, Empty, ErrorBox, Skeleton, ShareBar, TableWrap, fmtExact } = kit;
     const patchConn = (id, body) => api('/v1/provider-connections/' + encodeURIComponent(id),
       { method:'PATCH', headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
+    // Batch hide/show (#72): one atomic call instead of a PATCH per account.
+    // Models chunk at the backend's 500 cap; counts sum across chunks.
+    const batchVisibility = async (action, models, selector) => {
+      const list = [...new Set(models)];
+      const total = { connections_matched:0, connections_updated:0, entries_changed:0 };
+      for (let i = 0; i < list.length; i += 500) {
+        const r = await api('/v1/provider-connections/batch-models-visibility',
+          { method:'POST', headers:{ 'content-type':'application/json' },
+            body: JSON.stringify({ action, models:list.slice(i, i + 500), ...selector }) });
+        total.connections_matched = r.connections_matched || 0;
+        total.connections_updated = Math.max(total.connections_updated, r.connections_updated || 0);
+        total.entries_changed += r.entries_changed || 0;
+      }
+      return total;
+    };
     const copyText = (t, label) => { if (navigator.clipboard && navigator.clipboard.writeText)
       navigator.clipboard.writeText(t).then(() => say('Copied ' + (label || t)), () => say('Copy failed', false));
       else say(t); };
@@ -611,13 +626,9 @@
             arr(c.hiddenModels || c.hidden_models).includes(m) !== hide);
           if (targets.length > 20 && !window.confirm((hide ? 'Hide ' : 'Show ') + m
             + ' on ' + targets.length + ' accounts?')) return;
-          let ok = 0, fail = 0;
-          for (const c of targets) {
-            const h = new Set(arr(c.hiddenModels || c.hidden_models));
-            hide ? h.add(m) : h.delete(m);
-            try { await patchConn(c.id, { hidden_models:Array.from(h) }); ok++; } catch (e) { fail++; } }
-          say((hide ? 'Hidden ' : 'Shown ') + m + ' on ' + ok + ' account(s)'
-            + (fail ? ' · ' + fail + ' failed' : ''), !fail); reload(); });
+          const r = await batchVisibility(hide ? 'hide' : 'show', [m], { provider:g.id });
+          say((hide ? 'Hidden ' : 'Shown ') + m + ' on ' + r.connections_updated
+            + '/' + r.connections_matched + ' account(s)'); reload(); });
         const testModel = (m) => doAct('mtest', async () => {
           const c = g.conns.find((x) => x.enabled) || g.conns[0];
           if (!c) { say('No account to test with', false); return; }
@@ -767,14 +778,13 @@
           <//>
           <${Card} title=${'Available models ' + modelNames.size}
             actions=${html`<span class="pv2-bulk">
-              <${Button} variant="ghost" sm icon="visibility_off" disabled=${!g.conns.length}
+              <${Button} variant="ghost" sm icon="visibility_off" disabled=${!g.conns.length || !modelNames.size}
                 onClick=${() => { if (!window.confirm('Hide all ' + modelNames.size
                   + ' models on ' + g.conns.length + ' account(s)? They leave /v1/models and routing.')) return;
-                  doAct('hideall', async () => { let ok = 0, fail = 0;
-                    for (const c of g.conns) { try {
-                      await patchConn(c.id, { hidden_models:Array.from(modelNames) }); ok++;
-                    } catch (e) { fail++; } }
-                    say('All models hidden on ' + ok + ' account(s)' + (fail ? ' · ' + fail + ' failed' : ''), !fail);
+                  doAct('hideall', async () => {
+                    const r = await batchVisibility('hide', Array.from(modelNames), { provider:g.id });
+                    say('All models hidden on ' + r.connections_matched + ' account(s) · '
+                      + r.entries_changed + ' entries changed');
                     reload(); }); }}>Hide all<//>
               <${Button} variant="ghost" sm icon="sync" disabled=${!g.conns.length}
               onClick=${() => doAct('syncall', async () => {
@@ -1141,8 +1151,10 @@
           ? num((b.capabilities || {}).contextWindow) - num((a.capabilities || {}).contextWindow)
           : m.sort === 'free' ? (isFree(b) - isFree(a)) || a.model.localeCompare(b.model)
           : a.model.localeCompare(b.model));
-        const patchHidden = (hidden) => act('models', async () => {
-          await patchConn(c.id, { hidden_models:hidden }); loadM(); load(); });
+        const patchHidden = (action, models) => act('models', async () => {
+          if (!models.length) return;
+          await batchVisibility(action, models, { connection_ids:[c.id] });
+          loadM(); load(); });
         const testOne = async (x) => {
           const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
             { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify({ model:x.model }) });
@@ -1193,9 +1205,9 @@
                 loadM(); load(); })}>Sync<//>
               <${Button} variant="ghost" sm icon="play_arrow" disabled=${m.testing || !testable.length} onClick=${testAll}>
                 ${m.testing ? 'Testing…' : 'Test visible (' + testable.length + ')'}<//>
-              <${Button} variant="ghost" sm icon="visibility" onClick=${() => patchHidden([])}>Show all<//>
+              <${Button} variant="ghost" sm icon="visibility" onClick=${() => patchHidden('show', arr(view.hidden))}>Show all<//>
               <${Button} variant="ghost" sm icon="visibility_off"
-                onClick=${() => patchHidden(all.map((x) => x.model))}>Hide all<//>
+                onClick=${() => patchHidden('hide', all.map((x) => x.model))}>Hide all<//>
               <span class="ui-small ui-muted">${all.filter((x) => !x.hidden).length}/${all.length} visible
                 · synced ${rel(view.syncedAtMs)}</span>
             </div>
@@ -1222,8 +1234,7 @@
                     say(v && v.ok ? 'ok · ' + (v.latency_ms || 0) + 'ms' : ((v && v.detail) || 'Test failed'), !!(v && v.ok)); })} />
                   <${IconButton} icon=${x.hidden ? 'visibility_off' : 'visibility'}
                     title=${x.hidden ? 'Show in /v1/models and routing again' : 'Hide from /v1/models and routing'}
-                    onClick=${() => { const h = new Set(arr(view.hidden));
-                      x.hidden ? h.delete(x.model) : h.add(x.model); patchHidden(Array.from(h)); }} />
+                    onClick=${() => patchHidden(x.hidden ? 'show' : 'hide', [x.model])} />
                   <${IconButton} icon="content_copy" title="Copy gateway id"
                     onClick=${() => copyText(view.provider + '/' + x.model)} />
                   ${x.source === 'manual' && html`<${IconButton} icon="delete" title="Remove this manual model"
