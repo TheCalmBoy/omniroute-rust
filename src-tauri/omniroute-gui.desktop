@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OmniRoute
+Comment=OpenAI-compatible multi-provider AI gateway
+Exec=omniroute-gui
+Icon=omniroute-gui
+Terminal=false
+Categories=Network;Utility;
+StartupWMClass=omniroute-gui

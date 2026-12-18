@@ -134,7 +134,7 @@ pub fn validate_prefix_shape(prefix: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_provider_shape(provider: &str) -> Result<(), String> {
+pub(crate) fn validate_provider_shape(provider: &str) -> Result<(), String> {
     if provider.is_empty() {
         return Err("provider must not be empty".into());
     }

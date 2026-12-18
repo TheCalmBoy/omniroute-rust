@@ -50,7 +50,12 @@
   const MODES = ['off', 'standard', 'rtk', 'lrc'];
   const MODE_LABELS = { off: 'off — no compression', standard: 'standard — Caveman lite (prose)', rtk: 'rtk — cut tool output', lrc: 'lrc — shrink old history (recommended)' };
   const LEGACY_MODES = { lite: 'rtk', aggressive: 'lrc', ultra: 'lrc', caveman: 'standard' };
-  const STRATEGIES = ['priority', 'round-robin', 'weighted', 'random', 'least-used', 'p2c', 'cost-optimized', 'context-optimized', 'lkgp', 'smart', 'cache-optimized', 'quota-weighted', 'reset-aware'];
+  // Mirrors router::combo::STRATEGIES + the smart aliases; `decision`
+  // (and fill-first/auto) were missing, so a stored decision default
+  // rendered as a removed legacy mode.
+  const STRATEGIES = ['priority', 'round-robin', 'fill-first', 'weighted', 'random', 'least-used', 'p2c', 'cost-optimized', 'context-optimized', 'lkgp', 'auto', 'smart', 'decision', 'cache-optimized', 'quota-weighted', 'reset-aware'];
+  const SELECTION_MODES = ['smart', 'headroom', 'round-robin'];
+  const SELECTION_LABELS = { smart: 'smart — cache affinity + quota headroom + load (recommended)', headroom: 'headroom — most quota left first', 'round-robin': 'round-robin — rotate accounts in order' };
   const THEMES = ['system', 'dark', 'light'];
 
   const SECTIONS = [
@@ -91,6 +96,20 @@
         { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, optionLabels: { auto: 'auto — gateway picks per request (stored only, not enforced yet)' }, help: 'How a combo picks its next connection. Stored only today; routing does not read it yet.' },
         { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', zeroMeansOff: true, help: 'Reuse the same connection for this long. 0 means no stickiness.' },
         { key: 'egress_proxy_url', label: 'Default egress proxy', type: 'text', nullable: true, placeholder: 'http://host:port', help: 'Fallback proxy for providers with no assignment of their own.' },
+      ],
+    },
+    {
+      // The one gateway section that is enforced today: PATCH refreshes the
+      // live selection config, so these controls are editable, not inert.
+      // cache_groups (connection -> org label) has no scalar control here;
+      // it stays editable via the settings document/API.
+      id: 'selection', title: 'Account selection', path: 'selection',
+      blurb: 'Which account serves a request. Enforced immediately on save.',
+      fields: [
+        { key: 'mode', label: 'Selection mode', type: 'select', options: SELECTION_MODES, optionLabels: SELECTION_LABELS, help: 'Smart keeps a conversation on one account so its prompt cache stays warm; new conversations spread by quota headroom.' },
+        { key: 'affinity_ttl_seconds', label: 'Affinity pin lifetime', type: 'int', unit: 's', zeroMeansOff: true, min: 0, max: 86400, help: 'How long a conversation stays pinned to its account. 0 disables affinity.' },
+        { key: 'break_headroom_threshold', label: 'Break pin below headroom', type: 'float', min: 0, max: 1, step: 0.01, help: 'Pinned account quota headroom (0–1) below which the conversation moves before the key rate-limits.' },
+        { key: 'hysteresis', label: 'Challenger margin', type: 'float', min: 0, max: 5, step: 0.05, help: 'Extra score a challenger needs over the pinned account to take over.' },
       ],
     },
     {
@@ -176,6 +195,7 @@
       return on + ' of ' + sec.fields.length + ' on';
     }
     if (sec.id === 'timeouts') return 'request ' + fmtMs(g('request_timeout_ms'));
+    if (sec.id === 'selection') return g('mode') + ' · pin ' + g('affinity_ttl_seconds') + 's';
     if (sec.id === 'routing') return g('default_strategy') + (g('sticky_session_window_seconds') ? ' · sticky ' + g('sticky_session_window_seconds') + 's' : ' · no sticky');
     if (sec.id === 'logs') return g('max_age_days') + ' days · ' + Number(g('max_entries') || 0).toLocaleString() + ' rows';
     if (sec.id === 'ui') return String(g('theme') || 'system');
@@ -193,7 +213,7 @@
       </div>`;
     }).join('');
     return `<section class="ui-card st-sec${sec.inert ? ' st-inert' : ''}" data-sec="${esc(sec.id)}">
-      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}${sec.local ? '<span class="ui-chip">this browser · editable</span>' : ''}</div>
+      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}${sec.id === 'selection' ? '<span class="ui-chip ok">enforced</span>' : ''}${sec.local ? '<span class="ui-chip">this browser · editable</span>' : ''}</div>
       <div class="st-rows">${rows}</div>
     </section>`;
   }
@@ -280,7 +300,7 @@
     }
     const updated = state.doc && state.doc.updated_at_ms ? new Date(Number(state.doc.updated_at_ms)).toLocaleString() : null;
     return `<section class="ui-card st-sec"><div class="ui-card-body">
-      <div role="note">Gateway document sections below are <b>stored only — the gateway does not enforce them yet</b>, so their controls are disabled rather than pretending to work. Dashboard preferences are editable and saved in this browser. Effective gateway behaviour comes from the runtime limits card${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
+      <div role="note">Account selection below is <b>enforced</b> and editable. The other gateway document sections are <b>stored only — the gateway does not enforce them yet</b>, so their controls are disabled rather than pretending to work. Dashboard preferences are editable and saved in this browser. Effective gateway behaviour comes from the runtime limits card${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
     </div></section>` + catalogHtml() + SECTIONS.map(sectionHtml).join('') + runtimeHtml();
   }
 
@@ -288,7 +308,7 @@
     const d = state.doc ? diff() : { count: 0 };
     return `<div class="ui-card ui-toolbar" id="st-toolbar">
       <span class="ui-eyebrow">Settings</span>
-      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Gateway document read-only until enforced · dashboard preferences editable'}</span>
+      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Account selection enforced · other gateway sections read-only until enforced'}</span>
       <span class="ui-spacer"></span>
       <button class="ui-btn ghost" data-act="revert" ${d.count && !state.saving ? '' : 'disabled'}>${icon('undo')}Revert</button>
       <button class="ui-btn primary" data-act="save" ${d.count && !state.saving ? '' : 'disabled'}>${icon(state.saving ? 'hourglass_empty' : 'save')}${state.saving ? 'Saving…' : 'Save changes'}</button>
@@ -488,9 +508,13 @@
 .sys-note code{font-family:ui-monospace,monospace;color:var(--color-primary)}
 .sys-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
 .sys-search{flex:1 1 200px;max-width:340px;min-width:0}
-.sys-redact{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:var(--sp-3)}
+.sys-redact{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:var(--sp-4);margin-top:var(--sp-3)}
+.sys-redact-card{border:1px solid var(--color-border);border-radius:var(--r-2);background:var(--color-surface);padding:var(--sp-4);display:grid;gap:var(--sp-4);align-content:start}
+.sys-redact-card h3{margin:0;font-size:var(--fs-4)}
+.sys-redact-card .sys-note{margin:0;line-height:1.55}
 .sys-redact .sys-form{max-width:none}
-.sys-checks{display:grid;gap:8px;font-size:var(--fs-2)}
+.sys-checks{display:grid;gap:10px;font-size:var(--fs-3)}
+.sys-checks label{border:1px solid var(--color-border);border-radius:var(--r-1);padding:10px 12px;background:var(--color-bg-alt)}
 .sys-checks label{display:flex;gap:8px;align-items:flex-start;color:var(--color-text-muted)}
 @media(max-width:700px){.sys-facts{grid-template-columns:1fr auto}}
 `;
@@ -963,7 +987,7 @@
               ? 'Secrets are replaced with short labels before a request leaves this gateway. The real value is restored only in the final answer to you.'
               : 'Pending backend support — flagged for eris, so these controls stay disabled rather than pretend to save. Design: secrets are replaced with short labels before a request leaves this gateway; the real value is restored only in the final answer to you.'}</p>
             <div class="sys-redact">
-              <div class="sys-form">
+              <section class="sys-redact-card"><h3>Behaviour</h3><div class="sys-form">
                 <${SwitchField} id="sys-redact-on" label="Mask secrets in prompts"
                   help="Off by default. Applies per API key once the backend lands."
                   checked=${!!(d.redaction && d.redaction.enabled)} disabled=${!redactReady}
@@ -977,6 +1001,8 @@
                     <option value="placeholder">Label it, never restore</option>
                     <option value="block">Block the request</option>
                   </select><//>
+              </div></section>
+              <section class="sys-redact-card"><h3>Storage & label</h3><div class="sys-form">
                 <${Field} id="sys-redact-storage" label="Where the real secret waits"
                   help="Memory only: gone on restart, nothing to steal later. Encrypted vault: survives restart and later turns, but stored secrets are a target. Lossy: only a fingerprint is kept, so it can never be restored.">
                   <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady}
@@ -1002,8 +1028,8 @@
                   help="Off by default and dangerous: a poisoned reply could send the real secret to an attacker address through your own tools."
                   checked=${!!(d.redaction && d.redaction.restore_tool_args)} disabled=${!redactReady}
                   onChange=${() => {}} />
-              </div>
-              <div class="sys-checks" aria-label="Secret types to mask">
+              </div></section>
+              <section class="sys-redact-card"><h3>Types & notes</h3><div class="sys-checks" aria-label="Secret types to mask">
                 ${[['provider_keys', 'Provider API keys (OpenAI, Anthropic, GitHub, AWS…)'],
                    ['generic', 'Unknown keys and tokens — labelled generically, never guessed as a provider'],
                    ['passwords', 'Passwords and connection strings'],
@@ -1021,7 +1047,7 @@
                   ${Object.entries(counters).map(([k, v]) => k + ' ' + v).join(' · ')}</p>` : null}
                 <p class="sys-note">Detection is risk reduction, not a guarantee:
                   split, encoded or novel-format secrets can slip through.</p>
-              </div>
+              </div></section>
             </div>
           <//>`}
       <//>`;
@@ -1591,6 +1617,13 @@
         return arr(await r.json()).map(obj);
       });
       const langs = arr(load.data);
+      // Only en/zh-CN packs are served now; a stored code from the old
+      // 66-locale catalogue would leave the select showing a language
+      // that is not rendered. Snap to the served equivalent.
+      useEffect(() => {
+        if (!langs.length || langs.some((l) => l.code === locale)) return;
+        setLocale(/^zh/i.test(locale) && langs.some((l) => l.code === 'zh-CN') ? 'zh-CN' : 'en');
+      }, [load.data]);
       const shown = langs.filter((l) => !q.trim()
         || ((l.code || '') + ' ' + (l.native || '') + ' ' + (l.name || '') + ' ' + (l.english || ''))
           .toLowerCase().includes(q.trim().toLowerCase()));

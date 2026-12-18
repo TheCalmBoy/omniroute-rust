@@ -5746,35 +5746,100 @@ impl InboundSink {
             InboundSink::Completions => vec![frame_data(DONE_MARKER)],
         }
     }
+
+    /// A mid-stream failure in the inbound wire shape. The client already
+    /// has 200 headers, so this frame is the only honest signal; sending
+    /// every client an OpenAI-shaped `data:` error left Anthropic and
+    /// Responses SDKs unable to parse the failure they were handed.
+    fn error_frame(&self, code: &str, message: &str) -> Bytes {
+        match self {
+            InboundSink::Claude(_) => frame_event(
+                "error",
+                &json!({
+                    "type": "error",
+                    "error": {"type": "api_error", "message": message, "code": code}
+                })
+                .to_string(),
+            ),
+            InboundSink::Responses(_, _) => frame_event(
+                "error",
+                &json!({
+                    "type": "error",
+                    "code": code,
+                    "message": message,
+                    "param": Value::Null
+                })
+                .to_string(),
+            ),
+            _ => frame_data(
+                &json!({
+                    "error": {"message": message, "type": "upstream_error", "code": code}
+                })
+                .to_string(),
+            ),
+        }
+    }
 }
 
-/// One mid-stream error frame in the inbound API's own shape. The HTTP
-/// status is already 200 by the time these fire, so the frame is the only
-/// error signal: an Anthropic client listens for `event: error` with the
-/// `{"type":"error",...}` envelope, a Responses client for its `error`
-/// event, and only OpenAI/legacy clients read a bare `data: {"error":...}`.
-/// Sending the OpenAI frame to everyone left Claude/Responses streams
-/// looking like truncated successes.
-fn stream_error_frame(inbound: Format, message: &str, code: &str) -> Bytes {
-    match inbound {
-        Format::Claude => frame_event(
-            "error",
-            &json!({
-                "type": "error",
-                "error": {"type": "api_error", "message": message, "code": code}
-            })
-            .to_string(),
-        ),
-        Format::OpenAIResponses => frame_event(
-            "error",
-            &json!({"type": "error", "code": code, "message": message, "param": Value::Null})
-                .to_string(),
-        ),
-        _ => frame_data(
-            &json!({"error": {"message": message, "type": "upstream_error", "code": code}})
-                .to_string(),
-        ),
+/// An upstream SSE event that is itself an error, in any wire format:
+/// OpenAI/Gemini `{"error": {...}}`, Anthropic `event: error`, Responses
+/// `response.failed` / `error`. Providers send these on a 200 stream
+/// after partial output; translating one as content (or buffering it as
+/// a non-output frame) turned a failed turn into a clean `[DONE]` with
+/// a 200 log row. Returns the upstream message, length-capped.
+fn upstream_stream_error(ev: &SseEvent) -> Option<String> {
+    if ev.data.trim() == DONE_MARKER {
+        return None;
     }
+    let data = serde_json::from_str::<Value>(&ev.data).ok();
+    let kind = ev
+        .event
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            data.as_ref()
+                .and_then(|d| d.get("type").and_then(Value::as_str).map(str::to_string))
+        });
+    let top_error = data.as_ref().and_then(|d| d.get("error")).filter(|e| {
+        e.as_object().is_some_and(|o| !o.is_empty())
+            || e.as_str().is_some_and(|m| !m.is_empty())
+    });
+    if !matches!(kind.as_deref(), Some("error" | "response.failed")) && top_error.is_none() {
+        return None;
+    }
+    let message = data
+        .as_ref()
+        .and_then(|d| {
+            d.pointer("/error/message")
+                .or_else(|| d.pointer("/response/error/message"))
+                .or_else(|| d.get("message"))
+                .or_else(|| d.get("error"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("upstream stream error");
+    Some(message.chars().take(512).collect())
+}
+
+/// Send one frame downstream, bounded by the disconnect grace. A client
+/// that stopped reading without disconnecting fills the channel and then
+/// blocks this send forever: the pump never reads upstream again, the
+/// idle timer never runs, and the quota permit and log row are held for
+/// the life of the process. Past the grace the client is treated as
+/// gone (499) and the pump unwinds through its normal tail. A grace of
+/// zero disables the bound.
+async fn send_downstream(
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>,
+    frame: Bytes,
+    grace: Duration,
+) -> bool {
+    if grace.is_zero() {
+        return tx.send(Ok(frame)).await.is_ok();
+    }
+    matches!(
+        tokio::time::timeout(grace, tx.send(Ok(frame))).await,
+        Ok(Ok(()))
+    )
 }
 
 /// Pump upstream SSE → translated downstream SSE with keepalive heartbeats.
@@ -5813,6 +5878,7 @@ fn stream_response_pump(
     let idle = Duration::from_millis(state.config.stream_idle_timeout_ms);
     let heartbeat = Duration::from_millis(state.config.heartbeat_ms);
     let readiness = Duration::from_millis(state.config.readiness_timeout_ms);
+    let disconnect_grace = Duration::from_millis(state.config.disconnect_grace_ms);
 
     let state_for_log = state.clone();
     tokio::spawn(async move {
@@ -5833,9 +5899,14 @@ fn stream_response_pump(
         // Serialized size of `buffered`: the frame count alone does not
         // bound retention when each held frame can be megabytes.
         let mut buffered_bytes: usize = 0;
-        // An SSE line/event or held-frame accumulation past its cap: the
-        // turn fails with an error frame, never a clean finish.
-        let mut oversized: Option<String> = None;
+        // A stream failure the client must hear about as an error frame,
+        // never a clean finish: a retention cap crossed, or an error
+        // event the upstream sent mid-stream. `(code, message)`.
+        let mut failure: Option<(&'static str, String)> = None;
+        // Set once upstream EOF has been turned into a synthetic blank
+        // line that flushes a final event sent without its trailing
+        // blank line (see the EOF arm below).
+        let mut eof_flushed = false;
         let mut usage = crate::state::TokenUsage::default();
         let mut reply_text = String::new();
         // A reply may carry only a tool call; that is output too, so the
@@ -5865,6 +5936,9 @@ fn stream_response_pump(
         // leave the innermost one, letting the pump keep hammering a dead
         // channel. `break 'pump` reaches the log at the tail either way.
         'pump: loop {
+            if eof_flushed {
+                break;
+            }
             // Wait for upstream bytes. First byte honors the readiness
             // timeout; afterwards each gap honors the stream-idle timeout;
             // the heartbeat fires a keepalive comment when no bytes arrive.
@@ -5872,12 +5946,30 @@ fn stream_response_pump(
             // `None` so expiry cannot masquerade as a clean close.
             let next: Option<Result<Bytes, io::Error>> = tokio::select! {
                 r = byte_stream.next() => match r {
-                    None => None,
+                    // EOF: feed one synthetic blank line first. An
+                    // upstream that closes right after its last chunk —
+                    // no trailing blank line, sometimes no final
+                    // newline — otherwise loses that event entirely,
+                    // and with it the finish reason and the usage.
+                    // The synthetic bytes run through the normal event
+                    // path; the loop head then ends the pump without
+                    // polling the finished stream again.
+                    None => {
+                        eof_flushed = true;
+                        Some(Ok(Bytes::from_static(b"\n\n")))
+                    }
                     Some(Err(e)) => Some(Err(io::Error::other(e.to_string()))),
                     Some(Ok(b)) => Some(Ok(b)),
                 },
-                _ = tokio::time::sleep(heartbeat), if got_first => {
-                    if tx.send(Ok(frame_keepalive())).await.is_err() {
+                // Heartbeats run from the start, not from the first
+                // upstream byte: a slow first token is exactly when
+                // proxies idle-timeout the connection, and the failed
+                // keepalive send is also how a client that left during
+                // the readiness wait is noticed before that wait ends.
+                // A zero interval disables heartbeats instead of
+                // flooding the client with keepalives.
+                _ = tokio::time::sleep(heartbeat), if !heartbeat.is_zero() => {
+                    if !send_downstream(&tx, frame_keepalive(), disconnect_grace).await {
                         // Client gone: break rather than return, so the entry
                         // at the tail still records what happened — otherwise
                         // the request vanishes from the log entirely.
@@ -5899,11 +5991,15 @@ fn stream_response_pump(
                     let events = match parser.feed(&buf) {
                         Ok(events) => events,
                         Err(e) => {
-                            oversized = Some(e.to_string());
+                            failure = Some(("upstream_body_too_large", e.to_string()));
                             break;
                         }
                     };
                     for ev in events {
+                        if let Some(message) = upstream_stream_error(&ev) {
+                            failure = Some(("upstream_stream_error", message));
+                            break 'pump;
+                        }
                         // The terminal marker (`[DONE]`, `message_stop`,
                         // `response.completed`) is translated first, then
                         // the pump finishes now instead of waiting out a
@@ -5925,7 +6021,7 @@ fn stream_response_pump(
                                     // before this one, then stream normally.
                                     for held in buffered.drain(..) {
                                         for frame in down.emit(&held) {
-                                            if tx.send(Ok(frame)).await.is_err() {
+                                            if !send_downstream(&tx, frame, disconnect_grace).await {
                                                 upstream_status = 499;
                                                 break 'pump;
                                             }
@@ -5942,10 +6038,11 @@ fn stream_response_pump(
                                     if buffered.len() >= 64
                                         || buffered_bytes > crate::sse::MAX_SSE_EVENT_BYTES
                                     {
-                                        oversized = Some(
+                                        failure = Some((
+                                            "upstream_body_too_large",
                                             "upstream stream held frames exceeded the retention limit"
                                                 .to_string(),
-                                        );
+                                        ));
                                         break 'pump;
                                     }
                                     buffered.push(chunk);
@@ -5956,17 +6053,18 @@ fn stream_response_pump(
                             // legitimate and must reach the client, so they take
                             // the same emit path.
                             for frame in down.emit(&chunk) {
-                                if tx.send(Ok(frame)).await.is_err() {
+                                if !send_downstream(&tx, frame, disconnect_grace).await {
                                     upstream_status = 499;
                                     break 'pump;
                                 }
                             }
                         }
                         if up.overflowed() || down.overflowed() {
-                            oversized = Some(
+                            failure = Some((
+                                "upstream_body_too_large",
                                 "upstream stream exceeded the translator retention limit"
                                     .to_string(),
-                            );
+                            ));
                             break 'pump;
                         }
                         if terminal {
@@ -5979,7 +6077,11 @@ fn stream_response_pump(
                     gap_deadline = Box::pin(tokio::time::sleep(idle));
                 }
                 Some(Err(e)) => {
-                    let _ = tx.send(Err(e)).await;
+                    if disconnect_grace.is_zero() {
+                        let _ = tx.send(Err(e)).await;
+                    } else {
+                        let _ = tokio::time::timeout(disconnect_grace, tx.send(Err(e))).await;
+                    }
                     // The upstream dropped mid-stream: tell the client AND
                     // record a failure, so the log row and combo-health agree
                     // with the fact that no usable reply was delivered.
@@ -5989,17 +6091,15 @@ fn stream_response_pump(
             }
         }
 
-        // Oversized upstream accumulation: same honest signal as a
-        // timeout — an SSE error frame, no finish tail, logged as 502.
-        if let Some(message) = oversized {
+        // Retention cap or upstream error event: same honest signal as
+        // a timeout — an SSE error frame, no finish tail, logged as 502.
+        if let Some((code, message)) = failure {
             tracing::warn!(
                 model = %request_model, provider = %provider, stream = true,
-                saw_output, %message, "upstream stream exceeded a retention cap; failing the turn"
+                saw_output, code, %message, "upstream stream failed; failing the turn"
             );
             upstream_status = 502;
-            let _ = tx
-                .send(Ok(stream_error_frame(inbound, &message, "upstream_body_too_large")))
-                .await;
+            let _ = send_downstream(&tx, down.error_frame(code, &message), disconnect_grace).await;
             if usage.prompt == 0 && usage.completion == 0 && saw_output {
                 usage.prompt = prompt_estimate;
                 usage.completion =
@@ -6055,9 +6155,7 @@ fn stream_response_pump(
                 saw_output, code, "upstream stream timed out; failing the turn"
             );
             upstream_status = 504;
-            let _ = tx
-                .send(Ok(stream_error_frame(inbound, message, code)))
-                .await;
+            let _ = send_downstream(&tx, down.error_frame(code, message), disconnect_grace).await;
             if usage.prompt == 0 && usage.completion == 0 && saw_output {
                 usage.prompt = prompt_estimate;
                 usage.completion =
@@ -6108,17 +6206,20 @@ fn stream_response_pump(
                 "upstream stream carried no output; failing the turn instead of forwarding an empty answer"
             );
             upstream_status = 502;
-            let _ = tx
-                .send(Ok(stream_error_frame(
-                    inbound,
-                    "upstream returned no output (empty choices)",
+            let _ = send_downstream(
+                &tx,
+                down.error_frame(
                     "empty_upstream_output",
-                )))
-                .await;
-            // `[DONE]` is OpenAI/legacy vocabulary; Claude and Responses
-            // streams end on their error event alone.
-            if matches!(inbound, Format::OpenAI | Format::Completions) {
-                let _ = tx.send(Ok(frame_data(DONE_MARKER))).await;
+                    "upstream returned no output (empty choices)",
+                ),
+                disconnect_grace,
+            )
+            .await;
+            // `[DONE]` only exists on the OpenAI-shaped wires; Anthropic
+            // and Responses clients get the error frame and the close.
+            if matches!(down, InboundSink::Openai | InboundSink::Completions) {
+                let _ =
+                    send_downstream(&tx, frame_data(DONE_MARKER), disconnect_grace).await;
             }
             if let Some(permit) = &quota_permit {
                 permit.release(usage.prompt, 0);
@@ -6188,11 +6289,11 @@ fn stream_response_pump(
                 }
             });
             for frame in down.emit(&usage_chunk) {
-                let _ = tx.send(Ok(frame)).await;
+                let _ = send_downstream(&tx, frame, disconnect_grace).await;
             }
         }
         for frame in down.finish() {
-            let _ = tx.send(Ok(frame)).await;
+            let _ = send_downstream(&tx, frame, disconnect_grace).await;
         }
 
         // Settle the quota permit with the stream's final usage (measured,
@@ -6263,6 +6364,7 @@ async fn accumulate_stream_json(
     let idle = Duration::from_millis(state.config.stream_idle_timeout_ms);
     let readiness = Duration::from_millis(state.config.readiness_timeout_ms);
     let mut got_first = false;
+    let mut eof_flushed = false;
 
     // Nothing is downstream yet on this path, so expiry is a plain 504 the
     // combo can fall back from — first byte on the readiness budget, later
@@ -6270,8 +6372,11 @@ async fn accumulate_stream_json(
     // ends the fold at once; waiting for EOF after it only adds a full
     // idle timeout (then a spurious 504) to a completed reply.
     'fold: loop {
+        if eof_flushed {
+            break;
+        }
         let budget = if got_first { idle } else { readiness };
-        match tokio::time::timeout(budget, byte_stream.next()).await {
+        let buf = match tokio::time::timeout(budget, byte_stream.next()).await {
             Err(_) => {
                 return Err(ApiError::new(
                     504,
@@ -6282,37 +6387,49 @@ async fn accumulate_stream_json(
                     },
                 ))
             }
-            Ok(None) => break,
+            // EOF flushes a final event sent without its trailing blank
+            // line through the normal path, exactly like the pump;
+            // dropping it lost the last chunk and its usage.
+            Ok(None) => {
+                eof_flushed = true;
+                Bytes::from_static(b"\n\n")
+            }
             Ok(Some(Err(e))) => return Err(ApiError::upstream_read_error(&e)),
-            Ok(Some(Ok(buf))) => {
-                got_first = true;
-                let events = parser
-                    .feed(&buf)
-                    .map_err(|e| ApiError::new(502, e.to_string()))?;
-                for ev in events {
-                    let terminal = up.is_terminal(&ev);
-                    for chunk in up.translate(&ev, &model) {
-                        if up.overflowed() {
-                            return Err(ApiError::new(
-                                502,
-                                "upstream stream exceeded the translator retention limit",
-                            ));
-                        }
-                        acc.fold(&chunk);
-                        if acc.overflowed {
-                            return Err(ApiError::new(
-                                502,
-                                format!(
-                                    "upstream stream exceeded the {}-byte folded-body limit",
-                                    MAX_FOLDED_BODY_BYTES
-                                ),
-                            ));
-                        }
-                    }
-                    if terminal {
-                        break 'fold;
-                    }
+            Ok(Some(Ok(buf))) => buf,
+        };
+        got_first = true;
+        let events = parser
+            .feed(&buf)
+            .map_err(|e| ApiError::new(502, e.to_string()))?;
+        for ev in events {
+            // Nothing is downstream yet, so an upstream error event
+            // fails the attempt and the combo can fall back —
+            // delivering the partial fold as a complete reply is the
+            // one outcome that must not happen.
+            if let Some(message) = upstream_stream_error(&ev) {
+                return Err(ApiError::new(502, message));
+            }
+            let terminal = up.is_terminal(&ev);
+            for chunk in up.translate(&ev, &model) {
+                if up.overflowed() {
+                    return Err(ApiError::new(
+                        502,
+                        "upstream stream exceeded the translator retention limit",
+                    ));
                 }
+                acc.fold(&chunk);
+                if acc.overflowed {
+                    return Err(ApiError::new(
+                        502,
+                        format!(
+                            "upstream stream exceeded the {}-byte folded-body limit",
+                            MAX_FOLDED_BODY_BYTES
+                        ),
+                    ));
+                }
+            }
+            if terminal {
+                break 'fold;
             }
         }
     }
@@ -9191,6 +9308,40 @@ mod quota_dispatch_tests {
             .into_response()
     }
 
+    /// Content, then a final usage chunk with no trailing blank line
+    /// and no final newline, then close: the tail event must survive.
+    async fn lane_no_trailing_blank() -> axum::response::Response {
+        sse_response(stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((Ok::<_, io::Error>(Bytes::from(CONTENT_FRAME)), 1)),
+                1 => Some((
+                    Ok(Bytes::from(
+                        "data: {\"id\":\"chatcmpl-q\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":5,\"total_tokens\":8}}",
+                    )),
+                    2,
+                )),
+                _ => None,
+            }
+        }))
+    }
+
+    /// Content, then an upstream error event on the 200 stream, then
+    /// close: a failed turn, not a clean finish.
+    async fn lane_mid_stream_error() -> axum::response::Response {
+        sse_response(stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((Ok::<_, io::Error>(Bytes::from(CONTENT_FRAME)), 1)),
+                1 => Some((
+                    Ok(Bytes::from(
+                        "data: {\"error\":{\"message\":\"upstream exploded mid-stream\",\"type\":\"server_error\"}}\n\n",
+                    )),
+                    2,
+                )),
+                _ => None,
+            }
+        }))
+    }
+
     /// One mock upstream with three lanes: `/a` and `/b` answer a valid chat
     /// completion, `/fail` answers 500.
     async fn spawn_lanes() -> (String, Arc<Lanes>) {
@@ -9203,6 +9354,8 @@ mod quota_dispatch_tests {
             .route("/hang-after/v1/chat/completions", axum::routing::post(lane_hang_after_output))
             .route("/hang-none/v1/chat/completions", axum::routing::post(lane_hang_no_output))
             .route("/done-hang/v1/chat/completions", axum::routing::post(lane_done_then_hang))
+            .route("/no-trailing-blank/v1/chat/completions", axum::routing::post(lane_no_trailing_blank))
+            .route("/mid-error/v1/chat/completions", axum::routing::post(lane_mid_stream_error))
             .with_state(lanes.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -9976,10 +10129,21 @@ mod quota_dispatch_tests {
         idle_ms: u64,
         readiness_ms: u64,
     ) -> Arc<AppState> {
+        stream_state_heartbeat(dir, base, lane, idle_ms, readiness_ms, 60_000).await
+    }
+
+    async fn stream_state_heartbeat(
+        dir: &std::path::Path,
+        base: &str,
+        lane: &str,
+        idle_ms: u64,
+        readiness_ms: u64,
+        heartbeat_ms: u64,
+    ) -> Arc<AppState> {
         let mut cfg = quota_cfg(dir, base, vec![], false);
         cfg.stream_idle_timeout_ms = idle_ms;
         cfg.readiness_timeout_ms = readiness_ms;
-        cfg.heartbeat_ms = 60_000;
+        cfg.heartbeat_ms = heartbeat_ms;
         let state = state_for(cfg).await;
         state
             .account_pools
@@ -10106,6 +10270,160 @@ mod quota_dispatch_tests {
         let body = body_text(resp).await;
         assert!(body.contains("stream idle timeout"), "{body}");
         assert!(body.contains("attempts: 1"), "{body}");
+    }
+
+    /// The final chunk arrives without its trailing blank line (or even
+    /// a newline) before the upstream closes: its finish reason and
+    /// usage must reach the client, not an estimate.
+    #[tokio::test]
+    async fn final_chunk_without_trailing_blank_line_is_not_dropped_when_streaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _lanes) = spawn_lanes().await;
+        let state = stream_state(dir.path(), &base, "no-trailing-blank", 30_000, 30_000).await;
+        let mut request = req(&format!("{ALPHA}/m1"));
+        request.stream = true;
+        let resp = handle_chat(state, request).await;
+        assert_eq!(resp.status(), 200);
+        let body = body_within(resp).await;
+        assert!(body.contains("ok"), "content arrives: {body}");
+        assert!(
+            body.contains("\"prompt_tokens\":3"),
+            "the tail chunk's usage arrives, not an estimate: {body}"
+        );
+        assert!(!body.contains("omniroute_estimated"), "{body}");
+        assert!(body.contains("[DONE]"), "clean close: {body}");
+    }
+
+    /// Same tail on the folded path: content and usage both survive.
+    #[tokio::test]
+    async fn final_chunk_without_trailing_blank_line_is_not_dropped_when_folded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _lanes) = spawn_lanes().await;
+        let state = stream_state(dir.path(), &base, "no-trailing-blank", 30_000, 30_000).await;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_chat(state, req(&format!("{ALPHA}/m1"))),
+        )
+        .await
+        .expect("the fold must end at EOF");
+        assert_eq!(resp.status(), 200);
+        let body = body_text(resp).await;
+        assert!(body.contains("ok"), "folded content arrives: {body}");
+        assert!(body.contains("\"prompt_tokens\":3"), "usage survives: {body}");
+        assert!(body.contains("\"finish_reason\":\"stop\""), "{body}");
+    }
+
+    /// An error event after partial output is a failed turn: error
+    /// frame, no clean `[DONE]`.
+    #[tokio::test]
+    async fn mid_stream_error_event_is_not_a_clean_finish_when_streaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _lanes) = spawn_lanes().await;
+        let state = stream_state(dir.path(), &base, "mid-error", 30_000, 30_000).await;
+        let mut request = req(&format!("{ALPHA}/m1"));
+        request.stream = true;
+        let resp = handle_chat(state, request).await;
+        let body = body_within(resp).await;
+        assert!(body.contains("ok"), "the delivered prefix stays: {body}");
+        assert!(
+            body.contains("upstream_stream_error"),
+            "the error surfaces as an error frame: {body}"
+        );
+        assert!(body.contains("upstream exploded mid-stream"), "{body}");
+        assert!(!body.contains("[DONE]"), "no clean close on error: {body}");
+    }
+
+    /// Folded, the same error fails the attempt so the combo can fall
+    /// back instead of delivering a partial reply as complete.
+    #[tokio::test]
+    async fn mid_stream_error_event_fails_the_fold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _lanes) = spawn_lanes().await;
+        let state = stream_state(dir.path(), &base, "mid-error", 30_000, 30_000).await;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_chat(state, req(&format!("{ALPHA}/m1"))),
+        )
+        .await
+        .expect("the fold must end at the error event");
+        assert_eq!(resp.status(), 502, "a partial fold is not a reply");
+        let body = body_text(resp).await;
+        assert!(body.contains("upstream exploded mid-stream"), "{body}");
+    }
+
+    /// Keepalives run while waiting for the first upstream byte, so a
+    /// slow first token does not look like a dead connection.
+    #[tokio::test]
+    async fn heartbeat_runs_before_the_first_upstream_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _lanes) = spawn_lanes().await;
+        let state =
+            stream_state_heartbeat(dir.path(), &base, "hang-none", 30_000, 400, 50).await;
+        let mut request = req(&format!("{ALPHA}/m1"));
+        request.stream = true;
+        let resp = handle_chat(state, request).await;
+        let body = body_within(resp).await;
+        assert!(
+            body.contains(": keepalive"),
+            "keepalives precede the first token: {body}"
+        );
+        assert!(body.contains("stream_readiness_timeout"), "{body}");
+    }
+
+    #[test]
+    fn upstream_error_events_are_recognised_in_every_wire_format() {
+        let ev = |event: Option<&str>, data: &str| SseEvent {
+            event: event.map(str::to_string),
+            data: data.to_string(),
+        };
+        assert_eq!(
+            upstream_stream_error(&ev(None, r#"{"error":{"message":"boom"}}"#)).as_deref(),
+            Some("boom")
+        );
+        assert_eq!(
+            upstream_stream_error(&ev(
+                Some("error"),
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"slow down"}}"#
+            ))
+            .as_deref(),
+            Some("slow down")
+        );
+        assert_eq!(
+            upstream_stream_error(&ev(
+                Some("response.failed"),
+                r#"{"type":"response.failed","response":{"error":{"message":"nope"}}}"#
+            ))
+            .as_deref(),
+            Some("nope")
+        );
+        // Normal traffic is not an error: a chunk, a null error field on
+        // a completed Responses object, and the terminal marker.
+        assert!(upstream_stream_error(&ev(None, r#"{"choices":[{"delta":{"content":"ok"}}]}"#)).is_none());
+        assert!(upstream_stream_error(&ev(
+            Some("response.completed"),
+            r#"{"type":"response.completed","response":{"error":null}}"#
+        ))
+        .is_none());
+        assert!(upstream_stream_error(&ev(None, "[DONE]")).is_none());
+    }
+
+    /// A client that stops reading fills the channel; the next send
+    /// must give up after the disconnect grace instead of blocking the
+    /// pump (and its quota permit) forever.
+    #[tokio::test]
+    async fn a_stalled_client_does_not_block_the_pump_forever() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
+        assert!(send_downstream(&tx, Bytes::from_static(b"a"), Duration::from_millis(50)).await);
+        let started = std::time::Instant::now();
+        assert!(
+            !send_downstream(&tx, Bytes::from_static(b"b"), Duration::from_millis(50)).await,
+            "the stalled send must be abandoned"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "abandoned promptly");
+        // A dropped receiver is the plain disconnect case.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
+        drop(rx);
+        assert!(!send_downstream(&tx, Bytes::from_static(b"a"), Duration::from_millis(50)).await);
     }
 }
 
