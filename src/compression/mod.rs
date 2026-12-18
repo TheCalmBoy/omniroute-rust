@@ -12,6 +12,28 @@
 //!   3. auto-trigger when estimated tokens >= `auto_trigger_tokens`
 //!   4. configured `default_mode`
 //!
+//! Stacked pipeline: a preset set (`rtk+lrc:balanced+standard`, `+` or `,`
+//! separated, max [`MAX_PIPELINE_STAGES`] stages) may be given per request
+//! in the header, or configured as `pipeline` / `auto_trigger_pipeline`.
+//! Stages execute in the written order, deterministically. Each stage is
+//! one existing engine with its existing content scope (rtk: tool/function
+//! results; standard: `compress_roles`, system preserved; lrc: its bucket
+//! rules) — stacking adds no new transform surface, which is what keeps
+//! it cache-prefix-safe in the same way the single modes are: fresh/tool
+//! content is what moves, and once a pipeline has run on the inbound body
+//! the bytes are frozen (the post-translation pass does not re-run it).
+//! Guards per stage: `revert_if_grew` (a stage that grows the body is
+//! rolled back to its exact input), and an idempotence guard — a stage
+//! whose input hash equals a previous output hash of the same stage spec
+//! is skipped, so `rtk+standard+rtk` never double-applies rtk to bytes
+//! rtk already produced. Precedence: master off > header (off / default /
+//! single / pipeline) > auto-trigger (`auto_trigger_pipeline`, else
+//! `auto_trigger_mode`) > configured `pipeline` > `default_mode`. Header
+//! `default` means the configured pipeline when one is set, else
+//! `default_mode`. An invalid pipeline header falls through like any
+//! unknown header value (never an error); the dashboard POST validates
+//! strictly with a 400.
+//!
 //! Response header: `x-omniroute-compression: <mode>; source=<src>; tokens=o->c; rules: namexN`.
 
 pub mod caveman;
@@ -81,6 +103,13 @@ pub struct CompressionConfig {
     /// estimated tokens ≥ this triggers `auto_trigger_mode` (0 = off)
     pub auto_trigger_tokens: i64,
     pub auto_trigger_mode: CompressionMode,
+    /// Stacked preset set executed in order instead of `default_mode`
+    /// (canonical stage specs, e.g. `["rtk", "lrc:balanced"]`). Empty =
+    /// single-mode behaviour, unchanged.
+    pub pipeline: Vec<String>,
+    /// Stacked preset set for the auto-trigger, instead of
+    /// `auto_trigger_mode`. Empty = use `auto_trigger_mode`.
+    pub auto_trigger_pipeline: Vec<String>,
     pub preserve_system_prompt: bool,
     /// caveman knobs
     pub caveman_intensity: String, // lite|full|ultra
@@ -121,6 +150,8 @@ impl Default for CompressionConfig {
             default_mode: CompressionMode::Off,
             auto_trigger_tokens: 0,
             auto_trigger_mode: CompressionMode::Lrc,
+            pipeline: Vec::new(),
+            auto_trigger_pipeline: Vec::new(),
             preserve_system_prompt: true,
             caveman_intensity: "lite".into(),
             compress_roles: vec!["user".into()],
@@ -173,6 +204,32 @@ impl CompressionConfig {
             if let Some(m) = t.get("auto_trigger_mode").and_then(|v| v.as_str()) {
                 if let Some(parsed) = CompressionMode::parse(m) {
                     c.auto_trigger_mode = parsed;
+                }
+            }
+            for (key, slot) in [
+                ("pipeline", &mut c.pipeline),
+                ("auto_trigger_pipeline", &mut c.auto_trigger_pipeline),
+            ] {
+                if let Some(v) = t.get(key) {
+                    // Array of stage specs, or one `a+b` string. Invalid
+                    // entries are dropped with a warning: a hand-edited
+                    // config must never stop the gateway booting.
+                    let raw: Vec<String> = match v {
+                        Value::Array(items) => items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect(),
+                        Value::String(text) => vec![text.clone()],
+                        _ => Vec::new(),
+                    };
+                    match parse_pipeline_list(&raw) {
+                        Ok(stages) => {
+                            *slot = stages.iter().map(|stage| stage.spec.clone()).collect()
+                        }
+                        Err(error) => {
+                            tracing::warn!(key, %error, "ignoring invalid compression pipeline in config")
+                        }
+                    }
                 }
             }
             if let Some(v) = t.get("preserve_system_prompt").and_then(|v| v.as_bool()) {
@@ -259,6 +316,12 @@ impl CompressionConfig {
         }
         // env overrides (request-header equivalent applied globally)
         if let Some(v) = env("OMNIROUTE_COMPRESSION") {
+            if v.contains('+') || v.contains(',') {
+                if let Ok(stages) = parse_pipeline(&v) {
+                    c.enabled = true;
+                    c.pipeline = stages.iter().map(|stage| stage.spec.clone()).collect();
+                }
+            }
             match CompressionMode::parse(&v) {
                 Some(CompressionMode::Off) => {
                     c.enabled = false;
@@ -272,6 +335,25 @@ impl CompressionConfig {
                     }
                 }
                 None => {}
+            }
+        }
+        for (name, slot) in [
+            ("OMNIROUTE_COMPRESSION_PIPELINE", &mut c.pipeline),
+            (
+                "OMNIROUTE_COMPRESSION_AUTO_TRIGGER_PIPELINE",
+                &mut c.auto_trigger_pipeline,
+            ),
+        ] {
+            if let Some(v) = env(name) {
+                match parse_pipeline(&v) {
+                    Ok(stages) => {
+                        c.enabled = true;
+                        *slot = stages.iter().map(|stage| stage.spec.clone()).collect();
+                    }
+                    Err(error) => {
+                        tracing::warn!(name, %error, "ignoring invalid compression pipeline in env")
+                    }
+                }
             }
         }
         if let Some(v) = env("OMNIROUTE_COMPRESSION_AUTO_TRIGGER_TOKENS") {
@@ -399,39 +481,197 @@ pub fn estimate_message_tokens(body: &Value) -> i64 {
         .sum()
 }
 
-/// Resolve the effective mode (parity: `resolveBasePlan`).
-pub fn resolve_mode(config: &CompressionConfig, header: Option<&str>, estimated_tokens: i64) -> (CompressionMode, PlanSource) {
+
+/// Most stages a stacked pipeline may declare. Each stage is a full
+/// engine pass over the body; beyond this the config is a mistake, not a
+/// routing plan, and the latency/RSS cost stops being defensible.
+pub const MAX_PIPELINE_STAGES: usize = 8;
+
+/// One pipeline stage: an existing engine plus its canonical spec string
+/// (`rtk`, `standard`, `lrc:balanced`). Legacy removed-mode names parse to
+/// the nearest surviving preset, exactly as single-mode selection does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage {
+    pub mode: CompressionMode,
+    pub profile: Option<lrc::Profile>,
+    pub spec: String,
+}
+
+impl Stage {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return Err("empty compression stage".to_string());
+        }
+        if lower == "off" || lower == "default" {
+            return Err(format!(
+                "'{lower}' is not a pipeline stage (a pipeline always runs its stages)"
+            ));
+        }
+        if let Some(rest) = lower.strip_prefix("lrc:") {
+            let profile = lrc::Profile::parse(rest)
+                .ok_or_else(|| format!("unknown lrc profile '{rest}'"))?;
+            return Ok(Self {
+                mode: CompressionMode::Lrc,
+                profile: Some(profile),
+                spec: format!("lrc:{}", profile.as_str()),
+            });
+        }
+        let mode = CompressionMode::parse(&lower)
+            .ok_or_else(|| format!("unknown compression stage '{lower}'"))?;
+        let profile = CompressionMode::legacy_profile(&lower).and_then(lrc::Profile::parse);
+        let spec = match profile {
+            Some(profile) => format!("lrc:{}", profile.as_str()),
+            None => mode.as_str().to_string(),
+        };
+        Ok(Self { mode, profile, spec })
+    }
+}
+
+/// Parse a pipeline preset set: `rtk+lrc:balanced+standard` (`+` or `,`
+/// separated, whitespace tolerated). Order is preserved exactly.
+pub fn parse_pipeline(raw: &str) -> Result<Vec<Stage>, String> {
+    let parts: Vec<&str> = raw
+        .split(['+', ','])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err("empty compression pipeline".to_string());
+    }
+    if parts.len() > MAX_PIPELINE_STAGES {
+        return Err(format!(
+            "compression pipeline has {} stages, at most {MAX_PIPELINE_STAGES} allowed",
+            parts.len()
+        ));
+    }
+    parts.iter().map(|part| Stage::parse(part)).collect()
+}
+
+/// Parse a pipeline given as a list (config/dashboard JSON). Each entry
+/// may itself be a `a+b` set; entries flatten in order. An empty list is
+/// a valid "no pipeline" and parses to zero stages.
+pub fn parse_pipeline_list(raw: &[String]) -> Result<Vec<Stage>, String> {
+    let mut stages = Vec::new();
+    for entry in raw {
+        if entry.trim().is_empty() {
+            continue;
+        }
+        stages.extend(parse_pipeline(entry)?);
+        if stages.len() > MAX_PIPELINE_STAGES {
+            return Err(format!(
+                "compression pipeline has more than {MAX_PIPELINE_STAGES} stages"
+            ));
+        }
+    }
+    Ok(stages)
+}
+
+/// Canonical stage specs of a stored pipeline list; invalid stored
+/// entries (hand-edited config) resolve to no pipeline rather than
+/// erroring a request.
+fn stored_pipeline(raw: &[String]) -> Vec<Stage> {
+    parse_pipeline_list(raw).unwrap_or_default()
+}
+
+/// The resolved compression plan for one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub stages: Vec<Stage>,
+    pub source: PlanSource,
+    /// True when the stages came from a preset set (header/config/auto
+    /// pipeline), even a one-stage set: the response header then uses
+    /// the `pipeline=...` form and the post-translation pass is frozen.
+    pub is_pipeline: bool,
+}
+
+impl Plan {
+    /// Headline mode for compat surfaces: the last stage's mode, or
+    /// `Off` when no stage runs.
+    pub fn mode(&self) -> CompressionMode {
+        self.stages
+            .last()
+            .map(|stage| stage.mode)
+            .unwrap_or(CompressionMode::Off)
+    }
+
+    fn single(mode: CompressionMode, source: PlanSource) -> Self {
+        let stages = if mode == CompressionMode::Off {
+            Vec::new()
+        } else {
+            vec![Stage {
+                mode,
+                profile: None,
+                spec: mode.as_str().to_string(),
+            }]
+        };
+        Self { stages, source, is_pipeline: false }
+    }
+
+    fn pipeline(stages: Vec<Stage>, source: PlanSource) -> Self {
+        Self { stages, source, is_pipeline: true }
+    }
+}
+
+/// Resolve the effective plan. See the module docs for precedence.
+pub fn resolve_plan(
+    config: &CompressionConfig,
+    header: Option<&str>,
+    estimated_tokens: i64,
+) -> Plan {
     // 1. master off = hard kill
     if !config.enabled {
-        return (CompressionMode::Off, PlanSource::Off);
+        return Plan::single(CompressionMode::Off, PlanSource::Off);
     }
     // 2. explicit request header wins over every operator layer
     if let Some(h) = header.map(str::trim).filter(|h| !h.is_empty()) {
         let lower = h.to_ascii_lowercase();
         if lower == "off" {
-            return (CompressionMode::Off, PlanSource::RequestHeader);
+            return Plan::single(CompressionMode::Off, PlanSource::RequestHeader);
         }
         if lower == "default" {
-            return (config.default_mode, PlanSource::RequestHeader);
-        }
-        // `lrc:<profile>` selects the LRC engine and overrides the profile for
-        // this request only (per-request grey release without touching the
-        // global configuration).
-        if let Some(rest) = lower.strip_prefix("lrc:") {
-            if lrc::Profile::parse(rest).is_some() {
-                return (CompressionMode::Lrc, PlanSource::RequestHeader);
+            let configured = stored_pipeline(&config.pipeline);
+            if !configured.is_empty() {
+                return Plan::pipeline(configured, PlanSource::RequestHeader);
             }
+            return Plan::single(config.default_mode, PlanSource::RequestHeader);
         }
-        if let Some(m) = CompressionMode::parse(&lower) {
-            return (m, PlanSource::RequestHeader);
+        if lower.contains('+') || lower.contains(',') {
+            if let Ok(stages) = parse_pipeline(&lower) {
+                return Plan::pipeline(stages, PlanSource::RequestHeader);
+            }
+            // An invalid preset set falls through like any unknown header
+            // value (never error a request over a compression hint).
+        } else if let Ok(stage) = Stage::parse(&lower) {
+            return Plan {
+                stages: vec![stage],
+                source: PlanSource::RequestHeader,
+                is_pipeline: false,
+            };
         }
         // unknown header values fall through (never error)
     }
     // 3. auto-trigger (large prompt)
     if config.auto_trigger_tokens > 0 && estimated_tokens >= config.auto_trigger_tokens {
-        return (config.auto_trigger_mode, PlanSource::AutoTrigger);
+        let auto = stored_pipeline(&config.auto_trigger_pipeline);
+        if !auto.is_empty() {
+            return Plan::pipeline(auto, PlanSource::AutoTrigger);
+        }
+        return Plan::single(config.auto_trigger_mode, PlanSource::AutoTrigger);
     }
-    (config.default_mode, PlanSource::Default)
+    // 4. configured pipeline, else the single default mode
+    let configured = stored_pipeline(&config.pipeline);
+    if !configured.is_empty() {
+        return Plan::pipeline(configured, PlanSource::Default);
+    }
+    Plan::single(config.default_mode, PlanSource::Default)
+}
+
+/// Resolve the effective mode (parity: `resolveBasePlan`). Compat
+/// wrapper over [`resolve_plan`]: a pipeline reports its last stage.
+pub fn resolve_mode(config: &CompressionConfig, header: Option<&str>, estimated_tokens: i64) -> (CompressionMode, PlanSource) {
+    let plan = resolve_plan(config, header, estimated_tokens);
+    (plan.mode(), plan.source)
 }
 
 
@@ -447,6 +687,27 @@ pub struct Applied {
     /// compute it (auto-trigger probe or stats). Lets the caller reuse the
     /// number instead of re-walking the body; `None` means not computed.
     pub body_tokens: Option<i64>,
+    /// Per-stage measured report, in execution order. One entry for a
+    /// single-mode run, one per stage for a pipeline, empty when no
+    /// engine ran.
+    pub pipeline: Vec<StageReport>,
+    /// A preset-set pipeline ran on this body: its bytes are frozen, so
+    /// the post-translation pass must not re-run compression over the
+    /// translated shape (cache-prefix safety + no double application).
+    pub pipeline_ran: bool,
+}
+
+/// One stage's measured effect on the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageReport {
+    pub stage: String,
+    pub original_tokens: i64,
+    pub compressed_tokens: i64,
+    /// Idempotence guard: input hash already equalled this stage's
+    /// earlier output hash, so the stage did not run again.
+    pub skipped_idempotent: bool,
+    /// `revert_if_grew` rolled this stage back to its exact input.
+    pub reverted: bool,
 }
 
 /// llmtrim's auto-revert gate, factored out so it can be tested directly.
@@ -482,10 +743,8 @@ fn mode_decided_without_estimate(config: &CompressionConfig, header: Option<&str
     let lower = h.to_ascii_lowercase();
     lower == "off"
         || lower == "default"
-        || lower
-            .strip_prefix("lrc:")
-            .is_some_and(|rest| lrc::Profile::parse(rest).is_some())
-        || CompressionMode::parse(&lower).is_some()
+        || Stage::parse(&lower).is_ok()
+        || parse_pipeline(&lower).is_ok()
 }
 
 /// Resolve the plan, estimating the body only when the auto-trigger needs
@@ -494,65 +753,84 @@ fn plan(
     body: &Value,
     config: &CompressionConfig,
     header: Option<&str>,
-) -> (CompressionMode, PlanSource, Option<i64>) {
+) -> (Plan, Option<i64>) {
     let estimated = if mode_decided_without_estimate(config, header) {
         None
     } else {
         Some(estimate_body_tokens(body))
     };
-    let (mode, source) = resolve_mode(config, header, estimated.unwrap_or(0));
-    (mode, source, estimated)
+    let plan = resolve_plan(config, header, estimated.unwrap_or(0));
+    (plan, estimated)
 }
 
 /// Apply compression to an inbound chat body (pre-upstream-translation).
 /// Engines operate on the `messages` array; claude `system` field passes
 /// through untouched (the original preserves the system prompt separately).
 pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> Applied {
-    let (mode, source, estimated) = plan(body, config, header);
-    if mode == CompressionMode::Off || !body.get("messages").is_some_and(Value::is_array) {
+    let (plan, estimated) = plan(body, config, header);
+    let mode = plan.mode();
+    if plan.stages.is_empty() || !body.get("messages").is_some_and(Value::is_array) {
         // No engine runs: one clone for the owned result, no estimate walk
         // beyond what the plan already needed.
         return Applied {
             body: body.clone(),
             mode,
-            source,
+            source: plan.source,
             stats: None,
             response_header: (mode != CompressionMode::Off)
                 .then(|| format!("{}; source=skipped", mode.as_str())),
             body_tokens: estimated,
+            pipeline: Vec::new(),
+            pipeline_ran: false,
         };
     }
-    apply_engine(body.clone(), config, header, mode, source, estimated)
+    apply_plan(body.clone(), config, plan, estimated)
 }
 
 /// [`apply`] for a caller that owns the body: when no engine runs the body
 /// is handed back as-is — no clone, no estimate — which makes the
 /// compression-off request path free.
 pub fn apply_owned(body: Value, config: &CompressionConfig, header: Option<&str>) -> Applied {
-    let (mode, source, estimated) = plan(&body, config, header);
-    if mode == CompressionMode::Off || !body.get("messages").is_some_and(Value::is_array) {
+    let (plan, estimated) = plan(&body, config, header);
+    let mode = plan.mode();
+    if plan.stages.is_empty() || !body.get("messages").is_some_and(Value::is_array) {
         return Applied {
             body,
             mode,
-            source,
+            source: plan.source,
             stats: None,
             response_header: (mode != CompressionMode::Off)
                 .then(|| format!("{}; source=skipped", mode.as_str())),
             body_tokens: estimated,
+            pipeline: Vec::new(),
+            pipeline_ran: false,
         };
     }
-    apply_engine(body, config, header, mode, source, estimated)
+    apply_plan(body, config, plan, estimated)
 }
 
-/// Run the selected engine over an owned body that has a `messages` array.
-fn apply_engine(
+/// Outcome of one stage over an owned body.
+struct StageOutcome {
+    body: Value,
+    stats: Option<CompressionStats>,
+    lrc_profile: Option<lrc::Profile>,
+    lrc_violations: usize,
+    lrc_never_worse: bool,
+    reverted: bool,
+    original_tokens: i64,
+    compressed_tokens: i64,
+}
+
+/// Run one stage (one existing engine, its existing content scope) over
+/// an owned body that has a `messages` array, with the per-stage
+/// `revert_if_grew` gate: a stage that grows the body is rolled back to
+/// its exact input bytes.
+fn run_stage(
     body: Value,
     config: &CompressionConfig,
-    header: Option<&str>,
-    mode: CompressionMode,
-    source: PlanSource,
+    stage: &Stage,
     estimated: Option<i64>,
-) -> Applied {
+) -> StageOutcome {
     // The auto-trigger probe already measured the original body; stats
     // reuse that number instead of walking it a second time.
     let original_tokens = estimated.unwrap_or_else(|| estimate_body_tokens(&body));
@@ -562,7 +840,7 @@ fn apply_engine(
     // `restore` undoes the engine's edit if the auto-revert gate fires,
     // without cloning the whole body up front: Standard/Rtk only replace
     // `messages`, Lrc produces a fresh body and keeps the original intact.
-    let (mut out, mut stats, restore): (Value, Option<CompressionStats>, Restore) = match mode {
+    let (mut out, mut stats, restore): (Value, Option<CompressionStats>, Restore) = match stage.mode {
         CompressionMode::Standard => {
             let (msgs, stats) = caveman::caveman_compress(&body["messages"], &config.caveman_config());
             let mut out = body;
@@ -577,17 +855,11 @@ fn apply_engine(
             (out, Some(stats), Restore::Messages(original_messages))
         }
         CompressionMode::Lrc => {
-            // per-request LRC profile override (`x-omniroute-compression: lrc:<profile>`)
-            let request_profile = header
-                .map(|h| h.trim().to_ascii_lowercase())
-                .and_then(|h| {
-                    h.strip_prefix("lrc:")
-                        .and_then(lrc::Profile::parse)
-                        .or_else(|| CompressionMode::legacy_profile(&h).and_then(lrc::Profile::parse))
-                });
             let mut cfg = config.lrc_config();
-            if let Some(p) = request_profile {
-                let mut preset = lrc::LrcConfig::preset(p);
+            if let Some(profile) = stage.profile {
+                // `lrc:<profile>` (or a legacy removed-mode name) overrides
+                // the configured profile for this stage only.
+                let mut preset = lrc::LrcConfig::preset(profile);
                 preset.dump = cfg.dump.clone();
                 cfg = preset;
             }
@@ -601,7 +873,7 @@ fn apply_engine(
                 None => (body, None, Restore::None),
             }
         }
-        CompressionMode::Off => unreachable!("apply_engine called with Off"),
+        CompressionMode::Off => unreachable!("run_stage called with Off"),
     };
 
     if let Some(s) = stats.as_mut() {
@@ -615,21 +887,12 @@ fn apply_engine(
         };
     }
 
-    let mut response_header = format!("{}; source={}", mode.as_str(), source.as_str());
-
-    // llmtrim's auto-revert rule: never let a stage make the request worse.
-    //
-    // llmtrim gates every `InputTokens` stage (`pipeline.rs`, "No net token
-    // win: revert") — a transform that does not reduce net input tokens is
-    // rolled back to the exact pre-stage snapshot. The baseline applied one
-    // mode with no such check, so a mode could in principle hand back a body
-    // larger than the one it received and still report it as a compression.
-    // This rule makes "compression never increases tokens" an invariant of the
-    // whole pipeline rather than a property each engine happens to have.
-    //
-    // `revert=1` is surfaced in the response header so operators can see which
-    // requests the gate caught.
-    let auto_reverted = match stats.as_mut() {
+    // llmtrim's auto-revert rule, per stage: never let a stage make the
+    // request worse. A transform that grows net input tokens is rolled
+    // back to the exact pre-stage snapshot, so "compression never
+    // increases tokens" holds for every stage of a stack, not just the
+    // stack as a whole.
+    let reverted = match stats.as_mut() {
         Some(s) if s.compressed_tokens > s.original_tokens => {
             match restore {
                 Restore::Messages(original_messages) => out["messages"] = original_messages,
@@ -642,53 +905,207 @@ fn apply_engine(
         }
         _ => false,
     };
-    if auto_reverted {
-        response_header.push_str("; revert=1");
+    let compressed_tokens = stats
+        .as_ref()
+        .map(|s| s.compressed_tokens)
+        .unwrap_or(original_tokens);
+    StageOutcome {
+        body: out,
+        stats,
+        lrc_profile,
+        lrc_violations,
+        lrc_never_worse,
+        reverted,
+        original_tokens,
+        compressed_tokens,
+    }
+}
+
+/// SHA-256 of the body's canonical JSON bytes, for the pipeline
+/// idempotence guard. Key order is the body's own (`preserve_order`), so
+/// equal hashes mean byte-identical serialisations.
+fn body_hash(body: &Value) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(body).unwrap_or_default();
+    Sha256::digest(&bytes).into()
+}
+
+/// Execute a resolved plan: one stage keeps the historic single-mode
+/// header; a preset set runs its stages in written order with the
+/// idempotence guard and a per-stage measured report.
+fn apply_plan(
+    body: Value,
+    config: &CompressionConfig,
+    plan: Plan,
+    estimated: Option<i64>,
+) -> Applied {
+    if !plan.is_pipeline {
+        let stage = plan.stages[0].clone();
+        let outcome = run_stage(body, config, &stage, estimated);
+        let mut response_header =
+            format!("{}; source={}", stage.mode.as_str(), plan.source.as_str());
+        if outcome.reverted {
+            response_header.push_str("; revert=1");
+        }
+        if let Some(s) = &outcome.stats {
+            if let Some(annotation) = format_compression_annotation(s) {
+                response_header.push_str("; ");
+                response_header.push_str(&annotation);
+            } else if s.original_tokens > 0 {
+                response_header
+                    .push_str(&format!("; tokens={}->{}", s.original_tokens, s.compressed_tokens));
+            }
+            if let Some(profile) = outcome.lrc_profile {
+                response_header.push_str(&format!("; profile={}", profile.as_str()));
+                let buckets: Vec<String> = s
+                    .buckets
+                    .iter()
+                    .filter(|(_, o, c)| o > c)
+                    .map(|(b, o, c)| format!("{}={}->{}", b, o, c))
+                    .collect();
+                if !buckets.is_empty() {
+                    response_header.push_str(&format!("; buckets: {}", buckets.join(", ")));
+                }
+                if outcome.lrc_violations > 0 {
+                    response_header.push_str(&format!("; gates={}", outcome.lrc_violations));
+                }
+                if outcome.lrc_never_worse {
+                    response_header.push_str("; never-worse");
+                }
+            }
+        }
+        return Applied {
+            body: outcome.body,
+            mode: stage.mode,
+            source: plan.source,
+            body_tokens: Some(outcome.compressed_tokens),
+            pipeline: vec![StageReport {
+                stage: stage.spec.clone(),
+                original_tokens: outcome.original_tokens,
+                compressed_tokens: outcome.compressed_tokens,
+                skipped_idempotent: false,
+                reverted: outcome.reverted,
+            }],
+            pipeline_ran: false,
+            stats: outcome.stats,
+            response_header: Some(response_header),
+        };
     }
 
-    if let Some(s) = &stats {
-        if let Some(annotation) = format_compression_annotation(s) {
-            response_header.push_str("; ");
-            response_header.push_str(&annotation);
-        } else if s.original_tokens > 0 {
-            response_header.push_str(&format!("; tokens={}->{}", s.original_tokens, s.compressed_tokens));
+    // Stacked pipeline. Deterministic: written order, each stage sees
+    // exactly the previous stage's output bytes.
+    let original_tokens = estimated.unwrap_or_else(|| estimate_body_tokens(&body));
+    let mut current = body;
+    let mut current_tokens = original_tokens;
+    let mut reports: Vec<StageReport> = Vec::with_capacity(plan.stages.len());
+    // stage spec -> hashes that stage has already produced in this run,
+    // and hashes it has already consumed. Either match means these exact
+    // bytes have already been through this stage.
+    let mut produced: std::collections::HashMap<String, std::collections::HashSet<[u8; 32]>> =
+        std::collections::HashMap::new();
+    let mut consumed: std::collections::HashMap<String, std::collections::HashSet<[u8; 32]>> =
+        std::collections::HashMap::new();
+    let mut aggregate: Option<CompressionStats> = None;
+    for stage in &plan.stages {
+        let input_hash = body_hash(&current);
+        if produced
+            .get(&stage.spec)
+            .is_some_and(|hashes| hashes.contains(&input_hash))
+            || consumed
+                .get(&stage.spec)
+                .is_some_and(|hashes| hashes.contains(&input_hash))
+        {
+            // Measured double-application guard: these exact bytes are
+            // already this stage's output; running it again could only
+            // re-transform its own work (and break the frozen prefix).
+            reports.push(StageReport {
+                stage: stage.spec.clone(),
+                original_tokens: current_tokens,
+                compressed_tokens: current_tokens,
+                skipped_idempotent: true,
+                reverted: false,
+            });
+            continue;
         }
-        if let Some(p) = lrc_profile {
-            response_header.push_str(&format!("; profile={}", p.as_str()));
-            let buckets: Vec<String> = s
-                .buckets
-                .iter()
-                .filter(|(_, o, c)| o > c)
-                .map(|(b, o, c)| format!("{}={}->{}", b, o, c))
-                .collect();
-            if !buckets.is_empty() {
-                response_header.push_str(&format!("; buckets: {}", buckets.join(", ")));
-            }
-            if lrc_violations > 0 {
-                response_header.push_str(&format!("; gates={}", lrc_violations));
-            }
-            if lrc_never_worse {
-                response_header.push_str("; never-worse");
+        consumed
+            .entry(stage.spec.clone())
+            .or_default()
+            .insert(input_hash);
+        let outcome = run_stage(current, config, stage, Some(current_tokens));
+        current = outcome.body;
+        current_tokens = outcome.compressed_tokens;
+        produced
+            .entry(stage.spec.clone())
+            .or_default()
+            .insert(body_hash(&current));
+        reports.push(StageReport {
+            stage: stage.spec.clone(),
+            original_tokens: outcome.original_tokens,
+            compressed_tokens: outcome.compressed_tokens,
+            skipped_idempotent: false,
+            reverted: outcome.reverted,
+        });
+        if let Some(stage_stats) = outcome.stats {
+            match &mut aggregate {
+                None => aggregate = Some(stage_stats),
+                Some(total) => {
+                    total.techniques_used.extend(stage_stats.techniques_used);
+                    total.rules_applied.extend(stage_stats.rules_applied);
+                    total.buckets.extend(stage_stats.buckets);
+                    if stage_stats.calibrated.is_some() {
+                        total.calibrated = stage_stats.calibrated;
+                    }
+                }
             }
         }
     }
-    // After a revert the body is the original again and compressed_tokens
-    // was normalised to original_tokens, so either way the stats number
-    // describes the returned body. No stats (LRC no-op): body unchanged,
-    // original_tokens describes it.
-    let body_tokens = Some(
-        stats
-            .as_ref()
-            .map(|s| s.compressed_tokens)
-            .unwrap_or(original_tokens),
+    if let Some(total) = &mut aggregate {
+        total.original_tokens = original_tokens;
+        total.compressed_tokens = current_tokens;
+        total.savings_percent = if original_tokens > 0 {
+            ((original_tokens - current_tokens) as f64 / original_tokens as f64 * 10000.0)
+                .round()
+                / 100.0
+        } else {
+            0.0
+        };
+    }
+    let specs: Vec<&str> = plan.stages.iter().map(|stage| stage.spec.as_str()).collect();
+    let stage_entries: Vec<String> = reports
+        .iter()
+        .map(|report| {
+            if report.skipped_idempotent {
+                format!("{}:skip-idempotent", report.stage)
+            } else if report.reverted {
+                format!(
+                    "{}:{}->{}(revert)",
+                    report.stage, report.original_tokens, report.compressed_tokens
+                )
+            } else {
+                format!(
+                    "{}:{}->{}",
+                    report.stage, report.original_tokens, report.compressed_tokens
+                )
+            }
+        })
+        .collect();
+    let response_header = format!(
+        "pipeline={}; source={}; tokens={}->{}; stages={}",
+        specs.join("+"),
+        plan.source.as_str(),
+        original_tokens,
+        current_tokens,
+        stage_entries.join(",")
     );
     Applied {
-        body: out,
-        mode,
-        source,
-        stats,
+        body: current,
+        mode: plan.mode(),
+        source: plan.source,
+        stats: aggregate,
         response_header: Some(response_header),
-        body_tokens,
+        body_tokens: Some(current_tokens),
+        pipeline: reports,
+        pipeline_ran: true,
     }
 }
 
@@ -858,6 +1275,190 @@ mod tests {
         assert_eq!(CompressionMode::parse("aggressive"), Some(CompressionMode::Lrc));
         assert_eq!(CompressionMode::parse("ultra"), Some(CompressionMode::Lrc));
         assert_eq!(CompressionMode::legacy_profile("ultra"), Some("extreme"));
+    }
+
+    fn pipeline_body() -> Value {
+        let log: String = (0..300)
+            .map(|i| format!("$ cargo build step {i} compiling module_{i} with warnings\n"))
+            .collect();
+        json!({"model": "m", "messages": [
+            {"role": "system", "content": "you are a terse coding assistant, thanks please"},
+            {"role": "user", "content": "thanks, sure, absolutely please go ahead and fix the login bug quickly, the session token expiry breaks the automated nightly tests every single time and it is really quite extremely annoying to deal with today"},
+            {"role": "tool", "content": log},
+            {"role": "user", "content": "and now the live instruction that must stay verbatim for the current turn"}
+        ]})
+    }
+
+    #[test]
+    fn pipeline_specs_parse_canonically_and_reject_bad_sets() {
+        let stages = parse_pipeline(" rtk + LRC:Balanced, lite + aggressive ").unwrap();
+        let specs: Vec<&str> = stages.iter().map(|s| s.spec.as_str()).collect();
+        assert_eq!(specs, ["rtk", "lrc:balanced", "rtk", "lrc:aggressive"]);
+        assert!(parse_pipeline("").is_err());
+        assert!(parse_pipeline("off").is_err(), "off is not a stage");
+        assert!(parse_pipeline("rtk+off").is_err());
+        assert!(parse_pipeline("rtk+bogus").is_err());
+        assert!(parse_pipeline("lrc:bogus").is_err());
+        assert!(parse_pipeline(&"rtk+".repeat(9)).is_err(), "stage cap");
+        // List form flattens `a+b` entries and allows the empty clear.
+        let listed = parse_pipeline_list(&["rtk+standard".into(), "lrc".into()]).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(parse_pipeline_list(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pipeline_executes_in_written_order_with_measured_stages() {
+        let body = pipeline_body();
+        let forward = apply(&body, &config(), Some("standard+rtk"));
+        let reverse = apply(&body, &config(), Some("rtk+standard"));
+        assert!(forward.pipeline_ran && reverse.pipeline_ran);
+        let names = |a: &Applied| {
+            a.pipeline.iter().map(|r| r.stage.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&forward), ["standard", "rtk"]);
+        assert_eq!(names(&reverse), ["rtk", "standard"]);
+        // Order is real, not just reported: the first stage's measured
+        // output differs because each engine shrinks a different part.
+        assert_ne!(
+            forward.pipeline[0].compressed_tokens,
+            reverse.pipeline[0].compressed_tokens,
+            "first-stage output must depend on which stage ran first"
+        );
+        for applied in [&forward, &reverse] {
+            assert_eq!(applied.pipeline[0].original_tokens, applied.stats.as_ref().unwrap().original_tokens);
+            assert_eq!(applied.pipeline[1].original_tokens, applied.pipeline[0].compressed_tokens);
+            assert!(applied.pipeline[1].compressed_tokens < applied.pipeline[0].original_tokens);
+            let header = applied.response_header.as_deref().unwrap();
+            assert!(header.starts_with("pipeline="), "{header}");
+            assert!(header.contains("stages="), "{header}");
+            // Cache-prefix scope: system + live turn verbatim in both orders.
+            assert_eq!(applied.body["messages"][0]["content"], body["messages"][0]["content"]);
+            assert_eq!(applied.body["messages"][3]["content"], body["messages"][3]["content"]);
+        }
+    }
+
+    #[test]
+    fn pipeline_idempotence_guard_skips_double_application() {
+        let body = pipeline_body();
+        let once = apply(&body, &config(), Some("rtk+standard"));
+        // Adjacent duplicate: input hash is exactly rtk's output hash.
+        let stacked = apply(&body, &config(), Some("rtk+rtk+standard"));
+        assert_eq!(stacked.pipeline.len(), 3);
+        assert!(
+            stacked.pipeline[1].skipped_idempotent,
+            "second stage input is rtk's own output: {:?}",
+            stacked.pipeline
+        );
+        assert_eq!(stacked.body, once.body, "skipped stage changes no bytes");
+        assert!(stacked
+            .response_header
+            .as_deref()
+            .unwrap()
+            .contains("rtk:skip-idempotent"));
+        // Duplicate after an intervening edit: standard changed the body,
+        // so rtk legitimately re-checks — and is a measured no-op, after
+        // which a repeated standard sees its own output hash and skips.
+        let restacked = apply(&body, &config(), Some("rtk+standard+rtk+standard"));
+        assert!(!restacked.pipeline[2].skipped_idempotent);
+        assert_eq!(
+            restacked.pipeline[2].compressed_tokens,
+            restacked.pipeline[2].original_tokens,
+            "re-run on already-capped tool content changes nothing"
+        );
+        assert!(
+            restacked.pipeline[3].skipped_idempotent,
+            "fourth stage input is standard's own output: {:?}",
+            restacked.pipeline
+        );
+        assert_eq!(restacked.body, once.body);
+        // Applying the whole pipeline again to its own output is a no-op
+        // on this corpus (measured, not assumed).
+        let twice = apply(&once.body, &config(), Some("rtk+standard"));
+        assert_eq!(twice.body, once.body, "pipeline is idempotent end to end");
+    }
+
+    #[test]
+    fn pipeline_reverts_a_stage_that_grows_the_body() {
+        // rtk capped to 2 lines: the elision marker costs more tokens
+        // than the one short line it removes, so the stage grows the
+        // body and must roll back to its exact input.
+        let mut c = config();
+        c.rtk_max_lines = 2;
+        let body = json!({"messages": [
+            {"role": "tool", "content": "$ a\n$ b\n$ c"},
+            {"role": "user", "content": "thanks, sure, absolutely please go ahead and fix the login bug quickly, the session token expiry breaks the automated nightly tests every single time and it is really quite extremely annoying to deal with today"},
+            {"role": "user", "content": "live turn stays verbatim"}
+        ]});
+        let applied = apply(&body, &c, Some("rtk+standard"));
+        assert!(applied.pipeline[0].reverted, "{:?}", applied.pipeline);
+        assert_eq!(
+            applied.pipeline[0].compressed_tokens,
+            applied.pipeline[0].original_tokens
+        );
+        assert_eq!(
+            applied.body["messages"][0]["content"], body["messages"][0]["content"],
+            "reverted stage restores exact input bytes"
+        );
+        assert!(applied
+            .response_header
+            .as_deref()
+            .unwrap()
+            .contains("(revert)"));
+    }
+
+    #[test]
+    fn pipeline_precedence_header_auto_config_default() {
+        let mut c = config();
+        c.pipeline = vec!["rtk".into(), "standard".into()];
+        // Configured pipeline beats default_mode.
+        let plan = resolve_plan(&c, None, 0);
+        assert!(plan.is_pipeline && plan.source == PlanSource::Default);
+        assert_eq!(plan.stages.len(), 2);
+        // Header single mode beats configured pipeline; header pipeline
+        // beats both; header `default` means the configured pipeline.
+        let plan = resolve_plan(&c, Some("lrc"), 0);
+        assert!(!plan.is_pipeline && plan.mode() == CompressionMode::Lrc);
+        let plan = resolve_plan(&c, Some("standard+rtk"), 0);
+        assert!(plan.is_pipeline && plan.source == PlanSource::RequestHeader);
+        assert_eq!(plan.stages[0].spec, "standard");
+        let plan = resolve_plan(&c, Some("default"), 0);
+        assert!(plan.is_pipeline && plan.stages.len() == 2);
+        // Invalid pipeline header falls through to the configured set.
+        let plan = resolve_plan(&c, Some("rtk+bogus"), 0);
+        assert!(plan.is_pipeline && plan.source == PlanSource::Default);
+        // Auto-trigger pipeline beats configured pipeline.
+        c.auto_trigger_tokens = 100;
+        c.auto_trigger_pipeline = vec!["lrc:conservative".into()];
+        let plan = resolve_plan(&c, None, 5000);
+        assert!(plan.is_pipeline && plan.source == PlanSource::AutoTrigger);
+        assert_eq!(plan.stages[0].spec, "lrc:conservative");
+        // Master off kills every layer.
+        c.enabled = false;
+        let plan = resolve_plan(&c, Some("rtk+standard"), 5000);
+        assert!(plan.stages.is_empty() && plan.mode() == CompressionMode::Off);
+    }
+
+    #[test]
+    fn pipeline_config_toml_and_env_round_trip() {
+        let toml = json!({
+            "enabled": true,
+            "pipeline": ["rtk", "lrc:balanced"],
+            "auto_trigger_pipeline": "standard+rtk"
+        });
+        let c = CompressionConfig::from_toml_and_env(Some(&toml), &|_| None);
+        assert_eq!(c.pipeline, ["rtk", "lrc:balanced"]);
+        assert_eq!(c.auto_trigger_pipeline, ["standard", "rtk"]);
+        // Serialised form (dashboard persist) carries both lists.
+        let out = serde_json::to_value(&c).unwrap();
+        assert_eq!(out["pipeline"], json!(["rtk", "lrc:balanced"]));
+        assert_eq!(out["auto_trigger_pipeline"], json!(["standard", "rtk"]));
+        let env = |name: &str| match name {
+            "OMNIROUTE_COMPRESSION_PIPELINE" => Some("lrc:extreme+rtk".to_string()),
+            _ => None,
+        };
+        let c = CompressionConfig::from_toml_and_env(None, &env);
+        assert!(c.enabled);
+        assert_eq!(c.pipeline, ["lrc:extreme", "rtk"]);
     }
 
     #[test]
