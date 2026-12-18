@@ -993,7 +993,7 @@
                     <option value="generic">Generic — [SECRET:unknown:1]</option>
                   </select><//>
                 <p class="sys-note">Example: <code>sk-randomkeythatwereusingasreference</code>
-                  becomes <code>sk-ran…ence</code> to the provider, saved as
+                  becomes <code>sk-ran…ence (masked, use as-is)</code> to the provider, saved as
                   <code>SECRET:1</code> here, and printed back the same masked way —
                   or restored in full in your final answer, depending on the mode above.
                   Prefixes like Cloudflare's <code>cfat</code> stay visible because they
@@ -1014,8 +1014,9 @@
                   <code>[SECRET:unknown:1]</code> — with nearby words used only as a hint
                   (for example “token router key” becomes <code>[SECRET:token-router:1]</code>),
                   never a guessed provider name like openai.</p>
-                <p class="sys-note">The explanatory note to the model is added <strong>only when a secret was actually found</strong> in that request.
-                  No secret, no note, no wasted tokens.</p>
+                <p class="sys-note">No extra note is injected for the model — the short
+                  <code>(masked, use as-is)</code> sits right next to the masked secret,
+                  and only where a secret was actually found. No secret, no note, no wasted tokens.</p>
                 ${Object.keys(counters).length ? html`<p class="sys-note">Masked so far:
                   ${Object.entries(counters).map(([k, v]) => k + ' ' + v).join(' · ')}</p>` : null}
                 <p class="sys-note">Detection is risk reduction, not a guarantee:
