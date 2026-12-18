@@ -99,6 +99,8 @@
     acctShown: 25,
     listShown: 50,
     openGroups: {},
+    selection: null,
+    learned: null,
   };
 
   const SEVERITIES = [['', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['healthy', 'Healthy'], ['unknown', 'Unknown']];
@@ -320,8 +322,95 @@
       <div class="ui-card-body"><div class="pq-agg">${cards.join('')}</div></div></div>`;
   }
 
+  const fmtInt = (n) => (Number(n) || 0).toLocaleString('en-US');
+  const fmtTok = (n) => {
+    const v = Number(n) || 0;
+    if (v >= 1e6) return (v / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+    if (v >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
+    return String(v);
+  };
+
+  // Smart account selection (GET /v1/quota/selection): cache-affinity pins,
+  // hit rate, estimated cache savings. Settings live in Settings (selection
+  // group via PATCH /v1/settings); this panel is read-only state.
+  function selectionHtml() {
+    const s = state.selection;
+    if (!s) return '';
+    const pct = s.affinityHitRate == null ? null : Math.round(Number(s.affinityHitRate) * 1000) / 10;
+    const reasons = s.reasonCounts && typeof s.reasonCounts === 'object'
+      ? Object.entries(s.reasonCounts).filter(([, v]) => Number(v) > 0)
+        .sort((a, b) => Number(b[1]) - Number(a[1])) : [];
+    const cell = (label, val) => `<dl class="pq-kpi"><dt>${esc(label)}</dt><dd class="num">${esc(val)}</dd></dl>`;
+    return `<div class="ui-card"><div class="ui-card-head"><h2>Account selection</h2>
+      <span class="ui-muted ui-small">mode ${esc(s.mode || 'smart')} · conversations stay pinned to one account so its prompt cache stays warm; new ones spread by quota headroom. Change mode/thresholds in Settings.</span></div>
+      <div class="ui-card-body">
+      <div class="pq-kpis">
+        ${cell('Selections', fmtInt(s.selections))}
+        ${cell('Affinity hit rate', pct == null ? '—' : pct + '%')}
+        ${cell('Pinned conversations', fmtInt(s.pins))}
+        ${cell('Est. cache saved', fmtTok(s.estCacheSavedTokens) + ' tok')}
+        ${cell('Cold ingest', fmtTok(s.coldIngestTokens) + ' tok')}
+      </div>
+      <div class="ui-small ui-muted">Affinity hits ${fmtInt(s.affinityHits)} · group hits ${fmtInt(s.affinityGroupHits)} ·
+        pins broken for headroom ${fmtInt(s.affinityBroken)} · new conversations ${fmtInt(s.newConversations)} ·
+        spreads ${fmtInt(s.spreads)} · pin TTL ${fmtInt(s.affinityTtlSeconds)}s ·
+        break below ${Math.round((Number(s.breakHeadroomThreshold) || 0) * 100)}% headroom · hysteresis ${esc(s.hysteresis == null ? '—' : s.hysteresis)}
+        ${reasons.length ? ' · reasons: ' + reasons.map(([k, v]) => esc(k) + ' ' + fmtInt(v)).join(', ') : ''}</div>
+      </div></div>`;
+  }
+
+  // Learned rate limits (GET /v1/quota/learned): smart-429 intervals
+  // [lower, upper] per provider+model dimension with confidence, plus
+  // active per-key cooldowns. Estimates, labelled as such; user limits
+  // are never raised by these.
+  function learnedHtml() {
+    const l = state.learned;
+    if (!l) return '';
+    const models = Array.isArray(l.models) ? l.models : [];
+    const cooldowns = Array.isArray(l.cooldowns) ? l.cooldowns : [];
+    if (!models.length && !cooldowns.length) {
+      return `<div class="ui-card"><div class="ui-card-head"><h2>Learned rate limits</h2></div>
+        <div class="ui-card-body ui-muted">Nothing learned yet — intervals appear after the gateway sees rate-limit (429) responses and narrows each provider+model limit from them.</div></div>`;
+    }
+    const dimLabel = { rpm: 'req/min', rpd: 'req/day', tpm: 'tok/min', tpd: 'tok/day', rph: 'req/hour', tph: 'tok/hour' };
+    const rows = [];
+    for (const m of models) {
+      const dims = m.dimensions && typeof m.dimensions === 'object' ? Object.entries(m.dimensions) : [];
+      if (!dims.length) {
+        rows.push(`<tr><td>${esc(m.provider)}</td><td class="mono">${esc(m.model)}</td>
+          <td>—</td><td class="num">—</td><td class="num">—</td>
+          <td class="num">${fmtInt(m.successes)} ok · ${fmtInt(m.rateLimited)} × 429</td></tr>`);
+      }
+      for (const [dim, iv] of dims) {
+        const range = iv.upper == null ? '≥ ' + fmtInt(iv.lower)
+          : fmtInt(iv.lower) + '–' + fmtInt(iv.upper);
+        rows.push(`<tr><td>${esc(m.provider)}</td><td class="mono">${esc(m.model)}</td>
+          <td>${esc(dimLabel[dim] || dim)}</td><td class="num"><b>${esc(range)}</b></td>
+          <td class="num">${iv.confidence == null ? '—' : Math.round(Number(iv.confidence) * 100) + '%'}</td>
+          <td class="num">${fmtInt(iv.samples)} samples · ${fmtInt(iv.attributed429s)} attributed · ${fmtInt(iv.heuristic429s)} inferred${Number(iv.contradictions) ? ' · ' + fmtInt(iv.contradictions) + ' contradictions' : ''}</td></tr>`);
+      }
+    }
+    const shown = rows.slice(0, 50);
+    return `<div class="ui-card"><div class="ui-card-head"><h2>Learned rate limits</h2>
+      <span class="ui-muted ui-small">estimated from 429s — the true limit sits inside each range; pacing uses these, your own limits always win</span></div>
+      <div class="ui-card-body">
+      ${rows.length ? `<table class="ui-tbl"><thead><tr><th>Provider</th><th>Model</th><th>Limit</th>
+        <th class="num">Estimated range</th><th class="num">Confidence</th><th class="num">Evidence</th></tr></thead>
+        <tbody>${shown.join('')}</tbody></table>
+        ${rows.length > shown.length ? `<div class="ui-small ui-muted">Showing ${shown.length} of ${rows.length} learned intervals.</div>` : ''}` : ''}
+      ${cooldowns.length ? `<h3>Cooling down now (${cooldowns.length})</h3>
+        <table class="ui-tbl"><thead><tr><th>Provider</th><th>Model</th><th>Account</th>
+        <th class="num">Remaining</th><th>Reason</th></tr></thead><tbody>
+        ${cooldowns.slice(0, 50).map((c) => `<tr><td>${esc(c.provider)}</td><td class="mono">${esc(c.model)}</td>
+          <td class="mono">${esc(c.account)}</td>
+          <td class="num">${c.probeClaimed ? 'probing' : Math.ceil((Number(c.cooldownRemainingMs) || 0) / 1000) + 's'}</td>
+          <td>${esc(c.reason || '—')}${Number(c.level) ? ' · level ' + fmtInt(c.level) : ''}</td></tr>`).join('')}
+        </tbody></table>` : ''}
+      </div></div>`;
+  }
+
   function detailHtml() {
-    if (state.detailError) return `<div class="ui-card"><div class="ui-card-body"><div class="ui-error" role="alert">${esc(state.detailError)}</div></div></div>`;
+    if (state.detailError) return `<div class="pq-detail">${selectionHtml()}${learnedHtml()}<div class="ui-card"><div class="ui-card-body"><div class="ui-error" role="alert">${esc(state.detailError)}</div></div></div></div>`;
     const d = state.detail;
     if (!d) return '<div class="ui-card"><div class="ui-card-body ui-muted">Reading account quotas…</div></div>';
     const groups = (d.accountQuotas && d.accountQuotas.groups) || [];
@@ -480,16 +569,20 @@
         <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button><button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
         <div class="ui-card-body"><div class="ui-empty">${icon('account_balance_wallet')}<div>No per-account quota windows reported yet.</div></div></div></div>`;
 
-    return `<div class="pq-detail">${poolCardsHtml(acctRows)}${acct}</div>`;
+    return `<div class="pq-detail">${selectionHtml()}${learnedHtml()}${poolCardsHtml(acctRows)}${acct}</div>`;
   }
 
   async function loadDetail() {
     try {
-      const [accountQuotas, opencodeUsage, opencodeFree] = await Promise.all([
+      const [accountQuotas, opencodeUsage, opencodeFree, selection, learned] = await Promise.all([
         api('/v1/account-quotas').catch(() => null),
         api('/v1/opencode-usage').catch(() => null),
         api('/v1/opencode-free').catch(() => null),
+        api('/v1/quota/selection').catch(() => null),
+        api('/v1/quota/learned').catch(() => null),
       ]);
+      state.selection = selection;
+      state.learned = learned;
       state.detail = { accountQuotas, opencodeUsage, opencodeFree };
       state.detailError = null;
     } catch (e) {
