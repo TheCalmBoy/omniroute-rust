@@ -49,6 +49,13 @@ struct PassthroughCtx {
     routed_model: Option<String>,
     endpoint: String,
     requester: Option<String>,
+    /// Dashboard API-key id that admitted the request (`None` = master key
+    /// or open access). Carried for spend attribution / `noLog`: #127 adds
+    /// `api_key_id` to `RequestLogEntry` and does the accounting inside
+    /// `log_request` — when that lands, pass this id in the entry below
+    /// and drop the `no_log` early-return so spend still records.
+    api_key_id: Option<String>,
+    no_log: bool,
     /// Estimated prompt tokens reserved at admission and settled when the
     /// upstream reports no usage (0 for binary/multipart bodies).
     est_tokens: u64,
@@ -64,11 +71,18 @@ impl PassthroughCtx {
         sub: &str,
         est_tokens: u64,
     ) -> Self {
+        // Resolve the admitting dashboard key once, the same way
+        // `inference_requester` resolves its display name.
+        let key_entry = crate::server::auth::bearer_of(headers)
+            .and_then(|key| state.api_keys.by_key(&key))
+            .filter(|entry| entry.is_active_at(crate::server::security::now_ms()));
         Self {
             model,
             routed_model,
             endpoint: format!("/v1/{sub}"),
             requester: crate::server::auth::inference_requester(state, headers),
+            api_key_id: key_entry.as_ref().map(|entry| entry.id.clone()),
+            no_log: key_entry.is_some_and(|entry| entry.no_log),
             est_tokens,
             started: std::time::Instant::now(),
         }
@@ -82,6 +96,13 @@ impl PassthroughCtx {
         status: u16,
         usage: crate::state::TokenUsage,
     ) {
+        // A `noLog` key leaves no per-request metadata on any surface.
+        // (#127 moves this into `log_request` via `api_key_id`; see the
+        // field comment — spend accounting must still run there.)
+        if self.no_log {
+            return;
+        }
+        let _ = &self.api_key_id;
         state.log_request(crate::state::RequestLogEntry {
             ts_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -159,20 +180,41 @@ fn quota_denied_response(retry_after_ms: u64, limit: &str) -> axum::response::Re
     resp
 }
 
-/// Rewrite a JSON body's `model` from the routing id (`provider/model`,
-/// prefix aliases included) to the provider-native id, exactly like the
-/// chat funnel. Returns the rewritten bytes and the original model string;
-/// `None` when the body is not JSON or carries no prefixed model.
-fn rewrite_json_model(state: &AppState, bytes: &[u8]) -> Option<(Bytes, String, String)> {
-    let mut body: Value = serde_json::from_slice(bytes).ok()?;
-    let model = body.get("model")?.as_str()?.trim().to_string();
-    let parsed = state.parse_model(&model);
-    let provider = parsed.provider?;
-    if parsed.model == model {
+/// The provider-native id for `model` when it is a routing id addressed
+/// to `provider` (`provider/model`, prefix aliases included). `None`
+/// when the prefix names a different provider or the string resolved
+/// through the bare-model alias table: with the provider pinned by
+/// header, a body model like `openai/gpt-4o` sent to an OpenRouter-style
+/// upstream is that upstream's *native* slash id and must be forwarded
+/// verbatim, not stripped to `gpt-4o`.
+fn native_model_for(
+    parsed: &crate::model::ParsedModel,
+    provider: &str,
+) -> Option<String> {
+    if parsed.is_alias || parsed.provider.as_deref() != Some(provider) {
         return None;
     }
-    body["model"] = Value::String(parsed.model.clone());
-    Some((Bytes::from(body.to_string()), model, provider))
+    Some(parsed.model.clone())
+}
+
+/// Rewrite a JSON body's `model` from the routing id for `provider` to
+/// the provider-native id, exactly like the chat funnel. Returns the
+/// rewritten bytes, the original model string and the native id; `None`
+/// when the body is not JSON or its model is not a routing id for this
+/// provider (see [`native_model_for`]).
+fn rewrite_json_model(
+    state: &AppState,
+    bytes: &[u8],
+    provider: &str,
+) -> Option<(Bytes, String, String)> {
+    let mut body: Value = serde_json::from_slice(bytes).ok()?;
+    let model = body.get("model")?.as_str()?.trim().to_string();
+    let native = native_model_for(&state.parse_model(&model), provider)?;
+    if native == model {
+        return None;
+    }
+    body["model"] = Value::String(native.clone());
+    Some((Bytes::from(body.to_string()), model, native))
 }
 
 /// `POST /v1/chat/completions`
@@ -444,14 +486,9 @@ async fn passthrough(
         }
         // JSON bodies still carry the routing id in `model`; the upstream
         // only knows the native id (chat rewrites it the same way).
-        let (bytes, model_label, routed) = match rewrite_json_model(&state, &bytes) {
-            Some((rewritten, model, _)) => {
-                let native = state.parse_model(&model).model;
-                (
-                    rewritten,
-                    model,
-                    Some(format!("{provider}/{native}")),
-                )
+        let (bytes, model_label, routed) = match rewrite_json_model(&state, &bytes, &provider) {
+            Some((rewritten, model, native)) => {
+                (rewritten, model, Some(format!("{provider}/{native}")))
             }
             None => (bytes, format!("{provider}/{sub}"), None),
         };
@@ -1222,16 +1259,20 @@ async fn passthrough_raw(
         if !multipart_has_field(&bytes, "file") {
             return crate::errors::ApiError::new(400, "file is required").into();
         }
-        let native = state.parse_model(model).model;
-        match rewrite_multipart_field(&bytes, "model", &native) {
-            Some(rewritten) => Bytes::from(rewritten),
-            // Framing we do not understand: relay unchanged rather than corrupt.
+        // Only strip a routing prefix addressed to this provider; a
+        // native slash id for another namespace stays verbatim.
+        match native_model_for(&state.parse_model(model), &provider) {
+            Some(native) => match rewrite_multipart_field(&bytes, "model", &native) {
+                Some(rewritten) => Bytes::from(rewritten),
+                // Framing we do not understand: relay unchanged rather than corrupt.
+                None => bytes,
+            },
             None => bytes,
         }
     } else if ct.as_deref().is_some_and(|c| c.contains("json")) {
         // JSON raw routes (speech/tts/ocr): same native-model rewrite as
         // the JSON passthrough surfaces.
-        match rewrite_json_model(&state, &bytes) {
+        match rewrite_json_model(&state, &bytes, &provider) {
             Some((rewritten, _, _)) => rewritten,
             None => bytes,
         }
@@ -1242,8 +1283,9 @@ async fn passthrough_raw(
     let est = if is_json { est_json_tokens(&bytes) } else { 0 };
     let (label, routed) = match &model {
         Some(m) => {
-            let native = state.parse_model(m).model;
-            (m.clone(), Some(format!("{provider}/{native}")))
+            let routed = native_model_for(&state.parse_model(m), &provider)
+                .map(|native| format!("{provider}/{native}"));
+            (m.clone(), routed)
         }
         None => (format!("{provider}/{sub}"), None),
     };
@@ -1495,9 +1537,12 @@ async fn forward_single_provider_owned(
     // connection written at boot) and the proxy/connection id from the
     // first connection, so one account's key could leave through another
     // account's pinned exit. Selection: first enabled connection carrying
-    // a usable credential (key or OAuth); else the config/env credential
-    // with no pinned proxy; else the first enabled connection (keyless
-    // provider) so its proxy/base still apply.
+    // a usable credential (key or OAuth); else the config/env credential;
+    // else the first enabled connection (keyless provider) so its
+    // proxy/base still apply. The config/env branch has no credential
+    // connection, but the first enabled connection still owns the exit:
+    // an operator-pinned `proxy_url` must not silently drop to a direct
+    // dial just because the key came from config.
     let conns: Vec<_> = state
         .provider_connections
         .all_unmasked()
@@ -1564,10 +1609,21 @@ async fn forward_single_provider_owned(
     }
     let body = if bytes.is_empty() { None } else { Some(bytes) };
 
-    let pinned_proxy = passthrough_conn
+    // Exit owner: the paired credential connection, or — config/env
+    // credential — the first enabled connection, whose pinned proxy and
+    // egress assignment still apply. Quota/account/OAuth below stay on
+    // the credential connection (provider id when config-sourced).
+    let egress_conn = passthrough_conn
+        .clone()
+        .or_else(|| conns.first().cloned());
+    let pinned_proxy = egress_conn
         .as_ref()
         .and_then(|c| c.proxy_url.as_deref())
         .map(str::to_string);
+    let egress_conn_id = egress_conn
+        .as_ref()
+        .map(|c| c.id.clone())
+        .unwrap_or_default();
     let conn_id = passthrough_conn
         .as_ref()
         .map(|c| c.id.clone())
@@ -1629,7 +1685,7 @@ async fn forward_single_provider_owned(
 
     let (exit, headers_v) = match state.exit_for_egress(
         &provider,
-        &conn_id,
+        &egress_conn_id,
         pinned_proxy.as_deref(),
         &url,
         None,
@@ -1713,7 +1769,7 @@ async fn forward_single_provider_owned(
 
 #[cfg(test)]
 mod tests {
-    use super::{multipart_has_field, rewrite_multipart_field};
+    use super::{multipart_has_field, native_model_for, rewrite_multipart_field};
 
     /// A realistic Whisper translation form: routing id + file part.
     fn form(model: &str) -> Vec<u8> {
@@ -1759,6 +1815,26 @@ mod tests {
         // A part header with no CRLF-CRLF separator: rewriting must bail out.
         let body = b"--X\r\nContent-Disposition: form-data; name=\"model\"";
         assert!(rewrite_multipart_field(body, "model", "whisper-1").is_none());
+    }
+
+    #[test]
+    fn native_model_strips_only_this_providers_routing_prefix() {
+        let parse = crate::model::parse_model;
+        // Routing id addressed to the pinned provider: strip.
+        assert_eq!(
+            native_model_for(&parse("openai/whisper-1"), "openai").as_deref(),
+            Some("whisper-1")
+        );
+        // Cross-provider prefix: a native slash id on this upstream
+        // (OpenRouter-style `openai/gpt-4o`), forwarded verbatim.
+        assert_eq!(native_model_for(&parse("openai/gpt-4o"), "openrouter"), None);
+        // Unknown namespace slash id: never a routing prefix.
+        assert_eq!(
+            native_model_for(&parse("meta-llama/llama-3.1-405b"), "openrouter"),
+            None
+        );
+        // Bare-model alias resolution is not a prefix to strip/expand.
+        assert_eq!(native_model_for(&parse("sonnet"), "anthropic"), None);
     }
 
     #[test]

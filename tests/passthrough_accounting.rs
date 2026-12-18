@@ -181,3 +181,115 @@ async fn passthrough_and_search_are_quota_charged_logged_and_paired() {
         "array system/tools undercounted: {small} vs {big}"
     );
 }
+
+#[tokio::test]
+async fn header_pinned_provider_keeps_native_slash_model_verbatim() {
+    let (mock, seen) = spawn_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    state.config.api_key = Some("test-key".into());
+    let state = Arc::new(state);
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    let r = client
+        .post(format!("{gw}/v1/provider-connections"))
+        .bearer_auth("test-key")
+        .json(&json!({"provider": "openai-compatible-mock", "baseUrl": format!("{mock}/first"), "apiKey": "key-first"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 201);
+
+    // Provider pinned by header; `openai/gpt-4o` is this upstream's
+    // native slash id, not a routing prefix to strip.
+    let r = client
+        .post(format!("{gw}/v1/embeddings"))
+        .bearer_auth("test-key")
+        .header("x-omniroute-provider", "openai-compatible-mock")
+        .json(&json!({"model": "openai/gpt-4o", "input": "hello"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.text().await.unwrap();
+
+    // A routing id addressed to the pinned provider still strips.
+    let r = client
+        .post(format!("{gw}/v1/embeddings"))
+        .bearer_auth("test-key")
+        .header("x-omniroute-provider", "openai-compatible-mock")
+        .json(&json!({"model": "openai-compatible-mock/emb-1", "input": "hello"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.text().await.unwrap();
+
+    let hits = seen.lock().unwrap().clone();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert_eq!(hits[0].body["model"], "openai/gpt-4o", "native slash id stripped: {hits:?}");
+    assert_eq!(hits[1].body["model"], "emb-1", "routing id not stripped: {hits:?}");
+}
+
+#[tokio::test]
+async fn config_credential_keeps_pinned_proxy_exit() {
+    let (mock, seen) = spawn_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    state.config.api_key = Some("test-key".into());
+    // Credential + base from config/env, not from a connection.
+    state.config.credentials.insert(
+        "openai-compatible-mock".into(),
+        omniroute_rust::config::ProviderCredentials {
+            api_key: Some("config-key".into()),
+            base_url: Some(mock.clone()),
+            ..Default::default()
+        },
+    );
+    let state = Arc::new(state);
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    // Keyless connection carrying only the pinned (undialable) proxy.
+    let r = client
+        .post(format!("{gw}/v1/provider-connections"))
+        .bearer_auth("test-key")
+        .json(&json!({"provider": "openai-compatible-mock", "baseUrl": format!("{mock}/conn"), "proxyUrl": "http://127.0.0.1:1"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 201);
+
+    let r = client
+        .post(format!("{gw}/v1/embeddings"))
+        .bearer_auth("test-key")
+        .json(&json!({"model": "openai-compatible-mock/emb-1", "input": "hello"}))
+        .send().await.unwrap();
+    // Fail closed through the pinned exit: never a direct dispatch.
+    assert_ne!(r.status(), 200, "pinned proxy dropped for config credential");
+    assert!(seen.lock().unwrap().is_empty(), "dispatched direct, bypassing pinned proxy");
+}
+
+#[tokio::test]
+async fn no_log_key_leaves_no_passthrough_log_row() {
+    let (mock, _seen) = spawn_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    state.config.api_key = Some("test-key".into());
+    let quiet = state.api_keys.create(
+        "quiet", "default", Some("all"), vec![], vec![],
+        true, false, false, None, None, false, None,
+    );
+    let state = Arc::new(state);
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    let r = client
+        .post(format!("{gw}/v1/provider-connections"))
+        .bearer_auth("test-key")
+        .json(&json!({"provider": "openai-compatible-mock", "baseUrl": format!("{mock}/first"), "apiKey": "key-first"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 201);
+
+    let r = client
+        .post(format!("{gw}/v1/embeddings"))
+        .bearer_auth(&quiet.key)
+        .json(&json!({"model": "openai-compatible-mock/emb-1", "input": "hello"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.text().await.unwrap();
+    assert!(
+        state.request_log_snapshot(20).iter().all(|row| row.endpoint != "/v1/embeddings"),
+        "noLog key left a passthrough log row"
+    );
+}
