@@ -281,33 +281,71 @@ pub fn provider_cost_for_test(provider: &str) -> u64 {
     provider_cost(provider)
 }
 
-/// Order candidates according to the strategy.
+/// One step of a combo after expansion: a leaf target, one `auto/*`
+/// candidate, or a whole nested combo whose own strategy has already ordered
+/// its members. The enclosing strategy orders these blocks and never splits
+/// one, so a nested `round-robin` keeps rotating inside its block instead of
+/// being flattened away.
+#[derive(Debug, Clone)]
+struct StepGroup {
+    candidates: Vec<Candidate>,
+    /// Block weight for the `weighted` strategy (the summed member weights).
+    weight: f64,
+    /// The block's internal order is a ranking (the scored free roster) and
+    /// must not be rotated or shuffled by the enclosing strategy.
+    order_locked: bool,
+}
+
+fn group_load(state: &AppState, group: &StepGroup) -> i64 {
+    group
+        .candidates
+        .iter()
+        .map(|c| state.circuits.inflight(&c.provider))
+        .sum()
+}
+
+fn group_last_success(state: &AppState, group: &StepGroup) -> u128 {
+    group
+        .candidates
+        .iter()
+        .filter_map(|c| state.circuits.last_success(&c.provider))
+        .map(|t| t.elapsed().as_nanos())
+        .min()
+        .unwrap_or(u128::MAX)
+}
+
+fn group_cost(group: &StepGroup) -> u64 {
+    group
+        .candidates
+        .iter()
+        .map(|c| provider_cost(&c.provider))
+        .min()
+        .unwrap_or(u64::MAX)
+}
+
+/// Order step blocks according to the strategy.
 ///
-/// Candidates expanded from the scored free roster carry `order_locked`: that
-/// step's order *is* the ranking, so the strategy is applied to the remaining
-/// (leaf) candidates only, and those are written back into their own declared
+/// Blocks whose members came from the scored free roster carry `order_locked`:
+/// that step's order *is* the ranking, so the strategy is applied to the
+/// remaining blocks only, and those are written back into their own declared
 /// slots. Locking the whole combo instead would silently turn `round-robin`
 /// into `priority` for any combo that merely *contains* an `auto/best-free`
 /// step — which is exactly what made `coding-free` always start at candidate
 /// #1.
-pub fn order_candidates(
-    state: &AppState,
-    strategy: &str,
-    mut cands: Vec<Candidate>,
-) -> Vec<Candidate> {
-    if cands.len() <= 1 {
-        return cands;
+fn order_groups(state: &AppState, strategy: &str, mut groups: Vec<StepGroup>) -> Vec<StepGroup> {
+    if groups.len() <= 1 {
+        return groups;
     }
-    let slots: Vec<usize> = cands
+    let slots: Vec<usize> = groups
         .iter()
         .enumerate()
-        .filter(|(_, c)| !c.order_locked)
+        .filter(|(_, g)| !g.order_locked)
         .map(|(i, _)| i)
         .collect();
     if slots.len() <= 1 {
-        return cands;
+        return groups;
     }
-    let mut sub: Vec<Candidate> = slots.iter().map(|&i| cands[i].clone()).collect();
+    let mut sub: Vec<StepGroup> = slots.iter().map(|&i| groups[i].clone()).collect();
     match normalize_strategy(strategy) {
         "round-robin" => {
             let n = sub.len() as u64;
@@ -334,7 +372,7 @@ pub fn order_candidates(
                 let mut rng = rand::rng();
                 let a = rand::Rng::random_range(&mut rng, 0..len);
                 let b = rand::Rng::random_range(&mut rng, 0..len);
-                let load = |c: &Candidate| state.circuits.inflight(&c.provider);
+                let load = |g: &StepGroup| group_load(state, g);
                 // The lighter of the two choices must end up at the *front* of the
                 // chain, not merely swapped between two sampled slots — otherwise
                 // the busiest candidate keeps its declared position and the
@@ -361,11 +399,11 @@ pub fn order_candidates(
             let selected = if preview_only() {
                 0usize
             } else {
-                let total: f64 = sub.iter().map(|c| c.weight.max(0.001)).sum();
+                let total: f64 = sub.iter().map(|g| g.weight.max(0.001)).sum();
                 let mut pick = rand::Rng::random::<f64>(&mut rand::rng()) * total;
                 let mut chosen = 0usize;
-                for (i, c) in sub.iter().enumerate() {
-                    pick -= c.weight.max(0.001);
+                for (i, g) in sub.iter().enumerate() {
+                    pick -= g.weight.max(0.001);
                     if pick <= 0.0 {
                         chosen = i;
                         break;
@@ -379,38 +417,28 @@ pub fn order_candidates(
         "least-used" => {
             // Lightest first: a `Reverse` here put the *busiest* candidate at
             // the head, so the strategy was sending load the wrong way.
-            sub.sort_by_key(|c| state.circuits.inflight(&c.provider));
+            sub.sort_by_key(|g| group_load(state, g));
         }
         "lkgp" => {
             // Most-recent success first. `Reverse(elapsed)` put the provider
             // that had *not* succeeded for the longest time at the head, which
             // is exactly the opposite of last-known-good preference; a
             // provider that has never succeeded sorts last.
-            sub.sort_by_key(|c| {
-                state
-                    .circuits
-                    .last_success(&c.provider)
-                    .map(|t| t.elapsed().as_nanos())
-                    .unwrap_or(u128::MAX)
-            });
+            sub.sort_by_key(|g| group_last_success(state, g));
         }
         "cost-optimized" => {
-            sub.sort_by_key(|c| provider_cost(&c.provider));
+            sub.sort_by_key(group_cost);
         }
         "smart" => {
             // Candidate-level half of smart selection: prefer idle, cheap,
             // recently-successful providers. Account-level cache affinity /
             // quota headroom scoring happens in admit_account.
             if !preview_only() {
-                sub.sort_by_key(|c| {
+                sub.sort_by_key(|g| {
                     (
-                        state.circuits.inflight(&c.provider),
-                        provider_cost(&c.provider),
-                        state
-                            .circuits
-                            .last_success(&c.provider)
-                            .map(|t| t.elapsed().as_nanos())
-                            .unwrap_or(u128::MAX),
+                        group_load(state, g),
+                        group_cost(g),
+                        group_last_success(state, g),
                     )
                 });
             }
@@ -419,9 +447,25 @@ pub fn order_candidates(
         _ => {}
     }
     for (slot, idx) in slots.iter().enumerate() {
-        cands[*idx] = sub[slot].clone();
+        groups[*idx] = sub[slot].clone();
     }
-    cands
+    groups
+}
+
+/// Order candidates according to the strategy.
+pub fn order_candidates(state: &AppState, strategy: &str, cands: Vec<Candidate>) -> Vec<Candidate> {
+    let groups = cands
+        .into_iter()
+        .map(|c| StepGroup {
+            weight: c.weight,
+            order_locked: c.order_locked,
+            candidates: vec![c],
+        })
+        .collect();
+    order_groups(state, strategy, groups)
+        .into_iter()
+        .flat_map(|group| group.candidates)
+        .collect()
 }
 
 /// Parse "provider" | "provider/model" | "provider=model" | "provider/model=2".
@@ -516,7 +560,7 @@ fn candidates_for_combo(
         model_str.to_string()
     };
     let mut chain = vec![combo_name.to_string()];
-    let mut cands = expand_specs(
+    let groups = expand_groups(
         state,
         providers,
         targets,
@@ -528,11 +572,16 @@ fn candidates_for_combo(
     );
     // Hidden models are excluded from combo dispatch as well as catalog
     // discovery. Otherwise a failed visible target can fall through to a
-    // model the operator explicitly disabled in the dashboard.
-    cands.retain(|candidate| !state.model_is_hidden(&candidate.provider, &candidate.model));
-    if cands.is_empty() {
+    // model the operator explicitly disabled in the dashboard. Filtering
+    // happens before ordering, so a hidden member cannot hold a rotation slot.
+    let groups = visible_groups(state, groups);
+    if groups.is_empty() {
         return None;
     }
+    let mut cands: Vec<Candidate> = order_groups(state, strategy.unwrap_or("priority"), groups)
+        .into_iter()
+        .flat_map(|group| group.candidates)
+        .collect();
     for (position, candidate) in cands.iter_mut().enumerate() {
         candidate.position = position;
     }
@@ -542,11 +591,7 @@ fn candidates_for_combo(
     // whole combo — which is what used to freeze `round-robin` into
     // `priority` for every combo that merely *contained* an `auto/best-free`
     // step, making it always start at candidate #1.
-    Some(order_candidates(
-        state,
-        strategy.unwrap_or("priority"),
-        cands,
-    ))
+    Some(cands)
 }
 
 /// Does `name` refer to a combo whose own steps expand the scored free roster?
@@ -573,6 +618,8 @@ struct ComboRef {
     /// The nested combo's own step metadata, so a nested expansion keeps its
     /// weights, labels and quota-only gates.
     targets: Vec<ComboTarget>,
+    /// The nested combo's own strategy, applied to its members as a block.
+    strategy: Option<String>,
 }
 
 /// Look up a combo by name: dashboard-managed (enabled) first, then the
@@ -585,6 +632,7 @@ fn combo_reference(state: &AppState, name: &str) -> Option<ComboRef> {
             return Some(ComboRef {
                 providers: combo.providers,
                 targets: combo.targets,
+                strategy: combo.strategy,
             });
         }
     }
@@ -593,13 +641,14 @@ fn combo_reference(state: &AppState, name: &str) -> Option<ComboRef> {
             return Some(ComboRef {
                 providers: combo.providers.clone(),
                 targets: Vec::new(),
+                strategy: combo.strategy.clone(),
             });
         }
     }
     None
 }
 
-/// Expand a combo's step list into concrete `provider/model` candidates.
+/// Expand a combo's step list into step blocks of concrete candidates.
 ///
 /// Each step is one of:
 /// * `provider` or `provider/model` (optionally `=weight`) — a leaf target;
@@ -610,7 +659,7 @@ fn combo_reference(state: &AppState, name: &str) -> Option<ComboRef> {
 /// on the stack, so a combo that references itself (directly or through a
 /// cycle) resolves to nothing extra instead of looping forever. Weights
 /// multiply down the chain.
-fn expand_specs(
+fn expand_groups(
     state: &AppState,
     specs: &[String],
     targets: &[ComboTarget],
@@ -619,8 +668,8 @@ fn expand_specs(
     chain: &mut Vec<String>,
     combo_name: &str,
     fit: Option<RequestFit>,
-) -> Vec<Candidate> {
-    let mut out: Vec<Candidate> = Vec::new();
+) -> Vec<StepGroup> {
+    let mut out: Vec<StepGroup> = Vec::new();
     let now = crate::router::schedule::now_unix();
     for spec in specs {
         let (provider, model, weight) = parse_provider_spec(spec);
@@ -669,7 +718,11 @@ fn expand_specs(
                         candidate.label = meta.label.clone();
                     }
                 }
-                out.push(candidate);
+                out.push(StepGroup {
+                    weight: candidate.weight,
+                    order_locked: roster_locked,
+                    candidates: vec![candidate],
+                });
             }
             continue;
         }
@@ -685,7 +738,7 @@ fn expand_specs(
                     continue;
                 }
                 chain.push(spec_name.to_string());
-                for mut candidate in expand_specs(
+                let inner = expand_groups(
                     state,
                     &nested.providers,
                     &nested.targets,
@@ -694,7 +747,21 @@ fn expand_specs(
                     chain,
                     combo_name,
                     fit,
-                ) {
+                );
+                chain.pop();
+                // The nested combo's own strategy orders its members first;
+                // the resulting block is then one step of this combo.
+                let ordered = order_groups(
+                    state,
+                    nested.strategy.as_deref().unwrap_or("priority"),
+                    visible_groups(state, inner),
+                );
+                let mut candidates: Vec<Candidate> =
+                    ordered.into_iter().flat_map(|group| group.candidates).collect();
+                if candidates.is_empty() {
+                    continue;
+                }
+                for candidate in &mut candidates {
                     candidate.weight *= weight;
                     if let Some(meta) = meta {
                         candidate.hidden |= meta.hidden;
@@ -703,23 +770,33 @@ fn expand_specs(
                             candidate.label = meta.label.clone();
                         }
                     }
-                    out.push(candidate);
                 }
-                chain.pop();
+                let block_weight = candidates.iter().map(|c| c.weight).sum();
+                out.push(StepGroup {
+                    // A block made only of ranked free-roster steps is itself
+                    // a ranking: the enclosing strategy must not move it.
+                    order_locked: candidates.iter().all(|c| c.order_locked),
+                    candidates,
+                    weight: block_weight,
+                });
                 continue;
             }
         }
 
-        out.push(Candidate {
-            provider,
-            model: model.unwrap_or_else(|| member_model.to_string()),
-            combo: Some(combo_name.to_string()),
-            position: out.len(),
+        out.push(StepGroup {
             weight,
             order_locked: false,
-            label: meta.and_then(|t| t.label.clone()),
-            hidden: meta.is_some_and(|t| t.hidden),
-            quota_only: meta.is_some_and(|t| t.fallback_only_on_quota_exhaustion),
+            candidates: vec![Candidate {
+                provider,
+                model: model.unwrap_or_else(|| member_model.to_string()),
+                combo: Some(combo_name.to_string()),
+                position: 0,
+                weight,
+                order_locked: false,
+                label: meta.and_then(|t| t.label.clone()),
+                hidden: meta.is_some_and(|t| t.hidden),
+                quota_only: meta.is_some_and(|t| t.fallback_only_on_quota_exhaustion),
+            }],
         });
     }
     out
@@ -777,6 +854,17 @@ pub fn combo_inactive_now(state: &AppState, model_str: &str) -> bool {
         }
     }
     saw_schedule
+}
+
+fn visible_groups(state: &AppState, mut groups: Vec<StepGroup>) -> Vec<StepGroup> {
+    for group in groups.iter_mut() {
+        group
+            .candidates
+            .retain(|candidate| !state.model_is_hidden(&candidate.provider, &candidate.model));
+        group.weight = group.candidates.iter().map(|c| c.weight).sum();
+    }
+    groups.retain(|group| !group.candidates.is_empty());
+    groups
 }
 
 /// The candidate pool of one `auto/*` virtual combo.
@@ -1627,6 +1715,134 @@ mod tests {
     }
 
     #[test]
+    fn nested_round_robin_rotates_its_members_under_a_priority_outer() {
+        let state = AppState::for_tests(Vec::new(), None);
+        managed_combo_with_strategy(
+            &state,
+            "inner-rr",
+            "round-robin",
+            vec![
+                "groq/llama-3.1-8b-instant".into(),
+                "groq/llama-3.1-70b-versatile".into(),
+            ],
+        );
+        managed_combo(&state, "outer", vec!["inner-rr".into(), "openai/gpt-4o".into()]);
+
+        let mut heads = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let candidates = resolve_candidates(&state, "outer");
+            heads.insert(candidates.first().unwrap().model.clone());
+            // The block is never split: its two members stay adjacent.
+            assert_eq!(
+                candidates[..2].iter().map(|c| c.provider.as_str()).collect::<Vec<_>>(),
+                vec!["groq", "groq"]
+            );
+        }
+        assert!(heads.len() > 1, "the nested round-robin must rotate: {heads:?}");
+    }
+
+    #[test]
+    fn outer_round_robin_rotates_step_blocks_and_keeps_their_inner_order() {
+        let state = AppState::for_tests(Vec::new(), None);
+        managed_combo(&state, "block-a", vec!["groq/a-one".into(), "groq/a-two".into()]);
+        managed_combo(&state, "block-b", vec!["openai/b-one".into(), "openai/b-two".into()]);
+        managed_combo_with_strategy(
+            &state,
+            "outer",
+            "round-robin",
+            vec!["block-a".into(), "block-b".into()],
+        );
+
+        for _ in 0..8 {
+            let ids: Vec<String> = resolve_candidates(&state, "outer")
+                .iter()
+                .map(|c| c.model.clone())
+                .collect();
+            assert!(
+                ids == vec!["a-one", "a-two", "b-one", "b-two"]
+                    || ids == vec!["b-one", "b-two", "a-one", "a-two"],
+                "outer round-robin must move whole blocks, got {ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_step_weight_scales_every_member_of_its_block() {
+        let state = AppState::for_tests(Vec::new(), None);
+        managed_combo(&state, "inner", vec!["groq/a".into(), "groq/b".into()]);
+        managed_combo(&state, "outer", vec!["inner=2".into()]);
+        let candidates = resolve_candidates(&state, "outer");
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().all(|c| c.weight == 2.0), "{candidates:?}");
+    }
+
+    #[test]
+    fn hidden_members_are_filtered_before_the_nested_block_is_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
+            oauth: Default::default(),
+            id: "hidden-groq".into(),
+            provider: "groq".into(),
+            name: "Groq".into(),
+            api_key: Some("k-groq".into()),
+            base_url: None,
+            api_type: None,
+            force_responses_upstream: None,
+            chat_path: None,
+            proxy_url: None,
+            model_list: vec!["a".into()],
+            synced_models: Vec::new(),
+            model_metadata: std::collections::HashMap::new(),
+            synced_at_ms: 0,
+            hidden_models: vec!["a".into()],
+            enabled: true,
+            created_at_ms: 0,
+            requires_plain_string_content: false,
+        });
+        managed_combo_with_strategy(
+            &state,
+            "inner-rr",
+            "round-robin",
+            vec!["groq/a".into(), "groq/b".into(), "groq/c".into()],
+        );
+        managed_combo(&state, "outer", vec!["inner-rr".into()]);
+
+        for _ in 0..8 {
+            let models: Vec<String> = resolve_candidates(&state, "outer")
+                .iter()
+                .map(|c| c.model.clone())
+                .collect();
+            assert_eq!(models.len(), 2, "the hidden member must leave no slot: {models:?}");
+            assert!(!models.contains(&"a".to_string()), "{models:?}");
+        }
+    }
+
+    #[test]
+    fn nested_round_robin_preview_is_stable() {
+        let state = AppState::for_tests(Vec::new(), None);
+        managed_combo_with_strategy(
+            &state,
+            "inner-rr",
+            "round-robin",
+            vec!["groq/a".into(), "groq/b".into()],
+        );
+        managed_combo(&state, "outer", vec!["inner-rr".into(), "openai/c".into()]);
+        let _guard = PreviewGuard::enter();
+        let first: Vec<String> = resolve_candidates(&state, "outer")
+            .iter()
+            .map(|c| c.model.clone())
+            .collect();
+        for _ in 0..8 {
+            let again: Vec<String> = resolve_candidates(&state, "outer")
+                .iter()
+                .map(|c| c.model.clone())
+                .collect();
+            assert_eq!(again, first, "a preview read must not rotate the chain");
+        }
+    }
+
+    #[test]
     fn a_combo_step_can_reference_another_combo() {
         let state = AppState::for_tests(Vec::new(), None);
         managed_combo(&state, "leaf-combo", vec!["openai/gpt-4o".into()]);
@@ -2140,7 +2356,10 @@ mod target_metadata_tests {
             target("beta/m"),
         ];
         let mut chain = vec!["c".to_string()];
-        let out = expand_specs(&state, &specs, &targets, "m", 0, &mut chain, "c", None);
+        let out: Vec<Candidate> = expand_groups(&state, &specs, &targets, "m", 0, &mut chain, "c", None)
+            .into_iter()
+            .flat_map(|group| group.candidates)
+            .collect();
 
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].weight, 5.0);
@@ -2191,7 +2410,10 @@ mod target_metadata_tests {
             },
         ];
         let mut chain = vec!["c".to_string()];
-        let out = expand_specs(&state, &specs, &targets, "m", 0, &mut chain, "c", None);
+        let out: Vec<Candidate> = expand_groups(&state, &specs, &targets, "m", 0, &mut chain, "c", None)
+            .into_iter()
+            .flat_map(|group| group.candidates)
+            .collect();
         assert_eq!(out.len(), 1, "only the open step may serve: {out:?}");
         assert_eq!(out[0].provider, "beta");
     }
@@ -2202,7 +2424,10 @@ mod target_metadata_tests {
         let state = AppState::for_tests(Vec::new(), None);
         let specs = vec!["alpha/m=3".to_string()];
         let mut chain = vec!["c".to_string()];
-        let out = expand_specs(&state, &specs, &[], "m", 0, &mut chain, "c", None);
+        let out: Vec<Candidate> = expand_groups(&state, &specs, &[], "m", 0, &mut chain, "c", None)
+            .into_iter()
+            .flat_map(|group| group.candidates)
+            .collect();
 
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].weight, 3.0);
