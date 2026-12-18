@@ -1,0 +1,403 @@
+//! OmniRoute desktop shell (Tauri v2, Arch-first).
+//!
+//! The gateway stays a separate process: this shell only owns the window,
+//! the tray icon, autostart, and supervising `omniroute serve`. The
+//! dashboard is the gateway's embedded UI loaded from 127.0.0.1 — zero
+//! dashboard changes, and the headless/systemd path is untouched.
+//!
+//! Supervisor rules (Electron parity, with its unbounded restart fixed):
+//! - reuse a healthy gateway already on the port (never fight systemd);
+//!   Quit never kills a gateway we did not spawn
+//! - spawn `omniroute serve --port <port> --no-open` otherwise
+//! - crash restart with backoff, max 5 restarts in 5 minutes, then stop
+//! - close window hides to tray; Quit from tray really quits
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+
+const DEFAULT_PORT: u16 = 20128;
+const MAX_RESTARTS: usize = 5;
+const RESTART_WINDOW: Duration = Duration::from_secs(300);
+
+fn port() -> u16 {
+    for key in ["OMNIROUTE_PORT", "PORT"] {
+        if let Ok(v) = std::env::var(key) {
+            if let Ok(p) = v.trim().parse() {
+                return p;
+            }
+        }
+    }
+    DEFAULT_PORT
+}
+
+/// Locate the gateway binary: explicit override, next to this executable
+/// (packaged layout), system path (Arch package), then PATH lookup.
+fn gateway_binary() -> PathBuf {
+    if let Ok(p) = std::env::var("OMNIROUTE_BINARY") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("omniroute");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    let system = PathBuf::from("/usr/bin/omniroute");
+    if system.exists() {
+        return system;
+    }
+    PathBuf::from("omniroute")
+}
+
+/// Plain HTTP/1.0 probe — no HTTP client dependency for one health check.
+fn healthy(port: u16) -> bool {
+    let addr = format!("127.0.0.1:{port}");
+    let Ok(sock) = addr.parse() else { return false };
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock, Duration::from_millis(800)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let req = format!("GET /healthz HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    match stream.read(&mut buf) {
+        Ok(n) => String::from_utf8_lossy(&buf[..n]).contains(" 200"),
+        Err(_) => false,
+    }
+}
+
+struct Inner {
+    child: Option<Child>,
+    owned: bool,
+    navigated: bool,
+    restart_requested: bool,
+    restarts: Vec<Instant>,
+    status: String,
+}
+
+struct Supervisor {
+    inner: Mutex<Inner>,
+    quitting: AtomicBool,
+    port: u16,
+}
+
+impl Supervisor {
+    fn new(port: u16) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                child: None,
+                owned: false,
+                navigated: false,
+                restart_requested: false,
+                restarts: Vec::new(),
+                status: "starting".into(),
+            }),
+            quitting: AtomicBool::new(false),
+            port,
+        }
+    }
+
+    fn set_status(&self, status: &str) {
+        self.inner.lock().unwrap().status = status.to_string();
+    }
+
+    fn status(&self) -> String {
+        self.inner.lock().unwrap().status.clone()
+    }
+
+    fn request_restart(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.restart_requested = true;
+        inner.restarts.clear();
+    }
+
+    /// Stop the gateway only if we spawned it. SIGTERM, grace, SIGKILL.
+    fn stop_owned(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(mut child) = inner.child.take() {
+            if inner.owned {
+                let _ = Command::new("kill")
+                    .arg("-TERM")
+                    .arg(child.id().to_string())
+                    .status();
+                for _ in 0..15 {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+        inner.owned = false;
+        inner.navigated = false;
+    }
+
+    fn spawn_gateway(&self) -> bool {
+        let bin = gateway_binary();
+        match Command::new(&bin)
+            .args(["serve", "--port", &self.port.to_string(), "--no-open"])
+            .env("PORT", self.port.to_string())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(child) => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.child = Some(child);
+                inner.owned = true;
+                inner.status = "starting".into();
+                true
+            }
+            Err(e) => {
+                eprintln!("[omniroute-gui] cannot spawn {}: {e}", bin.display());
+                self.set_status("gateway binary not found");
+                false
+            }
+        }
+    }
+}
+
+/// Supervisor loop: keep a healthy gateway on the port, navigate the
+/// window to the dashboard once it answers, restart on crash (capped).
+fn supervise(app: tauri::AppHandle, sup: Arc<Supervisor>, status_item: MenuItem<tauri::Wry>) {
+    let mut last_status = String::new();
+    while !sup.quitting.load(Ordering::SeqCst) {
+        // Manual restart from the tray.
+        if sup.inner.lock().unwrap().restart_requested {
+            sup.inner.lock().unwrap().restart_requested = false;
+            sup.stop_owned();
+        }
+
+        // Reap an exited child.
+        let exited = {
+            let mut inner = sup.inner.lock().unwrap();
+            match inner.child.as_mut() {
+                Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+                None => false,
+            }
+        };
+        if exited {
+            let mut inner = sup.inner.lock().unwrap();
+            inner.child = None;
+            inner.owned = false;
+            inner.navigated = false;
+            let now = Instant::now();
+            inner.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+            inner.restarts.push(now);
+            let n = inner.restarts.len();
+            drop(inner);
+            if n > MAX_RESTARTS {
+                sup.set_status("gateway keeps crashing — stopped");
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            sup.set_status("gateway crashed — restarting");
+            // Backoff: 1s, 2s, 5s, 15s, 15s.
+            let backoff = [1, 2, 5, 15, 15][(n - 1).min(4)];
+            std::thread::sleep(Duration::from_secs(backoff));
+        }
+
+        let has_child = sup.inner.lock().unwrap().child.is_some();
+        if healthy(sup.port) {
+            let navigate = {
+                let mut inner = sup.inner.lock().unwrap();
+                if !has_child {
+                    inner.owned = false; // external / systemd gateway
+                }
+                inner.status = if inner.owned {
+                    "running".into()
+                } else {
+                    "running (external)".into()
+                };
+                if inner.navigated {
+                    false
+                } else {
+                    inner.navigated = true;
+                    true
+                }
+            };
+            if navigate {
+                if let Some(win) = app.get_webview_window("main") {
+                    let url = format!("http://127.0.0.1:{}/dashboard", sup.port);
+                    if let Ok(url) = url.parse() {
+                        let _ = win.navigate(url);
+                    }
+                }
+            }
+        } else if !has_child {
+            // Nothing healthy and nothing spawned: start our own, unless
+            // the restart cap says stop.
+            let capped = {
+                let mut inner = sup.inner.lock().unwrap();
+                let now = Instant::now();
+                inner.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+                inner.restarts.len() > MAX_RESTARTS
+            };
+            if !capped && !sup.spawn_gateway() {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+
+        let status = sup.status();
+        if status != last_status {
+            let _ = status_item.set_text(format!("Server: 127.0.0.1:{} · {status}", sup.port));
+            last_status = status;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn show_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+fn main() {
+    let hidden = std::env::args().any(|a| a == "--hidden");
+    let sup = Arc::new(Supervisor::new(port()));
+    let sup_setup = sup.clone();
+    let sup_quit = sup.clone();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_window(app);
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
+        .setup(move |app| {
+            let port = sup_setup.port;
+            let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("OmniRoute")
+                .inner_size(1280.0, 840.0)
+                .min_inner_size(900.0, 600.0)
+                .background_color(tauri::window::Color(20, 18, 16, 255))
+                .visible(!hidden)
+                .on_navigation(|url| {
+                    // Dashboard + splash stay in-window; everything else
+                    // goes to the system browser.
+                    let host = url.host_str().unwrap_or("");
+                    if host == "127.0.0.1" || host == "localhost" || url.scheme() == "tauri" {
+                        true
+                    } else {
+                        let _ = Command::new("xdg-open").arg(url.as_str()).spawn();
+                        false
+                    }
+                })
+                .build()?;
+
+            // Close hides to tray; Quit (tray) really quits.
+            let sup_close = sup_setup.clone();
+            let win_close = win.clone();
+            win.on_window_event(move |event| {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if !sup_close.quitting.load(Ordering::SeqCst) {
+                        api.prevent_close();
+                        let _ = win_close.hide();
+                    }
+                }
+            });
+
+            // Tray menu.
+            let status_item = MenuItem::with_id(
+                app,
+                "status",
+                format!("Server: 127.0.0.1:{port} · starting"),
+                false,
+                None::<&str>,
+            )?;
+            let open_item = MenuItem::with_id(app, "open", "Open dashboard", true, None::<&str>)?;
+            let restart_item =
+                MenuItem::with_id(app, "restart", "Restart server", true, None::<&str>)?;
+            let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
+            let autostart_item = CheckMenuItem::with_id(
+                app,
+                "autostart",
+                "Start at login",
+                true,
+                autostart_on,
+                None::<&str>,
+            )?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &open_item,
+                    &status_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &restart_item,
+                    &autostart_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &quit_item,
+                ],
+            )?;
+
+            let sup_tray = sup_setup.clone();
+            let autostart_item_tray = autostart_item.clone();
+            let mut tray = TrayIconBuilder::with_id("main")
+                .tooltip("OmniRoute")
+                .menu(&menu)
+                .show_menu_on_left_click(true)
+                .on_menu_event(move |app, event| match event.id().as_ref() {
+                    "open" => show_window(app),
+                    "restart" => sup_tray.request_restart(),
+                    "autostart" => {
+                        let launcher = app.autolaunch();
+                        let now_on = launcher.is_enabled().unwrap_or(false);
+                        let _ = if now_on {
+                            launcher.disable()
+                        } else {
+                            launcher.enable()
+                        };
+                        let _ = autostart_item_tray.set_checked(!now_on);
+                    }
+                    "quit" => {
+                        sup_tray.quitting.store(true, Ordering::SeqCst);
+                        sup_tray.stop_owned();
+                        app.exit(0);
+                    }
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+
+            let app_handle = app.handle().clone();
+            std::thread::spawn(move || supervise(app_handle, sup_setup, status_item));
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error building OmniRoute GUI")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                sup_quit.quitting.store(true, Ordering::SeqCst);
+                sup_quit.stop_owned();
+            }
+        });
+}
+

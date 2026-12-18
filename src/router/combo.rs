@@ -185,6 +185,18 @@ pub fn normalize_strategy(s: &str) -> &'static str {
     try_normalize_strategy(s).unwrap_or("priority")
 }
 
+/// Whether a strategy id/alias keeps a fixed candidate order (the
+/// dashboard's "deterministic" category) rather than scoring candidates.
+/// Judged on the canonical id, so aliases (`failover`, `rr`,
+/// `roundrobin`) label exactly like the strategy they route as; unknown
+/// stored names fall back to `priority` routing, hence deterministic.
+pub fn is_deterministic_strategy(s: &str) -> bool {
+    matches!(
+        normalize_strategy(s),
+        "priority" | "round-robin" | "fill-first" | "weighted"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     pub provider: String,
@@ -1562,17 +1574,31 @@ fn parse_with_registry(state: &AppState, model_str: &str) -> crate::model::Parse
 
 /// Is this `provider/model` a zero-cost model?
 ///
-/// Two sources, in order of authority: the OpenCode Zen free lane's discovered
-/// roster (live directory ∩ models.dev zero cost, minus learned denials), and
-/// for every other provider the model id (`-free` suffix / `free` name) or the
-/// models.dev cost verdict.
+/// The catalog verdict wins whenever it speaks: a `-free` id the catalog
+/// charges for is paid, and a deprecated id is never free, whatever its
+/// name says. The id's shape (`-free` suffix / `free` name) is only the
+/// fallback for ids the catalog has no pricing verdict for — the same
+/// authority order [`model_cost`] already uses, so the free chain and
+/// cost-aware ordering can never disagree about a model.
 pub fn is_free_model(provider: &str, model: &str) -> bool {
-    if is_free_name(model) {
-        return true;
+    free_verdict(
+        crate::model_catalog::lookup(provider, model).as_ref(),
+        model,
+    )
+}
+
+/// [`is_free_model`] against one already-resolved catalog row, split out so
+/// the authority order is testable without installing a process-wide index.
+fn free_verdict(entry: Option<&crate::model_catalog::CatalogEntry>, model: &str) -> bool {
+    if let Some(entry) = entry {
+        if entry.deprecated {
+            return false;
+        }
+        if let Some(free) = entry.free() {
+            return free;
+        }
     }
-    crate::model_catalog::lookup(provider, model)
-        .map(|entry| entry.free() == Some(true))
-        .unwrap_or(false)
+    is_free_name(model)
 }
 
 /// List pricing for one `provider/model`, for cost-aware ordering.
@@ -1620,44 +1646,74 @@ pub fn rank_models(state: &AppState, provider: &str, models: Vec<String>) -> Vec
 }
 
 /// Candidate pool for `auto/free`: every provider's zero-cost ids, best-first.
+///
+/// The whole pool is collected before ranking: capping per provider (or
+/// returning as soon as the cap filled) let whichever provider sorted
+/// first spend the entire chain on its own ids, so a wider-context free
+/// model on a later provider never made the cut. Rank globally, then cap.
 pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
-    let mut candidates: Vec<Candidate> = Vec::new();
-    // The same id can reach this list twice: once from the provider's configured
-    // model_list and once from the discovered directory. A duplicate candidate
-    // is not a second chance at the same model, it is the same attempt retried
-    // on the same account, so each (provider, model) is taken once.
-    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut pool: Vec<(String, String)> = Vec::new();
     for provider in state.providers_with_keys() {
-        let free: Vec<String> = state
-            .models_for_provider(&provider)
-            .into_iter()
-            .filter(|model| {
-                is_free_model(&provider, model) && !state.model_is_hidden(&provider, model)
-            })
-            .collect();
-        for model in rank_models(state, &provider, free) {
-            if !seen.insert((provider.clone(), model.clone())) {
-                continue;
-            }
-            candidates.push(Candidate {
-                provider: provider.clone(),
-                model,
-                combo: Some(combo_name.to_string()),
-                position: candidates.len(),
-                weight: 1.0,
-                order_locked: false,
-                label: None,
-                hidden: false,
-                quota_only: false,
-                decision_reason: None,
-                pinned_connection_id: None,
-            });
-            if candidates.len() >= AUTO_FREE_MAX_CANDIDATES {
-                return candidates;
+        for model in state.models_for_provider(&provider) {
+            if is_free_model(&provider, &model) && !state.model_is_hidden(&provider, &model) {
+                pool.push((provider.clone(), model));
             }
         }
     }
-    candidates
+    let ranked = rank_free_pool(pool, |provider, model| {
+        let caps = state.capabilities_for_model(provider, model);
+        (caps.context_window, caps.supports_reasoning)
+    });
+    ranked
+        .into_iter()
+        .enumerate()
+        .map(|(position, (provider, model))| Candidate {
+            provider,
+            model,
+            combo: Some(combo_name.to_string()),
+            position,
+            weight: 1.0,
+            order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
+            decision_reason: None,
+            pinned_connection_id: None,
+        })
+        .collect()
+}
+
+/// Dedupe, rank and cap the free pool: widest context first, then reasoning
+/// support, then provider and model name so equal scores resolve stably.
+/// The same id can reach the pool twice (configured model_list plus the
+/// discovered directory); a duplicate is not a second chance at the same
+/// model, it is the same attempt retried on the same account, so each
+/// `(provider, model)` is taken once. The cap applies only after the
+/// global ranking, never while collecting.
+fn rank_free_pool(
+    pool: Vec<(String, String)>,
+    score: impl Fn(&str, &str) -> (i64, bool),
+) -> Vec<(String, String)> {
+    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut scored: Vec<(i64, bool, String, String)> = pool
+        .into_iter()
+        .filter(|pair| seen.insert(pair.clone()))
+        .map(|(provider, model)| {
+            let (context, reasoning) = score(&provider, &model);
+            (context, reasoning, provider, model)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+    });
+    scored.truncate(AUTO_FREE_MAX_CANDIDATES);
+    scored
+        .into_iter()
+        .map(|(_, _, provider, model)| (provider, model))
+        .collect()
 }
 
 /// Build the candidate list for an incoming model string.
@@ -2055,6 +2111,16 @@ mod tests {
         assert_eq!(normalize_strategy("context-optimized"), "context-optimized");
         assert_eq!(normalize_strategy("context"), "context-optimized");
         assert_eq!(normalize_strategy(" Cache-Optimized "), "smart");
+    }
+
+    #[test]
+    fn deterministic_label_follows_strategy_aliases() {
+        for s in ["priority", "failover", "round-robin", "rr", "roundrobin", " RR ", "fill-first", "weighted"] {
+            assert!(is_deterministic_strategy(s), "{s}");
+        }
+        for s in ["smart", "cache-optimized", "quota-weighted", "reset-aware", "usage", "least-used", "context", "cost", "random", "auto", "decision"] {
+            assert!(!is_deterministic_strategy(s), "{s}");
+        }
     }
 
     #[test]
@@ -3094,7 +3160,7 @@ mod tests {
     }
 
     #[test]
-    fn free_model_detection_uses_the_name_then_the_catalog_verdict() {
+    fn free_model_detection_uses_the_name_only_as_a_fallback() {
         // The name rule: a `-free` suffix, a `free-` prefix, or the literal
         // `free`. This is what makes a free lane discoverable at all now that
         // there is no process-wide roster to consult.
@@ -3108,6 +3174,68 @@ mod tests {
         // An unknown model for an unknown provider has no catalog verdict, so
         // it is not free by accident.
         assert!(!is_free_model("no-such-provider", "no-such-model"));
+    }
+
+    #[test]
+    fn catalog_verdict_beats_a_free_name_and_deprecated_is_never_free() {
+        use crate::model_catalog::{CatalogEntry, ModelCost};
+        let entry = |cost: Option<ModelCost>, deprecated: bool| CatalogEntry {
+            context_window: 128_000,
+            max_output_tokens: 8_000,
+            modalities: vec!["text".to_string()],
+            reasoning: false,
+            cost,
+            deprecated,
+        };
+        // A `-free` id the catalog charges for is paid: the name must not
+        // smuggle it into the zero-cost chain.
+        let paid = entry(Some(ModelCost::priced(1.0, 2.0, None)), false);
+        assert!(!free_verdict(Some(&paid), "sneaky-free"));
+        // A zero-cost catalog row is free even without `free` in the name.
+        let free = entry(Some(ModelCost::FREE), false);
+        assert!(free_verdict(Some(&free), "plain-model"));
+        // Deprecated wins over both a zero price and a free name.
+        let retired_free = entry(Some(ModelCost::FREE), true);
+        assert!(!free_verdict(Some(&retired_free), "old-free"));
+        let retired_unpriced = entry(None, true);
+        assert!(!free_verdict(Some(&retired_unpriced), "old-free"));
+        // No pricing verdict (or no row at all): the name decides.
+        let unpriced = entry(None, false);
+        assert!(free_verdict(Some(&unpriced), "new-free"));
+        assert!(!free_verdict(Some(&unpriced), "new-model"));
+        assert!(free_verdict(None, "new-free"));
+        assert!(!free_verdict(None, "new-model"));
+    }
+
+    #[test]
+    fn free_pool_ranks_globally_before_the_cap() {
+        // The first provider alone fills the cap with narrow models; the
+        // widest model sits on a later provider. Per-provider ranking with
+        // an early cap return never reached it.
+        let mut pool: Vec<(String, String)> = (0..AUTO_FREE_MAX_CANDIDATES)
+            .map(|i| ("aaa".to_string(), format!("narrow-{i}-free")))
+            .collect();
+        pool.push(("zzz".to_string(), "wide-free".to_string()));
+        // A duplicate of an existing pair must not take a second slot.
+        pool.push(("aaa".to_string(), "narrow-0-free".to_string()));
+        let ranked = rank_free_pool(pool, |_, model| {
+            if model == "wide-free" {
+                (1_000_000, false)
+            } else {
+                (8_000, false)
+            }
+        });
+        assert_eq!(ranked.len(), AUTO_FREE_MAX_CANDIDATES);
+        assert_eq!(
+            ranked.first().map(|(p, m)| (p.as_str(), m.as_str())),
+            Some(("zzz", "wide-free")),
+            "the widest free model leads the chain wherever it lives: {ranked:?}"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(
+            ranked.iter().all(|pair| seen.insert(pair.clone())),
+            "no (provider, model) pair repeats: {ranked:?}"
+        );
     }
 
     #[test]

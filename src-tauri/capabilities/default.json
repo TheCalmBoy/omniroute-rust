@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Splash page only. The dashboard is served by the gateway over localhost and gets no native permissions.","identifier":"default","permissions":["core:default"],"windows":["main"]}

@@ -40,6 +40,7 @@ pub async fn login(
     let password = body.get("password").and_then(|p| p.as_str()).unwrap_or("");
     match state.auth.login(password) {
         Some(token) => {
+            state.auth.record_successful_login(remote.ip());
             // Path=/ so the browser sends the session to /v1/* as well as
             // /dashboard (parity: the original's persistent dashboard
             // session — a refresh must not drop the login).
@@ -61,6 +62,10 @@ pub async fn login(
                 .into_response()
         }
         None => {
+            // Feed the rate limiter: without this the lockout in
+            // `login_allowed` never trips and the password (the documented
+            // CHANGEME default included) can be guessed at full speed.
+            state.auth.record_failed_login(remote.ip(), now);
             state.audit("auth.login", "invalid password", false);
             crate::errors::ApiError::new(401, "invalid password").into()
         }
@@ -91,15 +96,27 @@ pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
 }
 
 /// `POST /v1/auth/change-password` {current_password, new_password}
-/// Requires an authenticated session or admin key; rejects the default
-/// password when unchanged.
+/// Requires an operator session (the same tier as backup export/restore):
+/// an admin API key or the master key must not rotate the password, or its
+/// holder could log in as the operator and walk through the backup gate
+/// that deliberately excludes API keys. The unconfigured local-dev default
+/// (no keys, login disabled) stays open like every management surface.
 pub async fn change_password(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> axum::response::Response {
-    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
-        return e.into();
+    let session = crate::server::auth::session_token(&headers)
+        .filter(|t| state.auth.session_valid(t));
+    let open_dev = state.config.api_key.is_none()
+        && state.api_keys.list().iter().all(|k| !k.enabled)
+        && !state.auth.login_enabled;
+    if session.is_none() && !open_dev {
+        return crate::errors::ApiError::new(
+            403,
+            "password change requires an operator session: log in via /v1/auth/login (API keys are not accepted)",
+        )
+        .into();
     }
     let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
         return crate::errors::ApiError::new(400, "invalid JSON body").into();
@@ -122,7 +139,7 @@ pub async fn change_password(
         return crate::errors::ApiError::new(401, "current_password does not match").into();
     }
     state.audit("auth.change_password", "admin password rotated", true);
-    state.auth.change_password(new_password);
+    state.auth.change_password(new_password, session.as_deref());
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
@@ -257,7 +274,32 @@ pub async fn api_keys_create(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let body: Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    // Present-but-wrong-typed fields are 400s, never silent defaults: a
+    // numeric modelAccessMode used to create an unrestricted key, a string
+    // allowedModels a restricted key with an empty allow list.
+    for field in ["name", "role", "modelAccessMode", "model_access_mode"] {
+        if let Some(v) = body.get(field) {
+            if !v.is_string() {
+                return crate::errors::ApiError::new(400, format!("{field} must be a string"))
+                    .into();
+            }
+        }
+    }
+    for field in ["allowedModels", "allowed_models", "allowedCombos", "allowed_combos"] {
+        if let Some(v) = body.get(field) {
+            if !v.is_array() {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("{field} must be an array of strings"),
+                )
+                .into();
+            }
+        }
+    }
     let name = body
         .get("name")
         .and_then(|n| n.as_str())
@@ -266,6 +308,9 @@ pub async fn api_keys_create(
         .get("role")
         .and_then(|r| r.as_str())
         .unwrap_or("default");
+    if role != "admin" && role != "default" {
+        return crate::errors::ApiError::new(400, "role must be \"admin\" or \"default\"").into();
+    }
     // validate name (parity: MAX 200 chars)
     if name.chars().count() > 200 {
         return crate::errors::ApiError::new(400, "name too long (max 200)").into();
@@ -287,8 +332,7 @@ pub async fn api_keys_create(
     }
     // An admin role bypasses the allow list, so `role: "admin"` together with
     // `restricted` would store a scope that never takes effect.
-    if role == "admin" && body.get("modelAccessMode").and_then(|x| x.as_str()) == Some("restricted")
-    {
+    if role == "admin" && requested_mode == Some("restricted") {
         return crate::errors::ApiError::new(
             400,
             "an admin key cannot be model-restricted (admins bypass the allow list)",
@@ -332,21 +376,22 @@ pub async fn api_keys_create(
     };
     let allowed_models = clean_list(scoping_arr("allowedModels", "allowed_models"));
     let allowed_combos = clean_list(scoping_arr("allowedCombos", "allowed_combos"));
+    // An allow list next to mode "all" is inactive scope the operator
+    // believes is enforced. Reject it; restricted is the enforcing mode.
+    if requested_mode != Some("restricted")
+        && (!allowed_models.is_empty() || !allowed_combos.is_empty())
+    {
+        return crate::errors::ApiError::new(
+            400,
+            "allowedModels/allowedCombos require modelAccessMode \"restricted\"",
+        )
+        .into();
+    }
     let expires_at_ms = match parse_expires_at_ms(&body) {
         Ok(v) => v,
         Err(e) => return e.into(),
     };
-    state.audit(
-        "api_key.create",
-        format!(
-            "name={name} role={role} mode={:?} models={:?} combos={:?}",
-            requested_mode.unwrap_or("all"),
-            allowed_models,
-            allowed_combos
-        ),
-        true,
-    );
-    let entry = state.api_keys.create(
+    let entry = match state.api_keys.try_create(
         name,
         role,
         requested_mode,
@@ -365,6 +410,22 @@ pub async fn api_keys_create(
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
         expires_at_ms,
+    ) {
+        Ok(entry) => entry,
+        Err(e) => {
+            state.audit("api_key.create", format!("name={name} persist failed"), false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
+    state.audit(
+        "api_key.create",
+        format!(
+            "name={name} role={role} mode={:?} models={:?} combos={:?}",
+            requested_mode.unwrap_or("all"),
+            entry.allowed_models,
+            entry.allowed_combos
+        ),
+        true,
     );
     (
         axum::http::StatusCode::CREATED,
@@ -383,7 +444,54 @@ pub async fn api_keys_update(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let mut body: Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    // Accept the camelCase spellings create accepts; silently ignoring
+    // them reported a scoping change that never happened.
+    for (camel, snake) in [
+        ("modelAccessMode", "model_access_mode"),
+        ("allowedModels", "allowed_models"),
+        ("allowedCombos", "allowed_combos"),
+    ] {
+        if body.get(snake).is_none() {
+            if let Some(v) = body.get(camel).cloned() {
+                body[snake] = v;
+            }
+        }
+    }
+    // Present-but-wrong-typed fields are 400s (see create): each of these
+    // used to be silently ignored under a 200.
+    if let Some(v) = body.get("enabled") {
+        if !v.is_boolean() {
+            return crate::errors::ApiError::new(400, "enabled must be a boolean").into();
+        }
+    }
+    if let Some(v) = body.get("name") {
+        match v.as_str() {
+            Some(n) if !n.trim().is_empty() && n.chars().count() <= 200 => {}
+            _ => {
+                return crate::errors::ApiError::new(
+                    400,
+                    "name must be a non-empty string (max 200)",
+                )
+                .into()
+            }
+        }
+    }
+    if let Some(v) = body.get("type") {
+        match v.as_str() {
+            Some("admin" | "standard" | "restricted") => {}
+            _ => {
+                return crate::errors::ApiError::new(
+                    400,
+                    "type must be \"admin\", \"standard\" or \"restricted\"",
+                )
+                .into()
+            }
+        }
+    }
     // A scoping PATCH may omit `enabled` (the update_fields path leaves it
     // alone); a bare `{enabled}` PATCH keeps working. Everything is validated
     // *before* any write, so a rejected PATCH leaves no half-applied change
@@ -404,29 +512,55 @@ pub async fn api_keys_update(
         .into();
     }
     if has_scoping {
-        if let Some(mode) = body.get("model_access_mode").and_then(|v| v.as_str()) {
-            if mode != "all" && mode != "restricted" {
-                return crate::errors::ApiError::new(
-                    400,
-                    "model_access_mode must be \"all\" or \"restricted\"",
-                )
-                .into();
+        if let Some(mode) = body.get("model_access_mode") {
+            match mode.as_str() {
+                Some("all" | "restricted") => {}
+                _ => {
+                    return crate::errors::ApiError::new(
+                        400,
+                        "model_access_mode must be \"all\" or \"restricted\"",
+                    )
+                    .into()
+                }
             }
         }
-        if let Some(models) = body.get("allowed_models").and_then(|v| v.as_array()) {
-            if models.iter().any(|v| v.as_str().is_none()) {
-                return crate::errors::ApiError::new(
-                    400,
-                    "allowed_models must be an array of strings",
-                )
-                .into();
+        for field in ["allowed_models", "allowed_combos"] {
+            if let Some(list) = body.get(field) {
+                let valid = list
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(|v| v.is_string()));
+                if !valid {
+                    return crate::errors::ApiError::new(
+                        400,
+                        format!("{field} must be an array of strings"),
+                    )
+                    .into();
+                }
             }
         }
-        if let Some(combos) = body.get("allowed_combos").and_then(|v| v.as_array()) {
-            if combos.iter().any(|v| v.as_str().is_none()) {
+        // Restricting an admin key stores scope that never takes effect
+        // (admins bypass the allow list); create rejects the pair, so does
+        // PATCH. Demote the type first, in its own write.
+        if body.get("model_access_mode").and_then(|v| v.as_str()) == Some("restricted") {
+            if let Some(existing) = state.api_keys.reveal(&id) {
+                if existing.role == "admin" {
+                    return crate::errors::ApiError::new(
+                        400,
+                        "an admin key cannot be model-restricted (admins bypass the allow list)",
+                    )
+                    .into();
+                }
+            }
+        }
+    }
+    // Promoting a restricted key to admin would leave the same inert
+    // scope behind; clear the restriction first, in its own write.
+    if body.get("type").and_then(|v| v.as_str()) == Some("admin") {
+        if let Some(existing) = state.api_keys.reveal(&id) {
+            if existing.model_access_mode == "restricted" {
                 return crate::errors::ApiError::new(
                     400,
-                    "allowed_combos must be an array of strings",
+                    "clear the model restriction before promoting this key to admin",
                 )
                 .into();
             }
@@ -440,13 +574,26 @@ pub async fn api_keys_update(
         return crate::errors::ApiError::new(404, format!("api key '{id}' not found")).into();
     }
     if let Some(enabled) = body.get("enabled").and_then(|x| x.as_bool()) {
-        state.audit("api_key.toggle", format!("id={id} enabled={enabled}"), true);
-        state.api_keys.set_enabled(&id, enabled);
+        match state.api_keys.set_enabled(&id, enabled) {
+            Ok(_) => {
+                state.audit("api_key.toggle", format!("id={id} enabled={enabled}"), true)
+            }
+            Err(e) => {
+                state.audit("api_key.toggle", format!("id={id} persist failed"), false);
+                return crate::errors::ApiError::new(500, e).into();
+            }
+        }
     }
     // Name/type/expiry/scoping all ride update_fields. This used to run
     // only when scoping fields were present, so a bare {expiresAtMs} or
     // {name} PATCH returned 200 while changing nothing.
-    let updated = state.api_keys.update_fields(&id, &body);
+    let updated = match state.api_keys.update_fields(&id, &body) {
+        Ok(updated) => updated,
+        Err(e) => {
+            state.audit("api_key.update", format!("id={id} persist failed"), false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
     state.audit(
         if has_scoping { "api_key.scope" } else { "api_key.update" },
         format!(
@@ -488,8 +635,15 @@ pub async fn api_keys_revoke(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    state.audit("api_key.revoke", format!("id={id}"), true);
-    if state.api_keys.revoke(&id) {
+    let revoked = match state.api_keys.revoke(&id) {
+        Ok(revoked) => revoked,
+        Err(e) => {
+            state.audit("api_key.revoke", format!("id={id} persist failed"), false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
+    if revoked {
+        state.audit("api_key.revoke", format!("id={id}"), true);
         (
             axum::http::StatusCode::OK,
             axum::Json(json!({"ok": true, "id": id})),
@@ -542,6 +696,48 @@ fn conn_json(c: &ProviderConnection) -> Value {
     })
 }
 
+/// Newest request-ring outcome per connection, as `(message, ts_ms)` for
+/// connections whose latest served request failed. Ring rows name the
+/// account by display name, so a name shared by two connections of one
+/// provider is ambiguous and gets no attribution rather than a wrong one.
+/// Snapshot order is newest first; first sighting per account wins.
+fn last_errors_by_connection(
+    conns: &[ProviderConnection],
+    newest_first: &[crate::state::RequestLogEntry],
+) -> std::collections::HashMap<String, (String, u128)> {
+    let mut by_name: std::collections::HashMap<(&str, &str), Option<&str>> =
+        std::collections::HashMap::new();
+    for c in conns {
+        by_name
+            .entry((c.provider.as_str(), c.name.as_str()))
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(c.id.as_str()));
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: std::collections::HashMap<String, (String, u128)> =
+        std::collections::HashMap::new();
+    for e in newest_first {
+        let (Some(provider), Some(account)) = (e.provider.as_deref(), e.account.as_deref())
+        else {
+            continue;
+        };
+        let Some(Some(id)) = by_name.get(&(provider, account)) else {
+            continue;
+        };
+        if !seen.insert((*id).to_string()) {
+            continue;
+        }
+        if e.status >= 400 {
+            let model = e.routed_model.as_deref().unwrap_or(&e.model);
+            out.insert(
+                (*id).to_string(),
+                (format!("HTTP {} · {}", e.status, model), e.ts_ms),
+            );
+        }
+    }
+    out
+}
+
 /// `GET /v1/provider-connections` — list (api keys masked).
 pub async fn provider_connections_list(
     State(state): State<Arc<AppState>>,
@@ -550,11 +746,22 @@ pub async fn provider_connections_list(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let conns: Vec<Value> = state
-        .provider_connections
-        .list(true)
+    let listed = state.provider_connections.list(true);
+    // The dashboard renders c.last_error (error badge, tile status, home
+    // attention) but nothing ever sent it, so a failing account looked
+    // healthy. Derive it from the request ring: the newest entry for the
+    // account decides — an error surfaces, a later success clears it.
+    let errors = last_errors_by_connection(&listed, &state.request_log_snapshot(500));
+    let conns: Vec<Value> = listed
         .iter()
-        .map(conn_json)
+        .map(|c| {
+            let mut v = conn_json(c);
+            if let Some((msg, at_ms)) = errors.get(&c.id) {
+                v["last_error"] = json!(msg);
+                v["last_error_at_ms"] = json!(at_ms);
+            }
+            v
+        })
         .collect();
     (
         axum::http::StatusCode::OK,
@@ -676,7 +883,10 @@ pub async fn provider_connections_update(
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
     let before = conn.clone();
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let body: Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
     if let Some(k) = body.get("api_key").and_then(|x| x.as_str()) {
         conn.api_key = Some(k.to_string());
     }
@@ -1827,9 +2037,14 @@ pub async fn provider_connections_test(
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
     // optional per-model ping (parity: the original's per-model Test button)
-    let model_override: Option<String> = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|b| b.get("model").and_then(|m| m.as_str()).map(str::to_string))
+    let test_body: Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
+    let model_override: Option<String> = test_body
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(str::to_string)
         .filter(|m| !m.trim().is_empty());
     let Some(entry) = state.registry.get(&conn.provider) else {
         return crate::errors::ApiError::new(
@@ -2286,7 +2501,7 @@ pub async fn api_keys_rotate(
         return e.into();
     }
     match state.api_keys.rotate(&id) {
-        Some(entry) => {
+        Ok(Some(entry)) => {
             state.audit("api_key.rotate", format!("id={id}"), true);
             (
                 axum::http::StatusCode::OK,
@@ -2294,7 +2509,11 @@ pub async fn api_keys_rotate(
             )
                 .into_response()
         }
-        None => crate::errors::ApiError::new(404, "api key not found").into(),
+        Ok(None) => crate::errors::ApiError::new(404, "api key not found").into(),
+        Err(e) => {
+            state.audit("api_key.rotate", format!("id={id} persist failed"), false);
+            crate::errors::ApiError::new(500, e).into()
+        }
     }
 }
 
@@ -3091,5 +3310,53 @@ mod tests {
             .expect("public connection registered");
         assert_eq!(entry.base_url, public);
         assert!(!entry.is_local, "a public base must not be flagged local");
+    }
+
+    #[test]
+    fn last_error_comes_from_newest_ring_entry_and_clears_on_success() {
+        let conn = |id: &str, name: &str| {
+            let mut c: ProviderConnection =
+                serde_json::from_value(json!({"provider": "openai", "name": name})).unwrap();
+            c.id = id.into();
+            c
+        };
+        let entry = |account: &str, status: u16, ts_ms: u128| crate::state::RequestLogEntry {
+            ts_ms,
+            model: "gpt-x".into(),
+            combo: None,
+            combo_known: true,
+            routed_model: Some("openai/gpt-x".into()),
+            provider: Some("openai".into()),
+            account: Some(account.into()),
+            requester: None,
+            endpoint: "/v1/chat/completions".into(),
+            reasoning_effort: None,
+            client_ip: None,
+            status,
+            latency_ms: 1,
+            tokens_saved: 0,
+            compressed: false,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            neurons: 0.0,
+            stream: false,
+            selection_reason: None,
+        };
+        let conns = vec![conn("a", "main"), conn("b", "backup"), conn("c", "dup"), conn("d", "dup")];
+        // Newest first, as request_log_snapshot returns.
+        let ring = vec![
+            entry("backup", 200, 30),
+            entry("backup", 500, 20),
+            entry("main", 429, 10),
+            entry("dup", 500, 40),
+        ];
+        let errors = last_errors_by_connection(&conns, &ring);
+        assert_eq!(errors["a"].0, "HTTP 429 · openai/gpt-x");
+        assert!(!errors.contains_key("b"), "later success clears the error");
+        assert!(!errors.contains_key("c") && !errors.contains_key("d"),
+            "a shared display name is not attributed to either connection");
     }
 }

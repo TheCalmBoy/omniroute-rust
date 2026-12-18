@@ -388,8 +388,10 @@ impl ProxyEntry {
     /// Bucket key for the per-egress throttle: the tunnel authority, or the
     /// worker origin. Never carries userinfo.
     pub fn egress_key(&self) -> String {
+        // Never fall back to the raw URL: an unparsable entry may still
+        // carry `user:pass`, and this key reaches throttle buckets and logs.
         ProxyUrl::parse(&self.url).map_or_else(
-            |_| self.url.clone(),
+            |_| "invalid://proxy".to_string(),
             |proxy| format!("{}://{}", proxy.scheme.as_str(), proxy.authority()),
         )
     }
@@ -700,7 +702,15 @@ impl ProxyPool {
         let stale: Vec<String> = self
             .pins
             .iter()
-            .filter(|e| e.id.starts_with(&prefix) && e.id != id)
+            .filter(|e| {
+                // The remainder must be exactly the 16-hex hash: a plain
+                // prefix match would let connection `a` evict the pin of
+                // connection `a:b` (`required:a:b:<hash>`).
+                e.id != id
+                    && e.id.strip_prefix(&prefix).is_some_and(|rest| {
+                        rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+            })
             .map(|e| e.id.clone())
             .collect();
         for stale_id in stale {
@@ -1128,7 +1138,13 @@ pub fn rewrite_for_worker(worker_origin: &str, url: &str) -> Result<(String, Str
     if !matches!(worker.scheme(), "http" | "https") {
         return Err("cf worker origin must be http(s)".to_string());
     }
+    if !worker.username().is_empty() || worker.password().is_some() || worker.fragment().is_some() {
+        return Err("cf worker origin must not carry credentials or a fragment".to_string());
+    }
     let target = reqwest::Url::parse(url).map_err(|e| format!("bad upstream url: {e}"))?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("upstream url must be http(s) to relay".to_string());
+    }
     let origin = match (target.scheme(), target.port()) {
         ("https", None) => format!("https://{}", target.host_str().unwrap_or_default()),
         ("http", None) => format!("http://{}", target.host_str().unwrap_or_default()),
@@ -1472,6 +1488,13 @@ impl EgressPlan {
         plan.compose()?;
         let mut builder = Client::builder()
             .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
+            // Same credential rule as every other dispatch client: a plan
+            // client carries provider keys and the relay token, so a
+            // redirect may only stay on the starting origin. Without this
+            // the reqwest default followed cross-origin redirects with
+            // `x-api-key` / `x-relay-auth` attached (and could bounce the
+            // gateway at an internal address).
+            .redirect(crate::upstream::executor::same_origin_redirect_policy())
             .connect_timeout(Duration::from_millis(connect_timeout_ms))
             .timeout(Duration::from_millis(request_timeout_ms));
         if let Some(url) = plan.proxy_url() {
@@ -1624,7 +1647,28 @@ pub fn rewrite_for_relay(origin: &str, url: &str) -> Result<String, String> {
     if origin.is_empty() {
         return Err("relay origin is empty".to_string());
     }
+    // The origin is spliced into the request URL as a string, so a
+    // hand-edited store entry carrying userinfo, a query or a fragment
+    // would smuggle a second meaning past the splice (a fragment swallows
+    // the whole target path). Validate it as a URL, not just a prefix.
+    let parsed_origin =
+        reqwest::Url::parse(origin).map_err(|e| format!("bad relay origin: {e}"))?;
+    if !matches!(parsed_origin.scheme(), "http" | "https")
+        || parsed_origin.host_str().filter(|h| !h.is_empty()).is_none()
+    {
+        return Err("relay origin must be an http(s) URL with a host".to_string());
+    }
+    if !parsed_origin.username().is_empty()
+        || parsed_origin.password().is_some()
+        || parsed_origin.query().is_some()
+        || parsed_origin.fragment().is_some()
+    {
+        return Err("relay origin must not carry credentials, a query or a fragment".to_string());
+    }
     let target = reqwest::Url::parse(url).map_err(|e| format!("bad upstream url: {e}"))?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("upstream url must be http(s) to relay".to_string());
+    }
     let host = target
         .host_str()
         .filter(|host| !host.is_empty())
@@ -2076,6 +2120,22 @@ mod pool_tests {
     }
 
     #[test]
+    fn adopting_a_pin_never_evicts_a_colon_sibling_connections_pin() {
+        let mut pool = pool_of(Vec::new());
+        let sibling = pool
+            .adopt_required_url("a:b", "http://192.0.2.1:3128")
+            .unwrap();
+        pool.adopt_required_url("a", "http://192.0.2.2:3128").unwrap();
+        assert!(
+            pool.entry(&sibling).is_some(),
+            "connection `a` must not evict connection `a:b`'s pin"
+        );
+        // An unparsable entry's throttle key never echoes its credentials.
+        let bad = entry("bad", "http://alice:super-secret@", ProxyKind::Http);
+        assert_eq!(bad.egress_key(), "invalid://proxy");
+    }
+
+    #[test]
     fn classify_kind_maps_the_schemes() {
         assert_eq!(classify_kind("http://127.0.0.1:3128"), Some(ProxyKind::Http));
         assert_eq!(classify_kind("https://127.0.0.1:3128"), Some(ProxyKind::Http));
@@ -2392,6 +2452,54 @@ mod plan_tests {
         );
         assert!(rewrite_for_relay("", "https://api.openai.com").is_err());
         assert!(rewrite_for_relay("https://relay.example", "not a url").is_err());
+        // Non-http targets and smuggled origin parts are refused, not spliced.
+        assert!(rewrite_for_relay("https://relay.example", "file:///etc/passwd").is_err());
+        assert!(rewrite_for_relay("https://user:pw@relay.example", "https://api.openai.com").is_err());
+        assert!(rewrite_for_relay("https://relay.example#frag", "https://api.openai.com").is_err());
+        assert!(rewrite_for_relay("https://relay.example?x=1", "https://api.openai.com").is_err());
+        assert!(rewrite_for_worker("https://w.example", "gopher://api.example/").is_err());
+    }
+
+    /// The plan client is the credentialed dispatch client for account /
+    /// provider / chain egress: it must refuse a cross-origin redirect
+    /// like every other dispatch client, not follow it with the provider
+    /// key (and relay token) attached.
+    #[tokio::test]
+    async fn the_plan_client_refuses_cross_origin_redirects() {
+        use std::io::{Read, Write};
+        fn spawn(handler: impl Fn(&str, u16) -> String + Send + 'static) -> u16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().take(4) {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut buffer = [0u8; 4096];
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    let _ = stream.write_all(handler(&request, port).as_bytes());
+                }
+            });
+            port
+        }
+        let other = spawn(|_, _| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+        });
+        let origin = spawn(move |request, _port| {
+            if request.contains("/cross") {
+                format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{other}/landed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+            }
+        });
+        let plan = EgressPlan::default();
+        let client = plan.build_client(1_000, 5_000).unwrap();
+        let refused = client
+            .get(format!("http://127.0.0.1:{origin}/cross"))
+            .header("x-api-key", "test-key")
+            .header(RELAY_AUTH_HEADER, "relay-token")
+            .send()
+            .await;
+        assert!(refused.is_err(), "cross-origin redirect must be refused");
     }
 }
 

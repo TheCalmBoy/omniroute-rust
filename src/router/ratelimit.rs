@@ -772,8 +772,11 @@ impl SmartRateLimiter {
                 .collect(),
         };
         let Ok(text) = serde_json::to_string(&persisted) else { return };
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        // write_secret_file: unique tmp + fsync + rename + dir fsync.
+        // The old fixed-tmp write had no fsync, so a power loss could
+        // rename a zero-length/partial file over the learned state.
+        // (Saves here already serialize on the inner lock.)
+        if crate::write_secret_file(path, &text).is_ok() {
             inner.dirty = false;
             inner.last_save_ms = now_ms;
         }

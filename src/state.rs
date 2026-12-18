@@ -1485,7 +1485,13 @@ impl AppState {
                         egress_key: plan.throttle_key(),
                         tunnel_url: plan
                             .proxy_url()
-                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                            .filter(|u| {
+                                // Scheme case is operator-typed; parse it
+                                // rather than prefix-matching, or an
+                                // `HTTP://` pin silently skips the tunnel.
+                                reqwest::Url::parse(u)
+                                    .is_ok_and(|p| matches!(p.scheme(), "http" | "https"))
+                            })
                             .map(str::to_string),
                     },
                     headers,
