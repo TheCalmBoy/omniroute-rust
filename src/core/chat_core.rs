@@ -65,6 +65,11 @@ pub struct ChatRequest {
     pub compression_header: Option<String>,
     /// Client session/conversation id header, for cache-affinity pinning.
     pub session_id: Option<String>,
+    /// `estimate_body_tokens` of `body`, computed once in `handle_chat`
+    /// after compression and reused by affinity, quota reservation, usage
+    /// synthesis and the stream pump. 0 = not computed yet (entry points
+    /// construct with 0; `handle_chat` fills it in).
+    pub body_tokens: u64,
 }
 
 impl std::fmt::Debug for ChatRequest {
@@ -727,8 +732,13 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         .read()
         .map(|c| c.clone())
         .unwrap_or_else(|_| state.config.compression.clone());
-    let compression =
-        crate::compression::apply(&req.body, &runtime_cfg, req.compression_header.as_deref());
+    // Owned apply: with compression off (the default) the body comes back
+    // untouched — no clone, no token-estimate walk.
+    let compression = crate::compression::apply_owned(
+        std::mem::take(&mut req.body),
+        &runtime_cfg,
+        req.compression_header.as_deref(),
+    );
     let compression_header_value = compression.response_header.clone();
     let tokens_saved = compression
         .stats
@@ -738,6 +748,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let compressed_flag = compression
         .stats
         .is_some_and(|s| s.compressed_tokens < s.original_tokens);
+    // One estimate of the post-compression body, reused everywhere below
+    // (affinity, quota reservation, usage synthesis, stream pump) instead
+    // of re-walking the body per consumer. The compression pass often
+    // already computed it for its stats/auto-trigger probe.
+    let body_tokens = compression
+        .body_tokens
+        .map(|t| t.max(0) as u64)
+        .unwrap_or_else(|| {
+            crate::compression::estimate_body_tokens(&compression.body).max(0) as u64
+        });
     let req = ChatRequest {
         inbound_format: req.inbound_format,
         api_key: req.api_key.clone(),
@@ -750,6 +770,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         requester: req.requester,
         compression_header: req.compression_header,
         session_id: req.session_id,
+        body_tokens,
     };
 
     // Cache-affinity identity for smart account selection: hash only,
@@ -757,7 +778,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let (affinity_key, est_prefix_tokens) = crate::router::selection::affinity_for_request(
         req.session_id.as_deref(),
         &req.body,
-        crate::compression::estimate_body_tokens(&req.body).max(0) as u64,
+        req.body_tokens,
     );
     let selection_config = state
         .selection_config
@@ -1173,9 +1194,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             let reserved_tokens = if req.stream {
                 0
             } else {
-                (crate::compression::estimate_body_tokens(&req.body).max(0)
-                    + request_output_tokens(&req.body))
-                .max(0) as u64
+                (req_body_tokens(&req) as i64 + request_output_tokens(&req.body)).max(0) as u64
             };
             // The last upstream result, kept so a "no sibling left to draw"
             // exit reports it instead of pretending nothing was dispatched.
@@ -1394,7 +1413,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         let tokens = usage
                             .map(|u| u.prompt.saturating_add(u.completion))
                             .unwrap_or_else(|| {
-                                (crate::compression::estimate_body_tokens(&req.body).max(0)
+                                (req_body_tokens(&req) as i64
                                     + request_output_tokens(&req.body))
                                 .max(0) as u64
                             });
@@ -2155,6 +2174,16 @@ fn request_contains_type(body: &Value, types: &[&str]) -> bool {
         }
     }
     contains_requested_type(body.get("messages").unwrap_or(body), types)
+}
+
+/// The request body's token estimate: the value computed once in
+/// `handle_chat`, or a fresh estimate for requests that bypassed it.
+fn req_body_tokens(req: &ChatRequest) -> u64 {
+    if req.body_tokens > 0 {
+        req.body_tokens
+    } else {
+        crate::compression::estimate_body_tokens(&req.body).max(0) as u64
+    }
 }
 
 fn request_prompt_tokens(body: &Value) -> i64 {
@@ -4767,7 +4796,7 @@ async fn try_candidate(
                     req.model_str.clone(),
                     cand.combo.clone(),
                     account_label.clone(),
-                    crate::compression::estimate_body_tokens(&req.body).max(0) as u64,
+                    req_body_tokens(&req),
                     ctx.started,
                     ctx.tokens_saved + post_tx.tokens_saved,
                     ctx.compressed || post_tx.tokens_saved > 0,
@@ -4800,7 +4829,7 @@ async fn try_candidate(
                     }
                     let mut u = crate::state::usage_from_value(&full);
                     if u.is_zero() {
-                        u = synthesized_usage(&req.body, &reply_text_of(&full));
+                        u = synthesized_usage(req_body_tokens(&req), &reply_text_of(&full));
                         tracing::warn!(
                             prompt = u.prompt,
                             completion = u.completion,
@@ -4853,7 +4882,7 @@ async fn try_candidate(
             {
                 let mut u = crate::state::usage_from_value(&upstream_json);
                 if u.is_zero() {
-                    u = synthesized_usage(&req.body, &reply_text_of(&upstream_json));
+                    u = synthesized_usage(req_body_tokens(&req), &reply_text_of(&upstream_json));
                     tracing::warn!(
                         provider = %cand.provider, model = %cand.model, stream = true,
                         prompt = u.prompt, completion = u.completion,
@@ -4872,7 +4901,7 @@ async fn try_candidate(
                 );
                 let mut u = crate::state::usage_from_value(&upstream_json);
                 if u.is_zero() {
-                    u = synthesized_usage(&req.body, &reply_text_of(&upstream_json));
+                    u = synthesized_usage(req_body_tokens(&req), &reply_text_of(&upstream_json));
                     tracing::warn!(
                         provider = %cand.provider, model = %cand.model, stream = false,
                         prompt = u.prompt, completion = u.completion,
@@ -5085,8 +5114,8 @@ fn value_has_output(value: &Value) -> bool {
 /// account for the call. Estimate from the request and the reply text instead —
 /// the result is clearly an estimate, but it is the right order of magnitude and
 /// keeps a successful call from looking like a broken one.
-fn synthesized_usage(req_body: &Value, reply_text: &str) -> crate::state::TokenUsage {
-    let prompt = crate::compression::estimate_body_tokens(req_body).max(0) as u64;
+fn synthesized_usage(prompt_tokens: u64, reply_text: &str) -> crate::state::TokenUsage {
+    let prompt = prompt_tokens;
     let completion = crate::compression::estimate::estimate_tokens(reply_text).max(0) as u64;
     crate::state::TokenUsage {
         prompt,
@@ -6912,7 +6941,10 @@ mod tests {
         // And the estimate is never a silent zero for either.
         for reply in [array_content, top_level] {
             let usage = synthesized_usage(
-                &json!({"messages": [{"role": "user", "content": "hi"}]}),
+                crate::compression::estimate_body_tokens(
+                    &json!({"messages": [{"role": "user", "content": "hi"}]}),
+                )
+                .max(0) as u64,
                 &reply_text_of(&reply),
             );
             assert!(usage.completion > 0, "zero completion on a non-empty reply");
@@ -7647,7 +7679,7 @@ mod usage_synthesis_tests {
         let body = json!({"messages": [{"role": "user", "content": "hello there"}]});
         let reply =
             json!({"choices": [{"message": {"role": "assistant", "content": "hi back to you"}}]});
-        let u = synthesized_usage(&body, &reply_text_of(&reply));
+        let u = synthesized_usage(crate::compression::estimate_body_tokens(&body).max(0) as u64, &reply_text_of(&reply));
         assert!(u.prompt > 0, "prompt estimate must be non-zero");
         assert!(
             u.completion > 0,
@@ -7663,7 +7695,7 @@ mod usage_synthesis_tests {
         let text = reply_text_of(&reply);
         assert!(text.contains("bash"), "tool name must count: {text}");
         assert!(text.contains("ls -la"), "tool arguments must count: {text}");
-        let u = synthesized_usage(&body, &text);
+        let u = synthesized_usage(crate::compression::estimate_body_tokens(&body).max(0) as u64, &text);
         assert!(u.completion > 0);
     }
 
@@ -9064,6 +9096,7 @@ mod quota_dispatch_tests {
             api_key: None,
             compression_header: None,
             session_id: None,
+            body_tokens: 0,
         }
     }
 
