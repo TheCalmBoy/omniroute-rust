@@ -353,17 +353,7 @@ pub async fn api_keys_create(
         Ok(v) => v,
         Err(e) => return e.into(),
     };
-    state.audit(
-        "api_key.create",
-        format!(
-            "name={name} role={role} mode={:?} models={:?} combos={:?}",
-            requested_mode.unwrap_or("all"),
-            allowed_models,
-            allowed_combos
-        ),
-        true,
-    );
-    let entry = state.api_keys.create(
+    let entry = match state.api_keys.try_create(
         name,
         role,
         requested_mode,
@@ -382,6 +372,22 @@ pub async fn api_keys_create(
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
         expires_at_ms,
+    ) {
+        Ok(entry) => entry,
+        Err(e) => {
+            state.audit("api_key.create", format!("name={name} persist failed"), false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
+    state.audit(
+        "api_key.create",
+        format!(
+            "name={name} role={role} mode={:?} models={:?} combos={:?}",
+            requested_mode.unwrap_or("all"),
+            entry.allowed_models,
+            entry.allowed_combos
+        ),
+        true,
     );
     (
         axum::http::StatusCode::CREATED,
@@ -457,13 +463,26 @@ pub async fn api_keys_update(
         return crate::errors::ApiError::new(404, format!("api key '{id}' not found")).into();
     }
     if let Some(enabled) = body.get("enabled").and_then(|x| x.as_bool()) {
-        state.audit("api_key.toggle", format!("id={id} enabled={enabled}"), true);
-        state.api_keys.set_enabled(&id, enabled);
+        match state.api_keys.set_enabled(&id, enabled) {
+            Ok(_) => {
+                state.audit("api_key.toggle", format!("id={id} enabled={enabled}"), true)
+            }
+            Err(e) => {
+                state.audit("api_key.toggle", format!("id={id} persist failed"), false);
+                return crate::errors::ApiError::new(500, e).into();
+            }
+        }
     }
     // Name/type/expiry/scoping all ride update_fields. This used to run
     // only when scoping fields were present, so a bare {expiresAtMs} or
     // {name} PATCH returned 200 while changing nothing.
-    let updated = state.api_keys.update_fields(&id, &body);
+    let updated = match state.api_keys.update_fields(&id, &body) {
+        Ok(updated) => updated,
+        Err(e) => {
+            state.audit("api_key.update", format!("id={id} persist failed"), false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
     state.audit(
         if has_scoping { "api_key.scope" } else { "api_key.update" },
         format!(
@@ -505,8 +524,15 @@ pub async fn api_keys_revoke(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    state.audit("api_key.revoke", format!("id={id}"), true);
-    if state.api_keys.revoke(&id) {
+    let revoked = match state.api_keys.revoke(&id) {
+        Ok(revoked) => revoked,
+        Err(e) => {
+            state.audit("api_key.revoke", format!("id={id} persist failed"), false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
+    if revoked {
+        state.audit("api_key.revoke", format!("id={id}"), true);
         (
             axum::http::StatusCode::OK,
             axum::Json(json!({"ok": true, "id": id})),
@@ -2303,7 +2329,7 @@ pub async fn api_keys_rotate(
         return e.into();
     }
     match state.api_keys.rotate(&id) {
-        Some(entry) => {
+        Ok(Some(entry)) => {
             state.audit("api_key.rotate", format!("id={id}"), true);
             (
                 axum::http::StatusCode::OK,
@@ -2311,7 +2337,11 @@ pub async fn api_keys_rotate(
             )
                 .into_response()
         }
-        None => crate::errors::ApiError::new(404, "api key not found").into(),
+        Ok(None) => crate::errors::ApiError::new(404, "api key not found").into(),
+        Err(e) => {
+            state.audit("api_key.rotate", format!("id={id} persist failed"), false);
+            crate::errors::ApiError::new(500, e).into()
+        }
     }
 }
 
