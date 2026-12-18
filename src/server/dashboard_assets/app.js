@@ -1324,7 +1324,7 @@ PAGES.compression = {
       <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
     </div>
     <p class="muted small cp-intro">Shrink prompts before they reach the provider. One engine runs per request;
-      preset numbers are measured (reduction · fidelity).</p>
+      preset numbers are measured on eris's 9-scenario / 108k-token audit corpus (reduction · exact-fact fidelity). One engine runs per request — stacking was measured worse fidelity-adjusted than LRC alone, so no preset passes up the LRC win for diversity.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1430,15 +1430,15 @@ PAGES.compression = {
       ['conservative', 'Conservative', 'low', 'History · 10.6% smaller · 98.2% fidelity',
         'Bucket-aware, fail-open gates', 'Modest savings', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
       ['balanced', 'Balanced', 'low', 'History · 32.0% smaller · 98.2% fidelity · recommended',
-        'Best general savings/fidelity', 'Does nothing for plain prose', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
+        'Best general savings/fidelity — the default', 'Does nothing for plain prose history', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
       ['coding', 'Coding', 'low', 'History · 31.0% smaller · 100% fidelity',
         'Code and identifiers preserved', 'Slightly less reduction than Balanced', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
       ['chat', 'Chat / prose', 'medium', 'Caveman lite · 1.3% smaller · 100% fidelity',
-        'Only engine that touches prose', 'Slow (~90ms) for a tiny saving', { enabled: true, autoTokens: 0, mode: 'standard', engines: ['standard'], caveman: 'lite' }],
+        'Only engine that touches prose — LRC does nothing for plain chat history', 'Opt-in only: ~90ms for a tiny saving; never use on code', { enabled: true, autoTokens: 0, mode: 'standard', engines: ['standard'], caveman: 'lite' }],
       ['tool-logs', 'Tool-logs only', 'low', 'RTK · 11.4% smaller · 98.2% fidelity',
-        'Fast, targeted', 'Only helps tool output', { enabled: true, autoTokens: 0, mode: 'rtk', engines: ['rtk'], rtkLines: 40 }],
+        'Fast, targeted — when LRC is more than you want', 'Only helps tool output; LRC saves far more on tool-heavy history', { enabled: true, autoTokens: 0, mode: 'rtk', engines: ['rtk'], rtkLines: 40 }],
       ['max', 'Max savings', 'high', 'History · 37.7% smaller · 94.7% fidelity · lossy',
-        'Maximum measured LRC reduction', 'Lossy — review outputs, tool risk', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
+        'Maximum measured LRC reduction', 'Destructive warning: lossy, can prune MCP tool namespaces so tools become uncallable — review outputs', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
     ];
     // Preset is chosen by clicking its card — no separate Default mode select. Held in closure state,
     // persisted as default_mode on Save.

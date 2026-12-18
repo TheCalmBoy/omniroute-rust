@@ -44,7 +44,12 @@
 @media (max-width: 720px) { .st-row { grid-template-columns: 1fr; gap: 6px; } .st-row-ctl { justify-content: flex-start; } }
 `;
 
-  const MODES = ['off', 'lite', 'standard', 'aggressive', 'ultra', 'rtk', 'lrc'];
+  // lite/aggressive/ultra were removed in the #51 compression deep audit
+  // (inert/destructive); the backend maps legacy names to the nearest
+  // surviving engine, so the UI only offers surviving modes.
+  const MODES = ['off', 'standard', 'rtk', 'lrc'];
+  const MODE_LABELS = { off: 'off — no compression', standard: 'standard — Caveman lite (prose)', rtk: 'rtk — cut tool output', lrc: 'lrc — shrink old history (recommended)' };
+  const LEGACY_MODES = { lite: 'rtk', aggressive: 'lrc', ultra: 'lrc', caveman: 'standard' };
   const STRATEGIES = ['priority', 'round-robin', 'weighted', 'random', 'least-used', 'p2c', 'cost-optimized', 'context-optimized', 'lkgp', 'smart', 'cache-optimized', 'quota-weighted', 'reset-aware'];
   const THEMES = ['system', 'dark', 'light'];
 
@@ -54,11 +59,9 @@
       blurb: 'Used by combos and providers that do not set their own.',
       fields: [
         { key: 'enabled', label: 'Compress by default', type: 'bool', help: 'Off means new combos send the request unchanged.' },
-        { key: 'default_mode', label: 'Default mode', type: 'select', options: MODES, help: 'How hard the compressor works on a request.' },
+        { key: 'default_mode', label: 'Default mode', type: 'select', options: MODES, optionLabels: MODE_LABELS, help: 'Which engine compresses by default. Measured: lrc balanced 32.0% smaller at 98.2% fidelity; rtk 11.4% at 98.2%; caveman lite 1.3% at 100%.' },
         { key: 'auto_trigger_tokens', label: 'Auto-trigger above', type: 'int', unit: 'tok', zeroMeansOff: true, help: 'Only compress once the prompt exceeds this size. 0 disables the trigger.' },
         { key: 'min_message_length', label: 'Minimum message length', type: 'int', unit: 'chr', zeroMeansOff: true, help: 'Shorter messages are left alone. 0 means no minimum.' },
-        { key: 'ultra_compression_rate', label: 'Ultra sampling rate', type: 'float', step: '0.05', min: 0, max: 1, help: 'Share of turns Ultra is allowed to rewrite.' },
-        { key: 'ultra_min_score', label: 'Ultra minimum score', type: 'float', step: '0.05', min: 0, max: 1, help: 'Below this score a rewrite is discarded.' },
       ],
     },
     {
@@ -151,7 +154,9 @@
       return `<label class="ui-toggle st-toggle"><input type="checkbox" ${attrs} ${v ? 'checked' : ''}><span></span></label>`;
     }
     if (f.type === 'select') {
-      return `<select class="ui-select" ${attrs}>${f.options.map((o) => `<option value="${esc(o)}" ${String(v) === o ? 'selected' : ''}>${esc((f.optionLabels || {})[o] || o)}</option>`).join('')}</select>`;
+      const legacy = v != null && !f.options.includes(String(v))
+        ? `<option value="${esc(v)}" selected>${esc(v)} — removed, gateway maps it to ${esc(LEGACY_MODES[v] || 'the nearest surviving mode')}</option>` : '';
+      return `<select class="ui-select" ${attrs}>${legacy}${f.options.map((o) => `<option value="${esc(o)}" ${String(v) === o ? 'selected' : ''}>${esc((f.optionLabels || {})[o] || o)}</option>`).join('')}</select>`;
     }
     if (f.type === 'int' || f.type === 'float') {
       const extra = [f.min != null ? `min="${f.min}"` : '', f.max != null ? `max="${f.max}"` : '', f.step ? `step="${f.step}"` : ''].filter(Boolean).join(' ');
