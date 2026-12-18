@@ -347,6 +347,39 @@ pub async fn combos() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `mcp` — MCP server over stdio (newline-delimited JSON-RPC), sharing the
+/// `/mcp` HTTP handler. Reads the local config/data dir at boot, so it is a
+/// snapshot view: usage counters only cover what was persisted, not a
+/// running gateway's live ring buffer. For live data point the client at
+/// `POST /mcp` on the gateway instead. Stdout is the protocol channel —
+/// diagnostics go to stderr only.
+pub async fn mcp_stdio() -> anyhow::Result<()> {
+    use std::io::{BufRead, Write};
+    let config = Config::load(None).context("loading config")?;
+    let state = crate::state::AppState::new(config);
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line.context("reading stdin")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<serde_json::Value>(&line) {
+            Ok(payload) => crate::server::mcp::handle_payload(&state, &payload),
+            Err(err) => Some(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": format!("parse error: {err}") },
+            })),
+        };
+        if let Some(response) = response {
+            writeln!(stdout, "{response}").context("writing stdout")?;
+            stdout.flush().context("flushing stdout")?;
+        }
+    }
+    Ok(())
+}
+
 /// `doctor` — validate config/data-dir/credentials.
 pub async fn doctor() -> anyhow::Result<()> {
     let data_dir = resolve_data_dir();

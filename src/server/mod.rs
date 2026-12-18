@@ -16,6 +16,7 @@ pub mod security;
 pub mod chat;
 pub mod dashboard;
 pub mod health;
+pub mod mcp;
 pub mod messages;
 pub mod misc;
 pub mod models;
@@ -47,6 +48,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/livez", get(health::livez))
         .route("/api/health", get(health::api_health))
         .route("/api/health/ping", get(health::api_health_ping))
+        // MCP read-only server (streamable-HTTP style, stateless, POST only;
+        // management-gated inside the handler — see server::mcp)
+        .route(
+            "/mcp",
+            post(mcp::mcp_post)
+                .get(mcp::mcp_method_not_allowed)
+                .delete(mcp::mcp_method_not_allowed),
+        )
         // openai-compatible API
         .route("/v1", get(models::list))
         .route("/v1/chat/completions", post(chat::chat_completions))

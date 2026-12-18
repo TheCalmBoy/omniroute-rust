@@ -57,6 +57,9 @@ enum Command {
     },
     /// Show configured combos (from the local config file)
     Combos,
+    /// Run the read-only MCP server over stdio (for MCP clients that spawn
+    /// a local process; the gateway also serves POST /mcp over HTTP)
+    Mcp,
     /// Validate config, data dir, and credentials
     Doctor,
     /// Reset the dashboard admin password (parity: bin/reset-password.mjs)
@@ -95,6 +98,7 @@ async fn main() {
             omniroute_rust::cli::providers(cli.base_url.clone(), *port, cli.api_key.clone()).await
         }
         Some(Command::Combos) => omniroute_rust::cli::combos().await,
+        Some(Command::Mcp) => omniroute_rust::cli::mcp_stdio().await,
         Some(Command::Doctor) => omniroute_rust::cli::doctor().await,
         Some(Command::ResetPassword { password, password_stdin }) => {
             omniroute_rust::cli::reset_password(password.clone(), *password_stdin)
