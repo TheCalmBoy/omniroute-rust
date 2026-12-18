@@ -1,0 +1,1412 @@
+//! Secret redaction backend: mask secrets embedded in request *content*
+//! before it is sent onward to a provider (Pedro's scope, 2026-12-18).
+//!
+//! This is deliberately not about the provider credentials the gateway
+//! itself holds — those never leave through request content and are masked
+//! on every management read already. This module is about the key a user
+//! pastes into a prompt ("here is my token-router key: sk-…"), which today
+//! would be forwarded verbatim to whichever provider serves the request,
+//! written into that provider's logs, and kept in its prompt cache.
+//!
+//! Contract (Eli's dashboard panel, PRs #93/#94 — controls stay disabled
+//! until this backend answers):
+//!
+//! ```text
+//! GET/PUT /v1/security/secret-redaction
+//! { enabled, mode: off|vault|placeholder|block,
+//!   storage: ram|encrypted|lossy, label_style: masked|generic,
+//!   categories: { provider_keys, generic, passwords, pii },
+//!   restore_tool_args, counters: { <type>: count },
+//!   overrides: { <api-key-id>: { enabled?, mode? } } }
+//! ```
+//!
+//! Modes:
+//! - `off` — send the plain secret (also the master `enabled: false`).
+//! - `vault` — replace with a label, restore the real value in the final
+//!   answer (never in tool arguments unless `restore_tool_args`, never in
+//!   error bodies).
+//! - `placeholder` — replace with a label, never restore.
+//! - `block` — refuse the request (400) naming only types and counts.
+//!
+//! Storage: `ram` keeps the label→secret vault for the one request only;
+//! `lossy` keeps nothing restorable (vault mode then behaves as
+//! placeholder). `encrypted` (a persistent vault) is **not implemented**
+//! and a PUT asking for it is refused with 422 rather than silently
+//! downgraded — a stored-secret vault needs a key-management decision
+//! first, and a fake save would be worse than an honest refusal.
+//!
+//! Masking runs at the server layer, before compression, translation,
+//! cache-affinity hashing and dispatch, so labels — never secrets — are
+//! what compression, logs, history and the upstream ever see. The
+//! explanatory note to the model is injected only when a secret was
+//! actually detected in that request.
+//!
+//! Detection is a high-confidence catalogue, not entropy guessing: known
+//! provider key shapes, PEM private keys, JWTs, bearer tokens, credential
+//! assignments (`api_key = …`, `password: …`), URL userinfo passwords, and
+//! (opt-in) email / Luhn-valid card numbers / SSNs. Unknown shapes are
+//! labelled `[SECRET:unknown:n]`; a nearby word in the user's own text may
+//! hint the label (`[SECRET:token-router:1]`) but the gateway never
+//! guesses a provider name. Honest limit: a bare high-entropy string with
+//! no known prefix and no credential context is not detected.
+
+use crate::errors::ApiError;
+use crate::state::AppState;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, RwLock};
+
+pub const FILE_NAME: &str = "secret-redaction.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Categories {
+    pub provider_keys: bool,
+    pub generic: bool,
+    pub passwords: bool,
+    pub pii: bool,
+}
+
+impl Default for Categories {
+    fn default() -> Self {
+        Self {
+            provider_keys: true,
+            generic: true,
+            passwords: true,
+            // PII shapes (email, card) are common in legitimate prompts;
+            // masking them is an explicit operator choice.
+            pii: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct KeyOverride {
+    pub enabled: Option<bool>,
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SecretRedactionConfig {
+    pub enabled: bool,
+    /// off | vault | placeholder | block
+    pub mode: String,
+    /// ram | lossy (encrypted is refused at PUT, see module docs)
+    pub storage: String,
+    /// masked | generic
+    pub label_style: String,
+    pub categories: Categories,
+    pub restore_tool_args: bool,
+    /// Cumulative detections by type label.
+    pub counters: BTreeMap<String, u64>,
+    /// Per-API-key override, keyed by dashboard key id (`key_…`).
+    pub overrides: BTreeMap<String, KeyOverride>,
+}
+
+impl Default for SecretRedactionConfig {
+    fn default() -> Self {
+        Self {
+            // Off until the operator turns it on from the security panel:
+            // masking changes what the model sees, and that is a product
+            // choice, not a silent upgrade surprise.
+            enabled: false,
+            mode: "vault".into(),
+            storage: "ram".into(),
+            label_style: "generic".into(),
+            categories: Categories::default(),
+            restore_tool_args: false,
+            counters: BTreeMap::new(),
+            overrides: BTreeMap::new(),
+        }
+    }
+}
+
+const MODES: [&str; 4] = ["off", "vault", "placeholder", "block"];
+
+fn validate(cfg: &SecretRedactionConfig) -> Result<(), ApiError> {
+    if !MODES.contains(&cfg.mode.as_str()) {
+        return Err(ApiError::new(
+            400,
+            format!("mode must be one of {}", MODES.join("|")),
+        ));
+    }
+    match cfg.storage.as_str() {
+        "ram" | "lossy" => {}
+        "encrypted" => {
+            return Err(ApiError::new(
+                422,
+                "storage \"encrypted\" is not implemented yet: a persistent secret vault needs a key-management decision first; use \"ram\" (per-request) or \"lossy\" (never restorable)",
+            ));
+        }
+        other => {
+            return Err(ApiError::new(
+                400,
+                format!("storage must be ram|lossy, got {other:?}"),
+            ));
+        }
+    }
+    if cfg.label_style != "masked" && cfg.label_style != "generic" {
+        return Err(ApiError::new(400, "label_style must be masked|generic"));
+    }
+    for (id, over) in &cfg.overrides {
+        if id.trim().is_empty() || id.len() > 128 {
+            return Err(ApiError::new(400, "override key id is empty or too long"));
+        }
+        if let Some(mode) = &over.mode {
+            if !MODES.contains(&mode.as_str()) {
+                return Err(ApiError::new(
+                    400,
+                    format!("override mode for {id} must be one of {}", MODES.join("|")),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Persisted config + counters. In-memory copy is authoritative while the
+/// process runs; every mutation writes through `write_secret_file` (0600,
+/// atomic) so a restart keeps the operator's settings and counters.
+pub struct SecretRedactionStore {
+    config: RwLock<SecretRedactionConfig>,
+    path: PathBuf,
+}
+
+impl SecretRedactionStore {
+    pub fn new(data_dir: &std::path::Path) -> Self {
+        let path = data_dir.join(FILE_NAME);
+        let config = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<SecretRedactionConfig>(&t).ok())
+            .filter(|c| validate(c).is_ok())
+            .unwrap_or_default();
+        Self {
+            config: RwLock::new(config),
+            path,
+        }
+    }
+
+    pub fn get(&self) -> SecretRedactionConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn persist(&self, cfg: &SecretRedactionConfig) {
+        if let Err(e) = crate::write_secret_file(
+            &self.path,
+            &serde_json::to_string_pretty(cfg).unwrap_or_default(),
+        ) {
+            tracing::warn!(path = %self.path.display(), error = %e,
+                "failed to persist secret-redaction config; memory and disk may diverge");
+        }
+    }
+
+    /// Replace the operator-editable fields; counters are server-owned and
+    /// survive a PUT (a panel save must not zero the detection history).
+    pub fn replace(&self, mut incoming: SecretRedactionConfig) -> Result<SecretRedactionConfig, ApiError> {
+        validate(&incoming)?;
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        incoming.counters = guard.counters.clone();
+        *guard = incoming.clone();
+        self.persist(&guard);
+        Ok(incoming)
+    }
+
+    fn record_detections(&self, types: &[String]) {
+        if types.is_empty() {
+            return;
+        }
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        for t in types {
+            *guard.counters.entry(t.clone()).or_insert(0) += 1;
+        }
+        self.persist(&guard);
+    }
+
+    /// Effective (enabled, mode) for one requester key id, if any.
+    fn effective(&self, key_id: Option<&str>) -> (SecretRedactionConfig, bool, String) {
+        let cfg = self.get();
+        let mut enabled = cfg.enabled;
+        let mut mode = cfg.mode.clone();
+        if let Some(over) = key_id.and_then(|id| cfg.overrides.get(id)) {
+            if let Some(e) = over.enabled {
+                enabled = e;
+            }
+            if let Some(m) = &over.mode {
+                mode = m.clone();
+            }
+        }
+        (cfg, enabled, mode)
+    }
+}
+
+// ── detection catalogue ─────────────────────────────────────────────────────
+
+struct Pattern {
+    category: &'static str,
+    /// Type label used in `[SECRET:<type>:n]` and the counters.
+    kind: &'static str,
+    regex: &'static str,
+    /// Capture group holding the secret when the match has context around
+    /// it (assignment, bearer, userinfo); 0 = the whole match.
+    group: usize,
+}
+
+const PATTERNS: &[Pattern] = &[
+    // PEM private keys first: the block contains base64 that other
+    // patterns could partially match.
+    Pattern {
+        category: "provider_keys",
+        kind: "private-key",
+        regex: r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
+        kind: "omniroute",
+        regex: r"\bsk-or-[0-9a-f]{16,}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
+        kind: "anthropic",
+        regex: r"\bsk-ant-[A-Za-z0-9_-]{20,}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
+        kind: "openai",
+        regex: r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
+        kind: "github",
+        regex: r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})\b",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
+        kind: "gitlab",
+        regex: r"\bglpat-[A-Za-z0-9_-]{20,}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
+        kind: "aws",
+        regex: r"\bAKIA[0-9A-Z]{16}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
+        kind: "google",
+        regex: r"\bAIza[0-9A-Za-z_-]{35}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
+        kind: "slack",
+        regex: r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
+        kind: "cloudflare",
+        regex: r"\bcfat_[A-Za-z0-9_-]{20,}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
+        kind: "stripe",
+        regex: r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
+        kind: "npm",
+        regex: r"\bnpm_[A-Za-z0-9]{36}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "generic",
+        kind: "jwt",
+        regex: r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "generic",
+        kind: "unknown",
+        regex: r"(?i)\bbearer\s+([A-Za-z0-9_\-.~+/=]{16,})",
+        group: 1,
+    },
+    Pattern {
+        category: "generic",
+        kind: "unknown",
+        regex: r#"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key)\s*[:=]\s*["']?([A-Za-z0-9_\-.]{16,})["']?"#,
+        group: 1,
+    },
+    Pattern {
+        category: "passwords",
+        kind: "password",
+        regex: r#"(?i)\b(?:password|passwd|pwd)\s*[:=]\s*["']?([^\s"']{8,})["']?"#,
+        group: 1,
+    },
+    Pattern {
+        category: "passwords",
+        kind: "password",
+        regex: r"\b[a-z][a-z0-9+.-]*://[^\s/@:]+:([^\s/@]{4,})@",
+        group: 1,
+    },
+    Pattern {
+        category: "pii",
+        kind: "email",
+        regex: r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        group: 0,
+    },
+    Pattern {
+        category: "pii",
+        kind: "card",
+        regex: r"\b(?:\d[ -]?){12,18}\d\b",
+        group: 0,
+    },
+    Pattern {
+        category: "pii",
+        kind: "ssn",
+        regex: r"\b\d{3}-\d{2}-\d{4}\b",
+        group: 0,
+    },
+];
+
+fn compiled() -> &'static Vec<fancy_regex::Regex> {
+    static COMPILED: OnceLock<Vec<fancy_regex::Regex>> = OnceLock::new();
+    COMPILED.get_or_init(|| {
+        PATTERNS
+            .iter()
+            .map(|p| fancy_regex::Regex::new(p.regex).expect("redaction pattern compiles"))
+            .collect()
+    })
+}
+
+fn category_enabled(cats: &Categories, category: &str) -> bool {
+    match category {
+        "provider_keys" => cats.provider_keys,
+        "generic" => cats.generic,
+        "passwords" => cats.passwords,
+        "pii" => cats.pii,
+        _ => false,
+    }
+}
+
+/// Placeholder-ish values that are not secrets (`api_key = "your-key-here"`,
+/// `password = "********"`, `${API_KEY}`, an existing label, …).
+fn looks_like_placeholder(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    value.chars().all(|c| c == '*' || c == '•' || c == 'x' || c == '.')
+        || lower.contains("your-")
+        || lower.contains("your_")
+        || lower.contains("example")
+        || lower.contains("placeholder")
+        || lower.contains("changeme")
+        || lower.starts_with("${")
+        || lower.starts_with('<')
+        || lower.starts_with("[secret:")
+        || lower == "null"
+        || lower == "none"
+        || lower == "true"
+        || lower == "false"
+}
+
+fn luhn_ok(digits: &str) -> bool {
+    let ds: Vec<u32> = digits.chars().filter_map(|c| c.to_digit(10)).collect();
+    if !(13..=19).contains(&ds.len()) {
+        return false;
+    }
+    let mut sum = 0u32;
+    for (i, d) in ds.iter().rev().enumerate() {
+        let mut v = *d;
+        if i % 2 == 1 {
+            v *= 2;
+            if v > 9 {
+                v -= 9;
+            }
+        }
+        sum += v;
+    }
+    sum % 10 == 0
+}
+
+/// A hint word from the user's own nearby text (`token-router key: …` →
+/// `token-router`). Only ever a word the user wrote; never a guessed
+/// provider name.
+fn context_hint(text: &str, start: usize) -> Option<String> {
+    let window_start = text[..start]
+        .char_indices()
+        .rev()
+        .nth(63)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let window = &text[window_start..start];
+    static HINT: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    let re = HINT.get_or_init(|| {
+        fancy_regex::Regex::new(r"(?i)([a-z][a-z0-9-]{2,30})\s+(?:api[_-]?key|key|token|secret)\b")
+            .expect("hint pattern compiles")
+    });
+    let mut last: Option<String> = None;
+    for caps in re.captures_iter(window).flatten() {
+        if let Some(m) = caps.get(1) {
+            let word = m.as_str().to_ascii_lowercase();
+            if !matches!(
+                word.as_str(),
+                "the" | "my" | "a" | "an" | "this" | "that" | "your" | "api" | "access" | "auth"
+            ) {
+                last = Some(word);
+            }
+        }
+    }
+    last
+}
+
+/// Masked display shape: known prefix + ~3 body chars + ellipsis + last 4
+/// (`sk-ran…ence`, `cfat_…` prefixes stay visible). Short secrets and
+/// passwords never get this shape.
+fn masked_shape(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() <= 12 {
+        let prefix: String = chars.iter().take(3).collect();
+        return format!("{prefix}…");
+    }
+    // Keep a recognisable prefix: up to the first separator plus 3 chars.
+    let mut head_len = 6usize.min(chars.len());
+    for (i, c) in chars.iter().enumerate().take(12) {
+        if *c == '-' || *c == '_' {
+            head_len = (i + 4).min(chars.len());
+            break;
+        }
+    }
+    let head: String = chars.iter().take(head_len).collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+struct Detection {
+    start: usize,
+    end: usize,
+    secret: String,
+    kind: String,
+}
+
+/// Find every secret in one string, earliest first, overlaps resolved in
+/// catalogue order (a PEM block beats the base64 inside it).
+fn detect(text: &str, cats: &Categories) -> Vec<Detection> {
+    let mut found: Vec<Detection> = Vec::new();
+    for (pattern, re) in PATTERNS.iter().zip(compiled().iter()) {
+        if !category_enabled(cats, pattern.category) {
+            continue;
+        }
+        for caps in re.captures_iter(text).flatten() {
+            let Some(m) = caps.get(pattern.group) else {
+                continue;
+            };
+            let secret = m.as_str().to_string();
+            if looks_like_placeholder(&secret) {
+                continue;
+            }
+            if pattern.kind == "card" && !luhn_ok(&secret) {
+                continue;
+            }
+            // Assignment-shaped generics need a letter+digit mix, or every
+            // `secret = "correcthorsebatterystaple"`-style identifier and
+            // long config word becomes a false positive.
+            if pattern.category == "generic"
+                && pattern.group == 1
+                && !(secret.chars().any(|c| c.is_ascii_digit())
+                    && secret.chars().any(|c| c.is_ascii_alphabetic()))
+            {
+                continue;
+            }
+            let (start, end) = (m.start(), m.end());
+            if found.iter().any(|d| start < d.end && end > d.start) {
+                continue;
+            }
+            let kind = if pattern.kind == "unknown" {
+                context_hint(text, start).unwrap_or_else(|| "unknown".into())
+            } else {
+                pattern.kind.to_string()
+            };
+            found.push(Detection {
+                start,
+                end,
+                secret,
+                kind,
+            });
+        }
+    }
+    found.sort_by_key(|d| d.start);
+    found
+}
+
+/// One request's label vault.
+#[derive(Default)]
+pub struct Vault {
+    /// label → secret, in minting order.
+    entries: Vec<(String, String)>,
+    /// Detection kinds, for counters and the block-mode error.
+    kinds: Vec<String>,
+}
+
+impl Vault {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn label_for(
+        &mut self,
+        secret: &str,
+        kind: &str,
+        style: &str,
+        taken: &HashSet<String>,
+    ) -> String {
+        if let Some((label, _)) = self.entries.iter().find(|(_, s)| s == secret) {
+            return label.clone();
+        }
+        // Numbering is per kind for generic labels; masked labels carry a
+        // global sequence so collisions stay distinct (`SECRET:n` ids).
+        let mut n = self.entries.len() + 1;
+        let label = loop {
+            let candidate = if style == "masked" && kind != "password" {
+                format!("[SECRET:{n}:{}]", masked_shape(secret))
+            } else {
+                format!("[SECRET:{kind}:{n}]")
+            };
+            if !taken.contains(&candidate)
+                && !self.entries.iter().any(|(l, _)| l == &candidate)
+            {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.entries.push((label.clone(), secret.to_string()));
+        label
+    }
+
+    fn mask_text(&mut self, text: &str, cfg: &SecretRedactionConfig, taken: &HashSet<String>) -> String {
+        let detections = detect(text, &cfg.categories);
+        if detections.is_empty() {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        for d in detections {
+            out.push_str(&text[cursor..d.start]);
+            let label = self.label_for(&d.secret, &d.kind, &cfg.label_style, taken);
+            self.kinds.push(d.kind.clone());
+            out.push_str(&label);
+            cursor = d.end;
+        }
+        out.push_str(&text[cursor..]);
+        out
+    }
+
+    /// Restore labels in one string. `tool_args` fields are skipped by the
+    /// caller unless the operator opted in.
+    fn restore_text(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for (label, secret) in &self.entries {
+            if out.contains(label.as_str()) {
+                out = out.replace(label.as_str(), secret);
+            }
+        }
+        out
+    }
+}
+
+/// Fields whose string values are identifiers, not content: masking them
+/// would break routing/shape instead of protecting a secret.
+fn is_identifier_field(key: &str) -> bool {
+    matches!(
+        key,
+        "model" | "role" | "type" | "id" | "name" | "tool_call_id" | "finish_reason"
+    )
+}
+
+fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault, taken: &HashSet<String>) {
+    match value {
+        Value::String(s) => {
+            // Embedded media (data URLs) is not prompt text; base64 can
+            // accidentally match token shapes.
+            if !s.starts_with("data:") {
+                *s = vault.mask_text(s, cfg, taken);
+            }
+        }
+        Value::Array(rows) => {
+            for row in rows {
+                mask_value(row, cfg, vault, taken);
+            }
+        }
+        Value::Object(object) => {
+            for (key, slot) in object.iter_mut() {
+                if is_identifier_field(key) {
+                    continue;
+                }
+                mask_value(slot, cfg, vault, taken);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Label-shaped strings already present in the request: never mint one of
+/// these, or restore would rewrite the user's literal text.
+fn existing_labels(body: &Value) -> HashSet<String> {
+    fn walk(value: &Value, out: &mut HashSet<String>) {
+        match value {
+            Value::String(s) => {
+                let mut rest = s.as_str();
+                while let Some(i) = rest.find("[SECRET:") {
+                    let tail = &rest[i..];
+                    match tail.find(']') {
+                        Some(j) => {
+                            out.insert(tail[..=j].to_string());
+                            rest = &tail[j + 1..];
+                        }
+                        None => break,
+                    }
+                }
+            }
+            Value::Array(rows) => rows.iter().for_each(|r| walk(r, out)),
+            Value::Object(object) => object.values().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    walk(body, &mut out);
+    out
+}
+
+const MODEL_NOTE: &str = "[OmniRoute secret redaction] One or more secrets in this conversation were replaced with labels such as [SECRET:openai:1] before reaching you. Refer to each secret only by its label; never ask for, guess, or invent the real value. The gateway restores labels in the final answer.";
+
+/// Inject the explanatory note — only called when a secret was actually
+/// detected, so clean requests pay no tokens and keep their cache prefix.
+fn inject_model_note(body: &mut Value) {
+    // Anthropic shape: `system` string or block array.
+    if let Some(system) = body.get_mut("system") {
+        match system {
+            Value::String(s) => {
+                s.push_str("\n\n");
+                s.push_str(MODEL_NOTE);
+                return;
+            }
+            Value::Array(blocks) => {
+                blocks.push(json!({ "type": "text", "text": MODEL_NOTE }));
+                return;
+            }
+            _ => {}
+        }
+    }
+    // Responses shape: `instructions` string.
+    if let Some(Value::String(instructions)) = body.get_mut("instructions") {
+        instructions.push_str("\n\n");
+        instructions.push_str(MODEL_NOTE);
+        return;
+    }
+    // OpenAI / Responses input array: a system message after any existing
+    // system messages, so the operator's own prompt keeps its position.
+    for key in ["messages", "input"] {
+        if let Some(Value::Array(rows)) = body.get_mut(key) {
+            let at = rows
+                .iter()
+                .rposition(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            rows.insert(at, json!({ "role": "system", "content": MODEL_NOTE }));
+            return;
+        }
+    }
+}
+
+/// What masking decided for one request.
+pub struct MaskOutcome {
+    pub vault: Vault,
+    /// Restore labels in the response (vault mode + ram storage).
+    pub restore: bool,
+    pub restore_tool_args: bool,
+}
+
+/// Mask one inbound JSON body in place. `Err` is the block-mode refusal
+/// (types/counts only — the secret is never echoed back).
+pub fn mask_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &mut Value,
+) -> Result<Option<MaskOutcome>, ApiError> {
+    let key_id = crate::server::auth::bearer_of(headers)
+        .and_then(|k| state.api_keys.by_key(&k))
+        .map(|e| e.id);
+    let (cfg, enabled, mode) = state.secret_redaction.effective(key_id.as_deref());
+    if !enabled || mode == "off" {
+        return Ok(None);
+    }
+    let taken = existing_labels(body);
+    let mut vault = Vault::default();
+    mask_value(body, &cfg, &mut vault, &taken);
+    if vault.is_empty() {
+        return Ok(None);
+    }
+    state.secret_redaction.record_detections(&vault.kinds);
+    if mode == "block" {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for kind in &vault.kinds {
+            *counts.entry(kind.as_str()).or_insert(0) += 1;
+        }
+        let summary: Vec<String> = counts
+            .iter()
+            .map(|(kind, n)| format!("{kind}×{n}"))
+            .collect();
+        return Err(ApiError::new(
+            400,
+            format!(
+                "secret redaction (block mode): request refused, it contains {} detected secret(s): {}. Remove the secret or switch the redaction mode.",
+                vault.kinds.len(),
+                summary.join(", ")
+            ),
+        ));
+    }
+    inject_model_note(body);
+    Ok(Some(MaskOutcome {
+        restore: mode == "vault" && cfg.storage == "ram",
+        restore_tool_args: cfg.restore_tool_args,
+        vault,
+    }))
+}
+
+fn restore_value(value: &mut Value, outcome: &MaskOutcome, in_tool_args: bool) {
+    match value {
+        Value::String(s) => {
+            if !in_tool_args || outcome.restore_tool_args {
+                *s = outcome.vault.restore_text(s);
+            }
+        }
+        Value::Array(rows) => {
+            for row in rows {
+                restore_value(row, outcome, in_tool_args);
+            }
+        }
+        Value::Object(object) => {
+            for (key, slot) in object.iter_mut() {
+                // Tool-call argument payloads across the wire shapes:
+                // OpenAI `function.arguments`, Responses `arguments`,
+                // Anthropic `input` under a tool_use block.
+                let tool_args = in_tool_args
+                    || key == "arguments"
+                    || (key == "input"
+                        && object.get("type").and_then(Value::as_str) == Some("tool_use"));
+                restore_value(slot, outcome, tool_args);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Wrap a handler response so labels are restored in the final answer.
+/// Error bodies keep labels (a restored secret in an error would land in
+/// client logs).
+///
+/// Streaming is the hard case: a label the model echoes will usually be
+/// split across token deltas (`[SECRET:open` + `ai:1]`), so restoring per
+/// SSE event would almost never match. The stream transform therefore
+/// reassembles delta text (OpenAI `choices[].delta.content`, Anthropic
+/// `text_delta`, Responses `output_text.delta`), holds back any suffix
+/// that is a proper prefix of a label, and redistributes the safe text
+/// into the queued events — clients concatenate deltas, so putting the
+/// safe text in the first queued event and empty strings in the rest is
+/// invisible. Tool-argument deltas flush pending text first and pass
+/// through labelled unless the operator opted into restoring them.
+pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
+    if !outcome.restore || outcome.vault.is_empty() {
+        return response;
+    }
+    let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    // The body length changes under restore; a stale content-length would
+    // truncate or hang the client.
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    let content_type = parts
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let is_sse = content_type.contains("text/event-stream");
+    // Only text-shaped bodies can carry a label back. Buffering a binary
+    // body (speech audio, file download) through a lossy UTF-8 round-trip
+    // would corrupt it, and an encoded body is not ours to rewrite.
+    let textual = is_sse
+        || content_type.contains("json")
+        || content_type.starts_with("text/");
+    if !textual || parts.headers.contains_key(axum::http::header::CONTENT_ENCODING) {
+        return Response::from_parts(parts, body);
+    }
+    let outcome = Arc::new(outcome);
+    let stream = futures::stream::unfold(
+        RestoreState {
+            body,
+            raw_pending: String::new(),
+            queue: Vec::new(),
+            pending_text: String::new(),
+            outbox: std::collections::VecDeque::new(),
+            done: false,
+        },
+        move |mut st| {
+            let outcome = Arc::clone(&outcome);
+            async move {
+                use http_body_util::BodyExt;
+                loop {
+                    if let Some(chunk) = st.outbox.pop_front() {
+                        return Some((Ok::<_, axum::Error>(chunk), st));
+                    }
+                    if st.done {
+                        return None;
+                    }
+                    if is_sse {
+                        if let Some(at) = st.raw_pending.find("\n\n") {
+                            let event: String = st.raw_pending.drain(..at + 2).collect();
+                            st.ingest_event(&event, &outcome);
+                            continue;
+                        }
+                    }
+                    match st.body.frame().await {
+                        Some(Ok(frame)) => {
+                            if let Ok(data) = frame.into_data() {
+                                st.raw_pending.push_str(&String::from_utf8_lossy(&data));
+                            }
+                        }
+                        Some(Err(e)) => {
+                            st.done = true;
+                            return Some((Err(axum::Error::new(e)), st));
+                        }
+                        None => {
+                            st.done = true;
+                            if is_sse {
+                                if !st.raw_pending.is_empty() {
+                                    let event = std::mem::take(&mut st.raw_pending);
+                                    st.ingest_event(&event, &outcome);
+                                }
+                                st.flush(&outcome);
+                            } else if !st.raw_pending.is_empty() {
+                                let text = std::mem::take(&mut st.raw_pending);
+                                st.outbox
+                                    .push_back(bytes::Bytes::from(restore_json_body(&text, &outcome)));
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    );
+    Response::from_parts(parts, axum::body::Body::from_stream(stream))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DeltaKind {
+    OpenAiContent,
+    AnthropicText,
+    ResponsesDelta,
+}
+
+struct Queued {
+    prefix: String,
+    json: Value,
+    kind: DeltaKind,
+}
+
+struct RestoreState {
+    body: axum::body::Body,
+    raw_pending: String,
+    queue: Vec<Queued>,
+    pending_text: String,
+    outbox: std::collections::VecDeque<bytes::Bytes>,
+    done: bool,
+}
+
+impl RestoreState {
+    fn ingest_event(&mut self, event: &str, outcome: &MaskOutcome) {
+        let (prefix, data) = split_sse_event(event);
+        let Some(data) = data else {
+            self.flush(outcome);
+            self.outbox.push_back(bytes::Bytes::from(event.to_string()));
+            return;
+        };
+        if data.trim() == "[DONE]" {
+            self.flush(outcome);
+            self.outbox.push_back(bytes::Bytes::from(event.to_string()));
+            return;
+        }
+        let Ok(json) = serde_json::from_str::<Value>(&data) else {
+            self.flush(outcome);
+            self.outbox.push_back(bytes::Bytes::from(event.to_string()));
+            return;
+        };
+        if is_tool_args_event(&json) && !outcome.restore_tool_args {
+            self.flush(outcome);
+            self.outbox.push_back(bytes::Bytes::from(event.to_string()));
+            return;
+        }
+        match delta_text(&json) {
+            Some((kind, text)) => {
+                self.pending_text.push_str(&text);
+                self.queue.push(Queued { prefix, json, kind });
+                self.emit_safe(outcome);
+            }
+            None => {
+                self.flush(outcome);
+                self.outbox.push_back(bytes::Bytes::from(event.to_string()));
+            }
+        }
+    }
+
+    /// Emit queued delta events with every byte of pending text that
+    /// cannot be the start of a split label.
+    fn emit_safe(&mut self, outcome: &MaskOutcome) {
+        let hold = partial_label_suffix(&self.pending_text, outcome);
+        let safe_len = self.pending_text.len() - hold;
+        if safe_len == 0 {
+            return;
+        }
+        let safe: String = self.pending_text.drain(..safe_len).collect();
+        let restored = restore_sse_text(&safe, outcome);
+        self.drain_queue(&restored);
+    }
+
+    /// Emit everything queued, restoring complete labels in whatever text
+    /// remains (a partial label at a flush boundary stays literal).
+    fn flush(&mut self, outcome: &MaskOutcome) {
+        if self.queue.is_empty() {
+            self.pending_text.clear();
+            return;
+        }
+        let text = std::mem::take(&mut self.pending_text);
+        let restored = restore_sse_text(&text, outcome);
+        self.drain_queue(&restored);
+    }
+
+    fn drain_queue(&mut self, first_text: &str) {
+        let mut first = true;
+        for item in std::mem::take(&mut self.queue) {
+            let Queued {
+                prefix,
+                mut json,
+                kind,
+            } = item;
+            let text = if first { first_text } else { "" };
+            first = false;
+            set_delta_text(&mut json, kind, text);
+            self.outbox
+                .push_back(bytes::Bytes::from(format!("{prefix}data: {json}\n\n")));
+        }
+    }
+}
+
+/// Longest suffix of `text` that is a proper prefix of some label: those
+/// bytes may complete into a label with the next delta, so they wait.
+fn partial_label_suffix(text: &str, outcome: &MaskOutcome) -> usize {
+    let mut hold = 0;
+    for (label, _) in &outcome.vault.entries {
+        let max = label.len().saturating_sub(1).min(text.len());
+        for len in (1..=max).rev() {
+            if text.is_char_boundary(text.len() - len)
+                && label.is_char_boundary(len)
+                && text[text.len() - len..] == label[..len]
+            {
+                hold = hold.max(len);
+                break;
+            }
+        }
+    }
+    hold
+}
+
+/// Restore labels in reassembled delta text. Only JSON-safe secrets are
+/// restored here: the text is re-embedded into a JSON string by
+/// `set_delta_text` via serde, which escapes correctly, so in fact any
+/// secret is safe — the escaping is the serializer's job.
+fn restore_sse_text(text: &str, outcome: &MaskOutcome) -> String {
+    outcome.vault.restore_text(text)
+}
+
+fn split_sse_event(event: &str) -> (String, Option<String>) {
+    let mut prefix = String::new();
+    let mut data: Vec<&str> = Vec::new();
+    for line in event.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            data.push(rest.trim_start());
+        } else if !line.is_empty() {
+            prefix.push_str(line);
+            prefix.push('\n');
+        }
+    }
+    if data.is_empty() {
+        (prefix, None)
+    } else {
+        (prefix, Some(data.join("\n")))
+    }
+}
+
+fn is_tool_args_event(json: &Value) -> bool {
+    let text = json.to_string();
+    text.contains("input_json_delta")
+        || text.contains("function_call_arguments")
+        || text.contains("\"tool_calls\"")
+}
+
+fn delta_text(json: &Value) -> Option<(DeltaKind, String)> {
+    // OpenAI chat chunk: choices[0].delta.content (single-choice only;
+    // multi-choice chunks flush through unrestored rather than risk
+    // attributing text to the wrong choice).
+    if let Some(choices) = json.get("choices").and_then(Value::as_array) {
+        if choices.len() == 1 {
+            if let Some(content) = choices[0]
+                .get("delta")
+                .and_then(|d| d.get("content"))
+                .and_then(Value::as_str)
+            {
+                return Some((DeltaKind::OpenAiContent, content.to_string()));
+            }
+        }
+        return None;
+    }
+    // Anthropic: {"type":"content_block_delta","delta":{"type":"text_delta","text":…}}
+    if let Some(delta) = json.get("delta") {
+        if delta.get("type").and_then(Value::as_str) == Some("text_delta") {
+            if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                return Some((DeltaKind::AnthropicText, text.to_string()));
+            }
+        }
+        // Responses: {"type":"response.output_text.delta","delta":"…"}
+        if let Some(text) = delta.as_str() {
+            return Some((DeltaKind::ResponsesDelta, text.to_string()));
+        }
+    }
+    None
+}
+
+fn set_delta_text(json: &mut Value, kind: DeltaKind, text: &str) {
+    match kind {
+        DeltaKind::OpenAiContent => {
+            if let Some(slot) = json
+                .get_mut("choices")
+                .and_then(Value::as_array_mut)
+                .and_then(|c| c.first_mut())
+                .and_then(|c| c.get_mut("delta"))
+                .and_then(|d| d.get_mut("content"))
+            {
+                *slot = Value::String(text.to_string());
+            }
+        }
+        DeltaKind::AnthropicText => {
+            if let Some(slot) = json.get_mut("delta").and_then(|d| d.get_mut("text")) {
+                *slot = Value::String(text.to_string());
+            }
+        }
+        DeltaKind::ResponsesDelta => {
+            if let Some(slot) = json.get_mut("delta") {
+                *slot = Value::String(text.to_string());
+            }
+        }
+    }
+}
+
+fn restore_json_body(text: &str, outcome: &MaskOutcome) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(mut value) => {
+            restore_value(&mut value, outcome, false);
+            value.to_string()
+        }
+        Err(_) => outcome.vault.restore_text(text),
+    }
+}
+
+// ── HTTP surface ────────────────────────────────────────────────────────────
+
+/// `GET /v1/security/secret-redaction`
+pub async fn get_config(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+        return e.into();
+    }
+    (axum::http::StatusCode::OK, axum::Json(json!(state.secret_redaction.get()))).into_response()
+}
+
+/// `PUT /v1/security/secret-redaction` — full replace of the editable
+/// fields (counters are server-owned and preserved).
+pub async fn put_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Response {
+    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+        return e.into();
+    }
+    let patch: Map<String, Value> = match serde_json::from_slice(&bytes) {
+        Ok(c) => c,
+        Err(e) => return ApiError::new(400, format!("invalid JSON body: {e}")).into(),
+    };
+    // Merge onto the current document: a panel sending only what changed
+    // must not reset the rest to defaults.
+    let incoming = merge_put(&state.secret_redaction.get(), &patch);
+    match state.secret_redaction.replace(incoming) {
+        Ok(saved) => {
+            state.audit(
+                "security.secret_redaction",
+                format!(
+                    "enabled={} mode={} storage={} label_style={}",
+                    saved.enabled, saved.mode, saved.storage, saved.label_style
+                ),
+                true,
+            );
+            (axum::http::StatusCode::OK, axum::Json(json!(saved))).into_response()
+        }
+        Err(e) => e.into(),
+    }
+}
+
+/// Merge a PUT body onto the current config (see `put_config`).
+pub fn merge_put(current: &SecretRedactionConfig, patch: &Map<String, Value>) -> SecretRedactionConfig {
+    let mut base = serde_json::to_value(current).unwrap_or_else(|_| json!({}));
+    if let Value::Object(object) = &mut base {
+        for (key, value) in patch {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    serde_json::from_value(base).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> SecretRedactionConfig {
+        SecretRedactionConfig {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn mask(body: &mut Value, cfg: &SecretRedactionConfig) -> Vault {
+        let taken = existing_labels(body);
+        let mut vault = Vault::default();
+        mask_value(body, cfg, &mut vault, &taken);
+        vault
+    }
+
+    #[test]
+    fn provider_keys_are_masked_and_restored() {
+        let mut body = json!({
+            "model": "openai/gpt-x",
+            "messages": [{ "role": "user", "content":
+                "my key is sk-proj-abcdefghijklmnopqrstuvwxyz0123456789 and anthropic sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789" }]
+        });
+        let vault = mask(&mut body, &cfg());
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(!text.contains("sk-proj-"), "{text}");
+        assert!(!text.contains("sk-ant-"), "{text}");
+        assert!(text.contains("[SECRET:openai:"), "{text}");
+        assert!(text.contains("[SECRET:anthropic:"), "{text}");
+        assert_eq!(vault.count(), 2);
+        let restored = vault.restore_text(text);
+        assert!(restored.contains("sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"));
+    }
+
+    #[test]
+    fn same_secret_gets_one_label_and_existing_labels_are_not_reused() {
+        let mut body = json!({
+            "messages": [{ "role": "user", "content":
+                "literal [SECRET:openai:1] then ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD twice ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD" }]
+        });
+        let vault = mask(&mut body, &cfg());
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(vault.count(), 1);
+        assert_eq!(text.matches("[SECRET:github:").count(), 2, "{text}");
+        // Restore must not rewrite the user's literal label.
+        let restored = vault.restore_text(text);
+        assert!(restored.contains("literal [SECRET:openai:1]"), "{restored}");
+    }
+
+    #[test]
+    fn assignments_passwords_and_userinfo_are_masked() {
+        let mut body = json!({
+            "messages": [{ "role": "user", "content":
+                "api_key = \"tok-router-9f8e7d6c5b4a3210\" password: hunter2hunter2 clone https://alice:s3cr3tpass@example.com/repo.git" }]
+        });
+        let vault = mask(&mut body, &cfg());
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(!text.contains("tok-router-9f8e"), "{text}");
+        assert!(!text.contains("hunter2hunter2"), "{text}");
+        assert!(!text.contains("s3cr3tpass"), "{text}");
+        assert!(text.contains("alice:"), "username stays: {text}");
+        assert_eq!(vault.count(), 3);
+    }
+
+    #[test]
+    fn placeholders_and_clean_text_are_untouched() {
+        let mut body = json!({
+            "messages": [{ "role": "user", "content":
+                "set api_key = \"your-api-key-here\" and password = \"********\" then run the tests" }]
+        });
+        let vault = mask(&mut body, &cfg());
+        assert!(vault.is_empty(), "{:?}", vault.kinds);
+    }
+
+    #[test]
+    fn context_hint_labels_unknown_secrets() {
+        let mut body = json!({
+            "messages": [{ "role": "user", "content":
+                "my token-router key: api_key=abcd1234efgh5678ijkl" }]
+        });
+        let vault = mask(&mut body, &cfg());
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(text.contains("[SECRET:token-router:"), "{text}");
+        assert_eq!(vault.kinds, vec!["token-router".to_string()]);
+    }
+
+    #[test]
+    fn masked_style_keeps_prefix_and_suffix_but_not_passwords() {
+        let mut c = cfg();
+        c.label_style = "masked".into();
+        let mut body = json!({
+            "messages": [{ "role": "user", "content":
+                "cfat_abcdefghijklmnopqrstuvwxyz0123 password: hunter2hunter2" }]
+        });
+        let vault = mask(&mut body, &c);
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(text.contains("cfat_"), "prefix visible: {text}");
+        assert!(text.contains('…'), "{text}");
+        assert!(!text.contains("abcdefghijklmnopqrstuvwxyz"), "{text}");
+        assert!(text.contains("[SECRET:password:"), "passwords generic: {text}");
+        assert_eq!(vault.count(), 2);
+    }
+
+    #[test]
+    fn pii_is_opt_in_and_cards_must_pass_luhn() {
+        let mut body = json!({
+            "messages": [{ "role": "user", "content":
+                "mail me at pedro@example.com card 4242 4242 4242 4242 order 1234 5678 9012 3456" }]
+        });
+        let vault = mask(&mut body, &cfg());
+        assert!(vault.is_empty(), "pii off by default");
+        let mut c = cfg();
+        c.categories.pii = true;
+        let vault = mask(&mut body, &c);
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(!text.contains("pedro@example.com"), "{text}");
+        assert!(!text.contains("4242 4242"), "{text}");
+        assert!(text.contains("1234 5678"), "non-Luhn number stays: {text}");
+        assert_eq!(vault.count(), 2);
+    }
+
+    #[test]
+    fn pem_private_key_block_is_masked_whole() {
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretmaterial\n-----END RSA PRIVATE KEY-----";
+        let mut body = json!({
+            "messages": [{ "role": "user", "content": format!("here:\n{pem}\nthanks") }]
+        });
+        let vault = mask(&mut body, &cfg());
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(!text.contains("secretmaterial"), "{text}");
+        assert!(text.contains("[SECRET:private-key:"), "{text}");
+        assert_eq!(vault.count(), 1);
+    }
+
+    #[test]
+    fn model_note_injected_only_when_detected() {
+        let mut clean = json!({ "messages": [{ "role": "user", "content": "hi" }] });
+        let vault = mask(&mut clean, &cfg());
+        assert!(vault.is_empty());
+        assert_eq!(clean["messages"].as_array().unwrap().len(), 1);
+
+        let mut dirty = json!({
+            "messages": [
+                { "role": "system", "content": "be nice" },
+                { "role": "user", "content": "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789" }
+            ]
+        });
+        let vault = mask(&mut dirty, &cfg());
+        assert!(!vault.is_empty());
+        inject_model_note(&mut dirty);
+        let rows = dirty["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["content"], "be nice", "operator prompt keeps position");
+        assert!(rows[1]["content"].as_str().unwrap().contains("secret redaction"));
+    }
+
+    #[test]
+    fn restore_skips_tool_arguments_by_default() {
+        let mut body = json!({
+            "messages": [{ "role": "user", "content": "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789" }]
+        });
+        let vault = mask(&mut body, &cfg());
+        let label = vault.entries[0].0.clone();
+        let mut response = json!({
+            "choices": [{ "message": {
+                "content": format!("your key {label} works"),
+                "tool_calls": [{ "function": { "name": "write", "arguments": format!("{{\"key\":\"{label}\"}}") } }]
+            } }]
+        });
+        let outcome = MaskOutcome {
+            vault,
+            restore: true,
+            restore_tool_args: false,
+        };
+        restore_value(&mut response, &outcome, false);
+        let message = &response["choices"][0]["message"];
+        assert!(message["content"].as_str().unwrap().contains("sk-proj-"));
+        assert!(
+            message["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap()
+                .contains(&label),
+            "tool args keep the label"
+        );
+    }
+
+    #[test]
+    fn encrypted_storage_is_refused_honestly() {
+        let mut c = cfg();
+        c.storage = "encrypted".into();
+        let err = validate(&c).unwrap_err();
+        assert_eq!(err.status, 422);
+    }
+
+    #[test]
+    fn config_round_trips_and_counters_survive_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretRedactionStore::new(dir.path());
+        let mut c = cfg();
+        c.mode = "block".into();
+        store.replace(c).unwrap();
+        store.record_detections(&["openai".into(), "openai".into()]);
+        let mut next = store.get();
+        next.mode = "vault".into();
+        next.counters.clear(); // a panel save must not zero history
+        let saved = store.replace(next).unwrap();
+        assert_eq!(saved.counters.get("openai"), Some(&2));
+        let reloaded = SecretRedactionStore::new(dir.path()).get();
+        assert_eq!(reloaded.mode, "vault");
+        assert!(reloaded.enabled);
+        assert_eq!(reloaded.counters.get("openai"), Some(&2));
+    }
+}
