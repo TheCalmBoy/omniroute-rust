@@ -122,13 +122,20 @@ async fn main() {
 
 /// Install the process-wide tracing subscriber.
 ///
-/// Verbosity follows `RUST_LOG` (env-filter syntax) and defaults to
-/// `omniroute=info,warn` so routing warnings land in the service journal
-/// without flooding it. Safe to call once; a second call is a no-op.
+/// Verbosity follows `RUST_LOG` (env-filter syntax), then `OMNIROUTE_LOG`
+/// (the knob `Config::log_level` reads — it used to be parsed and then
+/// ignored), and defaults to `info`. Safe to call once; a second call is
+/// a no-op.
 fn init_tracing() {
     use tracing_subscriber::{fmt, EnvFilter};
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+        .ok()
+        .or_else(|| {
+            std::env::var("OMNIROUTE_LOG")
+                .ok()
+                .and_then(|v| EnvFilter::try_new(v).ok())
+        })
+        .unwrap_or_else(|| EnvFilter::new("info"));
     let _ = fmt()
         .with_env_filter(filter)
         .with_target(true)

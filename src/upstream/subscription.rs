@@ -153,6 +153,9 @@ pub(crate) async fn dispatch(
     timeout_ms: u64,
     network_error: &str,
 ) -> Result<UpstreamResponse, ApiError> {
+    // Per-connection extras timeout wins over the caller's global ceiling,
+    // but an explicit smaller cap (discovery's 30s) stays a cap.
+    let timeout_ms = timeout_ms.min(state.request_timeout_for(connection_id));
     let (exit, headers) =
         state.exit_for_egress(provider, connection_id, pinned_proxy, url, None, headers)?;
     if let Some(key) = exit.throttle_key().map(str::to_string) {
@@ -255,7 +258,7 @@ pub async fn execute_with_budget(
             state, provider, connection_id, conn.proxy_url.as_deref(), &url,
             reqwest::Method::POST, headers,
             Some(Bytes::from(request.to_string())),
-            state.config.request_timeout_ms,
+            state.effective_timeouts().request_ms,
             "Subscription upstream network error",
         ).await?;
         if response.status().as_u16() == 401 && attempt == 0 {
@@ -390,7 +393,7 @@ async fn discover_project(
         &format!("{base}/v1internal:loadCodeAssist"),
         reqwest::Method::POST, headers,
         Some(Bytes::from(body.to_string())),
-        state.config.request_timeout_ms,
+        state.effective_timeouts().request_ms,
         "Antigravity project discovery unavailable",
     ).await?;
     if !response.status().is_success() {

@@ -564,7 +564,7 @@ async fn execute_search(
                 upstream.method,
                 upstream.headers,
                 upstream.body,
-                state.config.request_timeout_ms,
+                state.request_timeout_for(&cand.connection_id),
                 "search provider unavailable",
             )
             .await;
@@ -1226,7 +1226,7 @@ async fn forward_single_provider_owned(
             method,
             headers_v,
             body,
-            state.config.request_timeout_ms,
+            state.request_timeout_for(&conn_id),
         )
         .await
     {
