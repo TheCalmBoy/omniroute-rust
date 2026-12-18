@@ -1120,6 +1120,7 @@
             <tbody id="keys-rows">${skeletonRows(5)}</tbody>
           </table>
         </div>
+        <div id="keys-pager"></div>
         <div class="ui-card-foot" id="keys-foot" role="status">${esc(aw('loading', 'Loading keys…'))}</div>
       </section>
     </div>`;
@@ -1131,6 +1132,7 @@
 
     const tbody = qs(page, '#keys-rows');
     const foot = qs(page, '#keys-foot');
+    const pagerEl = qs(page, '#keys-pager');
     const searchEl = qs(page, '#keys-q');
     const filterEl = qs(page, '#keys-filter');
 
@@ -1140,6 +1142,7 @@
     let fAccess = 'any';
     let q = '';
     let loadError = null;
+    let pageNo = 0;
     let catalogCache = null;
     let catalogAt = 0;
 
@@ -1207,7 +1210,7 @@
                <button type="button" class="ui-btn ghost" id="keys-retry" style="margin-left:8px">${esc(aw('retry', 'Retry'))}</button>
              </div>
            </td></tr>`;
-        foot.textContent = '';
+        foot.textContent = ''; pagerEl.innerHTML = '';
         wireRetry();
         return;
       }
@@ -1244,12 +1247,16 @@
         foot.textContent = rows.length + ' of ' + all.length + ' ' + cw('keys', 'keys');
         return;
       }
-      tbody.innerHTML = rows.map(keyRow).join('');
+      const win = window.ui.window(rows, pageNo, 50);
+      pageNo = win.page;
+      tbody.innerHTML = win.rows.map(keyRow).join('');
+      pagerEl.innerHTML = window.ui.pager(win, 'API key pages');
       foot.textContent = rows.length + ' of ' + all.length + ' ' + cw('keys', 'keys') +
         ' · ' + aw('revealNote', 'revealing a secret is audited');
     }
 
     function setFilter(next) {
+      pageNo = 0;
       filter = next;
       qsa(filterEl, 'button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.f === filter)));
       draw();
@@ -1279,8 +1286,8 @@
         set(b.dataset[key]);
         draw();
       });
-      pick(roleEl, 'data-r', 'r', (v) => { fRole = v; });
-      pick(accessEl, 'data-a', 'a', (v) => { fAccess = v; });
+      pick(roleEl, 'data-r', 'r', (v) => { fRole = v; pageNo = 0; });
+      pick(accessEl, 'data-a', 'a', (v) => { fAccess = v; pageNo = 0; });
 
       qs(page, '#keys-f-clear').addEventListener('click', () => {
         fRole = 'any';
@@ -1640,7 +1647,13 @@
       }
     });
 
-    searchEl.addEventListener('input', () => { q = searchEl.value || ''; draw(); });
+    pagerEl.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-pager]');
+      if (!b || b.disabled) return;
+      pageNo += b.dataset.pager === 'next' ? 1 : -1;
+      draw();
+    });
+    searchEl.addEventListener('input', () => { q = searchEl.value || ''; pageNo = 0; draw(); });
     // Delegated: the status segments are rebuilt from the data on every load.
     filterEl.addEventListener('click', (e) => {
       const b = e.target.closest('button[data-f]');

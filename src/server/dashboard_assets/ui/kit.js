@@ -252,6 +252,45 @@ export const BarChart = ({ bars = [], label, height = 96 }) => {
     </svg>`;
 };
 
+/* ── windowing (DataList pager) ──────────────────────────────────────────── */
+
+/**
+ * usePaged(rows, size, resetKey) -> {pageRows, page, pages, setPage, from, to}
+ * Client-side windowing over the full filtered payload: only one page of
+ * rows reaches the DOM, so a 500-row log sample or 320 accounts cost the
+ * same as 50. Page resets when resetKey changes (search/filter/sort) and
+ * clamps when rows shrink (live tail, deletions). Server-side pagination
+ * is the backend ask; this keeps the DOM bounded until then.
+ */
+export function usePaged(rows, size = 50, resetKey = '') {
+  const [page, setPage] = useState(0);
+  useEffect(() => { setPage(0); }, [resetKey]);
+  const total = rows ? rows.length : 0;
+  const pages = Math.max(1, Math.ceil(total / size));
+  const cur = Math.min(page, pages - 1);
+  return {
+    pageRows: rows ? rows.slice(cur * size, cur * size + size) : [],
+    page: cur, pages, setPage,
+    from: total ? cur * size + 1 : 0,
+    to: Math.min(total, cur * size + size),
+    total,
+  };
+}
+
+export const Pager = ({ paged, label = 'Pages' }) => {
+  if (!paged || paged.pages <= 1) return null;
+  const { page, pages, setPage, from, to, total } = paged;
+  return html`
+    <nav class="ui-pager" aria-label=${label}>
+      <span class="ui-pager-range" aria-live="polite">${fmtExact(from)}–${fmtExact(to)} of ${fmtExact(total)}</span>
+      <${Button} variant="ghost" sm disabled=${page <= 0}
+        onClick=${() => setPage(page - 1)}>Previous</${Button}>
+      <span>Page ${page + 1} of ${pages}</span>
+      <${Button} variant="ghost" sm disabled=${page >= pages - 1}
+        onClick=${() => setPage(page + 1)}>Next</${Button}>
+    </nav>`;
+};
+
 /* ── table ───────────────────────────────────────────────────────────────── */
 
 export const TableWrap = ({ label = 'Table, scrollable', flush, stickyFirst, children }) => html`

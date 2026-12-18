@@ -377,12 +377,37 @@
   window.modelTags = modelTags;
   window.modelTagLabel = modelTagLabel;
 
+
+  // Windowing twin of kit.js usePaged/Pager for classic pages: slice one
+  // page of rows for the DOM and render the shared pager. Buttons carry
+  // data-pager="prev|next"; the page wires one delegated click handler.
+  function uiWindow(rows, page, size) {
+    const total = rows ? rows.length : 0;
+    const pages = Math.max(1, Math.ceil(total / size));
+    const cur = Math.min(Math.max(0, page || 0), pages - 1);
+    return { rows: rows ? rows.slice(cur * size, cur * size + size) : [],
+      page: cur, pages, total,
+      from: total ? cur * size + 1 : 0, to: Math.min(total, cur * size + size) };
+  }
+  function uiPager(win, label) {
+    if (!win || win.pages <= 1) return '';
+    return '<nav class="ui-pager" aria-label="' + escHtml(label || 'Pages') + '">' +
+      '<span class="ui-pager-range" aria-live="polite">' + fmtExact(win.from) + '–' +
+        fmtExact(win.to) + ' of ' + fmtExact(win.total) + '</span>' +
+      '<button type="button" class="ui-btn ghost sm" data-pager="prev"' +
+        (win.page <= 0 ? ' disabled' : '') + '>Previous</button>' +
+      '<span>Page ' + (win.page + 1) + ' of ' + win.pages + '</span>' +
+      '<button type="button" class="ui-btn ghost sm" data-pager="next"' +
+        (win.page >= win.pages - 1 ? ' disabled' : '') + '>Next</button></nav>';
+  }
+
   window.ui = {
     btn: uiBtn, badge: uiBadge, kpi: uiKpi, compactStat: uiCompactStat,
     shareBar: uiShareBar, card: uiCard, pageHead: uiPageHead,
     toolbar: uiToolbar, segmented: uiSegmented, search: uiSearch,
     field: uiField, switchField: uiSwitchField, tableWrap: uiTableWrap,
     fmtCompact, fmtExact, fmtPct, esc: escHtml, icon: iconHtml, modelTags, modelTagLabel,
+    window: uiWindow, pager: uiPager,
   };
 
   window.uiPrimitives = {

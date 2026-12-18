@@ -332,7 +332,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
    * via GET /v1/logs/export. Facets/search/sort are client-side over that
    * sample and labelled as such; pagination/facet counts need eris. */
 
-  const LOG_LIMIT = 250;
+  const LOG_PAGE = 100; // rows per page; windowing keeps DOM bounded at any sample size
   const SRC_LABEL = { durable: 'durable JSONL', ring: 'in-memory ring' };
   const WINDOW_MS = { '15m': 9e5, '1h': 36e5, '24h': 864e5 };
   const providerOf = (r) => r.provider || '(unrouted)';
@@ -356,7 +356,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const {
       html, useState, useEffect, useRef,
       PageHeader, Toolbar, Search, Segmented, Popover, Button, IconButton,
-      Badge, Empty, ErrorBox, Skeleton, Drawer, Icon,
+      Badge, Empty, ErrorBox, Skeleton, Drawer, Icon, usePaged, Pager,
       fmtCompact, fmtExact,
     } = kit;
 
@@ -487,7 +487,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         const c = typeof va === 'string' ? va.localeCompare(vb) : va - vb;
         return sort.dir === 'asc' ? c : -c;
       });
-      const shown = view.slice(0, LOG_LIMIT);
+      const paged = usePaged(view, LOG_PAGE,
+        [q, seg, win, sort.key, sort.dir, JSON.stringify(filters)].join('|'));
+      const shown = paged.pageRows;
       const okN = view.filter((r) => N(r.status) < 400).length;
       const errN = view.length - okN;
       const selected = sel ? view.find((r) => keyOf(r) === sel) || rows.find((r) => keyOf(r) === sel) : null;
@@ -860,10 +862,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               <span>· ${fmtExact(rows.length)} loaded from the ${SRC_LABEL[source] || 'log'}${
                 total != null && total > rows.length ? ` of ${fmtExact(total)} recorded` : ''}</span>
               <span>· 500-row sample, last 1 day; filters run client-side</span>
-              <span class="sp">${view.length > shown.length
-                ? `narrow the filters to reach ${fmtExact(view.length - shown.length)} older rows`
-                : loadedAt ? 'updated ' + clockOf(loadedAt) : ''}</span>
+              <span class="sp">${loadedAt ? 'updated ' + clockOf(loadedAt) : ''}</span>
             </div>
+            <${Pager} paged=${paged} label="Request log pages" />
           </div>
           <${Drawer} open=${!!selected} title="Request detail" onClose=${() => setSel(null)}>
             ${detail}
