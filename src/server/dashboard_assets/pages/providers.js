@@ -51,11 +51,14 @@
 .pv2-mcard.is-hidden{opacity:.55}
 .pv2-mcard-top{display:flex;justify-content:space-between;gap:var(--sp-2);align-items:flex-start}
 .pv2-mname{overflow-wrap:anywhere;font-size:var(--fs-2);font-weight:650}
-.pv2-mfacts{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--sp-2);margin:0}
-.pv2-mfacts dt{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--color-text-muted)}
-.pv2-mfacts dd{margin:2px 0 0;font-size:var(--fs-2);font-weight:650;overflow-wrap:anywhere}
 .pv2-models li{border:1px solid var(--color-border);border-radius:var(--r-1);padding:6px 8px;font-size:var(--fs-2);overflow-wrap:anywhere}
-.pv2-stack{display:grid;gap:var(--sp-3)} .pv2-grow{flex:1;min-width:0}
+.pv2-stack{display:grid;gap:var(--sp-3)}
+.pv2-route-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:var(--sp-3)}
+.pv2-route-card{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);align-content:start;background:var(--color-surface)}
+.pv2-route-card h3{margin:0;font-size:var(--fs-3)} .pv2-actual{font-size:var(--fs-2);color:var(--color-text-muted)}
+.pv2-actual b{color:var(--color-primary)} .pv2-cap-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:var(--sp-3)}
+.pv2-cap{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:6px;align-content:start}
+.pv2-cap h4{margin:0;font-size:var(--fs-3)} .pv2-cap .pv2-check{font-size:var(--fs-2)} .pv2-grow{flex:1;min-width:0}
 .pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-3);padding:var(--sp-3) var(--sp-4)}
 .pv2-acct{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);align-content:start;background:var(--color-surface)}
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
@@ -470,7 +473,10 @@
         const [msort, setMsort] = useState('name'); const [mlimit, setMlimit] = useState(24);
         const [proxySel, setProxySel] = useState(null); // {list, value, note}
         const [upstream, setUpstream] = useState(null); const [uqBusy, setUqBusy] = useState(false);
+        const [selMode, setSelMode] = useState(null);
         useEffect(() => { let alive = true;
+          api('/v1/quota/selection').then((d) => { if (alive) setSelMode((d && d.mode) || 'smart'); })
+            .catch(() => { if (alive) setSelMode('smart'); });
           api('/v1/quota/upstream').then((d) => { if (alive) setUpstream(d || {}); })
             .catch(() => { if (alive) setUpstream({}); });
           return () => { alive = false; }; }, [g.id]);
@@ -654,11 +660,6 @@
               onClick=${() => bt('provider', g.id)}>Test all<//>
             <${Button} variant="primary" icon="add"
               onClick=${() => od({ kind:'conn', provider:g.id })}>Add connection<//></div>
-          <div class="pv2-tip">Accounts are picked by smart selection by default: conversations stay
-            pinned to one account so its prompt cache stays warm, new conversations spread by quota
-            headroom, and cooling, busy, or out-of-quota accounts are skipped. If one key refuses,
-            the same model retries on a sibling account. Mode is configurable in Settings
-            (smart / headroom / round-robin).</div>
           <${Card} title="Details" actions=${html`<${Button} variant="ghost" sm icon="edit"
               onClick=${() => od({ kind:'conn', provider:g.id })}>Add / edit<//>`}>
             <dl class="pv2-facts">
@@ -673,30 +674,41 @@
               ${p.deprecated && html`<dt>Deprecated</dt><dd>Catalogue marks this provider deprecated.</dd>`}
             </dl><//>
           <${Card} title="Routing">
-            <div class="pv2-stack">
-              <${Field} id="pv2-strategy" label="Account strategy"
-                help="Inherit uses the gateway-wide mode from Settings. Per-provider override is pending backend support (flagged for eris) — this control stays disabled until the gateway can store and enforce it, so it never pretends to save.">
-                <select class="ui-select" id="pv2-strategy" aria-label="Account strategy for this provider (pending backend support)" disabled>
-                  <option value="">Inherit gateway default</option>
-                  <option value="smart">Smart — cache affinity + quota headroom + load</option>
-                  <option value="headroom">Headroom — most quota left first</option>
-                  <option value="round-robin">Round-robin — rotate accounts in order</option>
-                </select><//>
-              <${Field} id="pv2-egress" label="Egress proxy"
-                help="Requests for this provider leave through this pool entry, or inherit the global upstream chain. Manage the pool and the chain on the Proxies page.">
-                <select class="ui-select" id="pv2-egress" disabled=${!proxySel}
-                  value=${proxySel ? proxySel.value : ''}
-                  onChange=${(e) => { const v = e.currentTarget.value;
-                    doAct('proxy', async () => {
-                      await api('/v1/providers/' + encodeURIComponent(g.id) + '/proxy',
-                        { method:'PUT', headers:{ 'content-type':'application/json' },
-                          body: JSON.stringify({ proxy_id: v || null }) });
-                      say(v ? 'Proxy assigned' : 'Proxy cleared'); reload(); }); }}>
-                  <option value="">${proxySel ? proxySel.inherit : 'Reading the pool…'}</option>
-                  ${proxySel && proxySel.list.map((x) => html`<option value=${x.id} disabled=${x.enabled === false}>
-                    ${x.name || x.id} · ${x.kind}${x.enabled === false ? ' (disabled)' : ''}</option>`)}
-                </select><//>
-              ${proxySel && !proxySel.value && html`<span class="ui-small ui-muted" role="status">${proxySel.note}</span>`}
+            <div class="pv2-route-grid">
+              <div class="pv2-route-card">
+                <h3>Which account serves a request</h3>
+                <span class="pv2-actual">Actual now: <b>${selMode ? selMode + ' (gateway default, inherited)' : 'reading…'}</b></span>
+                <${Field} id="pv2-strategy" label="Account strategy for this provider"
+                  help="Inherit uses the gateway-wide mode from Settings. Per-provider override is pending backend support (flagged for eris) — disabled until the gateway can store and enforce it, so it never pretends to save.">
+                  <select class="ui-select" id="pv2-strategy" aria-label="Account strategy for this provider (pending backend support)" disabled>
+                    <option value="">Inherit gateway default${selMode ? ' — currently ' + selMode : ''}</option>
+                    <option value="smart">Smart — cache affinity + quota headroom + load</option>
+                    <option value="headroom">Headroom — most quota left first</option>
+                    <option value="round-robin">Round-robin — rotate accounts in order</option>
+                  </select><//>
+                <span class="ui-small ui-muted">Smart keeps a conversation on one account so its prompt cache stays warm; new conversations spread by quota headroom. Cooling or out-of-quota accounts are skipped, and a refused key retries on a sibling account.</span>
+              </div>
+              <div class="pv2-route-card">
+                <h3>Where requests leave from</h3>
+                <span class="pv2-actual">Actual now: <b>${!proxySel ? 'reading…'
+                  : proxySel.value ? ((proxySel.list.find((x) => x.id === proxySel.value) || {}).name || proxySel.value)
+                  : proxySel.inherit.replace('None — ', '')}</b></span>
+                <${Field} id="pv2-egress" label="Egress proxy for this provider"
+                  help="Requests leave through this pool entry, or inherit the global upstream chain. Manage the pool and chain on the Proxies page.">
+                  <select class="ui-select" id="pv2-egress" disabled=${!proxySel}
+                    value=${proxySel ? proxySel.value : ''}
+                    onChange=${(e) => { const v = e.currentTarget.value;
+                      doAct('proxy', async () => {
+                        await api('/v1/providers/' + encodeURIComponent(g.id) + '/proxy',
+                          { method:'PUT', headers:{ 'content-type':'application/json' },
+                            body: JSON.stringify({ proxy_id: v || null }) });
+                        say(v ? 'Proxy assigned' : 'Proxy cleared'); reload(); }); }}>
+                    <option value="">${proxySel ? proxySel.inherit : 'Reading the pool…'}</option>
+                    ${proxySel && proxySel.list.map((x) => html`<option value=${x.id} disabled=${x.enabled === false}>
+                      ${x.name || x.id} · ${x.kind}${x.enabled === false ? ' (disabled)' : ''}</option>`)}
+                  </select><//>
+                ${proxySel && !proxySel.value && html`<span class="ui-small ui-muted" role="status">${proxySel.note}</span>`}
+              </div>
             </div><//>
           ${(uqReadings.length > 0 || uqFetcher) && html`<${Card} title="Upstream quota"
             actions=${html`<${Button} variant="ghost" sm icon="sync" disabled=${uqBusy}
@@ -831,12 +843,10 @@
                 <div class="pv2-chips">
                   <${Badge} tone=${p.freeTier || r.meta.free ? 'ok' : ''}>${p.freeTier || r.meta.free ? 'free' : 'unknown'}<//>
                   ${tags.map((t) => html`<${Badge} key=${t.label}>${t.label}${t.inferred ? ' (inferred)' : ''}<//>`)}
+                  ${r.ctx ? html`<${Badge} title="Context window">ctx ${fmtCtx2(r.ctx)}<//>` : null}
+                  ${num(r.meta.maxOutputTokens) ? html`<${Badge} title="Max output tokens">out ${fmtCtx2(num(r.meta.maxOutputTokens))}<//>` : null}
+                  ${r.meta.supportsReasoning ? html`<${Badge}>thinking<//>` : null}
                 </div>
-                <dl class="pv2-mfacts">
-                  <div><dt>Context</dt><dd>${r.ctx ? fmtCtx2(r.ctx) : '—'}</dd></div>
-                  <div><dt>Max out</dt><dd>${num(r.meta.maxOutputTokens) ? fmtCtx2(num(r.meta.maxOutputTokens)) : '—'}</dd></div>
-                  <div><dt>Thinking</dt><dd>${r.meta.supportsReasoning ? 'yes' : '—'}</dd></div>
-                </dl>
                 <div class="pv2-acts" style="justify-content:flex-start">
                   <${IconButton} icon="play_arrow" title="Test this model" onClick=${() => testModel(r.m)} />
                   <${IconButton} icon=${r.hidden ? 'visibility' : 'visibility_off'}
@@ -1309,25 +1319,24 @@
         const [f, setF] = useState({
           contextWindow: num(meta0.contextWindow) || '',
           maxOutputTokens: num(meta0.maxOutputTokens) || '',
-          vision: tri(meta0.supportsVision), pdf: tri(meta0.supportsPdf),
-          reasoning: tri(meta0.supportsReasoning),
+          reasoning: tri(meta0.supportsReasoning), inputTouched: false,
           efforts: arr(meta0.reasoningEfforts).join(', '),
           input: arr(meta0.input).length ? arr(meta0.input) : ['text'],
         });
         const [busy2, setBusy2] = useState(false);
         const set = (k, v) => setF((s) => ({ ...s, [k]: v }));
-        const toggleInput = (m) => set('input', f.input.includes(m)
-          ? f.input.filter((x) => x !== m) : [...f.input, m]);
+        const toggleInput = (m) => setF((s) => ({ ...s, inputTouched: true,
+          input: s.input.includes(m) ? s.input.filter((x) => x !== m) : [...s.input, m] }));
         const save = async () => {
           const body = { provider: dr.provider, model: dr.model };
           if (f.contextWindow) body.contextWindow = num(f.contextWindow);
           if (f.maxOutputTokens) body.maxOutputTokens = num(f.maxOutputTokens);
-          if (f.vision) body.supportsVision = f.vision === 'yes';
-          if (f.pdf) body.supportsPdf = f.pdf === 'yes';
           if (f.reasoning) body.supportsReasoning = f.reasoning === 'yes';
           const efforts = f.efforts.split(',').map((s) => s.trim()).filter(Boolean);
           if (efforts.length) body.reasoningEfforts = efforts;
-          if (f.input.length) body.input = f.input;
+          if (f.inputTouched) { body.input = f.input;
+            body.supportsVision = f.input.includes('image');
+            body.supportsPdf = f.input.includes('pdf'); }
           setBusy2(true);
           try {
             await api('/v1/model-capability-overrides', { method:'POST',
@@ -1373,24 +1382,35 @@
               <input class="ui-input" id="pv2-me-out" type="number" min="1" inputmode="numeric"
                 placeholder="e.g. 8192" value=${f.maxOutputTokens}
                 onInput=${(e) => set('maxOutputTokens', e.currentTarget.value)} /><//>
-            ${triField('pv2-me-vision', 'Vision — understands images', 'vision')}
-            ${triField('pv2-me-pdf', 'PDF — understands documents', 'pdf')}
-            ${triField('pv2-me-reasoning', 'Thinking / reasoning', 'reasoning')}
-            <${Field} id="pv2-me-efforts" label="Thinking effort levels"
-              help="Comma separated, e.g. low, medium, high. Blank = unknown.">
-              <input class="ui-input" id="pv2-me-efforts" spellcheck="false"
-                placeholder="low, medium, high" value=${f.efforts}
-                onInput=${(e) => set('efforts', e.currentTarget.value)} /><//>
             <fieldset class="pv2-adv" style="margin:0">
-              <legend>Understands (input tags)</legend>
-              <div class="pv2-bulk">
-                ${['text','image','pdf','audio','video'].map((m) => html`
-                  <label class="pv2-check" key=${m}><input type="checkbox"
-                    checked=${f.input.includes(m)} onChange=${() => toggleInput(m)} />${m}</label>`)}
+              <legend>Capabilities</legend>
+              <div class="pv2-cap-grid">
+                <div class="pv2-cap">
+                  <h4>Understands (input)</h4>
+                  ${[['text','Text'],['image','Images (vision)'],['pdf','PDF documents'],
+                     ['audio','Audio (transcription)'],['video','Video']].map(([m, label]) => html`
+                    <label class="pv2-check" key=${m}><input type="checkbox"
+                      checked=${f.input.includes(m)} onChange=${() => toggleInput(m)} />${label}</label>`)}
+                  <span class="ui-small ui-muted">Saved to the gateway; drives directional tags and routing checks.</span>
+                </div>
+                <div class="pv2-cap">
+                  <h4>Creates (output)</h4>
+                  ${['Text','Images','Voice / audio','Video','Music','Embeddings','Reranking','Search results'].map((label) => html`
+                    <label class="pv2-check" key=${label}><input type="checkbox" disabled />${label}</label>`)}
+                  <span class="ui-small ui-muted">Pending backend support — output kind still comes from the catalogue/name, so these stay disabled rather than pretend to save. Flagged for eris.</span>
+                </div>
+                <div class="pv2-cap">
+                  <h4>Behaviour</h4>
+                  ${triField('pv2-me-reasoning', 'Thinking / reasoning', 'reasoning')}
+                  <${Field} id="pv2-me-efforts" label="Thinking effort levels"
+                    help="Comma separated, e.g. low, medium, high. Blank = unknown.">
+                    <input class="ui-input" id="pv2-me-efforts" spellcheck="false"
+                      placeholder="low, medium, high" value=${f.efforts}
+                      onInput=${(e) => set('efforts', e.currentTarget.value)} /><//>
+                  <label class="pv2-check"><input type="checkbox" disabled />Tool calling (pending backend)</label>
+                  <label class="pv2-check"><input type="checkbox" disabled />Structured / JSON output (pending backend)</label>
+                </div>
               </div>
-              <span class="ui-small ui-muted">These drive the directional tags:
-                image-in is vision, audio-in is transcription. What the model creates
-                (image-out, voice) comes from its kind in the catalogue.</span>
             </fieldset>
           </div>
         <//>`;
