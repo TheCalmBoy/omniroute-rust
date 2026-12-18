@@ -1210,49 +1210,6 @@ PAGES.limits = {
   },
 };
 
-PAGES.health = {
-  title: 'System Health',
-  body: () => {
-    const hw = (k, fb) => T('health.' + k) || fb;
-    const cw = (k, fb) => T('common.' + k) || fb;
-    return `
-    <h1>${esc(hw('title', 'System health'))}</h1>
-    <table><thead><tr><th>${esc(hw('probe', 'probe'))}</th><th>${esc(cw('status', 'status'))}</th></tr></thead><tbody id="health-rows"></tbody></table>`;
-  },
-  after: async () => {
-    const hw = (k, fb) => T('health.' + k) || fb;
-    const rows = [];
-    for (const probe of ['healthz', 'readyz', 'livez']) {
-      try { const r = await fetch('/' + probe); rows.push([probe, r.ok ? '<span class="s-ok">ok</span>' : '<span class="s-err">HTTP ' + r.status + '</span>']); }
-      catch { rows.push([probe, `<span class="s-err">${esc(hw('unreachable', 'unreachable'))}</span>`]); }
-    }
-    const c = obj(await api('/v1/compression').catch(() => null));
-    rows.push([hw('compressionEngine', 'compression engine'), `<span class="badge">${esc(c.default_mode || '—')}</span> enabled=${esc(c.enabled)}`]);
-    rows.push([hw('authMode', 'auth mode'), 'session + managed keys']);
-    $('health-rows').innerHTML = rows.map(([p, s]) => `<tr><td>${esc(p)}</td><td>${s}</td></tr>`).join('');
-  },
-};
-
-PAGES.runtime = {
-  title: 'Runtime',
-  body: () => {
-    const rw = (k, fb) => T('runtime.' + k) || fb;
-    return `
-    <h1>${esc(rw('title', 'Runtime'))}</h1>
-    <table><thead><tr><th>${esc(rw('metric', 'metric'))}</th><th>${esc(rw('value', 'value'))}</th></tr></thead><tbody id="rt-rows"></tbody></table>`;
-  },
-  after: async () => {
-    const cw = (k, fb) => T('common.' + k) || fb;
-    const rw = (k, fb) => T('runtime.' + k) || fb;
-    const v = obj(await api('/v1/stats').catch(() => null));
-    $('rt-rows').innerHTML = [
-      ['pid', v.pid], [cw('uptime', 'uptime'), fmtUptime(v.uptime_s ?? 0)], [cw('requests', 'requests'), v.requests],
-      [cw('errors', 'failures'), v.failures], [T('health.memoryRss') || 'gateway RSS', fmtKb(v.memory_kb ?? 0)],
-      [rw('providersConfigured', 'providers configured'), v.providers_with_keys], [cw('models', 'models'), v.models],
-    ].map(([k, val]) => `<tr><td>${esc(k)}</td><td>${esc(val)}</td></tr>`).join('');
-  },
-};
-
 // ── Compression settings ──
 // Migrated onto the shared primitives (ui/boot.js): one toolbar row with
 // Save as the sole primary (the LRC save is ghost), h2 -> h3 -> h4 heading
@@ -3258,73 +3215,6 @@ PAGES.sidebarsettings = {
 };
 
 // ── Configuration: resilience (live rate limits) ──
-PAGES.resilience = {
-  title: 'Settings · Resilience',
-  body: () => {
-    const rw = (k, fb) => T('resilienceConnections.' + k) || fb;
-    return `
-    <h1>${esc(T('sidebar.settingsResilience') || 'Settings · Resilience')}</h1>
-    <p class="muted small">${esc(rw('liveDescription', 'Cooldown state and live rate-limit settings'))}</p>
-    <table><thead><tr><th>${esc(rw('table.provider', 'provider'))}</th><th>${esc(rw('table.cooldown', 'cooldown'))}</th><th>${esc(T('common.inFlight') || 'in-flight')}</th><th>${esc(rw('windowHits', 'window hits'))}</th></tr></thead><tbody id="rs-rows"></tbody></table>
-    <h2>${esc(rw('rateLimitsTitle', 'Rate limits (read from config)'))}</h2>
-    <table><thead><tr><th>${esc(T('runtime.metric') || 'metric')}</th><th>${esc(T('runtime.value') || 'value')}</th></tr></thead><tbody id="rs-limits"></tbody></table>`;
-  },
-  after: async () => {
-    const sw = (k, fb) => T('settings.' + k) || fb;
-    const q = obj(await api('/v1/quotas').catch(() => null));
-    $('rs-rows').innerHTML = arr(q.quotas).map(obj).map((x) => `<tr><td>${esc(x.provider)}</td>
-      <td>${x.cooldownMs > 0 ? `<span class="s-err">${x.cooldownMs}ms</span>` : '<span class="s-ok">0</span>'}</td>
-      <td>${x.concurrent}</td><td>${x.rpmWindowHits}/${x.rpmBudget}</td></tr>`).join('');
-    const s = obj(await api('/v1/settings').catch(() => null));
-    $('rs-limits').innerHTML = [
-      [sw('requestsPerMinute', 'requests per minute'), s.rate_rpm],
-      [sw('minIntervalMs', 'min interval ms'), s.rate_min_interval_ms],
-      [sw('maxConcurrentPerProvider', 'max concurrent per provider'), s.rate_concurrent_requests],
-      [sw('maxQueueWaitMs', 'max queue wait ms'), s.rate_max_wait_ms],
-    ].map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(String(v))}</td></tr>`).join('');
-  },
-};
-
-// ── Configuration: security ──
-PAGES.security = {
-  title: 'Settings · Security',
-  body: () => {
-    const sw = (k, fb) => T('settings.' + k) || fb;
-    return `
-    <h1>${esc(T('sidebar.settingsSecurity') || 'Settings · Security')}</h1>
-    <h2>${esc(sw('adminPassword', 'Admin password'))}</h2>
-    <div class="combo">
-      <label>${esc(sw('currentPassword', 'current password'))}</label><input type="password" id="sec-cur" style="width:280px">
-      <label>${esc(sw('newPasswordMin8', 'new password (min 8)'))}</label><input type="password" id="sec-new" style="width:280px">
-      <div style="margin-top:8px"><button class="save" id="sec-save">${esc(sw('changePassword', 'Change password'))}</button> <span id="sec-msg" class="small"></span></div>
-      <div class="muted small" style="margin-top:8px">${sw('resetPasswordHint', "Forgot it? Run <code>omniroute reset-password --password '&lt;new&gt;'</code> — applies immediately, no restart.")}</div>
-    </div>
-    <h2>${esc(sw('authentication', 'Authentication'))}</h2>
-    <table><thead><tr><th>${esc(T('runtime.metric') || 'item')}</th><th>${esc(T('runtime.value') || 'value')}</th></tr></thead><tbody id="sec-rows"></tbody></table>`;
-  },
-  after: async () => {
-    const sw = (k, fb) => T('settings.' + k) || fb;
-    const [meRaw, sRaw] = await Promise.all([api('/v1/auth/me').catch(() => null), api('/v1/settings').catch(() => null)]);
-    const me = obj(meRaw); const s = obj(sRaw);
-    $('sec-rows').innerHTML = [
-      [sw('authenticated', 'authenticated'), String(me.authenticated)],
-      [sw('sessionMethod', 'session method'), me.method],
-      [sw('usingDefaultPassword', 'using default password'), String(me.using_default_password)],
-      [sw('inferenceAuthMode', 'inference auth mode'), s.api_auth],
-      [sw('manageSessionsKeys', 'manage sessions/keys'), sw('apiManagerTab', 'API Manager tab')],
-    ].map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(String(v))}</td></tr>`).join('');
-    $('sec-save').addEventListener('click', async () => {
-      try {
-        await api('/v1/auth/change-password', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ current_password: $('sec-cur').value, new_password: $('sec-new').value }) });
-        $('sec-msg').innerHTML = `<span class="s-ok">${esc(sw('passwordUpdated', 'updated'))}</span>`;
-        toast(sw('passwordUpdated', 'password changed'));
-      } catch (e) {
-        $('sec-msg').innerHTML = `<span class="s-err">${esc(sw('failedUpdatePassword', 'failed — check the current password'))}</span>`;
-      }
-    });
-  },
-};
-
 
 // ── Embedded services ──
 PAGES.embeddedservices = {
