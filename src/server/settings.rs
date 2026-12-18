@@ -92,15 +92,15 @@ pub fn view(settings: &Settings) -> SettingsView {
 #[serde(default)]
 pub struct CompressionDefaults {
     pub enabled: bool,
-    /// `off|lite|standard|aggressive|ultra|rtk|lrc`
+    /// `off|standard|rtk|lrc` (legacy lite/aggressive/ultra map to surviving presets)
     pub default_mode: String,
     /// estimated tokens ≥ this triggers the auto-trigger mode (0 = off)
     pub auto_trigger_tokens: i64,
     /// messages shorter than this are never compressed
     pub min_message_length: usize,
-    /// ultra pipeline: fraction of original tokens to keep (0.0..=1.0)
+    /// deprecated (ultra engine removed); accepted for old documents
     pub ultra_compression_rate: f64,
-    /// ultra pipeline: minimum quality score to accept a candidate (0.0..=1.0)
+    /// deprecated (ultra engine removed); accepted for old documents
     pub ultra_min_score: f64,
 }
 
@@ -259,7 +259,7 @@ pub fn validate(settings: &Settings) -> Vec<String> {
     let c = &settings.compression_defaults;
     if crate::compression::CompressionMode::parse(&c.default_mode).is_none() {
         errors.push(format!(
-            "compression_defaults.default_mode: unknown mode \"{}\" (expected one of off|lite|standard|aggressive|ultra|rtk|lrc)",
+            "compression_defaults.default_mode: unknown mode \"{}\" (expected one of off|standard|rtk|lrc; legacy lite/aggressive/ultra accepted)",
             c.default_mode
         ));
     }

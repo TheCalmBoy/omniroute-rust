@@ -129,3 +129,112 @@ arxiv.org/html/2310.06201 (Selective Context), arxiv.org/html/2310.04408
 (RECOMP), arxiv.org/html/2601.16746v1 (SWE-Pruner), github.com/headroomlabs-ai/headroom,
 platform.claude.com/docs prompt-caching + pricing,
 developers.openai.com cookbook prompt_caching_201, logpare.com/docs.
+
+## Deep audit + removals (2026-12-18, second pass)
+
+Corpus extended to 9 scenarios / 108,155 est. tokens / 57 canaries (added long
+agent traces with diffs, repetitive logs, stack traces, CSV, HTML, boilerplate;
+corrections/negations/ordering/numbers/dates + Persian/German + nested JSON;
+Go/TypeScript/SQL code). Extra probes: embedded-JSON validity, tool pairing,
+argument validity, last-message/system/fence preservation, code brace balance,
+determinism, idempotence (compress twice), cache-prefix stability (append a
+turn, earlier compressed messages must not re-render), edge cases (empty,
+huge single message, unicode, malformed JSON) as unit tests.
+
+### Rich-corpus scores (before removal)
+
+| engine | reduction | canary | idempotent | verdict |
+|---|---:|---:|---|---|
+| lite | 26.1% | 71.9% | 6/9 | REMOVED: agent-trace 55.6% @14% canary, JSON 65.1% @50%, embedded JSON valid 1/3 |
+| caveman lite | 1.3% | 100% | 9/9 | kept (opt-in chat preset) |
+| caveman full (user+asst) | 4.7% | 84.2% | 9/9 | REMOVED intensity: fact 2/7, order 0/1 |
+| aggressive | 40.0% | 70.2% | 2/9, 2nd pass -3.3% | REMOVED: summarizer destroys facts, grows on re-compress |
+| ultra (.5; .3 identical) | 13.7% | 56.1% | 0/9 at minScore .6 | REMOVED: fact 0/7, negation 0/2, numbers 2/10, JSON valid 0/3, rate knob inert |
+| rtk40 | 11.4% | 98.2% | 5/9 | kept (tool-log preset) |
+| lrc-conservative | 10.6% | 98.2% | - | kept (safe preset) |
+| lrc-balanced | 29.8% -> 32.0% | 98.2% | - | kept (default); gain from new content transforms |
+| lrc-aggressive | 28.5% -> 31.0% | 100% | - | kept (coding preset) |
+| lrc-extreme | 30.1% -> 37.7% | 94.7% | - | kept with destructive warning (MCP prune) |
+
+Prefix stability: lrc-aggressive 7/9 scenarios, extreme 5/9 — rewriting
+history still breaks exact-prefix prompt cache at the first changed byte;
+compress fresh tool output deterministically before first cache write, then
+freeze. Deterministic: all engines. Latency: LRC ~9-10ms per 108k-token
+corpus pass; caveman ~90ms (rule table) — another reason it is opt-in only.
+
+### Live-model fidelity eval (Cloudflare Workers AI, tiered by cost)
+
+4 probes (corrections, agent trace, JSON data, code) x 9 engines, exact-fact
+QA, 15 facts. Cheap-strong is the realistic judge; weak model is a
+damage-sensitivity check; strong models mask damage so none was used as
+primary. Total spend ~5,200 neurons of the 10k/day free allocation
+(including one wasted GLM reasoning run; GLM needs thinking disabled or it
+spends the whole budget reasoning and returns empty content).
+
+| engine | Llama-3.1-8B fp8-fast (weak, 577 neurons) | GLM-4.7-Flash (cheap-strong, thinking off) | gpt-oss-20b (cheap, reasoning) |
+|---|---:|---:|---:|
+| off | 15/15 | 15/15 (105 neurons) | 10/15 |
+| lite | 8/15 | 8/15 | 6/15 |
+| aggressive | 9/15 | 8/15 | 6/15 |
+| ultra | 15/15 | 14/15 | 8/15 |
+| caveman-full | 15/15 | 15/15 | 11/15 |
+| caveman-lite | 15/15 | 15/15 | 12/15 |
+| rtk40 | 15/15 | 14/15 | 10/15 |
+| lrc-balanced | 15/15 | 15/15 (66 neurons, -37% vs off) | 10/15 |
+| lrc-aggressive | 15/15 | 15/15 (66 neurons) | 11/15 |
+
+gpt-oss-20b scores 0/2 on the JSON probe even uncompressed, so that probe
+does not discriminate for it; its corrections probe shows ultra 0/5 vs 3/5
+for everything else. GLM-4.7-Flash is the cheapest judge per probe
+(~3x fewer neurons than gpt-oss-20b) and the most discriminating here.
+Lite/aggressive damage is visible at every tier; ultra/caveman-full damage
+shows in canaries and gpt-oss corrections. LRC matches uncompressed
+accuracy at ~63% of the neuron cost on GLM.
+
+### New deterministic transforms (kept, inside LRC)
+
+`src/compression/lrc/content.rs`, classification-first in the filter
+(JSON/diff/CSV detected before line stages — fixes read-class JSON/diff
+damage): JSON minify (value-lossless, reparse-checked), JSON tabular
+(uniform flat arrays >=8 rows, all cells kept, must beat minify by 15%),
+CSV constant-column hoist, Drain-style log templating (groups >=8 collapse
+to first/last with count, error lines exempt), diff context collapse
+(+/- lines verbatim), HTML-to-text (script/nav/etc stripped), whitespace
+collapse, exact paragraph/repeated-line dedup. All marker-tagged so gates
+and second passes recognise them. Result: lrc-balanced 29.8%->32.0% at
+same 98.2% canary; agent-trace 65.9% @100%; tool-logs 72.9% @100%;
+lrc-extreme json-data 44.1% @100% via tabular.
+
+Rejected: ML pruners in-process (LLMLingua/OpenProvence class — weights
+break the 150MB RSS budget, poor on code); provider-native compaction
+passthrough (Anthropic context-editing / OpenAI compaction fields are
+provider-specific, the gateway translates wires, and silently forwarding
+them would fight the cache-aware selection + LRC; revisit as explicit
+per-provider opt-in, not a compression mode); near-dedup beyond exact
+(fuzzy matching risks dropping corrected values).
+
+### Removals + migration mapping
+
+Removed: `lite`, `aggressive`, `ultra` engines; caveman `full`/`ultra`
+intensities (lite only). Backend never errors on old names:
+
+| old name | maps to |
+|---|---|
+| `lite` (mode/header/config/env) | `rtk` |
+| `aggressive` | `lrc` profile `aggressive` |
+| `ultra` | `lrc` profile `extreme` |
+| caveman intensity `full`/`ultra` | `lite` |
+
+Deprecated config fields (`ultra_*`, `aggressive_*`) still parse and are
+accepted-and-ignored by the API so Eli's UI and old configs don't break.
+`GET /v1/compression` lists surviving modes plus `legacy_modes` mapping.
+Auto-trigger default mode is now `lrc` (was lite).
+
+### Presets (final)
+
+Conservative `lrc/conservative`; Balanced (default) `lrc/balanced`;
+Coding `lrc/aggressive`; Chat `standard` caveman-lite opt-in;
+Max `lrc/extreme` with destructive warning; Tool-logs `rtk` 40 lines.
+No stacked-engine presets: rtk->lrc pipelines measured up to 38.9% @96.5%
+canary, worse fidelity-adjusted than LRC alone (32.0% @98.2%); cav-lite->lrc
+33.2% @98.2% costs ~99ms, not worth it as a preset.
