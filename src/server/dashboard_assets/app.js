@@ -630,7 +630,7 @@ function setPage(id, { sync = true, itemId = null, push = false } = {}) {
     window.__quotaTab = id === 'limits' ? 'limits' : 'share';
     id = 'quota'; itemId = 'quota';
   }
-  if (id === 'logexport') { window.__logsTab = 'export'; id = 'logs'; itemId = 'logs'; }
+  if (id === 'logexport') { id = 'logs'; itemId = 'logs'; }
   const MERGED = { clicode: ['endpoints', 'connect', 'endpoints'],
     translator: ['playground', 'translator', 'playground'],
     batchfiles: ['batch', 'files', 'batch'],

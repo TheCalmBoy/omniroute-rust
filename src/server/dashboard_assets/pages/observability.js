@@ -67,6 +67,26 @@ html[data-theme="light"] .lg-counters .err { color: var(--ui-err); }
 .lg-tbl .lg-key { color: var(--color-text-main); }
 .lg-tbl .cache-hit { color: var(--ui-ok); }
 .lg-status { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.lg-tbl tbody tr { height: 32px; }
+.lg-tbl td { padding-top: 3px; padding-bottom: 3px; }
+.lg-pill { display:inline-flex; align-items:center; gap:4px; height:20px; padding:0 7px; border-radius:999px; font-size:11px; font-weight:650; border:1px solid var(--color-border); background:var(--color-bg-alt); color:var(--color-text-muted); max-width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; vertical-align:middle; }
+.lg-pill.ok { color:var(--ui-ok); border-color:color-mix(in srgb,var(--ui-ok) 45%,transparent); background:color-mix(in srgb,var(--ui-ok) 10%,transparent); }
+.lg-pill.warn { color:#e8b36a; border-color:color-mix(in srgb,#e8b36a 45%,transparent); background:color-mix(in srgb,#e8b36a 10%,transparent); }
+.lg-pill.err { color:#f87171; border-color:color-mix(in srgb,#f87171 50%,transparent); background:color-mix(in srgb,#f87171 12%,transparent); }
+html[data-theme="light"] .lg-pill.err { color:var(--ui-err); }
+.lg-pill.cache { color:#7dd3c8; border-color:color-mix(in srgb,#7dd3c8 40%,transparent); }
+.lg-pill.saved { color:var(--color-primary); border-color:color-mix(in srgb,var(--color-primary) 40%,transparent); }
+.lg-prov-dot { width:7px; height:7px; border-radius:999px; flex:0 0 auto; }
+.lg-lat-fast { color:var(--ui-ok); } .lg-lat-mid { color:#e8b36a; } .lg-lat-slow { color:#f87171; font-weight:600; }
+.lg-dtabs { display:flex; gap:2px; flex-wrap:wrap; border-bottom:1px solid var(--color-border); margin-bottom:var(--sp-3); }
+.lg-dtabs [role="tab"] { appearance:none; background:none; border:0; border-bottom:2px solid transparent; color:var(--color-text-muted); font:inherit; font-size:var(--fs-2); font-weight:600; padding:6px 10px; cursor:pointer; min-height:32px; }
+.lg-dtabs [role="tab"][aria-selected="true"] { color:var(--color-primary); border-bottom-color:var(--color-primary); }
+.lg-related { display:grid; gap:4px; }
+.lg-related button { display:flex; gap:8px; align-items:center; text-align:left; background:var(--color-bg-alt); border:1px solid var(--color-border); border-radius:var(--r-1); padding:6px 8px; cursor:pointer; color:inherit; font:inherit; font-size:var(--fs-2); min-width:0; }
+.lg-related button:hover { border-color:var(--color-primary); }
+.lg-exp-grid { display:grid; grid-template-columns:1fr 1fr; gap:var(--sp-3); }
+.lg-exp-cols { display:grid; grid-template-columns:repeat(auto-fill,minmax(130px,1fr)); gap:4px; }
+@media(max-width:640px){.lg-exp-grid{grid-template-columns:1fr}}
 .lg-foot { display: flex; flex-wrap: wrap; gap: var(--sp-2); padding: 6px var(--sp-4); border-top: 1px solid var(--table-cell-border); font-size: var(--fs-1); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
 .lg-foot .sp { margin-left: auto; }
 .lg-state { padding: var(--sp-4); }
@@ -348,6 +368,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const parts = s.split('.');
     return parts.length === 4 ? parts.slice(0, 3).join('.') + '.*' : s;
   };
+  const provHue = (name) => { let h = 0; const s = String(name || '');
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; };
   const keyOf = (r) => String(N(r.ts_ms)) + '|' + modelOf(r) + '|' + N(r.status) + '|' + providerOf(r);
 
   async function mountLogs(host) {
@@ -400,7 +422,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       const [facetQ, setFacetQ] = useState('');
       const [sort, setSort] = useState({ key: 'ts', dir: 'desc' });
       const [sel, setSel] = useState(null);
-      const [exportFmt, setExportFmt] = useState('csv');
+      const [exportOpen, setExportOpen] = useState(false);
+      const [detailTab, setDetailTab] = useState('overview');
+      const [exp, setExp] = useState({ format:'csv', days:'7', limit:'1000',
+        provider:'', model:'', combo:'', cls:'', errors:false, stream:false,
+        cols:['ts_ms','model','routed_model','provider','combo','status','latency_ms',
+          'prompt_tokens','completion_tokens','cache_read_tokens','tokens_saved','stream'] });
       const seqRef = useRef(0);
       const wrapRef = useRef(null);
       const stateRef = useRef({});
@@ -523,23 +550,46 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         ? { key, dir: s.dir === 'asc' ? 'desc' : 'asc' }
         : { key, dir: ['model', 'provider', 'combo', 'requester', 'account', 'endpoint'].includes(key) ? 'asc' : 'desc' });
 
+      const openExport = () => { setExp((x) => ({ ...x,
+        provider: filters.provider.length === 1 ? filters.provider[0] : x.provider,
+        model: q.trim() || x.model,
+        combo: filters.combo.length === 1 ? filters.combo[0] : x.combo,
+        errors: seg === 'errors' })); setExportOpen(true); };
       const doExport = async () => {
-        const p = new URLSearchParams({ limit: '1000', format: exportFmt, durable: '1' });
-        if (filters.provider.length === 1) p.set('provider', filters.provider[0]);
-        if (q.trim()) p.set('model', q.trim());
-        if (seg === 'errors') p.set('errors', 'true');
+        const p = new URLSearchParams({ limit: exp.limit || '1000', format:'json',
+          durable:'1', days: exp.days || '7' });
+        if (exp.provider.trim()) p.set('provider', exp.provider.trim());
+        if (exp.model.trim()) p.set('model', exp.model.trim());
+        if (exp.combo.trim()) p.set('combo', exp.combo.trim());
+        if (exp.cls) p.set('class', exp.cls);
+        if (exp.errors) p.set('errors', 'true');
+        if (exp.stream) p.set('stream', 'true');
         try {
           const r = await fetch('/v1/logs/export?' + p.toString(), {
             headers: { authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') },
           });
           if (!r.ok) throw new Error('HTTP ' + r.status);
-          const blob = await r.blob();
+          const rows = await r.json();
+          const cols = exp.cols.length ? exp.cols : ['ts_ms','model','status'];
+          let text, type;
+          if (exp.format === 'json') {
+            text = JSON.stringify(rows.map((row) => Object.fromEntries(
+              cols.map((c) => [c, row[c] ?? null]))), null, 2);
+            type = 'application/json';
+          } else {
+            const cell = (v) => { const t = v == null ? '' : String(v);
+              return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+            text = [cols.join(',')].concat(rows.map((row) =>
+              cols.map((c) => cell(row[c])).join(','))).join('\n') + '\n';
+            type = 'text/csv';
+          }
           const a = document.createElement('a');
-          a.href = URL.createObjectURL(blob);
-          a.download = 'omniroute-requests.' + exportFmt;
+          a.href = URL.createObjectURL(new Blob([text], { type }));
+          a.download = 'omniroute-requests.' + exp.format;
           a.click();
           URL.revokeObjectURL(a.href);
-          if (typeof toast === 'function') toast('export downloaded');
+          setExportOpen(false);
+          if (typeof toast === 'function') toast('export downloaded · ' + rows.length + ' rows');
         } catch (e) {
           if (typeof toast === 'function') toast('export failed: ' + (e.message || e), false);
         }
@@ -620,9 +670,59 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         if (N(r.tokens_saved)) res.tokens_saved = N(r.tokens_saved);
         if (r.compressed) res.compressed = true;
         const kv = (label, value) => html`<span>${label}</span><b>${value}</b>`;
-        return html`
+        const related = rows.filter((x) => keyOf(x) !== keyOf(r) &&
+          (modelOf(x) === modelOf(r) || providerOf(x) === providerOf(r) ||
+           (r.requester && x.requester === r.requester))).slice(0, 12);
+        const tabs = [['overview','Overview'],['conversation','Conversation'],
+          ['payload','Payload'],['related','Related (' + related.length + ')']];
+        const tabBar = html`<div class="lg-dtabs" role="tablist" aria-label="Request detail sections">
+          ${tabs.map(([k,label]) => html`<button type="button" role="tab" key=${k}
+            aria-selected=${String(detailTab === k)} onClick=${() => setDetailTab(k)}>${label}</button>`)}
+        </div>`;
+        if (detailTab === 'conversation') return html`${tabBar}
           <div class="obs-kv">
-            ${kv('Status', html`<${Badge} tone=${chipCls(st)}>${st} ${STATUS_TEXT[st] || ''}</${Badge}>`)}
+            ${kv('Asked for', r.model || '—')}
+            ${kv('Served as', r.routed_model || r.model || '—')}
+            ${kv('Via', providerOf(r) + (r.account ? ' · ' + r.account : ''))}
+            ${kv('Endpoint', r.endpoint || '—')}
+            ${kv('Stream', r.stream ? 'streamed reply' : 'single reply')}
+            ${kv('Reasoning effort', r.reasoning_effort || '—')}
+            ${kv('Tokens', fmtExact(r.prompt_tokens) + ' in → ' + fmtExact(r.completion_tokens) + ' out')}
+            ${kv('Outcome', st + ' ' + (STATUS_TEXT[st] || '') + ' · ' + nMs(lat))}
+          </div>
+          <div class="obs-note" style="margin-top:var(--sp-3)">The log keeps no message bodies, so the conversation itself is not stored — this is everything recorded about the exchange, nothing inferred.</div>`;
+        if (detailTab === 'payload') return html`${tabBar}
+          <div class="obs-json">
+            <div class="obs-sec-h">Request JSON
+              <${IconButton} icon="content_copy" title="Copy request"
+                onClick=${() => copyText(JSON.stringify(req, null, 2))} /></div>
+            <pre tabindex="0" aria-label="Request JSON">${JSON.stringify(req, null, 2)}</pre>
+          </div>
+          <div class="obs-json">
+            <div class="obs-sec-h">Response JSON
+              <${IconButton} icon="content_copy" title="Copy response"
+                onClick=${() => copyText(JSON.stringify(res, null, 2))} /></div>
+            <pre tabindex="0" aria-label="Response JSON">${JSON.stringify(res, null, 2)}</pre>
+          </div>
+          <div class="obs-note">Record halves only — bodies are never stored.</div>
+          <div class="lg-drawer-actions">
+            <${Button} icon="content_copy"
+              onClick=${() => copyText(JSON.stringify({ request: req, response: res }, null, 2))}>
+              Copy as JSON</${Button}>
+          </div>`;
+        if (detailTab === 'related') return html`${tabBar}
+          ${related.length ? html`<div class="lg-related">${related.map((x) => html`
+            <button type="button" key=${keyOf(x)} onClick=${() => { setSel(keyOf(x)); setDetailTab('overview'); }}>
+              <span class=${'lg-pill ' + chipCls(N(x.status))}>${N(x.status)}</span>
+              <span class="ui-mono">${clockOf(x.ts_ms)}</span>
+              <span class="lg-pill"><span class="lg-prov-dot" style=${'background:hsl(' + provHue(providerOf(x)) + ' 55% 62%)'}></span>${providerOf(x)}</span>
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${modelOf(x)}</span>
+              <span class="ui-spacer"></span><span>${nMs(x.latency_ms)}</span>
+            </button>`)}</div>`
+          : html`<div class="obs-note">No related requests in the loaded sample — same model, provider or API key.</div>`}`;
+        return html`${tabBar}
+          <div class="obs-kv">
+            ${kv('Status', html`<span class=${'lg-pill ' + chipCls(st)}>${st} ${STATUS_TEXT[st] || ''}</span>`)}
             ${kv('When', clockOf(r.ts_ms) + ' · ' + agoOf(r.ts_ms))}
             ${kv('Endpoint', r.endpoint || '—')}
             ${kv('Model asked', r.model || '—')}
@@ -656,25 +756,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           </div>
           <div class="obs-tick"><span>0</span><span>p50 ${Math.round(stats.p50)} ms</span>
             <span>p95 ${Math.round(stats.p95)} ms</span><span>${Math.round(max)} ms</span></div>
-          <div class="obs-json">
-            <div class="obs-sec-h">Request JSON
-              <${IconButton} icon="content_copy" title="Copy request"
-                onClick=${() => copyText(JSON.stringify(req, null, 2))} />
-            </div>
-            <pre tabindex="0" aria-label="Request JSON">${JSON.stringify(req, null, 2)}</pre>
-          </div>
-          <div class="obs-json">
-            <div class="obs-sec-h">Response JSON
-              <${IconButton} icon="content_copy" title="Copy response"
-                onClick=${() => copyText(JSON.stringify(res, null, 2))} />
-            </div>
-            <pre tabindex="0" aria-label="Response JSON">${JSON.stringify(res, null, 2)}</pre>
-          </div>
-          <div class="obs-note">The ring keeps no bodies — these blocks are the record's request and response halves, nothing inferred.</div>
           <div class="lg-drawer-actions">
-            <${Button} icon="content_copy"
-              onClick=${() => copyText(JSON.stringify({ request: req, response: res }, null, 2))}>
-              Copy as JSON</${Button}>
             <${Button} variant="ghost" icon="filter_alt"
               onClick=${() => { setFilters((f) => ({ ...f, provider: [providerOf(r)] })); setSel(null); }}>
               Filter to provider</${Button}>
@@ -752,14 +834,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                 ${loading && !rows.length ? 'loading…'
                   : html`${fmtExact(view.length)} total · <span class="ok">${fmtExact(okN)} OK</span> · <span class="err">${fmtExact(errN)} ERR</span>`}
               </span>
-              <label class="ui-small ui-muted lg-fmt">Format
-                <select class="ui-select lg-export-fmt" aria-label="Export format"
-                  value=${exportFmt} onChange=${(e) => setExportFmt(e.currentTarget.value)}>
-                  <option value="csv">csv</option>
-                  <option value="json">json</option>
-                </select>
-              </label>
-              <${Button} variant="primary" icon="download" onClick=${doExport}>Export</${Button}>
+              <${Button} variant="primary" icon="download" onClick=${openExport}>Export</${Button}>
             </${Toolbar}>
             ${chips.length ? html`
               <div class="lg-chips" aria-label="Active filters">
@@ -825,18 +900,15 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                                   onClick=${() => setSel(keyOf(r))}
                                   onKeyDown=${(e) => onRowKey(e, i)}>
                                   <td class="t">${clockOf(r.ts_ms)}</td>
-                                  <td>${st >= 400
-                                    ? html`<${Badge} tone=${chipCls(st)}>${st}</${Badge}>`
-                                    : html`<span class="lg-status">
-                                        <span class=${'ui-status-dot ' + chipCls(st)}></span>${st}</span>`}</td>
+                                  <td><span class=${'lg-pill ' + chipCls(st)} title=${STATUS_TEXT[st] || ''}>${st}${st >= 400 && STATUS_TEXT[st] ? ' ' + STATUS_TEXT[st] : ''}</span></td>
                                   <td class="model" title=${modelOf(r)}>
                                     ${modelOf(r).split('/').pop()}
                                     ${r.routed_model && r.model && r.routed_model.split('/').pop() !== r.model.split('/').pop()
                                       ? html`<small>asked ${r.model}</small>` : null}
                                   </td>
-                                  <td class="prov" title=${providerOf(r)}>${providerOf(r)}</td>
-                                  <td class="lg-combo c-combo" title=${comboOf(r)}>${r.combo || '—'}</td>
-                                  <td class="lg-key c-key" title=${requesterOf(r)}>${r.requester || '—'}</td>
+                                  <td class="prov" title=${providerOf(r)}><span class="lg-pill"><span class="lg-prov-dot" style=${'background:hsl(' + provHue(providerOf(r)) + ' 55% 62%)'}></span>${providerOf(r)}</span></td>
+                                  <td class="lg-combo c-combo" title=${comboOf(r)}>${r.combo ? html`<span class="lg-pill saved">${r.combo}</span>` : '—'}</td>
+                                  <td class="lg-key c-key" title=${requesterOf(r)}>${r.requester ? html`<span class="lg-pill">${r.requester}</span>` : '—'}</td>
                                   <td class="lg-acct c-acct" title=${accountOf(r)}>${r.account || '—'}</td>
                                   <td class="lg-endpoint c-endpoint" title=${endpointOf(r)}>${r.endpoint || '—'}</td>
                                   <td class="num c-in" title=${'input ' + fmtExact(tin)}>
@@ -847,11 +919,11 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                                   <td class=${'num c-cache' + (tcache ? ' cache-hit' : '')}
                                     title=${'cache read ' + (tcache ? fmtExact(tcache) : 'not reported') +
                                       ' · cache write ' + (N(r.cache_write_tokens) ? fmtExact(r.cache_write_tokens) : 'not reported')}>
-                                    ${tcache ? fmtCompact(tcache) : '—'}</td>
+                                    ${tcache ? html`<span class="lg-pill cache">${fmtCompact(tcache)}</span>` : '—'}</td>
                                   <td class="num c-saved"
                                     title=${'tokens saved by compression ' + (N(r.tokens_saved) ? fmtExact(r.tokens_saved) : '—')}>
-                                    ${N(r.tokens_saved) ? fmtCompact(r.tokens_saved) : '—'}</td>
-                                  <td class="num">${nMs(r.latency_ms)}</td>
+                                    ${N(r.tokens_saved) ? html`<span class="lg-pill saved">${fmtCompact(r.tokens_saved)}</span>` : '—'}</td>
+                                  <td class=${'num ' + (N(r.latency_ms) < 1000 ? 'lg-lat-fast' : N(r.latency_ms) < 5000 ? 'lg-lat-mid' : 'lg-lat-slow')}>${nMs(r.latency_ms)}</td>
                                 </tr>`;
                             })}
                           </tbody>
@@ -866,6 +938,71 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             </div>
             <${Pager} paged=${paged} label="Request log pages" />
           </div>
+          <${Drawer} open=${exportOpen} title="Export logs" onClose=${() => setExportOpen(false)}
+            footer=${html`<${Button} variant="ghost" onClick=${() => setExportOpen(false)}>Cancel</${Button}>
+              <${Button} variant="primary" icon="download" onClick=${doExport}>Download</${Button}>`}>
+            <div style="display:grid;gap:var(--sp-3)">
+              <div class="lg-exp-grid">
+                <label class="ui-small">Time range
+                  <select class="ui-select" aria-label="Export time range" value=${exp.days}
+                    onChange=${(e) => setExp((x) => ({ ...x, days:e.currentTarget.value }))}>
+                    <option value="1">Last day</option><option value="7">Last 7 days</option>
+                    <option value="30">Last 30 days</option>
+                  </select></label>
+                <label class="ui-small">Format
+                  <select class="ui-select" aria-label="Export format" value=${exp.format}
+                    onChange=${(e) => setExp((x) => ({ ...x, format:e.currentTarget.value }))}>
+                    <option value="csv">CSV</option><option value="json">JSON</option>
+                  </select></label>
+                <label class="ui-small">Max rows
+                  <select class="ui-select" aria-label="Export max rows" value=${exp.limit}
+                    onChange=${(e) => setExp((x) => ({ ...x, limit:e.currentTarget.value }))}>
+                    <option value="1000">1,000</option><option value="5000">5,000</option>
+                    <option value="10000">10,000</option>
+                  </select></label>
+                <label class="ui-small">Status class
+                  <select class="ui-select" aria-label="Export status class" value=${exp.cls}
+                    onChange=${(e) => setExp((x) => ({ ...x, cls:e.currentTarget.value }))}>
+                    <option value="">Any status</option><option value="2">2xx success</option>
+                    <option value="4">4xx client errors</option><option value="5">5xx server errors</option>
+                  </select></label>
+                <label class="ui-small">Provider
+                  <input class="ui-input" aria-label="Export provider filter" value=${exp.provider}
+                    placeholder="any provider" spellcheck="false"
+                    onInput=${(e) => setExp((x) => ({ ...x, provider:e.currentTarget.value }))} /></label>
+                <label class="ui-small">Model contains
+                  <input class="ui-input" aria-label="Export model filter" value=${exp.model}
+                    placeholder="any model" spellcheck="false"
+                    onInput=${(e) => setExp((x) => ({ ...x, model:e.currentTarget.value }))} /></label>
+                <label class="ui-small">Combo
+                  <input class="ui-input" aria-label="Export combo filter" value=${exp.combo}
+                    placeholder="any combo" spellcheck="false"
+                    onInput=${(e) => setExp((x) => ({ ...x, combo:e.currentTarget.value }))} /></label>
+              </div>
+              <div style="display:flex;gap:var(--sp-4);flex-wrap:wrap">
+                <label class="lg-check"><input type="checkbox" checked=${exp.errors}
+                  onChange=${(e) => setExp((x) => ({ ...x, errors:e.currentTarget.checked }))} />
+                  <span class="lbl">Errors only</span></label>
+                <label class="lg-check"><input type="checkbox" checked=${exp.stream}
+                  onChange=${(e) => setExp((x) => ({ ...x, stream:e.currentTarget.checked }))} />
+                  <span class="lbl">Streamed only</span></label>
+              </div>
+              <div>
+                <div class="obs-sec-h" style="margin-top:0">Columns</div>
+                <div class="lg-exp-cols">
+                  ${['ts_ms','model','routed_model','provider','combo','account','requester','endpoint',
+                     'status','latency_ms','prompt_tokens','completion_tokens','cache_read_tokens',
+                     'cache_write_tokens','reasoning_tokens','tokens_saved','compressed','stream']
+                    .map((c) => html`<label class="lg-check" key=${c}>
+                      <input type="checkbox" checked=${exp.cols.includes(c)}
+                        onChange=${(e) => setExp((x) => ({ ...x, cols: e.currentTarget.checked
+                          ? [...x.cols, c] : x.cols.filter((v) => v !== c) }))} />
+                      <span class="lbl ui-mono">${c}</span></label>`)}
+                </div>
+                <span class="obs-note">Filters run on the gateway over durable history; columns are applied to the download. Prefilled from your current log filters.</span>
+              </div>
+            </div>
+          </${Drawer}>
           <${Drawer} open=${!!selected} title="Request detail" onClose=${() => setSel(null)}>
             ${detail}
           </${Drawer}>
@@ -875,61 +1012,24 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     render(html`<${LogsApp} />`, host);
   }
 
-  // One Logs page: Requests (the ring; Activity/Traffic inspector were the
-  // same page) and Export (formerly its own sidebar entry).
+  // One Logs page. Export is the toolbar button + modal on Requests;
+  // the old duplicate Export tab is gone (logexport deep links land here).
   PAGES.logs = {
     title: 'Logs',
     body() {
       ensureStyle();
-      const tab = window.__logsTab === 'export' ? 'export' : 'requests';
-      return '<div class="ui-page"><div class="ui-tabs" role="tablist" aria-label="Logs sections">' +
-        '<button type="button" role="tab" id="lg-tab-requests" aria-selected="' + (tab === 'requests') +
-        '" aria-controls="lg-section" data-lgtab="requests">Requests</button>' +
-        '<button type="button" role="tab" id="lg-tab-export" aria-selected="' + (tab === 'export') +
-        '" aria-controls="lg-section" data-lgtab="export">Export</button></div>' +
-        '<div id="lg-section" role="tabpanel" aria-labelledby="lg-tab-' + tab + '">' +
-        '<div id="ui-logs-root"></div></div></div>';
+      return '<div id="ui-logs-root"></div>';
     },
     async after() {
       ensureStyle();
-      const section = document.getElementById('lg-section');
-      if (!section) return;
-      let tab = window.__logsTab === 'export' ? 'export' : 'requests';
-      const renderTab = async (push = false) => {
-        window.__logsTab = tab;
-        const want = '/dashboard/logs' + (tab === 'requests' ? '' : '?tab=' + tab);
-        if (location.pathname + location.search !== want) {
-          if (push) history.pushState(null, '', want); else history.replaceState(history.state, '', want);
-        }
-        document.querySelectorAll('[data-lgtab]').forEach((b) =>
-          b.setAttribute('aria-selected', String(b.dataset.lgtab === tab)));
-        section.setAttribute('aria-labelledby', 'lg-tab-' + tab);
-        if (tab === 'export' && PAGES.logexport) {
-          section.innerHTML = PAGES.logexport.body();
-          await PAGES.logexport.after();
-          return;
-        }
-        section.innerHTML = '<div id="ui-logs-root"></div>';
-        const host = document.getElementById('ui-logs-root');
-        try {
-          await mountLogs(host);
-        } catch (e) {
-          host.innerHTML = '<div class="ui-page lg"><div class="ui-error" role="alert">' +
-            'Could not load the logs page — ' + esc((e && e.message) || e) + '</div></div>';
-        }
-      };
-      document.querySelectorAll('[data-lgtab]').forEach((b) => {
-        b.addEventListener('click', () => { tab = b.dataset.lgtab; renderTab(true); });
-        b.addEventListener('keydown', (e) => {
-          if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-          e.preventDefault();
-          tab = tab === 'requests' ? 'export' : 'requests';
-          renderTab(true);
-          const btn = document.getElementById('lg-tab-' + tab);
-          if (btn) btn.focus();
-        });
-      });
-      await renderTab();
+      const host = document.getElementById('ui-logs-root');
+      if (!host) return;
+      try {
+        await mountLogs(host);
+      } catch (e) {
+        host.innerHTML = '<div class="ui-page lg"><div class="ui-error" role="alert">' +
+          'Could not load the logs page — ' + esc((e && e.message) || e) + '</div></div>';
+      }
     },
   };
 

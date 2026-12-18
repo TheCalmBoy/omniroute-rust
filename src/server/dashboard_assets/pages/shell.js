@@ -594,7 +594,6 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     const TABS = [
       ['quota-limits', 'limits', 'Quota · Limits', 'Budgets you configure', 'tune'],
       ['quota-share', 'quotashare', 'Quota · Sharing', 'Per-key split', 'tune'],
-      ['logs-export', 'logexport', 'Logs · Export', 'Download request logs', 'description'],
       ['usage-providers', 'providerstats', 'Usage · Providers', 'Provider stats section', 'analytics'],
       ['usage-combos', 'combohealth', 'Usage · Combos', 'Combo health section', 'analytics'],
       ['usage-compression', 'compressionstats', 'Usage · Compression & cache', 'Savings section', 'analytics'],
@@ -996,3 +995,4 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     pinnedIds,
   };
 })();
+
