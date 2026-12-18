@@ -818,14 +818,17 @@ fn restore_value(value: &mut Value, outcome: &MaskOutcome, in_tool_args: bool) {
             }
         }
         Value::Object(object) => {
+            // Anthropic tool_use blocks carry arguments under `input`;
+            // read the type before the mutable iteration borrows `object`.
+            let is_tool_use =
+                object.get("type").and_then(Value::as_str) == Some("tool_use");
             for (key, slot) in object.iter_mut() {
                 // Tool-call argument payloads across the wire shapes:
                 // OpenAI `function.arguments`, Responses `arguments`,
                 // Anthropic `input` under a tool_use block.
                 let tool_args = in_tool_args
                     || key == "arguments"
-                    || (key == "input"
-                        && object.get("type").and_then(Value::as_str) == Some("tool_use"));
+                    || (key == "input" && is_tool_use);
                 restore_value(slot, outcome, tool_args);
             }
         }
