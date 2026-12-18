@@ -51,6 +51,8 @@ pub fn router() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/v1/quota/limits", get(limits_get).put(limits_put))
         .route("/v1/quota/usage", get(usage_get))
+        .route("/v1/quota/learned", get(learned_get))
+        .route("/v1/quota/selection", get(selection_get))
         .route("/v1/quota/reset", post(reset_post))
 }
 
@@ -500,6 +502,22 @@ pub async fn usage_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         .into_response()
 }
 
+/// `GET /v1/quota/learned` — smart-429 state: per provider+model estimated
+/// quota intervals [lower, upper] with confidence/samples, last 429
+/// attribution, and per-key cooldowns. Dashboard UI is Eli's follow-up;
+/// this is the API contract for it.
+pub async fn learned_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let now = crate::router::quota::now_ms();
+    let mut snapshot = state.ratelimit.snapshot_json(now);
+    if let Some(map) = snapshot.as_object_mut() {
+        map.insert("generatedMs".into(), json!(now));
+    }
+    (StatusCode::OK, Json(snapshot)).into_response()
+}
+
 /// `POST /v1/quota/reset` — `{provider?, connection_id?}`.
 ///
 /// Both absent clears every account; a provider alone clears its accounts.
@@ -550,6 +568,11 @@ pub async fn reset_post(
     let cleared = state
         .quota
         .reset(provider.as_deref(), connection_id.as_deref());
+    state.ratelimit.reset(
+        provider.as_deref(),
+        connection_id.as_deref(),
+        crate::router::quota::now_ms(),
+    );
     state.audit(
         "quota.reset",
         format!(
@@ -573,6 +596,32 @@ pub async fn reset_post(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// `GET /v1/quota/selection` — smart account-selection state: mode, pin
+/// count, affinity hit rate, estimated cache savings vs cold ingest, and
+/// per-reason selection counts. Dashboard panel is Eli's follow-up; the
+/// `selection` settings group (mode/TTL/thresholds/cache groups) is
+/// editable via PATCH /v1/settings.
+pub async fn selection_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let config = state
+        .selection_config
+        .read()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    let mut snapshot = state
+        .selection
+        .snapshot_json(&config, crate::router::quota::now_ms());
+    if let Some(map) = snapshot.as_object_mut() {
+        map.insert(
+            "generatedMs".into(),
+            json!(crate::router::quota::now_ms()),
+        );
+    }
+    (StatusCode::OK, Json(snapshot)).into_response()
+}
 
 #[cfg(test)]
 mod tests {
@@ -754,3 +803,4 @@ mod tests {
         assert!(rows[0]["retry_after_ms"].as_u64().unwrap() > 0);
     }
 }
+

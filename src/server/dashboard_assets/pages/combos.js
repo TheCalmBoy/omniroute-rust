@@ -23,6 +23,11 @@
     ['least-used', 'Least used', 'Prefer the target with the fewest requests.'],
     ['p2c', 'Power of two', 'Sample two targets, take the faster one.'],
     ['cost-optimized', 'Cost optimised', 'Prefer the cheapest reachable target.'],
+    ['context-optimized', 'Context optimised', 'Prefer the target with the largest context window.'],
+    ['smart', 'Smart', 'Score cache affinity, quota headroom, load and latency.'],
+    ['cache-optimized', 'Cache optimised', 'Smart scoring, keeping conversations on their warm prompt cache.'],
+    ['quota-weighted', 'Quota weighted', 'Smart scoring, weighted by remaining quota headroom.'],
+    ['reset-aware', 'Reset aware', 'Smart scoring; quota headroom stands in for reset-window order.'],
     ['lkgp', 'Last known good', 'Stay on the provider that answered last.'],
     ['auto', 'Auto', 'Score every connected provider on every request.'],
   ];
@@ -451,7 +456,9 @@
       name: existing ? existing.name : '',
       strategy: (existing && existing.strategy) || 'priority',
       enabled: existing ? existing.enabled !== false : true,
-      tags: existing ? [...(existing.tags || [])] : [],
+      // Raw text while editing; split into tags only on save, so typing a
+      // comma (or a trailing space) is not eaten by a re-render.
+      tagsText: existing ? (existing.tags || []).join(', ') : '',
       defModel: (existing && existing.default_model) || '',
       targets: editorTargets(existing),
     };
@@ -532,7 +539,7 @@
           name,
           strategy: st.strategy,
           enabled: st.enabled,
-          tags: st.tags,
+          tags: st.tagsText.split(',').map((s) => s.trim()).filter(Boolean),
           ...(st.defModel ? { default_model: st.defModel } : {}),
           providers: st.targets.map((t) => t.target.trim()),
           models: [],
@@ -637,8 +644,8 @@
             </div>
             <div class="ui-field">
               <label for="cb-f-tags">Tags</label>
-              <input class="ui-input" id="cb-f-tags" value=${st.tags.join(', ')} placeholder="prod, coding" autocomplete="off" spellcheck="false"
-                onInput=${(e) => patch({ tags: e.currentTarget.value.split(',').map((s) => s.trim()).filter(Boolean) })} />
+              <input class="ui-input" id="cb-f-tags" value=${st.tagsText} placeholder="prod, coding" autocomplete="off" spellcheck="false"
+                onInput=${(e) => patch({ tagsText: e.currentTarget.value })} />
               <span class="ui-help">Comma separated, for grouping related chains.</span>
             </div>
             <div class="ui-field">

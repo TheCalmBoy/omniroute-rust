@@ -8,8 +8,10 @@ pub mod body;
 pub mod providers_admin;
 pub mod proxies_admin;
 pub mod combos_admin;
+pub mod capability_overrides;
 pub mod discovery_admin;
 pub mod quota_admin;
+pub mod resilience_admin;
 pub mod security;
 pub mod chat;
 pub mod dashboard;
@@ -64,6 +66,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/images/edits", post(chat::passthrough_images_edits))
         .route("/v1/images/upscale", post(chat::passthrough_images_upscale))
         .route("/v1/videos", post(chat::passthrough_videos))
+        .route("/v1/videos/generations", post(chat::passthrough_videos_generations))
+        .route("/v1/music/generations", post(chat::passthrough_music_generations))
+        .route("/v1/search", post(chat::passthrough_search))
         .route("/v1/audio/transcriptions", post(chat::passthrough_audio_transcriptions))
         .route("/v1/audio/translations", post(chat::passthrough_audio_translations))
         .route("/v1/audio/speech", post(chat::passthrough_audio_speech))
@@ -161,6 +166,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // quota emulator control plane (limits document, live usage, counter
         // reset); own `Router` for the same `require_management` reason.
         .merge(quota_admin::router())
+        // resilience control surface (cooldowns / model-cooldowns / reset)
+        // and model capability overrides; own Routers for the same
+        // `require_management` reason.
+        .merge(resilience_admin::router())
+        .merge(capability_overrides::router())
         .fallback(misc::not_found)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::Extension(body::MaxBodyBytes(max_body_bytes)))

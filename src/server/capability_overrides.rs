@@ -1,0 +1,350 @@
+//! Model capability overrides (parity: TS
+//! `src/app/api/model-capability-overrides/route.ts`).
+//!
+//! Capabilities are inferred from the registry heuristics, the models.dev
+//! catalog and provider `/models` discovery — all of which can be wrong for
+//! a newly published or relayed model, and a wrong context window makes the
+//! fit filter skip (or over-admit) candidates. An operator override is the
+//! correction: persisted to `$DATA_DIR/model-capability-overrides.json`,
+//! applied **last** in [`crate::state::AppState::capabilities_for_model`],
+//! so it beats inference and discovery alike.
+//!
+//! * `GET    /v1/model-capability-overrides` — list.
+//! * `POST   /v1/model-capability-overrides` — upsert one
+//!   `{provider?, model, contextWindow?, maxOutputTokens?, input?,
+//!   supportsVision?, supportsPdf?, supportsReasoning?, reasoningEfforts?}`.
+//!   An absent/`"*"` provider matches the model on every provider; an exact
+//!   provider row wins over the wildcard.
+//! * `DELETE /v1/model-capability-overrides` — body `{provider?, model}`.
+//!   (Body, not path: model ids contain `/`.)
+//!
+//! Every handler sits behind [`crate::server::auth::require_management`].
+//! A persistence failure is reported as an error and the in-memory list is
+//! left unchanged — never a success the disk did not confirm.
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use crate::registry::ModelMetadata;
+use crate::server::AppState;
+
+/// One operator override. The capability fields reuse [`ModelMetadata`]'s
+/// serde aliases (`contextWindow`, `supportsVision`, …) so the wire shape
+/// matches the discovery metadata the dashboard already renders.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityOverride {
+    /// Provider id, or `"*"`/absent for every provider serving `model`.
+    #[serde(default = "wildcard")]
+    pub provider: String,
+    pub model: String,
+    #[serde(flatten)]
+    pub capabilities: ModelMetadata,
+    #[serde(default)]
+    pub updated_at_ms: u128,
+}
+
+fn wildcard() -> String {
+    "*".to_string()
+}
+
+impl CapabilityOverride {
+    fn normalized(mut self) -> Self {
+        self.provider = self.provider.trim().to_string();
+        if self.provider.is_empty() {
+            self.provider = wildcard();
+        }
+        self.model = self.model.trim().to_string();
+        self
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.model.is_empty() {
+            return Err("missing required field: model".to_string());
+        }
+        if self.model.chars().count() > 200 {
+            return Err("model is longer than 200 characters".to_string());
+        }
+        if self.provider.chars().count() > 100 {
+            return Err("provider is longer than 100 characters".to_string());
+        }
+        let caps = &self.capabilities;
+        for (name, value) in [
+            ("contextWindow", caps.context_window),
+            ("maxOutputTokens", caps.max_output_tokens),
+        ] {
+            if let Some(v) = value {
+                if !(1..=100_000_000).contains(&v) {
+                    return Err(format!("{name} must be between 1 and 100000000"));
+                }
+            }
+        }
+        if let Some(input) = &caps.input {
+            if input.len() > 8
+                || input
+                    .iter()
+                    .any(|m| !matches!(m.as_str(), "text" | "image" | "pdf" | "audio" | "video"))
+            {
+                return Err(
+                    "input must list at most 8 of text|image|pdf|audio|video".to_string(),
+                );
+            }
+        }
+        if let Some(efforts) = &caps.reasoning_efforts {
+            if efforts.len() > 16 || efforts.iter().any(|e| e.is_empty() || e.len() > 32) {
+                return Err("reasoningEfforts must list at most 16 short names".to_string());
+            }
+        }
+        let any = caps.context_window.is_some()
+            || caps.max_output_tokens.is_some()
+            || caps.input.is_some()
+            || caps.supports_vision.is_some()
+            || caps.supports_pdf.is_some()
+            || caps.supports_reasoning.is_some()
+            || caps.reasoning_efforts.is_some();
+        if !any {
+            return Err("an override needs at least one capability field".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Persisted override list, same JSON-document pattern as combos/quotas.
+pub struct CapabilityOverrideStore {
+    overrides: RwLock<Vec<CapabilityOverride>>,
+    path: PathBuf,
+}
+
+impl CapabilityOverrideStore {
+    pub fn new(data_dir: &Path) -> Self {
+        let path = data_dir.join("model-capability-overrides.json");
+        let overrides = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<CapabilityOverride>>(&t).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(CapabilityOverride::normalized)
+            .collect();
+        Self {
+            overrides: RwLock::new(overrides),
+            path,
+        }
+    }
+
+    pub fn list(&self) -> Vec<CapabilityOverride> {
+        self.overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The override for one provider/model: exact provider beats wildcard.
+    pub fn get(&self, provider: &str, model: &str) -> Option<ModelMetadata> {
+        let list = self.overrides.read().unwrap_or_else(|e| e.into_inner());
+        list.iter()
+            .find(|o| o.provider == provider && o.model == model)
+            .or_else(|| list.iter().find(|o| o.provider == "*" && o.model == model))
+            .map(|o| o.capabilities.clone())
+    }
+
+    fn persist(&self, list: &[CapabilityOverride]) -> Result<(), String> {
+        let payload = serde_json::to_string_pretty(list)
+            .map_err(|e| format!("serialize capability overrides failed: {e}"))?;
+        crate::write_secret_file(&self.path, &payload)
+            .map_err(|e| format!("write capability overrides failed: {e}"))
+    }
+
+    pub fn upsert(&self, entry: CapabilityOverride) -> Result<CapabilityOverride, String> {
+        let mut entry = entry.normalized();
+        entry.validate()?;
+        entry.updated_at_ms = crate::server::security::now_ms();
+        let mut list = self.list();
+        match list
+            .iter_mut()
+            .find(|o| o.provider == entry.provider && o.model == entry.model)
+        {
+            Some(slot) => *slot = entry.clone(),
+            None => list.push(entry.clone()),
+        }
+        self.persist(&list)?;
+        *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = list;
+        Ok(entry)
+    }
+
+    pub fn remove(&self, provider: &str, model: &str) -> Result<bool, String> {
+        let provider = if provider.trim().is_empty() {
+            "*"
+        } else {
+            provider.trim()
+        };
+        let model = model.trim();
+        let mut list = self.list();
+        let before = list.len();
+        list.retain(|o| !(o.provider == provider && o.model == model));
+        if list.len() == before {
+            return Ok(false);
+        }
+        self.persist(&list)?;
+        *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = list;
+        Ok(true)
+    }
+}
+
+/// Routes this module owns; merged in [`crate::server::build_router`].
+pub fn router() -> axum::Router<Arc<AppState>> {
+    use axum::routing::{delete, get, post};
+    axum::Router::new()
+        .route(
+            "/v1/model-capability-overrides",
+            get(list_get).post(upsert_post),
+        )
+        .route("/v1/model-capability-overrides", delete(remove_delete))
+}
+
+fn require_management_or_reply(state: &Arc<AppState>, headers: &HeaderMap) -> Option<Response> {
+    match crate::server::auth::require_management(state, headers) {
+        Ok(()) => None,
+        Err(error) => Some(error.into()),
+    }
+}
+
+/// `GET /v1/model-capability-overrides`
+pub async fn list_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "overrides": state.capability_overrides.list() })),
+    )
+        .into_response()
+}
+
+/// `POST /v1/model-capability-overrides` — create/update one override.
+pub async fn upsert_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let entry: CapabilityOverride = match serde_json::from_slice(&body) {
+        Ok(e) => e,
+        Err(e) => {
+            return crate::errors::ApiError::new(400, format!("invalid override: {e}")).into()
+        }
+    };
+    match state.capability_overrides.upsert(entry) {
+        Ok(saved) => {
+            state.audit(
+                "capability_override.upsert",
+                format!("provider={} model={}", saved.provider, saved.model),
+                true,
+            );
+            (StatusCode::CREATED, Json(json!({ "override": saved }))).into_response()
+        }
+        Err(message) => crate::errors::ApiError::new(400, message).into(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoveRequest {
+    #[serde(default)]
+    provider: Option<String>,
+    model: String,
+}
+
+/// `DELETE /v1/model-capability-overrides` — body `{provider?, model}`.
+pub async fn remove_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let request: RemoveRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return crate::errors::ApiError::new(400, format!("invalid delete body: {e}")).into()
+        }
+    };
+    match state
+        .capability_overrides
+        .remove(request.provider.as_deref().unwrap_or("*"), &request.model)
+    {
+        Ok(true) => {
+            state.audit(
+                "capability_override.remove",
+                format!(
+                    "provider={} model={}",
+                    request.provider.as_deref().unwrap_or("*"),
+                    request.model
+                ),
+                true,
+            );
+            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+        }
+        Ok(false) => crate::errors::ApiError::new(404, "capability override not found").into(),
+        Err(message) => crate::errors::ApiError::new(500, message).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(provider: &str, model: &str, context: i64) -> CapabilityOverride {
+        CapabilityOverride {
+            provider: provider.into(),
+            model: model.into(),
+            capabilities: ModelMetadata {
+                context_window: Some(context),
+                ..Default::default()
+            },
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn overrides_persist_and_exact_provider_beats_wildcard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityOverrideStore::new(dir.path());
+        store.upsert(entry("*", "m", 111)).unwrap();
+        store.upsert(entry("alpha", "m", 222)).unwrap();
+        assert_eq!(store.get("alpha", "m").unwrap().context_window, Some(222));
+        assert_eq!(store.get("beta", "m").unwrap().context_window, Some(111));
+        assert!(store.get("beta", "other").is_none());
+
+        // Reload from disk: the rows survive a restart.
+        let reloaded = CapabilityOverrideStore::new(dir.path());
+        assert_eq!(reloaded.list().len(), 2);
+        assert_eq!(reloaded.get("alpha", "m").unwrap().context_window, Some(222));
+
+        assert!(reloaded.remove("alpha", "m").unwrap());
+        assert_eq!(reloaded.get("alpha", "m").unwrap().context_window, Some(111));
+        assert!(!reloaded.remove("alpha", "m").unwrap());
+    }
+
+    #[test]
+    fn an_override_needs_a_model_and_a_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityOverrideStore::new(dir.path());
+        assert!(store.upsert(entry("alpha", "  ", 100)).is_err());
+        let empty = CapabilityOverride {
+            provider: "alpha".into(),
+            model: "m".into(),
+            capabilities: ModelMetadata::default(),
+            updated_at_ms: 0,
+        };
+        assert!(store.upsert(empty).is_err());
+        assert!(store.upsert(entry("alpha", "m", 0)).is_err());
+        assert!(store.list().is_empty(), "rejected rows must not be stored");
+    }
+}

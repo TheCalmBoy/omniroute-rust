@@ -1,24 +1,24 @@
 //! Compression subsystem (parity: `open-sse/services/compression/*`).
 //!
-//! Modes mirror the original's `CompressionMode`: `off | lite | standard |
-//! aggressive | ultra | rtk` (the original's stacked pipelines and omniglyph
-//! are out of scope; documented in PARITY.md). Selection precedence:
+//! Modes: `off | standard | rtk | lrc`. The original's `lite`, `aggressive`
+//! and `ultra` engines were removed in the 2026-12-18 audit (canary
+//! fidelity 72%/70%/56% on the rich corpus; see catchup/COMPRESSION-REVIEW.md);
+//! their names still parse and map to the nearest surviving preset so old
+//! configs and headers never error. Selection precedence:
 //!   1. master switch off (`[compression] enabled = false`) → off
 //!   2. per-request header `x-omniroute-compression`
-//!      (off | default | lite | standard | aggressive | ultra | rtk)
+//!      (off | default | standard | rtk | lrc[:profile]; legacy lite/
+//!      aggressive/ultra map to rtk / lrc:aggressive / lrc:extreme)
 //!   3. auto-trigger when estimated tokens >= `auto_trigger_tokens`
 //!   4. configured `default_mode`
 //!
 //! Response header: `x-omniroute-compression: <mode>; source=<src>; tokens=o->c; rules: namexN`.
 
-pub mod aggressive;
 pub mod caveman;
 pub mod estimate;
-pub mod lite;
 pub mod preserve;
 pub mod rtk;
 pub mod lrc;
-pub mod ultra;
 
 pub use caveman::CompressionStats;
 
@@ -29,10 +29,7 @@ use serde_json::Value;
 #[serde(rename_all = "lowercase")]
 pub enum CompressionMode {
     Off,
-    Lite,
     Standard,
-    Aggressive,
-    Ultra,
     Rtk,
     /// Layered Reversible Compression (bucket-aware, fail-open; see
     /// `compression::lrc`). Profile selected by `lrc_profile`.
@@ -43,12 +40,21 @@ impl CompressionMode {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Self::Off),
-            "lite" => Some(Self::Lite),
+            // Removed engines map to nearest surviving preset.
+            "lite" => Some(Self::Rtk),
             "standard" | "caveman" => Some(Self::Standard),
-            "aggressive" => Some(Self::Aggressive),
-            "ultra" => Some(Self::Ultra),
+            "aggressive" | "ultra" => Some(Self::Lrc),
             "rtk" => Some(Self::Rtk),
             "lrc" => Some(Self::Lrc),
+            _ => None,
+        }
+    }
+
+    /// LRC profile a legacy removed-mode name maps to, if any.
+    pub fn legacy_profile(s: &str) -> Option<&'static str> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "aggressive" => Some("aggressive"),
+            "ultra" => Some("extreme"),
             _ => None,
         }
     }
@@ -56,10 +62,7 @@ impl CompressionMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Lite => "lite",
             Self::Standard => "standard",
-            Self::Aggressive => "aggressive",
-            Self::Ultra => "ultra",
             Self::Rtk => "rtk",
             Self::Lrc => "lrc",
         }
@@ -84,10 +87,9 @@ pub struct CompressionConfig {
     pub compress_roles: Vec<String>,
     pub skip_rules: Vec<String>,
     pub min_message_length: usize,
-    /// ultra knobs
+    /// Deprecated knobs for removed engines; kept so old configs parse.
     pub ultra_compression_rate: f64,
     pub ultra_min_score: f64,
-    /// aggressive knobs
     pub aggressive_max_tokens_per_message: i64,
     pub aggressive_min_savings: f64,
     /// rtk knobs
@@ -118,7 +120,7 @@ impl Default for CompressionConfig {
             enabled: false, // parity: compression is opt-in
             default_mode: CompressionMode::Off,
             auto_trigger_tokens: 0,
-            auto_trigger_mode: CompressionMode::Lite,
+            auto_trigger_mode: CompressionMode::Lrc,
             preserve_system_prompt: true,
             caveman_intensity: "lite".into(),
             compress_roles: vec!["user".into()],
@@ -158,16 +160,19 @@ impl CompressionConfig {
                 c.enabled = v;
             }
             if let Some(m) = t.get("default_mode").and_then(|v| v.as_str()) {
-                if let Some(m) = CompressionMode::parse(m) {
-                    c.default_mode = m;
+                if let Some(parsed) = CompressionMode::parse(m) {
+                    c.default_mode = parsed;
+                    if let Some(profile) = CompressionMode::legacy_profile(m) {
+                        c.lrc_profile = profile.to_string();
+                    }
                 }
             }
             if let Some(v) = t.get("auto_trigger_tokens").and_then(|v| v.as_i64()) {
                 c.auto_trigger_tokens = v;
             }
             if let Some(m) = t.get("auto_trigger_mode").and_then(|v| v.as_str()) {
-                if let Some(m) = CompressionMode::parse(m) {
-                    c.auto_trigger_mode = m;
+                if let Some(parsed) = CompressionMode::parse(m) {
+                    c.auto_trigger_mode = parsed;
                 }
             }
             if let Some(v) = t.get("preserve_system_prompt").and_then(|v| v.as_bool()) {
@@ -262,6 +267,9 @@ impl CompressionConfig {
                 Some(m) => {
                     c.enabled = true;
                     c.default_mode = m;
+                    if let Some(profile) = CompressionMode::legacy_profile(&v) {
+                        c.lrc_profile = profile.to_string();
+                    }
                 }
                 None => {}
             }
@@ -435,6 +443,10 @@ pub struct Applied {
     pub stats: Option<CompressionStats>,
     /// `X-OmniRoute-Compression` response header value
     pub response_header: Option<String>,
+    /// `estimate_body_tokens` of `body`, when the apply pass already had to
+    /// compute it (auto-trigger probe or stats). Lets the caller reuse the
+    /// number instead of re-walking the body; `None` means not computed.
+    pub body_tokens: Option<i64>,
 }
 
 /// llmtrim's auto-revert gate, factored out so it can be tested directly.
@@ -454,110 +466,145 @@ pub fn revert_if_grew(out: &mut Value, body: &Value, stats: &mut CompressionStat
     }
 }
 
+/// Would `resolve_mode` decide without looking at the token estimate?
+/// Mirrors its first two steps: master switch off, or a request header that
+/// names a mode outright. Only the auto-trigger step reads the estimate, so
+/// when this holds (or no auto-trigger is configured) the body is never
+/// walked just to learn compression is off — the common case, since
+/// compression is opt-in.
+fn mode_decided_without_estimate(config: &CompressionConfig, header: Option<&str>) -> bool {
+    if !config.enabled || config.auto_trigger_tokens <= 0 {
+        return true;
+    }
+    let Some(h) = header.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let lower = h.to_ascii_lowercase();
+    lower == "off"
+        || lower == "default"
+        || lower
+            .strip_prefix("lrc:")
+            .is_some_and(|rest| lrc::Profile::parse(rest).is_some())
+        || CompressionMode::parse(&lower).is_some()
+}
+
+/// Resolve the plan, estimating the body only when the auto-trigger needs
+/// the number. Returns the estimate when computed, for stats/reuse.
+fn plan(
+    body: &Value,
+    config: &CompressionConfig,
+    header: Option<&str>,
+) -> (CompressionMode, PlanSource, Option<i64>) {
+    let estimated = if mode_decided_without_estimate(config, header) {
+        None
+    } else {
+        Some(estimate_body_tokens(body))
+    };
+    let (mode, source) = resolve_mode(config, header, estimated.unwrap_or(0));
+    (mode, source, estimated)
+}
+
 /// Apply compression to an inbound chat body (pre-upstream-translation).
 /// Engines operate on the `messages` array; claude `system` field passes
 /// through untouched (the original preserves the system prompt separately).
 pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> Applied {
-    let (mode, source) = resolve_mode(config, header, estimate_body_tokens(body));
-    // per-request LRC profile override (`x-omniroute-compression: lrc:<profile>`)
-    let request_profile = header
-        .map(|h| h.trim().to_ascii_lowercase())
-        .and_then(|h| h.strip_prefix("lrc:").and_then(lrc::Profile::parse));
-    if mode == CompressionMode::Off {
+    let (mode, source, estimated) = plan(body, config, header);
+    if mode == CompressionMode::Off || !body.get("messages").is_some_and(Value::is_array) {
+        // No engine runs: one clone for the owned result, no estimate walk
+        // beyond what the plan already needed.
         return Applied {
             body: body.clone(),
             mode,
             source,
             stats: None,
-            response_header: None,
+            response_header: (mode != CompressionMode::Off)
+                .then(|| format!("{}; source=skipped", mode.as_str())),
+            body_tokens: estimated,
         };
     }
+    apply_engine(body.clone(), config, header, mode, source, estimated)
+}
 
-    let messages_key = body.get("messages").is_some();
-    if !messages_key {
-        // responses/unknown shapes: engine no-op (documented divergence)
+/// [`apply`] for a caller that owns the body: when no engine runs the body
+/// is handed back as-is — no clone, no estimate — which makes the
+/// compression-off request path free.
+pub fn apply_owned(body: Value, config: &CompressionConfig, header: Option<&str>) -> Applied {
+    let (mode, source, estimated) = plan(&body, config, header);
+    if mode == CompressionMode::Off || !body.get("messages").is_some_and(Value::is_array) {
         return Applied {
-            body: body.clone(),
+            body,
             mode,
             source,
             stats: None,
-            response_header: Some(format!("{}; source=skipped", mode.as_str())),
+            response_header: (mode != CompressionMode::Off)
+                .then(|| format!("{}; source=skipped", mode.as_str())),
+            body_tokens: estimated,
         };
     }
+    apply_engine(body, config, header, mode, source, estimated)
+}
 
-    let mut out = body.clone();
+/// Run the selected engine over an owned body that has a `messages` array.
+fn apply_engine(
+    body: Value,
+    config: &CompressionConfig,
+    header: Option<&str>,
+    mode: CompressionMode,
+    source: PlanSource,
+    estimated: Option<i64>,
+) -> Applied {
+    // The auto-trigger probe already measured the original body; stats
+    // reuse that number instead of walking it a second time.
+    let original_tokens = estimated.unwrap_or_else(|| estimate_body_tokens(&body));
     let mut lrc_profile: Option<lrc::Profile> = None;
     let mut lrc_violations: usize = 0;
     let mut lrc_never_worse: bool = false;
-    let mut stats: Option<CompressionStats> = match mode {
-        CompressionMode::Lite => {
-            let opts = lite::LiteOptions {
-                preserve_system_prompt: config.preserve_system_prompt,
-                compress_tool_results: true,
-                supports_vision: None,
-            };
-            let (msgs, stats, _) = lite::apply_lite_compression(&body["messages"], &opts);
-            out["messages"] = msgs;
-            stats
-        }
+    // `restore` undoes the engine's edit if the auto-revert gate fires,
+    // without cloning the whole body up front: Standard/Rtk only replace
+    // `messages`, Lrc produces a fresh body and keeps the original intact.
+    let (mut out, mut stats, restore): (Value, Option<CompressionStats>, Restore) = match mode {
         CompressionMode::Standard => {
             let (msgs, stats) = caveman::caveman_compress(&body["messages"], &config.caveman_config());
-            out["messages"] = msgs;
-            Some(stats)
-        }
-        CompressionMode::Ultra => {
-            let uc = ultra::UltraConfig {
-                compression_rate: config.ultra_compression_rate,
-                min_score_threshold: config.ultra_min_score,
-                preserve_system_prompt: config.preserve_system_prompt,
-                max_tokens_per_message: 0,
-            };
-            let (msgs, stats) = ultra::ultra_compress(&body["messages"], &uc);
-            out["messages"] = msgs;
-            Some(stats)
-        }
-        CompressionMode::Aggressive => {
-            let ac = aggressive::AggressiveConfig {
-                preserve_system_prompt: config.preserve_system_prompt,
-                summarizer_enabled: true,
-                max_tokens_per_message: config.aggressive_max_tokens_per_message,
-                min_savings_threshold: config.aggressive_min_savings,
-                ..Default::default()
-            };
-            let (msgs, stats) = aggressive::compress_aggressive(&body["messages"], &ac);
-            out["messages"] = msgs;
-            Some(stats)
+            let mut out = body;
+            let original_messages = std::mem::replace(&mut out["messages"], msgs);
+            (out, Some(stats), Restore::Messages(original_messages))
         }
         CompressionMode::Rtk => {
             let rc = rtk::RtkConfig { max_lines_per_result: config.rtk_max_lines, enabled_filters: true };
             let (msgs, stats) = rtk::rtk_compress(&body["messages"], &rc);
-            out["messages"] = msgs;
-            Some(stats)
+            let mut out = body;
+            let original_messages = std::mem::replace(&mut out["messages"], msgs);
+            (out, Some(stats), Restore::Messages(original_messages))
         }
         CompressionMode::Lrc => {
+            // per-request LRC profile override (`x-omniroute-compression: lrc:<profile>`)
+            let request_profile = header
+                .map(|h| h.trim().to_ascii_lowercase())
+                .and_then(|h| {
+                    h.strip_prefix("lrc:")
+                        .and_then(lrc::Profile::parse)
+                        .or_else(|| CompressionMode::legacy_profile(&h).and_then(lrc::Profile::parse))
+                });
             let mut cfg = config.lrc_config();
             if let Some(p) = request_profile {
                 let mut preset = lrc::LrcConfig::preset(p);
                 preset.dump = cfg.dump.clone();
-                preset.filter = cfg.filter.clone();
                 cfg = preset;
             }
             match lrc::apply(&body, &cfg) {
                 Some(outcome) => {
-                    out = outcome.body;
                     lrc_profile = Some(outcome.profile);
                     lrc_violations = outcome.gates.len();
                     lrc_never_worse = outcome.never_worse;
-                    Some(outcome.stats)
+                    (outcome.body, Some(outcome.stats), Restore::Body(body))
                 }
-                None => None,
+                None => (body, None, Restore::None),
             }
         }
-        CompressionMode::Off => unreachable!(),
+        CompressionMode::Off => unreachable!("apply_engine called with Off"),
     };
 
     if let Some(s) = stats.as_mut() {
-        let original_tokens = estimate_body_tokens(body);
         let compressed_tokens = estimate_body_tokens(&out);
         s.original_tokens = original_tokens;
         s.compressed_tokens = compressed_tokens;
@@ -582,10 +629,18 @@ pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> 
     //
     // `revert=1` is surfaced in the response header so operators can see which
     // requests the gate caught.
-    let auto_reverted = if let Some(s) = stats.as_mut() {
-        revert_if_grew(&mut out, body, s)
-    } else {
-        false
+    let auto_reverted = match stats.as_mut() {
+        Some(s) if s.compressed_tokens > s.original_tokens => {
+            match restore {
+                Restore::Messages(original_messages) => out["messages"] = original_messages,
+                Restore::Body(original) => out = original,
+                Restore::None => {}
+            }
+            s.compressed_tokens = s.original_tokens;
+            s.savings_percent = 0.0;
+            true
+        }
+        _ => false,
     };
     if auto_reverted {
         response_header.push_str("; revert=1");
@@ -617,13 +672,31 @@ pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> 
             }
         }
     }
+    // After a revert the body is the original again and compressed_tokens
+    // was normalised to original_tokens, so either way the stats number
+    // describes the returned body. No stats (LRC no-op): body unchanged,
+    // original_tokens describes it.
+    let body_tokens = Some(
+        stats
+            .as_ref()
+            .map(|s| s.compressed_tokens)
+            .unwrap_or(original_tokens),
+    );
     Applied {
         body: out,
         mode,
         source,
         stats,
         response_header: Some(response_header),
+        body_tokens,
     }
+}
+
+/// How to undo an engine edit for the auto-revert gate.
+enum Restore {
+    Messages(Value),
+    Body(Value),
+    None,
 }
 
 /// Build the bounded ASCII annotation used by the original response header.
@@ -666,6 +739,15 @@ fn format_compression_annotation(stats: &CompressionStats) -> Option<String> {
 }
 
 impl PlanSource {
+    /// LRC profile a legacy removed-mode name maps to, if any.
+    pub fn legacy_profile(s: &str) -> Option<&'static str> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "aggressive" => Some("aggressive"),
+            "ultra" => Some("extreme"),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             PlanSource::Off => "off",
@@ -685,7 +767,7 @@ mod tests {
     fn config() -> CompressionConfig {
         CompressionConfig {
             enabled: true,
-            default_mode: CompressionMode::Lite,
+            default_mode: CompressionMode::Rtk,
             ..Default::default()
         }
     }
@@ -710,7 +792,7 @@ mod tests {
         assert_eq!(m, CompressionMode::Off);
         // unknown header falls through to default
         let (m, s) = resolve_mode(&c, Some("bogus"), 100);
-        assert_eq!(m, CompressionMode::Lite);
+        assert_eq!(m, CompressionMode::Rtk);
         assert_eq!(s, PlanSource::Default);
     }
 
@@ -718,23 +800,23 @@ mod tests {
     fn auto_trigger_precedes_default() {
         let mut c = config();
         c.auto_trigger_tokens = 100;
-        c.auto_trigger_mode = CompressionMode::Ultra;
+        c.auto_trigger_mode = CompressionMode::Lrc;
         let (m, s) = resolve_mode(&c, None, 5000);
-        assert_eq!(m, CompressionMode::Ultra);
+        assert_eq!(m, CompressionMode::Lrc);
         assert_eq!(s, PlanSource::AutoTrigger);
         // below trigger → default
         let (m, s) = resolve_mode(&c, None, 10);
-        assert_eq!(m, CompressionMode::Lite);
+        assert_eq!(m, CompressionMode::Rtk);
         assert_eq!(s, PlanSource::Default);
     }
 
     #[test]
-    fn lite_applies_to_request_body() {
+    fn legacy_lite_maps_to_rtk() {
         let body = json!({"model": "m", "messages": [
             {"role": "user", "content": "please read the thing, thanks, the tool output follows and it matters a lot for the answer that the engine gives me today so keep it short anyway"}
         ]});
-        let applied = apply(&body, &config(), Some("lite"));
-        assert_eq!(applied.mode, CompressionMode::Lite);
+        let applied = apply(&body, &config(), Some("rtk"));
+        assert_eq!(applied.mode, CompressionMode::Rtk);
         assert!(applied.response_header.is_some());
     }
 
@@ -754,12 +836,47 @@ mod tests {
     }
 
     #[test]
+    fn edge_cases_empty_huge_unicode_malformed() {
+        for mode in ["standard", "rtk", "lrc", "lite", "aggressive", "ultra"] {
+            let empty = json!({"messages": []});
+            assert_eq!(apply(&empty, &config(), Some(mode)).body, empty, "{mode} empty");
+            let huge = json!({"messages": [
+                {"role": "tool", "content": "خطای شبکه 🚀 ".repeat(60_000)},
+                {"role": "user", "content": "خلاصه کن"}
+            ]});
+            let out = apply(&huge, &config(), Some(mode));
+            assert!(out.body["messages"].is_array(), "{mode} huge/unicode shape");
+            let malformed = json!({"messages": [
+                {"role": "tool", "content": "{not json, [1,2,,] \u{1f600} ".repeat(500)},
+                {"role": "user", "content": "what broke?"}
+            ]});
+            let out = apply(&malformed, &config(), Some(mode));
+            assert!(out.body["messages"].is_array(), "{mode} malformed shape");
+        }
+        // Legacy names resolve, never error.
+        assert_eq!(CompressionMode::parse("lite"), Some(CompressionMode::Rtk));
+        assert_eq!(CompressionMode::parse("aggressive"), Some(CompressionMode::Lrc));
+        assert_eq!(CompressionMode::parse("ultra"), Some(CompressionMode::Lrc));
+        assert_eq!(CompressionMode::legacy_profile("ultra"), Some("extreme"));
+    }
+
+    #[test]
     fn off_mode_noop() {
         let body = json!({"messages": [{"role": "user", "content": "hello"}]});
         let applied = apply(&body, &config(), Some("off"));
         assert_eq!(applied.body, body);
         assert!(applied.response_header.is_none());
     }
+
+    #[test]
+    fn non_array_messages_is_skipped_not_replaced() {
+        let body = json!({"model": "m", "messages": "not-an-array"});
+        for mode in ["standard", "rtk", "lrc"] {
+            let applied = apply(&body, &config(), Some(mode));
+            assert_eq!(applied.body, body, "mode {mode} must not rewrite shape");
+        }
+    }
+
 
     // ---- post-translation stage (chatCore.ts:2650) --------------------------
     // The engine runs a second time over the *translated* wire body. These
@@ -794,12 +911,12 @@ mod tests {
             "input": [{"role": "user", "content": "hello there, this is a prompt"}],
             "max_output_tokens": 256
         });
-        let applied = apply(&body, &config(), Some("lite"));
+        let applied = apply(&body, &config(), Some("rtk"));
         assert_eq!(applied.body, body);
         assert!(applied.stats.is_none());
         assert_eq!(
             applied.response_header.as_deref(),
-            Some("lite; source=skipped")
+            Some("rtk; source=skipped")
         );
     }
 
@@ -913,14 +1030,7 @@ mod tests {
     fn every_stage_preserves_top_level_key_order() {
         let body = cache_sensitive_body();
         let expect: Vec<String> = TOP_KEYS.iter().map(|s| s.to_string()).collect();
-        for mode in [
-            "lite",
-            "standard",
-            "aggressive",
-            "ultra",
-            "rtk",
-            "lrc",
-        ] {
+        for mode in ["standard", "rtk", "lrc"] {
             let applied = apply(&body, &config(), Some(mode));
             let got = ordered_keys(&applied.body);
             // The top-level envelope must be reproduced verbatim: same keys,
@@ -935,14 +1045,7 @@ mod tests {
     #[test]
     fn every_stage_preserves_message_and_tool_key_order() {
         let body = cache_sensitive_body();
-        for mode in [
-            "lite",
-            "standard",
-            "aggressive",
-            "ultra",
-            "rtk",
-            "lrc",
-        ] {
+        for mode in ["standard", "rtk", "lrc"] {
             let applied = apply(&body, &config(), Some(mode));
             // message object key order (system message is never rewritten)
             let sys_orig = ordered_keys(&body["messages"][0]);
@@ -1029,7 +1132,7 @@ mod tests {
         // over a multi-mode, multi-message body with tool results (the shape
         // where ~80% of real requests trigger tool-compression).
         let body = cache_sensitive_body();
-        for mode in ["lite", "standard", "aggressive", "ultra", "rtk", "lrc"] {
+        for mode in ["standard", "rtk", "lrc"] {
             let before = estimate_body_tokens(&body);
             let applied = apply(&body, &config(), Some(mode));
             let after = estimate_body_tokens(&applied.body);
