@@ -67,7 +67,7 @@ impl AttemptBudget {
 
 /// Supported strategy ids (for /v1 + validation). `failover` is an accepted
 /// alias of `priority`; see [`STRATEGY_ALIASES`] for the TS-parity names.
-pub const STRATEGIES: [&str; 12] = [
+pub const STRATEGIES: [&str; 13] = [
     "priority",
     "round-robin",
     "fill-first",
@@ -80,6 +80,7 @@ pub const STRATEGIES: [&str; 12] = [
     "lkgp",
     "auto",
     "smart",
+    "decision",
 ];
 
 /// Accepted alias -> canonical strategy. The TS gateway names
@@ -207,6 +208,11 @@ pub struct Candidate {
     /// `fallbackOnlyOnQuotaExhaustion` (steps.ts@v3.8.55): a protected target
     /// that is only tried once an earlier candidate ran out of quota.
     pub quota_only: bool,
+    /// Why the `decision` strategy ranked this candidate where it did
+    /// (`decision:code+tools+free`), stamped during ordering and copied into
+    /// the request log/history `selection_reason`. `None` for every other
+    /// strategy and for fail-open decision ordering with no request features.
+    pub decision_reason: Option<String>,
 }
 
 /// Shared round-robin cursor across combos.
@@ -331,6 +337,388 @@ pub fn provider_cost_for_test(provider: &str) -> u64 {
     provider_cost(provider)
 }
 
+// ---------------------------------------------------------------------------
+// Decision router (`decision` strategy)
+// ---------------------------------------------------------------------------
+
+/// Content signals extracted from one request, used only by the opt-in
+/// `decision` combo strategy.
+///
+/// Deliberate divergence from the TS gateway: TS `decisionStrategy` /
+/// `comboModelDecider` spends an extra model call on every routed request to
+/// pick the target. This fork's operator runs mostly free models and is
+/// cost-sensitive, so an extra call would spend the very quota the router is
+/// meant to save (and add its latency to every request). The decision here
+/// is deterministic local scoring over these signals and the candidate
+/// capabilities the gateway already knows — no model call, no new latency
+/// class, and the same request always orders the same way. See
+/// catchup/TS-PARITY.md row 2.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestFeatures {
+    pub has_tools: bool,
+    pub needs_vision: bool,
+    pub needs_pdf: bool,
+    pub code: bool,
+    pub reasoning: bool,
+    /// A substantial share of the sampled text is in a non-Latin script.
+    /// Recorded for the decision reason only: there is no per-model language
+    /// capability data to score against, so it never moves the order
+    /// (fail-open rather than a guessed family preference).
+    pub non_latin_script: bool,
+    pub prompt_tokens: i64,
+    pub output_tokens: i64,
+}
+
+impl RequestFeatures {
+    /// Is there anything to decide *on*? With no signal the strategy fails
+    /// open to `smart` ordering instead of inventing a preference.
+    pub fn has_signal(&self) -> bool {
+        self.has_tools
+            || self.needs_vision
+            || self.needs_pdf
+            || self.code
+            || self.reasoning
+            || self.non_latin_script
+            || self.prompt_tokens >= LONG_CONTEXT_TOKENS
+    }
+}
+
+/// Prompt size at which context headroom starts earning score.
+pub const LONG_CONTEXT_TOKENS: i64 = 16_000;
+
+/// Extract [`RequestFeatures`] from a request body (OpenAI / Claude /
+/// Responses shapes). Bounded walk: at most ~20k JSON nodes and a 64 KiB
+/// text sample, so a huge history cannot make routing itself expensive.
+/// Anything unrecognised simply yields no signal (fail-open).
+pub fn request_features(
+    body: &serde_json::Value,
+    reasoning_effort: Option<&str>,
+    fit: Option<RequestFit>,
+) -> RequestFeatures {
+    use serde_json::Value;
+    let mut features = RequestFeatures {
+        prompt_tokens: fit.map(|f| f.prompt_tokens).unwrap_or(0),
+        output_tokens: fit.map(|f| f.output_tokens).unwrap_or(0),
+        ..Default::default()
+    };
+    if reasoning_effort.is_some_and(|e| !e.trim().is_empty() && e != "none") {
+        features.reasoning = true;
+    }
+    if body
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(|e| !e.is_empty() && e != "none")
+        || body
+            .pointer("/reasoning/effort")
+            .and_then(Value::as_str)
+            .is_some_and(|e| !e.is_empty() && e != "none")
+        || body
+            .pointer("/thinking/type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t == "enabled" || t == "adaptive")
+        || body
+            .get("reasoning_budget")
+            .and_then(Value::as_i64)
+            .is_some_and(|b| b > 0)
+    {
+        features.reasoning = true;
+    }
+    if body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|t| !t.is_empty())
+        || body.get("tool_choice").is_some_and(|t| !t.is_null())
+    {
+        features.has_tools = true;
+    }
+
+    let mut sample = String::new();
+    let mut stack: Vec<(&Value, Option<&str>)> = vec![(body, None)];
+    let mut nodes = 0usize;
+    while let Some((value, key)) = stack.pop() {
+        nodes += 1;
+        if nodes > 20_000 {
+            break;
+        }
+        match value {
+            Value::Object(map) => {
+                if map.contains_key("tool_calls") || map.contains_key("function_call") {
+                    features.has_tools = true;
+                }
+                if matches!(
+                    map.get("role").and_then(Value::as_str),
+                    Some("tool" | "function")
+                ) {
+                    features.has_tools = true;
+                }
+                match map.get("type").and_then(Value::as_str) {
+                    Some("image_url" | "image" | "input_image") => features.needs_vision = true,
+                    Some("file" | "input_file" | "document") => features.needs_pdf = true,
+                    Some("tool_use" | "tool_result" | "function_call" | "function_call_output") => {
+                        features.has_tools = true
+                    }
+                    _ => {}
+                }
+                for (k, v) in map {
+                    stack.push((v, Some(k.as_str())));
+                }
+            }
+            Value::Array(values) => {
+                for v in values {
+                    stack.push((v, key));
+                }
+            }
+            Value::String(text) => match key {
+                Some("content" | "text" | "input" | "instructions" | "system") => {
+                    if sample.len() < 65_536 {
+                        sample.push_str(&text[..text.len().min(65_536 - sample.len())]);
+                        sample.push('\n');
+                    }
+                }
+                Some("name") => {
+                    // Agentic coding tools are the strongest code signal an
+                    // agent client sends, often with no code in the text yet.
+                    let name = text.to_ascii_lowercase();
+                    if [
+                        "bash", "shell", "terminal", "exec", "edit", "write", "patch", "apply",
+                        "read_file", "grep", "glob",
+                    ]
+                    .iter()
+                    .any(|marker| name.contains(marker))
+                    {
+                        features.code = true;
+                        features.has_tools = true;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    if !features.code && !sample.is_empty() {
+        let lower = sample.to_ascii_lowercase();
+        let markers = [
+            "fn ", "def ", "class ", "import ", "#include", "function ", "const ", "let ",
+            "public static", "=>", "();", "</", "select ", "git ", "cargo ", "npm ",
+            "traceback", "stack trace", "compile",
+        ];
+        let hits = markers.iter().filter(|m| lower.contains(**m)).count();
+        features.code = lower.contains("```") || hits >= 2;
+    }
+    let (mut alpha, mut non_latin) = (0usize, 0usize);
+    for ch in sample.chars() {
+        if ch.is_alphabetic() {
+            alpha += 1;
+            if ch > '\u{24f}' {
+                non_latin += 1;
+            }
+        }
+    }
+    features.non_latin_script = alpha >= 20 && non_latin * 5 > alpha;
+    features
+}
+
+/// The candidate-side inputs to decision scoring, separated from
+/// [`Candidate`] so scoring is a pure function that unit tests can drive
+/// without an `AppState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecisionProfile {
+    pub context_window: i64,
+    pub max_output_tokens: i64,
+    pub supports_vision: bool,
+    pub supports_pdf: bool,
+    pub supports_reasoning: bool,
+    pub free: bool,
+    pub provider_cost: u64,
+    pub load: i64,
+    pub coding_name: bool,
+    pub small_tier: bool,
+}
+
+/// One candidate's decision verdict. `eligible == false` means a hard
+/// requirement (vision/PDF modality, context window) is unmet: such
+/// candidates sort behind every eligible one but are never dropped, so an
+/// all-ineligible chain still dispatches in score order and the upstream /
+/// the caller's modality check reports the honest error (fail-open).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionVerdict {
+    pub eligible: bool,
+    pub score: i64,
+    pub reasons: Vec<&'static str>,
+}
+
+/// Model-id tokens that mark a coding-tuned model. There is no coding
+/// capability field in the catalog, so the id is the only signal; it is a
+/// soft score input, never a filter.
+pub fn coding_model_name(model: &str) -> bool {
+    model
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| {
+            matches!(
+                token,
+                "code" | "coder" | "coding" | "codex" | "codestral" | "devstral" | "starcoder"
+            ) || token.starts_with("coder")
+        })
+}
+
+/// Model-id tokens that mark a small/fast tier, penalised only when the
+/// request asks for code, tools, or reasoning.
+pub fn small_tier_model_name(model: &str) -> bool {
+    model
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| matches!(token, "mini" | "nano" | "lite" | "small" | "tiny"))
+}
+
+/// Score one candidate for one request. Pure and deterministic.
+///
+/// Weights (cost-sensitive, mostly-free operation): free +50 dominates any
+/// single capability match, so a paid model only leads when it is eligible
+/// and the free ones are not (vision/context), or when several matches stack
+/// (coding + reasoning + tools). Hard requirements gate eligibility, never
+/// existence. Load reuses the existing candidate-ordering health input
+/// (in-flight count, as `smart`/`least-used` use); per-account quota
+/// headroom stays with account selection (`admit_account`), which already
+/// scores it after this ordering.
+pub fn decision_score(features: &RequestFeatures, profile: &DecisionProfile) -> DecisionVerdict {
+    let mut eligible = true;
+    let mut score: i64 = 0;
+    let mut reasons: Vec<&'static str> = Vec::new();
+
+    if features.needs_vision {
+        if profile.supports_vision {
+            score += 20;
+            reasons.push("vision");
+        } else {
+            eligible = false;
+            reasons.push("no-vision");
+        }
+    }
+    if features.needs_pdf {
+        if profile.supports_pdf {
+            score += 20;
+            reasons.push("pdf");
+        } else {
+            eligible = false;
+            reasons.push("no-pdf");
+        }
+    }
+    let required = candidate_required_context_tokens(
+        features.prompt_tokens,
+        features.output_tokens,
+        profile.max_output_tokens,
+    );
+    if features.prompt_tokens > 0 && profile.context_window > 0 {
+        if profile.context_window < required {
+            eligible = false;
+            reasons.push("context-too-small");
+        } else if features.prompt_tokens >= LONG_CONTEXT_TOKENS {
+            // Headroom, not just fit: a window the request nearly fills is
+            // one long reply away from failing mid-conversation.
+            score += if profile.context_window >= required.saturating_mul(4) {
+                15
+            } else if profile.context_window >= required.saturating_mul(2) {
+                10
+            } else {
+                5
+            };
+            reasons.push("long-context");
+        }
+    }
+    // Unknown window (<= 0) is missing data, not a small window: fail open.
+
+    if profile.free {
+        score += 50;
+        reasons.push("free");
+    } else {
+        score -= 10 * profile.provider_cost as i64;
+    }
+    if features.code {
+        if profile.coding_name {
+            score += 35;
+            reasons.push("code");
+        }
+        if profile.supports_reasoning {
+            score += 10;
+        }
+    }
+    if features.has_tools {
+        // No supports-tools capability exists in the catalog; reasoning
+        // support and a roomy window are the available proxies for reliable
+        // tool calling. Soft score only, never a filter.
+        let mut tools_score = 0;
+        if profile.supports_reasoning {
+            tools_score += 10;
+        }
+        if profile.context_window >= 128_000 {
+            tools_score += 5;
+        }
+        if tools_score > 0 {
+            score += tools_score;
+            reasons.push("tools");
+        }
+    }
+    if features.reasoning {
+        if profile.supports_reasoning {
+            score += 35;
+            reasons.push("reasoning");
+        } else {
+            score -= 20;
+        }
+    }
+    if (features.code || features.has_tools || features.reasoning) && profile.small_tier {
+        score -= 15;
+    }
+    score -= profile.load.clamp(0, 6) * 5;
+    if reasons.is_empty() {
+        reasons.push("fallback");
+    }
+    DecisionVerdict {
+        eligible,
+        score,
+        reasons,
+    }
+}
+
+fn decision_profile(state: &AppState, candidate: &Candidate) -> DecisionProfile {
+    // capabilities_for_model includes discovery metadata and operator
+    // capability overrides, so a corrected window/modality changes the
+    // decision exactly as it changes every other ordering.
+    let caps = state.capabilities_for_model(&candidate.provider, &candidate.model);
+    DecisionProfile {
+        context_window: caps.context_window,
+        max_output_tokens: caps.max_output_tokens,
+        supports_vision: caps.supports_vision,
+        supports_pdf: caps.supports_pdf,
+        supports_reasoning: caps.supports_reasoning,
+        free: is_free_model(&candidate.provider, &candidate.model),
+        provider_cost: provider_cost(&candidate.provider),
+        load: state.circuits.inflight(&candidate.provider),
+        coding_name: coding_model_name(&candidate.model),
+        small_tier: small_tier_model_name(&candidate.model),
+    }
+}
+
+/// Does any defined combo use `decision`? Lets the request path skip feature
+/// extraction entirely when the strategy is not in use anywhere (the
+/// default), so non-decision traffic pays nothing for this feature.
+pub fn any_decision_combo(state: &AppState) -> bool {
+    state
+        .combos
+        .list()
+        .iter()
+        .filter(|c| c.enabled)
+        .any(|c| c.strategy.as_deref().is_some_and(|s| normalize_strategy(s) == "decision"))
+        || state
+            .config
+            .combos
+            .iter()
+            .any(|c| c.strategy.as_deref().is_some_and(|s| normalize_strategy(s) == "decision"))
+}
+
+
 /// One step of a combo after expansion: a leaf target, one `auto/*`
 /// candidate, or a whole nested combo whose own strategy has already ordered
 /// its members. The enclosing strategy orders these blocks and never splits
@@ -391,7 +779,12 @@ fn group_cost(group: &StepGroup) -> u64 {
 /// into `priority` for any combo that merely *contains* an `auto/best-free`
 /// step — which is exactly what made `coding-free` always start at candidate
 /// #1.
-fn order_groups(state: &AppState, strategy: &str, mut groups: Vec<StepGroup>) -> Vec<StepGroup> {
+fn order_groups_with_features(
+    state: &AppState,
+    strategy: &str,
+    mut groups: Vec<StepGroup>,
+    features: Option<&RequestFeatures>,
+) -> Vec<StepGroup> {
     if groups.len() <= 1 {
         return groups;
     }
@@ -501,7 +894,39 @@ fn order_groups(state: &AppState, strategy: &str, mut groups: Vec<StepGroup>) ->
                 )
             });
         }
-        "smart" => {
+        "decision" if features.is_some_and(|f| f.has_signal()) => {
+            // Deterministic content-aware scoring (see RequestFeatures):
+            // eligible candidates first, then score, declared order as the
+            // stable tiebreak. A nested block is judged by its best member
+            // and never split. Each candidate is stamped with its own
+            // reason for the request log/history.
+            let features = features.expect("checked by the match guard");
+            let mut scored: Vec<(bool, i64, StepGroup)> = sub
+                .into_iter()
+                .map(|mut group| {
+                    let mut best: Option<(bool, i64)> = None;
+                    for candidate in &mut group.candidates {
+                        let verdict =
+                            decision_score(features, &decision_profile(state, candidate));
+                        candidate.decision_reason =
+                            Some(format!("decision:{}", verdict.reasons.join("+")));
+                        let key = (verdict.eligible, verdict.score);
+                        if best.is_none_or(|b| key > b) {
+                            best = Some(key);
+                        }
+                    }
+                    let (eligible, score) = best.unwrap_or((true, 0));
+                    (eligible, score, group)
+                })
+                .collect();
+            // Stable sort: equal verdicts keep declared (priority) order.
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+            sub = scored.into_iter().map(|(_, _, group)| group).collect();
+        }
+        // `decision` with no request features (dashboard preview, stored
+        // config read) or no signal fails open to the `smart` ordering
+        // below: it must never block or invent a preference.
+        "smart" | "decision" => {
             // Candidate-level half of smart selection: prefer idle, cheap,
             // recently-successful providers. Account-level cache affinity /
             // quota headroom scoring happens in admit_account.
@@ -526,6 +951,17 @@ fn order_groups(state: &AppState, strategy: &str, mut groups: Vec<StepGroup>) ->
 
 /// Order candidates according to the strategy.
 pub fn order_candidates(state: &AppState, strategy: &str, cands: Vec<Candidate>) -> Vec<Candidate> {
+    order_candidates_with_features(state, strategy, cands, None)
+}
+
+/// [`order_candidates`] with the request's content signals, for the
+/// `decision` strategy. Other strategies ignore `features`.
+pub fn order_candidates_with_features(
+    state: &AppState,
+    strategy: &str,
+    cands: Vec<Candidate>,
+    features: Option<&RequestFeatures>,
+) -> Vec<Candidate> {
     let groups = cands
         .into_iter()
         .map(|c| StepGroup {
@@ -534,7 +970,7 @@ pub fn order_candidates(state: &AppState, strategy: &str, cands: Vec<Candidate>)
             candidates: vec![c],
         })
         .collect();
-    order_groups(state, strategy, groups)
+    order_groups_with_features(state, strategy, groups, features)
         .into_iter()
         .flat_map(|group| group.candidates)
         .collect()
@@ -563,6 +999,7 @@ fn candidates_for_combo(
     model_str: &str,
     parsed: &crate::model::ParsedModel,
     fit: Option<RequestFit>,
+    features: Option<&RequestFeatures>,
 ) -> Option<Vec<Candidate>> {
     let requested_name = model_str.strip_prefix("combo/").unwrap_or(model_str);
     let parsed_name = crate::model::parse_model(model_str).model;
@@ -641,6 +1078,7 @@ fn candidates_for_combo(
         &mut chain,
         combo_name,
         fit,
+        features,
     );
     // Hidden models are excluded from combo dispatch as well as catalog
     // discovery. Otherwise a failed visible target can fall through to a
@@ -650,7 +1088,8 @@ fn candidates_for_combo(
     if groups.is_empty() {
         return None;
     }
-    let mut cands: Vec<Candidate> = order_groups(state, strategy.unwrap_or("priority"), groups)
+    let mut cands: Vec<Candidate> =
+        order_groups_with_features(state, strategy.unwrap_or("priority"), groups, features)
         .into_iter()
         .flat_map(|group| group.candidates)
         .collect();
@@ -740,6 +1179,7 @@ fn expand_groups(
     chain: &mut Vec<String>,
     combo_name: &str,
     fit: Option<RequestFit>,
+    features: Option<&RequestFeatures>,
 ) -> Vec<StepGroup> {
     let mut out: Vec<StepGroup> = Vec::new();
     let now = crate::router::schedule::now_unix();
@@ -819,14 +1259,16 @@ fn expand_groups(
                     chain,
                     combo_name,
                     fit,
+                    features,
                 );
                 chain.pop();
                 // The nested combo's own strategy orders its members first;
                 // the resulting block is then one step of this combo.
-                let ordered = order_groups(
+                let ordered = order_groups_with_features(
                     state,
                     nested.strategy.as_deref().unwrap_or("priority"),
                     visible_groups(state, inner),
+                    features,
                 );
                 let mut candidates: Vec<Candidate> =
                     ordered.into_iter().flat_map(|group| group.candidates).collect();
@@ -868,6 +1310,7 @@ fn expand_groups(
                 label: meta.and_then(|t| t.label.clone()),
                 hidden: meta.is_some_and(|t| t.hidden),
                 quota_only: meta.is_some_and(|t| t.fallback_only_on_quota_exhaustion),
+                decision_reason: None,
             }],
         });
     }
@@ -1009,6 +1452,7 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
                 label: None,
                 hidden: false,
                 quota_only: false,
+                decision_reason: None,
             });
         }
         out
@@ -1111,6 +1555,7 @@ pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
                 label: None,
                 hidden: false,
                 quota_only: false,
+                decision_reason: None,
             });
             if candidates.len() >= AUTO_FREE_MAX_CANDIDATES {
                 return candidates;
@@ -1150,6 +1595,17 @@ pub fn resolve_candidates_with(
     state: &AppState,
     model_str: &str,
     fit: Option<RequestFit>,
+) -> Vec<Candidate> {
+    resolve_candidates_with_features(state, model_str, fit, None)
+}
+
+/// [`resolve_candidates_with`] with the request's content signals, threaded
+/// to any `decision` combo (including a nested one) in the chain.
+pub fn resolve_candidates_with_features(
+    state: &AppState,
+    model_str: &str,
+    fit: Option<RequestFit>,
+    features: Option<&RequestFeatures>,
 ) -> Vec<Candidate> {
     let parsed = parse_with_registry(state, model_str);
 
@@ -1214,7 +1670,7 @@ pub fn resolve_candidates_with(
     if !named.is_empty() {
         for (name, strategy, providers, models, targets) in &named {
             if let Some(cands) = candidates_for_combo(
-                state, name, *strategy, *providers, *models, targets, model_str, &parsed, fit,
+                state, name, *strategy, *providers, *models, targets, model_str, &parsed, fit, features,
             ) {
                 return cands;
             }
@@ -1231,7 +1687,7 @@ pub fn resolve_candidates_with(
     }
     for (name, strategy, providers, models, targets) in rest {
         if let Some(cands) = candidates_for_combo(
-            state, name, strategy, providers, models, targets, model_str, &parsed, fit,
+            state, name, strategy, providers, models, targets, model_str, &parsed, fit, features,
         ) {
             return cands;
         }
@@ -1251,6 +1707,7 @@ pub fn resolve_candidates_with(
             label: None,
             hidden: false,
             quota_only: false,
+            decision_reason: None,
         });
         // fallback chain: other keyed providers with the same wire format
         //
@@ -1284,6 +1741,7 @@ pub fn resolve_candidates_with(
                     label: None,
                     hidden: false,
                     quota_only: false,
+                    decision_reason: None,
                 });
             }
         }
@@ -1307,6 +1765,7 @@ pub fn resolve_candidates_with(
                 label: None,
                 hidden: false,
                 quota_only: false,
+                decision_reason: None,
             });
         }
     }
@@ -1328,6 +1787,7 @@ mod load_order_tests {
             label: None,
             hidden: false,
             quota_only: false,
+            decision_reason: None,
         }
     }
 
@@ -1509,6 +1969,324 @@ mod tests {
         assert_eq!(normalize_strategy("bogus"), "priority");
     }
 
+    fn decision_profile_for_test() -> DecisionProfile {
+        DecisionProfile {
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_vision: false,
+            supports_pdf: false,
+            supports_reasoning: false,
+            free: false,
+            provider_cost: 1,
+            load: 0,
+            coding_name: false,
+            small_tier: false,
+        }
+    }
+
+    #[test]
+    fn decision_is_canonical_and_fusion_stays_rejected() {
+        assert_eq!(try_normalize_strategy("decision"), Some("decision"));
+        assert_eq!(try_normalize_strategy(" Decision "), Some("decision"));
+        assert!(is_known_strategy("decision"));
+        // The fan-out strategies remain unknown on write: accepting them
+        // would silently approximate a multi-call dispatch.
+        assert_eq!(try_normalize_strategy("fusion"), None);
+        assert_eq!(try_normalize_strategy("pipeline"), None);
+    }
+
+    #[test]
+    fn decision_score_prefers_coding_models_for_code() {
+        let features = RequestFeatures {
+            code: true,
+            ..Default::default()
+        };
+        let generic = decision_score(&features, &decision_profile_for_test());
+        let coding = decision_score(
+            &features,
+            &DecisionProfile {
+                coding_name: true,
+                supports_reasoning: true,
+                ..decision_profile_for_test()
+            },
+        );
+        assert!(coding.score > generic.score, "{coding:?} vs {generic:?}");
+        assert!(coding.reasons.contains(&"code"));
+        assert!(coding_model_name("qwen3-coder-480b"));
+        assert!(coding_model_name("gpt-5-codex"));
+        assert!(!coding_model_name("gpt-4o"));
+        assert!(!coding_model_name("decoder-llm"));
+    }
+
+    #[test]
+    fn decision_score_vision_and_context_are_hard_filters_not_drops() {
+        let vision = RequestFeatures {
+            needs_vision: true,
+            ..Default::default()
+        };
+        // Even a free model cannot serve an image it cannot see.
+        let free_blind = decision_score(
+            &vision,
+            &DecisionProfile {
+                free: true,
+                ..decision_profile_for_test()
+            },
+        );
+        let paid_sighted = decision_score(
+            &vision,
+            &DecisionProfile {
+                supports_vision: true,
+                provider_cost: 2,
+                ..decision_profile_for_test()
+            },
+        );
+        assert!(!free_blind.eligible);
+        assert!(paid_sighted.eligible);
+        assert!(paid_sighted.reasons.contains(&"vision"));
+
+        let long = RequestFeatures {
+            prompt_tokens: 200_000,
+            output_tokens: 4_096,
+            ..Default::default()
+        };
+        let small_window = decision_score(&long, &decision_profile_for_test());
+        let roomy = decision_score(
+            &long,
+            &DecisionProfile {
+                context_window: 1_000_000,
+                ..decision_profile_for_test()
+            },
+        );
+        assert!(!small_window.eligible);
+        assert!(small_window.reasons.contains(&"context-too-small"));
+        assert!(roomy.eligible && roomy.reasons.contains(&"long-context"));
+        // An unknown window is missing data, never a filter.
+        let unknown = decision_score(
+            &long,
+            &DecisionProfile {
+                context_window: 0,
+                ..decision_profile_for_test()
+            },
+        );
+        assert!(unknown.eligible);
+    }
+
+    #[test]
+    fn decision_score_tools_reasoning_and_free_preference() {
+        let tools = RequestFeatures {
+            has_tools: true,
+            ..Default::default()
+        };
+        let capable = decision_score(
+            &tools,
+            &DecisionProfile {
+                supports_reasoning: true,
+                ..decision_profile_for_test()
+            },
+        );
+        let small = decision_score(
+            &tools,
+            &DecisionProfile {
+                context_window: 32_000,
+                small_tier: true,
+                ..decision_profile_for_test()
+            },
+        );
+        assert!(capable.score > small.score, "{capable:?} vs {small:?}");
+        assert!(capable.reasons.contains(&"tools"));
+
+        let reasoning = RequestFeatures {
+            reasoning: true,
+            ..Default::default()
+        };
+        let thinker = decision_score(
+            &reasoning,
+            &DecisionProfile {
+                supports_reasoning: true,
+                ..decision_profile_for_test()
+            },
+        );
+        let plain = decision_score(&reasoning, &decision_profile_for_test());
+        assert!(thinker.score > plain.score);
+        assert!(thinker.reasons.contains(&"reasoning"));
+
+        // Cost-sensitive default: with equal capability the free model wins
+        // by a wide margin, and load still pushes away from a busy lane.
+        let free = decision_score(
+            &tools,
+            &DecisionProfile {
+                free: true,
+                supports_reasoning: true,
+                ..decision_profile_for_test()
+            },
+        );
+        assert!(free.score > capable.score + 30, "{free:?} vs {capable:?}");
+        assert!(free.reasons.contains(&"free"));
+        let busy_free = decision_score(
+            &tools,
+            &DecisionProfile {
+                free: true,
+                supports_reasoning: true,
+                load: 6,
+                ..decision_profile_for_test()
+            },
+        );
+        assert!(busy_free.score < free.score);
+    }
+
+    #[test]
+    fn decision_ordering_stamps_reasons_and_keeps_ineligible_as_fallback() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let cand = |provider: &str, model: &str| Candidate {
+            provider: provider.into(),
+            model: model.into(),
+            combo: None,
+            position: 0,
+            weight: 1.0,
+            order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
+            decision_reason: None,
+        };
+        let features = RequestFeatures {
+            needs_vision: true,
+            ..Default::default()
+        };
+        let ordered = order_candidates_with_features(
+            &state,
+            "decision",
+            vec![
+                cand("deepseek", "deepseek-chat"),
+                cand("openai", "gpt-4o"),
+            ],
+            Some(&features),
+        );
+        assert_eq!(ordered.len(), 2, "ineligible candidates are kept, not dropped");
+        assert_eq!(ordered[0].model, "gpt-4o");
+        assert!(
+            ordered[0]
+                .decision_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("decision:") && r.contains("vision")),
+            "{:?}",
+            ordered[0].decision_reason
+        );
+        assert!(
+            ordered[1]
+                .decision_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no-vision")),
+            "{:?}",
+            ordered[1].decision_reason
+        );
+    }
+
+    #[test]
+    fn decision_fails_open_to_smart_without_signal() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let cand = |provider: &str| Candidate {
+            provider: provider.into(),
+            model: "m".into(),
+            combo: None,
+            position: 0,
+            weight: 1.0,
+            order_locked: false,
+            label: None,
+            hidden: false,
+            quota_only: false,
+            decision_reason: None,
+        };
+        let _busy: Vec<_> = (0..3)
+            .map(|_| state.circuits.begin_request_guard("busy"))
+            .collect();
+        let smart = order_candidates(&state, "smart", vec![cand("busy"), cand("idle")]);
+        // No features at all (dashboard preview) and features with no signal
+        // both reproduce the smart order and stamp no decision reason.
+        for features in [None, Some(RequestFeatures::default())] {
+            let ordered = order_candidates_with_features(
+                &state,
+                "decision",
+                vec![cand("busy"), cand("idle")],
+                features.as_ref(),
+            );
+            assert_eq!(
+                ordered.iter().map(|c| &c.provider).collect::<Vec<_>>(),
+                smart.iter().map(|c| &c.provider).collect::<Vec<_>>(),
+                "features {features:?}"
+            );
+            assert!(ordered.iter().all(|c| c.decision_reason.is_none()));
+        }
+    }
+
+    #[test]
+    fn request_features_extracts_signals_and_ignores_plain_chat() {
+        let body = serde_json::json!({
+            "model": "x",
+            "reasoning_effort": "high",
+            "tools": [{"type": "function", "function": {"name": "bash"}}],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "fix this:\n```rust\nfn main() {}\n```"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ]}]
+        });
+        let features = request_features(&body, None, None);
+        assert!(features.has_tools && features.code && features.needs_vision);
+        assert!(features.reasoning && features.has_signal());
+
+        let plain = serde_json::json!({
+            "messages": [{"role": "user", "content": "hello, how are you today?"}]
+        });
+        let features = request_features(&plain, None, None);
+        assert!(!features.has_signal(), "{features:?}");
+
+        let persian = serde_json::json!({
+            "messages": [{"role": "user", "content": "سلام دنیا این یک پیام آزمایشی طولانی است"}]
+        });
+        assert!(request_features(&persian, None, None).non_latin_script);
+    }
+
+    #[test]
+    fn decision_combo_resolves_by_content() {
+        let state = AppState::for_tests(Vec::new(), None);
+        managed_combo_with_strategy(
+            &state,
+            "decide",
+            "decision",
+            vec![
+                "deepseek/deepseek-chat".into(),
+                "openai/gpt-4o".into(),
+                "openrouter/qwen3-coder-free".into(),
+            ],
+        );
+        assert!(any_decision_combo(&state));
+        let vision = RequestFeatures {
+            needs_vision: true,
+            ..Default::default()
+        };
+        let ordered =
+            resolve_candidates_with_features(&state, "decide", None, Some(&vision));
+        assert_eq!(ordered[0].model, "gpt-4o", "{ordered:?}");
+        let code = RequestFeatures {
+            code: true,
+            has_tools: true,
+            ..Default::default()
+        };
+        let ordered = resolve_candidates_with_features(&state, "decide", None, Some(&code));
+        assert_eq!(ordered[0].model, "qwen3-coder-free", "{ordered:?}");
+        assert!(
+            ordered[0]
+                .decision_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("code") && r.contains("free")),
+            "{:?}",
+            ordered[0].decision_reason
+        );
+        // Without features (preview) the declared order stands.
+        let preview = resolve_candidates(&state, "decide");
+        assert_eq!(preview[0].model, "deepseek-chat");
+    }
+
     #[test]
     fn context_optimized_orders_by_largest_context_window() {
         let state = AppState::for_tests(Vec::new(), None);
@@ -1522,6 +2300,7 @@ mod tests {
             label: None,
             hidden: false,
             quota_only: false,
+            decision_reason: None,
         };
         for strategy in ["context-optimized", "context"] {
             let ordered = order_candidates(
@@ -2384,6 +3163,7 @@ mod preview_guard_tests {
             label: None,
             hidden: false,
             quota_only: false,
+            decision_reason: None,
         }
     }
 
@@ -2475,7 +3255,7 @@ mod target_metadata_tests {
             target("beta/m"),
         ];
         let mut chain = vec!["c".to_string()];
-        let out: Vec<Candidate> = expand_groups(&state, &specs, &targets, "m", 0, &mut chain, "c", None)
+        let out: Vec<Candidate> = expand_groups(&state, &specs, &targets, "m", 0, &mut chain, "c", None, None)
             .into_iter()
             .flat_map(|group| group.candidates)
             .collect();
@@ -2529,7 +3309,7 @@ mod target_metadata_tests {
             },
         ];
         let mut chain = vec!["c".to_string()];
-        let out: Vec<Candidate> = expand_groups(&state, &specs, &targets, "m", 0, &mut chain, "c", None)
+        let out: Vec<Candidate> = expand_groups(&state, &specs, &targets, "m", 0, &mut chain, "c", None, None)
             .into_iter()
             .flat_map(|group| group.candidates)
             .collect();
@@ -2543,7 +3323,7 @@ mod target_metadata_tests {
         let state = AppState::for_tests(Vec::new(), None);
         let specs = vec!["alpha/m=3".to_string()];
         let mut chain = vec!["c".to_string()];
-        let out: Vec<Candidate> = expand_groups(&state, &specs, &[], "m", 0, &mut chain, "c", None)
+        let out: Vec<Candidate> = expand_groups(&state, &specs, &[], "m", 0, &mut chain, "c", None, None)
             .into_iter()
             .flat_map(|group| group.candidates)
             .collect();

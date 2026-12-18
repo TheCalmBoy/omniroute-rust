@@ -793,7 +793,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         prompt_tokens: conservative_prompt_tokens(&req.body),
         output_tokens: request_output_tokens(&req.body),
     });
-    let mut candidates = combo::resolve_candidates_with(&state, &req.model_str, request_fit);
+    // Decision-router signals, extracted only when some combo actually uses
+    // the opt-in `decision` strategy; other traffic pays nothing for it.
+    let decision_features = combo::any_decision_combo(&state).then(|| {
+        combo::request_features(&req.body, req.reasoning_effort.as_deref(), request_fit)
+    });
+    let mut candidates = combo::resolve_candidates_with_features(
+        &state,
+        &req.model_str,
+        request_fit,
+        decision_features.as_ref(),
+    );
     let resolved_any = !candidates.is_empty();
     let needs_image = request_contains_type(&req.body, &["image_url", "image", "input_image"]);
     let needs_pdf = request_contains_type(&req.body, &["file", "input_file", "document"]);
@@ -866,7 +876,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         }
         // Oversized requests start at the roomiest candidate, so the attempt
         // most likely to be served is the one made first.
-        if window_pruned > 0 {
+        // A decision combo with at least one candidate that fits has already
+        // weighed cost against headroom; re-sorting by window alone would
+        // undo that and send a fitting free model behind a roomier paid one.
+        let decision_has_fitting = candidates.iter().any(|candidate| {
+            candidate
+                .decision_reason
+                .as_deref()
+                .is_some_and(|reason| !reason.contains("context-too-small"))
+        });
+        if window_pruned > 0 && !decision_has_fitting {
             candidates.sort_by_key(|candidate| {
                 std::cmp::Reverse(state.capabilities_for_model(&candidate.provider, &candidate.model).context_window)
             });
@@ -1182,7 +1201,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     &attempt_budget,
                 )
                 .await;
-                AttemptOutcome::Dispatched(account, result, None)
+                AttemptOutcome::Dispatched(account, result, cand.decision_reason.clone())
             } else {
             let mut accounts_left = state.accounts_for(&cand.provider).len().max(1);
             let mut tried_keys: Vec<String> = Vec::new();
@@ -1249,7 +1268,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             lane_egress: None,
                             quota_permit: Some(permit.clone()),
                             attempt_budget: attempt_budget.clone(),
-                            selection_reason: Some(selection_reason.as_str().to_string()),
+                            selection_reason: Some(combined_selection_reason(
+                                cand.decision_reason.as_deref(),
+                                selection_reason.as_str(),
+                            )),
                         },
                     )
                     .await;
@@ -1293,7 +1315,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         break AttemptOutcome::Dispatched(
                             account,
                             out,
-                            Some(selection_reason.as_str().to_string()),
+                            Some(combined_selection_reason(
+                                cand.decision_reason.as_deref(),
+                                selection_reason.as_str(),
+                            )),
                         );
                     };
                     let subscription = crate::oauth::is_subscription_provider(&cand.provider);
@@ -1306,7 +1331,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         break AttemptOutcome::Dispatched(
                             account,
                             out,
-                            Some(selection_reason.as_str().to_string()),
+                            Some(combined_selection_reason(
+                                cand.decision_reason.as_deref(),
+                                selection_reason.as_str(),
+                            )),
                         );
                     }
                     if quota_retry {
@@ -1333,7 +1361,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         break AttemptOutcome::Dispatched(
                             account,
                             out,
-                            Some(selection_reason.as_str().to_string()),
+                            Some(combined_selection_reason(
+                                cand.decision_reason.as_deref(),
+                                selection_reason.as_str(),
+                            )),
                         );
                     }
                     out
@@ -1341,7 +1372,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 last_try = Some((
                     account,
                     result,
-                    Some(selection_reason.as_str().to_string()),
+                    Some(combined_selection_reason(
+                        cand.decision_reason.as_deref(),
+                        selection_reason.as_str(),
+                    )),
                 ));
             };
             outcome
@@ -2157,6 +2191,16 @@ fn apply_thinking_policy(body: &mut Value, mode: &str, budget: Option<i64>) {
             obj.entry("reasoning_effort")
                 .or_insert_with(|| json!("medium"));
         }
+    }
+}
+
+/// The request log/history `selection_reason`: the decision router's reason
+/// (when the serving candidate came from a `decision` combo) prefixed to the
+/// account-selection reason, e.g. `decision:code+free+affinity-hit`.
+fn combined_selection_reason(decision: Option<&str>, account_reason: &str) -> String {
+    match decision {
+        Some(decision) => format!("{decision}+{account_reason}"),
+        None => account_reason.to_string(),
     }
 }
 

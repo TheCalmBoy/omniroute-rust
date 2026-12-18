@@ -433,11 +433,16 @@ mod validation_tests {
         let err = validate_combo(&bad).expect_err("unknown strategy must be rejected");
         assert!(err.contains("unknown strategy"), "{err}");
         // TS-parity aliases and canonical names pass.
-        for ok in ["cache-optimized", "quota-weighted", "reset-aware", "context-optimized", "smart"] {
+        for ok in ["cache-optimized", "quota-weighted", "reset-aware", "context-optimized", "smart", "decision"] {
             let mut good = combo("coding", vec![step("alpha/m")]);
             good.strategy = Some(ok.into());
             assert!(validate_combo(&good).is_ok(), "{ok}");
         }
+        // Fusion stays rejected: it is a multi-call dispatch, not a name
+        // this gateway can honour by ordering alone.
+        let mut fusion = combo("coding", vec![step("alpha/m")]);
+        fusion.strategy = Some("fusion".into());
+        assert!(validate_combo(&fusion).is_err());
         // No strategy at all still means the priority default.
         let mut none = combo("coding", vec![step("alpha/m")]);
         none.strategy = None;
