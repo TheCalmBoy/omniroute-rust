@@ -2685,6 +2685,65 @@ async fn post_json(url: &str, key: Option<&str>, body: Value) -> reqwest::Respon
     req.send().await.unwrap()
 }
 
+/// Error envelopes follow the inbound API: `/v1/messages` answers in
+/// Anthropic's `{"type":"error","error":{...}}` shape (with Anthropic type
+/// vocabulary), `/v1/chat/completions` in OpenAI's. Same failure, both
+/// funnels — a client SDK for either must be able to parse its own.
+#[tokio::test]
+async fn error_envelope_matches_the_inbound_api() {
+    let (mock_base, _seen) = spawn_mock().await;
+    let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
+    let client = reqwest::Client::new();
+
+    // Unknown model on the Anthropic funnel.
+    let r = client
+        .post(format!("{gw}/v1/messages"))
+        .bearer_auth("test-key")
+        .json(&json!({"model": "no-such-provider/xyz", "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let e = r.json::<Value>().await.unwrap();
+    assert_eq!(e["type"], "error", "{e}");
+    assert_eq!(e["error"]["type"], "not_found_error", "{e}");
+    assert_eq!(e["error"]["code"], "model_not_found", "{e}");
+
+    // Auth failure on the Anthropic funnel, before any handler logic.
+    let r = client
+        .post(format!("{gw}/v1/messages"))
+        .json(&json!({"model": "x", "max_tokens": 8, "messages": []}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    let e = r.json::<Value>().await.unwrap();
+    assert_eq!(e["type"], "error", "{e}");
+    assert_eq!(e["error"]["type"], "authentication_error", "{e}");
+
+    // The same unknown model on the OpenAI funnel keeps the OpenAI shape.
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("test-key")
+        .json(&json!({"model": "no-such-provider/xyz",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let e = r.json::<Value>().await.unwrap();
+    assert!(e.get("type").is_none(), "{e}");
+    assert_eq!(e["error"]["type"], "invalid_request_error", "{e}");
+    assert_eq!(e["error"]["code"], "model_not_found", "{e}");
+
+    // Wrong method on a known route is a JSON 405 in the inbound shape,
+    // not axum's bare empty body.
+    let r = client.get(format!("{gw}/v1/chat/completions")).send().await.unwrap();
+    assert_eq!(r.status(), 405);
+    let e = r.json::<Value>().await.unwrap();
+    assert_eq!(e["error"]["code"], "method_not_allowed", "{e}");
+    let r = client.get(format!("{gw}/v1/messages")).send().await.unwrap();
+    assert_eq!(r.status(), 405);
+    let e = r.json::<Value>().await.unwrap();
+    assert_eq!(e["type"], "error", "{e}");
+    assert_eq!(e["error"]["code"], "method_not_allowed", "{e}");
+}
+
 #[tokio::test]
 async fn health_endpoints_and_404_and_401() {
     let (mock_base, _seen) = spawn_mock().await;

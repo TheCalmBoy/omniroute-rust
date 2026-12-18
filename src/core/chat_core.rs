@@ -719,7 +719,8 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     {
         let (target, is_combo) = scope_target(&state, &req.model_str);
         if !state.api_keys.admits_model(&entry, &target, is_combo) {
-            return crate::errors::ApiError::model_not_allowed(&entry.name, &req.model_str).into();
+            return crate::errors::ApiError::model_not_allowed(&entry.name, &req.model_str)
+                .into_response_for(req.inbound_format);
         }
     }
     // gateway-wide custom system prompt (Endpoints page toggle): injected only
@@ -905,14 +906,8 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         } else {
             "image input"
         };
-        let e = ApiError::new(
-            400,
-            format!(
-                "model '{}' does not accept {modality} (code=unsupported_modality)",
-                req.model_str
-            ),
-        );
-        return e.into();
+        let e = ApiError::unsupported_modality(&req.model_str, modality);
+        return e.into_response_for(req.inbound_format);
     }
     // Window fit is judged per candidate: the prompt must fit, and the output
     // reservation is clamped to that candidate's own ceiling. A client cap
@@ -1005,23 +1000,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 stream: req.stream,
                 selection_reason: None,
             });
-            return e.into();
+            return e.into_response_for(req.inbound_format);
         }
         // A combo whose steps are all outside their active hours is not a
         // missing model: it will serve again later (upstream 503
         // `combo_schedule_inactive`, endpointCapabilities.ts@v3.8.55:231-236).
         if combo::combo_inactive_now(&state, &req.model_str) {
-            let e = ApiError::new(
-                503,
-                format!(
-                    "combo '{}' has no active targets at this time (code=combo_schedule_inactive)",
-                    req.model_str
-                ),
-            );
-            return e.into();
+            let e = ApiError::combo_schedule_inactive(&req.model_str);
+            return e.into_response_for(req.inbound_format);
         }
         let e = ApiError::new(404, format!("model not found: {}", req.model_str));
-        return e.into();
+        return e.into_response_for(req.inbound_format);
     }
 
     let started = Instant::now();
@@ -1093,10 +1082,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 continue;
             }
             let Some(entry) = state.registry.get(&cand.provider) else {
-                last_err = Some(ApiError::new(
-                    500,
-                    format!("unknown provider '{}'", cand.provider),
-                ));
+                last_err = Some(ApiError::unknown_provider(500, &cand.provider));
                 continue;
             };
             if probe {
@@ -1926,13 +1912,21 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         },
         ..ApiError::new(status, "")
     };
+    // Same for the type when the rendered status is the terminal verdict's
+    // own: an upstream `overloaded_error` / `insufficient_quota` type is
+    // what clients branch on, and re-deriving it from the status alone
+    // (`server_error` / `rate_limit_error`) throws that verdict away. A
+    // synthetic status (nothing dispatched) keeps its own honest type.
+    if let Some(t) = terminal.as_ref().filter(|t| t.status == status && !t.etype.is_empty()) {
+        error.etype = t.etype.clone();
+    }
     if quota_gated {
         // Same code upstream's quota classification uses, so clients that
         // already branch on `quota_exhausted` treat this as a wait, not a bug.
         error.code = "quota_exhausted".to_string();
         error.etype = "rate_limit_error".to_string();
     }
-    let mut resp: axum::response::Response = error.into();
+    let mut resp: axum::response::Response = error.into_response_for(req.inbound_format);
     if retry_after_ms > 0 {
         // Seconds-remaining hint so clients wait out a cooldown/open breaker
         // instead of treating the combo failure as permanent.
@@ -4905,7 +4899,7 @@ async fn try_candidate(
     let resp = match dispatched {
         Ok(r) => r,
         Err(e) => {
-            let mut error = ApiError::new(502, format!("network error: {e}"));
+            let mut error = ApiError::network_error(&e);
             if egress_pinned {
                 error.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
             }
@@ -4947,7 +4941,7 @@ async fn try_candidate(
         let text = match resp.error_text().await {
             Ok(text) => text,
             Err(e) => {
-                let mut error = ApiError::new(502, format!("upstream read error: {e}"));
+                let mut error = ApiError::upstream_read_error(&e);
                 if egress_pinned {
                     error.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
                 }
@@ -5211,7 +5205,7 @@ async fn try_candidate(
         let text = match resp.text().await {
             Ok(t) => t,
             Err(e) => {
-                let mut error = ApiError::new(502, format!("upstream read error: {e}"));
+                let mut error = ApiError::upstream_read_error(&e);
                 if egress_pinned {
                     error.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
                 }
@@ -6546,9 +6540,7 @@ async fn accumulate_stream_json(
                 eof_flushed = true;
                 Bytes::from_static(b"\n\n")
             }
-            Ok(Some(Err(e))) => {
-                return Err(ApiError::new(502, format!("stream read error: {e}")))
-            }
+            Ok(Some(Err(e))) => return Err(ApiError::upstream_read_error(&e)),
             Ok(Some(Ok(buf))) => buf,
         };
         got_first = true;

@@ -1658,7 +1658,7 @@ async fn forward_single_provider_owned(
 ) -> axum::response::Response {
     let Some(entry) = state.registry.get(&provider) else {
         ctx.log(&state, Some(&provider), None, 404, Default::default());
-        return ApiError::new(404, format!("unknown provider '{provider}'")).into_response();
+        return ApiError::unknown_provider(404, &provider).into_response();
     };
     // Pair credential, base URL, proxy and quota account on ONE connection.
     // The old path took the key/base from the provider overlay (last
@@ -1890,7 +1890,7 @@ async fn forward_single_provider_owned(
         Err(e) => {
             permit.release(0, 0);
             ctx.log(&state, Some(&provider), account_label, 502, Default::default());
-            ApiError::new(502, format!("network error: {e}")).into_response()
+            ApiError::network_error(&e).into_response()
         }
     }
 }

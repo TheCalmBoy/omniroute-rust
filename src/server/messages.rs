@@ -19,16 +19,22 @@ pub async fn messages(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     bytes: ApiBytes,
 ) -> axum::response::Response {
+    // Every error on this funnel renders in Anthropic's envelope: an
+    // Anthropic SDK client cannot parse the OpenAI shape (see
+    // `ApiError::to_json_for`).
     if let Err(e) = crate::server::auth::require(&state, &headers) {
-        return e.into();
+        return e.into_response_for(Format::Claude);
     }
     let mut body: Value = match serde_json::from_slice(&bytes.0) {
         Ok(b) => b,
-        Err(e) => return ApiError::new(400, format!("invalid JSON body: {e}")).into(),
+        Err(e) => {
+            return ApiError::new(400, format!("invalid JSON body: {e}"))
+                .into_response_for(Format::Claude)
+        }
     };
     let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("").trim().to_string();
     if model.is_empty() {
-        return ApiError::new(400, "missing required field: model").into();
+        return ApiError::new(400, "missing required field: model").into_response_for(Format::Claude);
     }
     let stream = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     // Secret redaction, same funnel rule as the OpenAI-shaped handlers.
@@ -74,17 +80,21 @@ pub async fn count_tokens(
 ) -> axum::response::Response {
     let _ = &state;
     if let Err(e) = crate::server::auth::require(&state, &headers) {
-        return e.into();
+        return e.into_response_for(Format::Claude);
     }
     let body: Value = match serde_json::from_slice(&bytes.0) {
         Ok(b) => b,
-        Err(e) => return ApiError::new(400, format!("invalid JSON body: {e}")).into(),
+        Err(e) => {
+            return ApiError::new(400, format!("invalid JSON body: {e}"))
+                .into_response_for(Format::Claude)
+        }
     };
     if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
         if let Some(model) = body.get("model").and_then(|m| m.as_str()) {
             let (target, is_combo) = crate::core::chat_core::scope_target(&state, model);
             if !state.api_keys.admits_model(&entry, &target, is_combo) {
-                return crate::errors::ApiError::model_not_allowed(&entry.name, model).into();
+                return crate::errors::ApiError::model_not_allowed(&entry.name, model)
+                    .into_response_for(Format::Claude);
             }
         }
     }

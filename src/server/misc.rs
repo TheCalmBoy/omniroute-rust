@@ -13,7 +13,20 @@ use std::sync::Arc;
 /// Catch-all: unknown /v1/* & /api/* → OpenAI-shaped JSON 404
 /// (parity: catch-all `route.ts`, `unknown_route`).
 pub async fn not_found(uri: axum::http::Uri) -> axum::response::Response {
-    ApiError::not_found_unknown_route(uri.path()).into()
+    ApiError::not_found_unknown_route(uri.path())
+        .into_response_for(crate::format::detect_format_from_endpoint(uri.path()))
+}
+
+/// Wrong method on a known route: axum's default is a bare empty 405,
+/// which JSON clients cannot parse and agent harnesses read as a dead
+/// gateway. Render the same error envelope as every other refusal, in the
+/// inbound API's shape.
+pub async fn method_not_allowed(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+) -> axum::response::Response {
+    ApiError::new(405, format!("method {method} is not allowed for {}", uri.path()))
+        .into_response_for(crate::format::detect_format_from_endpoint(uri.path()))
 }
 
 /// `POST /v1/combos/test` — resolve a combo candidate chain. With

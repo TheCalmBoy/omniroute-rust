@@ -34,12 +34,16 @@ where
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<usize>().ok());
         let limit = req.extensions().get::<MaxBodyBytes>().map(|m| m.0);
+        // The rejection renders before any handler runs, so the inbound
+        // shape comes from the path: Anthropic clients get Anthropic's
+        // envelope even for an over-limit body.
+        let format = crate::format::detect_format_from_endpoint(req.uri().path());
         match Bytes::from_request(req, state).await {
             Ok(bytes) => Ok(Self(bytes)),
             Err(rejection) => {
                 if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     let limit = limit.unwrap_or(crate::config::DEFAULT_MAX_BODY_BYTES);
-                    return Err(ApiError::request_too_large(limit, declared).into_response());
+                    return Err(ApiError::request_too_large(limit, declared).into_response_for(format));
                 }
                 Err((rejection.status(), rejection.body_text()).into_response())
             }
