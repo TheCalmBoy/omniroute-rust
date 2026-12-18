@@ -287,6 +287,12 @@ pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
     TokenUsage::default()
 }
 
+/// Capacity of the in-memory audit ring. The durable copy is the daily
+/// JSONL under `<data_dir>/audit/`; the ring is only the recent window the
+/// dashboard reads, so occupancy against this cap says how much of that
+/// window is currently retained in memory — not how much history exists.
+pub const AUDIT_LOG_CAPACITY: usize = 500;
+
 /// One management action, for the audit page.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AuditEntry {
@@ -500,7 +506,7 @@ fn load_audit_log(dir: &std::path::Path) -> std::collections::VecDeque<AuditEntr
             for line in text.lines() {
                 if let Ok(entry) = serde_json::from_str::<AuditEntry>(line) {
                     out.push_back(entry);
-                    while out.len() > 500 {
+                    while out.len() > AUDIT_LOG_CAPACITY {
                         out.pop_front();
                     }
                 }
@@ -1107,7 +1113,7 @@ impl AppState {
         }
         if let Ok(mut q) = self.audit_log.lock() {
             q.push_back(entry);
-            while q.len() > 500 {
+            while q.len() > AUDIT_LOG_CAPACITY {
                 q.pop_front();
             }
         }
@@ -1176,6 +1182,27 @@ impl AppState {
             .lock()
             .map(|q| q.iter().rev().take(limit).cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Entries currently retained in the request-log ring (not the lifetime
+    /// `request_log_total`, which keeps counting after eviction).
+    pub fn request_log_len(&self) -> usize {
+        self.request_log.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    /// Audit-ring occupancy without cloning it: `(entries, oldest_ts_ms,
+    /// newest_ts_ms)`. Timestamps are `None` when the ring is empty.
+    pub fn audit_occupancy(&self) -> (usize, Option<u128>, Option<u128>) {
+        self.audit_log
+            .lock()
+            .map(|q| {
+                (
+                    q.len(),
+                    q.front().map(|e| e.ts_ms),
+                    q.back().map(|e| e.ts_ms),
+                )
+            })
+            .unwrap_or((0, None, None))
     }
 
     /// Live per-provider runtime view (registry × circuit state × key presence),
