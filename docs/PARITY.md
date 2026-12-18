@@ -10,7 +10,7 @@ gateway core**. Item-by-item comparison below; 中文版见 [docs/zh/PARITY.md](
 
 | Endpoint | Original | Rust | Notes |
 |---|---|---|---|
-| `GET/POST /v1/chat/completions` | ✅ | ✅ | JSON + SSE |
+| `POST /v1/chat/completions` | ✅ | ✅ | JSON + SSE |
 | `POST /v1/messages` (+count_tokens) | ✅ | ✅ | claude wire format in/out; count_tokens is a local estimate |
 | `POST /v1/responses` | ✅ | ✅ | openai-responses ⇄ chat translation |
 | `POST /v1/completions` | ✅ | ✅ | legacy prompt shape projected onto chat |
@@ -18,7 +18,9 @@ gateway core**. Item-by-item comparison below; 中文版见 [docs/zh/PARITY.md](
 | `POST /v1/embeddings|rerank|moderations` | ✅ | ✅ | single-provider passthrough via `provider/model` prefix |
 | `POST /v1/images/{generations,edits,upscale}` | ✅ | ✅ | single-provider passthrough (`provider/model` prefix or `x-omniroute-provider` header); no IMAGE_PROVIDERS registry |
 | `POST /v1/audio/{transcriptions,translations,speech}`, `/v1/speech-to-text`, `/v1/text-to-speech` | ✅ | ✅ | **raw passthrough**: client body + content-type forwarded verbatim (multipart supported; provider from the `model` form field or header) |
-| `POST /v1/videos`, `/v1/ocr`, `/v1/files` | ✅ | ✅ | passthrough (ocr/files accept multipart) |
+| `POST /v1/videos`, `/v1/videos/generations`, `/v1/music/generations`, `/v1/ocr`, `/v1/files` | ✅ | ✅ | passthrough (ocr/files accept multipart) |
+| `POST /v1/search` | ✅ | ✅ | normalized search (Tavily/Exa/Brave/Serper, `search/auto` failover); see [search-oauth.md](search-oauth.md) |
+| `POST /mcp`, `omniroute mcp` | ✅ | ✅ | read-only MCP (JSON-RPC over HTTP + stdio, management-gated HTTP); tools list_models/list_combos/usage_summary/health/selection_stats/quota_learned |
 | `POST /v1/batches`, `GET /v1/batches`, `GET /v1/batches/{id}` | ✅ | ✅ | batches have no model field → provider via `x-omniroute-provider` header |
 | `GET /healthz /readyz /livez /api/health(/ping)` | ✅ | ✅ | same shapes (`ok\n` / JSON) |
 | Unknown paths | JSON 404 `unknown_route` | ✅ identical | never HTML |
@@ -89,11 +91,12 @@ and `POST /v1/model-catalog/refresh` (force a refresh now).
 
 - Original `providerRegistry.ts` ≈ 240 providers (OAuth / web-reverse executors:
   antigravity, grok-web, deepseek-web, cursor, bedrock, vertex, ...).
-- The Rust version statically registers **146 providers**: 24 hand-written
-  high-value entries (anthropic, openai, gemini, glm, zai, kimi, deepseek,
-  openrouter, groq, xai, mistral, together, fireworks, perplexity, minimax,
-  siliconflow, dashscope, doubao, ollama, ollama-cloud, lmstudio, opencode,
-  opencode-zen, opencode-go) plus 122 bulk-extracted plain-HTTP API-key entries
+- The Rust version statically registers **151 providers by default**: 25
+  hand-written high-value entries plus 122 bulk-extracted plain-HTTP API-key
+  entries, the `codex`/`antigravity` subscription OAuth executors, and the
+  four search providers (`tavily`/`exa`/`brave`/`serper`). The `ollama` /
+  `lmstudio` local lanes are default-off and register only with
+  `OMNIROUTE_ENABLE_LOCAL_AI=1` (153 total). Bulk-extracted entries use
   (format openai/openai-responses/claude/gemini, default executor, representable
   key header, base URL verbatim from the original — including per-entry aliases,
   claude `anthropic-version` headers and `chatPath` overrides), with URLs / auth
@@ -123,7 +126,7 @@ and `POST /v1/model-catalog/refresh` (force a refresh now).
 
 | Item | Original | Rust |
 |---|---|---|
-| Strategy set | 21 (incl. fusion/pipeline/quota-share/context-relay) | **10 core**: priority, round-robin, fill-first, weighted, random, least-used, p2c, cost-optimized, lkgp, auto; aliases match (`failover`→priority, `usage`→least-used); unknown→priority |
+| Strategy set | 21 (incl. fusion/pipeline/quota-share/context-relay) | **13 canonical**: priority, round-robin, fill-first, weighted, random, least-used, p2c, cost-optimized, context-optimized, lkgp, auto, smart (cache-aware account selection), decision (deterministic scorer, no decider model call, opt-in Artificial Analysis quality term); aliases incl. `failover`→priority, `usage`→least-used, `context`→context-optimized, `cache-optimized`/`quota-weighted`/`reset-aware`/`reset-window`→smart; unknown stored names→priority (new writes are validated) |
 | `MAX_COMBO_DEPTH` | 3 (hard 10) | 3 / hard 10 ✅ |
 | `MAX_GLOBAL_ATTEMPTS` | 30 (hard 200) | 30 / hard 200 ✅ |
 | `MAX_FALLBACK_WAIT_MS` | 5000 | constant retained ✅ |
@@ -135,7 +138,7 @@ and `POST /v1/model-catalog/refresh` (force a refresh now).
 | Broader fallback reason table | the rest of `checkFallbackError` (`RateLimitReason` subclasses, OpenAI-compatible rules, quota counters, per-reason cooldowns) | ❌ not ported; only the terminal-quota code/type slice above is recognized. OpenAI-compatible-rule matching, quota-counter and cooldown behavior remain unported |
 | 400 handling | param-validation 400 = user-fixable: return immediately, no provider penalty | ✅ same semantics |
 | Rate-limit queue | requests queue and wait up to `maxWaitMs` before the dispatch fails | ✅ same semantics (`RATE_LIMIT_MAX_WAIT_MS`) |
-| Quota preflight | per-provider quota fetchers | ❌ approximated with in-memory counters (`/v1/quotas`) |
+| Quota preflight | per-provider quota fetchers | ⚠️ in-memory counters + learned limits + shared quota pools/units (`/v1/quota/*`), balance/window usage probes (`/v1/account-quotas`), and upstream quota fetching for metered providers (Cloudflare neurons anchor+delta, `/v1/quota/upstream`; see [upstream-quota.md](upstream-quota.md)) |
 | Credential-scoped usage probes | `open-sse/services/usage/*`: OpenCode windows, OpenRouter credits, DeepSeek / Moonshot / SiliconFlow balances | ✅ `UsageProbe` trait (`usage_probe.rs`) — one probe per family, readings grouped per credential fingerprint; balance payloads that yield no number surface as "not fetched", never `0` |
 | StepFun account balance | `open-sse/services/usage/stepfun.ts`: `GET {base}/v1/accounts` (Bearer), prepaid/postpaid `balance`; no currency field, so `api.stepfun.ai` → USD else CNY; base accepts `.../v1`, `.../v1/chat/completions`, or a bare host | ✅ `StepFunProbe` (`usage_probe.rs`): same URL resolution, numeric/numeric-string balance parsed from the `object: "account"` envelope, regional currency from the configured connection base URL; a non-account payload (HTML error, schema change, missing/non-numeric balance) is an error, not a zero balance |
 
@@ -173,14 +176,14 @@ full parity with every original engine and plan layer:
 
 | Engine (mode) | Original | Rust |
 |---|---|---|
-| `lite` (RTK minimal tier) | `collapseWhitespace` (3+ newlines → 2, trailing spaces), `dedupSystemPrompt` (200-char key), `compressToolResults` (>2000 chars → word-boundary truncate + `...[truncated]`, lookback 80), `removeRedundantContent` (consecutive same-role identical content), `replaceImageUrls` (non-vision → `[image: format]`) | ✅ all five techniques, same constants |
-| `standard` (Caveman) | 34-rule phrase compression, intensity lite/full/ultra, role contexts (all/user/assistant), `skipRules`, `minMessageLength=50`, `compressRoles=["user"]` default, preserved-block tombstoning (fences/inline code/URLs/paths/errors/stack frames), artifact cleanup, sentence recapitalization, code-dominant skip (≥3 lines, ≥30% code-like) | ⚠️ core rule table and contexts ported; custom preserve patterns, language packs, and original validation/fallback telemetry remain out of scope |
-| `aggressive` | tool-result compressors (fileContent head20+tail5 / grepSearch top30 / shellOutput ANSI-strip+last50+dedupe / json first5+last2 & top-20 keys / errorMessage head10+tail3) → progressive aging → rule summarizer `[COMPRESSED:summary]` → downgrade chain to caveman then lite when savings < 5% | ⚠️ OpenAI tool compressors + extractive summarizer + downgrade chain; progressive aging and Anthropic `tool_result` handling are not ported, and attribution telemetry is simplified |
-| `ultra` | Tier-A heuristic token pruning: scoreToken (force-preserve digits/URLs/paths/errors/fences; stopwords; length/capitalization scores), prune to keepRate 0.5, minScore 0.3; SLM tier optional (falls back to heuristic) | ⚠️ heuristic pruning is available, but the score/polarity/whitespace details differ and the SLM tier is skipped |
+| `lite` (RTK minimal tier) | `collapseWhitespace`, `dedupSystemPrompt`, `compressToolResults`, `removeRedundantContent`, `replaceImageUrls` | ❌ engine removed 2026-12-18 (poor canary fidelity); the name still parses and maps to `rtk` so old configs/headers never error |
+| `standard` (Caveman) | 34-rule phrase compression, lite intensity only (full/ultra removed 2026-12-18; legacy names parse to lite), role contexts (all/user/assistant), `skipRules`, `minMessageLength=50`, `compressRoles=["user"]` default, preserved-block tombstoning (fences/inline code/URLs/paths/errors/stack frames), artifact cleanup, sentence recapitalization, code-dominant skip (≥3 lines, ≥30% code-like) | ⚠️ core rule table and contexts ported; custom preserve patterns, language packs, and original validation/fallback telemetry remain out of scope |
+| `aggressive` | tool-result compressors → progressive aging → rule summarizer → downgrade chain | ❌ engine removed 2026-12-18; the name maps to `lrc:aggressive` |
+| `ultra` | Tier-A heuristic token pruning (keepRate 0.5, minScore 0.3); SLM tier optional | ❌ engine removed 2026-12-18; the name maps to `lrc:extreme`. Caveman `full`/`ultra` intensities were removed too — `standard` keeps the lite intensity only in effect |
 | `rtk` | full filter registry per command type (npm/make/docker/custom filters), raw-output pointers, learn/verify; default `maxLinesPerResult=120` | ⚠️ simplified: ANSI strip, progress-bar line filter, consecutive-duplicate dedupe, head+tail max-lines cap (default 120), document-read guard (#4559 — unknown content without command/error markers keeps its middle); per-command filter registry remains out of scope |
-| `stacked` / `omniglyph` / codex-responses | engine pipelines | ❌ out of scope |
+| `stacked` pipeline | engine pipelines | ✅ preset pipelines (`rtk+lrc:balanced+standard`, max 8 stages) via header / `[compression] pipeline` / `OMNIROUTE_COMPRESSION_PIPELINE` / dashboard, executed in written order with per-stage revert-if-grew + idempotence guard; `omniglyph` / codex-responses remain ❌ |
 
-Selection currently follows: master off → recognized request header
+Surviving modes are `off | standard | rtk | lrc` (profiles conservative/balanced/aggressive/extreme). Selection currently follows: master off → recognized request header
 `x-omniroute-compression` (`off|default|standard|rtk|lrc`; legacy lite/aggressive/ultra map to rtk/lrc:aggressive/lrc:extreme;
 unknown values fall through, never error) → auto-trigger at
 `auto_trigger_tokens` → configured `default_mode`. The original also has
@@ -228,9 +231,10 @@ such as opencode-go select the wire format per known model.
 - `.env` three-layer first-wins loading is the same.
 - CLI: the original ships ~88 subcommands (Electron tray, MCP stdio, dashboard
   management, backup/update, ...); the Rust version implements the core
-  **7**: serve (default)/status/stop/models/providers/combos/doctor, with the
-  global `--output json|table/--api-key/--base-url/--port` flags matching the
-  original. pidfile start/stop logic mirrors the original `processSupervisor`.
+  **9**: serve (default, `--port/--host/--no-open`)/status/stop/models/
+  providers/combos/mcp/doctor/reset-password, with global
+  `--output json|table/--api-key/--base-url` flags (`--port` is
+  per-subcommand, not global). pidfile start/stop logic mirrors the original `processSupervisor`.
 
 ## 9. Web dashboard / PWA / Electron desktop shell
 
@@ -242,7 +246,7 @@ itself** (no Node needed), plus a parity Electron wrapper:
 
 | Surface | Original | Rust |
 |---|---|---|
-| Dashboard UI | Next.js React app (dashboard settings/analytics/logs pages) | ✅ embedded single-page app at `/dashboard` (vanilla JS, no build step): sidebar mirrors `sections.ts` 1:1 (10 sections, 8 groups, 94 items in original order), 76 pages (34 data-backed + 42 honest stubs, see §9), every page full content width; `/` redirects to `/dashboard` |
+| Dashboard UI | Next.js React app (dashboard settings/analytics/logs pages) | ✅ embedded single-page app at `/dashboard` (Preact, no build step): sidebar mirrors `sections.ts` 1:1 (10 sections, 8 groups, 94 items in original order), 76 pages (34 data-backed + 42 honest stubs, see §9), every page full content width; `/` redirects to `/dashboard` |
 | PWA | installable dashboard | ✅ `manifest.webmanifest` (standalone) + service worker (`/dashboard/sw.js`, network-first, never caches `/v1/*` API) |
 | Electron shell | `electron/main.js` + tray + auto-updater + login/remote mode | ✅ `electron/` (spawn gateway → `/healthz` readiness → window; tray open/restart/quit; close-hides-to-tray; crash restart parity with ServerSupervisor; single-instance lock). Divergence: no auto-updater / remote login / credential inspection |
 | Request history | SQLite request-history DB | ✅ in-memory bounded ring buffer (last 500 requests) + `GET /v1/logs` |
@@ -254,7 +258,7 @@ itself** (no Node needed), plus a parity Electron wrapper:
 
 - Web-reverse executors (hundreds of `open-sse/executors/*.ts`: chatgpt-web,
   claude-web, gemini-web, cursor, antigravity, grok-web, kiro, ...)
-- MCP/A2A protocol servers, the WebSocket routing event stream
+- A2A protocol server and the WebSocket routing event stream (a read-only MCP server is implemented: `POST /mcp` + `omniroute mcp` stdio)
 - Semantic/idempotency caches, server-owned tool-loop, streamRecovery,
   throughput watchdog (compression itself is implemented — see §6)
 - SQLite storage + `STORAGE_ENCRYPTION_KEY` encrypted columns (the Rust
@@ -262,9 +266,7 @@ itself** (no Node needed), plus a parity Electron wrapper:
 
 ## Verification
 
-- `cargo test`: 131 unit (parsing/translation/strategies/circuits/rate
-  limiting/SSE parsing) + 21 integration (mock upstream, full chain: non-stream,
-  SSE, claude⇄openai both directions, failover, catalog, auth, 404s).
+- `cargo test`: unit + integration/probe suites (mock upstream, full chain); counts grow with the fork — trust cargo/CI output, not a number pinned here.
 - Binary smoke test: `omniroute serve` then `/healthz`, `/v1/models`, CLI
   status/doctor.
 - Benchmarks vs the original: see [BENCHMARK.md](BENCHMARK.md).
@@ -311,8 +313,7 @@ fallbacks.
 76 pages total (34 data-backed + 42 stubs; full audit: [PAGES.md](PAGES.md)).
 Data-backed: Home (quick start, provider topology, recent requests) ·
 Endpoints · API Manager · Providers · Combos · Combos Studio · Provider Quota ·
-Quota share · Compression (settings + Caveman/RTK/Headroom/Ultra/Aggressive/
-Lite) · Playground · Translator · Batch · Traffic inspector (log row-detail) ·
+Quota share · Compression (settings + Caveman/RTK/LRC; removed lite/aggressive/ultra sidebar entries alias the same page) · Playground · Translator · Batch · Traffic inspector (log row-detail) ·
 Usage · Combo Health · Utilization · Cache Health · Route tracing ·
 Compression analytics · Provider Stats · Free tiers · Activity · Logs · Log
 export · Audit log · Health · Runtime · Resilience · Settings
@@ -335,12 +336,12 @@ wallpaper, collapsible sidebar sections persisted in
 ### Deliberate gaps (no Rust equivalent)
 The dashboard sidebar lists every upstream module (1:1 parity), but the
 following remain **backend** gaps surfaced through honest stub pages:
-OAuth/web-reverse executors (antigravity, grok-web, cursor, ...) · MCP stdio
-engine · A2A · cloud agents/conductor · gamification/tokens/leaderboard ·
-media-provider pipelines · proxy pool/webhooks editor · feature-flag and cache
-admin pages · `costs/*` cost accounting (no pricing table) ·
-`analytics/evals`, `analytics/search` · Electron desktop shell (the Rust build
-ships the PWA only).
+Web-reverse executors (grok-web, cursor, ...) · A2A · cloud
+agents/conductor · gamification/tokens/leaderboard · media-provider
+pipelines · webhooks editor · feature-flag and cache admin pages ·
+`costs/*` cost accounting · `analytics/evals`, `analytics/search`.
+(Read-only MCP, the proxy registry, pricing retention/cost routing, and the
+Electron shell do exist — see §9 and the README.)
 
 ### Providers page parity notes
 The Providers page mirrors the original's structure: first-provider hint,
