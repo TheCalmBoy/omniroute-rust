@@ -1323,10 +1323,8 @@ PAGES.compression = {
       <h2 style="margin:0">${esc(pw('contextSettings', 'Prompt compression'))}</h2>
       <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small cp-intro">Shrink prompts before they reach the provider to cut token usage.
-      Pick a measured preset below — the backend runs <b>one mode</b> per request, so each preset is a
-      single engine with measured reduction, canary fidelity and latency (eris benchmark, synthetic corpus).
-      Stacked execution is not live; extra toggled engines do not run. Savings show up in Usage → Compression &amp; cache.</p>
+    <p class="muted small cp-intro">Shrink prompts before they reach the provider. One engine runs per request;
+      preset numbers are measured (reduction · fidelity · latency).</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1336,11 +1334,8 @@ PAGES.compression = {
     <div id="cp-content" hidden>
     <section class="section-card cp-card" id="cp-pipeline-card" aria-labelledby="cp-pipeline-h">
       <h3 id="cp-pipeline-h">Compression preset</h3>
-      <p class="muted small cp-note"><b>Click a preset to use it, then press Save.</b> The highlighted preset is the one
-        that will run on your requests. “Risk” is how much meaning compression can remove;
-        when in doubt start with Conservative or Balanced.
-        <b>Cache warning:</b> rewriting cached history breaks exact-prefix cache and can cost more than it saves
-        at cache-read prices — prefer compressing fresh tool output before its first cache write.</p>
+      <p class="muted small cp-note"><b>Click a preset, then Save.</b>
+        Cache warning: rewriting cached history can cost more than it saves.</p>
       <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Compression preset"></div>
       <div class="cp-custom-preset">
         <label for="cp-custom-name">Save current settings as a preset</label>
@@ -1352,11 +1347,8 @@ PAGES.compression = {
       <div class="info-strip" id="c-autobudget">—</div>
     </section>
     <section class="section-card cp-card" id="cp-engines-card" aria-labelledby="cp-engines-h">
-      <h3 id="cp-engines-h">Engines in this preset</h3>
-      <p class="muted small cp-note">Toggle engines on or off; activating one drops down its config with
-        good defaults you can change. Only the engines below exist in this gateway — session-dedup, CCR,
-        headroom, LLMLingua and OmniGlyph are not implemented here (flagged for eris).
-        Stacked execution is not live yet: today only the engine marked <b>Runs today</b> runs per request; other toggled-on engines are pending stacking.</p>
+      <h3 id="cp-engines-h">Engine</h3>
+      <p class="muted small cp-note">The engine marked <b>Runs today</b> is the one that runs. Its settings drop down below it.</p>
       <div id="c-engines"></div>
     </section>
     <section class="section-card cp-card" id="cp-preview-card" aria-labelledby="cp-preview-h">
@@ -1366,14 +1358,14 @@ PAGES.compression = {
         The transform runs on the gateway, never approximated in your browser.</p>
       <div class="cp-field"><label for="cp-preview-engine">Engine to try</label>
         <select id="cp-preview-engine">
-          <option value="lite">Lite — whitespace and formatting cleanup</option>
-          <option value="standard">Caveman — strips filler words from prose</option>
-          <option value="rtk">RTK — cuts command and test output to useful lines</option>
-          <option value="aggressive">Aggressive — summarises and ages old turns</option>
-          <option value="ultra">Ultra — drops low-scoring older content</option>
-          <option value="lrc">LRC — shrinks old history and tool results, reversibly</option>
+          <option value="lite">Lite</option>
+          <option value="standard">Caveman</option>
+          <option value="rtk">RTK</option>
+          <option value="aggressive">Aggressive</option>
+          <option value="ultra">Ultra</option>
+          <option value="lrc">History (LRC)</option>
         </select>
-        <span class="muted small">Defaults to the engine marked Runs today. Brief: this only previews; nothing is saved or sent to a provider.</span></div>
+        <span class="muted small">Preview only — nothing is saved or sent.</span></div>
       <div class="cp-field"><label for="cp-preview-text">Sample conversation (edit freely)</label>
         <textarea id="cp-preview-text" rows="12" spellcheck="false"></textarea>
         <span class="muted small">Sections are labelled [system], [user], [assistant reasoning], [tool result] and [assistant] so every engine has something to work on. Your text stays on this gateway.</span></div>
@@ -1422,7 +1414,7 @@ PAGES.compression = {
 
     const summary = () => {
       if (!c) return;
-      $('cp-summary').textContent = `${c.enabled ? cw('enabled', 'enabled') : cw('disabled', 'disabled')} · ${cw('mode', 'mode')} ${c.default_mode || '—'}`;
+      $('cp-summary').textContent = `${c.enabled ? cw('enabled', 'enabled') : cw('disabled', 'disabled')}`;
     };
 
     // Named presets over existing backend fields (review §6). Applying one
@@ -1430,19 +1422,19 @@ PAGES.compression = {
     // Measured single-mode presets (eris benchmark, catchup/COMPRESSION-REVIEW.md):
     // synthetic corpus, chars/4 estimator, canary = exact-substring fidelity.
     const PRESETS = [
-      ['off', 'Off', 'none', 'Compression disabled. Measured 0% smaller · 100% canary fidelity.',
+      ['off', 'Off', 'none', '0% smaller · 100% fidelity',
         'Exact prompts, debugging', 'No savings', { enabled: false, engines: [] }],
-      ['conservative', 'Conservative', 'low', 'LRC conservative only. Measured 12.1% smaller · 97% canary · ~5.5ms. Default-safe.',
+      ['conservative', 'Conservative', 'low', 'History · 12.1% smaller · 97% fidelity · ~5.5ms',
         'Bucket-aware, fail-open gates', 'Modest savings', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
-      ['balanced', 'Balanced', 'low', 'LRC balanced only. Measured 30.1% smaller · 97% canary · ~9ms. Recommended default for agent/tool traffic.',
+      ['balanced', 'Balanced', 'low', 'History · 30.1% smaller · 97% fidelity · ~9ms · recommended',
         'Best general savings/fidelity', 'Does nothing for plain prose', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
-      ['coding', 'Coding', 'low', 'LRC aggressive only. Measured 28.2% smaller · 100% canary · ~9ms. Best fidelity-adjusted; never caveman/ultra/aggressive on code.',
+      ['coding', 'Coding', 'low', 'History · 28.2% smaller · 100% fidelity · ~9ms',
         'Code and identifiers preserved', 'Slightly less reduction than Balanced', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
-      ['chat', 'Chat / prose', 'medium', 'Caveman lite only, opt-in for prose. Measured ~1.6% (user) to 5.4% (full) · 78–100% canary · slow 71–151ms. LRC does nothing for prose.',
+      ['chat', 'Chat / prose', 'medium', 'Caveman · 1.6–5.4% smaller · 78–100% fidelity · 71–151ms',
         'Only engine that touches prose', 'Slow; meaning drift at full intensity', { enabled: true, mode: 'standard', engines: ['standard'], caveman: 'lite' }],
-      ['tool-logs', 'Tool-logs only', 'low', 'RTK capped at 40 lines only. Measured 8.9% smaller · 97% canary · ~2.5ms. Safe cheap tool-output cap.',
+      ['tool-logs', 'Tool-logs only', 'low', 'RTK · 8.9% smaller · 97% fidelity · ~2.5ms',
         'Fast, targeted', 'Only helps tool output', { enabled: true, mode: 'rtk', engines: ['rtk'], rtkLines: 40 }],
-      ['max', 'Max savings', 'high', 'LRC extreme only, explicit opt-in lossy. Measured 29.7% smaller · 92% canary · ~10ms. MCP namespace prune can make tools uncallable.',
+      ['max', 'Max savings', 'high', 'History · 29.7% smaller · 92% fidelity · ~10ms · lossy',
         'Maximum measured LRC reduction', 'Lossy — review outputs, tool risk', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
     ];
     // Preset is chosen by clicking its card — no separate Default mode select. Held in closure state,
@@ -1527,9 +1519,8 @@ PAGES.compression = {
         const custom = id.startsWith('custom:');
         const card = `
         <span class="cp-preset-main">
-          <b>${esc(label)}</b> <span class="tag">${custom ? 'custom · browser-local' : 'risk: ' + esc(risk)}</span>
+          <b>${esc(label)}</b>${custom ? ' <span class="tag">custom</span>' : ''}
           <span class="muted small">${esc(desc)}</span>
-          <span class="muted small">+ ${esc(pro)}<br>− ${esc(con)}</span>
         </span>`;
         return custom
           ? `<div class="cp-preset cp-preset-custom" data-preset-wrap="${esc(id)}">
@@ -1575,26 +1566,26 @@ PAGES.compression = {
       }
       $('c-autobudget').innerHTML = `<b>Very large prompts</b>: ${Number(c.auto_trigger_tokens) > 0 ? `over ${esc(String(c.auto_trigger_tokens))} tokens switch to <code>${esc(c.auto_trigger_mode || '—')}</code> (change under Advanced)` : 'no special handling (set under Advanced)'}`;
       const ENGINES = [
-        ['Lite (deprecated)', 'lite', 'Deprecated as a preset: measured 15.6% smaller but 81% canary — head-truncates tool results over 2000 chars, breaks JSON, loses tail errors.',
+        ['Lite', 'lite', '15.6% smaller · 81% fidelity · deprecated',
           '<span class="muted small">Uses the message-length and system-prompt settings under Advanced below.</span>'],
-        ['Caveman', 'standard', 'Prose only. Measured 1.6% (lite, 100% canary, 71ms) to 5.4% (full, 78% canary, 151ms); hedging/contrast removal can flip meaning at full.',
+        ['Caveman', 'standard', '1.6–5.4% smaller · 78–100% fidelity · 71–151ms',
           `<div class="cp-field"><label for="cp-caveman">Caveman intensity</label>
              <select id="cp-caveman">${[['lite','Lite — light filler removal'],['full','Full — stronger filler removal'],['ultra','Ultra — maximum filler removal']].map(([m,label]) => `<option value="${m}"${m === 'lite' ? ' selected' : ''}>${label}</option>`).join('')}</select>
              <span class="muted small">Higher removes more filler words from prose. Saves more, but wording changes more. Default: lite.</span></div>`],
-        ['RTK', 'rtk', 'Command-output filtering. At 40 lines measured 8.9% smaller · 97% canary · ~2.5ms.',
+        ['RTK', 'rtk', '8.9% smaller · 97% fidelity · ~2.5ms',
           `<div class="cp-field"><label for="cp-rtk-lines">RTK max lines per tool result</label>
              <input type="number" id="cp-rtk-lines" min="1" inputmode="numeric">
              <span class="muted small">Long command output is cut to this many lines. Lower saves more but can hide the line you needed. Default: 120.</span></div>`],
-        ['Aggressive (deprecated)', 'aggressive', 'Deprecated as a preset: measured 34.8% smaller but 62% canary — extractive summariser destroys facts/code, not idempotent.',
+        ['Aggressive', 'aggressive', '34.8% smaller · 62% fidelity · deprecated',
           '<span class="muted small">Its thresholds cannot be edited from the dashboard yet — flagged for eris.</span>'],
-        ['Ultra (deprecated)', 'ultra', 'Deprecated as a preset: measured 13.3% smaller but 68% canary; rate knob inert at defaults, kills fact canaries, breaks embedded JSON.',
+        ['Ultra', 'ultra', '13.3% smaller · 68% fidelity · deprecated',
           `<div class="cp-field"><label for="cp-ultra-rate">Ultra keep-rate (0–1)</label>
              <input type="number" id="cp-ultra-rate" min="0" max="1" step="0.05" inputmode="decimal">
              <span class="muted small">Share of older content Ultra keeps; the rest is dropped. Lower saves more, risks losing context. Default: 0.5.</span></div>
            <div class="cp-field"><label for="cp-ultra-score">Ultra min score (0–1)</label>
              <input type="number" id="cp-ultra-score" min="0" max="1" step="0.05" inputmode="decimal">
              <span class="muted small">Content scoring below this is dropped first. Higher drops more. Default: 0.3.</span></div>`],
-        ['LRC', 'lrc', 'Bucket-aware history/tool compression, fail-open gates. Conservative 12.1%/97%, balanced 30.1%/97%, aggressive 28.2%/100%, extreme 29.7%/92% (measured). Schema prune can make MCP tools uncallable.',
+        ['History (LRC)', 'lrc', '12.1–30.1% smaller · 92–100% fidelity · ~5.5–10ms',
           `<div class="cp-field"><label for="cp-lrc-profile">How hard LRC works</label>
              <select id="cp-lrc-profile" data-lrc="lrc_profile">${['conservative','balanced','aggressive','extreme'].map((x) => `<option value="${x}">${x}</option>`).join('')}</select>
              <span class="muted small">Sets the starting point for every setting below. Balanced suits most people; extreme saves the most but removes the most detail.</span></div>
@@ -1605,14 +1596,15 @@ PAGES.compression = {
         ['cp-caveman','cp-rtk-lines','cp-ultra-rate','cp-ultra-score','cp-lrc-profile'].forEach((id) => {
           const el = $(id); if (el && el.value !== '') keep[id] = el.value;
         });
-        $('c-engines').innerHTML = ENGINES.map(([label, mode, desc, config]) => {
+        const DEPRECATED = new Set(['lite','aggressive','ultra']);
+        const engineRow = ([label, mode, desc, config]) => {
           const on = engineSet.has(mode);
           const primary = on && activeMode === mode;
           const expanded = on && expandedEngines.has(mode);
           return `
           <div class="engine-row" id="cp-engine-${esc(mode)}">
             <div class="engine-main">
-              <h4 class="engine-title">${esc(label)} <span class="muted small">mode: ${esc(mode)}</span>
+              <h4 class="engine-title">${esc(label)}
                 ${primary ? '<span class="tag">Runs today</span>' : on ? '<span class="tag">on · pending stacking</span>' : ''}</h4>
               <div class="muted small">${esc(desc)}</div>
               ${expanded ? `<div class="cp-engine-config">${config}</div>` : ''}
@@ -1624,7 +1616,12 @@ PAGES.compression = {
                 aria-label="Make ${esc(label)} the engine that runs today">Run this one today</button>` : ''}
             </div>
           </div>`;
-        }).join('');
+        };
+        const live = ENGINES.filter((e) => !DEPRECATED.has(e[1]) || engineSet.has(e[1]));
+        const dep = ENGINES.filter((e) => DEPRECATED.has(e[1]) && !engineSet.has(e[1]));
+        $('c-engines').innerHTML = live.map(engineRow).join('')
+          + (dep.length ? `<details class="cp-deprecated"><summary class="muted small">Deprecated engines (${dep.length}) — measured fidelity too low for presets</summary>`
+            + dep.map(engineRow).join('') + '</details>' : '');
         // restore config values after re-render
         const vals = { 'cp-caveman': validCaveman(c.caveman_intensity), 'cp-rtk-lines': c.rtk_max_lines ?? 120,
           'cp-ultra-rate': c.ultra_compression_rate ?? 0.5, 'cp-ultra-score': c.ultra_min_score ?? 0.3,
