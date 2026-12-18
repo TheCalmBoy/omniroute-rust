@@ -153,9 +153,17 @@ pub(crate) async fn dispatch(
     timeout_ms: u64,
     network_error: &str,
 ) -> Result<UpstreamResponse, ApiError> {
-    // Per-connection extras timeout wins over the caller's global ceiling,
-    // but an explicit smaller cap (discovery's 30s) stays a cap.
-    let timeout_ms = timeout_ms.min(state.request_timeout_for(connection_id));
+    // A caller passing the global ceiling (or the per-connection value
+    // itself) gets the per-connection extras timeout, which may exceed
+    // the global; an explicit smaller cap (discovery's 30s, probe
+    // budgets) stays a cap.
+    let global_ms = state.effective_timeouts().request_ms;
+    let per_connection_ms = state.request_timeout_for(connection_id);
+    let timeout_ms = if timeout_ms >= global_ms {
+        per_connection_ms
+    } else {
+        timeout_ms.min(per_connection_ms)
+    };
     let (exit, headers) =
         state.exit_for_egress(provider, connection_id, pinned_proxy, url, None, headers)?;
     if let Some(key) = exit.throttle_key().map(str::to_string) {

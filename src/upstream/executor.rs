@@ -1339,7 +1339,7 @@ mod egress_dispatch_tests {
         // the (unreachable here) worker host is the expected failure, and it
         // names the worker host.
         let err = client
-            .send(client.http.clone(), &url, Method::POST, headers, None, 500)
+            .send(client.http(), &url, Method::POST, headers, None, 500)
             .await
             .unwrap_err();
         let rendered = err.to_string();
@@ -1421,7 +1421,7 @@ mod egress_dispatch_tests {
         let err = client
             .execute_via(
                 Exit::Pinned {
-                    client: client.http.clone(),
+                    client: client.http(),
                     url_override: None,
                     egress_key: "https://127.0.0.1".into(),
                     tunnel_url: Some(format!("https://user:pw@127.0.0.1:{port}")),
@@ -2053,7 +2053,7 @@ mod tests {
         let client = UpstreamClient::new(&cfg());
         // The reply is irrelevant; only the request head matters. An Err here
         // is expected: the peer reads the head and drops the socket.
-        let _ = client.http.get(format!("http://{addr}/")).send().await;
+        let _ = client.http().get(format!("http://{addr}/")).send().await;
         let head = seen.await.unwrap();
         let ua = head
             .lines()
