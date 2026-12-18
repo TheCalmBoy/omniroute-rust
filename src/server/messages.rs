@@ -22,7 +22,7 @@ pub async fn messages(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
-    let body: Value = match serde_json::from_slice(&bytes.0) {
+    let mut body: Value = match serde_json::from_slice(&bytes.0) {
         Ok(b) => b,
         Err(e) => return ApiError::new(400, format!("invalid JSON body: {e}")).into(),
     };
@@ -31,6 +31,12 @@ pub async fn messages(
         return ApiError::new(400, "missing required field: model").into();
     }
     let stream = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    // Secret redaction, same funnel rule as the OpenAI-shaped handlers.
+    let redaction = match crate::server::secret_redaction::mask_request(&state, &headers, &mut body, true)
+    {
+        Ok(outcome) => outcome,
+        Err(e) => return e.into(),
+    };
     let compression_header = headers
         .get("x-omniroute-compression")
         .and_then(|v| v.to_str().ok())
@@ -51,7 +57,11 @@ pub async fn messages(
         session_id: crate::core::chat_core::session_id_from_headers(&headers),
         body_tokens: 0,
     };
-    handle_chat(state, req).await
+    let response = handle_chat(state, req).await;
+    match redaction {
+        Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
+        None => response,
+    }
 }
 
 /// `POST /v1/messages/count_tokens` — local estimation

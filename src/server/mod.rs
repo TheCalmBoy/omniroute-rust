@@ -17,6 +17,7 @@ pub mod free_catalog_admin;
 pub mod free_catalog_onboarding;
 pub mod quota_admin;
 pub mod resilience_admin;
+pub mod secret_redaction;
 pub mod security;
 pub mod chat;
 pub mod dashboard;
@@ -30,7 +31,7 @@ pub mod settings_store;
 
 use crate::state::AppState;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
@@ -101,6 +102,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/auth/logout", post(admin::logout))
         .route("/v1/auth/change-password", post(admin::change_password))
         .route("/v1/auth/me", get(admin::me))
+        // secret redaction backend (Eli's security panel, PRs #93/#94):
+        // management-gated inside the handlers
+        .route(
+            "/v1/security/secret-redaction",
+            get(secret_redaction::get_config).put(secret_redaction::put_config),
+        )
         .route("/v1/api-keys", get(admin::api_keys_list))
         .route("/v1/api-keys", post(admin::api_keys_create))
         .route("/v1/api-keys/{id}", axum::routing::patch(admin::api_keys_update))

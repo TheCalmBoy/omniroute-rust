@@ -129,6 +129,13 @@ const TRACKED: &[TrackedFile] = &[
         text: false,
     },
     TrackedFile {
+        name: "secret-redaction.json",
+        // Config + counters + per-key overrides only; the vault itself is
+        // per-request RAM and is never persisted, so nothing secret here.
+        secret: false,
+        text: false,
+    },
+    TrackedFile {
         name: "custom-system-prompt.txt",
         secret: false,
         text: true,
@@ -824,6 +831,11 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
             serde_json::from_str::<crate::router::quota::QuotaLimits>(text)
                 .map(|_| ())
                 .map_err(|e| format!("invalid quota limits document: {e}"))
+        }
+        "secret-redaction.json" => {
+            serde_json::from_str::<crate::server::secret_redaction::SecretRedactionConfig>(text)
+                .map(|_| ())
+                .map_err(|e| format!("invalid secret-redaction document: {e}"))
         }
         "custom-system-prompt.txt" => Ok(()),
         "model-capability-overrides.json" => {

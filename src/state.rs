@@ -339,6 +339,8 @@ pub struct AppState {
     pub history: crate::history::HistoryWriter,
     /// dashboard-issued API keys
     pub api_keys: crate::server::security::ApiKeyStore,
+    /// secret-redaction config + counters (`$DATA_DIR/secret-redaction.json`)
+    pub secret_redaction: crate::server::secret_redaction::SecretRedactionStore,
     /// managed provider connections (dashboard CRUD, persisted)
     pub provider_connections: crate::server::providers_admin::ProviderConnectionStore,
     /// proxy registry (`$DATA_DIR/proxies.json`): stored exits, the
@@ -666,6 +668,9 @@ impl AppState {
             auth: auth_store,
             history,
             api_keys: api_key_store,
+            secret_redaction: crate::server::secret_redaction::SecretRedactionStore::new(
+                &data_dir_for_stores,
+            ),
             provider_connections: connection_store,
             proxies: crate::server::proxies_admin::ProxyStore::new(&data_dir_for_stores),
             combos: crate::server::combos_admin::ComboStore::new(&data_dir_for_stores),

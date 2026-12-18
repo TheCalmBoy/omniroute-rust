@@ -274,7 +274,7 @@ async fn run(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
-    let body = match parse_body(&bytes) {
+    let mut body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(e) => return e.into(),
     };
@@ -282,6 +282,13 @@ async fn run(
         Ok(m) => m,
         Err(e) => return e.into(),
     };
+    // Secret redaction: mask before compression/translation/dispatch so
+    // only labels ever reach the provider, logs or cache-affinity hashing.
+    let redaction =
+        match crate::server::secret_redaction::mask_request(&state, &headers, &mut body, true) {
+            Ok(outcome) => outcome,
+            Err(e) => return e.into(),
+        };
     let stream = stream_flag(&body);
     let compression_header = headers
         .get("x-omniroute-compression")
@@ -303,7 +310,11 @@ async fn run(
         body_tokens: 0,
         session_id: crate::core::chat_core::session_id_from_headers(&headers),
     };
-    handle_chat(state, req).await
+    let response = handle_chat(state, req).await;
+    match redaction {
+        Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
+        None => response,
+    }
 }
 
 /// Resolve the provider for passthrough endpoints, from (in priority order):
@@ -480,6 +491,32 @@ async fn passthrough(
                 return crate::errors::ApiError::model_not_allowed(&entry.name, &provider).into();
             }
         }
+        // Mask JSON content on this branch too; a non-JSON (multipart)
+        // body is forwarded untouched — redaction is a JSON-content
+        // feature and rewriting multipart framing would corrupt uploads.
+        // Verbatim unless masking actually changed the body:
+        // reserializing collapses duplicate keys and loses >2^53
+        // integer precision on a feature that is off by default.
+        let mut redaction = None;
+        let bytes = match parse_body(&bytes) {
+            Ok(mut body) => {
+                match crate::server::secret_redaction::mask_request(
+                    &state, &headers, &mut body, false,
+                ) {
+                    Ok(outcome) => {
+                        let forwarded = if outcome.is_some() {
+                            Bytes::from(body.to_string())
+                        } else {
+                            bytes.clone()
+                        };
+                        redaction = outcome;
+                        forwarded
+                    }
+                    Err(e) => return e.into(),
+                }
+            }
+            Err(_) => bytes,
+        };
         // JSON bodies still carry the routing id in `model`; the upstream
         // only knows the native id (chat rewrites it the same way).
         let (bytes, model_label, routed) = match rewrite_json_model(&state, &bytes, &provider) {
@@ -490,7 +527,7 @@ async fn passthrough(
         };
         let est = est_json_tokens(&bytes);
         let ctx = PassthroughCtx::new(&state, &headers, model_label, routed, sub, est);
-        return forward_single_provider(
+        let response = forward_single_provider(
             state,
             provider,
             sub,
@@ -500,8 +537,12 @@ async fn passthrough(
             ctx,
         )
         .await;
+        return match redaction {
+            Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
+            None => response,
+        };
     }
-    let body = match parse_body(&bytes) {
+    let mut body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(e) => return e.into(),
     };
@@ -523,9 +564,15 @@ async fn passthrough(
             return crate::errors::ApiError::model_not_allowed(&entry.name, &model).into();
         }
     }
+    let redaction =
+        match crate::server::secret_redaction::mask_request(&state, &headers, &mut body, false) {
+            Ok(outcome) => outcome,
+            Err(e) => return e.into(),
+        };
     // Forward the provider-native model id, not the `provider/model`
-    // routing id the client addressed us with.
-    let mut body = body;
+    // routing id the client addressed us with. (This rewrite reserializes
+    // regardless of redaction; the header branch above stays verbatim
+    // when neither masking nor the rewrite changes the body.)
     body["model"] = Value::String(parsed.model.clone());
     let bytes = Bytes::from(body.to_string());
     let est = est_json_tokens(&bytes);
@@ -537,7 +584,13 @@ async fn passthrough(
         sub,
         est,
     );
-    forward_single_provider(state, provider, sub, bytes, None, reqwest::Method::POST, ctx).await
+    let response =
+        forward_single_provider(state, provider, sub, bytes, None, reqwest::Method::POST, ctx)
+            .await;
+    match redaction {
+        Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
+        None => response,
+    }
 }
 
 // thin wrappers: JSON passthrough surfaces
@@ -996,6 +1049,41 @@ pub async fn passthrough_search(
     if let Some(e) = crate::server::auth::spend_limit_error(&state, &headers) {
         return e.into();
     }
+    // Secret redaction over the JSON body (the query is request content
+    // sent onward to a search provider). The inner handler's passthrough
+    // fallback masks again, which is a no-op over labels.
+    let mut redaction = None;
+    let bytes = match parse_body(&bytes.0) {
+        Ok(mut body) => {
+            match crate::server::secret_redaction::mask_request(
+                &state, &headers, &mut body, false,
+            ) {
+                Ok(outcome) => {
+                    let forwarded = if outcome.is_some() {
+                        Bytes::from(body.to_string())
+                    } else {
+                        bytes.0.clone()
+                    };
+                    redaction = outcome;
+                    forwarded
+                }
+                Err(e) => return e.into(),
+            }
+        }
+        Err(_) => bytes.0,
+    };
+    let response = passthrough_search_inner(state, headers, bytes).await;
+    match redaction {
+        Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
+        None => response,
+    }
+}
+
+async fn passthrough_search_inner(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> axum::response::Response {
     // Header routing first, mirroring the passthrough priority.
     if let Some(p) = headers
         .get("x-omniroute-provider")
@@ -1004,7 +1092,7 @@ pub async fn passthrough_search(
         .filter(|p| !p.is_empty())
     {
         if p == "search" || p == "search/auto" {
-            let body = match parse_body(&bytes.0) {
+            let body = match parse_body(&bytes) {
                 Ok(b) => b,
                 Err(e) => return e.into(),
             };
@@ -1033,7 +1121,7 @@ pub async fn passthrough_search(
         let parsed = state.parse_model(p);
         let provider = parsed.provider.unwrap_or_else(|| state.resolve_provider_token(p));
         if provider_is_search_capable(&state, &provider) {
-            if let Ok(body) = parse_body(&bytes.0) {
+            if let Ok(body) = parse_body(&bytes) {
                 if let Some(req) = crate::search::SearchRequest::parse(&body) {
                     if let Some(entry) =
                         crate::server::auth::model_access_entry(&state, &headers)
@@ -1054,10 +1142,10 @@ pub async fn passthrough_search(
                 }
             }
         }
-        return passthrough(state, headers, bytes.0, "search").await;
+        return passthrough(state, headers, bytes, "search").await;
     }
 
-    let body = match parse_body(&bytes.0) {
+    let body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(e) => return e.into(),
     };
@@ -1069,11 +1157,11 @@ pub async fn passthrough_search(
         .to_string();
     if model.is_empty() {
         // Legacy verdict: passthrough endpoints require a model.
-        return passthrough(state, headers, bytes.0, "search").await;
+        return passthrough(state, headers, bytes, "search").await;
     }
     let Some(req) = crate::search::SearchRequest::parse(&body) else {
         // No query: a provider-native body keeps the old passthrough.
-        return passthrough(state, headers, bytes.0, "search").await;
+        return passthrough(state, headers, bytes, "search").await;
     };
 
     if model == "search" || model == "search/auto" {
@@ -1175,10 +1263,10 @@ pub async fn passthrough_search(
 
     let parsed = parse_model_with_registry(&state, &model);
     let Some(provider) = parsed.provider.clone() else {
-        return passthrough(state, headers, bytes.0, "search").await;
+        return passthrough(state, headers, bytes, "search").await;
     };
     if !provider_is_search_capable(&state, &provider) {
-        return passthrough(state, headers, bytes.0, "search").await;
+        return passthrough(state, headers, bytes, "search").await;
     }
     // Same allow-list verdict as the chat funnel / old passthrough.
     if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
@@ -1249,6 +1337,33 @@ async fn passthrough_raw(
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    // JSON-bodied raw routes (speech text input, OCR) get the same
+    // redaction as every other content surface; multipart/binary bodies
+    // are forwarded untouched.
+    let mut redaction = None;
+    let bytes = if ct.as_deref().is_some_and(|c| c.contains("json")) {
+        match parse_body(&bytes) {
+            Ok(mut body) => {
+                match crate::server::secret_redaction::mask_request(
+                    &state, &headers, &mut body, false,
+                ) {
+                    Ok(outcome) => {
+                        let forwarded = if outcome.is_some() {
+                            Bytes::from(body.to_string())
+                        } else {
+                            bytes.clone()
+                        };
+                        redaction = outcome;
+                        forwarded
+                    }
+                    Err(e) => return e.into(),
+                }
+            }
+            Err(_) => bytes,
+        }
+    } else {
+        bytes
+    };
     // `/audio/translations` is the one raw route that cannot relay the body
     // verbatim: the client sends a routing id (`openai/whisper-1`) but Whisper
     // only accepts the native name (`whisper-1`). Parity with
@@ -1292,7 +1407,11 @@ async fn passthrough_raw(
         None => (format!("{provider}/{sub}"), None),
     };
     let ctx = PassthroughCtx::new(&state, &headers, label, routed, sub, est);
-    forward_single_provider(state, provider, sub, bytes, ct, method, ctx).await
+    let response = forward_single_provider(state, provider, sub, bytes, ct, method, ctx).await;
+    match redaction {
+        Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
+        None => response,
+    }
 }
 
 macro_rules! raw_passthrough_handler {
@@ -1393,8 +1512,15 @@ pub async fn passthrough_batches_get(
     // forwarded as the id it denotes, and reject one that still contains a
     // slash after decoding — that would address another resource.
     let decoded = percent_decode(&batch_id);
-    if decoded.contains('/') {
-        return ApiError::new(400, "batch id must not contain a path separator").into_response();
+    if decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains('?')
+        || decoded.contains('#')
+        || decoded == "."
+        || decoded == ".."
+        || decoded.chars().any(|c| c.is_control())
+    {
+        return ApiError::new(400, "batch id must be a single path segment").into_response();
     }
     let sub = format!("batches/{decoded}");
     let ctx = PassthroughCtx::new(
