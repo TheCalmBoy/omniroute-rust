@@ -81,7 +81,6 @@
 //!   queue (`open-sse/services/combo/quotaShareInflight.ts:233@v3.8.55`).
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -438,12 +437,29 @@ impl QuotaLimits {
         data_dir.join(FILE_NAME)
     }
 
-    /// Load the document; a missing or unreadable file means "no limits".
+    /// Load the document; a missing file means "no limits". A corrupt
+    /// file also fails open to no limits, but is quarantined first —
+    /// silently treating it as empty would let the next save overwrite
+    /// the operator's limits document with no trace of what was lost.
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read_to_string(Self::path_in(data_dir))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        let path = Self::path_in(data_dir);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        match serde_json::from_str(&text) {
+            Ok(limits) => limits,
+            Err(error) => {
+                let quarantine =
+                    path.with_extension(format!("json.corrupt-{}", now_ms()));
+                let _ = std::fs::rename(&path, &quarantine);
+                tracing::warn!(
+                    %error,
+                    quarantined = %quarantine.display(),
+                    "quota limits corrupt; quarantined, starting with no limits"
+                );
+                Self::default()
+            }
+        }
     }
 
     /// Persist atomically: write a sibling temp file, then rename over the
@@ -451,15 +467,11 @@ impl QuotaLimits {
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
         let path = Self::path_in(data_dir);
         std::fs::create_dir_all(data_dir)?;
-        let payload = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let tmp = path.with_file_name(format!("{FILE_NAME}.tmp"));
-        {
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(payload.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&tmp, &path)
+        let mut payload = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        payload.push('\n');
+        // Unique tmp name: concurrent admin saves sharing one fixed
+        // `*.tmp` could rename each other's half-written payload.
+        crate::write_secret_file(&path, &payload)
     }
 
     /// Resolve the budget for a request.
@@ -724,6 +736,12 @@ struct TrackerInner {
     limits: RwLock<QuotaLimits>,
     state: Mutex<HashMap<String, AccountState>>,
     persist: Mutex<PersistState>,
+    /// Serializes whole saves (snapshot + write). Without it a forced
+    /// flush/reset save could run beside an in-flight throttled save:
+    /// both wrote the same fixed `*.tmp`, so one could rename the
+    /// other's half-written bytes, and the older snapshot could land
+    /// last and silently roll counters back.
+    save_lock: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -748,6 +766,7 @@ impl QuotaTracker {
                 limits: RwLock::new(limits),
                 state: Mutex::new(HashMap::new()),
                 persist: Mutex::new(PersistState::default()),
+                save_lock: Mutex::new(()),
             }),
         }
     }
@@ -825,7 +844,20 @@ impl QuotaTracker {
 
     /// Persist counters if dirty and the throttle elapsed. Called after
     /// mutations with no state lock held; write is atomic tmp+rename.
+    /// Saves are serialized on `save_lock`: a forced save waits for an
+    /// in-flight one and then snapshots fresh state, while a throttled
+    /// (hot-path) save that finds one in flight just leaves `dirty` set
+    /// for the next call instead of queueing behind disk IO.
     fn maybe_save_usage(&self, now: u64, force: bool) {
+        let _save_guard = if force {
+            self.inner.save_lock.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match self.inner.save_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            }
+        };
         let path = {
             let mut persist = self.inner.persist.lock().unwrap_or_else(|e| e.into_inner());
             if !persist.dirty || persist.path.is_none() {
@@ -880,13 +912,13 @@ impl QuotaTracker {
                     .collect(),
             }
         };
-        let Ok(text) = serde_json::to_string(&persisted) else { return };
-        let tmp = path.with_extension("json.tmp");
-        let written = std::fs::File::create(&tmp).and_then(|mut f| {
-            f.write_all(text.as_bytes())?;
-            f.sync_all()
-        });
-        if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+        let Ok(text) = serde_json::to_string(&persisted) else {
+            // `dirty` was cleared above; a failed save must not lose the
+            // only record that counters still need persisting.
+            self.mark_dirty();
+            return;
+        };
+        if crate::write_secret_file(&path, &text).is_err() {
             self.mark_dirty();
         }
     }
@@ -2544,6 +2576,13 @@ mod tests {
         assert!(QuotaLimits::load(corrupt.path())
             .provider_defaults
             .is_empty());
+        // …but the corrupt document is quarantined, not left in place
+        // for the next save to silently overwrite.
+        assert!(!QuotaLimits::path_in(corrupt.path()).exists());
+        assert!(std::fs::read_dir(corrupt.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt")));
     }
 
     #[test]
@@ -2913,6 +2952,43 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
         assert!(quarantined);
+    }
+
+    /// A forced flush racing in-flight throttled saves must neither
+    /// tear the usage file nor roll counters back: saves serialize,
+    /// and the final flush snapshots every settled charge.
+    #[test]
+    fn concurrent_flush_and_settlement_never_tear_usage_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut set = LimitSet::default();
+        set.tpm = Some(10_000_000);
+        let mut limits = QuotaLimits::default();
+        limits.provider_defaults.insert(P.to_string(), set);
+        limits.save(dir.path()).unwrap();
+        let tracker = QuotaTracker::load(dir.path());
+        let now = now_ms();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let tracker = tracker.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        let permit = tracker.acquire(P, "acct", now);
+                        permit.release_at(now, 10, 0);
+                        tracker.flush_usage();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        tracker.flush_usage();
+        // File parses (not torn) and a restart sees every charge:
+        // 8 threads x 50 releases x 10 tokens.
+        let text = std::fs::read_to_string(dir.path().join(USAGE_FILE_NAME)).unwrap();
+        let _: PersistedUsage = serde_json::from_str(&text).unwrap();
+        let restarted = QuotaTracker::load(dir.path());
+        assert_eq!(restarted.used(P, "acct", "tpm", now), Some(4_000));
     }
 
     /// The running total must always equal a brute-force ring sum, across

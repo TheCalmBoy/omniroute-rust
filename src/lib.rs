@@ -130,7 +130,21 @@ pub fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Res
     // pre-existing `tmp` from an earlier run is tightened as well.
     let _ = set_file_mode_600(&tmp);
     match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Fsync the directory too: syncing the file makes its bytes
+            // durable, but the rename itself is a directory entry, and a
+            // power loss can roll it back to the previous version (or to
+            // no file at all on first write) if the directory is not
+            // synced. Best-effort: the rename already happened, so a
+            // failure here must not report the write as failed.
+            #[cfg(unix)]
+            {
+                if let Ok(dir_file) = std::fs::File::open(dir) {
+                    let _ = dir_file.sync_all();
+                }
+            }
+            Ok(())
+        }
         Err(error) => {
             let _ = std::fs::remove_file(&tmp);
             Err(error)
@@ -157,4 +171,50 @@ pub fn stdin_is_tty() -> bool {
 extern "C" {
     #[link_name = "isatty"]
     fn libc_isatty(fd: i32) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_secret_file;
+
+    /// Concurrent writers to one path must never interleave payloads:
+    /// each write lands whole (unique tmp + rename), so the surviving
+    /// file is always exactly one writer's complete document. A shared
+    /// fixed `*.tmp` name would let writers truncate and rename each
+    /// other's bytes into a corrupt mix.
+    #[test]
+    fn concurrent_writers_never_tear_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        let payloads: Vec<String> = (0..8)
+            .map(|i| format!("{{\"writer\":{i},\"pad\":\"{}\"}}", "x".repeat(4096 * (i + 1))))
+            .collect();
+        let threads: Vec<_> = payloads
+            .iter()
+            .map(|payload| {
+                let path = path.clone();
+                let payload = payload.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        write_secret_file(&path, &payload).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            payloads.contains(&final_text),
+            "final document is a torn mix of writers"
+        );
+        // No temp files leak.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
+    }
 }

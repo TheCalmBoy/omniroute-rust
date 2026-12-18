@@ -323,6 +323,10 @@ pub struct AppState {
     /// Snapshot file + debounce state for `model_aggregates`.
     aggregates_file: std::path::PathBuf,
     aggregates_save: std::sync::Mutex<(bool, u64)>,
+    /// Serializes whole aggregate saves (snapshot + write) so a forced
+    /// shutdown flush cannot run beside an in-flight throttled save and
+    /// tear/roll back the snapshot file. See quota's `save_lock`.
+    aggregates_save_lock: std::sync::Mutex<()>,
     /// Append-only daily audit JSONL directory (`<data_dir>/audit/`).
     audit_dir: std::path::PathBuf,
     pub request_log_total: std::sync::atomic::AtomicU64,
@@ -603,6 +607,7 @@ impl AppState {
             model_aggregates: std::sync::Mutex::new(model_aggregates),
             aggregates_file,
             aggregates_save: std::sync::Mutex::new((false, 0)),
+            aggregates_save_lock: std::sync::Mutex::new(()),
             audit_dir,
             request_log_total: std::sync::atomic::AtomicU64::new(0),
             request_log_failures: std::sync::atomic::AtomicU64::new(0),
@@ -1003,13 +1008,22 @@ impl AppState {
             let file = self
                 .audit_dir
                 .join(format!("{}.jsonl", crate::history::day_key(entry.ts_ms)));
-            if let Ok(line) = serde_json::to_string(&entry) {
+            if let Ok(mut line) = serde_json::to_string(&entry) {
+                line.push('\n');
                 if let Ok(mut f) = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(&file)
                 {
-                    let _ = writeln!(f, "{line}");
+                    // One write_all of the whole line: `writeln!` issues
+                    // separate writes for the payload and the newline,
+                    // so concurrent audit calls could interleave into
+                    // unparsable lines. sync_all makes the record
+                    // survive an OS crash, not just a process crash —
+                    // management actions are rare enough to afford it.
+                    if f.write_all(line.as_bytes()).is_ok() {
+                        let _ = f.sync_all();
+                    }
                 }
             }
         }
@@ -1021,8 +1035,28 @@ impl AppState {
         }
     }
 
-    /// Debounced atomic snapshot of cumulative aggregates.
+    /// Debounced atomic snapshot of cumulative aggregates. Saves are
+    /// serialized on `aggregates_save_lock` (forced flush waits and
+    /// snapshots fresh; a throttled save finding one in flight leaves
+    /// the dirty flag for the next request instead of queueing).
     fn maybe_save_aggregates(&self, force: bool) {
+        let _save_guard = if force {
+            self.aggregates_save_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        } else {
+            match self.aggregates_save_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    self.aggregates_save
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0 = true;
+                    return;
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            }
+        };
         let now = crate::router::quota::now_ms();
         {
             let mut save = self
@@ -1053,21 +1087,19 @@ impl AppState {
         if rows.is_empty() {
             return;
         }
-        let Ok(text) = serde_json::to_string(&rows) else { return };
-        if let Some(parent) = self.aggregates_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = self.aggregates_file.with_extension("json.tmp");
-        use std::io::Write;
-        let written = std::fs::File::create(&tmp).and_then(|mut f| {
-            f.write_all(text.as_bytes())?;
-            f.sync_all()
-        });
-        if written.is_err() || std::fs::rename(&tmp, &self.aggregates_file).is_err() {
-            self.aggregates_save
+        let mark_dirty = |state: &Self| {
+            state
+                .aggregates_save
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .0 = true;
+        };
+        let Ok(text) = serde_json::to_string(&rows) else {
+            mark_dirty(self);
+            return;
+        };
+        if crate::write_secret_file(&self.aggregates_file, &text).is_err() {
+            mark_dirty(self);
         }
     }
 
@@ -1780,6 +1812,55 @@ mod tests {
             assert_eq!(audit[0].action, "combo.upsert");
             state.flush_persisted_state();
         }
+    }
+
+    /// Forced flushes racing request logging must not tear the
+    /// aggregates snapshot or roll it back, and concurrent audit
+    /// appends must stay one parseable JSON object per line.
+    #[test]
+    fn concurrent_flush_logging_and_audit_stay_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        state.log_request(combo_entry(200));
+                        state.audit("test.concurrent", format!("t={t} i={i}"), true);
+                        if i % 10 == 0 {
+                            state.flush_persisted_state();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        state.flush_persisted_state();
+        drop(state);
+        // Restart sees every request exactly once.
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let map = state.model_aggregates.lock().unwrap();
+        let agg = map.get(&("c".to_string(), "p/m".to_string())).unwrap();
+        assert_eq!(agg.requests, 400);
+        drop(map);
+        // Every audit line on disk parses; none interleaved or lost.
+        let audit_dir = dir.path().join("audit");
+        let mut lines = 0;
+        for entry in std::fs::read_dir(&audit_dir).unwrap().flatten() {
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            for line in text.lines() {
+                let _: AuditEntry = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("torn audit line {line:?}: {e}"));
+                lines += 1;
+            }
+        }
+        assert_eq!(lines, 400);
     }
 
     #[test]

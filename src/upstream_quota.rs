@@ -504,11 +504,7 @@ pub fn init(data_dir: &std::path::Path) {
         }
         *guard = Some(path.clone());
     }
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
-    let Ok(loaded) = serde_json::from_str::<BTreeMap<String, Anchor>>(&text) else {
-        tracing::warn!("upstream quota: ignoring unreadable anchor file");
-        return;
-    };
+    let Some(loaded) = load_anchor_file(&path) else { return };
     let now = crate::usage_probe::now_ms();
     let mut guard = anchors().write().unwrap_or_else(|e| e.into_inner());
     for (cred, anchor) in loaded {
@@ -525,6 +521,31 @@ pub fn init(data_dir: &std::path::Path) {
                 .or_insert_with(|| Arc::new(reading));
             anchor
         });
+    }
+}
+
+/// Load persisted anchors. Missing file = first run. A corrupt file is
+/// quarantined byte-for-byte and the store starts empty (fail-open),
+/// matching quota-usage / learned-limits / aggregates / affinity: the
+/// old behaviour ignored the corrupt file in place, so the next save
+/// silently overwrote the only evidence of what was lost.
+fn load_anchor_file(path: &std::path::Path) -> Option<BTreeMap<String, Anchor>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<BTreeMap<String, Anchor>>(&text) {
+        Ok(loaded) => Some(loaded),
+        Err(error) => {
+            let quarantine = path.with_extension(format!(
+                "json.corrupt-{}",
+                crate::router::quota::now_ms()
+            ));
+            let _ = std::fs::rename(path, &quarantine);
+            tracing::warn!(
+                %error,
+                quarantined = %quarantine.display(),
+                "upstream quota anchors corrupt; quarantined, starting fresh"
+            );
+            None
+        }
     }
 }
 
@@ -570,7 +591,27 @@ fn apply_anchor(reading: &mut QuotaReading, anchor: &Anchor) {
     reading.per_model_local_delta = per;
 }
 
+/// Serializes whole anchor saves. `LAST_SAVE_MS` alone was a
+/// check-then-act race: it only updates after the write, so concurrent
+/// recorders (and any forced save) all passed the throttle check and
+/// wrote the same fixed `*.tmp` at once — torn bytes, or an older
+/// snapshot landing last and rolling the delta back.
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn save_anchors(force: bool) {
+    // Forced saves wait and snapshot fresh state; throttled saves that
+    // find one in flight skip — the in-flight snapshot may predate the
+    // newest delta, but the next record past the throttle (or the next
+    // forced save) persists it, same loss bound as the throttle itself.
+    let _save_guard = if force {
+        SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match SAVE_LOCK.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        }
+    };
     let now = crate::usage_probe::now_ms() as u64;
     if !force {
         let last = LAST_SAVE_MS.load(std::sync::atomic::Ordering::Relaxed);
@@ -583,11 +624,7 @@ fn save_anchors(force: bool) {
     };
     let snapshot = anchors().read().unwrap_or_else(|e| e.into_inner()).clone();
     let Ok(text) = serde_json::to_string(&snapshot) else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+    if crate::write_secret_file(&path, &text).is_ok() {
         LAST_SAVE_MS.store(now, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -1195,5 +1232,20 @@ mod tests {
         assert_eq!(a.local_delta_neurons, 250.0);
         assert_eq!(a.estimated_remaining(), 7_750.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_anchor_file_is_quarantined_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upstream-quota-anchors.json");
+        std::fs::write(&path, "{nope").unwrap();
+        assert!(load_anchor_file(&path).is_none());
+        assert!(!path.exists(), "corrupt file must move aside");
+        assert!(std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt")));
+        // Missing file is a plain first run, no quarantine noise.
+        assert!(load_anchor_file(&path).is_none());
     }
 }
