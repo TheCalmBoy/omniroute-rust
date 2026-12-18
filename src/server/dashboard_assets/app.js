@@ -166,14 +166,13 @@ function iconAccent(_itemId) {
 try {
   const accent = localStorage.getItem('omniroute_accent');
   if (accent === 'copper' || accent === 'red') {
-    document.documentElement.dataset.accent = accent === 'red' ? '' : 'copper';
+    document.documentElement.dataset.accent = accent;
   }
-} catch (e) { /* storage blocked: keep the default red */ }
+} catch (e) { /* storage blocked: keep the default copper */ }
 
 function setAccent(accent) {
   const root = document.documentElement;
-  if (accent === 'copper') root.dataset.accent = 'copper';
-  else delete root.dataset.accent;
+  root.dataset.accent = accent === 'red' ? 'red' : 'copper';
   try { localStorage.setItem('omniroute_accent', accent); } catch (e) {}
 }
 
@@ -3642,9 +3641,14 @@ async function bootAuth() {
   // visit (exact code match, then language-prefix match; zh* resolves to the
   // zh-CN pack). A stored preference always wins.
   const detectLocale = () => {
-    const stored = localStorage.getItem('omniroute_locale');
-    if (stored) return stored;
     const codes = (typeof LANGSGLOBAL !== 'undefined' && Array.isArray(LANGSGLOBAL) ? LANGSGLOBAL : []).map((l) => l.code);
+    const stored = localStorage.getItem('omniroute_locale');
+    // A stored code from when 66 locales were advertised (only en/zh-CN
+    // packs are served) would 404 its pack and render English under a
+    // foreign label; map zh* to the zh-CN pack, anything else served
+    // wins, the rest falls through to browser detection.
+    if (stored && codes.includes(stored)) return stored;
+    if (stored && /^zh/i.test(stored) && codes.includes('zh-CN')) return 'zh-CN';
     const wanted = (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || 'en']).filter(Boolean);
     for (const raw of wanted) {
       const tag = String(raw).toLowerCase().replace(/_/g, '-');
