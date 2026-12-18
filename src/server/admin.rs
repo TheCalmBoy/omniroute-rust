@@ -40,6 +40,7 @@ pub async fn login(
     let password = body.get("password").and_then(|p| p.as_str()).unwrap_or("");
     match state.auth.login(password) {
         Some(token) => {
+            state.auth.record_successful_login(remote.ip());
             // Path=/ so the browser sends the session to /v1/* as well as
             // /dashboard (parity: the original's persistent dashboard
             // session — a refresh must not drop the login).
@@ -61,6 +62,10 @@ pub async fn login(
                 .into_response()
         }
         None => {
+            // Feed the rate limiter: without this the lockout in
+            // `login_allowed` never trips and the password (the documented
+            // CHANGEME default included) can be guessed at full speed.
+            state.auth.record_failed_login(remote.ip(), now);
             state.audit("auth.login", "invalid password", false);
             crate::errors::ApiError::new(401, "invalid password").into()
         }
@@ -91,15 +96,27 @@ pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
 }
 
 /// `POST /v1/auth/change-password` {current_password, new_password}
-/// Requires an authenticated session or admin key; rejects the default
-/// password when unchanged.
+/// Requires an operator session (the same tier as backup export/restore):
+/// an admin API key or the master key must not rotate the password, or its
+/// holder could log in as the operator and walk through the backup gate
+/// that deliberately excludes API keys. The unconfigured local-dev default
+/// (no keys, login disabled) stays open like every management surface.
 pub async fn change_password(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> axum::response::Response {
-    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
-        return e.into();
+    let session = crate::server::auth::session_token(&headers)
+        .filter(|t| state.auth.session_valid(t));
+    let open_dev = state.config.api_key.is_none()
+        && state.api_keys.list().iter().all(|k| !k.enabled)
+        && !state.auth.login_enabled;
+    if session.is_none() && !open_dev {
+        return crate::errors::ApiError::new(
+            403,
+            "password change requires an operator session: log in via /v1/auth/login (API keys are not accepted)",
+        )
+        .into();
     }
     let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
         return crate::errors::ApiError::new(400, "invalid JSON body").into();
@@ -122,7 +139,7 @@ pub async fn change_password(
         return crate::errors::ApiError::new(401, "current_password does not match").into();
     }
     state.audit("auth.change_password", "admin password rotated", true);
-    state.auth.change_password(new_password);
+    state.auth.change_password(new_password, session.as_deref());
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({

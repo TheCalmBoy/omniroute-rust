@@ -127,7 +127,6 @@ pub fn management_allowed(
         }
     }
     let keys_empty = state.api_keys.list().iter().all(|k| !k.enabled);
-    eprintln!("MGMT-GUARD: api_key={:?} keys_empty={} login_enabled={}", state.config.api_key.is_some(), keys_empty, state.auth.login_enabled);
     if state.config.api_key.is_none()
         && keys_empty
         && !state.auth.login_enabled

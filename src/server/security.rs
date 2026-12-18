@@ -204,6 +204,12 @@ impl AuthStore {
                     if cached.salt != rec.salt || cached.password_sha256 != rec.password_sha256 {
                         drop(cached);
                         *self.record.write().unwrap_or_else(|e| e.into_inner()) = rec.clone();
+                        // The password changed outside this process
+                        // (`omniroute reset-password`, a restore, a manual
+                        // edit): sessions minted under the old password must
+                        // not survive it, or a reset would not evict a
+                        // hijacked session.
+                        self.sessions.clear();
                     }
                     return rec;
                 }
@@ -222,11 +228,16 @@ impl AuthStore {
 
     pub fn verify(&self, password: &str) -> bool {
         let rec = self.current_record();
-        rec.password_sha256 == hash_with_salt(password, &rec.salt)
+        crate::constant_time_eq(&rec.password_sha256, &hash_with_salt(password, &rec.salt))
     }
 
     /// Change the admin password and persist the hash.
-    pub fn change_password(&self, new_password: &str) {
+    ///
+    /// Every existing session except `keep_session` (the one performing the
+    /// change) is revoked: rotating the password is the recovery move for a
+    /// leaked session, so the leaked token must die with the old password
+    /// instead of living out its 7-day TTL.
+    pub fn change_password(&self, new_password: &str, keep_session: Option<&str>) {
         let rec = hashed(new_password);
         if let Some(dir) = &self.record_data_dir {
             let _ = crate::write_secret_file(
@@ -235,6 +246,8 @@ impl AuthStore {
             );
         }
         *self.record.write().unwrap_or_else(|e| e.into_inner()) = rec;
+        self.sessions
+            .retain(|token, _| Some(token.as_str()) == keep_session);
     }
 
     /// Login → session token valid for 7 days.
@@ -262,12 +275,28 @@ impl AuthStore {
 
     /// Record a failed login attempt for `ip`.
     pub fn record_failed_login(&self, ip: std::net::IpAddr, now_ms: u128) {
+        const WINDOW_MS: u128 = 15 * 60 * 1000;
+        const MAX_FAILS: u32 = 5;
         let mut map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
+        // Bound the map: an attacker rotating source addresses must not grow
+        // it without limit. Entries whose window has passed carry no lock.
+        map.retain(|_, (_, start)| now_ms.saturating_sub(*start) <= WINDOW_MS);
         let entry = map.entry(ip).or_insert((0, now_ms));
+        if now_ms.saturating_sub(entry.1) > WINDOW_MS {
+            *entry = (0, now_ms);
+        }
         entry.0 = entry.0.saturating_add(1);
-        if entry.0 == 1 {
+        if entry.0 == 1 || entry.0 == MAX_FAILS {
+            // The lock runs a full window from the failure that tripped it,
+            // not from the first failure of the burst.
             entry.1 = now_ms;
         }
+    }
+
+    /// A successful login clears the failure counter for `ip`.
+    pub fn record_successful_login(&self, ip: std::net::IpAddr) {
+        let mut map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&ip);
     }
 
     pub fn login(&self, password: &str) -> Option<String> {
@@ -840,6 +869,51 @@ mod auth_tests {
         let auth = AuthStore::new(dir.path(), Some("custom123".into()));
         let result = auth.login("custom123");
         assert!(result.is_some(), "Login should succeed with custom password");
+    }
+
+    #[test]
+    fn password_change_revokes_other_sessions() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("first-password".into()));
+        let keeper = auth.login("first-password").unwrap();
+        let other = auth.login("first-password").unwrap();
+        auth.change_password("second-password", Some(&keeper));
+        assert!(auth.session_valid(&keeper), "the changing session survives");
+        assert!(!auth.session_valid(&other), "other sessions die with the old password");
+        assert!(auth.login("first-password").is_none());
+        assert!(auth.login("second-password").is_some());
+    }
+
+    #[test]
+    fn external_password_reset_revokes_sessions() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("first-password".into()));
+        let token = auth.login("first-password").unwrap();
+        assert!(auth.session_valid(&token));
+        // `omniroute reset-password` rewrites the record behind our back.
+        reset_password(dir.path(), "reset-password").unwrap();
+        assert!(auth.verify("reset-password"), "the new record is picked up");
+        assert!(!auth.session_valid(&token), "sessions from before the reset are revoked");
+    }
+
+    #[test]
+    fn successful_login_clears_the_failure_counter() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        let ip = "198.51.100.9".parse().unwrap();
+        for _ in 0..4 {
+            auth.record_failed_login(ip, 1_000_000);
+        }
+        auth.record_successful_login(ip);
+        for _ in 0..4 {
+            auth.record_failed_login(ip, 1_000_001);
+        }
+        assert!(auth.login_allowed(ip, 1_000_002), "counter restarted after success");
+        auth.record_failed_login(ip, 1_000_003);
+        assert!(!auth.login_allowed(ip, 1_000_004), "fifth failure locks");
+        // The lock runs from the tripping failure, not the burst start.
+        assert!(!auth.login_allowed(ip, 1_000_003 + 14 * 60 * 1000));
+        assert!(auth.login_allowed(ip, 1_000_003 + 16 * 60 * 1000));
     }
 
     #[test]
