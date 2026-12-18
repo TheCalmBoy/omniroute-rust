@@ -142,7 +142,7 @@
       else say(t); };
 
     function App() {
-      const [data, setData] = useState({ loading:true, error:null, catalog:[], compat:[], conns:[],
+      const [data, setData] = useState({ loading:true, error:null, catalog:[], compat:[], conns:[], prefixes:{},
         quotas:{}, acct:{}, live:new Map(), modelCount:0, models:[], stats:null });
       const [q, setQ] = useState(''); const [mode, setMode] = useState('all');
       const [filt, setFilt] = useState({ cat:'', media:'', model:'', free:false });
@@ -173,11 +173,12 @@
       // Model-id prefix (TS style): each provider owns a short prefix so
       // the same model on two providers never mixes — cf/glm-4.7-flash vs
       // glm/glm-4.7-flash. Aggregators keep their inner prefix, so a model
-      // already carrying one nests: cf/GLM/glm-4.7-flash. The catalogue
-      // alias is today's prefix; a user-customised prefix needs backend
-      // storage + routing (flagged for eris in the PR), so editing is
-      // shown disabled rather than pretending to save.
-      const prefixOf = (id) => { const a = meta(id).alias; return a || id; };
+      // already carrying one nests: cf/GLM/glm-4.7-flash. The backend
+      // prefix registry (GET /v1/provider-prefixes) is the source of
+      // truth — catalogue-alias defaults, operator-customised overrides —
+      // so what is displayed here is exactly what routes.
+      const prefixRow = (id) => data.prefixes[id] || null;
+      const prefixOf = (id) => { const r = prefixRow(id); return (r && r.prefix) || id; };
       const gatewayId = (id, model) => { const m = String(model || '');
         const pre = prefixOf(id);
         return m === pre || m.indexOf(pre + '/') === 0 ? m : pre + '/' + m; };
@@ -191,18 +192,21 @@
       async function load() {
         setData((d) => ({ ...d, loading:true, error:null }));
         try {
-          const [cat, conn, quota, live, models, acct] = await Promise.all([
+          const [cat, conn, quota, live, models, acct, prefixDoc] = await Promise.all([
             api('/v1/provider-catalog'), api('/v1/provider-connections'),
             api('/v1/provider-quotas').catch(() => ({ accounts:[] })),
             api('/v1/providers').catch(() => []),
             api('/v1/models').catch(() => ({ data:[] })),
-            api('/v1/account-quotas').catch(() => null) ]);
+            api('/v1/account-quotas').catch(() => null),
+            api('/v1/provider-prefixes').catch(() => ({ prefixes:[] })) ]);
           const quotas = {}; arr(quota && quota.accounts).forEach((a) => { if (a && a.provider) quotas[a.provider] = a; });
           const acctQ = {};
           arr(acct && acct.accounts).forEach((a) => {
             arr(a.accounts).forEach((x) => { if (x && x.connectionId) acctQ[x.connectionId] = a; });
             if (a && a.connectionId) acctQ[a.connectionId] = a; });
-          setData({ loading:false, error:null, catalog:arr(cat && cat.providers),
+          const prefixes = {};
+          arr(prefixDoc && prefixDoc.prefixes).forEach((r) => { if (r && r.provider) prefixes[r.provider] = r; });
+          setData({ loading:false, error:null, catalog:arr(cat && cat.providers), prefixes,
             compat:arr(cat && cat.compatibleNodes), stats:(cat && cat.stats) || null,
             conns: Array.isArray(conn) ? conn : arr(conn && conn.connections), quotas, acct:acctQ,
             live:new Map((Array.isArray(live) ? live : arr(live && live.providers)).map((p) => [p.id, p])),
@@ -1011,6 +1015,18 @@
           : isEdit && String(dr.provider).indexOf('anthropic-compatible') === 0 ? 'anthropic' : 'openai');
         const [base, setBase] = useState(firstConn ? cBase(firstConn) : '');
         const [models, setModels] = useState(firstConn ? cModels(firstConn).join(', ') : '');
+        const [prefixInput, setPrefixInput] = useState(null);
+        const prefixTargetOf = () => isEdit ? dr.provider : (source === 'known' ? provider : customId);
+        const savePrefix = async () => {
+          if (prefixInput === null) return;
+          if (!isEdit && source !== 'known' && !slugify(name)) return;
+          const next = prefixInput.trim();
+          if (next === prefixOf(prefixTargetOf())) return;
+          await api('/v1/provider-prefixes', { method:'PUT',
+            headers:{ 'content-type':'application/json' },
+            body: JSON.stringify({ provider:prefixTargetOf(), prefix: next || null }) });
+          await load();
+        };
         const customId = PREFIX[protocol] + (slugify(name) || 'my-gateway');
         const save = () => act('save-provider', async () => {
           if (source === 'known' && !isEdit) {
@@ -1041,7 +1057,8 @@
         return html`<${Drawer} open title=${isEdit ? 'Edit provider' : 'Add provider'}
           onClose=${() => setDrawer(null)}
           footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Cancel<//>
-            <${Button} variant="primary" disabled=${busy === 'save-provider'} onClick=${save}>
+            <${Button} variant="primary" disabled=${busy === 'save-provider'}
+              onClick=${async () => { try { await savePrefix(); } catch (e) { say((e && e.message) || 'Prefix save failed', false); return; } save(); }}>
               ${isEdit ? 'Save provider' : source === 'known' ? 'Open provider' : 'Create custom provider'}<//>`}>
           <div class="pv2-stack">
             <span class="ui-small ui-muted">A provider is the service. API keys belong to accounts inside the provider — no key is asked for here; add accounts from the provider page.</span>
@@ -1085,10 +1102,14 @@
               ${isEdit && html`<span class="ui-small ui-muted">Protocol is fixed by the provider id (${protocolOf(dr.provider)}). Base URL and models apply to every account on this provider.</span>`}
             </div>`}
             <${Field} id="pv2-p-prefix" label="Custom model prefix"
-              help=${'Model ids for this provider start with ' + prefixOf(isEdit ? dr.provider : provider) + '/ so the same model on another provider never mixes. Changing the prefix is pending backend support (flagged for eris) — disabled until the gateway can store it and route by it, so it never pretends to save.'}>
-              <input class="ui-input" id="pv2-p-prefix" disabled
-                aria-label="Custom model prefix (pending backend support)"
-                value=${prefixOf(isEdit ? dr.provider : provider)} spellcheck="false" /><//>
+              help=${'Model ids for this provider start with ' + prefixOf(prefixTargetOf()) + '/ so the same model on another provider never mixes. '
+                + ((prefixRow(prefixTargetOf()) && prefixRow(prefixTargetOf()).custom)
+                  ? 'Custom prefix (default: ' + prefixRow(prefixTargetOf()).defaultPrefix + '). Clear the field and save to reset to the default.'
+                  : 'This is the catalogue default. Edit and save to use your own; the gateway routes by it immediately.')}>
+              <input class="ui-input" id="pv2-p-prefix"
+                aria-label="Custom model prefix"
+                value=${prefixInput === null ? prefixOf(prefixTargetOf()) : prefixInput}
+                onInput=${(e) => setPrefixInput(e.currentTarget.value)} spellcheck="false" /><//>
           </div>
         <//>`;
       }
