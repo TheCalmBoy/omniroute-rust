@@ -1696,6 +1696,18 @@ pub async fn combos_upsert(
     if let Err(message) = crate::server::combos_admin::validate_combo(&combo) {
         return crate::errors::ApiError::new(400, message).into();
     }
+    if let Err(message) = crate::server::combos_admin::validate_combo_pins(
+        &combo,
+        |pin| {
+            state
+                .provider_connections
+                .get(pin)
+                .map(|connection| connection.provider)
+        },
+        |provider| state.registry.contains(provider),
+    ) {
+        return crate::errors::ApiError::new(400, message).into();
+    }
     combo.name = combo.name.trim().to_string();
     let saved = state.combos.upsert(combo);
     // Echo the expanded step list: a step may name another combo or an

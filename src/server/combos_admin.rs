@@ -43,6 +43,20 @@ pub struct ComboTarget {
     pub schedule: Option<crate::router::schedule::TargetSchedule>,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Per-step account pin: only this managed connection (by id, as in
+    /// `GET /v1/provider-connections`) may serve this step. When the pinned
+    /// connection is missing, disabled, cooling, busy past the queue wait,
+    /// or out of quota, the step is skipped and the chain fails over to the
+    /// next candidate — a sibling account of the same provider is never
+    /// substituted. Absent/`null` = any account (smart selection).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "connectionId",
+        alias = "account_id",
+        alias = "accountId"
+    )]
+    pub connection_id: Option<String>,
 }
 
 /// Step cap for one combo. The dashboard editor grows a row per step, and a
@@ -113,6 +127,71 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
         if let Some(schedule) = &target.schedule {
             schedule.validate().map_err(|e| format!("step {step}: {e}"))?;
         }
+        if let Some(pin) = &target.connection_id {
+            let pin = pin.trim();
+            if pin.is_empty() {
+                return Err(format!("step {step} connection_id must not be empty"));
+            }
+            if pin.chars().count() > 200 {
+                return Err(format!(
+                    "step {step} connection_id is longer than 200 characters"
+                ));
+            }
+            if pin.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!(
+                    "step {step} connection_id must not contain whitespace or control characters"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write-time pin check against the live connection store.
+///
+/// [`validate_combo`] is pure shape validation; this is the stateful half
+/// the upsert handler runs before storing: a pin must name a connection
+/// that exists, and when the step target is a leaf `provider/model` of a
+/// registered provider, that connection must belong to the provider —
+/// otherwise the step could never dispatch and the operator would only
+/// learn that from skipped-candidate diagnostics at request time. A step
+/// naming another combo or an `auto/*` router skips the provider check:
+/// the pin applies to the expanded candidates and only candidates of the
+/// pinned connection's provider can serve. Stored combos whose pinned
+/// connection is later deleted keep loading; dispatch skips the step and
+/// fails over to the next candidate.
+pub fn validate_combo_pins(
+    combo: &ManagedCombo,
+    connection_provider: impl Fn(&str) -> Option<String>,
+    is_registered_provider: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    for (index, target) in combo.targets.iter().enumerate() {
+        let Some(pin) = target
+            .connection_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|pin| !pin.is_empty())
+        else {
+            continue;
+        };
+        let step = index + 1;
+        let Some(provider) = connection_provider(pin) else {
+            return Err(format!(
+                "step {step} pins unknown connection_id '{pin}'"
+            ));
+        };
+        let spec = target.target.trim();
+        let spec = spec
+            .rsplit_once('=')
+            .map(|(head, _)| head)
+            .filter(|head| !head.is_empty())
+            .unwrap_or(spec);
+        let target_provider = spec.split('/').next().unwrap_or(spec);
+        if is_registered_provider(target_provider) && provider != target_provider {
+            return Err(format!(
+                "step {step} pins connection '{pin}' of provider '{provider}', but the step targets provider '{target_provider}'"
+            ));
+        }
     }
     Ok(())
 }
@@ -180,6 +259,12 @@ impl ManagedCombo {
             }
             if target.label.as_deref() == Some("") {
                 target.label = None;
+            }
+            if let Some(pin) = target.connection_id.as_mut() {
+                *pin = pin.trim().to_string();
+            }
+            if target.connection_id.as_deref() == Some("") {
+                target.connection_id = None;
             }
         }
         self.targets.retain(|t| !t.target.is_empty());
@@ -447,6 +532,67 @@ mod validation_tests {
         let mut none = combo("coding", vec![step("alpha/m")]);
         none.strategy = None;
         assert!(validate_combo(&none).is_ok());
+    }
+
+    #[test]
+    fn a_step_pin_round_trips_through_dashboard_json() {
+        // Canonical spelling out, camelCase + account aliases in.
+        let parsed: ManagedCombo = serde_json::from_value(serde_json::json!({
+            "name": "coding",
+            "strategy": "priority",
+            "targets": [
+                {"target": "alpha/m", "connectionId": "conn-1", "enabled": true},
+                {"target": "beta/m", "account_id": "conn-2", "enabled": true},
+                {"target": "gamma/m", "enabled": true}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.targets[0].connection_id.as_deref(), Some("conn-1"));
+        assert_eq!(parsed.targets[1].connection_id.as_deref(), Some("conn-2"));
+        assert_eq!(parsed.targets[2].connection_id, None);
+        let out = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(out["targets"][0]["connection_id"], "conn-1");
+        assert_eq!(out["targets"][1]["connection_id"], "conn-2");
+        assert!(
+            out["targets"][2].get("connection_id").is_none(),
+            "an unpinned step stays unpinned on the wire: {out}"
+        );
+        let reparsed: ManagedCombo = serde_json::from_value(out).unwrap();
+        assert_eq!(reparsed.targets[0].connection_id.as_deref(), Some("conn-1"));
+    }
+
+    #[test]
+    fn a_step_pin_is_shape_validated_and_checked_against_connections() {
+        let pinned = |pin: &str| {
+            let mut target = step("alpha/m");
+            target.connection_id = Some(pin.to_string());
+            combo("coding", vec![target])
+        };
+        assert!(validate_combo(&pinned("conn-1")).is_ok());
+        assert!(validate_combo(&pinned("  ")).is_err(), "blank pin");
+        assert!(validate_combo(&pinned("conn 1")).is_err(), "whitespace pin");
+        assert!(validate_combo(&pinned(&"x".repeat(201))).is_err(), "long pin");
+
+        let lookup = |pin: &str| match pin {
+            "conn-alpha" => Some("alpha".to_string()),
+            "conn-beta" => Some("beta".to_string()),
+            _ => None,
+        };
+        let registered = |provider: &str| matches!(provider, "alpha" | "beta");
+        assert!(validate_combo_pins(&pinned("conn-alpha"), lookup, registered).is_ok());
+        let unknown = validate_combo_pins(&pinned("conn-gone"), lookup, registered)
+            .expect_err("unknown pin must be refused on write");
+        assert!(unknown.contains("unknown connection_id"), "{unknown}");
+        let mismatch = validate_combo_pins(&pinned("conn-beta"), lookup, registered)
+            .expect_err("a pin from another provider can never dispatch");
+        assert!(mismatch.contains("targets provider 'alpha'"), "{mismatch}");
+        // A step naming another combo skips the provider check: the pin
+        // applies to expanded candidates, only matching ones can serve.
+        let mut nested = step("other-combo");
+        nested.connection_id = Some("conn-beta".to_string());
+        assert!(
+            validate_combo_pins(&combo("coding", vec![nested]), lookup, registered).is_ok()
+        );
     }
 
     /// The legacy `providers` mirror follows the step order, so config readers

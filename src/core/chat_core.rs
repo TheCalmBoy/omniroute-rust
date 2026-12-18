@@ -1066,8 +1066,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 // the rotation below will pick a live account.
                 if state.circuits.is_model_cooling(&cand.provider, &cand.model) {
                     let accounts = state.accounts_for(&cand.provider);
-                    let any_live = accounts.is_empty()
+                    let any_live = (accounts.is_empty()
+                        && cand.pinned_connection_id.is_none())
                         || accounts.iter().any(|a| {
+                            // A pinned step lives or dies by its own
+                            // account's cooldown, never a sibling's.
+                            if let Some(pin) = &cand.pinned_connection_id {
+                                if &a.connection_id != pin {
+                                    return false;
+                                }
+                            }
                             // An account with no cooldown of its own is live even
                             // if the provider-wide verdict is set.
                             state.circuits.account_model_cooldown_remaining_ms(
@@ -1190,7 +1198,19 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 TryResult,
                 Option<String>,
             )> = None;
-            let outcome = if is_opencode_free_lane(&cand.provider, &cand.model) {
+            let outcome = if is_opencode_free_lane(&cand.provider, &cand.model)
+                && cand.pinned_connection_id.as_deref().is_some_and(|pin| {
+                    !state
+                        .accounts_for(&cand.provider)
+                        .iter()
+                        .any(|account| account.connection_id == pin)
+                })
+            {
+                // Pinned free-lane step whose connection is gone/disabled:
+                // skip the candidate (fail over) instead of reporting the
+                // lane's quota as spent.
+                AttemptOutcome::Undispatchable
+            } else if is_opencode_free_lane(&cand.provider, &cand.model) {
                 let (account, result) = try_free_lane_candidate(
                     &state,
                     &req,
@@ -1202,7 +1222,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     &attempt_budget,
                 )
                 .await;
-                AttemptOutcome::Dispatched(account, result, cand.decision_reason.clone())
+                let reason = match (&cand.decision_reason, &cand.pinned_connection_id) {
+                    (Some(decision), Some(_)) => Some(format!("{decision}+step-pinned")),
+                    (None, Some(_)) => Some("step-pinned".to_string()),
+                    (decision, None) => decision.clone(),
+                };
+                AttemptOutcome::Dispatched(account, result, reason)
             } else {
             let mut accounts_left = state.accounts_for(&cand.provider).len().max(1);
             let mut tried_keys: Vec<String> = Vec::new();
@@ -1223,6 +1248,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     &state,
                     &cand.provider,
                     Some(&cand.model),
+                    cand.pinned_connection_id.as_deref(),
                     &mut tried_keys,
                     queue_wait_ms,
                     reserved_tokens,
@@ -1412,10 +1438,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         provider = %cand.provider, model = %cand.model,
                         "candidate skipped: no account left to draw"
                     );
-                    skipped.push(format!(
-                        "{}/{} (no account left to draw)",
-                        cand.provider, cand.model
-                    ));
+                    skipped.push(match &cand.pinned_connection_id {
+                        Some(pin) => format!(
+                            "{}/{} (pinned connection {pin} unavailable; no sibling substituted)",
+                            cand.provider, cand.model
+                        ),
+                        None => format!(
+                            "{}/{} (no account left to draw)",
+                            cand.provider, cand.model
+                        ),
+                    });
                     continue;
                 }
                 AttemptOutcome::Dispatched(account, result, reason) => (account, result, reason),
@@ -2551,6 +2583,7 @@ async fn admit_account(
     state: &AppState,
     provider: &str,
     model: Option<&str>,
+    pinned_connection_id: Option<&str>,
     tried: &mut Vec<String>,
     queue_wait_ms: u64,
     reserved_tokens: u64,
@@ -2562,6 +2595,21 @@ async fn admit_account(
     let mut waited_ms = 0u64;
     let mut denial = QuotaDenial::default();
     let model_name = model.unwrap_or("");
+    // A pinned step may only dispatch on its own connection. The pin names
+    // a managed connection, so a provider served only by the config/env
+    // credential — or a pin naming a connection of another provider, or
+    // one deleted/disabled since the combo was written — has nothing to
+    // draw: the candidate is skipped and the chain fails over to the next
+    // candidate. A sibling account is never substituted.
+    if let Some(pin) = pinned_connection_id {
+        if !state
+            .accounts_for(provider)
+            .iter()
+            .any(|account| account.connection_id == pin)
+        {
+            return Admit::NoAccount;
+        }
+    }
     // No managed accounts: the config/env credential is the whole pool. Its
     // key is the provider id, exactly what `circuit_key` gives an unmanaged
     // credential, so config/env and managed counters never mix.
@@ -2646,6 +2694,11 @@ async fn admit_account(
             let mut eligible: Vec<crate::router::selection::AccountSignals> = Vec::new();
             let mut soonest_block: Option<u64> = None;
             for (index, account) in accounts.iter().enumerate() {
+                if let Some(pin) = pinned_connection_id {
+                    if account.connection_id != pin {
+                        continue;
+                    }
+                }
                 let key = account.circuit_key(provider);
                 if tried.contains(&key) || exhausted.contains(&key) || busy_here.contains(&key) {
                     continue;
@@ -2721,6 +2774,11 @@ async fn admit_account(
                 offset,
                 now,
             );
+            let selection_reason = if pinned_connection_id.is_some() {
+                crate::router::selection::SelectionReason::StepPinned
+            } else {
+                selection_reason
+            };
             let index = eligible[pick].index;
             let account = accounts[index].clone();
             // Exclusion lists speak circuit keys; the quota tracker speaks
@@ -2809,7 +2867,7 @@ async fn try_free_lane_candidate(
     // seed also gives the anonymous proxy pool its sticky exit, so every turn
     // of a conversation starts on the same egress.
     let seed = crate::opencode_free::conversation_seed(&req.body);
-    let credentials = budget::lane_credentials(
+    let mut credentials = budget::lane_credentials(
         state,
         &cand.provider,
         &cand.model,
@@ -2817,6 +2875,18 @@ async fn try_free_lane_candidate(
         now_ms(),
         &seed,
     );
+    // A pinned step may only dispatch on its own connection: the anonymous
+    // `public` credential and sibling accounts are not substitutes. An
+    // empty pool after filtering is the pinned connection being
+    // unavailable; `begin` below reports it and the chain moves on.
+    if let Some(pin) = &cand.pinned_connection_id {
+        credentials.retain(|credential| {
+            credential
+                .account
+                .as_ref()
+                .is_some_and(|account| &account.connection_id == pin)
+        });
+    }
     let mut lane_session = crate::opencode_free::session_for(&seed, now_ms());
     let mut warm_retried = false;
     let mut tried: Vec<String> = Vec::new();
@@ -9287,6 +9357,126 @@ mod quota_dispatch_tests {
             "an exhausted account must not be dispatched"
         );
         assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "beta served the request");
+    }
+
+    fn pinned_combo(
+        state: &AppState,
+        name: &str,
+        targets: Vec<(&str, Option<&str>)>,
+    ) {
+        state.combos.upsert(crate::server::combos_admin::ManagedCombo {
+            id: format!("combo_test_{name}"),
+            name: name.to_string(),
+            strategy: Some("priority".into()),
+            providers: vec![],
+            models: vec![],
+            targets: targets
+                .into_iter()
+                .map(|(target, pin)| crate::server::combos_admin::ComboTarget {
+                    target: target.to_string(),
+                    enabled: true,
+                    connection_id: pin.map(str::to_string),
+                    ..Default::default()
+                })
+                .collect(),
+            enabled: true,
+            default_model: None,
+            tags: vec![],
+            created_at_ms: 0,
+        });
+    }
+
+    /// A pinned combo step dispatches only on its connection, every time,
+    /// and the log says why (`step-pinned`).
+    #[tokio::test]
+    async fn a_pinned_step_serves_only_on_its_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        state.account_pools.write().unwrap().insert(
+            ALPHA.into(),
+            vec![
+                account("conn-a", &base, "a"),
+                account("conn-b", &base, "b"),
+            ],
+        );
+        pinned_combo(
+            &state,
+            "pinned",
+            vec![(&format!("{ALPHA}/m1"), Some("conn-b"))],
+        );
+        for _ in 0..3 {
+            let resp = handle_chat(state.clone(), req("pinned")).await;
+            assert_eq!(resp.status(), 200);
+        }
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 0, "sibling never serves a pinned step");
+        assert_eq!(lanes.b.load(Ordering::SeqCst), 3, "pinned connection serves");
+        let rows = state.request_log_snapshot(10);
+        assert!(
+            rows.iter()
+                .any(|r| r.selection_reason.as_deref() == Some("step-pinned")),
+            "log rows carry the pin reason: {:?}",
+            rows.iter().map(|r| &r.selection_reason).collect::<Vec<_>>()
+        );
+    }
+
+    /// When the pinned connection is unavailable the step is skipped and
+    /// the next candidate serves — a healthy sibling is not substituted.
+    #[tokio::test]
+    async fn an_unavailable_pin_fails_over_to_the_next_candidate() {
+        // Pin names a connection that does not exist (deleted/disabled).
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "a")]);
+        pinned_combo(
+            &state,
+            "pinned-gone",
+            vec![
+                (&format!("{ALPHA}/m1"), Some("conn-gone")),
+                (&format!("{BETA}/m2"), None),
+            ],
+        );
+        let resp = handle_chat(state.clone(), req("pinned-gone")).await;
+        assert_eq!(resp.status(), 200, "next candidate serves");
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 0, "sibling not substituted");
+        assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "beta served");
+
+        // Pin exists but its quota is spent; sibling is healthy.
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        state.account_pools.write().unwrap().insert(
+            ALPHA.into(),
+            vec![
+                account("conn-a", &base, "a"),
+                account("conn-b", &base, "fail"),
+            ],
+        );
+        let mut limits = QuotaLimits::default();
+        let mut set = LimitSet::default();
+        set.rpm = Some(1);
+        limits.accounts.insert("conn-b".to_string(), set);
+        limits.queue_wait_ms = 0;
+        state.quota.set_limits(limits);
+        drop(state.quota.acquire(ALPHA, "conn-b", crate::router::quota::now_ms()));
+        pinned_combo(
+            &state,
+            "pinned-spent",
+            vec![
+                (&format!("{ALPHA}/m1"), Some("conn-b")),
+                (&format!("{BETA}/m2"), None),
+            ],
+        );
+        let resp = handle_chat(state.clone(), req("pinned-spent")).await;
+        assert_eq!(resp.status(), 200, "next candidate serves");
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 0, "sibling not substituted");
+        assert_eq!(lanes.fail.load(Ordering::SeqCst), 0, "spent pin not dispatched");
+        assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "beta served");
     }
 
     /// A direct call whose only provider is spent answers 429 with the earliest

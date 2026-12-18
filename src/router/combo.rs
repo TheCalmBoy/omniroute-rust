@@ -213,6 +213,10 @@ pub struct Candidate {
     /// the request log/history `selection_reason`. `None` for every other
     /// strategy and for fail-open decision ordering with no request features.
     pub decision_reason: Option<String>,
+    /// Per-step account pin (`connection_id` on the dashboard step): only
+    /// this managed connection may serve the candidate. `None` = any
+    /// account of the provider, chosen by smart selection as before.
+    pub pinned_connection_id: Option<String>,
 }
 
 /// Shared round-robin cursor across combos.
@@ -1229,6 +1233,9 @@ fn expand_groups(
                     if candidate.label.is_none() {
                         candidate.label = meta.label.clone();
                     }
+                    if candidate.pinned_connection_id.is_none() {
+                        candidate.pinned_connection_id = meta.connection_id.clone();
+                    }
                 }
                 out.push(StepGroup {
                     weight: candidate.weight,
@@ -1283,6 +1290,11 @@ fn expand_groups(
                         if candidate.label.is_none() {
                             candidate.label = meta.label.clone();
                         }
+                        // Innermost explicit pin wins: a nested step's own
+                        // pin is more specific than the enclosing step's.
+                        if candidate.pinned_connection_id.is_none() {
+                            candidate.pinned_connection_id = meta.connection_id.clone();
+                        }
                     }
                 }
                 let block_weight = candidates.iter().map(|c| c.weight).sum();
@@ -1311,6 +1323,7 @@ fn expand_groups(
                 hidden: meta.is_some_and(|t| t.hidden),
                 quota_only: meta.is_some_and(|t| t.fallback_only_on_quota_exhaustion),
                 decision_reason: None,
+                pinned_connection_id: meta.and_then(|t| t.connection_id.clone()),
             }],
         });
     }
@@ -1453,6 +1466,7 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
                 hidden: false,
                 quota_only: false,
                 decision_reason: None,
+                pinned_connection_id: None,
             });
         }
         out
@@ -1556,6 +1570,7 @@ pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
                 hidden: false,
                 quota_only: false,
                 decision_reason: None,
+                pinned_connection_id: None,
             });
             if candidates.len() >= AUTO_FREE_MAX_CANDIDATES {
                 return candidates;
@@ -1708,6 +1723,7 @@ pub fn resolve_candidates_with_features(
             hidden: false,
             quota_only: false,
             decision_reason: None,
+            pinned_connection_id: None,
         });
         // fallback chain: other keyed providers with the same wire format
         //
@@ -1742,6 +1758,7 @@ pub fn resolve_candidates_with_features(
                     hidden: false,
                     quota_only: false,
                     decision_reason: None,
+                    pinned_connection_id: None,
                 });
             }
         }
@@ -1766,6 +1783,7 @@ pub fn resolve_candidates_with_features(
                 hidden: false,
                 quota_only: false,
                 decision_reason: None,
+                pinned_connection_id: None,
             });
         }
     }
@@ -1788,6 +1806,7 @@ mod load_order_tests {
             hidden: false,
             quota_only: false,
             decision_reason: None,
+            pinned_connection_id: None,
         }
     }
 
@@ -2148,6 +2167,7 @@ mod tests {
             hidden: false,
             quota_only: false,
             decision_reason: None,
+            pinned_connection_id: None,
         };
         let features = RequestFeatures {
             needs_vision: true,
@@ -2196,6 +2216,7 @@ mod tests {
             hidden: false,
             quota_only: false,
             decision_reason: None,
+            pinned_connection_id: None,
         };
         let _busy: Vec<_> = (0..3)
             .map(|_| state.circuits.begin_request_guard("busy"))
@@ -2301,6 +2322,7 @@ mod tests {
             hidden: false,
             quota_only: false,
             decision_reason: None,
+            pinned_connection_id: None,
         };
         for strategy in ["context-optimized", "context"] {
             let ordered = order_candidates(
@@ -2767,6 +2789,64 @@ mod tests {
     }
 
     #[test]
+    fn a_step_pin_rides_on_the_candidate_and_innermost_wins() {
+        use crate::server::combos_admin::{ComboTarget, ManagedCombo};
+        let state = AppState::for_tests(Vec::new(), None);
+        let target = |spec: &str, pin: Option<&str>| ComboTarget {
+            target: spec.to_string(),
+            enabled: true,
+            connection_id: pin.map(str::to_string),
+            ..Default::default()
+        };
+        let store = |name: &str, targets: Vec<ComboTarget>| {
+            state.combos.upsert(ManagedCombo {
+                id: format!("combo_test_{name}"),
+                name: name.to_string(),
+                strategy: Some("priority".into()),
+                providers: vec![],
+                models: vec![],
+                targets,
+                enabled: true,
+                default_model: None,
+                tags: vec![],
+                created_at_ms: 0,
+            });
+        };
+        store(
+            "inner",
+            vec![
+                target("openai/gpt-4o", Some("conn-inner")),
+                target("groq/llama-3.1-8b-instant", None),
+            ],
+        );
+        store(
+            "outer",
+            vec![
+                target("inner", Some("conn-outer")),
+                target("anthropic/claude-sonnet-4", Some("conn-leaf")),
+                target("openai/gpt-4o-mini", None),
+            ],
+        );
+        let candidates = resolve_candidates(&state, "outer");
+        let pin_of = |model: &str| {
+            candidates
+                .iter()
+                .find(|c| c.model == model)
+                .unwrap_or_else(|| panic!("{model} in {candidates:?}"))
+                .pinned_connection_id
+                .as_deref()
+        };
+        assert_eq!(pin_of("gpt-4o"), Some("conn-inner"), "innermost pin wins");
+        assert_eq!(
+            pin_of("llama-3.1-8b-instant"),
+            Some("conn-outer"),
+            "outer pin fills an unpinned nested step"
+        );
+        assert_eq!(pin_of("claude-sonnet-4"), Some("conn-leaf"));
+        assert_eq!(pin_of("gpt-4o-mini"), None, "unpinned stays unpinned");
+    }
+
+    #[test]
     fn nested_combo_cycles_terminate_and_are_skipped() {
         let state = AppState::for_tests(Vec::new(), None);
         // a → b → a, plus a plain tail so the cycle is not the only step.
@@ -3170,6 +3250,7 @@ mod preview_guard_tests {
             hidden: false,
             quota_only: false,
             decision_reason: None,
+            pinned_connection_id: None,
         }
     }
 
