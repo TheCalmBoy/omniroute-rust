@@ -66,7 +66,7 @@
         { key: 'enabled', label: 'Compress by default', type: 'bool', help: 'Off means new combos send the request unchanged.' },
         { key: 'default_mode', label: 'Default mode', type: 'select', options: MODES, optionLabels: MODE_LABELS, help: 'Which engine compresses by default. Measured: lrc balanced 32.0% smaller at 98.2% fidelity; rtk 11.4% at 98.2%; caveman lite 1.3% at 100%.' },
         { key: 'auto_trigger_tokens', label: 'Auto-trigger above', type: 'int', unit: 'tok', zeroMeansOff: true, help: 'Only compress once the prompt exceeds this size. 0 disables the trigger.' },
-        { key: 'min_message_length', label: 'Minimum message length', type: 'int', unit: 'chr', zeroMeansOff: true, help: 'Shorter messages are left alone. 0 means no minimum.' },
+        { key: 'min_message_length', label: 'Minimum message length', type: 'int', unit: 'chr', zeroMeansOff: true, help: 'Shorter messages are left alone. Default 50; 0 means no minimum.' },
       ],
     },
     {
@@ -75,7 +75,7 @@
       fields: [
         { key: 'strip_historical_reasoning', label: 'Strip historical reasoning', type: 'bool', help: 'Drops old thinking blocks from the prompt.' },
         { key: 'preserve_system_prompt', label: 'Preserve system prompt', type: 'bool', help: 'Keeps the system block byte-identical across turns.' },
-        { key: 'cache_tool_definitions', label: 'Cache tool definitions', type: 'bool', help: 'Holds the tool block stable when the tool set has not changed.' },
+        { key: 'cache_tool_definitions', label: 'Cache tool definitions', type: 'bool', help: 'Sorts tool definitions so the tool block stays byte-stable for upstream caches. Off by default because it rewrites the request body.' },
         { key: 'cache_system_prompts', label: 'Cache system prompts', type: 'bool', help: 'Adds an explicit cache marker to the system block.' },
       ],
     },
@@ -94,7 +94,7 @@
       blurb: 'Applied when a combo or provider has no strategy of its own.',
       fields: [
         { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'How a combo picks its next connection when the combo names no strategy.' },
-        { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', zeroMeansOff: true, help: 'Reuse the same connection for this long. 0 means no stickiness.' },
+        { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', min: 0, max: 86400, help: 'Reuse the same account for this long; overrides the affinity pin lifetime below. 0 leaves the affinity lifetime in charge — set that to 0 to disable pinning.' },
         { key: 'egress_proxy_url', label: 'Default egress proxy', type: 'text', nullable: true, placeholder: 'http://host:port', help: 'Fallback proxy for providers with no assignment of their own.' },
       ],
     },
@@ -114,8 +114,8 @@
       id: 'logs', title: 'Log retention', path: 'log_retention',
       blurb: 'How much request history the dashboard keeps on disk.',
       fields: [
-        { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', help: 'Older entries are pruned.' },
-        { key: 'max_entries', label: 'Maximum entries', type: 'int', unit: 'rows', help: 'Oldest entries are dropped past this count.' },
+        { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', help: 'Older entries are pruned. Default 30 days.' },
+        { key: 'max_entries', label: 'Maximum entries', type: 'int', unit: 'rows', help: 'Oldest entries are dropped past this count; also sizes the in-memory ring. Default 500.' },
       ],
     },
     {
@@ -211,7 +211,7 @@
       </div>`;
     }).join('');
     return `<section class="ui-card st-sec${sec.inert ? ' st-inert' : ''}" data-sec="${esc(sec.id)}">
-      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}${sec.id === 'selection' ? '<span class="ui-chip ok">enforced</span>' : ''}${sec.local ? '<span class="ui-chip">this browser · editable</span>' : ''}</div>
+      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}${!sec.local ? '<span class="ui-chip ok">enforced</span>' : ''}${sec.local ? '<span class="ui-chip">this browser · editable</span>' : ''}</div>
       <div class="st-rows">${rows}</div>
     </section>`;
   }
@@ -298,7 +298,7 @@
     }
     const updated = state.doc && state.doc.updated_at_ms ? new Date(Number(state.doc.updated_at_ms)).toLocaleString() : null;
     return `<section class="ui-card st-sec"><div class="ui-card-body">
-      <div role="note">Account selection below is <b>enforced</b> and editable. The other gateway document sections are <b>stored only — the gateway does not enforce them yet</b>, so their controls are disabled rather than pretending to work. Dashboard preferences are editable and saved in this browser. Effective gateway behaviour comes from the runtime limits card${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
+      <div role="note">Gateway sections below are <b>enforced on save</b> — compression defaults, prompt cache, timeouts, routing, account selection and log retention all apply live. Dashboard preferences are editable and saved in this browser only. Runtime limits at the bottom still come from the config file${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
     </div></section>` + catalogHtml() + SECTIONS.map(sectionHtml).join('') + runtimeHtml();
   }
 
@@ -306,7 +306,7 @@
     const d = state.doc ? diff() : { count: 0 };
     return `<div class="ui-card ui-toolbar" id="st-toolbar">
       <span class="ui-eyebrow">Settings</span>
-      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Account selection enforced · other gateway sections read-only until enforced'}</span>
+      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Gateway sections enforced on save · dashboard preferences stay in this browser'}</span>
       <span class="ui-spacer"></span>
       <button class="ui-btn ghost" data-act="revert" ${d.count && !state.saving ? '' : 'disabled'}>${icon('undo')}Revert</button>
       <button class="ui-btn primary" data-act="save" ${d.count && !state.saving ? '' : 'disabled'}>${icon(state.saving ? 'hourglass_empty' : 'save')}${state.saving ? 'Saving…' : 'Save changes'}</button>
