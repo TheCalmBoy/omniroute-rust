@@ -25,6 +25,7 @@ fn test_state() -> Arc<AppState> {
             strategy: Some("priority".into()),
             providers: vec!["alpha/model-a".into()],
             models: vec!["model-a".into()],
+            ..Default::default()
         }],
         None,
     );

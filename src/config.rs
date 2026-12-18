@@ -95,6 +95,37 @@ pub struct ComboConfig {
     pub providers: Vec<String>,
     #[serde(default)]
     pub models: Vec<String>,
+    /// Operator note shown on the combo row (display only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Extra same-candidate attempts after a retryable failure
+    /// (429/408/5xx), 0..=5; see `ComboRuntimeConfig`.
+    #[serde(default, alias = "maxRetries", alias = "retries")]
+    pub max_retries: u32,
+    /// Pause before each same-candidate retry, milliseconds, 0..=30000.
+    #[serde(default, alias = "retryDelayMs")]
+    pub retry_delay_ms: u64,
+    /// `false` returns a surviving 429 instead of trying the next
+    /// candidate. Absent = fail over (the historical behaviour).
+    #[serde(default, alias = "failoverOn429", skip_serializing_if = "Option::is_none")]
+    pub failover_on_429: Option<bool>,
+}
+
+impl ComboConfig {
+    /// The runtime behaviour the dispatch loop honours for this combo.
+    /// Out-of-range TOML values are clamped to the validated bounds
+    /// rather than failing config load.
+    pub fn runtime_config(&self) -> crate::server::combos_admin::ComboRuntimeConfig {
+        crate::server::combos_admin::ComboRuntimeConfig {
+            max_retries: self
+                .max_retries
+                .min(crate::server::combos_admin::MAX_COMBO_RETRIES),
+            retry_delay_ms: self
+                .retry_delay_ms
+                .min(crate::server::combos_admin::MAX_COMBO_RETRY_DELAY_MS),
+            failover_on_429: self.failover_on_429.unwrap_or(true),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]

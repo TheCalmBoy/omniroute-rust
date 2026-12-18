@@ -1066,6 +1066,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         .first()
         .and_then(|c| c.combo.clone())
         .unwrap_or_default();
+    // Combo runtime config (retries / retry delay / failover-on-429) of
+    // the outermost combo this request named; defaults (no retries, fail
+    // over) for a direct provider/model request.
+    let combo_runtime = if combo_name.is_empty() {
+        crate::server::combos_admin::ComboRuntimeConfig::default()
+    } else {
+        combo::combo_runtime_config(&state, &combo_name)
+    };
+    // Same-candidate retries already spent, per candidate index.
+    let mut retries_done = vec![0u32; candidates.len()];
 
     // pass 0 = normal dispatch; pass 1 = half-open probe (one candidate per
     // soft-skipped provider) run after every candidate of pass 0 failed.
@@ -1078,7 +1088,13 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         // upstream failure into "attempts: 0" hard failures for every combo
         // that happens to list that provider.
         let mut probed_providers: Vec<String> = Vec::new();
-        for cand in candidates.iter() {
+        // A queue, not a plain iteration: a retryable failure with retry
+        // budget left re-queues the same candidate at the front (marked
+        // `is_retry`, which bypasses the cooldown that failure recorded).
+        let mut queue: std::collections::VecDeque<(usize, bool)> =
+            (0..candidates.len()).map(|index| (index, false)).collect();
+        while let Some((cand_idx, is_retry)) = queue.pop_front() {
+            let cand = &candidates[cand_idx];
             if attempt_budget.exhausted() || Instant::now() >= deadline {
                 break 'passes;
             }
@@ -1114,7 +1130,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 }
                 probed_providers.push(cand.provider.clone());
             } else {
-                if !state.circuits.is_available(&cand.provider) {
+                if !is_retry && !state.circuits.is_available(&cand.provider) {
                     let wait = state.circuits.cooldown_remaining_ms(&cand.provider);
                     tracing::debug!(provider = %cand.provider, wait_ms = wait, "candidate skipped: circuit open / cooldown / concurrency");
                     skipped.push(format!(
@@ -1138,17 +1154,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 // same id. Skip only when every account of this provider is
                 // cooling — otherwise this candidate is still serviceable and
                 // the rotation below will pick a live account.
-                if state.circuits.is_model_cooling(&cand.provider, &cand.model) {
+                if !is_retry && state.circuits.is_model_cooling(&cand.provider, &cand.model) {
                     let accounts = state.accounts_for(&cand.provider);
-                    let any_live = (accounts.is_empty()
-                        && cand.pinned_connection_id.is_none())
+                    let any_live = (accounts.is_empty() && !cand.account_restricted())
                         || accounts.iter().any(|a| {
-                            // A pinned step lives or dies by its own
-                            // account's cooldown, never a sibling's.
-                            if let Some(pin) = &cand.pinned_connection_id {
-                                if &a.connection_id != pin {
-                                    return false;
-                                }
+                            // A pinned/subset step lives or dies by its own
+                            // accounts' cooldowns, never a sibling's.
+                            if !cand.account_allowed(&a.connection_id) {
+                                return false;
                             }
                             // An account with no cooldown of its own is live even
                             // if the provider-wide verdict is set.
@@ -1273,14 +1286,13 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 Option<String>,
             )> = None;
             let outcome = if is_opencode_free_lane(&cand.provider, &cand.model)
-                && cand.pinned_connection_id.as_deref().is_some_and(|pin| {
-                    !state
-                        .accounts_for(&cand.provider)
-                        .iter()
-                        .any(|account| account.connection_id == pin)
-                })
+                && cand.account_restricted()
+                && !state
+                    .accounts_for(&cand.provider)
+                    .iter()
+                    .any(|account| cand.account_allowed(&account.connection_id))
             {
-                // Pinned free-lane step whose connection is gone/disabled:
+                // Pinned/subset free-lane step whose connections are gone/disabled:
                 // skip the candidate (fail over) instead of reporting the
                 // lane's quota as spent.
                 AttemptOutcome::Undispatchable
@@ -1296,9 +1308,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     &attempt_budget,
                 )
                 .await;
-                let reason = match (&cand.decision_reason, &cand.pinned_connection_id) {
-                    (Some(decision), Some(_)) => Some(format!("{decision}+step-pinned")),
-                    (None, Some(_)) => Some("step-pinned".to_string()),
+                let restriction = if cand.pinned_connection_id.is_some() {
+                    Some("step-pinned")
+                } else if !cand.allowed_connection_ids.is_empty() {
+                    Some("step-subset")
+                } else {
+                    None
+                };
+                let reason = match (&cand.decision_reason, restriction) {
+                    (Some(decision), Some(tag)) => Some(format!("{decision}+{tag}")),
+                    (None, Some(tag)) => Some(tag.to_string()),
                     (decision, None) => decision.clone(),
                 };
                 AttemptOutcome::Dispatched(account, result, reason)
@@ -1323,6 +1342,8 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     &cand.provider,
                     Some(&cand.model),
                     cand.pinned_connection_id.as_deref(),
+                    &cand.allowed_connection_ids,
+                    is_retry,
                     &mut tried_keys,
                     queue_wait_ms,
                     reserved_tokens,
@@ -1527,6 +1548,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             "{}/{} (pinned connection {pin} unavailable; no sibling substituted)",
                             cand.provider, cand.model
                         ),
+                        None if !cand.allowed_connection_ids.is_empty() => format!(
+                            "{}/{} (none of the {} allowed connections available; no account outside the subset substituted)",
+                            cand.provider,
+                            cand.model,
+                            cand.allowed_connection_ids.len()
+                        ),
                         None => format!(
                             "{}/{} (no account left to draw)",
                             cand.provider, cand.model
@@ -1648,8 +1675,39 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         "free-lane quota exhausted after trying every credential; not cooling the model"
                     );
                     quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
+                    let status = err.status;
                     lanes.push((cand.provider.clone(), err.clone()));
                     last_err = Some(err);
+                    if !probe
+                        && combo_runtime.should_retry(status, retries_done[cand_idx])
+                        && !attempt_budget.exhausted()
+                        && Instant::now()
+                            + Duration::from_millis(combo_runtime.retry_delay_ms)
+                            < deadline
+                    {
+                        retries_done[cand_idx] += 1;
+                        tracing::warn!(
+                            provider = %cand.provider, model = %cand.model, status,
+                            retry = retries_done[cand_idx],
+                            max_retries = combo_runtime.max_retries,
+                            "combo retry: dispatching the same candidate again"
+                        );
+                        if combo_runtime.retry_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(
+                                combo_runtime.retry_delay_ms,
+                            ))
+                            .await;
+                        }
+                        queue.push_front((cand_idx, true));
+                        continue;
+                    }
+                    if combo_runtime.stops_chain(status) {
+                        tracing::warn!(
+                            provider = %cand.provider, model = %cand.model,
+                            "combo failover_on_429 is off; returning the 429 instead of trying the next candidate"
+                        );
+                        break 'passes;
+                    }
                     continue;
                 }
                 TryResult::Next(err) => {
@@ -1671,8 +1729,39 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             "free-lane quota or egress failure; not cooling the model"
                         );
                         quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
+                        let status = err.status;
                         lanes.push((cand.provider.clone(), err.clone()));
                         last_err = Some(err);
+                        if !probe
+                            && combo_runtime.should_retry(status, retries_done[cand_idx])
+                            && !attempt_budget.exhausted()
+                            && Instant::now()
+                                + Duration::from_millis(combo_runtime.retry_delay_ms)
+                                < deadline
+                        {
+                            retries_done[cand_idx] += 1;
+                            tracing::warn!(
+                                provider = %cand.provider, model = %cand.model, status,
+                                retry = retries_done[cand_idx],
+                                max_retries = combo_runtime.max_retries,
+                                "combo retry: dispatching the same candidate again"
+                            );
+                            if combo_runtime.retry_delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(
+                                    combo_runtime.retry_delay_ms,
+                                ))
+                                .await;
+                            }
+                            queue.push_front((cand_idx, true));
+                            continue;
+                        }
+                        if combo_runtime.stops_chain(status) {
+                            tracing::warn!(
+                                provider = %cand.provider, model = %cand.model,
+                                "combo failover_on_429 is off; returning the 429 instead of trying the next candidate"
+                            );
+                            break 'passes;
+                        }
                         continue;
                     }
                     let kind = FailureKind::from_status_and_message(err.status, &err.message);
@@ -1759,8 +1848,40 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     }
                     quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
                     let protected = cand.quota_only;
+                    let status = err.status;
                     lanes.push((cand.provider.clone(), err.clone()));
                     last_err = Some(err);
+                    if !probe
+                        && combo_runtime.should_retry(status, retries_done[cand_idx])
+                        && !attempt_budget.exhausted()
+                        && Instant::now()
+                            + Duration::from_millis(combo_runtime.retry_delay_ms)
+                            < deadline
+                    {
+                        retries_done[cand_idx] += 1;
+                        tracing::warn!(
+                            provider = %cand.provider, model = %cand.model, status,
+                            retry = retries_done[cand_idx],
+                            max_retries = combo_runtime.max_retries,
+                            "combo retry: dispatching the same candidate again"
+                        );
+                        if combo_runtime.retry_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(
+                                combo_runtime.retry_delay_ms,
+                            ))
+                            .await;
+                        }
+                        queue.push_front((cand_idx, true));
+                        continue;
+                    }
+                    if combo_runtime.stops_chain(status) {
+                        tracing::warn!(
+                            provider = %cand.provider, model = %cand.model,
+                            "combo failover_on_429 is off; returning the 429 instead of trying the next candidate"
+                        );
+                        break 'passes;
+                    }
+
                     // A spent reserve is the end of the chain, not a reason to
                     // spend the next one (protectedPriorityStopStatus.ts@v3.8.55).
                     if protected {
@@ -2738,6 +2859,10 @@ async fn admit_account(
     provider: &str,
     model: Option<&str>,
     pinned_connection_id: Option<&str>,
+    allowed_connection_ids: &[String],
+    // A combo retry of the same candidate bypasses the cooldown its own
+    // failure just recorded; quota and rate-limit gates still apply.
+    bypass_cooldown: bool,
     tried: &mut Vec<String>,
     queue_wait_ms: u64,
     reserved_tokens: u64,
@@ -2755,12 +2880,15 @@ async fn admit_account(
     // one deleted/disabled since the combo was written — has nothing to
     // draw: the candidate is skipped and the chain fails over to the next
     // candidate. A sibling account is never substituted.
-    if let Some(pin) = pinned_connection_id {
-        if !state
-            .accounts_for(provider)
-            .iter()
-            .any(|account| account.connection_id == pin)
-        {
+    if pinned_connection_id.is_some() || !allowed_connection_ids.is_empty() {
+        let any_allowed = state.accounts_for(provider).iter().any(|account| {
+            pinned_connection_id.is_none_or(|pin| account.connection_id == pin)
+                && (allowed_connection_ids.is_empty()
+                    || allowed_connection_ids
+                        .iter()
+                        .any(|id| id == &account.connection_id))
+        });
+        if !any_allowed {
             return Admit::NoAccount;
         }
     }
@@ -2853,18 +2981,26 @@ async fn admit_account(
                         continue;
                     }
                 }
+                if !allowed_connection_ids.is_empty()
+                    && !allowed_connection_ids
+                        .iter()
+                        .any(|id| id == &account.connection_id)
+                {
+                    continue;
+                }
                 let key = account.circuit_key(provider);
                 if tried.contains(&key) || exhausted.contains(&key) || busy_here.contains(&key) {
                     continue;
                 }
-                if state.circuits.cooldown_remaining_ms(&key) > 0 {
+                if !bypass_cooldown && state.circuits.cooldown_remaining_ms(&key) > 0 {
                     continue;
                 }
                 if let Some(m) = model {
-                    if state
-                        .circuits
-                        .account_model_cooldown_remaining_ms(provider, m, &key)
-                        > 0
+                    if !bypass_cooldown
+                        && state
+                            .circuits
+                            .account_model_cooldown_remaining_ms(provider, m, &key)
+                            > 0
                     {
                         continue;
                     }
@@ -2938,6 +3074,8 @@ async fn admit_account(
             );
             let selection_reason = if pinned_connection_id.is_some() {
                 crate::router::selection::SelectionReason::StepPinned
+            } else if !allowed_connection_ids.is_empty() {
+                crate::router::selection::SelectionReason::StepSubset
             } else {
                 selection_reason
             };
@@ -3037,16 +3175,16 @@ async fn try_free_lane_candidate(
         now_ms(),
         &seed,
     );
-    // A pinned step may only dispatch on its own connection: the anonymous
+    // A pinned/subset step may only dispatch on its own connection(s): the anonymous
     // `public` credential and sibling accounts are not substitutes. An
     // empty pool after filtering is the pinned connection being
     // unavailable; `begin` below reports it and the chain moves on.
-    if let Some(pin) = &cand.pinned_connection_id {
+    if cand.account_restricted() {
         credentials.retain(|credential| {
             credential
                 .account
                 .as_ref()
-                .is_some_and(|account| &account.connection_id == pin)
+                .is_some_and(|account| cand.account_allowed(&account.connection_id))
         });
     }
     let mut lane_session = crate::opencode_free::session_for(&seed, now_ms());
@@ -9398,6 +9536,8 @@ mod quota_dispatch_tests {
         a: AtomicU64,
         b: AtomicU64,
         fail: AtomicU64,
+        limited: AtomicU64,
+        flaky: AtomicU64,
     }
 
     fn ok_body() -> Value {
@@ -9509,6 +9649,28 @@ mod quota_dispatch_tests {
             .into_response()
     }
 
+    async fn lane_limited(axum::extract::State(lanes): axum::extract::State<Arc<Lanes>>) -> axum::response::Response {
+        lanes.limited.fetch_add(1, Ordering::SeqCst);
+        (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(json!({"error": {"message": "rate limited", "type": "rate_limit_error"}})),
+        )
+            .into_response()
+    }
+
+    /// 500 on the first hit, success after: the combo-retry lane.
+    async fn lane_flaky(axum::extract::State(lanes): axum::extract::State<Arc<Lanes>>) -> axum::response::Response {
+        if lanes.flaky.fetch_add(1, Ordering::SeqCst) == 0 {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"error": {"message": "flaky upstream exploded"}})),
+            )
+                .into_response()
+        } else {
+            axum::Json(ok_body()).into_response()
+        }
+    }
+
     /// Content, then a final usage chunk with no trailing blank line
     /// and no final newline, then close: the tail event must survive.
     async fn lane_no_trailing_blank() -> axum::response::Response {
@@ -9551,6 +9713,8 @@ mod quota_dispatch_tests {
             .route("/a/v1/chat/completions", axum::routing::post(lane_a))
             .route("/b/v1/chat/completions", axum::routing::post(lane_b))
             .route("/fail/v1/chat/completions", axum::routing::post(lane_fail))
+            .route("/limited/v1/chat/completions", axum::routing::post(lane_limited))
+            .route("/flaky/v1/chat/completions", axum::routing::post(lane_flaky))
             .route("/stream/v1/chat/completions", axum::routing::post(lane_stream))
             .route("/hang-after/v1/chat/completions", axum::routing::post(lane_hang_after_output))
             .route("/hang-none/v1/chat/completions", axum::routing::post(lane_hang_no_output))
@@ -9723,6 +9887,7 @@ mod quota_dispatch_tests {
             strategy: Some("priority".into()),
             providers: vec![format!("{ALPHA}/m1"), format!("{BETA}/m2")],
             models: vec![],
+            ..Default::default()
         };
         let state = state_for(quota_cfg(dir.path(), &base, vec![combo], true)).await;
         state
@@ -9770,6 +9935,7 @@ mod quota_dispatch_tests {
             default_model: None,
             tags: vec![],
             created_at_ms: 0,
+            ..Default::default()
         });
     }
 
@@ -9866,6 +10032,161 @@ mod quota_dispatch_tests {
         assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "beta served");
     }
 
+
+    fn runtime_combo(
+        state: &AppState,
+        name: &str,
+        targets: Vec<crate::server::combos_admin::ComboTarget>,
+        max_retries: u32,
+        failover_on_429: bool,
+    ) {
+        state.combos.upsert(crate::server::combos_admin::ManagedCombo {
+            id: format!("combo_test_{name}"),
+            name: name.to_string(),
+            strategy: Some("priority".into()),
+            targets,
+            max_retries,
+            failover_on_429,
+            ..Default::default()
+        });
+    }
+
+    fn subset_target(spec: &str, ids: &[&str]) -> crate::server::combos_admin::ComboTarget {
+        crate::server::combos_admin::ComboTarget {
+            target: spec.to_string(),
+            enabled: true,
+            allowed_connection_ids: ids.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// A subset step dispatches only inside its account subset; smart
+    /// selection still chooses among the listed accounts.
+    #[tokio::test]
+    async fn a_subset_step_serves_only_inside_its_subset() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        state.account_pools.write().unwrap().insert(
+            ALPHA.into(),
+            vec![
+                account("conn-a", &base, "a"),
+                account("conn-b", &base, "b"),
+                account("conn-fail", &base, "fail"),
+            ],
+        );
+        runtime_combo(
+            &state,
+            "subset",
+            vec![subset_target(&format!("{ALPHA}/m1"), &["conn-a", "conn-b"])],
+            0,
+            true,
+        );
+        for _ in 0..3 {
+            let resp = handle_chat(state.clone(), req("subset")).await;
+            assert_eq!(resp.status(), 200);
+        }
+        assert_eq!(
+            lanes.a.load(Ordering::SeqCst) + lanes.b.load(Ordering::SeqCst),
+            3,
+            "subset accounts serve"
+        );
+        assert_eq!(lanes.fail.load(Ordering::SeqCst), 0, "outside the subset never serves");
+        let rows = state.request_log_snapshot(10);
+        assert!(
+            rows.iter()
+                .any(|r| r.selection_reason.as_deref() == Some("step-subset")),
+            "log rows carry the subset reason: {:?}",
+            rows.iter().map(|r| &r.selection_reason).collect::<Vec<_>>()
+        );
+    }
+
+    /// When no subset account can serve, the step is skipped and the next
+    /// candidate serves — an outside account is not substituted.
+    #[tokio::test]
+    async fn an_unavailable_subset_fails_over_to_the_next_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-a", &base, "a")]);
+        runtime_combo(
+            &state,
+            "subset-gone",
+            vec![
+                subset_target(&format!("{ALPHA}/m1"), &["conn-gone", "conn-also-gone"]),
+                subset_target(&format!("{BETA}/m2"), &[]),
+            ],
+            0,
+            true,
+        );
+        let resp = handle_chat(state.clone(), req("subset-gone")).await;
+        assert_eq!(resp.status(), 200, "next candidate serves");
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 0, "outside account not substituted");
+        assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "beta served");
+    }
+
+    /// max_retries re-dispatches the same candidate after a retryable
+    /// failure, bypassing the cooldown that failure recorded.
+    #[tokio::test]
+    async fn combo_retries_redispatch_the_same_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        state
+            .account_pools
+            .write()
+            .unwrap()
+            .insert(ALPHA.into(), vec![account("conn-flaky", &base, "flaky")]);
+        runtime_combo(
+            &state,
+            "retrying",
+            vec![subset_target(&format!("{ALPHA}/m1"), &[])],
+            1,
+            true,
+        );
+        let resp = handle_chat(state.clone(), req("retrying")).await;
+        assert_eq!(resp.status(), 200, "the retry serves");
+        assert_eq!(lanes.flaky.load(Ordering::SeqCst), 2, "500 then retry then 200");
+    }
+
+    /// failover_on_429=false returns the 429 instead of trying the next
+    /// candidate; the default (true) fails over as before.
+    #[tokio::test]
+    async fn failover_on_429_toggle_governs_the_next_candidate() {
+        for (failover, expected_status, expected_beta) in [(false, 429, 0), (true, 200, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (base, lanes) = spawn_lanes().await;
+            let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+            state
+                .account_pools
+                .write()
+                .unwrap()
+                .insert(ALPHA.into(), vec![account("conn-limited", &base, "limited")]);
+            runtime_combo(
+                &state,
+                "limited-chain",
+                vec![
+                    subset_target(&format!("{ALPHA}/m1"), &[]),
+                    subset_target(&format!("{BETA}/m2"), &[]),
+                ],
+                0,
+                failover,
+            );
+            let resp = handle_chat(state.clone(), req("limited-chain")).await;
+            assert_eq!(resp.status(), expected_status, "failover_on_429={failover}");
+            assert_eq!(lanes.limited.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                lanes.b.load(Ordering::SeqCst),
+                expected_beta,
+                "beta hits with failover_on_429={failover}"
+            );
+        }
+    }
+
     /// A shared pool ceiling spent by one member gates every member at
     /// admission; the combo fails over instead of dispatching a sibling.
     #[tokio::test]
@@ -9877,6 +10198,7 @@ mod quota_dispatch_tests {
             strategy: Some("priority".into()),
             providers: vec![format!("{ALPHA}/m1"), format!("{BETA}/m2")],
             models: vec![],
+            ..Default::default()
         };
         let state = state_for(quota_cfg(dir.path(), &base, vec![combo], true)).await;
         state.account_pools.write().unwrap().insert(

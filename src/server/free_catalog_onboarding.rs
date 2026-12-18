@@ -1223,6 +1223,7 @@ async fn run(
             default_model: None,
             tags: Vec::new(),
             created_at_ms: 0,
+            ..Default::default()
         };
         if let Err(message) = validate_combo(&probe_combo) {
             return err(400, message);
@@ -1526,6 +1527,7 @@ async fn run(
             default_model: None,
             tags: vec!["free-catalog".to_string()],
             created_at_ms: 0,
+            ..Default::default()
         });
         if let Some(strategy) = &req.combo_strategy {
             combo.strategy = Some(strategy.clone());

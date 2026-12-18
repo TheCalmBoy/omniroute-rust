@@ -20,6 +20,13 @@ pub async fn not_found(uri: axum::http::Uri) -> axum::response::Response {
 /// `{"execute":true}` it also sends a one-token probe to every model in the
 /// resolved combo (the dashboard's Test button); without it this remains a
 /// cheap dry-run used by auto-combo duplication.
+///
+/// Two shapes: `{"model": "<saved combo or model>"}` resolves what is
+/// stored, and `{"combo": {…unsaved editor definition…}}` dry-runs edits
+/// that have not been saved yet (validated exactly like a save, including
+/// unknown-field rejection, but nothing is persisted and no round-robin
+/// cursor moves). Both answer with per-candidate `skipReason` and
+/// per-step `skipReasons`, plus the combo's effective `runtime` config.
 pub async fn combos_test(
     State(state): State<Arc<AppState>>,
     _headers: HeaderMap,
@@ -35,14 +42,89 @@ pub async fn combos_test(
         Ok(b) => b,
         Err(e) => return ApiError::new(400, format!("invalid JSON body: {e}")).into(),
     };
-    let Some(model) = body.get("model").and_then(|m| m.as_str()) else {
-        return ApiError::new(400, "missing required field: model").into();
-    };
     let execute = body
         .get("execute")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let candidates = combo::resolve_candidates(&state, model);
+    // Unsaved editor definition, when present, wins over `model`: it is
+    // the chain the operator is looking at, saved or not.
+    let unsaved = match body.get("combo") {
+        Some(value) => {
+            let unknown = crate::server::combos_admin::unknown_combo_fields(value);
+            if !unknown.is_empty() {
+                return ApiError::new(
+                    400,
+                    format!(
+                        "unknown combo field(s): {} (the gateway does not honour them; remove them instead of saving a control that does nothing)",
+                        unknown.join(", ")
+                    ),
+                )
+                .into();
+            }
+            let combo_def: crate::server::combos_admin::ManagedCombo =
+                match serde_json::from_value(value.clone()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return ApiError::new(400, format!("invalid combo: {e}")).into();
+                    }
+                };
+            if let Err(message) = crate::server::combos_admin::validate_combo(&combo_def) {
+                return ApiError::new(400, message).into();
+            }
+            if let Err(message) = crate::server::combos_admin::validate_combo_pins(
+                &combo_def,
+                |pin| {
+                    state
+                        .provider_connections
+                        .get(pin)
+                        .map(|connection| connection.provider)
+                },
+                |provider| state.registry.contains(provider),
+            ) {
+                return ApiError::new(400, message).into();
+            }
+            Some(combo_def)
+        }
+        None => None,
+    };
+    let model_owned;
+    let model = match (&unsaved, body.get("model").and_then(|m| m.as_str())) {
+        (Some(combo_def), _) => {
+            model_owned = combo_def.name.clone();
+            model_owned.as_str()
+        }
+        (None, Some(model)) => model,
+        (None, None) => {
+            return ApiError::new(400, "missing required field: model (or combo)").into();
+        }
+    };
+    let candidates = match &unsaved {
+        Some(combo_def) => combo::resolve_unsaved_combo(&state, combo_def),
+        None => combo::resolve_candidates(&state, model),
+    };
+    // Effective runtime config + per-step skip reasons. For a saved model
+    // that is not a combo there is no step list; candidates still carry
+    // their own skipReason below.
+    let saved_def = unsaved.clone().or_else(|| {
+        state
+            .combos
+            .list()
+            .into_iter()
+            .find(|c| c.name == model.strip_prefix("combo/").unwrap_or(model))
+    });
+    let runtime = match &unsaved {
+        Some(combo_def) => combo_def.runtime_config(),
+        None => combo::combo_runtime_config(&state, model),
+    };
+    let skip_reasons: Vec<Value> = saved_def
+        .as_ref()
+        .map(|combo_def| {
+            combo::combo_step_skip_reasons(&state, combo_def, &candidates)
+                .into_iter()
+                .map(|skip| json!({"target": skip.target, "reason": skip.reason}))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut chain: Vec<Value> = candidates
         .iter()
         .map(|c| {
@@ -53,6 +135,7 @@ pub async fn combos_test(
                 "position": c.position,
                 "available": state.circuits.is_available(&c.provider),
                 "modelBanned": state.circuits.is_model_banned(&c.provider, &c.model),
+                "skipReason": combo::candidate_skip_reason(&state, c),
             })
         })
         .collect();
@@ -161,6 +244,13 @@ pub async fn combos_test(
         axum::Json(json!({
             "model": model,
             "executed": execute,
+            "unsaved": unsaved.is_some(),
+            "runtime": {
+                "max_retries": runtime.max_retries,
+                "retry_delay_ms": runtime.retry_delay_ms,
+                "failover_on_429": runtime.failover_on_429,
+            },
+            "skipReasons": skip_reasons,
             "candidates": chain,
             "summary": if execute { json!({"total": tested, "passed": passed, "failed": tested - passed}) } else { Value::Null },
         })),

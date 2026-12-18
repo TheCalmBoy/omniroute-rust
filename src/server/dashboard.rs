@@ -1611,7 +1611,10 @@ pub async fn combos_managed(
         .combos
         .iter()
         .map(|c| {
-            let strategy = c.strategy.clone().unwrap_or_else(|| "priority".into());
+            let strategy = c
+                .strategy
+                .clone()
+                .unwrap_or_else(|| state.default_combo_strategy());
             let supports_vision = crate::router::combo::resolve_candidates(&state, &c.name)
                 .iter()
                 .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_vision);
@@ -1628,6 +1631,10 @@ pub async fn combos_managed(
                 "source": "config",
                 "category": if crate::router::combo::is_deterministic_strategy(&strategy) { "deterministic" } else { "smart" },
                 "tags": [],
+                "description": c.description,
+                "max_retries": c.max_retries,
+                "retry_delay_ms": c.retry_delay_ms,
+                "failover_on_429": c.failover_on_429.unwrap_or(true),
                 "default_model": c.models.first(),
                 "supportsVision": supports_vision,
                 "supportsPdf": supports_pdf,
@@ -1638,7 +1645,10 @@ pub async fn combos_managed(
         })
         .collect();
     for c in state.combos.list() {
-        let strategy = c.strategy.clone().unwrap_or_else(|| "priority".into());
+        let strategy = c
+            .strategy
+            .clone()
+            .unwrap_or_else(|| state.default_combo_strategy());
         let supports_vision = crate::router::combo::resolve_candidates(&state, &c.name)
             .iter()
             .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_vision);
@@ -1651,8 +1661,12 @@ pub async fn combos_managed(
             // The step list the editor hydrates from (steps.ts@v3.8.55).
             "targets": c.targets,
             "source": "managed",
-            "category": if c.is_deterministic() { "deterministic" } else { "smart" },
+            "category": if crate::router::combo::is_deterministic_strategy(&strategy) { "deterministic" } else { "smart" },
             "tags": c.tags, "default_model": c.default_model,
+            "description": c.description,
+            "max_retries": c.max_retries,
+            "retry_delay_ms": c.retry_delay_ms,
+            "failover_on_429": c.failover_on_429,
             "supportsVision": supports_vision,
             "supportsPdf": supports_pdf,
             "modalities": if supports_pdf { serde_json::json!(["text", "image", "pdf"]) } else if supports_vision { serde_json::json!(["text", "image"]) } else { serde_json::json!(["text"]) },
@@ -1676,6 +1690,22 @@ pub async fn combos_upsert(
     use axum::response::IntoResponse as _;
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
+    }
+    // Reject fields the gateway does not honour (concurrency, per-step
+    // timeouts, …) instead of silently dropping them: a saved control
+    // that does nothing is worse than a 400 that says so.
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        let unknown = crate::server::combos_admin::unknown_combo_fields(&value);
+        if !unknown.is_empty() {
+            return crate::errors::ApiError::new(
+                400,
+                format!(
+                    "unknown combo field(s): {} (the gateway does not honour them; remove them instead of saving a control that does nothing)",
+                    unknown.join(", ")
+                ),
+            )
+            .into();
+        }
     }
     let mut combo: crate::server::combos_admin::ManagedCombo = match serde_json::from_slice(&bytes) {
         Ok(c) => c,
