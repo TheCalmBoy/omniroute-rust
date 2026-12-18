@@ -1392,7 +1392,8 @@ PAGES.compression = {
           <input type="number" id="cp-auto-tokens" min="0" step="1000" inputmode="numeric">
           <span class="muted small">Very large prompts switch to the engine on the right instead of your preset.</span></div>
         <div class="cp-field"><label for="cp-auto-mode">Engine for very large prompts</label>
-          <select id="cp-auto-mode">${['lite','standard','rtk','aggressive','ultra','lrc'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select></div>
+          <select id="cp-auto-mode">${[['off','Off — no stronger engine'],['lite','Lite — whitespace cleanup'],['standard','Caveman — strip filler words'],['rtk','RTK — cut command output'],['aggressive','Aggressive — summarise old turns'],['ultra','Ultra — drop low-scoring content'],['lrc','LRC — shrink old history']].map(([m,label]) => `<option value="${m}">${label}</option>`).join('')}</select>
+          <span class="muted small">Name of the engine very large prompts switch to.</span></div>
         <div class="cp-field"><label for="cp-minlen">Leave messages shorter than (characters)</label>
           <input type="number" id="cp-minlen" min="0" inputmode="numeric">
           <span class="muted small">Shorter messages are left alone.</span></div>
@@ -1411,6 +1412,9 @@ PAGES.compression = {
     const prim = window.uiPrimitives;
     const notify = (msg, ok = true) => { if (prim) prim.toast(msg, ok); else toast(msg, ok); };
     let c = null;
+    const validCaveman = (v) => ['lite','full','ultra'].includes(v) ? v : 'lite';
+    const validAutoMode = (v) => v === 'caveman' ? 'standard'
+      : ['off','lite','standard','rtk','aggressive','ultra','lrc'].includes(v) ? v : 'lite';
     document.addEventListener('input', (e) => { if (e.target && /^(c-enabled|cp-)/.test(e.target.id || '')) { try { refreshPresetState(); } catch (_) {} } });
     document.addEventListener('change', (e) => { if (e.target && /^(c-enabled|cp-)/.test(e.target.id || '')) { try { refreshPresetState(); } catch (_) {} } });
 
@@ -1463,8 +1467,8 @@ PAGES.compression = {
       engineSet = new Set(Array.isArray(set.engines) ? set.engines : (set.mode ? [set.mode] : []));
       expandedEngines = new Set(engineSet);
       const put = (id, v) => { const el = $(id); if (el && v !== undefined && v !== null) el.value = v; };
-      put('cp-auto-tokens', set.autoTokens); put('cp-auto-mode', set.autoMode);
-      put('cp-caveman', set.caveman); put('cp-minlen', set.minLen);
+      put('cp-auto-tokens', set.autoTokens); put('cp-auto-mode', validAutoMode(set.autoMode));
+      put('cp-caveman', validCaveman(set.caveman)); put('cp-minlen', set.minLen);
       put('cp-ultra-rate', set.ultraRate); put('cp-ultra-score', set.ultraScore);
       put('cp-rtk-lines', set.rtkLines); put('cp-lrc-profile', set.lrcProfile);
       if (set.preserve !== undefined && $('cp-preserve')) $('cp-preserve').checked = !!set.preserve;
@@ -1569,7 +1573,7 @@ PAGES.compression = {
           '<span class="muted small">Uses the message-length and system-prompt settings under Advanced below.</span>'],
         ['Caveman', 'standard', 'Rule-based prose compression; respects preserve-system and min length.',
           `<div class="cp-field"><label for="cp-caveman">Caveman intensity</label>
-             <select id="cp-caveman">${['lite','full','ultra'].map((m) => `<option value="${m}"${m === 'lite' ? ' selected' : ''}>${m}</option>`).join('')}</select>
+             <select id="cp-caveman">${[['lite','Lite — light filler removal'],['full','Full — stronger filler removal'],['ultra','Ultra — maximum filler removal']].map(([m,label]) => `<option value="${m}"${m === 'lite' ? ' selected' : ''}>${label}</option>`).join('')}</select>
              <span class="muted small">Higher removes more filler words from prose. Saves more, but wording changes more. Default: lite.</span></div>`],
         ['RTK', 'rtk', 'Command-output filtering: caps lines per tool result, drops noise lines.',
           `<div class="cp-field"><label for="cp-rtk-lines">RTK max lines per tool result</label>
@@ -1627,7 +1631,7 @@ PAGES.compression = {
           </div>`;
         }).join('');
         // restore config values after re-render
-        const vals = { 'cp-caveman': c.caveman_intensity || 'lite', 'cp-rtk-lines': c.rtk_max_lines ?? 120,
+        const vals = { 'cp-caveman': validCaveman(c.caveman_intensity), 'cp-rtk-lines': c.rtk_max_lines ?? 120,
           'cp-ultra-rate': c.ultra_compression_rate ?? 0.5, 'cp-ultra-score': c.ultra_min_score ?? 0.3,
           'cp-lrc-profile': c.lrc_profile || 'balanced' };
         // keep unsaved edits: only fill when empty-ish first render handled by tune init below
@@ -1663,8 +1667,8 @@ PAGES.compression = {
       renderEngines(); renderLrcFields();
       // Advanced fields (all backend-honoured)
       $('cp-auto-tokens').value = c.auto_trigger_tokens ?? 0;
-      $('cp-auto-mode').value = c.auto_trigger_mode || 'lite';
-      if ($('cp-caveman')) $('cp-caveman').value = c.caveman_intensity || 'lite';
+      $('cp-auto-mode').value = validAutoMode(c.auto_trigger_mode);
+      if ($('cp-caveman')) $('cp-caveman').value = validCaveman(c.caveman_intensity);
       $('cp-minlen').value = c.min_message_length ?? 50;
       if ($('cp-ultra-rate')) $('cp-ultra-rate').value = c.ultra_compression_rate ?? 0.5;
       if ($('cp-ultra-score')) $('cp-ultra-score').value = c.ultra_min_score ?? 0.3;
@@ -1695,7 +1699,7 @@ PAGES.compression = {
           const config = {
             enabled: $('c-enabled').checked, default_mode: engine,
             lrc_profile: ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced',
-            caveman_intensity: ($('cp-caveman') || {}).value || c.caveman_intensity || 'lite',
+            caveman_intensity: validCaveman(($('cp-caveman') || {}).value || c.caveman_intensity),
             rtk_max_lines: Number(($('cp-rtk-lines') || {}).value) || c.rtk_max_lines || 120,
             ultra_compression_rate: Number(($('cp-ultra-rate') || {}).value) || c.ultra_compression_rate || 0.5,
             ultra_min_score: Number(($('cp-ultra-score') || {}).value) || c.ultra_min_score || 0.3,
@@ -1763,7 +1767,7 @@ PAGES.compression = {
         const profile = ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced';
         const val = (k, fb) => keep[k] !== undefined ? keep[k] : (c[k] ?? fb);
         const sel = (k, label, opts, brief) => {
-          const v = val(k, 'preset');
+          const rawV = val(k, 'preset'); const v = opts.includes(rawV) ? rawV : 'preset';
           const resolved = LRC_PRESET[profile][k];
           return `<div class="cp-field"><label for="cp-${k}">${label}</label>
             <select id="cp-${k}" data-lrc="${k}">${opts.map((o) => `<option value="${o}" ${o === v ? 'selected' : ''}>${o === 'preset' ? esc(LRC_OPT_LABEL[resolved]) + ' (from ' + esc(profile) + ')' : esc(LRC_OPT_LABEL[o] || o)}</option>`).join('')}</select>
@@ -1858,8 +1862,8 @@ PAGES.compression = {
         default_mode: activeMode || c.default_mode,
         lrc_profile: ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced',
         auto_trigger_tokens: num('cp-auto-tokens'),
-        auto_trigger_mode: $('cp-auto-mode').value,
-        caveman_intensity: ($('cp-caveman') || {}).value || c.caveman_intensity || 'lite',
+        auto_trigger_mode: validAutoMode($('cp-auto-mode').value),
+        caveman_intensity: validCaveman(($('cp-caveman') || {}).value || c.caveman_intensity),
         min_message_length: num('cp-minlen'),
         ultra_compression_rate: num('cp-ultra-rate') ?? c.ultra_compression_rate,
         ultra_min_score: num('cp-ultra-score') ?? c.ultra_min_score,
