@@ -1171,8 +1171,13 @@ fn candidates_for_combo(
     if groups.is_empty() {
         return None;
     }
-    let mut cands: Vec<Candidate> =
-        order_groups_with_features(state, strategy.unwrap_or("priority"), groups, features)
+    let default_strategy = state.default_combo_strategy();
+    let mut cands: Vec<Candidate> = order_groups_with_features(
+        state,
+        strategy.unwrap_or(&default_strategy),
+        groups,
+        features,
+    )
         .into_iter()
         .flat_map(|group| group.candidates)
         .collect();
@@ -1350,9 +1355,10 @@ fn expand_groups(
                 chain.pop();
                 // The nested combo's own strategy orders its members first;
                 // the resulting block is then one step of this combo.
+                let default_strategy = state.default_combo_strategy();
                 let ordered = order_groups_with_features(
                     state,
-                    nested.strategy.as_deref().unwrap_or("priority"),
+                    nested.strategy.as_deref().unwrap_or(&default_strategy),
                     visible_groups(state, inner),
                     features,
                 );

@@ -1697,7 +1697,13 @@ pub async fn combos_upsert(
         return crate::errors::ApiError::new(400, message).into();
     }
     combo.name = combo.name.trim().to_string();
-    let saved = state.combos.upsert(combo);
+    let saved = match state.combos.try_upsert(combo) {
+        Ok(saved) => saved,
+        Err(e) => {
+            state.audit("combo.upsert", "persist failed", false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
     // Echo the expanded step list: a step may name another combo or an
     // `auto/*` virtual combo, and the operator needs to see what that resolves
     // to right now (an empty list means every step was unknown or hidden).
@@ -1729,8 +1735,15 @@ pub async fn combos_patch(
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
     if let Some(enabled) = patch.get("enabled").and_then(|e| e.as_bool()) {
-        if !state.combos.set_enabled(&id, enabled) {
-            return crate::errors::ApiError::new(404, "combo not found (config combos are read-only)").into();
+        match state.combos.set_enabled(&id, enabled) {
+            Ok(true) => {}
+            Ok(false) => {
+                return crate::errors::ApiError::new(404, "combo not found (config combos are read-only)").into();
+            }
+            Err(e) => {
+                state.audit("combo.toggle", format!("id={id} persist failed"), false);
+                return crate::errors::ApiError::new(500, e).into();
+            }
         }
         state.audit("combo.toggle", format!("id={id} enabled={enabled}"), true);
     }
@@ -1751,11 +1764,16 @@ pub async fn combos_delete(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    if state.combos.remove(&id) {
-        state.audit("combo.remove", format!("id={id}"), true);
-        (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true }))).into_response()
-    } else {
-        crate::errors::ApiError::new(404, "combo not found").into()
+    match state.combos.remove(&id) {
+        Ok(true) => {
+            state.audit("combo.remove", format!("id={id}"), true);
+            (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true }))).into_response()
+        }
+        Ok(false) => crate::errors::ApiError::new(404, "combo not found").into(),
+        Err(e) => {
+            state.audit("combo.remove", format!("id={id} persist failed"), false);
+            crate::errors::ApiError::new(500, e).into()
+        }
     }
 }
 
@@ -1994,7 +2012,13 @@ pub async fn provider_quotas_upsert(
     if let Some(v) = body.get("concurrent").and_then(|v| v.as_u64()) {
         o.concurrent = Some(v);
     }
-    let saved = state.quota_overrides.upsert(o);
+    let saved = match state.quota_overrides.try_upsert(o) {
+        Ok(saved) => saved,
+        Err(e) => {
+            state.audit("quota.upsert", format!("provider={provider} persist failed"), false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
     state.audit("quota.upsert", format!("provider={provider}"), true);
     (
         StatusCode::OK,
@@ -2475,6 +2499,7 @@ mod combo_log_filter_tests {
             provider: Some("p".into()),
             account: None,
             requester: None,
+            api_key_id: None,
             endpoint: "/v1/chat/completions".into(),
             reasoning_effort: None,
             client_ip: None,
@@ -2543,6 +2568,7 @@ mod combo_attribution_tests {
             provider: None,
             account: None,
             requester: None,
+            api_key_id: None,
             endpoint: String::new(),
             reasoning_effort: None,
             client_ip: None,

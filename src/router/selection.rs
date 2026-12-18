@@ -221,7 +221,6 @@ pub fn affinity_for_request(
     body: &Value,
     est_prompt_tokens: u64,
 ) -> (AffinityKey, u64) {
-    let prefix_hash = stable_prefix_hash(body);
     let explicit = session_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -232,8 +231,14 @@ pub fn affinity_for_request(
                 .filter(|s| !s.is_empty())
         });
     let key = match explicit {
-        Some(id) => hash_hex(&[b"session", id.as_bytes(), prefix_hash.as_bytes()]),
+        // An explicit session/cache key IS the conversation identity.
+        // Mixing in the prefix hash meant a dynamic system prompt (date,
+        // cwd, git status — all common in agent harnesses) or a tool-set
+        // change orphaned the pin every turn despite the client naming
+        // the session. Pin scope already includes provider+model.
+        Some(id) => hash_hex(&[b"session", id.as_bytes()]),
         None => {
+            let prefix_hash = stable_prefix_hash(body);
             let user = body
                 .get("user")
                 .and_then(Value::as_str)
@@ -513,6 +518,17 @@ impl SelectionStore {
         let mut inner = self.lock();
         let pin_key = Self::pin_key(provider, model, key);
         let group = config.group_of(account_key).to_string();
+        // An expired pin is a cold cache, however it is served now:
+        // counting it warm inflated hit/savings stats and revived pins
+        // the TTL had already retired.
+        let ttl_ms = config.affinity_ttl_seconds.saturating_mul(1_000);
+        let expired = inner
+            .pins
+            .get(&pin_key)
+            .is_some_and(|pin| now_ms.saturating_sub(pin.last_seen_ms) > ttl_ms);
+        if expired {
+            inner.pins.remove(&pin_key);
+        }
         let existing_warm = inner
             .pins
             .get(&pin_key)
@@ -728,12 +744,14 @@ impl SelectionStore {
                 }
             }
             score -= account.cost as f64 * 0.05;
-            if !pin_critical {
-                match warmth(account) {
-                    Warmth::Same => score += bonus + config.hysteresis,
-                    Warmth::Group => score += bonus * 0.9 + config.hysteresis * 0.5,
-                    Warmth::Cold => {}
-                }
+            match warmth(account) {
+                // Quota-critical pinned account loses its own bonus, but a
+                // same-org sibling still holds the shared cache warm and
+                // must keep its group bonus — stripping both sent the
+                // conversation cold when a warm sibling was available.
+                Warmth::Same if !pin_critical => score += bonus + config.hysteresis,
+                Warmth::Group => score += bonus * 0.9 + config.hysteresis * 0.5,
+                _ => {}
             }
             if pin.is_none() && bonus > 0.0 {
                 // Weighted rendezvous for conversations worth pinning:
@@ -770,11 +788,11 @@ impl SelectionStore {
     pub fn snapshot_json(&self, config: &SelectionConfig, now_ms: u64) -> Value {
         let mut inner = self.lock();
         let ttl_ms = config.affinity_ttl_seconds.saturating_mul(1_000);
-        if ttl_ms > 0 {
-            inner
-                .pins
-                .retain(|_, pin| now_ms.saturating_sub(pin.last_seen_ms) <= ttl_ms);
-        }
+        // ttl 0 = affinity disabled: no pin is live, and stale pins must
+        // not linger in the persisted file or the reported count.
+        inner
+            .pins
+            .retain(|_, pin| ttl_ms > 0 && now_ms.saturating_sub(pin.last_seen_ms) <= ttl_ms);
         let stats = &inner.stats;
         let pinned_selections = stats.affinity_hits
             + stats.affinity_group_hits
@@ -851,6 +869,47 @@ mod tests {
         let (k4, _) = affinity_for_request(Some("sess-1"), &turn2, 10_000);
         assert_eq!(k3, k4);
         assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn explicit_session_survives_dynamic_system_prompt() {
+        let turn1 = json!({"system":"date: 2026-12-18","messages":[{"role":"user","content":"hi"}]});
+        let turn2 = json!({"system":"date: 2026-12-19","tools":[{"name":"new"}],
+            "messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},
+                        {"role":"user","content":"next"}]});
+        let (k1, _) = affinity_for_request(Some("sess-9"), &turn1, 10_000);
+        let (k2, _) = affinity_for_request(Some("sess-9"), &turn2, 10_000);
+        assert_eq!(k1, k2, "session identity must not depend on prefix bytes");
+        let (k3, _) = affinity_for_request(Some("sess-10"), &turn1, 10_000);
+        assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn critical_pin_still_prefers_warm_group_sibling() {
+        let store = SelectionStore::default();
+        let mut config = SelectionConfig::default();
+        config.cache_groups.insert("conn-0".into(), "org-a".into());
+        config.cache_groups.insert("conn-1".into(), "org-a".into());
+        let k = key("conv");
+        store.record_served(&config, "p", "m", &k, "conn-0", 100_000, 1_000);
+        let mut pool = accounts(3, 0.9);
+        pool[0].headroom = 0.01; // pinned account quota-critical
+        let (index, reason) = store.select(&config, "p", "m", &k, 100_000, &pool, 0, 2_000);
+        assert_eq!(pool[index].account_key, "conn-1");
+        assert_eq!(reason, SelectionReason::AffinityGroup);
+    }
+
+    #[test]
+    fn expired_pin_served_again_counts_cold_not_warm() {
+        let store = SelectionStore::default();
+        let config = SelectionConfig { affinity_ttl_seconds: 60, ..SelectionConfig::default() };
+        let k = key("conv");
+        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 1_000);
+        // Same account, but past TTL: cold ingest, no cache-saved credit.
+        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 200_000);
+        let snap = store.snapshot_json(&config, 200_000);
+        assert_eq!(snap["estCacheSavedTokens"], 0);
+        assert_eq!(snap["pins"], 1);
     }
 
     #[test]

@@ -25,20 +25,10 @@ impl Default for RtkConfig {
 }
 
 fn is_progress_bar_line(line: &str) -> bool {
-    let t = line.trim();
-    if t.is_empty() {
-        return false;
-    }
-    // percent progress: [####----] 50% | 33% | 12/20 files
-    if t.starts_with('[') && (t.contains('%') || t.contains(']')) && t.contains(['#', '=', '-']) {
-        return true;
-    }
-    let barish = t
-        .chars()
-        .filter(|c| matches!(*c, '#' | '=' | '-' | '|' | '/' | '\\' | '>' | '<' | '_' | '.'))
-        .count();
-    let total = t.chars().count();
-    total > 0 && barish * 100 / total >= 60
+    // Shared strict predicate: the old local heuristic deleted any
+    // bracketed line containing `-`/`=` — timestamped log lines and
+    // LRC elision markers included.
+    crate::compression::lrc::filter::is_progress_line(line)
 }
 
 
@@ -75,6 +65,11 @@ fn cap_lines(text: &str, max_lines: usize) -> (String, bool) {
     if max_lines == 0 || lines.len() <= max_lines {
         return (text.to_string(), false);
     }
+    if max_lines == 1 {
+        // Marker alone: head+marker+tail would be 3 lines, and each
+        // re-application would rewrite the elided count.
+        return (format!("... [{} lines elided] ...", lines.len()), true);
+    }
     let kept = max_lines - 1;
     let head = kept * 2 / 3;
     let tail = kept - head;
@@ -92,7 +87,11 @@ fn dedupe_consecutive_lines(text: &str) -> (String, bool) {
     let mut out: Vec<&str> = Vec::new();
     let mut changed = false;
     for line in text.split('\n') {
-        if out.last() == Some(&line) {
+        let structural = {
+            let t = line.trim();
+            t.is_empty() || t.chars().all(|c| !c.is_alphanumeric())
+        };
+        if !structural && out.last() == Some(&line) {
             changed = true;
             continue;
         }
@@ -110,24 +109,9 @@ pub fn rtk_compress_tool_text(text: &str, cfg: &RtkConfig) -> (String, Vec<Strin
     let document_like = is_document_like_read(text);
     let mut out = text.to_string();
 
-    // ANSI strip
-    if out.contains('\x1b') {
-        let mut cleaned = String::with_capacity(out.len());
-        let mut chars = out.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' {
-                if chars.peek() == Some(&'[') {
-                    for c2 in chars.by_ref() {
-                        if c2.is_ascii_alphabetic() {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                continue;
-            }
-            cleaned.push(c);
-        }
+    // ANSI strip (shared grammar-correct implementation)
+    let (cleaned, changed) = crate::compression::lrc::filter::strip_ansi(&out);
+    if changed {
         out = cleaned;
         techniques.push("rtk-ansi-strip".to_string());
     }
@@ -256,6 +240,26 @@ mod tests {
         let (out, techniques) = rtk_compress_tool_text(&text, &RtkConfig::default());
         assert!(!out.contains("lines elided"), "document reads keep their middle");
         assert!(techniques.iter().all(|t| t != "rtk-cap"));
+    }
+
+    #[test]
+    fn bracketed_log_lines_and_lrc_markers_survive() {
+        let text = "[2026-12-18] INFO started\n[omni-elided 100 lines \u{b7} 5000 chars \u{b7} sha8=abcd1234]\n[#####-----] 50%\ndone";
+        let (out, _) = rtk_compress_tool_text(text, &RtkConfig::default());
+        assert!(out.contains("[2026-12-18] INFO started"), "{out}");
+        assert!(out.contains("[omni-elided 100 lines"), "{out}");
+        assert!(!out.contains("50%"), "{out}");
+        assert!(out.contains("done"));
+    }
+
+    #[test]
+    fn cap_of_one_line_is_idempotent() {
+        let cfg = RtkConfig { max_lines_per_result: 1, enabled_filters: true };
+        let text = "$ npm test\nline a\nline b\nline c";
+        let (once, _) = rtk_compress_tool_text(text, &cfg);
+        let (twice, _) = rtk_compress_tool_text(&once, &cfg);
+        assert_eq!(once.lines().count(), 1, "{once}");
+        assert_eq!(once, twice);
     }
 
     #[test]

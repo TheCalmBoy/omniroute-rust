@@ -316,8 +316,36 @@ impl ComboStore {
         Self { combos: RwLock::new(combos), path }
     }
 
-    fn persist(&self, list: &[ManagedCombo]) {
-        let _ = std::fs::write(&self.path, serde_json::to_string_pretty(list).unwrap_or_default());
+    fn persist(&self, list: &[ManagedCombo]) -> Result<(), String> {
+        // Atomic replace (unique tmp + fsync + rename), never a truncating
+        // `fs::write`: a crash mid-write used to leave combos.json torn,
+        // and the loader's parse-or-default then silently dropped every
+        // managed combo on the next boot.
+        let text = serde_json::to_string_pretty(list)
+            .map_err(|e| format!("failed to serialize combos: {e}"))?;
+        crate::write_secret_file(&self.path, &text)
+            .map_err(|e| format!("failed to persist combos to {}: {e}", self.path.display()))
+    }
+
+    /// Apply one mutation under the write lock and persist before
+    /// reporting success. The old clone-persist-swap shape lost concurrent
+    /// updates (last swap wins) and ignored write errors, so the dashboard
+    /// confirmed saves a restart would undo. A persist error rolls the
+    /// in-memory list back and surfaces to the caller.
+    fn mutate<T>(
+        &self,
+        apply: impl FnOnce(&mut Vec<ManagedCombo>) -> Option<T>,
+    ) -> Result<Option<T>, String> {
+        let mut list = self.combos.write().unwrap_or_else(|e| e.into_inner());
+        let backup = list.clone();
+        let Some(out) = apply(&mut list) else {
+            return Ok(None);
+        };
+        if let Err(e) = self.persist(&list) {
+            *list = backup;
+            return Err(e);
+        }
+        Ok(Some(out))
     }
 
     pub fn list(&self) -> Vec<ManagedCombo> {
@@ -328,50 +356,52 @@ impl ComboStore {
         self.list().into_iter().find(|c| c.id == id || c.name == id)
     }
 
-    pub fn upsert(&self, mut combo: ManagedCombo) -> ManagedCombo {
+    /// Best-effort wrapper for tests/internal seeding; handlers use
+    /// [`Self::try_upsert`] so a persist failure is a 500, not a combo
+    /// that vanishes on restart.
+    pub fn upsert(&self, combo: ManagedCombo) -> ManagedCombo {
+        self.try_upsert(combo)
+            .unwrap_or_else(|e| panic!("combo upsert failed to persist: {e}"))
+    }
+
+    pub fn try_upsert(&self, mut combo: ManagedCombo) -> Result<ManagedCombo, String> {
         combo.normalize();
-        let mut list = self.list();
         if combo.id.is_empty() {
             combo.id = format!("combo_{}", crate::server::security::random_id(8));
         }
         if combo.created_at_ms == 0 {
             combo.created_at_ms = crate::server::security::now_ms();
         }
-        match list.iter_mut().find(|c| c.id == combo.id) {
-            Some(slot) => *slot = combo.clone(),
-            None => list.push(combo.clone()),
-        }
-        self.persist(&list);
-        *self.combos.write().unwrap_or_else(|e| e.into_inner()) = list;
-        combo
+        let saved = self
+            .mutate(|list| {
+                match list.iter_mut().find(|c| c.id == combo.id) {
+                    Some(slot) => *slot = combo.clone(),
+                    None => list.push(combo.clone()),
+                }
+                Some(combo)
+            })?
+            .expect("upsert always applies");
+        Ok(saved)
     }
 
-    pub fn remove(&self, id: &str) -> bool {
-        let mut list = self.list();
-        let before = list.len();
-        list.retain(|c| c.id != id && c.name != id);
-        let removed = list.len() != before;
-        if removed {
-            self.persist(&list);
-            *self.combos.write().unwrap_or_else(|e| e.into_inner()) = list;
-        }
-        removed
+    pub fn remove(&self, id: &str) -> Result<bool, String> {
+        Ok(self
+            .mutate(|list| {
+                let before = list.len();
+                list.retain(|c| c.id != id && c.name != id);
+                (list.len() != before).then_some(())
+            })?
+            .is_some())
     }
 
-    pub fn set_enabled(&self, id: &str, enabled: bool) -> bool {
-        let mut list = self.list();
-        let found = match list.iter_mut().find(|c| c.id == id || c.name == id) {
-            Some(c) => {
-                c.enabled = enabled;
-                true
-            }
-            None => false,
-        };
-        if found {
-            self.persist(&list);
-            *self.combos.write().unwrap_or_else(|e| e.into_inner()) = list;
-        }
-        found
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool, String> {
+        Ok(self
+            .mutate(|list| {
+                let combo = list.iter_mut().find(|x| x.id == id || x.name == id)?;
+                combo.enabled = enabled;
+                Some(())
+            })?
+            .is_some())
     }
 }
 
@@ -418,24 +448,35 @@ impl QuotaStore {
         Self { overrides: RwLock::new(overrides), path }
     }
 
-    fn persist(&self, list: &[QuotaOverride]) {
-        let _ = std::fs::write(&self.path, serde_json::to_string_pretty(list).unwrap_or_default());
+    fn persist(&self, list: &[QuotaOverride]) -> Result<(), String> {
+        // Atomic replace, same reasoning as ComboStore::persist: a torn
+        // quotas.json parses as "no overrides" on the next boot.
+        let text = serde_json::to_string_pretty(list)
+            .map_err(|e| format!("failed to serialize quota overrides: {e}"))?;
+        crate::write_secret_file(&self.path, &text).map_err(|e| {
+            format!("failed to persist quota overrides to {}: {e}", self.path.display())
+        })
     }
 
     pub fn list(&self) -> Vec<QuotaOverride> {
         self.overrides.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn upsert(&self, mut o: QuotaOverride) -> QuotaOverride {
-        let mut list = self.list();
+    pub fn try_upsert(&self, mut o: QuotaOverride) -> Result<QuotaOverride, String> {
         o.updated_at_ms = crate::server::security::now_ms();
+        // Mutate under the write lock and persist before success; a write
+        // error rolls back instead of confirming a save restart would undo.
+        let mut list = self.overrides.write().unwrap_or_else(|e| e.into_inner());
+        let backup = list.clone();
         match list.iter_mut().find(|x| x.provider == o.provider) {
             Some(slot) => *slot = o.clone(),
             None => list.push(o.clone()),
         }
-        self.persist(&list);
-        *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = list;
-        o
+        if let Err(e) = self.persist(&list) {
+            *list = backup;
+            return Err(e);
+        }
+        Ok(o)
     }
 
     /// Severity from the live window usage vs the configured cutoff.
@@ -592,6 +633,57 @@ mod validation_tests {
         assert!(
             validate_combo_pins(&combo("coding", vec![nested]), lookup, registered).is_ok()
         );
+    }
+
+
+    #[test]
+    fn concurrent_combo_upserts_lose_nothing_and_persist_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(ComboStore::new(dir.path()));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                store.try_upsert(combo(&format!("c{i}"), vec![step("alpha/m")]))
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(store.list().len(), 8, "no upsert may be lost");
+        let reloaded = ComboStore::new(dir.path());
+        assert_eq!(reloaded.list().len(), 8, "disk holds every combo");
+        // No torn-write temp files left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files cleaned up: {leftovers:?}");
+    }
+
+    #[test]
+    fn a_failed_combo_or_quota_persist_is_an_error_and_rolls_back() {
+        // combos.json / quotas.json as directories: the rename cannot land.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("combos.json")).unwrap();
+        std::fs::create_dir(dir.path().join("quotas.json")).unwrap();
+        let combos = ComboStore::new(dir.path());
+        let err = combos
+            .try_upsert(combo("x", vec![step("alpha/m")]))
+            .expect_err("persist failure must not report success");
+        assert!(err.contains("persist"), "{err}");
+        assert!(combos.list().is_empty(), "rolled back");
+
+        let quotas = QuotaStore::new(dir.path());
+        let err = quotas
+            .try_upsert(QuotaOverride {
+                provider: "alpha".into(),
+                ..Default::default()
+            })
+            .expect_err("persist failure must not report success");
+        assert!(err.contains("persist"), "{err}");
+        assert!(quotas.list().is_empty(), "rolled back");
     }
 
     /// The legacy `providers` mirror follows the step order, so config readers
