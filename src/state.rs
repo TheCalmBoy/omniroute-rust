@@ -385,6 +385,22 @@ pub struct AppState {
     /// Runtime selection config (dashboard settings group `selection`,
     /// loaded at boot, refreshed on settings PATCH/POST).
     pub selection_config: std::sync::RwLock<crate::router::selection::SelectionConfig>,
+    /// Persisted dashboard settings document (`settings.json`), loaded at
+    /// boot and refreshed on every settings PATCH/POST. Groups are only
+    /// honoured once the document has actually been edited
+    /// (`updated_at_ms > 0`); a pristine document must not override the
+    /// boot config (env/toml) with its built-in defaults.
+    pub settings: std::sync::RwLock<crate::server::settings::Settings>,
+}
+
+/// Upstream timeouts actually in force for a dispatch: the edited
+/// settings document's `provider_defaults` when present, else boot config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveTimeouts {
+    pub request_ms: u64,
+    pub connect_ms: u64,
+    pub stream_idle_ms: u64,
+    pub heartbeat_ms: u64,
 }
 
 const MAX_AGGREGATES: usize = 4096;
@@ -555,7 +571,7 @@ impl AppState {
             credential_overlays.insert(c.provider.clone(), cred);
         }
         let upstream = UpstreamClient::new(&config);
-        let proxy_pool = ProxyPool::new(config.connect_timeout_ms, config.request_timeout_ms);
+        let mut proxy_pool = ProxyPool::new(config.connect_timeout_ms, config.request_timeout_ms);
         let egress_throttles = EgressThrottles::new(60, 350);
         let circuits = CircuitStore::with_limits(config.rate_concurrent_requests);
         let rate = RateLimiter::with_limits(config.rate_rpm, config.rate_min_interval_ms);
@@ -567,9 +583,14 @@ impl AppState {
         let api_key_store = crate::server::security::ApiKeyStore::new(&config.data_dir);
         // Durable history. Disabled rather than fatal when the data dir is not
         // writable: a gateway must start even if history cannot be kept.
+        let history_retention_days = std::env::var("OMNIROUTE_HISTORY_RETENTION_DAYS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|d| *d > 0)
+            .unwrap_or(crate::history::DEFAULT_RETENTION_DAYS);
         let history = crate::history::HistoryWriter::start(
             config.data_dir.clone(),
-            crate::history::DEFAULT_RETENTION_DAYS,
+            history_retention_days,
         );
         let data_dir_for_stores = config.data_dir.clone();
         // Quota limits are read once at boot; the file is the only source, so an
@@ -580,11 +601,16 @@ impl AppState {
             crate::router::ratelimit::SmartRateLimiter::new(Some(&data_dir_for_stores));
         let selection =
             crate::router::selection::SelectionStore::new(Some(&data_dir_for_stores));
-        let selection_config = crate::server::settings_store::SettingsStore::new(
+        let settings_doc = crate::server::settings_store::SettingsStore::new(
             &data_dir_for_stores,
         )
-        .load()
-        .selection;
+        .load();
+        let selection_config = settings_doc.selection.clone();
+        if settings_doc.updated_at_ms > 0 {
+            let d = &settings_doc.provider_defaults;
+            upstream.set_timeouts(d.connect_timeout_ms, d.request_timeout_ms);
+            proxy_pool.set_timeouts(d.connect_timeout_ms, d.request_timeout_ms);
+        }
         let aggregates_file = data_dir_for_stores.join("model-aggregates.json");
         let model_aggregates = load_model_aggregates(&aggregates_file, &history);
         let audit_dir = data_dir_for_stores.join("audit");
@@ -633,6 +659,7 @@ impl AppState {
             ratelimit,
             selection,
             selection_config: std::sync::RwLock::new(selection_config),
+            settings: std::sync::RwLock::new(settings_doc),
         }
     }
 
@@ -1424,6 +1451,69 @@ impl AppState {
         }
     }
 
+    /// The persisted settings document as last loaded/refreshed.
+    pub fn settings(&self) -> crate::server::settings::Settings {
+        self.settings
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    /// True once the operator has edited `settings.json` (via the API or
+    /// by hand with a stamp). Only then do its groups override boot config.
+    pub fn settings_edited(&self) -> bool {
+        self.settings
+            .read()
+            .map(|s| s.updated_at_ms > 0)
+            .unwrap_or(false)
+    }
+
+    /// Publish a just-saved settings document to every live consumer.
+    pub fn refresh_settings(&self, settings: &crate::server::settings::Settings) {
+        if let Ok(mut slot) = self.settings.write() {
+            *slot = settings.clone();
+        }
+        if let Ok(mut config) = self.selection_config.write() {
+            *config = settings.selection.clone();
+        }
+        let timeouts = self.effective_timeouts();
+        self.upstream
+            .set_timeouts(timeouts.connect_ms, timeouts.request_ms);
+        if let Ok(mut pool) = self.proxy_pool.write() {
+            pool.set_timeouts(timeouts.connect_ms, timeouts.request_ms);
+        }
+    }
+
+    pub fn effective_timeouts(&self) -> EffectiveTimeouts {
+        if self.settings_edited() {
+            let d = self.settings().provider_defaults;
+            return EffectiveTimeouts {
+                request_ms: d.request_timeout_ms,
+                connect_ms: d.connect_timeout_ms,
+                stream_idle_ms: d.stream_idle_timeout_ms,
+                heartbeat_ms: d.heartbeat_ms,
+            };
+        }
+        EffectiveTimeouts {
+            request_ms: self.config.request_timeout_ms,
+            connect_ms: self.config.connect_timeout_ms,
+            stream_idle_ms: self.config.stream_idle_timeout_ms,
+            heartbeat_ms: self.config.heartbeat_ms,
+        }
+    }
+
+    /// Request timeout for one connection: its extras override when set,
+    /// else the effective global ceiling. This is the value real dispatch
+    /// must use — extras used to reach only the connection probe.
+    pub fn request_timeout_for(&self, connection_id: &str) -> u64 {
+        let global = self.effective_timeouts().request_ms;
+        if connection_id.is_empty() {
+            return global;
+        }
+        let extras = self.provider_connections.extras(connection_id);
+        crate::server::providers_admin::effective_timeout_ms(&extras, global)
+    }
+
     /// Resolve the exit for one dispatch and build the [`Exit`] the executor
     /// needs. This is the one egress resolution every dispatch lane shares.
     ///
@@ -1447,6 +1537,19 @@ impl AppState {
         mut headers: Vec<(String, String)>,
     ) -> Result<(crate::upstream::executor::Exit, Vec<(String, String)>), ApiError> {
         use crate::upstream::executor::Exit;
+        // Per-connection custom headers ride real dispatch, not just the
+        // probe: they win over registry-derived headers of the same name
+        // (a custom gateway often needs its own auth/tenant header), and
+        // relay headers appended below still win over them.
+        if !connection_id.is_empty() {
+            let extras = self.provider_connections.extras(connection_id);
+            for (name, value) in
+                crate::server::providers_admin::effective_headers(&extras)
+            {
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+                headers.push((name, value));
+            }
+        }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -1465,8 +1568,8 @@ impl AppState {
                     .proxies
                     .client_for(
                         &plan,
-                        self.config.connect_timeout_ms,
-                        self.config.request_timeout_ms,
+                        self.effective_timeouts().connect_ms,
+                        self.effective_timeouts().request_ms,
                     )
                     .map_err(|e| egress_unavailable(&e))?;
                 let relayed = plan
@@ -2394,5 +2497,71 @@ mod tests {
         };
         assert_eq!(err.status, 503);
         assert_eq!(err.code, crate::upstream::egress::EGRESS_ERROR_CODE);
+    }
+
+    /// Extras used to reach only the connection probe. Real dispatch
+    /// (`exit_for_egress`) must carry the custom headers, and the timeout
+    /// override must be the dispatch ceiling for that connection.
+    #[test]
+    fn connection_extras_reach_real_dispatch() {
+        use crate::server::providers_admin::{ConnectionExtras, ConnectionHeader};
+        let (_dir, state) = two_accounts();
+        state
+            .provider_connections
+            .set_extras(
+                "conn-a",
+                ConnectionExtras {
+                    headers: vec![ConnectionHeader {
+                        name: "X-Tenant".into(),
+                        value: "acme".into(),
+                    }],
+                    timeout_ms: Some(45_000),
+                },
+            )
+            .unwrap();
+        let (_exit, headers) = state
+            .exit_for_egress(
+                "opencode-go",
+                "conn-a",
+                None,
+                "https://api.example/chat",
+                None,
+                vec![("x-tenant".into(), "registry".into())],
+            )
+            .unwrap();
+        assert_eq!(
+            headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("x-tenant"))
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>(),
+            vec!["acme"],
+            "the custom header replaces the registry one exactly once"
+        );
+        assert_eq!(state.request_timeout_for("conn-a"), 45_000);
+        assert_eq!(
+            state.request_timeout_for("conn-b"),
+            state.config.request_timeout_ms,
+            "a sibling without extras keeps the global ceiling"
+        );
+    }
+
+    /// A pristine settings document must not override boot config; once
+    /// edited, its provider timeouts are the effective ones.
+    #[test]
+    fn edited_settings_timeouts_win_over_boot_config() {
+        let (_dir, state) = two_accounts();
+        assert_eq!(
+            state.effective_timeouts().request_ms,
+            state.config.request_timeout_ms
+        );
+        let mut doc = state.settings();
+        doc.updated_at_ms = 1;
+        doc.provider_defaults.request_timeout_ms = 12_345;
+        doc.provider_defaults.stream_idle_timeout_ms = 6_789;
+        state.refresh_settings(&doc);
+        assert_eq!(state.effective_timeouts().request_ms, 12_345);
+        assert_eq!(state.effective_timeouts().stream_idle_ms, 6_789);
+        assert_eq!(state.request_timeout_for(""), 12_345);
     }
 }

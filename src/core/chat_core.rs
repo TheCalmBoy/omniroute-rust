@@ -4728,7 +4728,7 @@ async fn try_candidate(
                     reqwest::Method::POST,
                     wire_headers,
                     Some(body_bytes.clone()),
-                    state.config.request_timeout_ms,
+                    state.request_timeout_for(&conn_id),
                 )
                 .await;
             let rejected = matches!(&result, Ok(resp) if resp.status().as_u16() == 401);
@@ -5881,8 +5881,9 @@ fn stream_response_pump(
     selection_reason: Option<String>,
 ) -> axum::response::Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(32);
-    let idle = Duration::from_millis(state.config.stream_idle_timeout_ms);
-    let heartbeat = Duration::from_millis(state.config.heartbeat_ms);
+    let timeouts = state.effective_timeouts();
+    let idle = Duration::from_millis(timeouts.stream_idle_ms);
+    let heartbeat = Duration::from_millis(timeouts.heartbeat_ms);
     let readiness = Duration::from_millis(state.config.readiness_timeout_ms);
     let disconnect_grace = Duration::from_millis(state.config.disconnect_grace_ms);
 
@@ -6367,7 +6368,7 @@ async fn accumulate_stream_json(
     let mut parser = SseParser::default();
     let mut up = UpstreamSource::new(upstream_format, model.clone());
     let mut acc = CompletionAccumulator::default();
-    let idle = Duration::from_millis(state.config.stream_idle_timeout_ms);
+    let idle = Duration::from_millis(state.effective_timeouts().stream_idle_ms);
     let readiness = Duration::from_millis(state.config.readiness_timeout_ms);
     let mut got_first = false;
     let mut eof_flushed = false;
