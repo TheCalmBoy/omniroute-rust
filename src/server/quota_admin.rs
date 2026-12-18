@@ -13,6 +13,10 @@
 //!   window plus the verdict [`QuotaTracker::check`] gives right now, plus
 //!   per-pool usage rows.
 //! * `POST /v1/quota/reset` — zero recorded counters (operator escape hatch).
+//! * `GET|PUT /v1/providers/{provider}/selection` — per-provider account
+//!   selection mode override (`smart|headroom|round-robin|null` = inherit
+//!   the gateway-wide mode), persisted in the `selection` settings group
+//!   as `selection.provider_modes` and enforced in the selection pass.
 //! * `GET|POST /v1/quota/pools`, `GET|PATCH|DELETE /v1/quota/pools/{id}` —
 //!   shared-budget pool CRUD. Pools also ride in the limits document
 //!   (`pools` array); a `PUT` without `pools` preserves existing pools so
@@ -72,6 +76,10 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/v1/quota/usage", get(usage_get))
         .route("/v1/quota/learned", get(learned_get))
         .route("/v1/quota/selection", get(selection_get))
+        .route(
+            "/v1/providers/{provider}/selection",
+            get(provider_selection_get).put(provider_selection_put),
+        )
         .route("/v1/quota/reset", post(reset_post))
         .route("/v1/quota/upstream", get(upstream_get))
         .route("/v1/quota/upstream/refresh", post(upstream_refresh))
@@ -1020,6 +1028,134 @@ pub async fn selection_get(State(state): State<Arc<AppState>>, headers: HeaderMa
     (StatusCode::OK, Json(snapshot)).into_response()
 }
 
+fn provider_selection_json(state: &AppState, provider_id: &str) -> Value {
+    let config = state
+        .selection_config
+        .read()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    json!({
+        "provider_id": provider_id,
+        "mode": config.provider_mode(provider_id).map(|m| m.as_str()),
+        "effective_mode": config.mode_for(provider_id).as_str(),
+        "global_mode": config.mode.as_str(),
+    })
+}
+
+/// `GET /v1/providers/{provider}/selection` — the provider's selection-mode
+/// override (`mode: null` = inherit), the mode actually in force, and
+/// the gateway-wide mode it inherits from.
+pub async fn provider_selection_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(provider_id): axum::extract::Path<String>,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    if !crate::router::selection::valid_provider_id(&provider_id) {
+        return crate::errors::ApiError::new(400, "invalid provider id").into();
+    }
+    (
+        StatusCode::OK,
+        Json(provider_selection_json(&state, &provider_id)),
+    )
+        .into_response()
+}
+
+/// `PUT /v1/providers/{provider}/selection` — `{mode: "smart"|"headroom"|
+/// "round-robin"|null}`; `null` clears the override back to inherit.
+/// Unknown mode (or a missing `mode` field) is a 400 and stores
+/// nothing. Persisted in the settings document
+/// (`selection.provider_modes`, so settings backup carries it) and
+/// published to the live selection config before replying — a
+/// persistence failure is a 500, never a pretend save.
+pub async fn provider_selection_put(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(provider_id): axum::extract::Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    if !crate::router::selection::valid_provider_id(&provider_id) {
+        return crate::errors::ApiError::new(400, "invalid provider id").into();
+    }
+    let body: Value = match serde_json::from_slice(&body) {
+        Ok(body) => body,
+        Err(error) => {
+            return crate::errors::ApiError::new(400, format!("invalid body: {error}")).into()
+        }
+    };
+    let mode = match body.get("mode") {
+        Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            match crate::router::selection::SelectionMode::parse(raw) {
+                Some(mode) => Some(mode),
+                None => {
+                    return crate::errors::ApiError::new(
+                        400,
+                        format!(
+                            "unknown selection mode {raw:?} (expected smart|headroom|round-robin|null)"
+                        ),
+                    )
+                    .into()
+                }
+            }
+        }
+        Some(_) => {
+            return crate::errors::ApiError::new(
+                400,
+                "mode must be \"smart\", \"headroom\", \"round-robin\" or null",
+            )
+            .into()
+        }
+        None => {
+            return crate::errors::ApiError::new(
+                400,
+                "missing required field: mode (null clears the override)",
+            )
+            .into()
+        }
+    };
+    // Same write lock as settings PATCH/POST: serialise the
+    // read-modify-write so a concurrent settings edit cannot lose (or
+    // be lost by) this override.
+    let _guard = crate::server::settings_store::write_lock().await;
+    let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
+    let saved = store.update(|doc| match mode {
+        Some(mode) => {
+            doc.selection
+                .provider_modes
+                .insert(provider_id.clone(), mode);
+        }
+        None => {
+            doc.selection.provider_modes.remove(&provider_id);
+        }
+    });
+    match saved {
+        Ok(saved) => {
+            state.refresh_settings(&saved);
+            state.audit(
+                "provider_selection.update",
+                format!(
+                    "provider={} mode={}",
+                    provider_id,
+                    mode.map(|m| m.as_str()).unwrap_or("inherit")
+                ),
+                true,
+            );
+            (
+                StatusCode::OK,
+                Json(provider_selection_json(&state, &provider_id)),
+            )
+                .into_response()
+        }
+        Err(error) => crate::errors::ApiError::new(500, error).into(),
+    }
+}
+
 /// One upstream reading as the dashboard consumes it: the reading plus
 /// per-model remaining-request estimates at the documented typical
 /// request shape, so the UI never re-derives neuron math.
@@ -1353,6 +1489,134 @@ mod tests {
         assert_eq!(rows[0]["tokens"]["m"], 0);
         assert_eq!(rows[0]["verdict"], "exhausted:rpm");
         assert!(rows[0]["retry_after_ms"].as_u64().unwrap() > 0);
+    }
+
+    async fn body_json(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn provider_selection_override_persists_clears_and_rejects_unknown_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let headers = HeaderMap::new();
+
+        // Inherit by default: mode null, effective = global (smart).
+        let (status, body) = body_json(
+            provider_selection_get(
+                State(state.clone()),
+                headers.clone(),
+                axum::extract::Path("anthropic".to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["provider_id"], "anthropic");
+        assert_eq!(body["mode"], Value::Null);
+        assert_eq!(body["effective_mode"], "smart");
+        assert_eq!(body["global_mode"], "smart");
+
+        // Unknown mode: 400, nothing stored.
+        let (status, _) = body_json(
+            provider_selection_put(
+                State(state.clone()),
+                headers.clone(),
+                axum::extract::Path("anthropic".to_string()),
+                axum::body::Bytes::from(r#"{"mode":"chaos"}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Missing mode field is not a silent clear.
+        let (status, _) = body_json(
+            provider_selection_put(
+                State(state.clone()),
+                headers.clone(),
+                axum::extract::Path("anthropic".to_string()),
+                axum::body::Bytes::from(r#"{}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(state
+            .selection_config
+            .read()
+            .unwrap()
+            .provider_modes
+            .is_empty());
+
+        // Set the override: live config and the settings document both
+        // carry it (the document is what backup/restart read).
+        let (status, body) = body_json(
+            provider_selection_put(
+                State(state.clone()),
+                headers.clone(),
+                axum::extract::Path("anthropic".to_string()),
+                axum::body::Bytes::from(r#"{"mode":"round-robin"}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "round-robin");
+        assert_eq!(body["effective_mode"], "round-robin");
+        assert_eq!(body["global_mode"], "smart");
+        assert_eq!(
+            state
+                .selection_config
+                .read()
+                .unwrap()
+                .mode_for("anthropic"),
+            crate::router::selection::SelectionMode::RoundRobin
+        );
+        let on_disk =
+            crate::server::settings_store::SettingsStore::new(dir.path()).load();
+        assert_eq!(
+            on_disk.selection.provider_modes.get("anthropic"),
+            Some(&crate::router::selection::SelectionMode::RoundRobin)
+        );
+        // A fresh state over the same data dir (restart) keeps it.
+        let restarted = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        assert_eq!(
+            restarted
+                .selection_config
+                .read()
+                .unwrap()
+                .mode_for("anthropic"),
+            crate::router::selection::SelectionMode::RoundRobin
+        );
+
+        // null clears back to inherit, live and on disk.
+        let (status, body) = body_json(
+            provider_selection_put(
+                State(state.clone()),
+                headers,
+                axum::extract::Path("anthropic".to_string()),
+                axum::body::Bytes::from(r#"{"mode":null}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], Value::Null);
+        assert_eq!(body["effective_mode"], "smart");
+        assert!(
+            crate::server::settings_store::SettingsStore::new(dir.path())
+                .load()
+                .selection
+                .provider_modes
+                .is_empty()
+        );
     }
 }
 
