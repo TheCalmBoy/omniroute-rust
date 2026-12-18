@@ -39,6 +39,7 @@ fn test_state() -> Arc<AppState> {
         provider: Some("alpha".into()),
         account: None,
         requester: None,
+        api_key_id: None,
         endpoint: "/v1/chat/completions".into(),
         reasoning_effort: None,
         client_ip: None,

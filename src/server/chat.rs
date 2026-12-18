@@ -39,6 +39,176 @@ fn stream_flag(body: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Accounting context for one passthrough/search dispatch: what the
+/// request log/history/stats record and what the quota tracker charges.
+/// Passthrough used to bypass all three, so embeddings/search traffic was
+/// invisible and unmetered while chat on the same account was not.
+struct PassthroughCtx {
+    /// Model string the client asked for (or `provider/<surface>`).
+    model: String,
+    routed_model: Option<String>,
+    endpoint: String,
+    requester: Option<String>,
+    /// Dashboard API-key id that admitted the request (`None` = master key
+    /// or open access). Passed to `log_request` for spend attribution and
+    /// `noLog`, exactly like the chat funnel (#127).
+    api_key_id: Option<String>,
+    /// Estimated prompt tokens reserved at admission and settled when the
+    /// upstream reports no usage (0 for binary/multipart bodies).
+    est_tokens: u64,
+    started: std::time::Instant,
+}
+
+impl PassthroughCtx {
+    fn new(
+        state: &Arc<AppState>,
+        headers: &HeaderMap,
+        model: String,
+        routed_model: Option<String>,
+        sub: &str,
+        est_tokens: u64,
+    ) -> Self {
+        // Resolve the admitting dashboard key once, the same way
+        // `inference_requester` resolves its display name.
+        let key_entry = crate::server::auth::bearer_of(headers)
+            .and_then(|key| state.api_keys.by_key(&key))
+            .filter(|entry| entry.is_active_at(crate::server::security::now_ms()));
+        Self {
+            model,
+            routed_model,
+            endpoint: format!("/v1/{sub}"),
+            requester: crate::server::auth::inference_requester(state, headers),
+            api_key_id: key_entry.map(|entry| entry.id),
+            est_tokens,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    fn log(
+        &self,
+        state: &AppState,
+        provider: Option<&str>,
+        account: Option<String>,
+        status: u16,
+        usage: crate::state::TokenUsage,
+    ) {
+        // Spend attribution and `noLog` are handled inside `log_request`
+        // from `api_key_id`; passthrough must not bypass either.
+        state.log_request(crate::state::RequestLogEntry {
+            ts_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            model: self.model.clone(),
+            combo: None,
+            combo_known: true,
+            routed_model: self.routed_model.clone(),
+            provider: provider.map(str::to_string),
+            account,
+            requester: self.requester.clone(),
+            api_key_id: self.api_key_id.clone(),
+            endpoint: self.endpoint.clone(),
+            reasoning_effort: None,
+            client_ip: None,
+            status,
+            latency_ms: self.started.elapsed().as_millis() as u64,
+            tokens_saved: 0,
+            compressed: false,
+            prompt_tokens: usage.prompt,
+            completion_tokens: usage.completion,
+            cache_read_tokens: usage.cache_read,
+            cache_write_tokens: usage.cache_write,
+            reasoning_tokens: usage.reasoning,
+            neurons: usage.neurons,
+            stream: false,
+            selection_reason: None,
+        });
+    }
+}
+
+/// Estimated prompt tokens for a JSON passthrough body (bytes/4, capped so
+/// a base64 image payload does not reserve a whole token window).
+fn est_json_tokens(bytes: &[u8]) -> u64 {
+    ((bytes.len() as u64) / 4).min(200_000)
+}
+
+/// Admit one passthrough/search dispatch against the same quota tracker
+/// chat uses. `quota_key` is the paired connection id, or the provider id
+/// for the config/env credential — the same keys chat charges.
+fn admit_passthrough(
+    state: &AppState,
+    provider: &str,
+    quota_key: &str,
+    est_tokens: u64,
+) -> Result<std::sync::Arc<crate::router::quota::Permit>, (u64, &'static str)> {
+    use crate::router::quota::Verdict;
+    match state.quota.try_acquire_with_reservation(
+        provider,
+        quota_key,
+        crate::router::quota::now_ms(),
+        est_tokens,
+    ) {
+        Ok(permit) => Ok(permit),
+        Err(Verdict::Exhausted { retry_after_ms, limit }) => Err((retry_after_ms, limit)),
+        Err(Verdict::Busy { retry_after_ms }) => Err((retry_after_ms, "in-flight")),
+        Err(Verdict::Allowed) => Err((0, "quota")),
+    }
+}
+
+fn quota_denied_response(retry_after_ms: u64, limit: &str) -> axum::response::Response {
+    let mut err = ApiError::new(
+        429,
+        format!("quota exhausted ({limit} limit, earliest reset in {retry_after_ms}ms)"),
+    );
+    err.code = "quota_exhausted".to_string();
+    err.etype = "rate_limit_error".to_string();
+    let mut resp: axum::response::Response = err.into();
+    if retry_after_ms > 0 {
+        let secs = ((retry_after_ms + 999) / 1000).max(1);
+        if let Ok(hv) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, hv);
+        }
+    }
+    resp
+}
+
+/// The provider-native id for `model` when it is a routing id addressed
+/// to `provider` (`provider/model`, prefix aliases included). `None`
+/// when the prefix names a different provider or the string resolved
+/// through the bare-model alias table: with the provider pinned by
+/// header, a body model like `openai/gpt-4o` sent to an OpenRouter-style
+/// upstream is that upstream's *native* slash id and must be forwarded
+/// verbatim, not stripped to `gpt-4o`.
+fn native_model_for(
+    parsed: &crate::model::ParsedModel,
+    provider: &str,
+) -> Option<String> {
+    if parsed.is_alias || parsed.provider.as_deref() != Some(provider) {
+        return None;
+    }
+    Some(parsed.model.clone())
+}
+
+/// Rewrite a JSON body's `model` from the routing id for `provider` to
+/// the provider-native id, exactly like the chat funnel. Returns the
+/// rewritten bytes, the original model string and the native id; `None`
+/// when the body is not JSON or its model is not a routing id for this
+/// provider (see [`native_model_for`]).
+fn rewrite_json_model(
+    state: &AppState,
+    bytes: &[u8],
+    provider: &str,
+) -> Option<(Bytes, String, String)> {
+    let mut body: Value = serde_json::from_slice(bytes).ok()?;
+    let model = body.get("model")?.as_str()?.trim().to_string();
+    let native = native_model_for(&state.parse_model(&model), provider)?;
+    if native == model {
+        return None;
+    }
+    body["model"] = Value::String(native.clone());
+    Some((Bytes::from(body.to_string()), model, native))
+}
+
 /// `POST /v1/chat/completions`
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
@@ -127,6 +297,7 @@ async fn run(
         client_ip: crate::core::chat_core::client_ip_from_headers(&headers, remote),
         reasoning_effort: None,
         requester: crate::server::auth::inference_requester(&state, &headers),
+        api_key_id: None,
         compression_header,
         compression_pipeline_ran: false,
         body_tokens: 0,
@@ -236,20 +407,15 @@ fn multipart_has_field(body: &[u8], field: &str) -> bool {
 }
 
 fn auth_headers_for(
-    state: &AppState,
     entry: &RegistryEntry,
-    provider: &str,
+    api_key: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut req_headers: Vec<(String, String)> =
         vec![("content-type".into(), "application/json".into())];
-    // Provider-level credential for passthrough routes (no account is
-    // selected here). `AuthHeader::None` still sends nothing, and a
-    // blank key never becomes an empty Bearer.
-    crate::upstream::executor::push_auth_header(
-        &mut req_headers,
-        entry.auth_header,
-        state.api_key_for(provider).as_deref(),
-    );
+    // The paired connection's credential (see forward_single_provider_owned).
+    // `AuthHeader::None` still sends nothing, and a blank key never becomes
+    // an empty Bearer.
+    crate::upstream::executor::push_auth_header(&mut req_headers, entry.auth_header, api_key);
     for (k, v) in &entry.extra_headers {
         if crate::upstream::executor::is_auth_header_name(k)
             || req_headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(k))
@@ -268,19 +434,13 @@ async fn forward_single_provider(
     bytes: Bytes,
     content_type: Option<String>,
     method: reqwest::Method,
+    ctx: PassthroughCtx,
 ) -> axum::response::Response {
     // One dispatch path: passthrough leaves through the same egress
     // resolution as chat (`exit_for_egress` -> `execute_via`), never
     // around a pinned proxy / assignment / chain.
-    forward_single_provider_owned(
-        state,
-        provider,
-        sub.to_string(),
-        bytes,
-        content_type,
-        method,
-    )
-    .await
+    forward_single_provider_owned(state, provider, sub.to_string(), bytes, content_type, method, ctx)
+        .await
 }
 
 /// Parse against the live prefix registry (custom prefixes, catalogue
@@ -297,6 +457,9 @@ async fn passthrough(
     sub: &'static str,
 ) -> axum::response::Response {
     if let Err(e) = crate::server::auth::require(&state, &headers) {
+        return e.into();
+    }
+    if let Some(e) = crate::server::auth::spend_limit_error(&state, &headers) {
         return e.into();
     }
     // provider resolution: header override first, then body
@@ -317,8 +480,26 @@ async fn passthrough(
                 return crate::errors::ApiError::model_not_allowed(&entry.name, &provider).into();
             }
         }
-        return forward_single_provider(state, provider, sub, bytes, None, reqwest::Method::POST)
-            .await;
+        // JSON bodies still carry the routing id in `model`; the upstream
+        // only knows the native id (chat rewrites it the same way).
+        let (bytes, model_label, routed) = match rewrite_json_model(&state, &bytes, &provider) {
+            Some((rewritten, model, native)) => {
+                (rewritten, model, Some(format!("{provider}/{native}")))
+            }
+            None => (bytes, format!("{provider}/{sub}"), None),
+        };
+        let est = est_json_tokens(&bytes);
+        let ctx = PassthroughCtx::new(&state, &headers, model_label, routed, sub, est);
+        return forward_single_provider(
+            state,
+            provider,
+            sub,
+            bytes,
+            None,
+            reqwest::Method::POST,
+            ctx,
+        )
+        .await;
     }
     let body = match parse_body(&bytes) {
         Ok(b) => b,
@@ -342,15 +523,21 @@ async fn passthrough(
             return crate::errors::ApiError::model_not_allowed(&entry.name, &model).into();
         }
     }
-    forward_single_provider(
-        state,
-        provider,
+    // Forward the provider-native model id, not the `provider/model`
+    // routing id the client addressed us with.
+    let mut body = body;
+    body["model"] = Value::String(parsed.model.clone());
+    let bytes = Bytes::from(body.to_string());
+    let est = est_json_tokens(&bytes);
+    let ctx = PassthroughCtx::new(
+        &state,
+        &headers,
+        model,
+        Some(format!("{provider}/{}", parsed.model)),
         sub,
-        Bytes::from(body.to_string()),
-        None,
-        reqwest::Method::POST,
-    )
-    .await
+        est,
+    );
+    forward_single_provider(state, provider, sub, bytes, None, reqwest::Method::POST, ctx).await
 }
 
 // thin wrappers: JSON passthrough surfaces
@@ -469,11 +656,12 @@ fn search_candidates(state: &AppState) -> Vec<SearchCandidate> {
         if out.iter().any(|c| c.provider == provider || c.kind == kind) {
             continue;
         }
-        if let Some(api_key) = state.api_key_for(provider) {
+        if let Some(api_key) = state.config.api_key_for(provider) {
             out.push(SearchCandidate {
                 provider: provider.to_string(),
                 kind,
                 base_url: state
+                    .config
                     .base_url_for(&state.registry, provider)
                     .unwrap_or_else(|| kind.default_base().to_string()),
                 api_key: Some(api_key),
@@ -495,13 +683,31 @@ fn provider_is_search_capable(state: &AppState, provider: &str) -> bool {
             .any(|c| c.provider == provider || c.kind.id() == provider)
 }
 
+fn search_ctx(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    label: String,
+    req: &crate::search::SearchRequest,
+) -> PassthroughCtx {
+    PassthroughCtx::new(
+        state,
+        headers,
+        label,
+        None,
+        "search",
+        (req.query.len() as u64 / 4).max(1),
+    )
+}
+
 async fn execute_search(
     state: Arc<AppState>,
     candidates: Vec<SearchCandidate>,
     req: crate::search::SearchRequest,
+    mut ctx: PassthroughCtx,
 ) -> axum::response::Response {
     use crate::errors::FailureKind;
     if candidates.is_empty() {
+        ctx.log(&state, None, None, 503, Default::default());
         return ApiError::new(
             503,
             "no search provider configured: add a tavily/exa/brave/serper \
@@ -524,6 +730,10 @@ async fn execute_search(
     };
 
     let mut last_error: Option<ApiError> = None;
+    let mut last_provider: Option<String> = None;
+    let mut last_account: Option<String> = None;
+    let mut quota_denial: Option<(u64, &'static str)> = None;
+    let mut dispatched_any = false;
     for cand in ordered {
         // Resolve the credential. A generic-OAuth connection refreshes
         // here (single-flight, before expiry); a refresh failure fails
@@ -549,6 +759,29 @@ async fn execute_search(
         // One dispatch, plus exactly one refresh-and-retry when an
         // OAuth access token is rejected with 401.
         for attempt in 0..2 {
+            // Quota admission per dispatch (the 401 refresh-retry is a
+            // second upstream request and charges again), against the
+            // candidate's own connection — credential, proxy and budget
+            // all belong to the same account.
+            let quota_key = if cand.connection_id.is_empty() {
+                cand.provider.clone()
+            } else {
+                cand.connection_id.clone()
+            };
+            let permit = match admit_passthrough(&state, &cand.provider, &quota_key, ctx.est_tokens)
+            {
+                Ok(permit) => permit,
+                Err(denial) => {
+                    quota_denial = Some(match quota_denial {
+                        Some((known, limit)) if known <= denial.0 => (known, limit),
+                        _ => denial,
+                    });
+                    break;
+                }
+            };
+            dispatched_any = true;
+            last_provider = Some(cand.provider.clone());
+            last_account = (!cand.connection_id.is_empty()).then(|| cand.connection_id.clone());
             let upstream = crate::search::build_request(
                 cand.kind,
                 &cand.base_url,
@@ -571,6 +804,7 @@ async fn execute_search(
             let response = match dispatched {
                 Ok(r) => r,
                 Err(e) => {
+                    permit.release(0, 0);
                     state.circuits.record_failure(
                         &cand.circuit_key(),
                         FailureKind::Network,
@@ -596,9 +830,11 @@ async fn execute_search(
                                 .access_token
                                 .filter(|t| !t.trim().is_empty());
                             api_key = oauth_token.clone();
+                            permit.release(0, 0);
                             continue;
                         }
                         Err(e) => {
+                            permit.release(0, 0);
                             last_error = Some(e);
                             break;
                         }
@@ -606,6 +842,7 @@ async fn execute_search(
                 }
             }
             if !(200..300).contains(&status) {
+                permit.release(0, 0);
                 // Never relay the upstream body: it can echo the key.
                 let kind = match status {
                     401 | 403 => Some(FailureKind::Auth),
@@ -634,6 +871,7 @@ async fn execute_search(
             let text = match response.text_capped(4 * 1024 * 1024).await {
                 Ok(t) => t,
                 Err(_) => {
+                    permit.release(0, 0);
                     last_error = Some(ApiError::new(
                         502,
                         format!(
@@ -647,6 +885,7 @@ async fn execute_search(
             let parsed: Value = match serde_json::from_str(&text) {
                 Ok(v) => v,
                 Err(_) => {
+                    permit.release(0, 0);
                     last_error = Some(ApiError::new(
                         502,
                         format!(
@@ -659,6 +898,18 @@ async fn execute_search(
             };
             match crate::search::normalize_response(cand.kind, &req, &parsed) {
                 Some(mut normalized) => {
+                    permit.release(ctx.est_tokens, 0);
+                    ctx.routed_model = Some(format!("{}/search", cand.provider));
+                    ctx.log(
+                        &state,
+                        Some(&cand.provider),
+                        last_account.clone(),
+                        200,
+                        crate::state::TokenUsage {
+                            prompt: ctx.est_tokens,
+                            ..Default::default()
+                        },
+                    );
                     state.circuits.record_success(&cand.circuit_key());
                     normalized["provider"] = serde_json::json!(cand.provider);
                     normalized["search_provider"] =
@@ -668,6 +919,7 @@ async fn execute_search(
                     return axum::Json(normalized).into_response();
                 }
                 None => {
+                    permit.release(0, 0);
                     last_error = Some(ApiError::new(
                         502,
                         format!(
@@ -680,9 +932,24 @@ async fn execute_search(
             }
         }
     }
-    last_error
-        .unwrap_or_else(|| ApiError::new(502, "all search providers failed"))
-        .into_response()
+    if !dispatched_any {
+        if let Some((retry_after_ms, limit)) = quota_denial {
+            ctx.log(&state, None, None, 429, Default::default());
+            return quota_denied_response(retry_after_ms, limit);
+        }
+    }
+    let error = last_error.unwrap_or_else(|| ApiError::new(502, "all search providers failed"));
+    ctx.log(
+        &state,
+        last_provider.as_deref(),
+        last_account,
+        error.status,
+        crate::state::TokenUsage {
+            prompt: ctx.est_tokens,
+            ..Default::default()
+        },
+    );
+    error.into_response()
 }
 
 /// Filter candidates through the caller's model allow-list. `unscoped`
@@ -726,6 +993,9 @@ pub async fn passthrough_search(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
+    if let Some(e) = crate::server::auth::spend_limit_error(&state, &headers) {
+        return e.into();
+    }
     // Header routing first, mirroring the passthrough priority.
     if let Some(p) = headers
         .get("x-omniroute-provider")
@@ -758,7 +1028,7 @@ pub async fn passthrough_search(
                 Ok(c) => c,
                 Err(r) => return r,
             };
-            return execute_search(state, candidates, req).await;
+            return execute_search(state.clone(), candidates, req.clone(), search_ctx(&state, &headers, "search/auto".to_string(), &req)).await;
         }
         let parsed = state.parse_model(p);
         let provider = parsed.provider.unwrap_or_else(|| state.resolve_provider_token(p));
@@ -780,7 +1050,7 @@ pub async fn passthrough_search(
                         .into_iter()
                         .filter(|c| c.provider == provider || c.kind.id() == provider)
                         .collect();
-                    return execute_search(state, candidates, req).await;
+                    return execute_search(state.clone(), candidates, req.clone(), search_ctx(&state, &headers, format!("{provider}/search"), &req)).await;
                 }
             }
         }
@@ -824,7 +1094,7 @@ pub async fn passthrough_search(
             Ok(c) => c,
             Err(r) => return r,
         };
-        return execute_search(state, candidates, req).await;
+        return execute_search(state.clone(), candidates, req.clone(), search_ctx(&state, &headers, "search/auto".to_string(), &req)).await;
     }
 
     // A named combo whose targets include search providers fails over
@@ -900,7 +1170,7 @@ pub async fn passthrough_search(
             Ok(c) => c,
             Err(r) => return r,
         };
-        return execute_search(state, candidates, req).await;
+        return execute_search(state.clone(), candidates, req.clone(), search_ctx(&state, &headers, model.clone(), &req)).await;
     }
 
     let parsed = parse_model_with_registry(&state, &model);
@@ -933,16 +1203,17 @@ pub async fn passthrough_search(
                 provider: provider.clone(),
                 kind,
                 base_url: state
+                    .config
                     .base_url_for(&state.registry, &provider)
                     .unwrap_or_else(|| kind.default_base().to_string()),
-                api_key: state.api_key_for(&provider),
+                api_key: state.config.api_key_for(&provider),
                 connection_id: String::new(),
                 proxy_url: None,
                 oauth_connection: None,
             });
         }
     }
-    execute_search(state, candidates, req).await
+    execute_search(state.clone(), candidates, req.clone(), search_ctx(&state, &headers, model.clone(), &req)).await
 }
 
 json_passthrough_handler!(passthrough_batches_create, "batches");
@@ -958,6 +1229,9 @@ async fn passthrough_raw(
     method: reqwest::Method,
 ) -> axum::response::Response {
     if let Err(e) = crate::server::auth::require(&state, &headers) {
+        return e.into();
+    }
+    if let Some(e) = crate::server::auth::spend_limit_error(&state, &headers) {
         return e.into();
     }
     let (provider, model) = match resolve_passthrough_provider(&state, &headers, &bytes) {
@@ -987,16 +1261,38 @@ async fn passthrough_raw(
         if !multipart_has_field(&bytes, "file") {
             return crate::errors::ApiError::new(400, "file is required").into();
         }
-        let native = state.parse_model(model).model;
-        match rewrite_multipart_field(&bytes, "model", &native) {
-            Some(rewritten) => Bytes::from(rewritten),
-            // Framing we do not understand: relay unchanged rather than corrupt.
+        // Only strip a routing prefix addressed to this provider; a
+        // native slash id for another namespace stays verbatim.
+        match native_model_for(&state.parse_model(model), &provider) {
+            Some(native) => match rewrite_multipart_field(&bytes, "model", &native) {
+                Some(rewritten) => Bytes::from(rewritten),
+                // Framing we do not understand: relay unchanged rather than corrupt.
+                None => bytes,
+            },
+            None => bytes,
+        }
+    } else if ct.as_deref().is_some_and(|c| c.contains("json")) {
+        // JSON raw routes (speech/tts/ocr): same native-model rewrite as
+        // the JSON passthrough surfaces.
+        match rewrite_json_model(&state, &bytes, &provider) {
+            Some((rewritten, _, _)) => rewritten,
             None => bytes,
         }
     } else {
         bytes
     };
-    forward_single_provider(state, provider, sub, bytes, ct, method).await
+    let is_json = ct.as_deref().is_some_and(|c| c.contains("json"));
+    let est = if is_json { est_json_tokens(&bytes) } else { 0 };
+    let (label, routed) = match &model {
+        Some(m) => {
+            let routed = native_model_for(&state.parse_model(m), &provider)
+                .map(|native| format!("{provider}/{native}"));
+            (m.clone(), routed)
+        }
+        None => (format!("{provider}/{sub}"), None),
+    };
+    let ctx = PassthroughCtx::new(&state, &headers, label, routed, sub, est);
+    forward_single_provider(state, provider, sub, bytes, ct, method, ctx).await
 }
 
 macro_rules! raw_passthrough_handler {
@@ -1054,6 +1350,14 @@ pub async fn passthrough_batches_list(
                 .into_response()
         }
     };
+    let ctx = PassthroughCtx::new(
+        &state,
+        &headers,
+        format!("{provider}/batches"),
+        None,
+        "batches",
+        0,
+    );
     forward_single_provider(
         state,
         provider,
@@ -1061,6 +1365,7 @@ pub async fn passthrough_batches_list(
         Bytes::new(),
         None,
         reqwest::Method::GET,
+        ctx,
     )
     .await
 }
@@ -1092,6 +1397,14 @@ pub async fn passthrough_batches_get(
         return ApiError::new(400, "batch id must not contain a path separator").into_response();
     }
     let sub = format!("batches/{decoded}");
+    let ctx = PassthroughCtx::new(
+        &state,
+        &headers,
+        format!("{provider}/batches"),
+        None,
+        "batches",
+        0,
+    );
     forward_single_provider_owned(
         state,
         provider,
@@ -1099,6 +1412,7 @@ pub async fn passthrough_batches_get(
         Bytes::new(),
         None,
         reqwest::Method::GET,
+        ctx,
     )
     .await
 }
@@ -1123,6 +1437,90 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Settles the quota permit and writes the request-log/history row when a
+/// passthrough response stream ends (or is dropped by a disconnect).
+/// Collects up to 256 KiB to read reported usage (embeddings etc.) without
+/// buffering large binary responses.
+struct PassthroughGuard {
+    state: Arc<AppState>,
+    ctx: PassthroughCtx,
+    provider: String,
+    account: Option<String>,
+    status: u16,
+    permit: std::sync::Arc<crate::router::quota::Permit>,
+    collected: Vec<u8>,
+    truncated: bool,
+    finished: bool,
+}
+
+impl PassthroughGuard {
+    fn observe(&mut self, chunk: &[u8]) {
+        if self.collected.len() + chunk.len() <= 256 * 1024 {
+            self.collected.extend_from_slice(chunk);
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let usage = if self.truncated {
+            crate::state::TokenUsage::default()
+        } else {
+            serde_json::from_slice::<Value>(&self.collected)
+                .map(|v| crate::state::usage_from_value(&v))
+                .unwrap_or_default()
+        };
+        if self.status < 400 {
+            if usage.is_zero() {
+                // No reported usage: settle the admission estimate so
+                // token budgets are not bypassed by silent providers.
+                self.permit.release(self.ctx.est_tokens, 0);
+                self.ctx.log(
+                    &self.state,
+                    Some(&self.provider),
+                    self.account.clone(),
+                    self.status,
+                    crate::state::TokenUsage {
+                        prompt: self.ctx.est_tokens,
+                        ..Default::default()
+                    },
+                );
+            } else {
+                self.permit.release(usage.prompt, usage.completion);
+                self.ctx.log(
+                    &self.state,
+                    Some(&self.provider),
+                    self.account.clone(),
+                    self.status,
+                    usage,
+                );
+            }
+        } else {
+            self.permit.release(0, 0);
+            self.ctx.log(
+                &self.state,
+                Some(&self.provider),
+                self.account.clone(),
+                self.status,
+                crate::state::TokenUsage {
+                    prompt: self.ctx.est_tokens,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+}
+
+impl Drop for PassthroughGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 async fn forward_single_provider_owned(
     state: Arc<AppState>,
     provider: String,
@@ -1130,11 +1528,69 @@ async fn forward_single_provider_owned(
     bytes: Bytes,
     content_type: Option<String>,
     method: reqwest::Method,
+    ctx: PassthroughCtx,
 ) -> axum::response::Response {
     let Some(entry) = state.registry.get(&provider) else {
+        ctx.log(&state, Some(&provider), None, 404, Default::default());
         return ApiError::new(404, format!("unknown provider '{provider}'")).into_response();
     };
-    let Some(base) = state.base_url_for(&state.registry, &provider) else {
+    // Pair credential, base URL, proxy and quota account on ONE connection.
+    // The old path took the key/base from the provider overlay (last
+    // connection written at boot) and the proxy/connection id from the
+    // first connection, so one account's key could leave through another
+    // account's pinned exit. Selection: first enabled connection carrying
+    // a usable credential (key or OAuth); else the config/env credential;
+    // else the first enabled connection (keyless provider) so its
+    // proxy/base still apply. The config/env branch has no credential
+    // connection, but the first enabled connection still owns the exit:
+    // an operator-pinned `proxy_url` must not silently drop to a direct
+    // dial just because the key came from config.
+    let conns: Vec<_> = state
+        .provider_connections
+        .all_unmasked()
+        .into_iter()
+        .filter(|c| c.enabled && c.provider == provider)
+        .collect();
+    let credential_conn = conns.iter().find(|c| {
+        c.api_key
+            .as_deref()
+            .is_some_and(crate::config::is_usable_api_key)
+            || crate::oauth::has_oauth_credential(c)
+    });
+    let config_key = state.config.api_key_for(&provider);
+    let (passthrough_conn, api_key, base) = if let Some(conn) = credential_conn {
+        let base = conn
+            .base_url
+            .clone()
+            .filter(|b| !b.trim().is_empty())
+            .map(|b| crate::opencode_free::normalize_base(&provider, &b).unwrap_or(b))
+            .or_else(|| state.config.base_url_for(&state.registry, &provider));
+        (
+            Some(conn.clone()),
+            conn.api_key
+                .clone()
+                .filter(|k| crate::config::is_usable_api_key(k)),
+            base,
+        )
+    } else if config_key.is_some() {
+        (
+            None,
+            config_key,
+            state.config.base_url_for(&state.registry, &provider),
+        )
+    } else if let Some(conn) = conns.first() {
+        let base = conn
+            .base_url
+            .clone()
+            .filter(|b| !b.trim().is_empty())
+            .map(|b| crate::opencode_free::normalize_base(&provider, &b).unwrap_or(b))
+            .or_else(|| state.config.base_url_for(&state.registry, &provider));
+        (Some(conn.clone()), None, base)
+    } else {
+        (None, None, state.config.base_url_for(&state.registry, &provider))
+    };
+    let Some(base) = base else {
+        ctx.log(&state, Some(&provider), None, 500, Default::default());
         return ApiError::new(
             500,
             format!("no upstream configured for provider '{provider}'"),
@@ -1146,7 +1602,7 @@ async fn forward_single_provider_owned(
         base.trim_end_matches('/'),
         sub.trim_start_matches('/')
     );
-    let mut headers_v = auth_headers_for(&state, &entry, &provider);
+    let mut headers_v = auth_headers_for(&entry, api_key.as_deref());
     // Preserve the client's content-type when it is not plain JSON
     // (multipart audio/files).
     if let Some(ct) = content_type {
@@ -1155,30 +1611,51 @@ async fn forward_single_provider_owned(
     }
     let body = if bytes.is_empty() { None } else { Some(bytes) };
 
-    // Passthrough must honour the same egress tiers as the chat path: an
-    // operator who pinned a `proxy_url` on the provider's connection expects
-    // this traffic to leave through that proxy too. There is no account
-    // selection on this route, so the first connection for the provider owns
-    // the exit; with no such connection the pool may still assign one.
-    let passthrough_conn = state
-        .provider_connections
-        .list(false)
-        .into_iter()
-        .find(|c| c.enabled && c.provider == provider);
-    let pinned_proxy = passthrough_conn
+    // Exit owner: the paired credential connection, or — config/env
+    // credential — the first enabled connection, whose pinned proxy and
+    // egress assignment still apply. Quota/account/OAuth below stay on
+    // the credential connection (provider id when config-sourced).
+    let egress_conn = passthrough_conn
+        .clone()
+        .or_else(|| conns.first().cloned());
+    let pinned_proxy = egress_conn
         .as_ref()
         .and_then(|c| c.proxy_url.as_deref())
         .map(str::to_string);
+    let egress_conn_id = egress_conn
+        .as_ref()
+        .map(|c| c.id.clone())
+        .unwrap_or_default();
     let conn_id = passthrough_conn
         .as_ref()
         .map(|c| c.id.clone())
         .unwrap_or_default();
+    let account_label = passthrough_conn.as_ref().map(|c| {
+        if c.name.is_empty() {
+            c.id.clone()
+        } else {
+            c.name.clone()
+        }
+    });
+    // Quota admission on the paired account, before any upstream call
+    // (OAuth refresh included).
+    let quota_key = if conn_id.is_empty() {
+        provider.clone()
+    } else {
+        conn_id.clone()
+    };
+    let permit = match admit_passthrough(&state, &provider, &quota_key, ctx.est_tokens) {
+        Ok(permit) => permit,
+        Err((retry_after_ms, limit)) => {
+            ctx.log(&state, Some(&provider), account_label, 429, Default::default());
+            return quota_denied_response(retry_after_ms, limit);
+        }
+    };
 
-    // A connection authenticated by generic OAuth (refresh token +
-    // token endpoint in its metadata) and no API key: the access
-    // token is the credential, refreshed before expiry by the same
-    // single-flight path subscription accounts use.
-    if state.api_key_for(&provider).is_none() {
+    // A paired connection authenticated by generic OAuth and no API key:
+    // the access token is the credential, refreshed before expiry by the
+    // same single-flight path subscription accounts use.
+    if api_key.is_none() {
         if let Some(conn) = &passthrough_conn {
             if crate::oauth::has_oauth_credential(conn) {
                 match state.oauth.credentials(&state, &conn.id, None).await {
@@ -1198,7 +1675,11 @@ async fn forward_single_provider_owned(
                             );
                         }
                     }
-                    Err(e) => return e.into_response(),
+                    Err(e) => {
+                        permit.release(0, 0);
+                        ctx.log(&state, Some(&provider), account_label, e.status, Default::default());
+                        return e.into_response();
+                    }
                 }
             }
         }
@@ -1206,7 +1687,7 @@ async fn forward_single_provider_owned(
 
     let (exit, headers_v) = match state.exit_for_egress(
         &provider,
-        &conn_id,
+        &egress_conn_id,
         pinned_proxy.as_deref(),
         &url,
         None,
@@ -1215,7 +1696,11 @@ async fn forward_single_provider_owned(
         Ok(v) => v,
         // Fail closed, exactly like the chat path: a pinned proxy that cannot
         // be dialled must not silently fall back to this host's real IP.
-        Err(e) => return e.into_response(),
+        Err(e) => {
+            permit.release(0, 0);
+            ctx.log(&state, Some(&provider), account_label, e.status, Default::default());
+            return e.into_response();
+        }
     };
 
     match state
@@ -1238,19 +1723,55 @@ async fn forward_single_provider_owned(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("application/json")
                 .to_string();
+            let guard = PassthroughGuard {
+                state: state.clone(),
+                ctx,
+                provider: provider.clone(),
+                account: account_label,
+                status: status.as_u16(),
+                permit,
+                collected: Vec::new(),
+                truncated: false,
+                finished: false,
+            };
+            let stream = futures::stream::unfold(
+                (r.bytes_stream(), guard),
+                |(mut stream, mut guard)| async move {
+                    use futures::StreamExt;
+                    match stream.next().await {
+                        Some(Ok(chunk)) => {
+                            guard.observe(&chunk);
+                            Some((Ok(chunk), (stream, guard)))
+                        }
+                        Some(Err(e)) => {
+                            guard.status = 502;
+                            guard.finish();
+                            Some((Err(e), (stream, guard)))
+                        }
+                        None => {
+                            guard.finish();
+                            None
+                        }
+                    }
+                },
+            );
             axum::http::Response::builder()
                 .status(status)
                 .header("content-type", ct)
-                .body(axum::body::Body::from_stream(r.bytes_stream()))
+                .body(axum::body::Body::from_stream(stream))
                 .unwrap()
         }
-        Err(e) => ApiError::new(502, format!("network error: {e}")).into_response(),
+        Err(e) => {
+            permit.release(0, 0);
+            ctx.log(&state, Some(&provider), account_label, 502, Default::default());
+            ApiError::new(502, format!("network error: {e}")).into_response()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{multipart_has_field, rewrite_multipart_field};
+    use super::{multipart_has_field, native_model_for, rewrite_multipart_field};
 
     /// A realistic Whisper translation form: routing id + file part.
     fn form(model: &str) -> Vec<u8> {
@@ -1296,6 +1817,26 @@ mod tests {
         // A part header with no CRLF-CRLF separator: rewriting must bail out.
         let body = b"--X\r\nContent-Disposition: form-data; name=\"model\"";
         assert!(rewrite_multipart_field(body, "model", "whisper-1").is_none());
+    }
+
+    #[test]
+    fn native_model_strips_only_this_providers_routing_prefix() {
+        let parse = crate::model::parse_model;
+        // Routing id addressed to the pinned provider: strip.
+        assert_eq!(
+            native_model_for(&parse("openai/whisper-1"), "openai").as_deref(),
+            Some("whisper-1")
+        );
+        // Cross-provider prefix: a native slash id on this upstream
+        // (OpenRouter-style `openai/gpt-4o`), forwarded verbatim.
+        assert_eq!(native_model_for(&parse("openai/gpt-4o"), "openrouter"), None);
+        // Unknown namespace slash id: never a routing prefix.
+        assert_eq!(
+            native_model_for(&parse("meta-llama/llama-3.1-405b"), "openrouter"),
+            None
+        );
+        // Bare-model alias resolution is not a prefix to strip/expand.
+        assert_eq!(native_model_for(&parse("sonnet"), "anthropic"), None);
     }
 
     #[test]

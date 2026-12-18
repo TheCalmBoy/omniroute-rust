@@ -60,28 +60,28 @@
 
   const SECTIONS = [
     {
-      id: 'compression', title: 'Compression defaults', path: 'compression_defaults', inert: true,
-      blurb: 'Used by combos and providers that do not set their own.',
+      id: 'compression', title: 'Compression defaults', path: 'compression_defaults',
+      blurb: 'Applied live to the gateway compression config and persisted.',
       fields: [
         { key: 'enabled', label: 'Compress by default', type: 'bool', help: 'Off means new combos send the request unchanged.' },
         { key: 'default_mode', label: 'Default mode', type: 'select', options: MODES, optionLabels: MODE_LABELS, help: 'Which engine compresses by default. Measured: lrc balanced 32.0% smaller at 98.2% fidelity; rtk 11.4% at 98.2%; caveman lite 1.3% at 100%.' },
         { key: 'auto_trigger_tokens', label: 'Auto-trigger above', type: 'int', unit: 'tok', zeroMeansOff: true, help: 'Only compress once the prompt exceeds this size. 0 disables the trigger.' },
-        { key: 'min_message_length', label: 'Minimum message length', type: 'int', unit: 'chr', zeroMeansOff: true, help: 'Shorter messages are left alone. 0 means no minimum.' },
+        { key: 'min_message_length', label: 'Minimum message length', type: 'int', unit: 'chr', zeroMeansOff: true, help: 'Shorter messages are left alone. Default 50; 0 means no minimum.' },
       ],
     },
     {
-      id: 'cache', title: 'Prompt cache', path: 'prompt_cache', inert: true,
+      id: 'cache', title: 'Prompt cache', path: 'prompt_cache',
       blurb: 'What the gateway keeps stable across requests so upstream caches still hit.',
       fields: [
         { key: 'strip_historical_reasoning', label: 'Strip historical reasoning', type: 'bool', help: 'Drops old thinking blocks from the prompt.' },
         { key: 'preserve_system_prompt', label: 'Preserve system prompt', type: 'bool', help: 'Keeps the system block byte-identical across turns.' },
-        { key: 'cache_tool_definitions', label: 'Cache tool definitions', type: 'bool', help: 'Holds the tool block stable when the tool set has not changed.' },
+        { key: 'cache_tool_definitions', label: 'Cache tool definitions', type: 'bool', help: 'Sorts tool definitions so the tool block stays byte-stable for upstream caches. Off by default because it rewrites the request body.' },
         { key: 'cache_system_prompts', label: 'Cache system prompts', type: 'bool', help: 'Adds an explicit cache marker to the system block.' },
       ],
     },
     {
-      id: 'timeouts', title: 'Upstream timeouts', path: 'provider_defaults', inert: true,
-      blurb: 'Per-connection defaults; a provider or connection can override any of these.',
+      id: 'timeouts', title: 'Upstream timeouts', path: 'provider_defaults',
+      blurb: 'Gateway-wide upstream budgets; a connection timeout override wins over the request budget.',
       fields: [
         { key: 'request_timeout_ms', label: 'Request timeout', type: 'int', unit: 'ms', help: 'Total budget for one upstream request.' },
         { key: 'connect_timeout_ms', label: 'Connect timeout', type: 'int', unit: 'ms', help: 'Time allowed to establish the connection.' },
@@ -90,17 +90,15 @@
       ],
     },
     {
-      id: 'routing', title: 'Routing defaults', path: 'proxy_defaults', inert: true,
+      id: 'routing', title: 'Routing defaults', path: 'proxy_defaults',
       blurb: 'Applied when a combo or provider has no strategy of its own.',
       fields: [
-        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, optionLabels: { auto: 'auto — gateway picks per request (stored only, not enforced yet)' }, help: 'How a combo picks its next connection. Stored only today; routing does not read it yet.' },
-        { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', zeroMeansOff: true, help: 'Reuse the same connection for this long. 0 means no stickiness.' },
+        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'How a combo picks its next connection when the combo names no strategy.' },
+        { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', min: 0, max: 86400, help: 'Reuse the same account for this long; overrides the affinity pin lifetime below. 0 leaves the affinity lifetime in charge — set that to 0 to disable pinning.' },
         { key: 'egress_proxy_url', label: 'Default egress proxy', type: 'text', nullable: true, placeholder: 'http://host:port', help: 'Fallback proxy for providers with no assignment of their own.' },
       ],
     },
     {
-      // The one gateway section that is enforced today: PATCH refreshes the
-      // live selection config, so these controls are editable, not inert.
       // cache_groups (connection -> org label) has no scalar control here;
       // it stays editable via the settings document/API.
       id: 'selection', title: 'Account selection', path: 'selection',
@@ -108,16 +106,16 @@
       fields: [
         { key: 'mode', label: 'Selection mode', type: 'select', options: SELECTION_MODES, optionLabels: SELECTION_LABELS, help: 'Smart keeps a conversation on one account so its prompt cache stays warm; new conversations spread by quota headroom.' },
         { key: 'affinity_ttl_seconds', label: 'Affinity pin lifetime', type: 'int', unit: 's', zeroMeansOff: true, min: 0, max: 86400, help: 'How long a conversation stays pinned to its account. 0 disables affinity.' },
-        { key: 'break_headroom_threshold', label: 'Break pin below headroom', type: 'float', min: 0, max: 1, step: 0.01, help: 'Pinned account quota headroom (0–1) below which the conversation moves before the key rate-limits.' },
+        { key: 'break_headroom_threshold', label: 'Break pin below headroom', type: 'float', min: 0, max: 1, step: 0.01, help: 'Pinned account quota headroom (0-1) below which the conversation moves before the key rate-limits.' },
         { key: 'hysteresis', label: 'Challenger margin', type: 'float', min: 0, max: 5, step: 0.05, help: 'Extra score a challenger needs over the pinned account to take over.' },
       ],
     },
     {
-      id: 'logs', title: 'Log retention', path: 'log_retention', inert: true,
+      id: 'logs', title: 'Log retention', path: 'log_retention',
       blurb: 'How much request history the dashboard keeps on disk.',
       fields: [
-        { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', help: 'Older entries are pruned.' },
-        { key: 'max_entries', label: 'Maximum entries', type: 'int', unit: 'rows', help: 'Oldest entries are dropped past this count.' },
+        { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', help: 'Older entries are pruned. Default 30 days.' },
+        { key: 'max_entries', label: 'Maximum entries', type: 'int', unit: 'rows', help: 'Oldest entries are dropped past this count; also sizes the in-memory ring. Default 500.' },
       ],
     },
     {
@@ -213,7 +211,7 @@
       </div>`;
     }).join('');
     return `<section class="ui-card st-sec${sec.inert ? ' st-inert' : ''}" data-sec="${esc(sec.id)}">
-      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}${sec.id === 'selection' ? '<span class="ui-chip ok">enforced</span>' : ''}${sec.local ? '<span class="ui-chip">this browser · editable</span>' : ''}</div>
+      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}${!sec.local ? '<span class="ui-chip ok">enforced</span>' : ''}${sec.local ? '<span class="ui-chip">this browser · editable</span>' : ''}</div>
       <div class="st-rows">${rows}</div>
     </section>`;
   }
@@ -300,7 +298,7 @@
     }
     const updated = state.doc && state.doc.updated_at_ms ? new Date(Number(state.doc.updated_at_ms)).toLocaleString() : null;
     return `<section class="ui-card st-sec"><div class="ui-card-body">
-      <div role="note">Account selection below is <b>enforced</b> and editable. The other gateway document sections are <b>stored only — the gateway does not enforce them yet</b>, so their controls are disabled rather than pretending to work. Dashboard preferences are editable and saved in this browser. Effective gateway behaviour comes from the runtime limits card${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
+      <div role="note">Gateway sections below are <b>enforced on save</b> — compression defaults, prompt cache, timeouts, routing, account selection and log retention all apply live. Dashboard preferences are editable and saved in this browser only. Runtime limits at the bottom still come from the config file${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
     </div></section>` + catalogHtml() + SECTIONS.map(sectionHtml).join('') + runtimeHtml();
   }
 
@@ -308,7 +306,7 @@
     const d = state.doc ? diff() : { count: 0 };
     return `<div class="ui-card ui-toolbar" id="st-toolbar">
       <span class="ui-eyebrow">Settings</span>
-      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Account selection enforced · other gateway sections read-only until enforced'}</span>
+      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Gateway sections enforced on save · dashboard preferences stay in this browser'}</span>
       <span class="ui-spacer"></span>
       <button class="ui-btn ghost" data-act="revert" ${d.count && !state.saving ? '' : 'disabled'}>${icon('undo')}Revert</button>
       <button class="ui-btn primary" data-act="save" ${d.count && !state.saving ? '' : 'disabled'}>${icon(state.saving ? 'hourglass_empty' : 'save')}${state.saving ? 'Saving…' : 'Save changes'}</button>
@@ -908,16 +906,48 @@
       const [show, setShow] = useState(false);
       const [busy, setBusy] = useState(false);
       const [msg, setMsg] = useState(null);
+      const [draft, setDraft] = useState(null);
+      const [redactBusy, setRedactBusy] = useState(false);
+      const [redactMsg, setRedactMsg] = useState(null);
+      const [ovKey, setOvKey] = useState('');
       const load = useLoad(() => Promise.all([
         api('/v1/auth/me'), api('/v1/settings').catch(() => null),
         api('/v1/security/secret-redaction').catch(() => null),
-      ]).then(([me, settings, redaction]) => ({ me: obj(me), settings: obj(settings),
-        redaction: redaction && typeof redaction === 'object' ? redaction : null })));
+        api('/v1/api-keys').catch(() => null),
+      ]).then(([me, settings, redaction, keys]) => ({ me: obj(me), settings: obj(settings),
+        redaction: redaction && typeof redaction === 'object' ? redaction : null,
+        keys: arr(obj(keys).keys || obj(keys).api_keys || obj(keys).data) })));
       const d = load.data || { me: {}, settings: {}, redaction: null };
       const redactReady = !!(d.redaction && typeof d.redaction.enabled === 'boolean'
         && typeof d.redaction.mode === 'string' && d.redaction.categories
         && typeof d.redaction.categories === 'object');
       const counters = obj(d.redaction && d.redaction.counters);
+      // Draft edits locally; Save PUTs a partial document (backend merges,
+      // counters stay server-owned). Until GET answers with the real
+      // contract shape, controls stay disabled — no fake saves (#113).
+      const cfg = draft || (redactReady ? {
+        enabled: !!d.redaction.enabled, mode: d.redaction.mode || 'vault',
+        storage: d.redaction.storage || 'ram', label_style: d.redaction.label_style || 'generic',
+        categories: { provider_keys: true, generic: true, passwords: true, pii: false, ...obj(d.redaction.categories) },
+        restore_tool_args: !!d.redaction.restore_tool_args,
+        overrides: obj(d.redaction.overrides),
+      } : null);
+      const setCfg = (patch) => { if (cfg) setDraft({ ...cfg, ...patch }); };
+      const redactDirty = !!draft;
+      async function saveRedaction() {
+        if (!cfg || redactBusy) return;
+        setRedactBusy(true); setRedactMsg(null);
+        try {
+          await api('/v1/security/secret-redaction', { method: 'PUT',
+            headers: { 'content-type': 'application/json' }, body: JSON.stringify(cfg) });
+          setDraft(null);
+          setRedactMsg({ ok: true, text: 'Secret redaction saved.' });
+          try { toast('Secret redaction saved'); } catch (e) {}
+          load.reload();
+        } catch (e) {
+          setRedactMsg({ ok: false, text: 'Not saved — ' + String((e && e.message) || e || 'gateway refused').slice(0, 240) });
+        } finally { setRedactBusy(false); }
+      }
       const valid = cur.length > 0 && next.length >= 8 && next !== cur;
       async function change() {
         if (!valid || busy) return;
@@ -989,13 +1019,12 @@
             <div class="sys-redact">
               <section class="sys-redact-card"><h3>Behaviour</h3><div class="sys-form">
                 <${SwitchField} id="sys-redact-on" label="Mask secrets in prompts"
-                  help="Off by default. Applies per API key once the backend lands."
-                  checked=${!!(d.redaction && d.redaction.enabled)} disabled=${!redactReady}
-                  onChange=${() => {}} />
+                  help="Off by default. Per-API-key overrides below can differ."
+                  checked=${!!(cfg && cfg.enabled)} disabled=${!redactReady || redactBusy}
+                  onChange=${(v) => setCfg({ enabled: v })} />
                 <${Field} id="sys-redact-mode" label="When a secret is found"
                   help="Off sends the plain secret. Otherwise replace it with a label and restore in your answer, replace permanently, or block the request.">
-                  <select class="ui-select" id="sys-redact-mode" disabled=${!redactReady}
-                    value=${(d.redaction && d.redaction.mode) || 'vault'}>
+                  <select class="ui-select" id="sys-redact-mode" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.mode) || 'vault'} onChange=${(e) => setCfg({ mode: e.currentTarget.value })}>
                     <option value="off">Off — send the plain secret</option>
                     <option value="vault">Label it, restore in my answer</option>
                     <option value="placeholder">Label it, never restore</option>
@@ -1004,50 +1033,82 @@
               </div></section>
               <section class="sys-redact-card"><h3>Storage & label</h3><div class="sys-form">
                 <${Field} id="sys-redact-storage" label="Where the real secret waits"
-                  help="Memory only: gone on restart, nothing to steal later. Encrypted vault: survives restart and later turns, but stored secrets are a target. Lossy: only a fingerprint is kept, so it can never be restored.">
-                  <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady}
-                    value=${(d.redaction && d.redaction.storage) || 'ram'}>
+                  help="Memory only: per-request vault, gone when the request ends, nothing to steal later. Lossy: never restorable. Encrypted vault is not offered yet — the gateway refuses it (422) until key management is decided.">
+                  <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.storage) || 'ram'} onChange=${(e) => setCfg({ storage: e.currentTarget.value })}>
                     <option value="ram">Memory only — safest, lost on restart</option>
-                    <option value="encrypted">Encrypted vault — survives restart</option>
+                    <option value="encrypted" disabled>Encrypted vault — pending key-management decision (gateway refuses it today)</option>
                     <option value="lossy">Lossy fingerprint — never restorable</option>
                   </select><//>
                 <${Field} id="sys-redact-label" label="What the provider sees"
                   help="Masked keeps the useful start and end (cfat…reference) so you and the model can tell which key it is; the middle never leaves. Generic hides even that.">
-                  <select class="ui-select" id="sys-redact-label" disabled=${!redactReady}
-                    value=${(d.redaction && d.redaction.label_style) || 'masked'}>
-                    <option value="masked">Masked — sk-ran…ence · SECRET:1</option>
+                  <select class="ui-select" id="sys-redact-label" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.label_style) || 'masked'} onChange=${(e) => setCfg({ label_style: e.currentTarget.value })}>
+                    <option value="masked">Masked — [SECRET:1:sk-ran…ence]</option>
                     <option value="generic">Generic — [SECRET:unknown:1]</option>
                   </select><//>
-                <p class="sys-note">Example: <code>sk-randomkeythatwereusingasreference</code>
-                  becomes <code>sk-ran…ence (masked, use as-is)</code> to the provider, saved as
-                  <code>SECRET:1</code> here, and printed back the same masked way —
-                  or restored in full in your final answer, depending on the mode above.
-                  Prefixes like Cloudflare's <code>cfat</code> stay visible because they
-                  say what kind of key it is without giving the key away.</p>
+                <p class="sys-note">Example: a key ending <code>…reference</code>
+                  becomes <code>[SECRET:1:sk-ran…ence]</code> in masked style, or
+                  <code>[SECRET:unknown:1]</code> in generic style. Passwords are
+                  always generic. The real value is restored only in your final
+                  answer (vault mode), never in tool calls unless enabled below.</p>
                 <${SwitchField} id="sys-redact-tools" label="Restore secrets into tool calls"
                   help="Off by default and dangerous: a poisoned reply could send the real secret to an attacker address through your own tools."
-                  checked=${!!(d.redaction && d.redaction.restore_tool_args)} disabled=${!redactReady}
-                  onChange=${() => {}} />
+                  checked=${!!(cfg && cfg.restore_tool_args)} disabled=${!redactReady || redactBusy}
+                  onChange=${(v) => setCfg({ restore_tool_args: v })} />
               </div></section>
               <section class="sys-redact-card"><h3>Types & notes</h3><div class="sys-checks" aria-label="Secret types to mask">
                 ${[['provider_keys', 'Provider API keys (OpenAI, Anthropic, GitHub, AWS…)'],
                    ['generic', 'Unknown keys and tokens — labelled generically, never guessed as a provider'],
                    ['passwords', 'Passwords and connection strings'],
                    ['pii', 'Personal data (email, card, phone…)']].map(([k, label]) => html`
-                  <label key=${k}><input type="checkbox" disabled=${!redactReady}
-                    checked=${!!(d.redaction && obj(d.redaction.categories)[k])} />${label}</label>`)}
+                  <label key=${k}><input type="checkbox" disabled=${!redactReady || redactBusy}
+                    checked=${!!(cfg && cfg.categories[k])}
+                    onChange=${(e) => setCfg({ categories: { ...cfg.categories, [k]: e.currentTarget.checked } })} />${label}</label>`)}
                 <p class="sys-note">Unknown type? The label stays generic —
                   <code>[SECRET:unknown:1]</code> — with nearby words used only as a hint
                   (for example “token router key” becomes <code>[SECRET:token-router:1]</code>),
                   never a guessed provider name like openai.</p>
-                <p class="sys-note">No extra note is injected for the model — the short
-                  <code>(masked, use as-is)</code> sits right next to the masked secret,
-                  and only where a secret was actually found. No secret, no note, no wasted tokens.</p>
+                <p class="sys-note">A short note is added for the model only when a
+                  secret was actually found in that request. No secret, no note,
+                  no wasted tokens. Masking runs before compression and dispatch;
+                  error replies keep labels.</p>
                 ${Object.keys(counters).length ? html`<p class="sys-note">Masked so far:
                   ${Object.entries(counters).map(([k, v]) => k + ' ' + v).join(' · ')}</p>` : null}
                 <p class="sys-note">Detection is risk reduction, not a guarantee:
                   split, encoded or novel-format secrets can slip through.</p>
               </div></section>
+            </div>
+            <section class="sys-redact-card" style="margin-top:var(--sp-4)"><h3>Per-API-key overrides</h3>
+              <p class="sys-note">A key listed here uses its own on/off and mode instead
+                of the gateway-wide settings above. Keys not listed inherit.</p>
+              ${cfg && Object.keys(cfg.overrides).length ? html`<div class="sys-form">
+                ${Object.entries(cfg.overrides).map(([id, ov]) => html`
+                  <div key=${id} style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                    <code>${(d.keys.find((k) => String(k.id) === id) || {}).name || id}</code>
+                    <span class="ui-small ui-muted">${ov && ov.enabled === false ? 'off' : ov && ov.enabled ? 'on' : 'inherit on/off'}${ov && ov.mode ? ' · ' + ov.mode : ''}</span>
+                    <button type="button" class="ui-btn ghost" disabled=${redactBusy}
+                      onClick=${() => { const o = { ...cfg.overrides }; delete o[id]; setCfg({ overrides: o }); }}>Remove</button>
+                  </div>`)}
+              </div>` : html`<p class="sys-note">No overrides — every API key inherits.</p>`}
+              <div class="sys-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">
+                <${Field} id="sys-redact-ov-key" label="Add override for API key">
+                  <select class="ui-select" id="sys-redact-ov-key" disabled=${!redactReady || redactBusy}
+                    value=${ovKey} onChange=${(e) => setOvKey(e.currentTarget.value)}>
+                    <option value="">Choose a key…</option>
+                    ${d.keys.filter((k) => k.id && !(cfg && cfg.overrides[String(k.id)])).map((k) => html`
+                      <option key=${k.id} value=${String(k.id)}>${k.name || k.id}</option>`)}
+                  </select><//>
+                <button type="button" class="ui-btn ghost" disabled=${!redactReady || redactBusy || !ovKey}
+                  onClick=${() => { setCfg({ overrides: { ...cfg.overrides, [ovKey]: { enabled: true, mode: cfg.mode } } }); setOvKey(''); }}>
+                  Add with current mode</button>
+              </div>
+            </section>
+            <div style="display:flex;gap:8px;align-items:center;margin-top:var(--sp-4);flex-wrap:wrap">
+              <button type="button" class="ui-btn primary" disabled=${!redactReady || redactBusy || !redactDirty}
+                onClick=${saveRedaction}>${redactBusy ? 'Saving…' : 'Save secret redaction'}</button>
+              ${redactDirty ? html`<button type="button" class="ui-btn ghost" disabled=${redactBusy}
+                onClick=${() => { setDraft(null); setRedactMsg(null); }}>Revert</button>` : null}
+              ${redactMsg ? html`<span class="ui-small" role="status"
+                style=${redactMsg.ok ? 'color:var(--ui-ok)' : 'color:var(--ui-err)'}>${redactMsg.text}</span>` : null}
             </div>
           <//>`}
       <//>`;
