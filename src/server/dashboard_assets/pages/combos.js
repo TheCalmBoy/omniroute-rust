@@ -29,6 +29,7 @@
     ['lkgp', 'Last known good', 'Provider that succeeded most recently goes first; never-succeeded providers go last.'],
     ['context-optimized', 'Largest context', 'Prefer the target with the largest context window.'],
     ['smart', 'Smart', 'Scores cache affinity, quota headroom, load and latency.'],
+    ['decision', 'Decision', 'Reads each request locally (code, tools, vision/PDF, reasoning, length) and prefers targets that fit it; no extra model call. No signal falls back to Smart.'],
     ['cache-optimized', 'Cache optimised (Smart)', 'Alias of Smart: cache affinity, quota headroom, load and latency scored together.'],
     ['quota-weighted', 'Quota weighted (Smart)', 'Alias of Smart: cache affinity, quota headroom, load and latency scored together.'],
     ['reset-aware', 'Reset aware (Smart)', 'Alias of Smart: quota headroom stands in for reset-window order.'],
@@ -1158,7 +1159,7 @@
                 <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code>
                 ${c.latency_ms != null ? ` · ${c.latency_ms} ms` : ''}${c.detail ? ` · ${c.detail}` : ''}</span>
                 <span class="cs-chips"><${Badge} tone=${c.ok === false || c.available === false ? 'err' : 'ok'}>${c.ok === false || c.available === false ? 'failed' : 'ok'}<//></span></li>`)}</ol>`) : null}
-          <div class="ui-small ui-muted">Runtime controls (retries, failover-on-429, concurrency, stickiness, per-step timeouts) need gateway support and are not shown as fake controls — flagged for eris, prioritised. Unknown strategy names are rejected by the gateway (400) instead of silently becoming Priority.</div>
+          <div class="ui-small ui-muted">More strategies (strict-random, latency-aware p2c, real-price cost) and runtime controls (retries, failover-on-429, concurrency, stickiness, per-step timeouts) need gateway support and are not shown as fake controls — flagged for eris, prioritised. Unknown strategy names are rejected by the gateway (400) instead of silently becoming Priority.</div>
         <//>
         <div class="cb-editor-foot">
           <${Button} variant="ghost" onClick=${() => { if (!dirty || window.confirm('Discard unsaved changes?')) setPage('combos'); }}>Cancel<//>
