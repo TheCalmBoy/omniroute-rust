@@ -375,6 +375,7 @@ impl UpstreamResponse {
 
 pub struct UpstreamClient {
     http: Client,
+    connect_timeout_ms: u64,
 }
 
 /// The concrete way one dispatch leaves this host, after egress resolution.
@@ -548,12 +549,23 @@ async fn connect_tunnel_send(
     headers: Vec<(String, String)>,
     body: Option<Bytes>,
     timeout_ms: u64,
+    connect_timeout_ms: u64,
 ) -> Result<UpstreamResponse, UpstreamError> {
     use http_body_util::{BodyExt as _, Full};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let proxy = reqwest::Url::parse(proxy_url)
         .map_err(|e| UpstreamError::Transport(format!("invalid proxy URL: {e}")))?;
+    // This manual tunnel dials the proxy over plain TCP. An `https://`
+    // proxy expects TLS first, so tunnelling to it here would send the
+    // CONNECT (and the Basic proxy credentials) in cleartext to an
+    // endpoint that cannot even parse them. Refuse instead of leaking.
+    if proxy.scheme() != "http" {
+        return Err(UpstreamError::Transport(format!(
+            "proxy scheme '{}' cannot tunnel an http target here; use an http:// CONNECT proxy for http upstreams",
+            proxy.scheme()
+        )));
+    }
     let target = reqwest::Url::parse(target_url)
         .map_err(|e| UpstreamError::Transport(format!("invalid target URL: {e}")))?;
     let proxy_host = proxy
@@ -576,7 +588,11 @@ async fn connect_tunnel_send(
         format!("{target_host}:{target_port}")
     };
     let timeout = Duration::from_millis(timeout_ms.max(1));
-    let work = async {
+    // Tunnel setup gets the connect budget, not the whole request budget:
+    // a proxy trickling its CONNECT head byte by byte must not hold the
+    // dispatch for the (minutes-long) streaming timeout.
+    let setup_timeout = Duration::from_millis(connect_timeout_ms.max(1)).min(timeout);
+    let setup = async {
         let mut stream = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port))
             .await
             .map_err(|e| UpstreamError::Transport(format!("proxy connect failed: {e}")))?;
@@ -635,6 +651,12 @@ async fn connect_tunnel_send(
         tokio::spawn(async move {
             let _ = connection.await;
         });
+        Ok::<_, UpstreamError>(sender)
+    };
+    let mut sender = tokio::time::timeout(setup_timeout, setup)
+        .await
+        .map_err(|_| UpstreamError::Transport("proxy CONNECT timed out".into()))??;
+    let work = async move {
         let path = if target.query().is_some() {
             format!("{}?{}", target.path(), target.query().unwrap_or_default())
         } else if target.path().is_empty() {
@@ -647,7 +669,23 @@ async fn connect_tunnel_send(
             .uri(path)
             .header(hyper::header::HOST, &authority);
         for (name, value) in &headers {
-            if name.eq_ignore_ascii_case("host") {
+            // Hop-by-hop and framing headers belong to the tunnel hop, not
+            // the origin: forwarding a caller's `content-length` next to
+            // hyper's own (from `Full`) is a request-smuggling shape, and
+            // `proxy-authorization` must never reach the origin.
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "host"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "upgrade"
+            ) {
                 continue;
             }
             builder = builder.header(name.as_str(), value.as_str());
@@ -732,7 +770,10 @@ impl UpstreamClient {
             .timeout(Duration::from_millis(config.request_timeout_ms))
             .build()
             .expect("reqwest client");
-        Self { http }
+        Self {
+            http,
+            connect_timeout_ms: config.connect_timeout_ms,
+        }
     }
 
     /// Dispatch through reqwest (every provider except the free lane).
@@ -796,9 +837,22 @@ impl UpstreamClient {
             ),
         };
         if let Some(proxy_url) = tunnel_url.as_deref() {
-            if url.starts_with("http://") {
-                return connect_tunnel_send(proxy_url, &url, method, headers, body, timeout_ms)
-                    .await;
+            // Scheme is case-insensitive: `HTTP://…` must take the tunnel
+            // too, not reqwest's absolute-form forward-proxy path.
+            if url
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+            {
+                return connect_tunnel_send(
+                    proxy_url,
+                    &url,
+                    method,
+                    headers,
+                    body,
+                    timeout_ms,
+                    self.connect_timeout_ms,
+                )
+                .await;
             }
         }
         self.send(client, &url, method, headers, body, timeout_ms)
@@ -1302,6 +1356,38 @@ mod egress_dispatch_tests {
                     | crate::upstream::executor::UpstreamError::Transport(_)
             ),
             "a pinned exit through a dead proxy must fail as a transport error, not resolve direct"
+        );
+    }
+
+    /// An `https://` proxy expects TLS before CONNECT; the manual tunnel
+    /// must refuse rather than send Basic proxy credentials in cleartext,
+    /// and nothing may reach the proxy socket.
+    #[tokio::test]
+    async fn an_https_proxy_is_never_tunnelled_in_cleartext() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let client = UpstreamClient::new(&test_config());
+        let err = client
+            .execute_via(
+                Exit::Pinned {
+                    client: client.http.clone(),
+                    url_override: None,
+                    egress_key: "https://127.0.0.1".into(),
+                    tunnel_url: Some(format!("https://user:pw@127.0.0.1:{port}")),
+                },
+                "http://example.invalid/v1",
+                Method::POST,
+                Vec::new(),
+                None,
+                500,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("https"), "{err}");
+        assert!(
+            listener.accept().is_err(),
+            "no cleartext CONNECT may reach an https proxy"
         );
     }
 
