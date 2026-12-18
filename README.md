@@ -225,14 +225,14 @@ cargo clippy --all-targets   # exits 0; pre-existing warnings remain (not -D war
 | `OMNIROUTE_ADMIN_PASSWORD` | unset | Pins the dashboard admin password on every boot (otherwise first-install default `CHANGEME` until changed) |
 | `OMNIROUTE_ENABLE_LOCAL_AI` | false | Register the `ollama`/`lmstudio` local lanes (default-off) |
 | `OMNIROUTE_BACKUP_KEEP` | 10 | Backup snapshots kept under `/v1/backup` (0 disables pruning) |
-| `RUST_LOG` | info | Log filter (tracing env-filter syntax) for `serve` |
+| `RUST_LOG` / `OMNIROUTE_LOG` | info | Log filter (tracing env-filter syntax) for `serve`; `RUST_LOG` wins, `OMNIROUTE_LOG` also reads from the `.env` layers |
 | `OMNIROUTE_API_KEY` | unset | When set, /v1/* requires a Bearer key |
 | `REQUEST_TIMEOUT_MS` | 600000 | Upstream total timeout |
 | `FETCH_CONNECT_TIMEOUT_MS` | 30000 | Connect timeout |
 | `STREAM_IDLE_TIMEOUT_MS` | 600000 | Stream idle timeout |
-| `STREAM_READINESS_TIMEOUT_MS` | 80000 | First-byte readiness timeout |
-| `STREAM_READINESS_MAX_TIMEOUT_MS` | 180000 | Readiness timeout ceiling |
-| `STREAM_DISCONNECT_GRACE_PERIOD_MS` | 10000 | Grace period after client disconnect |
+| `STREAM_READINESS_TIMEOUT_MS` | 80000 | Silence window before the first usable stream output (empty frames restart it, up to the ceiling) |
+| `STREAM_READINESS_MAX_TIMEOUT_MS` | 180000 | Ceiling on the total first-output wait, however many empty frames arrive |
+| `STREAM_DISCONNECT_GRACE_PERIOD_MS` | 10000 | How long a downstream send may block on a stalled client before the pump treats it as gone (0 = unbounded) |
 | `SSE_HEARTBEAT_INTERVAL_MS` | 15000 | Heartbeat keepalive |
 | `RATE_LIMIT_MAX_WAIT_MS` | 30000 | Max queue wait on the rate gate (same name as the original) |
 | `OMNIROUTE_REQUESTS_PER_MINUTE` | 60 | Rate limit RPM |

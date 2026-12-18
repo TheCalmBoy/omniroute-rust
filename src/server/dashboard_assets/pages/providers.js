@@ -1033,14 +1033,20 @@
         const isEdit = !!dr.edit;
         const existing = dr.provider ? groups.find((g) => g.id === dr.provider) : null;
         const firstConn = existing && existing.conns[0];
+        // The setup record (disabled, keyless) is where provider-level
+        // base/models live when one exists; seed the form from it, not
+        // from whichever account happens to sort first.
+        const setupConn = existing
+          ? existing.conns.find((c) => !c.enabled && !c.hasKey && cBase(c)) : null;
+        const seedConn = setupConn || firstConn;
         const [source, setSource] = useState(isEdit && isCompat(dr.provider) ? 'custom' : 'known');
         const [provider, setProvider] = useState(dr.provider || (data.catalog[0] && data.catalog[0].id) || '');
         const [name, setName] = useState(isEdit && isCompat(dr.provider)
           ? dr.provider.replace(/^anthropic-compatible-cc-|^anthropic-compatible-|^openai-compatible-/, '') : '');
         const [protocol, setProtocol] = useState(isEdit && String(dr.provider).indexOf('anthropic-compatible-cc-') === 0 ? 'cc'
           : isEdit && String(dr.provider).indexOf('anthropic-compatible') === 0 ? 'anthropic' : 'openai');
-        const [base, setBase] = useState(firstConn ? cBase(firstConn) : '');
-        const [models, setModels] = useState(firstConn ? cModels(firstConn).join(', ') : '');
+        const [base, setBase] = useState(seedConn ? cBase(seedConn) : '');
+        const [models, setModels] = useState(seedConn ? cModels(seedConn).join(', ') : '');
         const [prefixInput, setPrefixInput] = useState(null);
         const prefixTargetOf = () => isEdit ? dr.provider : (source === 'known' ? provider : customId);
         const savePrefix = async () => {
@@ -1070,17 +1076,25 @@
           const modelList = models.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
           if (isEdit) {
             if (!existing || !existing.conns.length) throw new Error('no account record to update yet — add an account first');
-            const origBase = firstConn ? cBase(firstConn) : '';
-            const setup = existing.conns.find((c) => !c.enabled && !c.hasKey && cBase(c));
-            const targets = setup ? [setup]
-              : existing.conns.filter((c) => cBase(c) === origBase);
+            const origBase = seedConn ? cBase(seedConn) : '';
+            const origModels = seedConn ? cModels(seedConn).join('\n') : '';
+            // With a setup record it alone carries provider-level
+            // base/models. Without one, every account still matching
+            // the seeded value follows the edit — models used to be
+            // dropped silently in that case while the toast claimed
+            // success. Accounts that diverged keep their override.
+            const targets = setupConn ? [setupConn] : existing.conns;
+            let updated = 0;
             for (const c of targets) {
               const patch = {};
-              if (base.trim() !== cBase(c)) patch.baseUrl = base.trim();
-              if (setup && modelList.join('\n') !== cModels(c).join('\n')) patch.models = modelList;
-              if (Object.keys(patch).length) await patchConn(c.id, patch);
+              if (base.trim() !== origBase && cBase(c) === origBase) patch.baseUrl = base.trim();
+              if (modelList.join('\n') !== origModels
+                  && cModels(c).join('\n') === origModels) patch.models = modelList;
+              if (Object.keys(patch).length) { await patchConn(c.id, patch); updated++; }
             }
-            say('Provider saved — updated ' + targets.length + ' setup/account record(s); per-account overrides untouched');
+            say(updated
+              ? 'Provider saved — updated ' + updated + ' setup/account record(s); per-account overrides untouched'
+              : 'Nothing changed');
             setDrawer(null); load(); return;
           }
           if (!slugify(name)) throw new Error('a custom provider name is required');
