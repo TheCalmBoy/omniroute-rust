@@ -323,12 +323,63 @@
     return Number.isFinite(v) ? v.toFixed(digits == null ? 1 : digits) + '%' : '—';
   };
 
+
+  // Model type/capability tags: catalog metadata first, name heuristics
+  // second and always labelled inferred so a guess never poses as fact.
+  function modelTags(meta, idHint) {
+    const m = meta && typeof meta === 'object' ? meta : {};
+    const caps = m.capabilities && typeof m.capabilities === 'object' ? m.capabilities : {};
+    const id = String(m.id || m.model || idHint || '').toLowerCase();
+    const tags = []; const seen = new Set();
+    const add = (label, inferred) => { if (!seen.has(label)) { seen.add(label); tags.push({ label, inferred: !!inferred }); } };
+    const words = [m.type, m.kind, m.category, caps.type, caps.kind,
+      ...(Array.isArray(m.modalities) ? m.modalities : []),
+      ...(Array.isArray(m.input) ? m.input : []), ...(Array.isArray(caps.input) ? caps.input : []),
+      ...(Array.isArray(m.output) ? m.output : []), ...(Array.isArray(caps.output) ? caps.output : []),
+      ...(Array.isArray(m.tags) ? m.tags : []), ...(Array.isArray(caps.tags) ? caps.tags : [])]
+      .map((x) => String(x || '').toLowerCase());
+    const has = (...xs) => xs.some((x) => words.includes(x));
+    if (has('embedding','embeddings','embed')) add('embedding');
+    if (has('rerank','reranker')) add('rerank');
+    if (has('image','image-generation','text-to-image')) add('image');
+    if (has('video','text-to-video')) add('video');
+    if (has('audio','tts','text-to-speech','speech')) add('voice');
+    if (has('stt','speech-to-text','transcription')) add('transcription');
+    if (has('music')) add('music');
+    if (has('search','websearch','web-search')) add('search');
+    if (has('vision','image-to-text')) add('vision');
+    if (m.supportsVision || caps.supportsVision) add('vision');
+    if (m.supportsPdf || caps.supportsPdf) add('pdf');
+    if (m.supportsReasoning || m.reasoning || m.supportsThinking || caps.supportsReasoning) add('thinking');
+    if (has('chat','llm','text')) add('chat');
+    if (has('code','coding')) add('code');
+    // Name heuristics only for tags metadata did not already establish.
+    const guess = (re, label) => { if (!seen.has(label) && re.test(id)) add(label, true); };
+    guess(/embed|bge-|e5-|gte-|nomic|voyage|jina-embed/, 'embedding');
+    guess(/rerank/, 'rerank');
+    guess(/whisper|transcri|speech-to-text|stt[-_/]/, 'transcription');
+    guess(/tts|text-to-speech|voice|speech[-_/]|eleven|kokoro|orpheus/, 'voice');
+    guess(/dall-e|gpt-image|imagen|flux|stable-diffusion|sdxl|midjourney|image[-_/]/, 'image');
+    guess(/veo|sora|kling|runway|video[-_/]|wan[-_/]/, 'video');
+    guess(/suno|music|audio-gen/, 'music');
+    guess(/search|sonar|perplexity|brave|tavily/, 'search');
+    guess(/reason|thinking|qwq|deepseek-r1|(^|[-_/])o[134]([-_/]|$)|opus/, 'thinking');
+    guess(/coder|codex|codestral|code[-_/]/, 'code');
+    guess(/vision|vl[-_/]|llava|pixtral|maverick/, 'vision');
+    if (!tags.length && id) add('chat', true);
+    return tags;
+  }
+  const modelTagLabel = (meta, idHint) =>
+    modelTags(meta, idHint).map((t) => t.inferred ? t.label + ' (inferred)' : t.label).join(' · ');
+  window.modelTags = modelTags;
+  window.modelTagLabel = modelTagLabel;
+
   window.ui = {
     btn: uiBtn, badge: uiBadge, kpi: uiKpi, compactStat: uiCompactStat,
     shareBar: uiShareBar, card: uiCard, pageHead: uiPageHead,
     toolbar: uiToolbar, segmented: uiSegmented, search: uiSearch,
     field: uiField, switchField: uiSwitchField, tableWrap: uiTableWrap,
-    fmtCompact, fmtExact, fmtPct, esc: escHtml, icon: iconHtml,
+    fmtCompact, fmtExact, fmtPct, esc: escHtml, icon: iconHtml, modelTags, modelTagLabel,
   };
 
   window.uiPrimitives = {
