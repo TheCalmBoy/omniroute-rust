@@ -969,13 +969,35 @@
                   checked=${!!(d.redaction && d.redaction.enabled)} disabled=${!redactReady}
                   onChange=${() => {}} />
                 <${Field} id="sys-redact-mode" label="When a secret is found"
-                  help="Replace with a label and restore in your answer, replace permanently, or block the request.">
+                  help="Off sends the plain secret. Otherwise replace it with a label and restore in your answer, replace permanently, or block the request.">
                   <select class="ui-select" id="sys-redact-mode" disabled=${!redactReady}
                     value=${(d.redaction && d.redaction.mode) || 'vault'}>
+                    <option value="off">Off — send the plain secret</option>
                     <option value="vault">Label it, restore in my answer</option>
                     <option value="placeholder">Label it, never restore</option>
                     <option value="block">Block the request</option>
                   </select><//>
+                <${Field} id="sys-redact-storage" label="Where the real secret waits"
+                  help="Memory only: gone on restart, nothing to steal later. Encrypted vault: survives restart and later turns, but stored secrets are a target. Lossy: only a fingerprint is kept, so it can never be restored.">
+                  <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady}
+                    value=${(d.redaction && d.redaction.storage) || 'ram'}>
+                    <option value="ram">Memory only — safest, lost on restart</option>
+                    <option value="encrypted">Encrypted vault — survives restart</option>
+                    <option value="lossy">Lossy fingerprint — never restorable</option>
+                  </select><//>
+                <${Field} id="sys-redact-label" label="What the provider sees"
+                  help="Masked keeps the useful start and end (cfat…reference) so you and the model can tell which key it is; the middle never leaves. Generic hides even that.">
+                  <select class="ui-select" id="sys-redact-label" disabled=${!redactReady}
+                    value=${(d.redaction && d.redaction.label_style) || 'masked'}>
+                    <option value="masked">Masked — sk-ran…ence · SECRET:1</option>
+                    <option value="generic">Generic — [SECRET:unknown:1]</option>
+                  </select><//>
+                <p class="sys-note">Example: <code>sk-randomkeythatwereusingasreference</code>
+                  becomes <code>sk-ran…ence (masked, use as-is)</code> to the provider, saved as
+                  <code>SECRET:1</code> here, and printed back the same masked way —
+                  or restored in full in your final answer, depending on the mode above.
+                  Prefixes like Cloudflare's <code>cfat</code> stay visible because they
+                  say what kind of key it is without giving the key away.</p>
                 <${SwitchField} id="sys-redact-tools" label="Restore secrets into tool calls"
                   help="Off by default and dangerous: a poisoned reply could send the real secret to an attacker address through your own tools."
                   checked=${!!(d.redaction && d.redaction.restore_tool_args)} disabled=${!redactReady}
@@ -992,8 +1014,9 @@
                   <code>[SECRET:unknown:1]</code> — with nearby words used only as a hint
                   (for example “token router key” becomes <code>[SECRET:token-router:1]</code>),
                   never a guessed provider name like openai.</p>
-                <p class="sys-note">The explanatory note to the model is added <strong>only when a secret was actually found</strong> in that request.
-                  No secret, no note, no wasted tokens.</p>
+                <p class="sys-note">No extra note is injected for the model — the short
+                  <code>(masked, use as-is)</code> sits right next to the masked secret,
+                  and only where a secret was actually found. No secret, no note, no wasted tokens.</p>
                 ${Object.keys(counters).length ? html`<p class="sys-note">Masked so far:
                   ${Object.entries(counters).map(([k, v]) => k + ' ' + v).join(' · ')}</p>` : null}
                 <p class="sys-note">Detection is risk reduction, not a guarantee:
