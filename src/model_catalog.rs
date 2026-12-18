@@ -310,6 +310,13 @@ pub struct CatalogEntry {
     pub max_output_tokens: i64,
     pub modalities: Vec<String>,
     pub reasoning: bool,
+    /// models.dev `modalities.output`; empty = the catalog does not
+    /// speak for this id (built-in snapshot rows carry none).
+    pub output_modalities: Vec<String>,
+    /// models.dev `tool_call`; `None` = unknown, never guessed.
+    pub tool_call: Option<bool>,
+    /// models.dev `structured_output`; `None` = unknown.
+    pub structured_output: Option<bool>,
     /// Retained models.dev pricing; `None` when the metadata does not speak
     /// for this id (built-in snapshot rows, or an id models.dev does not
     /// list). Drives the OpenCode free lane (via [`CatalogEntry::free`])
@@ -335,6 +342,13 @@ pub struct Row {
     pub max_output_tokens: i64,
     pub modalities: Vec<String>,
     pub reasoning: bool,
+    /// Defaulted so caches written before output/tool fields still load.
+    #[serde(default)]
+    pub output_modalities: Vec<String>,
+    #[serde(default)]
+    pub tool_call: Option<bool>,
+    #[serde(default)]
+    pub structured_output: Option<bool>,
     /// Defaulted so caches written before pricing retention still load.
     #[serde(default)]
     pub cost: Option<ModelCost>,
@@ -420,6 +434,37 @@ impl Index {
             .map(|(key, _)| key)
             .unwrap_or_default();
         let reasoning = rows.iter().filter(|row| row.reasoning).count() * 2 >= rows.len();
+        // Output modalities: most common spoken set, ties to the
+        // smaller set (never over-advertise a relay). Rows that do not
+        // speak (built-in snapshot) do not vote for "creates nothing".
+        let mut output_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for row in rows.iter().filter(|row| !row.output_modalities.is_empty()) {
+            *output_counts
+                .entry(row.output_modalities.join("+"))
+                .or_default() += 1;
+        }
+        let output_modalities = output_counts
+            .into_iter()
+            .max_by_key(|(key, n)| (*n, std::cmp::Reverse(key.matches('+').count())))
+            .map(|(key, _)| {
+                key.split('+')
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Tri-state flags: majority of the rows that speak; a tie (or
+        // silence) stays unknown rather than guessing.
+        let majority = |spoken: Vec<bool>| -> Option<bool> {
+            let yes = spoken.iter().filter(|v| **v).count();
+            let no = spoken.len() - yes;
+            match yes.cmp(&no) {
+                std::cmp::Ordering::Greater => Some(true),
+                std::cmp::Ordering::Less => Some(false),
+                std::cmp::Ordering::Equal => None,
+            }
+        };
 
         Some(CatalogEntry {
             context_window: pick(rows.iter().map(|row| row.context_window).collect()),
@@ -430,6 +475,11 @@ impl Index {
                 .map(str::to_string)
                 .collect(),
             reasoning,
+            output_modalities,
+            tool_call: majority(rows.iter().filter_map(|row| row.tool_call).collect()),
+            structured_output: majority(
+                rows.iter().filter_map(|row| row.structured_output).collect(),
+            ),
             cost: fallback_cost(rows),
             deprecated: rows.iter().all(|row| row.deprecated),
         })
@@ -481,6 +531,31 @@ impl Index {
                             .collect()
                     })
                     .unwrap_or_else(|| vec!["text".to_string()]);
+                let output_modalities: Vec<String> = model
+                    .pointer("/modalities/output")
+                    .and_then(|modalities| modalities.as_array())
+                    .map(|modalities| {
+                        modalities
+                            .iter()
+                            .filter_map(|modality| modality.as_str())
+                            .filter(|modality| {
+                                matches!(
+                                    *modality,
+                                    "text"
+                                        | "image"
+                                        | "audio"
+                                        | "video"
+                                        | "pdf"
+                                        | "music"
+                                        | "embedding"
+                                        | "rerank"
+                                        | "search"
+                                )
+                            })
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 rows.push(Row {
                     provider: provider.clone(),
                     model: id.clone(),
@@ -488,6 +563,11 @@ impl Index {
                     max_output_tokens: output.max(0),
                     modalities,
                     reasoning: model.get("reasoning").and_then(|value| value.as_bool()).unwrap_or(false),
+                    output_modalities,
+                    tool_call: model.get("tool_call").and_then(|value| value.as_bool()),
+                    structured_output: model
+                        .get("structured_output")
+                        .and_then(|value| value.as_bool()),
                     cost: parse_cost(model),
                     legacy_free: None,
                     deprecated: metadata_deprecated(model),
@@ -574,6 +654,9 @@ impl From<Row> for CatalogEntry {
             max_output_tokens: row.max_output_tokens,
             modalities: row.modalities,
             reasoning: row.reasoning,
+            output_modalities: row.output_modalities,
+            tool_call: row.tool_call,
+            structured_output: row.structured_output,
             cost,
             deprecated: row.deprecated,
         }
@@ -600,6 +683,11 @@ pub fn builtin_index() -> Index {
                         .map(str::to_string)
                         .collect(),
                     reasoning: parts.next()? == "R",
+                    // Nor output modalities / tool flags: unknown until
+                    // the first models.dev refresh (or discovery/override).
+                    output_modalities: Vec::new(),
+                    tool_call: None,
+                    structured_output: None,
                     // The built-in snapshot carries no pricing: the free
                     // decision falls back to the name/verified rules until the
                     // first models.dev refresh lands.
@@ -866,6 +954,51 @@ mod tests {
         let gw = lookup("openrouter", "step-5-preview-free").expect("global model row");
         assert_eq!(gw.context_window, 1_000_000);
         assert_eq!(gw.max_output_tokens, 65_536);
+    }
+
+    #[test]
+    fn output_modalities_and_tool_flags_come_from_the_feed_or_stay_unknown() {
+        // Built-in snapshot rows carry none of the new fields: unknown,
+        // not a guessed ["text"]/false.
+        let builtin = lookup("opencode-go", "space-bunny").expect("row");
+        assert!(builtin.output_modalities.is_empty());
+        assert_eq!(builtin.tool_call, None);
+        assert_eq!(builtin.structured_output, None);
+
+        let payload = r#"{
+          "alpha":{"models":{"chatty":{
+              "limit":{"context":128000,"output":8000},
+              "modalities":{"input":["text","image"],"output":["text"]},
+              "tool_call":true,"structured_output":true},
+            "embedder":{
+              "limit":{"context":8192,"output":0},
+              "modalities":{"input":["text"],"output":["embedding"]},
+              "tool_call":false}}},
+          "beta":{"models":{"chatty":{
+              "limit":{"context":128000,"output":8000},
+              "modalities":{"input":["text"],"output":["text","audio"]},
+              "tool_call":true,"structured_output":false}}},
+          "gamma":{"models":{"chatty":{
+              "limit":{"context":128000,"output":8000},
+              "modalities":{"input":["text"],"output":["text"]},
+              "tool_call":false,"structured_output":true}}}
+        }"#;
+        let (index, _) = Index::from_models_dev(payload).unwrap();
+        let exact = index.lookup("alpha", "chatty").unwrap();
+        assert_eq!(exact.output_modalities, vec!["text"]);
+        assert_eq!(exact.tool_call, Some(true));
+        assert_eq!(exact.structured_output, Some(true));
+        let embedder = index.lookup("alpha", "embedder").unwrap();
+        assert_eq!(embedder.output_modalities, vec!["embedding"]);
+        assert_eq!(embedder.tool_call, Some(false));
+        assert_eq!(embedder.structured_output, None);
+        // Relay fallback across disagreeing rows: majority wins for the
+        // flags (2x true vs 1x false; structured 2x true vs 1x false),
+        // most common output set wins.
+        let relay = index.lookup("some-relay", "chatty").unwrap();
+        assert_eq!(relay.output_modalities, vec!["text"]);
+        assert_eq!(relay.tool_call, Some(true));
+        assert_eq!(relay.structured_output, Some(true));
     }
 
     #[test]

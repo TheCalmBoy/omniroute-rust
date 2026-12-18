@@ -416,6 +416,9 @@ fn list_models(state: &AppState, arguments: &Value) -> Result<Value, ToolError> 
                 "supportsVision": caps.supports_vision,
                 "supportsPdf": caps.supports_pdf,
                 "supportsReasoning": caps.supports_reasoning,
+                "output": if caps.output.is_empty() { Value::Null } else { json!(caps.output) },
+                "supportsTools": caps.supports_tools,
+                "supportsStructuredOutput": caps.supports_structured_output,
             }));
         }
     }

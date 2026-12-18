@@ -82,6 +82,18 @@ impl SelectionMode {
     }
 }
 
+/// Provider ids are registry/connection ids (`anthropic`,
+/// `openai-compatible-<name>`, …): a conservative charset keeps a typo'd
+/// or hostile id from becoming a stored override that can never match —
+/// or worse, aliases another provider's state keys.
+pub fn valid_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Operator-tunable selection knobs (dashboard settings group `selection`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -99,6 +111,16 @@ pub struct SelectionConfig {
     /// are treated as one org for cache warmth (same-org keys share the
     /// provider-side cache). Unlisted accounts are their own group.
     pub cache_groups: HashMap<String, String>,
+    /// provider_id -> selection mode override for that provider's
+    /// accounts. Absent = inherit the gateway-wide `mode`. Set/cleared
+    /// via `PUT /v1/providers/{id}/selection`; persisted with the rest
+    /// of the `selection` settings group (so it rides in settings
+    /// backup). Affinity pins/cache groups and the hard filters are
+    /// unchanged — only which scoring rule picks among the eligible
+    /// accounts of that provider. A combo step's account pin still wins
+    /// (it narrows the pool before selection runs).
+    #[serde(default)]
+    pub provider_modes: HashMap<String, SelectionMode>,
 }
 
 impl Default for SelectionConfig {
@@ -109,6 +131,7 @@ impl Default for SelectionConfig {
             break_headroom_threshold: 0.05,
             hysteresis: 0.35,
             cache_groups: HashMap::new(),
+            provider_modes: HashMap::new(),
         }
     }
 }
@@ -134,7 +157,30 @@ impl SelectionConfig {
                 break;
             }
         }
+        if self.provider_modes.len() > 4096 {
+            errors.push("selection.provider_modes: at most 4096 entries".into());
+        }
+        for id in self.provider_modes.keys() {
+            if !valid_provider_id(id) {
+                errors.push(
+                    "selection.provider_modes: provider ids must be 1-128 chars of [A-Za-z0-9._-]"
+                        .into(),
+                );
+                break;
+            }
+        }
         errors
+    }
+
+    /// The per-provider override, if one is set.
+    pub fn provider_mode(&self, provider: &str) -> Option<SelectionMode> {
+        self.provider_modes.get(provider).copied()
+    }
+
+    /// The mode actually in force for `provider`: its override when
+    /// set, else the gateway-wide mode.
+    pub fn mode_for(&self, provider: &str) -> SelectionMode {
+        self.provider_mode(provider).unwrap_or(self.mode)
     }
 
     fn group_of<'a>(&'a self, account_key: &'a str) -> &'a str {
@@ -650,7 +696,10 @@ impl SelectionStore {
             self.note_reason(SelectionReason::OnlyAccount, now_ms);
             return (0, SelectionReason::OnlyAccount);
         }
-        let (index, reason) = match config.mode {
+        // Per-provider override wins over the gateway-wide mode for this
+        // provider's accounts; hard filters already ran, and a combo
+        // step pin already narrowed the pool to its one account.
+        let (index, reason) = match config.mode_for(provider) {
             SelectionMode::RoundRobin => {
                 let start = rotation_offset % accounts.len();
                 let index = accounts
@@ -827,8 +876,14 @@ impl SelectionStore {
         } else {
             0.0
         };
+        let provider_modes: std::collections::BTreeMap<&str, &str> = config
+            .provider_modes
+            .iter()
+            .map(|(id, mode)| (id.as_str(), mode.as_str()))
+            .collect();
         json!({
             "mode": config.mode.as_str(),
+            "providerModes": provider_modes,
             "affinityTtlSeconds": config.affinity_ttl_seconds,
             "breakHeadroomThreshold": config.break_headroom_threshold,
             "hysteresis": config.hysteresis,
@@ -1092,6 +1147,92 @@ mod tests {
         let (index, reason) =
             store.select(&headroom, "p", "m", &key("c"), 50_000, &pool, 0, 1_000);
         assert_eq!((index, reason), (2, SelectionReason::Headroom));
+    }
+
+    #[test]
+    fn per_provider_mode_override_is_honored_and_scoped() {
+        let store = SelectionStore::default();
+        // Global smart, provider "rr-provider" overridden to round-robin:
+        // picks rotate by offset instead of following affinity/headroom.
+        let mut config = SelectionConfig::default();
+        config
+            .provider_modes
+            .insert("rr-provider".into(), SelectionMode::RoundRobin);
+        let pool = accounts(3, 0.5);
+        let picks: Vec<(usize, SelectionReason)> = (0..3)
+            .map(|offset| {
+                store.select(&config, "rr-provider", "m", &key("c"), 50_000, &pool, offset, 1_000)
+            })
+            .collect();
+        assert_eq!(
+            picks,
+            vec![
+                (0, SelectionReason::RoundRobin),
+                (1, SelectionReason::RoundRobin),
+                (2, SelectionReason::RoundRobin),
+            ]
+        );
+        // A different provider still uses the gateway-wide smart mode.
+        let (_, reason) =
+            store.select(&config, "other", "m", &key("c"), 50_000, &pool, 1, 1_000);
+        assert_ne!(reason, SelectionReason::RoundRobin);
+        assert_eq!(config.mode_for("rr-provider"), SelectionMode::RoundRobin);
+        assert_eq!(config.mode_for("other"), SelectionMode::Smart);
+        assert_eq!(config.provider_mode("other"), None);
+
+        // Reverse: global round-robin, one provider overridden to
+        // headroom — the most-headroom account wins for that provider
+        // regardless of rotation offset.
+        let mut config = SelectionConfig {
+            mode: SelectionMode::RoundRobin,
+            ..SelectionConfig::default()
+        };
+        config
+            .provider_modes
+            .insert("quota-provider".into(), SelectionMode::Headroom);
+        let mut pool = accounts(3, 0.5);
+        pool[2].headroom = 0.99;
+        let (index, reason) =
+            store.select(&config, "quota-provider", "m", &key("c"), 50_000, &pool, 0, 1_000);
+        assert_eq!((index, reason), (2, SelectionReason::Headroom));
+        let (index, reason) =
+            store.select(&config, "other", "m", &key("c"), 50_000, &pool, 0, 1_000);
+        assert_eq!((index, reason), (0, SelectionReason::RoundRobin));
+    }
+
+    #[test]
+    fn provider_modes_serde_and_validation() {
+        // Documents written before provider_modes existed still load.
+        let legacy: SelectionConfig =
+            serde_json::from_str(r#"{"mode":"headroom"}"#).unwrap();
+        assert!(legacy.provider_modes.is_empty());
+        assert_eq!(legacy.mode_for("anthropic"), SelectionMode::Headroom);
+
+        let mut config = SelectionConfig::default();
+        config
+            .provider_modes
+            .insert("openai-compatible-relay".into(), SelectionMode::RoundRobin);
+        let text = serde_json::to_string(&config).unwrap();
+        assert!(text.contains(r#""provider_modes":{"openai-compatible-relay":"round-robin"}"#), "{text}");
+        let back: SelectionConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, config);
+        assert!(config.validate().is_empty());
+
+        config
+            .provider_modes
+            .insert("bad/id".into(), SelectionMode::Smart);
+        assert!(
+            config
+                .validate()
+                .iter()
+                .any(|e| e.contains("provider_modes")),
+            "{:?}",
+            config.validate()
+        );
+        assert!(valid_provider_id("anthropic"));
+        assert!(!valid_provider_id(""));
+        assert!(!valid_provider_id("a b"));
+        assert!(!valid_provider_id("a|b"));
     }
 
     /// Multi-turn simulation: 24 conversations x 25 turns, 6 accounts,
