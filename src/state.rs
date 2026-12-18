@@ -157,6 +157,9 @@ pub struct RequestLogEntry {
     /// true when the client asked for a stream
     #[serde(default)]
     pub stream: bool,
+    /// Why this account was selected (smart-selection reason code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_reason: Option<String>,
 }
 
 /// Cumulative counters for one `(combo, routed model)` pair.
@@ -166,7 +169,7 @@ pub struct RequestLogEntry {
 /// counting them. These counters are appended to on every write and never
 /// truncated, so the combo-health page reports a true cumulative figure for the
 /// lifetime of the process.
-#[derive(Debug, Default, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ModelAggregate {
     pub requests: u64,
     pub errors: u64,
@@ -271,7 +274,7 @@ pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
 }
 
 /// One management action, for the audit page.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AuditEntry {
     pub ts_ms: u128,
     pub action: String,
@@ -308,6 +311,11 @@ pub struct AppState {
     /// write and never rotated out (see [`ModelAggregate`]).
     pub model_aggregates:
         std::sync::Mutex<std::collections::HashMap<(String, String), ModelAggregate>>,
+    /// Snapshot file + debounce state for `model_aggregates`.
+    aggregates_file: std::path::PathBuf,
+    aggregates_save: std::sync::Mutex<(bool, u64)>,
+    /// Append-only daily audit JSONL directory (`<data_dir>/audit/`).
+    audit_dir: std::path::PathBuf,
     pub request_log_total: std::sync::atomic::AtomicU64,
     pub request_log_failures: std::sync::atomic::AtomicU64,
     /// dashboard auth (session tokens + password hash + change handler)
@@ -328,6 +336,9 @@ pub struct AppState {
     pub combos: crate::server::combos_admin::ComboStore,
     /// per-provider quota overrides for the quota page
     pub quota_overrides: crate::server::combos_admin::QuotaStore,
+    /// operator model-capability overrides, applied last in
+    /// `capabilities_for_model`
+    pub capability_overrides: crate::server::capability_overrides::CapabilityOverrideStore,
     /// gateway-wide system prompt injected into every chat request
     system_prompt: RwLock<Option<String>>,
     /// runtime credential overlays (managed connections) consulted first
@@ -354,6 +365,101 @@ pub struct AppState {
     /// file means no limits, which makes every account `Allowed` and leaves the
     /// dispatch path unchanged.
     pub quota: crate::router::quota::QuotaTracker,
+    /// Smart 429 handling: learned interval estimates, per-key+model
+    /// cooldowns (persisted), pacing/selection state.
+    pub ratelimit: crate::router::ratelimit::SmartRateLimiter,
+    /// Cache-aware affinity pins + selection stats (persisted, hash-keyed).
+    pub selection: crate::router::selection::SelectionStore,
+    /// Runtime selection config (dashboard settings group `selection`,
+    /// loaded at boot, refreshed on settings PATCH/POST).
+    pub selection_config: std::sync::RwLock<crate::router::selection::SelectionConfig>,
+}
+
+const MAX_AGGREGATES: usize = 4096;
+const AGGREGATES_SAVE_THROTTLE_MS: u64 = 5_000;
+const AUDIT_RETENTION_DAYS: u64 = crate::history::DEFAULT_RETENTION_DAYS;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedAggregate {
+    combo: String,
+    model: String,
+    #[serde(flatten)]
+    aggregate: ModelAggregate,
+}
+
+/// Load cumulative aggregates. The snapshot file is the source of truth
+/// once it exists (history is never re-added, so no double-counting);
+/// only a first boot with no snapshot seeds from durable history (30d),
+/// migrating installs that predate the snapshot. Corrupt snapshot is
+/// quarantined and reseeded from history rather than zeroed.
+fn load_model_aggregates(
+    file: &std::path::Path,
+    history: &crate::history::HistoryWriter,
+) -> std::collections::HashMap<(String, String), ModelAggregate> {
+    if let Ok(text) = std::fs::read_to_string(file) {
+        match serde_json::from_str::<Vec<PersistedAggregate>>(&text) {
+            Ok(rows) => {
+                return rows
+                    .into_iter()
+                    .take(MAX_AGGREGATES)
+                    .map(|r| ((r.combo, r.model), r.aggregate))
+                    .collect();
+            }
+            Err(error) => {
+                let quarantine = file.with_extension(format!(
+                    "json.corrupt-{}",
+                    crate::router::quota::now_ms()
+                ));
+                let _ = std::fs::rename(file, &quarantine);
+                tracing::warn!(%error, quarantined = %quarantine.display(),
+                    "model aggregates corrupt; quarantined, reseeding from history");
+            }
+        }
+    }
+    let mut map: std::collections::HashMap<(String, String), ModelAggregate> =
+        std::collections::HashMap::new();
+    for record in crate::history::read_recent(&history.dir(), AUDIT_RETENTION_DAYS) {
+        if record.combo_known {
+            if let (Some(combo), Some(model)) = (record.combo, record.routed_model) {
+                if map.len() < MAX_AGGREGATES || map.contains_key(&(combo.clone(), model.clone())) {
+                    map.entry((combo, model))
+                        .or_default()
+                        .record(record.status, record.latency_ms);
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Restore the newest 500 audit entries from daily JSONL and prune files
+/// past retention. Unparsable lines are skipped (crash-truncated tail).
+fn load_audit_log(dir: &std::path::Path) -> std::collections::VecDeque<AuditEntry> {
+    let _ = crate::history::prune(dir, AUDIT_RETENTION_DAYS);
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let mut out: std::collections::VecDeque<AuditEntry> = std::collections::VecDeque::new();
+    for file in files {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            for line in text.lines() {
+                if let Ok(entry) = serde_json::from_str::<AuditEntry>(line) {
+                    out.push_back(entry);
+                    while out.len() > 500 {
+                        out.pop_front();
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 impl AppState {
@@ -458,6 +564,19 @@ impl AppState {
         // installation without one keeps the tracker inert (every check returns
         // `Allowed`).
         let quota = crate::router::quota::QuotaTracker::load(&data_dir_for_stores);
+        let ratelimit =
+            crate::router::ratelimit::SmartRateLimiter::new(Some(&data_dir_for_stores));
+        let selection =
+            crate::router::selection::SelectionStore::new(Some(&data_dir_for_stores));
+        let selection_config = crate::server::settings_store::SettingsStore::new(
+            &data_dir_for_stores,
+        )
+        .load()
+        .selection;
+        let aggregates_file = data_dir_for_stores.join("model-aggregates.json");
+        let model_aggregates = load_model_aggregates(&aggregates_file, &history);
+        let audit_dir = data_dir_for_stores.join("audit");
+        let audit_log = load_audit_log(&audit_dir);
         Self {
             config,
             registry,
@@ -468,8 +587,11 @@ impl AppState {
             started_at: std::time::Instant::now(),
             compression_config: std::sync::RwLock::new(compression),
             request_log: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            audit_log: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            model_aggregates: std::sync::Mutex::new(std::collections::HashMap::new()),
+            audit_log: std::sync::Mutex::new(audit_log),
+            model_aggregates: std::sync::Mutex::new(model_aggregates),
+            aggregates_file,
+            aggregates_save: std::sync::Mutex::new((false, 0)),
+            audit_dir,
             request_log_total: std::sync::atomic::AtomicU64::new(0),
             request_log_failures: std::sync::atomic::AtomicU64::new(0),
             auth: auth_store,
@@ -481,6 +603,10 @@ impl AppState {
             quota_overrides: crate::server::combos_admin::QuotaStore::new(
                 &data_dir_for_stores.clone(),
             ),
+            capability_overrides:
+                crate::server::capability_overrides::CapabilityOverrideStore::new(
+                    &data_dir_for_stores,
+                ),
             system_prompt: RwLock::new(load_custom_system_prompt(&data_dir_for_stores)),
             credentials_overlay: std::sync::RwLock::new(credential_overlays),
             account_pools: std::sync::RwLock::new(account_pools),
@@ -488,6 +614,9 @@ impl AppState {
             proxy_pool: std::sync::RwLock::new(proxy_pool),
             egress_throttles: std::sync::RwLock::new(egress_throttles),
             quota,
+            ratelimit,
+            selection,
+            selection_config: std::sync::RwLock::new(selection_config),
         }
     }
 
@@ -685,6 +814,10 @@ impl AppState {
                 }
             }
         }
+        // Operator override wins over inference and discovery alike.
+        if let Some(metadata) = self.capability_overrides.get(provider, model) {
+            capabilities.apply_metadata(&metadata);
+        }
         capabilities
     }
 
@@ -750,6 +883,7 @@ impl AppState {
                 }
             }
         }
+        self.maybe_save_aggregates(false);
         // Durable copy first: the ring may evict this entry within 500 requests,
         // and this call is a non-blocking channel push (see `crate::history`).
         self.history.record(&entry);
@@ -783,20 +917,99 @@ impl AppState {
 
     /// Record a management action (login, key/provider change, service action…).
     pub fn audit(&self, action: &str, detail: impl Into<String>, ok: bool) {
+        // Bounded fields: the audit trail is durable now, so a caller
+        // passing an unbounded string must not grow it without limit.
+        let entry = AuditEntry {
+            ts_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            action: action.chars().take(128).collect(),
+            detail: detail.into().chars().take(512).collect(),
+            ok,
+        };
+        // Append-only daily JSONL, synchronous: management actions are
+        // rare (not the request hot path) and an audit record that can
+        // vanish in a crash window is worth little.
+        if std::fs::create_dir_all(&self.audit_dir).is_ok() {
+            use std::io::Write;
+            let file = self
+                .audit_dir
+                .join(format!("{}.jsonl", crate::history::day_key(entry.ts_ms)));
+            if let Ok(line) = serde_json::to_string(&entry) {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&file)
+                {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        }
         if let Ok(mut q) = self.audit_log.lock() {
-            q.push_back(AuditEntry {
-                ts_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0),
-                action: action.to_string(),
-                detail: detail.into(),
-                ok,
-            });
+            q.push_back(entry);
             while q.len() > 500 {
                 q.pop_front();
             }
         }
+    }
+
+    /// Debounced atomic snapshot of cumulative aggregates.
+    fn maybe_save_aggregates(&self, force: bool) {
+        let now = crate::router::quota::now_ms();
+        {
+            let mut save = self
+                .aggregates_save
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !force && now.saturating_sub(save.1) < AGGREGATES_SAVE_THROTTLE_MS && save.1 != 0 {
+                save.0 = true;
+                return;
+            }
+            save.0 = false;
+            save.1 = now;
+        }
+        let rows: Vec<PersistedAggregate> = self
+            .model_aggregates
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .take(MAX_AGGREGATES)
+                    .map(|((combo, model), aggregate)| PersistedAggregate {
+                        combo: combo.clone(),
+                        model: model.clone(),
+                        aggregate: *aggregate,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if rows.is_empty() {
+            return;
+        }
+        let Ok(text) = serde_json::to_string(&rows) else { return };
+        if let Some(parent) = self.aggregates_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = self.aggregates_file.with_extension("json.tmp");
+        use std::io::Write;
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        });
+        if written.is_err() || std::fs::rename(&tmp, &self.aggregates_file).is_err() {
+            self.aggregates_save
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0 = true;
+        }
+    }
+
+    /// Force-persist aggregates + quota/ratelimit usage (shutdown hook).
+    pub fn flush_persisted_state(&self) {
+        self.maybe_save_aggregates(true);
+        self.quota.flush_usage();
+        self.ratelimit.flush(crate::router::quota::now_ms());
+        self.selection.flush(crate::router::quota::now_ms());
     }
 
     pub fn audit_snapshot(&self, limit: usize) -> Vec<AuditEntry> {
@@ -917,6 +1130,12 @@ impl AppState {
     /// Rotation is process-wide (`account_cursor`), which matches how the
     /// combo `RR_COUNTER` behaves: even spreading across accounts for
     /// consecutive requests, without adding a lock per request.
+    /// Advance the shared account rotation cursor (selection tiebreak).
+    pub fn next_account_cursor(&self) -> u64 {
+        self.account_cursor
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn pick_account(&self, provider: &str) -> Option<AccountCredential> {
         self.pick_account_for_model(provider, None)
     }
@@ -1413,6 +1632,7 @@ mod tests {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 stream: false,
+                selection_reason: None,
 
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
@@ -1436,6 +1656,86 @@ mod tests {
         assert_eq!(agg.requests, 1_000, "no request may be lost to rotation");
         assert_eq!(agg.errors, 100, "every tenth request failed");
         assert_eq!(agg.latency_total, 10_000, "latency sums survive too");
+    }
+
+    fn combo_entry(status: u16) -> RequestLogEntry {
+        RequestLogEntry {
+            ts_ms: 1,
+            model: "m".into(),
+            combo: Some("c".into()),
+            combo_known: true,
+            routed_model: Some("p/m".into()),
+            provider: Some("p".into()),
+            account: None,
+            requester: None,
+            endpoint: "/v1/chat/completions".into(),
+            reasoning_effort: None,
+            client_ip: None,
+            status,
+            latency_ms: 10,
+            tokens_saved: 0,
+            compressed: false,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            stream: false,
+            selection_reason: None,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        }
+    }
+
+    #[test]
+    fn aggregates_and_audit_survive_restart_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+            for i in 0..10 {
+                state.log_request(combo_entry(if i == 0 { 500 } else { 200 }));
+            }
+            state.audit("auth.login", "password accepted", true);
+            state.audit("combo.upsert", "name=c", true);
+            state.flush_persisted_state();
+        }
+        // Restart twice: snapshot is source of truth, history not re-added.
+        for _ in 0..2 {
+            let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+            let map = state.model_aggregates.lock().unwrap();
+            let agg = map.get(&("c".to_string(), "p/m".to_string())).unwrap();
+            assert_eq!(agg.requests, 10);
+            assert_eq!(agg.errors, 1);
+            assert_eq!(agg.latency_total, 100);
+            drop(map);
+            let audit = state.audit_snapshot(10);
+            assert_eq!(audit.len(), 2);
+            assert_eq!(audit[0].action, "combo.upsert");
+            state.flush_persisted_state();
+        }
+    }
+
+    #[test]
+    fn corrupt_aggregates_quarantined_and_audit_skips_bad_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model-aggregates.json"), "{nope").unwrap();
+        let audit_dir = dir.path().join("audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let today = crate::history::day_key(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        );
+        std::fs::write(
+            audit_dir.join(format!("{today}.jsonl")),
+            "{truncated\n{\"ts_ms\":1,\"action\":\"x\",\"detail\":\"y\",\"ok\":true}\n",
+        )
+        .unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        assert!(state.model_aggregates.lock().unwrap().is_empty());
+        assert!(!dir.path().join("model-aggregates.json").exists());
+        let audit = state.audit_snapshot(10);
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action, "x");
     }
 
     #[test]
@@ -1812,6 +2112,7 @@ mod tests {
             prompt_tokens: 1,
             completion_tokens: 1,
             stream: false,
+            selection_reason: None,
 
             cache_read_tokens: 0,
             cache_write_tokens: 0,
@@ -1852,6 +2153,7 @@ mod tests {
             prompt_tokens: 0,
             completion_tokens: 0,
             stream: false,
+            selection_reason: None,
 
             cache_read_tokens: 0,
             cache_write_tokens: 0,

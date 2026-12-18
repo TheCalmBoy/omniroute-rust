@@ -27,6 +27,11 @@
     ['p2c', 'Power of two', 'Samples two targets at random and puts the less busy one first. Cheap load balancing.'],
     ['cost-optimized', 'Cheapest first', 'Sorts by a coarse provider cost tier (local < budget < premium), not real per-model prices.'],
     ['lkgp', 'Last known good', 'Provider that succeeded most recently goes first; never-succeeded providers go last.'],
+    ['context-optimized', 'Largest context', 'Prefer the target with the largest context window.'],
+    ['smart', 'Smart', 'Scores cache affinity, quota headroom, load and latency.'],
+    ['cache-optimized', 'Cache optimised', 'Smart scoring, keeping conversations on their warm prompt cache.'],
+    ['quota-weighted', 'Quota weighted', 'Smart scoring, weighted by remaining quota headroom.'],
+    ['reset-aware', 'Reset aware', 'Smart scoring; quota headroom stands in for reset-window order.'],
   ];
   const REDUNDANT = { failover: 'Priority', 'fill-first': 'Priority', auto: 'Priority' };
   const stratLabel = (id) => { const f = STRATEGIES.find((s) => s[0] === id);
@@ -536,7 +541,9 @@
       name: existing ? existing.name : '',
       strategy: (existing && existing.strategy) || 'priority',
       enabled: existing ? existing.enabled !== false : true,
-      tags: existing ? [...(existing.tags || [])] : [],
+      // Raw text while editing; split into tags only on save, so typing a
+      // comma (or a trailing space) is not eaten by a re-render.
+      tagsText: existing ? (existing.tags || []).join(', ') : '',
       defModel: (existing && existing.default_model) || '',
       targets: editorTargets(existing),
     };
@@ -627,7 +634,7 @@
           name,
           strategy: st.strategy,
           enabled: st.enabled,
-          tags: st.tags,
+          tags: st.tagsText.split(',').map((s) => s.trim()).filter(Boolean),
           ...(st.defModel ? { default_model: st.defModel } : {}),
           providers: st.targets.map((t) => t.target.trim()),
           models: [],
@@ -776,8 +783,8 @@
             </div>
             <div class="ui-field">
               <label for="cb-f-tags">Tags</label>
-              <input class="ui-input" id="cb-f-tags" value=${st.tags.join(', ')} placeholder="prod, coding" autocomplete="off" spellcheck="false"
-                onInput=${(e) => patch({ tags: e.currentTarget.value.split(',').map((s) => s.trim()).filter(Boolean) })} />
+              <input class="ui-input" id="cb-f-tags" value=${st.tagsText} placeholder="prod, coding" autocomplete="off" spellcheck="false"
+                onInput=${(e) => patch({ tagsText: e.currentTarget.value })} />
               <span class="ui-help">Comma separated, for grouping related chains.</span>
             </div>
             <div class="ui-field">

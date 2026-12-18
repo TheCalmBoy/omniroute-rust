@@ -1,8 +1,8 @@
 //! Caveman compression engine (parity: `open-sse/services/compression/caveman.ts`
 //! + `cavemanRules.ts`).
 //!
-//! Rule-based phrase compression with three intensity levels
-//! (lite/full/ultra), per-role rule contexts, preserved-block tombstoning,
+//! Rule-based phrase compression (lite intensity only; full/ultra were
+//! removed in the 2026-12-18 audit), per-role rule contexts, preserved-block tombstoning,
 //! artifact cleanup and sentence recapitalization.
 
 use crate::compression::estimate::estimate_tokens;
@@ -15,24 +15,21 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Intensity {
+    /// Only lite survives the 2026-12-18 audit: full/ultra removed
+    /// hedging/contrast and flipped meaning (89.5%/84.2% canary on the
+    /// rich corpus vs 100% for lite). Legacy names parse to Lite.
     Lite,
-    Full,
-    Ultra,
 }
 
 impl Intensity {
     pub fn parse(s: &str) -> Self {
         match s {
-            "ultra" => Intensity::Ultra,
-            "full" => Intensity::Full,
             _ => Intensity::Lite,
         }
     }
     pub fn rank(self) -> i32 {
         match self {
             Intensity::Lite => 0,
-            Intensity::Full => 1,
-            Intensity::Ultra => 2,
         }
     }
 }
@@ -66,16 +63,12 @@ pub struct Rule {
 }
 
 use Ctx::{All, Assistant, User};
-use Intensity::{Full as IFull, Lite as ILite, Ultra as IUltra};
+use Intensity::Lite as ILite;
 
 /// The full rule table (parity: `CAVEMAN_RULES`, 34 rules). Patterns mirror the
 /// original regex sources; maps mirror the original lookup functions.
 pub static RULES: &[Rule] = &[
     // ── Category 1: Filler removal ────────────────────────────────────────
-    rule_all_map("redundant_phrasing",
-        r"\b(make sure to|be sure to|due to the fact that|the reason is because|it is important to|you should|remember to)\b\s*",
-        &[("make sure to", "ensure "), ("be sure to", "ensure "), ("due to the fact that", "because "), ("the reason is because", "because "), ("it is important to", ""), ("you should", ""), ("remember to", "")],
-        All, IFull),
     rule_plain("pleasantries",
         r"(?<!make\s)(?<!be\s)\b(i'?d be happy to|i would be happy to|i'?d be glad to|i would be glad to|glad to help|happy to|thank you|thanks|no problem|you'?re welcome|absolutely|certainly|of course|sure)\b[,.!?\s]*",
         Action::Remove, All, ILite),
@@ -92,9 +85,6 @@ pub static RULES: &[Rule] = &[
     rule_plain("filler_adverbs",
         r"(?<![a-z])\b(basically|essentially|actually|literally|simply|currently)\b\s*",
         Action::Remove, All, ILite),
-    rule_plain("articles",
-        r"\b(An|an|A|a|The|the)\s+(?=[a-z])",
-        Action::Remove, All, IFull),
     rule_anchored("filler_phrases",
         r"^(i want to|i need to|i'?d like to|i'?m looking for)\b\s*",
         Action::Remove, User, ILite),
@@ -104,9 +94,6 @@ pub static RULES: &[Rule] = &[
     rule_plain("verbose_requests",
         r"\b(i was wondering if you could|would it be possible to)\b\s*",
         Action::Remove, User, ILite),
-    rule_anchored("leader_phrases",
-        r"^(i'?ll|i will|i can|i'?d|let me|you can|we will|we can|let'?s)\s+(?=[a-z])",
-        Action::Remove, All, IFull),
     rule_anchored("self_reference",
         r"^(i am trying to|i am working on|i have been)\b\s*",
         Action::Remove, User, ILite),
@@ -117,9 +104,6 @@ pub static RULES: &[Rule] = &[
         r"\b(a bit|a little|somewhat|kind of|sort of)\b\s*",
         Action::Remove, All, ILite),
     // ── Category 2: Context condensation ──────────────────────────────────
-    rule_plain("compound_collapse",
-        r"\band any potential\b",
-        Action::Remove, All, IFull),
     rule_all_map("explanatory_prefix",
         r"\b(the function appears to be handling|the code seems to|the class is|this module is)\b",
         &[("the function appears to be handling", "Function:"), ("the code seems to", "Code:"), ("the class is", "Class:"), ("this module is", "Module:")],
@@ -145,16 +129,9 @@ pub static RULES: &[Rule] = &[
         &[("for the purpose of", "for"), ("with the goal of", "to"), ("in an effort to", "to"), ("for every", "per")],
         All, ILite),
     // ── Category 3: Structural compression ────────────────────────────────
-    rule_static("list_conjunction",
-        r",\s*and also\s+|,\s*as well as\s+",
-        ", ", All, IFull),
     rule_static("purpose_phrases",
         r"\b(in order to|so as to)\b\s*",
         "to ", All, ILite),
-    rule_all_map("redundant_quantifiers",
-        r"\b(each and every single|each and every|any and all)\b",
-        &[("each and every single", "each"), ("each and every", "each"), ("any and all", "all")],
-        All, IFull),
     rule_static("verbose_connectors",
         r"\b(furthermore|additionally|moreover|in addition)\b\s*",
         "also ", All, ILite),
@@ -164,10 +141,6 @@ pub static RULES: &[Rule] = &[
     rule_plain("emphasis_removal",
         r"\b(very|really|extremely|highly|quite)\s+(?=[a-z])",
         Action::Remove, All, ILite),
-    rule_all_map("passive_voice",
-        r"\b(is being used|is being called|is being generated|was created|was generated|was implemented)\b",
-        &[("is being used", "uses"), ("is being called", "calls"), ("is being generated", "generated"), ("was created", "created"), ("was generated", "generated"), ("was implemented", "implemented")],
-        All, IFull),
     // ── Category 4: Multi-turn dedup ───────────────────────────────────────
     rule_static("repeated_context",
         r"\b(as we discussed earlier|as mentioned before|as previously stated|as i said before)\b[,.]?\s*",
@@ -181,11 +154,6 @@ pub static RULES: &[Rule] = &[
     rule_static("summary_replacement",
         r"\b(to summarize what we'?ve discussed|in summary of our conversation|to recap)\b[,.]?\s*",
         "Summary: ", Assistant, ILite),
-    // ── Category 5: Ultra abbreviations ────────────────────────────────────
-    rule_all_map("ultra_abbreviations",
-        r"\b(database|configuration|function|request|response|implementation|authentication|authorization|application|dependency|dependencies)\b",
-        &[("database", "DB"), ("configuration", "config"), ("function", "fn"), ("request", "req"), ("response", "res"), ("implementation", "impl"), ("authentication", "auth"), ("authorization", "authz"), ("application", "app"), ("dependency", "dep"), ("dependencies", "deps")],
-        All, IUltra),
 ];
 
 const fn rule_plain(name: &'static str, pattern: &'static str, action: Action, context: Ctx, min_intensity: Intensity) -> Rule {
@@ -204,13 +172,16 @@ const fn rule_all_map(name: &'static str, pattern: &'static str, pairs: &'static
     Rule { name, pattern, anchored_line: false, action: Action::Map(pairs), context, min_intensity }
 }
 
-static COMPILED: Lazy<Vec<(usize, Regex)>> = Lazy::new(|| {
+/// Compiled rules, index-aligned with [`RULES`] (`None` = pattern failed to
+/// compile and the rule is skipped, as before). Compiling fancy-regex
+/// patterns costs milliseconds each, so this happens once per process —
+/// never per message.
+static COMPILED: Lazy<Vec<Option<Regex>>> = Lazy::new(|| {
     RULES
         .iter()
-        .enumerate()
-        .filter_map(|(i, r)| {
+        .map(|r| {
             let flags = if r.anchored_line { "(?im)" } else { "(?i)" };
-            Some((i, Regex::new(&format!("{}{}", flags, r.pattern)).ok()?))
+            Regex::new(&format!("{}{}", flags, r.pattern)).ok()
         })
         .collect()
 });
@@ -256,50 +227,66 @@ fn rule_keywords(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-fn should_attempt_rule(name: &str, lower_text: &str) -> bool {
+/// `padded_lower` is the lowercased text wrapped in spaces, built once per
+/// message by the caller — rebuilding it per rule copied the whole message
+/// ~30 times.
+fn should_attempt_rule(name: &str, padded_lower: &str) -> bool {
     match rule_keywords(name) {
         None => true,
-        Some(kws) => {
-            let padded = format!(" {} ", lower_text);
-            kws.iter().any(|k| padded.contains(k))
-        }
+        Some(kws) => kws.iter().any(|k| padded_lower.contains(k)),
     }
 }
 
 /// Apply one rule with replacement semantics (parity: `applyRulesToText`).
-fn apply_one_rule(text: &str, re: &Regex, rule: &Rule) -> (String, bool) {
-    let mut out = String::new();
+///
+/// Returns `None` when the rule changed nothing, so the caller keeps its
+/// existing buffer instead of paying a full copy of the message per rule
+/// (most rules do not fire on most messages).
+fn apply_one_rule(text: &str, re: &Regex, rule: &Rule) -> Option<String> {
+    let mut out: Option<String> = None;
     let mut last = 0usize;
-    let mut changed = false;
     while let Ok(Some(m)) = re.find_from_pos(text, last) {
         let (s, e) = (m.start(), m.end());
-        if s > last {
-            out.push_str(&text[last..s]);
-        }
         let matched = &text[s..e];
-        let replacement = match rule.action {
-            Action::Remove => String::new(),
-            Action::Static(s) => s.to_string(),
+        let replacement: &str = match rule.action {
+            Action::Remove => "",
+            Action::Static(s) => s,
             Action::Map(pairs) => {
                 let key = matched.trim().to_lowercase();
                 pairs
                     .iter()
                     .find(|(k, _)| *k == key)
-                    .map(|(_, v)| v.to_string())
-                    .unwrap_or_else(|| matched.to_string())
+                    .map(|(_, v)| *v)
+                    .unwrap_or(matched)
             }
         };
-        out.push_str(&replacement);
-        if replacement != matched {
-            changed = true;
+        if replacement != matched && out.is_none() {
+            // First real change: materialise everything up to here verbatim.
+            // Earlier matches replaced themselves with themselves, so the
+            // original prefix is already correct.
+            let mut buf = String::with_capacity(text.len());
+            buf.push_str(&text[..s]);
+            out = Some(buf);
+            last = s;
+        }
+        if let Some(buf) = out.as_mut() {
+            if s > last {
+                buf.push_str(&text[last..s]);
+            }
+            buf.push_str(replacement);
+            last = e;
         }
         if e == s {
             break;
         }
-        last = e;
+        if out.is_none() {
+            last = e;
+        }
     }
-    out.push_str(&text[last.min(text.len())..]);
-    (out, changed)
+    out.map(|mut buf| {
+        buf.push_str(&text[last.min(text.len())..]);
+        buf
+    })
 }
 
 /// Artifact cleanup (parity: `cleanupArtifacts`).
@@ -307,45 +294,51 @@ pub fn cleanup_artifacts(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let re_spaces = Regex::new(r"[ \t]{2,}").unwrap();
-    let re_before_punct = Regex::new(r"[ \t]+([,.;:!?])").unwrap();
-    let re_repeat_punct = Regex::new(r"([.!?]){2,}").unwrap();
-    let mut out = re_spaces.replace_all(text, " ").to_string();
-    out = re_before_punct.replace_all(&out, "$1").to_string();
-    out = re_repeat_punct.replace_all(&out, "$1").to_string();
+    // Compiled once: fancy-regex compilation per message was the single
+    // largest caveman cost (five patterns x every message).
+    static RE_SPACES: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]{2,}").unwrap());
+    static RE_BEFORE_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]+([,.;:!?])").unwrap());
+    static RE_REPEAT_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"([.!?]){2,}").unwrap());
+    let out = RE_SPACES.replace_all(text, " ");
+    let out = RE_BEFORE_PUNCT.replace_all(&out, "$1");
+    let out = RE_REPEAT_PUNCT.replace_all(&out, "$1");
     let mut per_line = String::new();
     for line in out.split('\n') {
         per_line.push_str(line.trim_end());
         per_line.push('\n');
     }
-    let trimmed = per_line.trim_matches('\n').to_string();
-    let re_nl = Regex::new(r"\n{3,}").unwrap();
-    re_nl.replace_all(&trimmed, "\n\n").to_string()
+    let trimmed = per_line.trim_matches('\n');
+    static RE_NL: Lazy<Regex> = Lazy::new(|| Regex::new(r"\n{3,}").unwrap());
+    RE_NL.replace_all(trimmed, "\n\n").into_owned()
 }
 
 /// Sentence recapitalization (parity: `recapitalizeSentences`).
 pub fn recapitalize_sentences(text: &str) -> String {
-    let re = Regex::new(r"(^|[.!?][ \t]|\n[ \t]*)([a-z])").unwrap();
-    re.replace_all(text, |caps: &fancy_regex::Captures| {
+    static RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(^|[.!?][ \t]|\n[ \t]*)([a-z])").unwrap());
+    RE.replace_all(text, |caps: &fancy_regex::Captures| {
         let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let ch = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         format!("{prefix}{}", ch.to_uppercase())
     })
-    .to_string()
+    .into_owned()
 }
 
 /// Skip prose normalization when the text is dominated by raw code (parity:
 /// `isCodeDominantText` — conservative, biases toward less compression).
 pub fn is_code_dominant_text(text: &str) -> bool {
-    let lines: Vec<&str> = text.split('\n').filter(|l| !l.trim().is_empty()).collect();
-    if lines.len() < 3 {
+    let mut total = 0usize;
+    let mut code_like = 0usize;
+    for line in text.split('\n').filter(|l| !l.trim().is_empty()) {
+        total += 1;
+        if is_code_like_line(line) {
+            code_like += 1;
+        }
+    }
+    if total < 3 {
         return false;
     }
-    let code_like = lines
-        .iter()
-        .filter(|l| is_code_like_line(l))
-        .count();
-    code_like as f64 / lines.len() as f64 >= 0.3
+    code_like as f64 / total as f64 >= 0.3
 }
 
 fn is_code_like_line(line: &str) -> bool {
@@ -439,7 +432,7 @@ fn compress_text_for_role(text: &str, role: &str, config: &CavemanConfig, applie
         (text.to_string(), Vec::new())
     };
 
-    let lower = working.to_lowercase();
+    let padded_lower = format!(" {} ", working.to_lowercase());
     let mut text_out = working;
     for (idx, r) in RULES.iter().enumerate() {
         if !config.skip_rules.is_empty() && config.skip_rules.iter().any(|s| *s == r.name) {
@@ -454,15 +447,14 @@ fn compress_text_for_role(text: &str, role: &str, config: &CavemanConfig, applie
         if config.intensity.rank() < r.min_intensity.rank() {
             continue;
         }
-        if !should_attempt_rule(r.name, &lower) {
+        if !should_attempt_rule(r.name, &padded_lower) {
             continue;
         }
-        if let Some((_, re)) = COMPILED.iter().find(|(i, _)| *i == idx) {
-            let (next, changed) = apply_one_rule(&text_out, re, r);
-            if changed {
+        if let Some(Some(re)) = COMPILED.get(idx) {
+            if let Some(next) = apply_one_rule(&text_out, re, r) {
                 applied.push(r.name.to_string());
+                text_out = next;
             }
-            text_out = next;
         }
     }
 
@@ -593,37 +585,7 @@ mod tests {
         assert!(stats.rules_applied.iter().any(|r| r == "pleasantries" || r == "polite_framing"));
     }
 
-    #[test]
-    fn articles_removed_only_at_full() {
-        let msgs = json!([
-            {"role": "user", "content": "the renderer should draw a label under the panel and the icon must scale correctly on every dpi setting we support today"},
-            {"role": "user", "content": "and now the live instruction that must stay verbatim for the current turn"}
-        ]);
-        let target = 0usize;
-        let (out, _) = caveman_compress(&msgs, &CavemanConfig { intensity: Intensity::Full, compress_roles: vec!["user".into()], ..Default::default() });
-        let text = out[target]["content"].as_str().unwrap();
-        assert!(!text.contains(" the "), "articles removed at full: {text}");
 
-        let (out2, _) = caveman_compress(&msgs, &CavemanConfig::default());
-        assert!(out2[0]["content"].as_str().unwrap().contains(" the "));
-    }
-
-    #[test]
-    fn ultra_abbreviations() {
-        let msgs = json!([
-            {"role": "user", "content": "the database configuration and the authentication implementation and the dependency injection need review, and the request response cycle too. this function must handle the application startup before anything else runs."},
-            {"role": "user", "content": "and now the live instruction that must stay verbatim for the current turn"}
-        ]);
-        let target = 0usize;
-        let (out, stats) = caveman_compress(
-            &msgs,
-            &CavemanConfig { intensity: Intensity::Ultra, compress_roles: vec!["user".into()], ..Default::default() },
-        );
-        let text = out[target]["content"].as_str().unwrap();
-        assert!(text.contains("DB"), "ultra abbreviations applied: {text}");
-        assert!(text.contains("fn"));
-        assert!(stats.rules_applied.iter().any(|r| r == "ultra_abbreviations"));
-    }
 
     #[test]
     fn system_role_skipped_by_default() {
@@ -647,7 +609,7 @@ mod tests {
     #[test]
     fn code_blocks_preserved() {
         let msgs = json!([{"role": "user", "content": "thanks a lot, please review this snippet:\n```rust\nfn main() { let a = 1; }\n```\nand also the module the function the request implements the thing for the purpose of the test, it is important to note that this is very long filler text around the code block for the caveman rules to trigger properly and the article removal at full intensity would apply here."}]);
-        let cfg = CavemanConfig { intensity: Intensity::Full, compress_roles: vec!["user".into()], ..Default::default() };
+        let cfg = CavemanConfig { intensity: Intensity::Lite, compress_roles: vec!["user".into()], ..Default::default() };
         let (out, _) = caveman_compress(&msgs, &cfg);
         let text = out[0]["content"].as_str().unwrap();
         assert!(text.contains("```rust\nfn main() { let a = 1; }\n```"), "fence intact: {text}");
@@ -737,7 +699,7 @@ mod historical_diff_tests {
             {"role": "user", "content": history},
             {"role": "user", "content": "now the live instruction that must stay"}
         ]);
-        let cfg = CavemanConfig { intensity: Intensity::Full, compress_roles: vec!["user".into()], ..Default::default() };
+        let cfg = CavemanConfig { intensity: Intensity::Lite, compress_roles: vec!["user".into()], ..Default::default() };
         let (out, _stats) = caveman_compress(&msgs, &cfg);
         let got = out[0]["content"].as_str().unwrap();
         assert!(

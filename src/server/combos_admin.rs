@@ -73,6 +73,18 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
     if is_reserved_combo_name(name) {
         return Err(format!("'{name}' is reserved by the built-in auto router"));
     }
+    // Write-time strategy check: an unknown name used to be stored and then
+    // silently ordered as `priority`. Reject it here (the upsert handler
+    // turns this into a 400); combos already on disk keep booting through
+    // the load-time warn + `priority` fallback.
+    if let Some(strategy) = combo.strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !crate::router::combo::is_known_strategy(strategy) {
+            return Err(format!(
+                "unknown strategy \"{strategy}\" (expected one of {})",
+                crate::router::combo::accepted_strategy_names()
+            ));
+        }
+    }
     if combo.targets.is_empty() && combo.providers.is_empty() && combo.models.is_empty() {
         return Err("a combo needs at least one provider or model".to_string());
     }
@@ -202,6 +214,21 @@ impl ComboStore {
             .ok()
             .and_then(|t| serde_json::from_str::<Vec<ManagedCombo>>(&t).ok())
             .unwrap_or_default();
+        // Stored combos predate write-time strategy validation (or were
+        // hand-edited): warn and keep booting — ordering falls back to
+        // `priority` for the unknown name, the stored value stays visible
+        // so the operator can fix it in the dashboard.
+        for combo in &combos {
+            if let Some(strategy) = combo.strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !crate::router::combo::is_known_strategy(strategy) {
+                    tracing::warn!(
+                        combo = %combo.name,
+                        strategy,
+                        "stored combo has an unknown strategy; ordering falls back to priority until it is fixed"
+                    );
+                }
+            }
+        }
         Self { combos: RwLock::new(combos), path }
     }
 
@@ -397,6 +424,24 @@ mod validation_tests {
         }
         assert!(validate_combo(&combo("coding", too_many)).is_err());
         assert!(validate_combo(&combo("coding", vec![step("alpha/m")])).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_strategy_is_rejected_before_it_is_stored() {
+        let mut bad = combo("coding", vec![step("alpha/m")]);
+        bad.strategy = Some("bogus".into());
+        let err = validate_combo(&bad).expect_err("unknown strategy must be rejected");
+        assert!(err.contains("unknown strategy"), "{err}");
+        // TS-parity aliases and canonical names pass.
+        for ok in ["cache-optimized", "quota-weighted", "reset-aware", "context-optimized", "smart"] {
+            let mut good = combo("coding", vec![step("alpha/m")]);
+            good.strategy = Some(ok.into());
+            assert!(validate_combo(&good).is_ok(), "{ok}");
+        }
+        // No strategy at all still means the priority default.
+        let mut none = combo("coding", vec![step("alpha/m")]);
+        none.strategy = None;
+        assert!(validate_combo(&none).is_ok());
     }
 
     /// The legacy `providers` mirror follows the step order, so config readers

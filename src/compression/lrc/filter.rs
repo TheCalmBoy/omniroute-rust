@@ -426,8 +426,29 @@ fn compress_json_payload(
     techniques: &mut Vec<String>,
 ) -> Option<Filtered> {
     if kind == JsonKind::Document {
-        // Verbatim — and that is the correct answer: the only safe move.
-        return None;
+        // Lossless minification (value-equal reparse, key order kept);
+        // tabular only in Full mode and only when it beats minify by a
+        // margin (see content::json_tabular). Both keep every value.
+        let candidate = if cfg.mode == FilterMode::Full {
+            crate::compression::lrc::content::json_tabular(text)
+                .map(|t| (t, "lrc-json-tabular"))
+                .or_else(|| crate::compression::lrc::content::json_minify(text).map(|t| (t, "lrc-json-minify")))
+        } else {
+            crate::compression::lrc::content::json_minify(text).map(|t| (t, "lrc-json-minify"))
+        };
+        let (out, tech) = candidate?;
+        let after = estimate_tokens_mixed(&out);
+        if after >= *original_tokens {
+            return None;
+        }
+        techniques.push(tech.into());
+        return Some(Filtered {
+            text: out,
+            techniques: techniques.clone(),
+            original_tokens: *original_tokens,
+            filtered_tokens: after,
+            elided_lines: 0,
+        });
     }
     let lines: Vec<&str> = text
         .lines()
@@ -493,6 +514,48 @@ pub fn filter_tool_output(
 
     let original_tokens = estimate_tokens_mixed(text);
     let mut techniques: Vec<String> = Vec::new();
+    let full = cfg.mode == FilterMode::Full;
+    let finish = |out: String, tech: &str, techniques: &Vec<String>| -> Option<Filtered> {
+        let after = estimate_tokens_mixed(&out);
+        if after >= original_tokens {
+            return None;
+        }
+        let mut t = techniques.clone();
+        t.push(tech.into());
+        Some(Filtered { text: out, techniques: t, original_tokens, filtered_tokens: after, elided_lines: 0 })
+    };
+
+    // ---- content classification FIRST -----------------------------------
+    // Line-oriented stages destroy structured payloads (JSON interior
+    // lines get dedup suffixes, diff context collapses, CSV rows look
+    // like progress). Classify before touching lines; each structured
+    // kind gets its own faithful transform or stays verbatim.
+    if let Some(json) = classify_json(text) {
+        // Read-class JSON: minify only (lossless), never tabular/elide.
+        if never_lossy && !is_diff(text) {
+            if let Some(out) = crate::compression::lrc::content::json_minify(text) {
+                return finish(out, "lrc-json-minify", &techniques);
+            }
+            return None;
+        }
+        if original_tokens < cfg.min_block_tokens && json == JsonKind::Sequence {
+            return None;
+        }
+        return compress_json_payload(text, json, &original_tokens, cfg, &mut techniques);
+    }
+    if is_diff(text) {
+        if !full {
+            return None;
+        }
+        let (stripped, _) = strip_ansi(text);
+        if let Some(out) = crate::compression::lrc::content::diff_collapse_context(&stripped, 3) {
+            return finish(out, "lrc-diff-context", &techniques);
+        }
+        return None;
+    }
+    if let Some(out) = crate::compression::lrc::content::csv_hoist_constants(text) {
+        return finish(out, "lrc-csv-hoist", &techniques);
+    }
 
     // ---- JSON payloads are decided FIRST --------------------------------
     //
@@ -523,6 +586,36 @@ pub fn filter_tool_output(
     if changed {
         cur = next;
         techniques.push("lrc-dedup".into());
+    }
+    if full && !never_lossy {
+        if let Some(out) = crate::compression::lrc::content::html_to_text(&cur) {
+            cur = out;
+            techniques.push("lrc-html-text".into());
+        }
+        let keep = |l: &str| {
+            let t = l.trim_start();
+            t.starts_with("ERROR") || t.starts_with("error") || t.contains("panicked")
+                || t.contains("FAILED") || t.contains("Traceback") || t.contains("Exception")
+        };
+        if let Some((out, _groups)) = crate::compression::lrc::content::drain_logs(&cur, 8, &keep) {
+            cur = out;
+            techniques.push("lrc-drain".into());
+        }
+        if let Some(out) = crate::compression::lrc::content::dedupe_paragraphs(&cur) {
+            cur = out;
+            techniques.push("lrc-para-dedup".into());
+        }
+        if let Some(out) = crate::compression::lrc::content::dedupe_repeated_lines(&cur, &keep) {
+            cur = out;
+            techniques.push("lrc-line-dedup".into());
+        }
+        if !cur.contains("```") {
+            let out = crate::compression::lrc::content::collapse_whitespace(&cur);
+            if out.len() < cur.len() {
+                cur = out;
+                techniques.push("lrc-whitespace".into());
+            }
+        }
     }
 
     if cfg.mode == FilterMode::Light {
@@ -598,13 +691,6 @@ pub fn filter_tool_output(
     // block must not be rewritten when a normal block would have been left
     // alone, and a JSON payload from a `read`-class tool must still go
     // through the lossless-only rule.
-    if never_lossy {
-        return None;
-    }
-    if let Some(json) = classify_json(text) {
-        return compress_json_payload(text, json, &original_tokens, cfg, &mut techniques);
-    }
-
     // 2. line selection
     let (capped, _) = truncate_long_lines(&cur, cfg.max_line_chars);
     if capped != cur {
@@ -926,8 +1012,12 @@ mod tests {
         let doc = format!("[{}]", items.join(","));
         let cfg = FilterCfg::default();
         if let Some(f) = filter_tool_output(&doc, Some("bash"), &cfg, None) {
-            assert!(serde_json::from_str::<serde_json::Value>(&f.text).is_ok(),
-                "compressed JSON must stay parseable");
+            // Either still parseable JSON (minify) or explicit tabular
+            // encoding carrying every row.
+            let parseable = serde_json::from_str::<serde_json::Value>(&f.text).is_ok();
+            let tabular = f.text.starts_with("[omni-tabular rows=400 ")
+                && f.text.contains("399|entry-399");
+            assert!(parseable || tabular, "compressed JSON must stay faithful: {}", &f.text[..80.min(f.text.len())]);
         }
     }
 

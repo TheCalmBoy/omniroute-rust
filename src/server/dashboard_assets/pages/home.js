@@ -252,8 +252,13 @@ function Overview() {
   const periodReqs = trend.reduce((s2, d) => s2 + numOr(d.requests, 0), 0);
   const periodIn = trend.reduce((s2, d) => s2 + numOr(d.promptTokens ?? d.inputTokens, 0), 0);
   const periodOut = trend.reduce((s2, d) => s2 + numOr(d.completionTokens ?? d.outputTokens, 0), 0);
-  const periodCache = trend.reduce((s2, d) => s2 + numOr(d.cacheReadTokens ?? d.cachedTokens, 0), 0);
-  const periodErrs = trend.reduce((s2, d) => s2 + numOr(d.errors, 0), 0);
+  // dailyTrend buckets carry no errors or cache-token fields. Window errors
+  // derive from the analytics summary (same window); cache reads only exist
+  // per history entry, so they stay in the labelled sample figure below.
+  const summaryReqs = numOr(summary.totalRequests);
+  const summaryOk = numOr(summary.successfulRequests);
+  const periodErrs = summaryReqs != null && summaryOk != null
+    ? Math.max(0, summaryReqs - summaryOk) : null;
   const topProvider = arr(analytics.data?.byProvider).slice()
     .sort((a, b) => numOr(b.totalTokens, 0) - numOr(a.totalTokens, 0))[0] || null;
   const topModels = arr(analytics.data?.byModel)
@@ -317,7 +322,7 @@ function Overview() {
                 <div class="ui-kpi-grid" aria-label="Usage summary">
                   <${Kpi} icon="token" label=${today ? `Tokens · ${today.date}` : 'Tokens'}
                     value=${fmtCompact(today?.totalTokens)} title=${fmtExact(today?.totalTokens)}
-                    sub=${`${fmtCompact(periodTokens)} in window · in ${fmtCompact(periodIn)} · out ${fmtCompact(periodOut)}${periodCache ? ' · cache ' + fmtCompact(periodCache) : ''}`}
+                    sub=${`${fmtCompact(periodTokens)} in window · in ${fmtCompact(periodIn)} · out ${fmtCompact(periodOut)}`}
                     spark=${trend.map((d) => numOr(d.totalTokens, 0))} />
                   <${Kpi} icon="compare_arrows" label=${today ? `Requests · ${today.date}` : 'Requests'}
                     value=${fmtCompact(today?.requests)} title=${fmtExact(today?.requests)}
@@ -325,8 +330,10 @@ function Overview() {
                     spark=${trend.map((d) => numOr(d.requests, 0))} />
                   <${Kpi} icon="error" label="Errors · window"
                     value=${fmtCompact(periodErrs)} title=${fmtExact(periodErrs)}
-                    tone=${periodReqs && periodErrs / periodReqs >= 0.05 ? 'err' : null}
-                    sub=${periodReqs ? fmtPct((periodErrs / periodReqs) * 100) + ' of window requests' : 'no requests in window'} />
+                    tone=${summaryReqs && periodErrs != null && periodErrs / summaryReqs >= 0.05 ? 'err' : null}
+                    sub=${periodErrs == null ? 'error count not reported'
+                      : summaryReqs ? fmtPct((periodErrs / summaryReqs) * 100) + ' of window requests'
+                      : 'no requests in window'} />
                   <${Kpi} icon="payments" label="Est. cost · window"
                     value=${numOr(summary.totalCost, 0) > 0 ? '$' + numOr(summary.totalCost).toFixed(2) : '—'}
                     sub=${numOr(summary.totalCost, 0) > 0 ? 'reported by gateway' : 'cost not tracked by gateway'} />

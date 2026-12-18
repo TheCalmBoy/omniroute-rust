@@ -487,7 +487,10 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
       else if (e.key === 'Home') next = items[0];
       else if (e.key === 'End') next = items[items.length - 1];
       else if (e.key === 'ArrowRight') {
-        const pin = t.parentElement && t.parentElement.querySelector('.shell-pin');
+        // Only a nav link wrapped in its own .shell-row has a pin; toggles and
+        // external links share a container with other rows' pins.
+        const row = t.parentElement;
+        const pin = row && row.classList.contains('shell-row') ? row.querySelector('.shell-pin') : null;
         if (pin) { e.preventDefault(); pin.focus(); }
         return;
       } else if (e.key.length === 1 && /[a-z0-9]/i.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {

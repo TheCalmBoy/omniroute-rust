@@ -40,6 +40,8 @@ pub struct Settings {
     pub provider_defaults: ProviderDefaults,
     pub ui: UiPreferences,
     pub log_retention: LogRetention,
+    /// Smart account selection (cache affinity + scored spread).
+    pub selection: crate::router::selection::SelectionConfig,
     /// epoch ms of the last persisted edit (0 = never edited / pristine)
     #[serde(default)]
     pub updated_at_ms: u128,
@@ -90,15 +92,15 @@ pub fn view(settings: &Settings) -> SettingsView {
 #[serde(default)]
 pub struct CompressionDefaults {
     pub enabled: bool,
-    /// `off|lite|standard|aggressive|ultra|rtk|lrc`
+    /// `off|standard|rtk|lrc` (legacy lite/aggressive/ultra map to surviving presets)
     pub default_mode: String,
     /// estimated tokens ≥ this triggers the auto-trigger mode (0 = off)
     pub auto_trigger_tokens: i64,
     /// messages shorter than this are never compressed
     pub min_message_length: usize,
-    /// ultra pipeline: fraction of original tokens to keep (0.0..=1.0)
+    /// deprecated (ultra engine removed); accepted for old documents
     pub ultra_compression_rate: f64,
-    /// ultra pipeline: minimum quality score to accept a candidate (0.0..=1.0)
+    /// deprecated (ultra engine removed); accepted for old documents
     pub ultra_min_score: f64,
 }
 
@@ -257,7 +259,7 @@ pub fn validate(settings: &Settings) -> Vec<String> {
     let c = &settings.compression_defaults;
     if crate::compression::CompressionMode::parse(&c.default_mode).is_none() {
         errors.push(format!(
-            "compression_defaults.default_mode: unknown mode \"{}\" (expected one of off|lite|standard|aggressive|ultra|rtk|lrc)",
+            "compression_defaults.default_mode: unknown mode \"{}\" (expected one of off|standard|rtk|lrc; legacy lite/aggressive/ultra accepted)",
             c.default_mode
         ));
     }
@@ -275,12 +277,11 @@ pub fn validate(settings: &Settings) -> Vec<String> {
     }
 
     let p = &settings.proxy_defaults;
-    let strategies = crate::router::combo::STRATEGIES;
-    if !strategies.contains(&p.default_strategy.as_str()) {
+    if !crate::router::combo::is_known_strategy(&p.default_strategy) {
         errors.push(format!(
             "proxy_defaults.default_strategy: unknown strategy \"{}\" (expected one of {})",
             p.default_strategy,
-            strategies.join("|")
+            crate::router::combo::accepted_strategy_names()
         ));
     }
     if p.sticky_session_window_seconds > 86_400 {
@@ -314,6 +315,8 @@ pub fn validate(settings: &Settings) -> Vec<String> {
     check_range(&mut errors, "log_retention.max_age_days", r.max_age_days as u64, 1, 365);
     check_range(&mut errors, "log_retention.max_entries", r.max_entries as u64, 100, 1_000_000);
 
+    errors.extend(settings.selection.validate());
+
     errors
 }
 
@@ -346,6 +349,17 @@ pub struct SettingsPatch {
     pub provider_defaults: Option<ProviderDefaultsPatch>,
     pub ui: Option<UiPreferencesPatch>,
     pub log_retention: Option<LogRetentionPatch>,
+    pub selection: Option<SelectionPatch>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SelectionPatch {
+    pub mode: Option<String>,
+    pub affinity_ttl_seconds: Option<u64>,
+    pub break_headroom_threshold: Option<f64>,
+    pub hysteresis: Option<f64>,
+    pub cache_groups: Option<std::collections::HashMap<String, String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -476,7 +490,10 @@ pub async fn patch_settings(
     }
 
     match store(&state).replace(next) {
-        Ok(saved) => (StatusCode::OK, axum::Json(view(&saved))).into_response(),
+        Ok(saved) => {
+            refresh_selection_config(&state, &saved);
+            (StatusCode::OK, axum::Json(view(&saved))).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({ "error": e })),
@@ -506,7 +523,10 @@ pub async fn replace_settings(
     }
 
     match store(&state).replace(incoming) {
-        Ok(saved) => (StatusCode::OK, axum::Json(view(&saved))).into_response(),
+        Ok(saved) => {
+            refresh_selection_config(&state, &saved);
+            (StatusCode::OK, axum::Json(view(&saved))).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({ "error": e })),
@@ -558,5 +578,24 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) {
         let c = &mut settings.log_retention;
         if let Some(v) = p.max_age_days { c.max_age_days = v; }
         if let Some(v) = p.max_entries { c.max_entries = v; }
+    }
+    if let Some(p) = &patch.selection {
+        let c = &mut settings.selection;
+        if let Some(ref v) = p.mode {
+            // Unknown modes keep the current value; validate() cannot see
+            // the raw string, so parse-or-keep is the safe merge.
+            if let Some(mode) = crate::router::selection::SelectionMode::parse(v) {
+                c.mode = mode;
+            }
+        }
+        if let Some(v) = p.affinity_ttl_seconds { c.affinity_ttl_seconds = v; }
+        if let Some(v) = p.break_headroom_threshold { c.break_headroom_threshold = v; }
+        if let Some(v) = p.hysteresis { c.hysteresis = v; }
+        if let Some(ref v) = p.cache_groups { c.cache_groups = v.clone(); }
+    }
+}
+fn refresh_selection_config(state: &AppState, settings: &Settings) {
+    if let Ok(mut config) = state.selection_config.write() {
+        *config = settings.selection.clone();
     }
 }

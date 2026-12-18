@@ -34,6 +34,18 @@ async fn openai_chat(
     *seen.lock().unwrap() = Some(record);
     let stream = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("?").to_string();
+    // One id stands for an upstream that refuses the prompt as too large; no
+    // other test requests it, so the shared mock stays deterministic.
+    if model == "refusal-model" {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": {
+                "message": "This model's maximum context length is 262144 tokens",
+                "type": "invalid_request_error"
+            }})),
+        )
+            .into_response();
+    }
     if stream {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
         let chunks = vec![
@@ -254,6 +266,30 @@ async fn batches_get(
         .into_response()
 }
 
+/// The last upstream path the command-code mock routes were called on, so a
+/// test can assert which endpoint the gateway chose (not merely that it got a
+/// 200 from one of them).
+///
+/// Process-global, so command-code tests must not run concurrently with each
+/// other; there is one today and it is meant to stay that way.
+fn cc_last_path() -> &'static std::sync::Mutex<String> {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(String::new()))
+}
+
+async fn cc_record_path(uri: axum::http::Uri, axum::Json(body): axum::Json<Value>) -> axum::Json<Value> {
+    *cc_last_path().lock().unwrap() = uri.path().to_string();
+    axum::Json(json!({
+        "id": "cc-1",
+        "object": if uri.path().ends_with("/responses") { "response" } else { "chat.completion" },
+        "created": 1,
+        "model": body.get("model").and_then(|m| m.as_str()).unwrap_or("mock-model"),
+        "output": [],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    }))
+}
+
 fn mock_router(seen: Seen) -> Router {
     Router::new()
         .route("/alpha/v1/chat/completions", post(alpha_chat))
@@ -275,6 +311,10 @@ fn mock_router(seen: Seen) -> Router {
         // A compatible connection can point `chatPath` anywhere under its base;
         // the custom-path test asserts the gateway honours it.
         .route("/custom-chat-path/v1/endpoint", post(openai_chat))
+        // Command Code's Responses endpoint: the same recorder, so a test can
+        // tell which endpoint the gateway actually chose.
+        .route("/cc/v1/responses", post(cc_record_path))
+        .route("/cc/v1/chat/completions", post(cc_record_path))
         // the mock must accept the multi-MiB bodies the gateway forwards
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(seen)
@@ -2330,7 +2370,15 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         host: "127.0.0.1".into(),
         port: 0,
         max_body_bytes: omniroute_rust::config::DEFAULT_MAX_BODY_BYTES,
-        data_dir: std::env::temp_dir().join(format!("omniroute-it-{}", std::process::id())),
+        data_dir: std::env::temp_dir().join(format!(
+            "omniroute-it-{}-{}",
+            std::process::id(),
+            {
+                static NEXT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+        )),
         api_key: Some("test-key".into()),
         request_timeout_ms: 600_000,
         connect_timeout_ms: 30_000,
@@ -2409,6 +2457,66 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         },
     );
     cfg
+}
+
+/// Command Code honours `reasoning.effort` only on `/responses`, so a caller
+/// that spoke the Responses shape must reach that endpoint rather than being
+/// projected down to chat. This asserts the wiring, not just the decision: the
+/// mock records the path it was called on.
+#[tokio::test]
+async fn command_code_keeps_the_responses_endpoint_for_a_responses_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mock_base, _seen) = spawn_mock().await;
+    let mut cfg = test_config(&mock_base, vec![]);
+    cfg.credentials.insert(
+        "command-code".into(),
+        ProviderCredentials {
+            api_key: Some("k-cc".into()),
+            base_url: Some(format!("{mock_base}/cc/v1")),
+            model_list: vec!["mock-model".into()],
+            ..Default::default()
+        },
+    );
+    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
+    let client = reqwest::Client::new();
+
+    // A Responses-shaped body (`input`, no `messages`) must stay Responses.
+    let resp = client
+        .post(format!("{gw}/v1/responses"))
+        .bearer_auth("test-key")
+        .json(&serde_json::json!({
+            "model": "command-code/mock-model",
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "hi"}]}],
+            "reasoning": {"effort": "none"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "responses caller must be served");
+    assert!(
+        cc_last_path().lock().unwrap().ends_with("/responses"),
+        "a Responses caller must reach the Responses endpoint, got {}",
+        cc_last_path().lock().unwrap()
+    );
+
+    // A chat-shaped caller keeps the chat endpoint.
+    let resp = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("test-key")
+        .json(&serde_json::json!({
+            "model": "command-code/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "chat caller must be served");
+    assert!(
+        cc_last_path().lock().unwrap().ends_with("/chat/completions"),
+        "a chat caller must keep the chat endpoint, got {}",
+        cc_last_path().lock().unwrap()
+    );
 }
 
 fn test_config_for(dir: &std::path::Path, mock_base: &str) -> Config {
@@ -2739,7 +2847,7 @@ async fn restricted_key_scopes_models_list_and_every_inference_endpoint() {
         Some("restricted"),
         vec!["openai-compatible-beta/mock-model".into()],
         vec![],
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state).await;
 
@@ -2805,7 +2913,7 @@ async fn restricted_key_combo_prefix_cannot_escalate_into_a_combo_grant() {
         Some("restricted"),
         vec!["openai-compatible-beta/mock-model".into()],
         vec![],
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state).await;
 
@@ -2831,7 +2939,7 @@ async fn scoping_patch_is_atomic_and_cannot_escalate_the_role() {
         Some("restricted"),
         vec!["openai-compatible-beta/mock-model".into()],
         vec![],
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state.clone()).await;
     let client = reqwest::Client::new();
@@ -2915,6 +3023,111 @@ async fn scoping_patch_is_atomic_and_cannot_escalate_the_role() {
     assert_eq!(r.status(), 403, "count_tokens honours the allow list");
 }
 
+/// Expiry is enforced, not just displayed: an expired key gets 401 on
+/// inference and on management (even as admin), POST honours expiresAtMs,
+/// a bare {expiresAtMs}/{name} PATCH actually applies, and a malformed
+/// expiresAtMs is a 400 rather than a silent clear.
+#[tokio::test]
+async fn expired_api_keys_are_refused_everywhere() {
+    let (mock_base, _seen) = spawn_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str()); }
+    unsafe { std::env::remove_var("OMNIROUTE_ADMIN_PASSWORD"); }
+    let state = Arc::new(AppState::build(test_config_for(dir.path(), &mock_base)));
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    let login = client
+        .post(format!("{gw}/v1/auth/login"))
+        .json(&json!({"password": "CHANGEME"}))
+        .send().await.unwrap()
+        .json::<Value>().await.unwrap();
+    let token = login["token"].as_str().unwrap().to_string();
+    let past_ms = 1_000u64; // 1970: expired under any clock
+
+    // POST honours expiresAtMs, and the born-expired key cannot infer.
+    let r = client
+        .post(format!("{gw}/v1/api-keys"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"name": "stillborn", "expiresAtMs": past_ms}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let born = r.json::<Value>().await.unwrap();
+    assert_eq!(born["api_key"]["expiresAtMs"], json!(past_ms));
+    assert_eq!(born["api_key"]["status"], "expired");
+    let born_key = born["api_key"]["key"].as_str().unwrap().to_string();
+    let born_id = born["api_key"]["id"].as_str().unwrap().to_string();
+    let status = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&born_key)
+        .json(&json!({"model": "openai-compatible-beta/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap().status();
+    assert_eq!(status, 401, "an expired key must not infer");
+    // Nor does its expiry reopen the gateway to keyless callers.
+    let status = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .json(&json!({"model": "openai-compatible-beta/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap().status();
+    assert_eq!(status, 401, "expiry must not reopen open access");
+
+    // An expired admin key loses management too.
+    let admin = state.api_keys.create(
+        "old-admin", "admin", None, Vec::new(), Vec::new(),
+        false, false, false, None, None, false, Some(past_ms as u128),
+    );
+    let status = client
+        .get(format!("{gw}/v1/api-keys"))
+        .bearer_auth(&admin.key)
+        .send().await.unwrap().status();
+    assert_eq!(status, 401, "an expired admin key must not manage");
+
+    // A bare {name, expiresAtMs} PATCH applies (it used to 200 as a no-op),
+    // and clearing the expiry revives the key.
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{born_id}"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"name": "revived", "expiresAtMs": null}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let row = state.api_keys.by_key(&born_key).unwrap();
+    assert_eq!(row.name, "revived");
+    assert_eq!(row.expires_at_ms, None);
+    let status = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&born_key)
+        .json(&json!({"model": "openai-compatible-beta/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap().status();
+    assert_eq!(status, 200, "clearing the expiry revives the key");
+
+    // A malformed expiresAtMs is refused, on PATCH and on POST, and the
+    // stored expiry survives the refused PATCH untouched.
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{born_id}"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"expiresAtMs": past_ms}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{born_id}"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"expiresAtMs": "never"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 400, "a string expiry must not silently clear");
+    assert_eq!(
+        state.api_keys.by_key(&born_key).unwrap().expires_at_ms,
+        Some(past_ms as u128),
+        "the refused PATCH left the expiry in place"
+    );
+    let r = client
+        .post(format!("{gw}/v1/api-keys"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"name": "bad", "expiresAtMs": -5}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 400, "a negative expiry is refused on create");
+}
+
 /// A restricted key's picker and its request path must agree: everything
 /// `/v1/models` lists is callable, and everything it hides is refused. Run
 /// against a deterministic provider so the property is about the allow list
@@ -2937,7 +3150,7 @@ async fn api_key_reveal_returns_the_full_secret_to_management_only() {
         None,
         Vec::new(),
         Vec::new(),
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state).await;
     let client = reqwest::Client::new();
@@ -3008,7 +3221,7 @@ async fn model_catalog_choices_lists_the_whole_catalogue_for_the_editor() {
         Some("restricted"),
         vec!["openai-compatible-beta/mock-model".into()],
         vec![],
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state).await;
     let client = reqwest::Client::new();
@@ -3084,7 +3297,7 @@ async fn restricted_key_picker_and_request_path_agree() {
         Some("restricted"),
         vec![allowed.clone()],
         vec![],
-        false, false, false, None, None, false,
+        false, false, false, None, None, false, None,
     );
     let gw = spawn_gateway(state).await;
     let client = reqwest::Client::new();
@@ -3145,6 +3358,7 @@ async fn request_log_names_the_api_key_requester() {
         None,
         None,
         false,
+        None,
     );
     let app = omniroute_rust::server::build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3453,8 +3667,8 @@ async fn compression_via_request_header() {
     let (mock_base, seen) = spawn_mock().await;
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
 
-    // long tool result > 2000 chars should be truncated by the lite engine
-    let tool_output = "filler line ".repeat(400); // 4800 chars
+    // long tool log should be capped by rtk (legacy "lite" maps to rtk)
+    let tool_output = std::iter::once("$ cargo build".to_string()).chain((0..500).map(|i| format!("build output line {i}"))).collect::<Vec<_>>().join("\n");
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{gw}/v1/chat/completions"))
@@ -3473,14 +3687,14 @@ async fn compression_via_request_header() {
     assert_eq!(resp.status(), 200);
     // response meta header present with stats
     let meta = resp.headers().get("x-omniroute-compression").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    assert!(meta.starts_with("lite; source=request-header"), "meta header was: {meta}");
+    assert!(meta.starts_with("rtk; source=request-header"), "legacy lite maps to rtk: {meta}");
     assert!(meta.contains("tokens="), "stats in header: {meta}");
 
     // upstream saw the compressed tool result
     let last = seen.lock().unwrap().clone().unwrap();
     let tool_content = last["messages"][1]["content"].as_str().unwrap();
-    assert!(tool_content.contains("...[truncated]"), "tool result truncated: {}", tool_content.len());
-    assert!(tool_content.chars().count() < 2200);
+    assert!(tool_content.contains("elided"), "tool result capped: {}", tool_content.len());
+    assert!(!tool_content.contains("build output line 300"));
 }
 
 #[tokio::test]
@@ -3496,11 +3710,11 @@ async fn post_translation_compression_reports_both_stages_in_the_header() {
     // Translating to an OpenAI provider splits the block into exactly that
     // message, and the post-translation pass then truncates it — the
     // target-specific shape the inbound body never carried.
-    let tool_output = "filler line ".repeat(400); // 4800 chars
+    let tool_output = std::iter::once("$ cargo build".to_string()).chain((0..500).map(|i| format!("build output line {i}"))).collect::<Vec<_>>().join("\n");
     let resp = reqwest::Client::new()
         .post(format!("{gw}/v1/messages"))
         .bearer_auth("test-key")
-        .header("x-omniroute-compression", "lite")
+        .header("x-omniroute-compression", "rtk")
         .json(&json!({
             "model": "openai-compatible-beta/mock-model",
             "max_tokens": 20,
@@ -3520,7 +3734,7 @@ async fn post_translation_compression_reports_both_stages_in_the_header() {
     assert_eq!(resp.status(), 200);
 
     // Each stage contributes one `mode; source=…` segment, `; `-joined. The
-    // pre stage cannot report `tokens=` here (lite returns no stats when it
+    // pre stage cannot report `tokens=` here (rtk returns no stats when it
     // applies nothing), so a second segment can only come from the post stage
     // actually shrinking the translated body.
     let meta = resp
@@ -3530,7 +3744,7 @@ async fn post_translation_compression_reports_both_stages_in_the_header() {
         .unwrap_or("")
         .to_string();
     assert_eq!(
-        meta.matches("lite; source=request-header").count(),
+        meta.matches("rtk; source=request-header").count(),
         2,
         "both compression stages must report: {meta}"
     );
@@ -3544,11 +3758,11 @@ async fn post_translation_compression_reports_both_stages_in_the_header() {
         .expect("the translated tool result reached the upstream");
     let content = tool["content"].as_str().unwrap();
     assert!(
-        content.contains("...[truncated]"),
+        content.contains("elided"),
         "the post-translation stage must be the one that shrank it: {}",
         content.len()
     );
-    assert!(content.chars().count() < 2200);
+    assert!(!content.contains("build output line 300"));
 }
 
 #[tokio::test]
@@ -3556,8 +3770,6 @@ async fn compression_modes_report_real_body_savings() {
     let (mock_base, seen) = spawn_mock().await;
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
     let client = reqwest::Client::new();
-    let long_tool = "filler line ".repeat(400);
-    let long_assistant = "The build completed successfully and the generated artifact is available for the next validation step. ".repeat(300);
     let long_prose = "Please make sure to provide a detailed explanation of the current implementation, thanks, and remember to keep the answer concise while preserving the important details. ".repeat(80);
     let long_log = std::iter::once("$ cargo build".to_string())
         .chain((0..500).map(|i| format!("build output line {i}")))
@@ -3565,30 +3777,7 @@ async fn compression_modes_report_real_body_savings() {
         .join("\n");
     let cases = vec![
         (
-            "lite",
-            json!({"messages": [
-                {"role": "user", "content": "inspect the tool output"},
-                {"role": "tool", "content": long_tool}
-            ]}),
-        ),
-        (
             "standard",
-            // The trailing user turn is the live instruction (never rewritten);
-            // the long prose must sit *before* it to be compressible.
-            json!({"messages": [
-                {"role": "user", "content": long_prose},
-                {"role": "user", "content": "next: verify the artifact"}
-            ]}),
-        ),
-        (
-            "aggressive",
-            json!({"messages": [
-                {"role": "assistant", "content": long_assistant},
-                {"role": "user", "content": "what should I verify next?"}
-            ]}),
-        ),
-        (
-            "ultra",
             json!({"messages": [
                 {"role": "user", "content": long_prose},
                 {"role": "user", "content": "next: verify the artifact"}
@@ -3597,6 +3786,20 @@ async fn compression_modes_report_real_body_savings() {
         (
             "rtk",
             json!({"messages": [{"role": "tool", "content": long_log}]}),
+        ),
+        (
+            "lrc",
+            json!({"messages": [
+                {"role": "user", "content": "inspect the tool output"},
+                {"role": "assistant", "content": "running it now"},
+                {"role": "tool", "content": long_log},
+                {"role": "assistant", "content": "first pass done"},
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": "second pass"},
+                {"role": "user", "content": "and now"},
+                {"role": "assistant", "content": "third pass"},
+                {"role": "user", "content": "summarize"}
+            ]}),
         ),
     ];
 
@@ -3634,12 +3837,10 @@ async fn compression_modes_report_real_body_savings() {
         let upstream_json = serde_json::to_string(&upstream).unwrap();
         assert!(!upstream_json.is_empty(), "mode={mode} upstream body missing");
         match mode {
-            "lite" => assert!(upstream_json.contains("...[truncated]")),
-            "standard" | "ultra" => {
+            "standard" => {
                 assert_ne!(upstream["messages"][0]["content"], body["messages"][0]["content"]);
             }
-            "aggressive" => assert_ne!(upstream["messages"][0]["content"], body["messages"][0]["content"]),
-            "rtk" => assert!(!upstream_json.contains("build output line 300")),
+            "rtk" | "lrc" => assert!(!upstream_json.contains("build output line 300")),
             _ => unreachable!(),
         }
         assert!(compressed > 0, "mode={mode} reported an empty compressed body: {meta}");
@@ -3655,7 +3856,8 @@ async fn compression_config_endpoint() {
     assert_eq!(r.status(), 200);
     let v = r.json::<Value>().await.unwrap();
     assert_eq!(v["modes"][0], "off");
-    assert_eq!(v["modes"][5], "rtk");
+    assert_eq!(v["modes"][2], "rtk");
+    assert_eq!(v["legacy_modes"]["lite"], "rtk");
     assert_eq!(v["per_request_header"], "x-omniroute-compression");
 }
 
@@ -3710,6 +3912,17 @@ async fn dashboard_shell_served() {
     let combos_js = r.text().await.unwrap();
     assert!(combos_js.contains("/v1/combos"), "combos page reads the combo store");
     assert!(combos_js.contains("/v1/models"), "combo editor searches the model catalogue");
+    // Preact home page (Pedro decision 2026-12-17: keep Preact, amend plan):
+    // index.html loads pages/home.js as a module importing ui/kit.js, which
+    // resolves preact/htm through the import map — every hop must be served,
+    // or production silently falls back to the legacy home renderer.
+    for asset in ["pages/home.js", "ui/kit.js", "vendor/preact.mjs", "vendor/hooks.mjs", "vendor/htm.mjs", "vendor/preact-htm.js"] {
+        let r = client.get(format!("{gw}/dashboard/{asset}")).send().await.unwrap();
+        assert!(r.status().is_success(), "{asset} served");
+    }
+    let r = client.get(format!("{gw}/dashboard/pages/home.js")).send().await.unwrap();
+    let home_js = r.text().await.unwrap();
+    assert!(home_js.contains("from '../ui/kit.js'"), "home page builds on the Preact kit");
     assert!(!js.contains("tBodies"), "tbody targets are written directly");
     // deterministic per-item icon accents (sidebarVisibility.ts port)
     assert!(js.contains("iconAccent"), "icon accent helper");
@@ -3851,7 +4064,7 @@ async fn runtime_compression_config_update_and_logging() {
     let v = client.get(format!("{gw}/v1/compression")).bearer_auth("test-key").send().await.unwrap().json::<Value>().await.unwrap();
     assert_eq!(v["default_mode"], "off");
 
-    // flip to lite at runtime via POST
+    // flip to legacy lite at runtime via POST (maps to rtk)
     let r = client
         .post(format!("{gw}/v1/compression"))
         .bearer_auth("test-key")
@@ -3861,13 +4074,13 @@ async fn runtime_compression_config_update_and_logging() {
         .unwrap();
     assert_eq!(r.status(), 200);
     let v = r.json::<Value>().await.unwrap();
-    assert_eq!(v["default_mode"], "lite");
+    assert_eq!(v["default_mode"], "rtk", "legacy lite maps to rtk");
 
     // GET reflects the runtime update
     let v = client.get(format!("{gw}/v1/compression")).bearer_auth("test-key").send().await.unwrap().json::<Value>().await.unwrap();
-    assert_eq!(v["default_mode"], "lite");
+    assert_eq!(v["default_mode"], "rtk", "legacy lite maps to rtk");
 
-    // chat request now goes through the lite engine (visible in the meta header)
+    // chat request now goes through rtk (visible in the meta header)
     let resp = client
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth("test-key")
@@ -3878,7 +4091,7 @@ async fn runtime_compression_config_update_and_logging() {
         .await
         .unwrap();
     let meta = resp.headers().get("x-omniroute-compression").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    assert!(meta.starts_with("lite; source=default"), "meta: {meta}");
+    assert!(meta.starts_with("rtk; source=default"), "meta: {meta}");
 
     // logs endpoint records the request
     let v = client.get(format!("{gw}/v1/logs?limit=5")).bearer_auth("test-key").send().await.unwrap().json::<Value>().await.unwrap();
@@ -5139,25 +5352,27 @@ async fn an_unsupported_attachment_is_not_reported_as_a_missing_model() {
     assert!(text.contains("PDF"), "the error must name the attachment: {body}");
 }
 
-/// A request that fits no candidate's context window is a context-size error,/// A request that fits no candidate's context window is a context-size error,
+/// A request that fits no candidate's context window is a context-size error,
 /// not `404 model_not_found`: the misleading 404 made agent clients drop the
 /// turn instead of compacting the conversation and retrying.
 #[tokio::test]
 async fn over_context_window_is_not_model_not_found() {
-    let (mock_base, _seen) = spawn_mock().await;
+    let (mock_base, seen) = spawn_mock().await;
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
-
     // mock-model resolves to the 262144-token default window; ~300k tokens of
     // text overflow it while staying far below the body cap.
     let resp = post_json(
         &format!("{gw}/v1/chat/completions"),
         Some("test-key"),
         json!({
-            "model": "openai-compatible-beta/mock-model",
+            "model": "openai-compatible-beta/refusal-model",
             "messages": [{"role": "user", "content": "z".repeat(1_200_000)}]
         }),
     )
     .await;
+    // The upstream is the authority on whether the request fit: the gateway's
+    // own estimate is a character heuristic and must not decide alone.
+    assert!(seen.lock().unwrap().is_some(), "the upstream must have been tried");
     assert_eq!(resp.status(), 400);
     let e = resp.json::<Value>().await.unwrap();
     assert_eq!(e["error"]["code"], "context_length_exceeded");
@@ -5224,12 +5439,14 @@ async fn oversized_client_max_tokens_is_clamped_per_candidate() {
     let upstream = seen.lock().unwrap().clone().expect("upstream saw the request");
     assert_eq!(upstream["max_tokens"], 4_096);
 
-    // The prompt alone still overflows: the context-size error survives.
+    // The prompt alone still overflows every candidate: the request is still
+    // sent (the estimate is not the authority) and the upstream's refusal is
+    // reported as a context-size error the client can act on.
     let resp = post_json(
         &format!("{gw}/v1/chat/completions"),
         Some("test-key"),
         json!({
-            "model": "openai-compatible-beta/mock-model",
+            "model": "openai-compatible-beta/refusal-model",
             "messages": [{"role": "user", "content": "z".repeat(1_200_000)}],
             "max_tokens": 384_000
         }),
