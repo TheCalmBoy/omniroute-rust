@@ -1988,7 +1988,7 @@ PAGES.storage = {
       <h2 style="margin:0">${esc(T('sidebar.settingsStorage') || sw('storageTitle', 'Settings · Storage'))}</h2>
       <span class="muted small" id="st2-summary-line" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small st-intro">${esc(sw('storageIntro', 'Back up every document this server holds, or restore one. Export is redacted by default — set secrets back with an explicit "include secrets".'))}</p>
+    <p class="muted small st-intro">${esc(sw('storageIntro', 'Back up the documents you choose, or restore one. Secrets are left out unless you explicitly include them.'))}</p>
     <div class="st-toolbar" role="toolbar" aria-label="${esc(sw('backupActions', 'Backup actions'))}">
       <button type="button" class="ui-btn ghost" id="st2-snap-refresh" aria-label="${esc(sw('refreshSnapshots', 'Refresh snapshots'))}"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> ${esc(sw('refresh', 'Refresh'))}</button>
       <button type="button" class="ui-btn primary" id="st2-snap-create"><span class="material-symbols-outlined" aria-hidden="true">backup</span> ${esc(sw('snapshotNow', 'Snapshot now'))}</button>
@@ -2000,10 +2000,36 @@ PAGES.storage = {
     <section class="ui-card st-card" aria-labelledby="st2-export-h">
       <div class="ui-card-head"><h2 id="st2-export-h">${esc(sw('exportBackup', 'Export'))}</h2></div>
       <div class="ui-card-body">
-        <p class="muted small st-note">${esc(sw('exportNote', 'Exports include every document except the model catalog, which is regenerated on boot. Redacted exports keep your shapes but replace credentials with placeholders.'))}</p>
+        <p class="muted small st-note">Choose the documents to put in the file. Restoring it only rewrites those documents; everything else stays as it is. The model catalog is not included because it is regenerated on boot.</p>
+        <div class="st-export-groups">
+          <fieldset class="st-export-group"><legend>Configuration</legend>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="settings.json" data-secret="1" checked><span><b>Gateway settings</b><small>settings.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="custom-system-prompt.txt" checked><span><b>Custom system prompt</b><small>custom-system-prompt.txt · exactly as written</small></span></label>
+          </fieldset>
+          <fieldset class="st-export-group"><legend>Routing &amp; quota</legend>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="combos.json" checked><span><b>Combos</b><small>combos.json</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="quotas.json" checked><span><b>Quota overrides</b><small>quotas.json</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="quota-limits.json" checked><span><b>Quota limits</b><small>quota-limits.json</small></span></label>
+          </fieldset>
+          <fieldset class="st-export-group"><legend>Providers &amp; proxies</legend>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="provider-connections.json" data-secret="1" checked><span><b>Provider accounts</b><small>provider-connections.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="provider-connection-extras.json" data-secret="1" checked><span><b>Connection extras</b><small>provider-connection-extras.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="proxies.json" data-secret="1" checked><span><b>Proxies</b><small>proxies.json · contains secrets</small></span></label>
+          </fieldset>
+          <fieldset class="st-export-group"><legend>Access</legend>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="api-keys.json" data-secret="1" checked><span><b>API keys</b><small>api-keys.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="dashboard-auth.json" data-secret="1" checked><span><b>Dashboard password</b><small>dashboard-auth.json · contains secrets</small></span></label>
+          </fieldset>
+        </div>
+        <label class="st-check st-include-secrets" for="st2-include-secrets">
+          <input type="checkbox" id="st2-include-secrets">
+          <span><b>Include secrets</b><small>Off leaves secret-bearing documents out entirely — no masked placeholders. On includes the selected ones exactly as stored.</small></span>
+        </label>
         <div class="st-actions">
-          <button type="button" class="ui-btn ghost" id="st2-dl-redacted"><span class="material-symbols-outlined" aria-hidden="true">download</span> ${esc(sw('exportRedacted', 'Download redacted'))}</button>
-          <button type="button" class="ui-btn danger" id="st2-dl-full"><span class="material-symbols-outlined" aria-hidden="true">key</span> ${esc(sw('exportFull', 'Download full (includes secrets)'))}</button>
+          <button type="button" class="ui-btn ghost" id="st2-export-all">Select all</button>
+          <button type="button" class="ui-btn ghost" id="st2-export-none">Clear</button>
+          <span class="muted small" id="st2-export-summary" role="status" aria-live="polite"></span>
+          <button type="button" class="ui-btn primary" id="st2-dl-filtered"><span class="material-symbols-outlined" aria-hidden="true">download</span> Download selected</button>
         </div>
       </div>
     </section>
@@ -2287,30 +2313,81 @@ PAGES.storage = {
       if (e.target.closest('[data-act="retry-status"]')) loadStatus();
     });
 
-    const download = async (url, name) => {
-      const r = await fetchChecked(url, { headers: authHeader() });
-      const blob = await r.blob();
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = name;
-      a.click();
-      URL.revokeObjectURL(a.href);
+    // Filtered export. The backend currently exports the whole document set
+    // (full, or masked when full is absent), so the dashboard keeps only the
+    // chosen documents before saving. Restore already accepts a backup with
+    // missing documents and leaves those documents untouched. When secrets
+    // are off, secret-bearing documents are excluded entirely rather than
+    // saved with masked placeholders; the masked endpoint is used only as a
+    // transport that never sends real secrets to the browser in that case.
+    // Backend ask for eris: server-side `documents=` filtering so unselected
+    // secret documents are not transferred when selected secrets are exported.
+    const exportDocs = [...document.querySelectorAll('[data-export-doc]')];
+    const includeSecrets = $('st2-include-secrets');
+    const exportButton = $('st2-dl-filtered');
+    const effectiveExportDocs = () => exportDocs.filter((box) =>
+      box.checked && (includeSecrets.checked || box.dataset.secret !== '1'));
+    const updateExportSummary = () => {
+      const effective = effectiveExportDocs();
+      const excludedSecrets = exportDocs.filter((box) =>
+        box.checked && box.dataset.secret === '1' && !includeSecrets.checked).length;
+      $('st2-export-summary').textContent = effective.length
+        ? `${effective.length} document${effective.length === 1 ? '' : 's'} will be downloaded`
+          + (excludedSecrets ? ` · ${excludedSecrets} secret-bearing left out` : '')
+        : 'Choose at least one document that can be included.';
+      exportButton.disabled = !effective.length;
+      exportButton.classList.toggle('danger', includeSecrets.checked
+        && effective.some((box) => box.dataset.secret === '1'));
+      exportButton.classList.toggle('primary', !(includeSecrets.checked
+        && effective.some((box) => box.dataset.secret === '1')));
     };
-
-    $('st2-dl-redacted').addEventListener('click', async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      try { await download('/v1/backup/export', 'omniroute-backup-redacted.json'); msg('ok', sw('exportDownloaded', 'export downloaded')); }
-      catch (err) { msg('err', String(err.message || err)); }
-      finally { btn.disabled = false; }
+    exportDocs.forEach((box) => box.addEventListener('change', updateExportSummary));
+    includeSecrets.addEventListener('change', updateExportSummary);
+    $('st2-export-all').addEventListener('click', () => {
+      exportDocs.forEach((box) => { box.checked = true; });
+      updateExportSummary();
     });
-    $('st2-dl-full').addEventListener('click', async (e) => {
-      if (!(await confirmAction(sw('exportFull', 'Download full (includes secrets)'), sw('confirmFullExport', 'This file contains every provider credential and the dashboard password. Store it accordingly?'), sw('download', 'Download')))) return;
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      try { await download('/v1/backup/export?full=1', 'omniroute-backup-full.json'); msg('ok', sw('exportDownloaded', 'export downloaded')); }
-      catch (err) { msg('err', String(err.message || err)); }
-      finally { btn.disabled = false; }
+    $('st2-export-none').addEventListener('click', () => {
+      exportDocs.forEach((box) => { box.checked = false; });
+      updateExportSummary();
+    });
+    updateExportSummary();
+
+    exportButton.addEventListener('click', async () => {
+      const effective = effectiveExportDocs();
+      if (!effective.length) return;
+      const secretDocs = effective.filter((box) => box.dataset.secret === '1');
+      if (secretDocs.length && !(await confirmAction(
+        'Download with secrets',
+        `This file will contain real secrets from ${secretDocs.length} selected document${secretDocs.length === 1 ? '' : 's'}. Store it accordingly?`,
+        sw('download', 'Download')))) return;
+      exportButton.disabled = true;
+      try {
+        const url = secretDocs.length ? '/v1/backup/export?full=1' : '/v1/backup/export';
+        const r = await fetchChecked(url, { headers: authHeader() });
+        const backup = await r.json();
+        if (!backup || !Array.isArray(backup.files)) throw new Error('Export returned an unexpected shape.');
+        const wanted = new Set(effective.map((box) => box.dataset.exportDoc));
+        backup.files = backup.files.filter((file) => wanted.has(file.name));
+        if (backup.files.length !== wanted.size) throw new Error('Export did not contain every selected document.');
+        backup.mode = 'full';
+        backup.filtered = true;
+        backup.included_documents = [...wanted];
+        backup.include_secrets = secretDocs.length > 0;
+        const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = secretDocs.length
+          ? 'omniroute-backup-selected-with-secrets.json'
+          : 'omniroute-backup-selected.json';
+        a.click();
+        URL.revokeObjectURL(a.href);
+        msg('ok', sw('exportDownloaded', 'export downloaded'));
+      } catch (err) {
+        msg('err', String(err.message || err));
+      } finally {
+        updateExportSummary();
+      }
     });
 
     // ── import / restore ──
