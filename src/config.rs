@@ -187,6 +187,59 @@ fn falsy(value: &str) -> bool {
     )
 }
 
+/// Parse an env boolean case-insensitively (`False`, `OFF`, `No` all mean
+/// false; the old exact-match checks read them as true). An unrecognised
+/// non-empty value keeps the historical "anything else is true" behaviour
+/// but is logged, so a typo like `OMNIROUTE_...=flase` is visible instead
+/// of silently enabling the feature.
+pub(crate) fn env_bool_value(name: &str, value: &str) -> bool {
+    if truthy(value) {
+        true
+    } else if falsy(value) {
+        false
+    } else {
+        tracing::warn!(
+            name,
+            value,
+            "unrecognised boolean env value; treating as true (expected true/false/1/0/on/off/yes/no)"
+        );
+        true
+    }
+}
+
+/// `Some(bool)` when `name` is set to a non-empty value, else `None` so the
+/// caller's next layer (toml, default) decides. An empty `.env` entry
+/// (`KEY=`) is unset, not false and not true.
+fn env_bool(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<bool> {
+    get(name)
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| env_bool_value(name, &v))
+}
+
+/// Parse a numeric env value, warning (instead of silently falling back to
+/// the default) when it is present but unparseable — `PORT=abc` or
+/// `REQUEST_TIMEOUT_MS=30s` otherwise looks exactly like the knob being
+/// ignored. Empty is unset and does not warn.
+fn env_num<T>(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let value = get(name).filter(|v| !v.trim().is_empty())?;
+    match value.trim().parse::<T>() {
+        Ok(parsed) => Some(parsed),
+        Err(e) => {
+            tracing::warn!(
+                name,
+                value = %value.trim(),
+                error = %e,
+                "ignoring unparseable numeric env value; falling back to the next config layer"
+            );
+            None
+        }
+    }
+}
+
 /// Resolve the free-lane tuning from an environment reader and the TOML table.
 ///
 /// Split out of [`Config::load`] so the precedence and the defaults are testable
@@ -222,30 +275,25 @@ pub fn resolve_opencode_free_settings(
                 .and_then(CredentialMode::parse)
         })
         .unwrap_or_default();
-    let daily_limit_per_account = env("OPENCODE_FREE_DAILY_LIMIT_PER_ACCOUNT")
-        .and_then(|value| value.trim().parse().ok())
+    let daily_limit_per_account = env_num(&env, "OPENCODE_FREE_DAILY_LIMIT_PER_ACCOUNT")
         .or(toml.daily_limit_per_account)
         .unwrap_or(DEFAULT_DAILY_LIMIT_PER_ACCOUNT)
         .max(1);
-    let daily_limit_public = env("OPENCODE_FREE_DAILY_LIMIT_PUBLIC")
-        .and_then(|value| value.trim().parse().ok())
+    let daily_limit_public = env_num(&env, "OPENCODE_FREE_DAILY_LIMIT_PUBLIC")
         .or(toml.daily_limit_public)
         .unwrap_or(DEFAULT_DAILY_LIMIT_PUBLIC)
         .max(1);
-    let learned_limit = env("OPENCODE_FREE_LEARNED_LIMIT")
-        .map(|value| !falsy(&value))
+    let learned_limit = env_bool(&env, "OPENCODE_FREE_LEARNED_LIMIT")
         .or(toml.learned_limit)
         .unwrap_or(true);
     // A learned ceiling only moves down while 429s keep proving it; after this
     // many days without a fresh 429 it is raised by 20 % per elapsed period so
     // an upstream that relaxed its quota is picked up without a restart.
     // 0 disables the re-evaluation (the learned value then never expires).
-    let learned_limit_ttl_days = env("OPENCODE_FREE_LEARNED_LIMIT_TTL_DAYS")
-        .and_then(|value| value.trim().parse().ok())
+    let learned_limit_ttl_days = env_num(&env, "OPENCODE_FREE_LEARNED_LIMIT_TTL_DAYS")
         .or(toml.learned_limit_ttl_days)
         .unwrap_or(crate::opencode_free_budget::DEFAULT_LEARNED_LIMIT_TTL_DAYS);
-    let max_in_flight_per_account = env("OPENCODE_FREE_MAX_IN_FLIGHT_PER_ACCOUNT")
-        .and_then(|value| value.trim().parse().ok())
+    let max_in_flight_per_account = env_num(&env, "OPENCODE_FREE_MAX_IN_FLIGHT_PER_ACCOUNT")
         .or(toml.max_in_flight_per_account)
         .unwrap_or(DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT);
     // A fresh session refused with a long Retry-After while an already-accepted
@@ -257,8 +305,7 @@ pub fn resolve_opencode_free_settings(
     // *different* body (the observed admission behaviour is new and still being
     // validated); the persistent memo and the shared probe session are the
     // parts that are unconditionally safe.
-    let session_fallback = env("OPENCODE_FREE_SESSION_FALLBACK")
-        .map(|value| !falsy(&value))
+    let session_fallback = env_bool(&env, "OPENCODE_FREE_SESSION_FALLBACK")
         .or(toml.session_fallback)
         .unwrap_or(false);
     // A daily-class 429 after only a handful of accepted requests is much more
@@ -266,12 +313,10 @@ pub fn resolve_opencode_free_settings(
     // below this many samples the gateway only backs off briefly instead of
     // parking the bucket and learning `learned_limit = 1` (which used to lock
     // a near-unused account to one attempt per window for a week).
-    let learned_min_samples = env("OPENCODE_FREE_LEARNED_MIN_SAMPLES")
-        .and_then(|value| value.trim().parse().ok())
+    let learned_min_samples = env_num(&env, "OPENCODE_FREE_LEARNED_MIN_SAMPLES")
         .or(toml.learned_min_samples)
         .unwrap_or(crate::opencode_free_budget::DEFAULT_LEARNED_MIN_SAMPLES);
-    let short_quota_cooldown_secs = env("OPENCODE_FREE_SHORT_QUOTA_COOLDOWN_SECS")
-        .and_then(|value| value.trim().parse().ok())
+    let short_quota_cooldown_secs = env_num(&env, "OPENCODE_FREE_SHORT_QUOTA_COOLDOWN_SECS")
         .or(toml.short_quota_cooldown_secs)
         .unwrap_or(crate::opencode_free_budget::DEFAULT_SHORT_QUOTA_COOLDOWN_SECS);
     let session_memo_file = env("OPENCODE_FREE_SESSION_MEMO_FILE")
@@ -312,13 +357,11 @@ pub fn resolve_opencode_free_settings(
             }
         })
         .collect();
-    let max_proxy_exits = env("OPENCODE_FREE_MAX_PROXY_EXITS")
-        .and_then(|value| value.trim().parse().ok())
+    let max_proxy_exits = env_num(&env, "OPENCODE_FREE_MAX_PROXY_EXITS")
         .or(toml.max_proxy_exits)
         .unwrap_or(crate::opencode_free_egress::DEFAULT_MAX_PROXY_EXITS)
         .max(1);
-    let proxy_cooldown_secs = env("OPENCODE_FREE_PROXY_COOLDOWN_SECS")
-        .and_then(|value| value.trim().parse().ok())
+    let proxy_cooldown_secs = env_num(&env, "OPENCODE_FREE_PROXY_COOLDOWN_SECS")
         .or(toml.proxy_cooldown_secs)
         .unwrap_or(crate::opencode_free_egress::DEFAULT_PROXY_COOLDOWN_SECS);
     OpenCodeFreeSettings {
@@ -580,14 +623,34 @@ pub fn persist_compression_config(
 ) -> Result<std::path::PathBuf, String> {
     let path = data_dir.join("omniroute.toml");
 
+    // A corrupt omniroute.toml must never be "repaired" by overwriting it:
+    // the file also carries [server], provider tuning (possibly API keys)
+    // and combos, and replacing it with a lone [compression] table would
+    // destroy all of that because one dashboard edit landed while the file
+    // had a typo. Refuse and leave the bytes untouched for the operator.
     let mut root: toml::Value = match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            toml::from_str(&text).unwrap_or_else(|_| toml::Value::Table(Default::default()))
+        Ok(text) if text.trim().is_empty() => toml::Value::Table(Default::default()),
+        Ok(text) => toml::from_str(&text).map_err(|e| {
+            format!(
+                "refusing to overwrite {}: it does not parse ({e});                  fix the file, then save compression settings again",
+                path.display()
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            toml::Value::Table(Default::default())
         }
-        Err(_) => toml::Value::Table(Default::default()),
+        Err(e) => {
+            return Err(format!(
+                "refusing to overwrite {}: it could not be read ({e})",
+                path.display()
+            ))
+        }
     };
     if !root.is_table() {
-        root = toml::Value::Table(Default::default());
+        return Err(format!(
+            "refusing to overwrite {}: top level is not a TOML table",
+            path.display()
+        ));
     }
 
     let table =
@@ -599,9 +662,11 @@ pub fn persist_compression_config(
     let text = toml::to_string_pretty(&root).map_err(|e| format!("render omniroute.toml: {e}"))?;
 
     std::fs::create_dir_all(data_dir).map_err(|e| format!("create data dir: {e}"))?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
+    // omniroute.toml can carry provider API keys, so it gets the same
+    // treatment as every other secret document: unique temp file, fsync,
+    // rename, mode 0600 — not a fixed-name world-readable temp file.
+    crate::write_secret_file(&path, &text)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -644,7 +709,12 @@ pub fn load_env_layers(data_dir: &Path) -> HashMap<String, String> {
     for path in candidates {
         if let Ok(text) = std::fs::read_to_string(&path) {
             for (k, v) in parse_env_file(&text) {
-                merged.entry(k).or_insert(v);
+                // `KEY=` is unset, not an empty override: it must not shadow
+                // a real value in a later layer (or read as host="" /
+                // api_key=Some("")).
+                if !v.trim().is_empty() {
+                    merged.entry(k).or_insert(v);
+                }
             }
         }
     }
@@ -774,8 +844,8 @@ impl Config {
         let env_get = |k: &str| -> Option<String> {
             std::env::var(k)
                 .ok()
-                .filter(|v| !v.is_empty())
-                .or_else(|| env.get(k).cloned())
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| env.get(k).cloned().filter(|v| !v.trim().is_empty()))
         };
 
         // port: CLI --port > PORT env > toml > 20128
@@ -789,7 +859,7 @@ impl Config {
         };
 
         let port = port_override
-            .or_else(|| env_get("PORT").and_then(|v| v.parse().ok()))
+            .or_else(|| env_num(&env_get, "PORT"))
             .or(toml_file.server.port)
             .unwrap_or(DEFAULT_PORT);
 
@@ -798,12 +868,24 @@ impl Config {
             .unwrap_or_else(|| "127.0.0.1".to_string());
 
         // request body cap: OMNIROUTE_MAX_BODY_BYTES env > [server] toml > 32 MiB
-        let max_body_bytes = env_get("OMNIROUTE_MAX_BODY_BYTES")
-            .and_then(|v| v.parse().ok())
+        let max_body_bytes = env_num(&env_get, "OMNIROUTE_MAX_BODY_BYTES")
             .or(toml_file.server.max_body_bytes)
             .unwrap_or(DEFAULT_MAX_BODY_BYTES);
 
-        let mut credentials = load_credentials_file(&data_dir).unwrap_or_default();
+        // A corrupt credentials file must not silently look like "no
+        // providers configured": log it loudly, then continue with env keys
+        // so the gateway still boots and the operator can fix the file.
+        let mut credentials = match load_credentials_file(&data_dir) {
+            Ok(credentials) => credentials,
+            Err(e) => {
+                tracing::error!(
+                    path = %data_dir.join("provider-credentials.json").display(),
+                    error = %e,
+                    "provider credentials file could not be loaded;                      continuing with environment keys only"
+                );
+                HashMap::new()
+            }
+        };
 
         // Env-var keys: <PROVIDER>_API_KEY with provider ids uppercased and
         // dashes kept (e.g. OPENAI_API_KEY, GEMINI_API_KEY, ZAI_API_KEY,
@@ -837,34 +919,28 @@ impl Config {
         let thinking_mode = env_get("OMNIROUTE_THINKING_MODE")
             .or(toml_file.thinking.mode)
             .unwrap_or_else(|| "passthrough".into());
-        let thinking_budget = env_get("OMNIROUTE_THINKING_BUDGET")
-            .and_then(|v| v.parse().ok())
+        let thinking_budget = env_num(&env_get, "OMNIROUTE_THINKING_BUDGET")
             .or(toml_file.thinking.budget);
         // Default on: the flag only ever removes redundant input, and its
         // absence measurably degraded reasoning variety.
-        let strip_historical_reasoning = env_get("OMNIROUTE_STRIP_HISTORICAL_REASONING")
-            .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
+        let strip_historical_reasoning = env_bool(&env_get, "OMNIROUTE_STRIP_HISTORICAL_REASONING")
             .unwrap_or(true);
-        let model_catalog_auto_update = env_get("OMNIROUTE_MODEL_CATALOG_AUTOUPDATE")
-            .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
+        let model_catalog_auto_update = env_bool(&env_get, "OMNIROUTE_MODEL_CATALOG_AUTOUPDATE")
             .unwrap_or(true);
-        let model_catalog_ttl_hours = env_get("OMNIROUTE_MODEL_CATALOG_TTL_HOURS")
-            .and_then(|v| v.parse().ok())
+        let model_catalog_ttl_hours = env_num(&env_get, "OMNIROUTE_MODEL_CATALOG_TTL_HOURS")
             .unwrap_or(24);
         let model_catalog_url = env_get("OMNIROUTE_MODEL_CATALOG_URL")
             .unwrap_or_else(|| crate::model_catalog::CATALOG_URL.to_string());
         // OpenCode lanes: the anonymous Zen free roster is discovered from the
         // live directory (~7 KB), so its cadence can be much shorter than the
         // models.dev capability catalog.
-        let opencode_free_auto_update = env_get("OMNIROUTE_OPENCODE_FREE_AUTOUPDATE")
-            .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
+        let opencode_free_auto_update = env_bool(&env_get, "OMNIROUTE_OPENCODE_FREE_AUTOUPDATE")
             .unwrap_or(true);
         // The Zen directory is a slow-moving roster (~7 KB); 12h is plenty.
         // Availability is learned per request (`record_verdict`), and the
         // composite ranking is recomputed continuously at read time, so a
         // shorter directory cadence buys nothing.
-        let opencode_free_ttl_seconds = env_get("OMNIROUTE_OPENCODE_FREE_TTL_SECONDS")
-            .and_then(|v| v.parse().ok())
+        let opencode_free_ttl_seconds = env_num(&env_get, "OMNIROUTE_OPENCODE_FREE_TTL_SECONDS")
             .unwrap_or(crate::opencode_free::DEFAULT_REFRESH_SECONDS);
         let opencode_free_url = env_get("OMNIROUTE_OPENCODE_FREE_URL")
             .unwrap_or_else(|| crate::opencode_free::ZEN_BASE_URL.to_string());
@@ -873,23 +949,18 @@ impl Config {
         // alias of the `key`/`public` modes.
         let opencode_free_settings = resolve_opencode_free_settings(&env_get, &toml_file.opencode_free);
         // OpenCode Go publishes rolling/weekly/monthly subscription usage.
-        let opencode_quota_auto_update = env_get("OMNIROUTE_OPENCODE_QUOTA_AUTOUPDATE")
-            .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
+        let opencode_quota_auto_update = env_bool(&env_get, "OMNIROUTE_OPENCODE_QUOTA_AUTOUPDATE")
             .unwrap_or(true);
-        let opencode_quota_ttl_seconds = env_get("OMNIROUTE_OPENCODE_QUOTA_TTL_SECONDS")
-            .and_then(|v| v.parse().ok())
+        let opencode_quota_ttl_seconds = env_num(&env_get, "OMNIROUTE_OPENCODE_QUOTA_TTL_SECONDS")
             .unwrap_or(300);
         // Sync provider synced_models from upstream /models.
-        let provider_sync_auto_update = env_get("OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE")
-            .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
+        let provider_sync_auto_update = env_bool(&env_get, "OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE")
             .unwrap_or(true);
         // Seconds win so the cadence can be dialled below one hour for tests
         // and smoke runs; the hours variable stays as the coarse-grained knob.
-        let provider_sync_ttl_seconds = env_get("OMNIROUTE_PROVIDER_SYNC_TTL_SECONDS")
-            .and_then(|v| v.parse().ok())
+        let provider_sync_ttl_seconds = env_num(&env_get, "OMNIROUTE_PROVIDER_SYNC_TTL_SECONDS")
             .or_else(|| {
-                env_get("OMNIROUTE_PROVIDER_SYNC_TTL_HOURS")
-                    .and_then(|v| v.parse::<u64>().ok())
+                env_num(&env_get, "OMNIROUTE_PROVIDER_SYNC_TTL_HOURS")
                     .map(|h| h.max(1).saturating_mul(3_600))
             })
             .unwrap_or(DEFAULT_PROVIDER_SYNC_TTL_SECONDS)
@@ -902,9 +973,8 @@ impl Config {
             .or_else(|| env_get("OMNIROUTE_AA_API_KEY"))
             .or_else(|| toml_file.artificial_analysis.api_key.clone())
             .filter(|key| is_usable_api_key(key));
-        let aa_auto_update = env_get("OMNIROUTE_ARTIFICIAL_ANALYSIS_AUTOUPDATE")
-            .or_else(|| env_get("OMNIROUTE_AA_QUALITY_AUTOUPDATE"))
-            .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
+        let aa_auto_update = env_bool(&env_get, "OMNIROUTE_ARTIFICIAL_ANALYSIS_AUTOUPDATE")
+            .or_else(|| env_bool(&env_get, "OMNIROUTE_AA_QUALITY_AUTOUPDATE"))
             .or(toml_file.artificial_analysis.auto_update)
             .unwrap_or(true);
         let log_level = env_get("OMNIROUTE_LOG").unwrap_or_else(|| "info".into());
@@ -915,41 +985,29 @@ impl Config {
             max_body_bytes,
             data_dir,
             api_key: env_get("OMNIROUTE_API_KEY"),
-            request_timeout_ms: env_get("REQUEST_TIMEOUT_MS")
-                .and_then(|v| v.parse().ok())
+            request_timeout_ms: env_num(&env_get, "REQUEST_TIMEOUT_MS")
                 .unwrap_or(REQUEST_TIMEOUT_MS),
-            connect_timeout_ms: env_get("FETCH_CONNECT_TIMEOUT_MS")
-                .and_then(|v| v.parse().ok())
+            connect_timeout_ms: env_num(&env_get, "FETCH_CONNECT_TIMEOUT_MS")
                 .unwrap_or(CONNECT_TIMEOUT_MS),
-            stream_idle_timeout_ms: env_get("STREAM_IDLE_TIMEOUT_MS")
-                .and_then(|v| v.parse().ok())
+            stream_idle_timeout_ms: env_num(&env_get, "STREAM_IDLE_TIMEOUT_MS")
                 .unwrap_or(STREAM_IDLE_TIMEOUT_MS),
-            heartbeat_ms: env_get("SSE_HEARTBEAT_INTERVAL_MS")
-                .and_then(|v| v.parse().ok())
+            heartbeat_ms: env_num(&env_get, "SSE_HEARTBEAT_INTERVAL_MS")
                 .unwrap_or(SSE_HEARTBEAT_INTERVAL_MS),
-            readiness_timeout_ms: env_get("STREAM_READINESS_TIMEOUT_MS")
-                .and_then(|v| v.parse().ok())
+            readiness_timeout_ms: env_num(&env_get, "STREAM_READINESS_TIMEOUT_MS")
                 .unwrap_or(STREAM_READINESS_TIMEOUT_MS),
-            readiness_max_timeout_ms: env_get("STREAM_READINESS_MAX_TIMEOUT_MS")
-                .and_then(|v| v.parse().ok())
+            readiness_max_timeout_ms: env_num(&env_get, "STREAM_READINESS_MAX_TIMEOUT_MS")
                 .unwrap_or(STREAM_READINESS_MAX_TIMEOUT_MS),
-            disconnect_grace_ms: env_get("STREAM_DISCONNECT_GRACE_PERIOD_MS")
-                .and_then(|v| v.parse().ok())
+            disconnect_grace_ms: env_num(&env_get, "STREAM_DISCONNECT_GRACE_PERIOD_MS")
                 .unwrap_or(DISCONNECT_GRACE_MS),
-            rate_rpm: env_get("OMNIROUTE_REQUESTS_PER_MINUTE")
-                .and_then(|v| v.parse().ok())
+            rate_rpm: env_num(&env_get, "OMNIROUTE_REQUESTS_PER_MINUTE")
                 .unwrap_or(DEFAULT_RATE_RPM),
-            rate_min_interval_ms: env_get("OMNIROUTE_MIN_TIME_BETWEEN_REQUESTS_MS")
-                .and_then(|v| v.parse().ok())
+            rate_min_interval_ms: env_num(&env_get, "OMNIROUTE_MIN_TIME_BETWEEN_REQUESTS_MS")
                 .unwrap_or(DEFAULT_RATE_MIN_INTERVAL_MS),
-            rate_concurrent_requests: env_get("OMNIROUTE_CONCURRENT_REQUESTS")
-                .and_then(|v| v.parse().ok())
+            rate_concurrent_requests: env_num(&env_get, "OMNIROUTE_CONCURRENT_REQUESTS")
                 .unwrap_or(DEFAULT_RATE_CONCURRENCY),
-            rate_max_wait_ms: env_get("RATE_LIMIT_MAX_WAIT_MS")
-                .and_then(|v| v.parse().ok())
+            rate_max_wait_ms: env_num(&env_get, "RATE_LIMIT_MAX_WAIT_MS")
                 .unwrap_or(DEFAULT_RATE_MAX_WAIT_MS),
-            rate_auto_enable_api_key_providers: env_get("RATE_LIMIT_AUTO_ENABLE_API_KEY")
-                .map(|v| !matches!(v.as_str(), "false" | "0" | "off"))
+            rate_auto_enable_api_key_providers: env_bool(&env_get, "RATE_LIMIT_AUTO_ENABLE_API_KEY")
                 .unwrap_or(true),
             credentials,
             tuning,
@@ -1489,5 +1547,75 @@ mod tests {
         );
         assert_eq!(parsed.opencode_free.max_proxy_exits, Some(2));
         assert_eq!(parsed.opencode_free.proxy_cooldown_secs, Some(45));
+    }
+
+    #[test]
+    fn persist_compression_config_refuses_to_clobber_a_corrupt_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("omniroute.toml");
+        let corrupt = "[providers.openai]\napi_key = \"sk-keep-me\"\n[server\nport = ";
+        std::fs::write(&path, corrupt).unwrap();
+        let c = crate::compression::CompressionConfig::default();
+        let err = persist_compression_config(dir.path(), &c).unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "unexpected: {err}");
+        // The operator's file — API key and all — is byte-identical.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn persist_compression_config_writes_0600() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let c = crate::compression::CompressionConfig::default();
+            let path = persist_compression_config(dir.path(), &c).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "omniroute.toml must be 0600 (mode {mode:o})");
+        }
+    }
+
+    #[test]
+    fn env_bools_are_case_insensitive_and_empty_is_unset() {
+        for (raw, expected) in [
+            ("true", true), ("True", true), ("TRUE", true), ("1", true),
+            ("on", true), ("Yes", true),
+            ("false", false), ("False", false), ("FALSE", false), ("0", false),
+            ("off", false), ("OFF", false), ("no", false), ("No", false),
+        ] {
+            assert_eq!(env_bool_value("X", raw), expected, "{raw}");
+        }
+        let get = |name: &str| match name {
+            "EMPTY" => Some(String::new()),
+            "BLANK" => Some("  ".to_string()),
+            "OFF" => Some("False".to_string()),
+            _ => None,
+        };
+        assert_eq!(env_bool(&get, "EMPTY"), None);
+        assert_eq!(env_bool(&get, "BLANK"), None);
+        assert_eq!(env_bool(&get, "OFF"), Some(false));
+        assert_eq!(env_bool(&get, "MISSING"), None);
+    }
+
+    #[test]
+    fn env_numbers_warn_and_fall_back_instead_of_silently_defaulting() {
+        let get = |name: &str| match name {
+            "GOOD" => Some(" 42 ".to_string()),
+            "BAD" => Some("30s".to_string()),
+            "EMPTY" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(env_num::<u64>(&get, "GOOD"), Some(42));
+        assert_eq!(env_num::<u64>(&get, "BAD"), None);
+        assert_eq!(env_num::<u64>(&get, "EMPTY"), None);
+        assert_eq!(env_num::<u64>(&get, "MISSING"), None);
+    }
+
+    #[test]
+    fn empty_env_entries_do_not_shadow_later_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "OMNIROUTE_EMPTY_TEST=\n").unwrap();
+        let merged = load_env_layers(dir.path());
+        assert!(!merged.contains_key("OMNIROUTE_EMPTY_TEST"));
     }
 }
