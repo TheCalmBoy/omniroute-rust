@@ -81,6 +81,32 @@ const money = (v, cur) => {
   return (cur ? cur + ' ' : '') + n.toLocaleString('en-US', { maximumFractionDigits: 2 });
 };
 
+const quotaTone = (left) => left == null ? '' : left < 10 ? 'err' : left < 25 ? 'warn' : '';
+const QuotaWindow = ({ kind, left, resets }) => {
+  const v = numOr(left);
+  const tone = quotaTone(v);
+  return html`<div class="ui-quota-window">
+    <div class="ui-quota-kind">${kind}</div>
+    <div class=${'ui-quota-left' + (tone ? ' ' + tone : '')}>${v == null ? '—' : fmtPct(v, 0)}<small> left</small></div>
+    <div class="ui-quota-meter" role="img" aria-label=${kind + ' ' + (v == null ? 'unknown' : fmtPct(v, 0) + ' left')}>
+      <div class=${tone} style=${'width:' + Math.max(0, Math.min(100, v ?? 0)) + '%'}></div>
+    </div>
+    <div class="ui-quota-reset">${untilLabel(resets)}</div>
+  </div>`;
+};
+const QuotaTile = ({ title, meta, badge, error, windows }) => {
+  const worst = windows.map((w) => numOr(w.left)).filter((v) => v != null).sort((a, b) => a - b)[0] ?? null;
+  const tone = quotaTone(worst);
+  return html`<article class=${'ui-quota-tile' + (tone ? ' ' + tone : '')}>
+    <div class="ui-quota-head"><span class="ui-quota-name" title=${title}>${title}</span>${badge || null}</div>
+    ${meta ? html`<div class="ui-quota-meta">${meta}</div>` : null}
+    ${error ? html`<div class="ui-quota-meta">${String(error).slice(0, 96)}</div>` : null}
+    ${windows.length
+      ? html`<div class="ui-quota-windows">${windows.map((w) => html`<${QuotaWindow} key=${w.kind} ...${w} />`)}</div>`
+      : html`<div class="ui-quota-meta">no window reading yet</div>`}
+  </article>`;
+};
+
 function Overview() {
   const analytics = useApi('/v1/usage/analytics');
   const stats = useApiOptional('/v1/stats');
@@ -363,64 +389,37 @@ function Overview() {
             onClick=${go('/dashboard/quota')}>Quota</${Button}>`}>
           ${accountQuotas.loading && !accountQuotas.data
             ? html`<${Skeleton} rows=${4} />`
-            : accountRows.length
-              ? html`<div class="ui-stack">
-                  ${accountRows.slice(0, 4).map((a) => html`
-                    <div key=${a.label + a.providers}>
-                      <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
-                        <b>${a.label}</b>
-                        <span class="ui-small ui-muted">${a.providers}</span>
-                        ${a.balance ? html`<span class="ui-small">${a.balance}${a.manual ? ' (manual)' : ''}</span>` : null}
-                        ${a.source && a.source !== 'upstream'
-                          ? html`<${Badge} tone="warn">${a.source}</${Badge}>` : null}
-                        ${a.fetchedAtMs ? html`<span class="ui-small ui-muted">read ${agoLabel(a.fetchedAtMs)}</span>` : null}
-                      </div>
-                      ${a.error ? html`<div class="ui-small ui-muted">${String(a.error).slice(0, 96)}</div>` : null}
-                      ${a.windows.length
-                        ? a.windows.map((w) => html`
-                          <${ShareBar} key=${w.kind} label=${w.kind}
-                            value=${`${fmtPct(w.remainingPercent, 0)} left · ${untilLabel(w.resetsAtMs)}`}
-                            pct=${numOr(w.remainingPercent, 0)}
-                            tone=${numOr(w.remainingPercent, 100) < 10 ? 'err'
-                              : numOr(w.remainingPercent, 100) < 25 ? 'warn' : null} />`)
-                        : html`<div class="ui-small ui-muted">no window reading yet</div>`}
-                    </div>`)}
+            : (accountRows.length || subWindows.length)
+              ? html`<div class="ui-quota-grid">
+                  ${accountRows.slice()
+                    .sort((a, b) => (Math.min(...a.windows.map((w) => numOr(w.remainingPercent, 101)), 101) -
+                      Math.min(...b.windows.map((w) => numOr(w.remainingPercent, 101)), 101)))
+                    .slice(0, 6).map((a) => html`
+                    <${QuotaTile} key=${a.label + a.providers} title=${a.label}
+                      meta=${[a.providers, a.balance ? a.balance + (a.manual ? ' (manual)' : '') : null,
+                        a.fetchedAtMs ? 'read ' + agoLabel(a.fetchedAtMs) : null].filter(Boolean).join(' · ')}
+                      badge=${a.source && a.source !== 'upstream'
+                        ? html`<${Badge} tone="warn">${a.source}</${Badge}>` : null}
+                      error=${a.error}
+                      windows=${a.windows.map((w) => ({ kind: w.kind, left: w.remainingPercent, resets: w.resetsAtMs }))} />`)}
                   ${subWindows.length ? html`
-                    <div>
-                      <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
-                        <b>opencode · subscription</b>
-                        ${gatedMs > 0 ? html`<${Badge} tone="warn">gated ${fmtDur(gatedMs)}</${Badge}>` : null}
-                        ${sub?.fetchedAtMs || sub?.fetched_at_ms
-                          ? html`<span class="ui-small ui-muted">read ${agoLabel(sub.fetchedAtMs ?? sub.fetched_at_ms)}</span>` : null}
-                      </div>
-                      ${subWindows.map((w) => html`
-                        <${ShareBar} key=${w.kind} label=${w.kind}
-                          value=${`${fmtPct(w.used, 0)} used · ${untilLabel(w.resets)}`}
-                          pct=${numOr(w.used, 0)}
-                          tone=${numOr(w.used, 0) >= 90 ? 'err' : numOr(w.used, 0) >= 75 ? 'warn' : null} />`)}
-                    </div>` : null}
-                </div>`
-              : subWindows.length
-                ? html`<div class="ui-stack">
-                    <div><b>opencode · subscription</b>
-                      ${gatedMs > 0 ? html` <${Badge} tone="warn">gated ${fmtDur(gatedMs)}</${Badge}>` : null}</div>
-                    ${subWindows.map((w) => html`
-                      <${ShareBar} key=${w.kind} label=${w.kind}
-                        value=${`${fmtPct(w.used, 0)} used · ${untilLabel(w.resets)}`}
-                        pct=${numOr(w.used, 0)}
-                        tone=${numOr(w.used, 0) >= 90 ? 'err' : numOr(w.used, 0) >= 75 ? 'warn' : null} />`)}
-                  </div>`
-                : html`<${Empty} icon="speed"
+                    <${QuotaTile} title="opencode · subscription"
+                      meta=${sub?.fetchedAtMs || sub?.fetched_at_ms
+                        ? 'read ' + agoLabel(sub.fetchedAtMs ?? sub.fetched_at_ms) : null}
+                      badge=${gatedMs > 0 ? html`<${Badge} tone="warn">gated ${fmtDur(gatedMs)}</${Badge}>` : null}
+                      windows=${subWindows.map((w) => ({ kind: w.kind,
+                        left: w.used == null ? null : 100 - w.used, resets: w.resets }))} />` : null}
+                </div>
+                ${accountRows.length > 6
+                  ? html`<div class="ui-quota-meta" style="margin-top:8px">showing 6 lowest of ${fmtExact(accountRows.length)} accounts · full list on Quota</div>`
+                  : null}`
+              : html`<${Empty} icon="speed"
                     text="No per-account quota readings — connect a provider with a usage probe, or set a manual balance on the quota page." />`}
-          ${quotaSummary ? html`<div style="margin-top:8px">
-            <${CompactStatSection} title="Local window severity">
-              <div class="ui-stat-grid">
-                <${CompactStat} icon="error" label="Critical" value=${fmtExact(quotaSummary.critical)} />
-                <${CompactStat} icon="warning" label="Warning" value=${fmtExact(quotaSummary.warning)} />
-                <${CompactStat} icon="check_circle" label="Healthy" value=${fmtExact(quotaSummary.healthy)} />
-                <${CompactStat} icon="group" label="Accounts" value=${fmtExact(quotaSummary.total)} />
-              </div>
-            </${CompactStatSection}>
+          ${quotaSummary ? html`<div class="ui-quota-severity" aria-label="Local window severity">
+            <${Badge} tone=${numOr(quotaSummary.critical,0) ? 'err' : ''}>${fmtExact(quotaSummary.critical)} critical</${Badge}>
+            <${Badge} tone=${numOr(quotaSummary.warning,0) ? 'warn' : ''}>${fmtExact(quotaSummary.warning)} warning</${Badge}>
+            <${Badge} tone="ok">${fmtExact(quotaSummary.healthy)} healthy</${Badge}>
+            <${Badge}>${fmtExact(quotaSummary.total)} accounts</${Badge}>
           </div>` : null}
         </${Card}>
 
