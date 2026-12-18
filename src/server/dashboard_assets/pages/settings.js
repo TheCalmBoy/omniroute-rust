@@ -488,9 +488,13 @@
 .sys-note code{font-family:ui-monospace,monospace;color:var(--color-primary)}
 .sys-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
 .sys-search{flex:1 1 200px;max-width:340px;min-width:0}
-.sys-redact{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:var(--sp-3)}
+.sys-redact{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:var(--sp-4);margin-top:var(--sp-3)}
+.sys-redact-card{border:1px solid var(--color-border);border-radius:var(--r-2);background:var(--color-surface);padding:var(--sp-4);display:grid;gap:var(--sp-4);align-content:start}
+.sys-redact-card h3{margin:0;font-size:var(--fs-4)}
+.sys-redact-card .sys-note{margin:0;line-height:1.55}
 .sys-redact .sys-form{max-width:none}
-.sys-checks{display:grid;gap:8px;font-size:var(--fs-2)}
+.sys-checks{display:grid;gap:10px;font-size:var(--fs-3)}
+.sys-checks label{border:1px solid var(--color-border);border-radius:var(--r-1);padding:10px 12px;background:var(--color-bg-alt)}
 .sys-checks label{display:flex;gap:8px;align-items:flex-start;color:var(--color-text-muted)}
 @media(max-width:700px){.sys-facts{grid-template-columns:1fr auto}}
 `;
@@ -963,7 +967,7 @@
               ? 'Secrets are replaced with short labels before a request leaves this gateway. The real value is restored only in the final answer to you.'
               : 'Pending backend support — flagged for eris, so these controls stay disabled rather than pretend to save. Design: secrets are replaced with short labels before a request leaves this gateway; the real value is restored only in the final answer to you.'}</p>
             <div class="sys-redact">
-              <div class="sys-form">
+              <section class="sys-redact-card"><h3>Behaviour</h3><div class="sys-form">
                 <${SwitchField} id="sys-redact-on" label="Mask secrets in prompts"
                   help="Off by default. Applies per API key once the backend lands."
                   checked=${!!(d.redaction && d.redaction.enabled)} disabled=${!redactReady}
@@ -977,6 +981,8 @@
                     <option value="placeholder">Label it, never restore</option>
                     <option value="block">Block the request</option>
                   </select><//>
+              </div></section>
+              <section class="sys-redact-card"><h3>Storage & label</h3><div class="sys-form">
                 <${Field} id="sys-redact-storage" label="Where the real secret waits"
                   help="Memory only: gone on restart, nothing to steal later. Encrypted vault: survives restart and later turns, but stored secrets are a target. Lossy: only a fingerprint is kept, so it can never be restored.">
                   <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady}
@@ -1002,8 +1008,8 @@
                   help="Off by default and dangerous: a poisoned reply could send the real secret to an attacker address through your own tools."
                   checked=${!!(d.redaction && d.redaction.restore_tool_args)} disabled=${!redactReady}
                   onChange=${() => {}} />
-              </div>
-              <div class="sys-checks" aria-label="Secret types to mask">
+              </div></section>
+              <section class="sys-redact-card"><h3>Types & notes</h3><div class="sys-checks" aria-label="Secret types to mask">
                 ${[['provider_keys', 'Provider API keys (OpenAI, Anthropic, GitHub, AWS…)'],
                    ['generic', 'Unknown keys and tokens — labelled generically, never guessed as a provider'],
                    ['passwords', 'Passwords and connection strings'],
@@ -1021,7 +1027,7 @@
                   ${Object.entries(counters).map(([k, v]) => k + ' ' + v).join(' · ')}</p>` : null}
                 <p class="sys-note">Detection is risk reduction, not a guarantee:
                   split, encoded or novel-format secrets can slip through.</p>
-              </div>
+              </div></section>
             </div>
           <//>`}
       <//>`;
