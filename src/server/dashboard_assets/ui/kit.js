@@ -1,14 +1,19 @@
-// ui/kit.js — the component layer every Preact page builds on.
+// ui/kit.js — the one component model for interactive dashboard pages.
 //
-// Preact 11 + htm, ~7.2 KB gzipped for the whole runtime, resolved through the
-// import map in index.html. No build step: these are plain ES modules served
-// from the binary like any other asset.
+// Preact 11 + htm, ~7.1 KB gzipped for the whole runtime, resolved through
+// the import map in index.html. No build step, no bundler: plain ES modules
+// embedded in the binary like any other asset. (Decision 2026-12-17: this
+// replaces the blanket no-framework rule; the no-build-step rule stays.)
 //
-// Conventions (catchup/UI-PLAN.md is the authority):
+// Conventions:
 //   - Sub-components go in as <${Card} .../> inside html``.
-//   - Every class name starts with `ui-` so it cannot collide with the legacy
-//     stylesheet the un-migrated pages still use.
+//   - Styling is the shared design system in ui/ui.css (`ui-` classes);
+//     components here are the Preact twins of the classic `window.ui`
+//     string helpers in ui/boot.js — same names/specs, one dialect.
 //   - Components take data and callbacks only; they never fetch.
+//   - Dialogs/toasts stay imperative via window.uiPrimitives (one
+//     focus-trap behaviour for both dialects); Drawer below is for
+//     page-owned panels that need declarative state.
 
 import { html } from 'htm/preact';
 import { useState, useEffect, useRef } from 'preact/hooks';
@@ -16,10 +21,36 @@ import { useState, useEffect, useRef } from 'preact/hooks';
 export { html, useState, useEffect, useRef };
 
 const cls = (...p) => p.filter(Boolean).join(' ');
+const num = (n) => (Number.isFinite(Number(n)) ? Number(n) : null);
 
-/** Icon ligature: <${Icon} name="dns" /> */
+/** Icon ligature: <${Icon} name="dns" /> (decorative; label the control). */
 export const Icon = ({ name, size }) => html`
-  <span class="material-symbols-outlined" style=${size ? `font-size:${size}px` : null}>${name}</span>`;
+  <span class="material-symbols-outlined" aria-hidden="true"
+    style=${size ? `font-size:${size}px` : null}>${name}</span>`;
+
+/* ── numbers ─────────────────────────────────────────────────────────────── */
+
+// Compact for scanning, exact on demand (title) — never a rounded number
+// with no way to see the real one. Mirrors window.ui.fmt* in boot.js.
+export const fmtCompact = (n) => {
+  const v = num(n);
+  if (v == null) return '—';
+  const abs = Math.abs(v);
+  if (abs >= 1e9) return (v / 1e9).toFixed(abs >= 1e10 ? 1 : 2).replace(/\.?0+$/, '') + 'B';
+  if (abs >= 1e6) return (v / 1e6).toFixed(abs >= 1e7 ? 1 : 2).replace(/\.?0+$/, '') + 'M';
+  if (abs >= 1e3) return (v / 1e3).toFixed(abs >= 1e4 ? 1 : 2).replace(/\.?0+$/, '') + 'k';
+  return String(Math.round(v));
+};
+export const fmtExact = (n) => {
+  const v = num(n);
+  return v == null ? '—' : v.toLocaleString('en-US');
+};
+export const fmtPct = (x, digits = 1) => {
+  const v = num(x);
+  return v == null ? '—' : v.toFixed(digits) + '%';
+};
+/** Back-compat alias (home.js originally imported `compact`). */
+export const compact = fmtCompact;
 
 /* ── page header ─────────────────────────────────────────────────────────── */
 
@@ -27,24 +58,28 @@ export const PageHeader = ({ crumbs = [], title, sub, actions }) => html`
   <div class="ui-phead">
     <div class="ui-phead-main">
       ${crumbs.length
-        ? html`<div class="ui-crumbs">${crumbs.map((c, i) => html`
-            ${i ? html`<span class="sep">/</span>` : null}
+        ? html`<nav class="ui-crumbs" aria-label="Breadcrumb">${crumbs.map((c, i) => html`
+            ${i ? html`<span class="sep" aria-hidden="true">/</span>` : null}
             ${c.href ? html`<a href=${c.href}>${c.label}</a>` : html`<span>${c.label}</span>`}`)}
-          </div>`
+          </nav>`
         : null}
-      <h1>${title}</h1>
+      <h2>${title}</h2>
       ${sub ? html`<div class="ui-phead-sub">${sub}</div>` : null}
     </div>
     ${actions ? html`<div class="ui-phead-actions">${actions}</div>` : null}
   </div>`;
+export const PageHead = PageHeader;
 
 /* ── surfaces ────────────────────────────────────────────────────────────── */
 
-export const Card = ({ title, chip, actions, flush, children, footer }) => html`
-  <section class="ui-card">
+export const Card = ({ title, sub, chip, actions, flush, children, footer, labelledBy }) => html`
+  <section class="ui-card" aria-labelledby=${labelledBy || null}>
     ${title || actions
       ? html`<header class="ui-card-head">
-          ${title ? html`<h2>${title}</h2>` : null}
+          <div>
+            ${title ? html`<h2 id=${labelledBy || null}>${title}</h2>` : null}
+            ${sub ? html`<div class="ui-card-sub">${sub}</div>` : null}
+          </div>
           ${chip}
           ${actions ? html`<div class="ui-actions">${actions}</div>` : null}
         </header>`
@@ -55,20 +90,24 @@ export const Card = ({ title, chip, actions, flush, children, footer }) => html`
 
 /* ── toolbar: exactly one row ────────────────────────────────────────────── */
 
-export const Toolbar = ({ children }) => html`<div class="ui-toolbar">${children}</div>`;
+export const Toolbar = ({ label, standalone, wrap, children }) => html`
+  <div class=${cls('ui-toolbar', standalone && 'standalone', wrap && 'wrap')}
+    role="toolbar" aria-label=${label || null}>${children}</div>`;
 export const Spacer = () => html`<span class="ui-spacer" />`;
 
-export const Search = ({ value, onInput, placeholder = 'Search…' }) => html`
-  <label class="ui-search">
+export const Search = ({ id, label = 'Search', value, onInput, placeholder = 'Search…' }) => html`
+  <div class="ui-search">
     <${Icon} name="search" />
-    <input type="search" value=${value} placeholder=${placeholder}
+    <input id=${id || null} type="search" value=${value} placeholder=${placeholder}
+      aria-label=${label} autocomplete="off"
       onInput=${(e) => onInput(e.currentTarget.value)} />
-  </label>`;
+  </div>`;
 
-export const Segmented = ({ value, options, onChange }) => html`
-  <div class="ui-seg" role="group">
+export const Segmented = ({ label, value, options, onChange }) => html`
+  <div class="ui-seg" role="group" aria-label=${label || null}>
     ${options.map((o) => html`
-      <button type="button" aria-pressed=${o.value === value ? 'true' : 'false'}
+      <button type="button" key=${o.value} disabled=${o.disabled || null}
+        aria-pressed=${o.value === value ? 'true' : 'false'}
         onClick=${() => onChange(o.value)}>${o.label}${o.count != null ? ` ${o.count}` : ''}</button>`)}
   </div>`;
 
@@ -78,7 +117,7 @@ export const FiltersButton = ({ count = 0, onClick }) => html`
     <${Icon} name="filter_alt" />Filters${count ? ` (${count})` : ''}
   </button>`;
 
-export const Popover = ({ open, onClose, children }) => {
+export const Popover = ({ open, onClose, label, children }) => {
   const ref = useRef(null);
   useEffect(() => {
     if (!open) return;
@@ -90,13 +129,15 @@ export const Popover = ({ open, onClose, children }) => {
       document.removeEventListener('mousedown', onDoc);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open]);
+  }, [open, onClose]);
   if (!open) return null;
-  return html`<div ref=${ref} class="ui-popover" role="dialog">${children}</div>`;
+  return html`<div ref=${ref} class="ui-popover" role="dialog" aria-label=${label || null}>${children}</div>`;
 };
 
-export const Button = ({ variant, icon, onClick, children, disabled }) => html`
-  <button type="button" class=${cls('ui-btn', variant)} disabled=${disabled} onClick=${onClick}>
+export const Button = ({ variant, kind, sm, icon, onClick, children, disabled, title, ariaLabel }) => html`
+  <button type="button" class=${cls('ui-btn', variant || kind, sm && 'sm')}
+    disabled=${disabled || null} title=${title || null} aria-label=${ariaLabel || null}
+    onClick=${onClick}>
     ${icon ? html`<${Icon} name=${icon} />` : null}${children}
   </button>`;
 
@@ -106,90 +147,235 @@ export const IconButton = ({ icon, title, onClick, pressed }) => html`
     <${Icon} name=${icon} />
   </button>`;
 
-/* ── chips ───────────────────────────────────────────────────────────────── */
+/* ── badges ──────────────────────────────────────────────────────────────── */
 
 const toneOf = (status) => {
   const s = String(status || '').toLowerCase();
   if (['ok', 'connected', 'active', 'healthy', 'ready', 'success'].includes(s)) return 'ok';
-  if (['warn', 'cooldown', 'degraded', 'limited', 'pending'].includes(s)) return 'warn';
+  if (['warn', 'warning', 'cooldown', 'degraded', 'limited', 'pending', 'critical'].includes(s)) {
+    return s === 'critical' ? 'err' : 'warn';
+  }
   if (['err', 'error', 'failed', 'banned', 'disabled', 'exhausted'].includes(s)) return 'err';
   return '';
 };
 
-export const Chip = ({ status, tone, children }) => html`
-  <span class=${cls('ui-chip', tone || toneOf(status))}>
-    ${children || status}
+/** Canonical badge (ui-badge); Chip is the legacy alias, same rendering. */
+export const Badge = ({ status, tone, dot, title, children }) => html`
+  <span class=${cls('ui-badge', tone || toneOf(status))} title=${title || null}>
+    ${dot ? html`<span class="ui-dot" aria-hidden="true" />` : null}${children || status}
   </span>`;
+export const Chip = Badge;
+
+/* ── KPI / compact stats / share bar ─────────────────────────────────────── */
+
+export const Kpi = ({ icon, label, value, sub, delta, deltaTone, tone, title, spark }) => html`
+  <div class="ui-kpi">
+    <div class="ui-kpi-label">${icon ? html`<${Icon} name=${icon} />` : null}${label}</div>
+    <div class=${cls('ui-kpi-value', ['err', 'warn'].includes(tone) && tone)} title=${title || null}>
+      ${value == null ? '—' : value}
+    </div>
+    ${sub ? html`<div class="ui-kpi-sub">${sub}</div>` : null}
+    ${delta ? html`<div class=${cls('ui-kpi-delta', ['up', 'down'].includes(deltaTone) ? deltaTone : 'flat')}>${delta}</div>` : null}
+    ${spark ? html`<div class="ui-kpi-spark" aria-hidden="true">${spark}</div>` : null}
+  </div>`;
+
+export const CompactStat = ({ icon, label, value, title }) => html`
+  <div class="ui-stat-item">
+    ${icon ? html`<${Icon} name=${icon} />` : null}
+    <span class="ui-stat-label">${label}</span>
+    <span class="ui-stat-value" title=${title || null}>${value == null ? '—' : value}</span>
+  </div>`;
+
+export const CompactStatSection = ({ title, children }) => html`
+  <div class="ui-stat-section">
+    ${title ? html`<h3>${title}</h3>` : null}
+    ${children}
+  </div>`;
+
+export const ShareBar = ({ label, value, pct, tone, inline }) => {
+  const p = Math.max(0, Math.min(100, num(pct) || 0));
+  return html`
+    <div class=${cls('ui-share', inline && 'inline')}>
+      ${inline ? null : html`
+        <div class="ui-share-head">
+          <span class="ui-share-label" title=${label || null}>${label}</span>
+          ${value != null ? html`<span class="ui-share-value">${value}</span>` : null}
+        </div>`}
+      <div class="ui-share-track" role="img"
+        aria-label=${`${label || 'share'} ${p.toFixed(1)}%`}>
+        <div class=${cls('ui-share-fill', ['warn', 'err', 'muted'].includes(tone) && tone)}
+          style=${`width:${p.toFixed(1)}%`} />
+      </div>
+    </div>`;
+};
+
+/* ── charts (inline SVG, no library) ─────────────────────────────────────── */
+
+/** Tiny trend line for KPI cards. Decorative: the KPI value carries the data. */
+export const Sparkline = ({ values = [], label }) => {
+  const vals = values.map(num).filter((v) => v != null);
+  if (vals.length < 2) return null;
+  const max = Math.max(...vals), min = Math.min(...vals), span = max - min || 1;
+  const pts = vals.map((v, i) =>
+    `${(i / (vals.length - 1)) * 100},${22 - ((v - min) / span) * 20}`).join(' ');
+  return html`
+    <svg viewBox="0 0 100 24" preserveAspectRatio="none" role="img"
+      aria-label=${label || `trend ${fmtCompact(vals[0])} to ${fmtCompact(vals[vals.length - 1])}`}>
+      <polyline points=${pts} fill="none" stroke="var(--color-primary)"
+        stroke-width="1.5" vector-effect="non-scaling-stroke" />
+    </svg>`;
+};
+
+/**
+ * Hourly/daily bars. `bars`: [{label, value, errValue?}] — errValue renders
+ * as an error-coloured segment at the base. Text summary via aria-label;
+ * callers add a data table when the numbers matter.
+ */
+export const BarChart = ({ bars = [], label, height = 96 }) => {
+  const max = Math.max(1, ...bars.map((b) => num(b.value) || 0));
+  const w = Math.max(bars.length, 1) * 10;
+  return html`
+    <svg viewBox=${`0 0 ${w} 100`} preserveAspectRatio="none" role="img"
+      aria-label=${label || 'bar chart'} style=${`width:100%;height:${height}px;display:block`}>
+      ${bars.map((b, i) => {
+        const v = num(b.value) || 0, e = Math.min(v, num(b.errValue) || 0);
+        const h = (v / max) * 96, eh = (e / max) * 96;
+        return html`
+          <g key=${i}>
+            <title>${b.label}: ${fmtExact(v)}${e ? ` (${fmtExact(e)} errors)` : ''}</title>
+            <rect x=${i * 10 + 1} y=${98 - h} width="8" height=${Math.max(h, v ? 1.5 : 0)}
+              fill="var(--color-primary)" opacity="0.85" />
+            ${eh ? html`<rect x=${i * 10 + 1} y=${98 - eh} width="8" height=${Math.max(eh, 1.5)}
+              fill="var(--ui-err)" />` : null}
+          </g>`;
+      })}
+    </svg>`;
+};
 
 /* ── table ───────────────────────────────────────────────────────────────── */
 
+export const TableWrap = ({ label = 'Table, scrollable', flush, stickyFirst, children }) => html`
+  <div class=${cls('ui-table-wrap', flush && 'flush', stickyFirst && 'sticky-first')}
+    tabindex="0" role="region" aria-label=${label}>${children}</div>`;
+
 /**
- * <${DataTable} cols=${[{key,label,align,width}]} rows=${rows}
- *    rowKey=${r => r.id} empty=${html`…`} render=${(row, col) => vnode} />
+ * <${DataTable} cols=${[{key,label,align,width,sortable}]} rows=${rows}
+ *    rowKey=${r => r.id} sort=${{key,dir}} onSort=${key => …}
+ *    empty=${html`…`} render=${(row, col) => vnode} />
+ * Sort state is owned by the caller; headers expose aria-sort.
  */
-export const DataTable = ({ cols, rows, rowKey, render, empty, loading, error, onRetry }) => {
+export const DataTable = ({
+  cols, rows, rowKey, render, empty, loading, error, onRetry,
+  sort, onSort, caption, dense, wrapLabel,
+}) => {
   if (loading) return html`<${Skeleton} rows=${4} />`;
   if (error) return html`<${ErrorBox} message=${error} onRetry=${onRetry} />`;
   if (!rows || !rows.length) return empty || html`<${Empty} text="Nothing here yet." />`;
-  return html`
-    <table class="ui-tbl">
+  const table = html`
+    <table class=${cls('ui-tbl', dense && 'dense')}>
+      ${caption ? html`<caption class="sr-only">${caption}</caption>` : null}
       <thead><tr>
-        ${cols.map((c) => html`<th class=${c.align === 'right' ? 'num' : null}
-          style=${c.width ? `width:${c.width}` : null}>${c.label}</th>`)}
+        ${cols.map((c) => {
+          const active = sort && sort.key === c.key;
+          const head = c.sortable && onSort
+            ? html`<button type="button" class="ui-th-sort" onClick=${() => onSort(c.key)}>
+                ${c.label}${active ? (sort.dir === 'asc' ? ' ↑' : ' ↓') : ''}
+              </button>`
+            : c.label;
+          return html`<th key=${c.key} scope="col"
+            class=${c.align === 'right' ? 'num' : null}
+            style=${c.width ? `width:${c.width}` : null}
+            aria-sort=${c.sortable ? (active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none') : null}>
+            ${head}
+          </th>`;
+        })}
       </tr></thead>
       <tbody>
         ${rows.map((row, i) => html`
           <tr key=${rowKey ? rowKey(row) : i}>
-            ${cols.map((c) => html`<td class=${c.align === 'right' ? 'num' : null}>
+            ${cols.map((c) => html`<td key=${c.key} class=${c.align === 'right' ? 'num' : null}>
               ${render ? render(row, c) : row[c.key]}
             </td>`)}
           </tr>`)}
       </tbody>
     </table>`;
+  return wrapLabel === false ? table : html`<${TableWrap} label=${wrapLabel || caption || 'Table, scrollable'} flush>${table}</${TableWrap}>`;
 };
 
 /* ── states ──────────────────────────────────────────────────────────────── */
 
-export const Empty = ({ icon = 'inbox', text, action }) => html`
+export const Empty = ({ icon = 'inbox', text, title, action }) => html`
   <div class="ui-empty">
     <${Icon} name=${icon} />
+    ${title ? html`<div class="ui-empty-title">${title}</div>` : null}
     <div>${text}</div>
     ${action || null}
   </div>`;
+export const EmptyState = Empty;
 
 export const ErrorBox = ({ message, onRetry }) => html`
   <div class="ui-error" role="alert">
-    ${message}${onRetry ? html` <button class="ui-btn ghost" onClick=${onRetry}>Retry</button>` : null}
+    <span>${message}</span>
+    ${onRetry ? html`<button type="button" class="ui-btn ghost" onClick=${onRetry}>Retry</button>` : null}
   </div>`;
+export const ErrorState = ErrorBox;
 
-export const Skeleton = ({ rows = 3 }) => html`
-  <div class="ui-card-body" aria-busy="true">
+export const Skeleton = ({ rows = 3, label = 'Loading' }) => html`
+  <div class="ui-loading-rows" aria-busy="true" aria-label=${label}>
     ${Array.from({ length: rows }, (_, i) => html`
-      <div class="ui-skel" style=${`width:${90 - i * 12}%;margin:${i ? '10px 0 0' : '0'}`} />`)}
+      <div key=${i} class="ui-skel" style=${`width:${90 - i * 12}%`} />`)}
   </div>`;
+export const LoadingState = Skeleton;
 
-/* ── form field ──────────────────────────────────────────────────────────── */
+/* ── form fields ─────────────────────────────────────────────────────────── */
 
-export const Field = ({ label, help, children }) => html`
+export const Field = ({ id, label, help, error, children }) => html`
   <div class="ui-field">
-    ${label ? html`<label>${label}</label>` : null}
+    ${label ? html`<label for=${id || null}>${label}</label>` : null}
     ${children}
-    ${help ? html`<div class="ui-help">${help}</div>` : null}
+    ${help ? html`<span class="ui-help" id=${id ? id + '-help' : null}>${help}</span>` : null}
+    ${error ? html`<span class="ui-field-error" role="alert" id=${id ? id + '-error' : null}>${error}</span>` : null}
   </div>`;
 
-/* ── drawer ──────────────────────────────────────────────────────────────── */
+export const SwitchField = ({ id, label, help, checked, disabled, onChange }) => html`
+  <div>
+    <label class="ui-switch">
+      <input id=${id || null} type="checkbox" checked=${!!checked} disabled=${disabled || null}
+        onChange=${(e) => onChange && onChange(e.currentTarget.checked)} />
+      ${label}
+    </label>
+    ${help ? html`<span class="ui-help">${help}</span>` : null}
+  </div>`;
+
+/* ── drawer (page-owned; imperative dialogs use uiPrimitives) ────────────── */
 
 export const Drawer = ({ open, title, onClose, children, footer }) => {
+  const ref = useRef(null);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    const prevFocus = document.activeElement;
+    const onKey = (e) => {
+      if (e.key === 'Escape') { onClose(); return; }
+      if (e.key !== 'Tab' || !ref.current) return;
+      const focusables = ref.current.querySelectorAll(
+        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+      if (!focusables.length) return;
+      const first = focusables[0], last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    const first = ref.current && ref.current.querySelector('button, [href], input, select, textarea');
+    if (first) first.focus();
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      if (prevFocus && prevFocus.focus) prevFocus.focus();
+    };
   }, [open, onClose]);
   if (!open) return null;
   return html`
     <div class="ui-scrim" onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <aside class="ui-drawer" role="dialog" aria-modal="true" aria-label=${title}>
+      <aside ref=${ref} class="ui-drawer" role="dialog" aria-modal="true" aria-label=${title}>
         <header class="ui-drawer-head">
           <h2>${title}</h2>
           <span class="ui-spacer" />
@@ -205,8 +391,10 @@ export const Drawer = ({ open, title, onClose, children, footer }) => {
 
 /**
  * useApi('/v1/stats') -> {data, error, loading, reload}
- * Reads the session token the classic app() stores, so a page fetches exactly
- * like the legacy renderers do.
+ * Reads the session token the classic app stores, so a page fetches exactly
+ * like the legacy renderers do. Optional endpoints: pass {optional:true}
+ * via useApiOptional so a 404/500 degrades to data=null without an error
+ * state — for bands that enrich a page rather than define it.
  */
 export function useApi(path, deps = []) {
   const [state, setState] = useState({ data: null, error: null, loading: true });
@@ -228,13 +416,7 @@ export function useApi(path, deps = []) {
   return { ...state, reload: () => setNonce((n) => n + 1) };
 }
 
-/* ── numbers ─────────────────────────────────────────────────────────────── */
-
-export const compact = (n) => {
-  const v = Number(n);
-  if (!Number.isFinite(v)) return '—';
-  if (v >= 1e9) return (v / 1e9).toFixed(1).replace(/\.0$/, '') + 'B';
-  if (v >= 1e6) return (v / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
-  if (v >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
-  return String(v);
-};
+export function useApiOptional(path, deps = []) {
+  const r = useApi(path, deps);
+  return { ...r, data: r.error ? null : r.data, error: null, failed: !!r.error };
+}
