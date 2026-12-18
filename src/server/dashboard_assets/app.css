@@ -44,7 +44,7 @@
   --color-primary-active: #d2946a;
   /* Copper is a light accent, so ink on it must be dark for contrast. */
   --color-primary-ink: #1a1208;
-  --ci-color-accent-surface-subtle: var(--ci-color-accent-surface-subtle);
+  --ci-color-accent-surface-subtle: rgba(var(--accent-rgb), 0.14);
   --color-accent: #e5ac82;
   --color-accent-hover: #f0bd97;
   --color-accent-light: #d9b08c;
