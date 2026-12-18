@@ -1323,8 +1323,8 @@ PAGES.compression = {
       <h2 style="margin:0">${esc(pw('contextSettings', 'Prompt compression'))}</h2>
       <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small cp-intro">Shrink prompts before they reach the provider. One engine runs per request;
-      preset numbers are measured on eris's 9-scenario / 108k-token audit corpus (reduction · exact-fact fidelity). One engine runs per request — stacking was measured worse fidelity-adjusted than LRC alone, so no preset passes up the LRC win for diversity.</p>
+    <p class="muted small cp-intro">Shrink prompts before they reach the provider. Presets are single-engine:
+      preset numbers are measured on eris's 9-scenario / 108k-token audit corpus (reduction · exact-fact fidelity), and stacking was measured worse fidelity-adjusted than LRC alone, so no preset passes up the LRC win for diversity. You can still stack engines yourself below — stages run in the order shown.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1348,7 +1348,7 @@ PAGES.compression = {
     </section>
     <section class="section-card cp-card" id="cp-engines-card" aria-labelledby="cp-engines-h">
       <h3 id="cp-engines-h">Engine</h3>
-      <p class="muted small cp-note">The engine marked <b>Runs today</b> is the one that runs. Its settings drop down below it.</p>
+      <p class="muted small cp-note">Toggle engines on to stack them; stages run in stage order. Settings drop down below each engine. One engine on = that preset engine; more than one = a stacked pipeline.</p>
       <div id="c-engines"></div>
     </section>
     <section class="section-card cp-card" id="cp-preview-card" aria-labelledby="cp-preview-h">
@@ -1444,6 +1444,8 @@ PAGES.compression = {
     // persisted as default_mode on Save.
     let activeMode = null;
     let engineSet = null;
+    let pipelineOrder = [];
+    let autoDirty = false;
     let expandedEngines = new Set();
     let basePreset = null;
     const CUSTOM_KEY = 'omniroute_compression_presets_v1';
@@ -1456,7 +1458,7 @@ PAGES.compression = {
     const storeCustomPresets = (list) => {
       try { localStorage.setItem(CUSTOM_KEY, JSON.stringify(list)); return true; } catch (_) { return false; }
     };
-    const currentSettings = () => ({ enabled: $('c-enabled').checked, mode: activeMode, engines: engineSet ? [...engineSet] : [],
+    const currentSettings = () => ({ enabled: $('c-enabled').checked, mode: activeMode, engines: [...pipelineOrder],
       autoTokens: Number(($('cp-auto-tokens') || {}).value), autoMode: ($('cp-auto-mode') || {}).value,
       caveman: validCaveman(), minLen: Number(($('cp-minlen') || {}).value),
       rtkLines: Number(($('cp-rtk-lines') || {}).value), preserve: ($('cp-preserve') || {}).checked,
@@ -1464,8 +1466,9 @@ PAGES.compression = {
     const applySettings = (set) => {
       if (set.enabled !== undefined) $('c-enabled').checked = !!set.enabled;
       if (set.mode) activeMode = validMode(set.mode, activeMode);
-      engineSet = new Set((Array.isArray(set.engines) ? set.engines : (set.mode ? [set.mode] : []))
-        .map((m) => validMode(m, null)).filter((m) => m && m !== 'off'));
+      pipelineOrder = (Array.isArray(set.engines) ? set.engines : (set.mode ? [set.mode] : []))
+        .map((m) => validMode(String(m).split(':')[0], null)).filter((m, i, a) => m && m !== 'off' && a.indexOf(m) === i);
+      engineSet = new Set(pipelineOrder);
       expandedEngines = new Set(engineSet);
       const put = (id, v) => { const el = $(id); if (el && v !== undefined && v !== null) el.value = v; };
       put('cp-auto-tokens', set.autoTokens); put('cp-auto-mode', validAutoMode(set.autoMode));
@@ -1517,7 +1520,14 @@ PAGES.compression = {
       $('c-enabled').checked = active;
       summary();
       if (activeMode === null) activeMode = validMode(c.default_mode, 'lrc');
-      if (engineSet === null) { engineSet = new Set(active ? [activeMode] : []); expandedEngines = new Set(engineSet); }
+      if (engineSet === null) {
+        const stages = (Array.isArray(c.pipeline) ? c.pipeline : [])
+          .flatMap((x) => String(x).split(/[+,]/)).map((x) => validMode(x.trim().split(':')[0], null))
+          .filter((m, i, a) => m && m !== 'off' && a.indexOf(m) === i);
+        pipelineOrder = stages.length ? stages : (active && activeMode !== 'off' ? [activeMode] : []);
+        engineSet = new Set(pipelineOrder); expandedEngines = new Set(engineSet);
+        if (pipelineOrder.length) activeMode = pipelineOrder[0];
+      }
       $('c-presets').innerHTML = allPresets().map(([id, label, risk, desc, pro, con]) => {
         const custom = id.startsWith('custom:');
         const card = `
@@ -1567,7 +1577,7 @@ PAGES.compression = {
           render();
         });
       }
-      $('c-autobudget').innerHTML = `<b>Very large prompts</b>: ${Number(c.auto_trigger_tokens) > 0 ? `over ${esc(String(c.auto_trigger_tokens))} tokens switch to <code>${esc(c.auto_trigger_mode || '—')}</code> (change under Advanced)` : 'no special handling (set under Advanced)'}`;
+      $('c-autobudget').innerHTML = `<b>Very large prompts</b>: ${Number(c.auto_trigger_tokens) > 0 ? `over ${esc(String(c.auto_trigger_tokens))} tokens switch to <code>${esc((Array.isArray(c.auto_trigger_pipeline) && c.auto_trigger_pipeline.length ? c.auto_trigger_pipeline.join(' + ') : c.auto_trigger_mode) || '—')}</code> (change under Advanced)` : 'no special handling (set under Advanced)'}`;
       const ENGINES = [
         ['Caveman', 'standard', '1.3% smaller · 100% fidelity · lite intensity only',
           '<span class="muted small">Light filler removal from prose. Stronger intensities were removed in the compression audit — they changed meaning too often.</span>'],
@@ -1599,21 +1609,23 @@ PAGES.compression = {
         });
         const engineRow = ([label, mode, desc, config]) => {
           const on = engineSet.has(mode);
-          const primary = on && activeMode === mode;
+          const stageIdx = pipelineOrder.indexOf(mode);
           const expanded = on && expandedEngines.has(mode);
           return `
           <div class="engine-row" id="cp-engine-${esc(mode)}">
             <div class="engine-main">
               <h4 class="engine-title">${esc(label)}
-                ${primary ? '<span class="tag">Runs today</span>' : on ? '<span class="tag">on · pending stacking</span>' : ''}</h4>
+                ${on ? `<span class="tag">stage ${stageIdx + 1} of ${pipelineOrder.length}</span>` : ''}</h4>
               <div class="muted small">${esc(desc)}</div>
               ${expanded ? `<div class="cp-engine-config">${config}</div>` : ''}
             </div>
             <div class="engine-controls">
               <label class="switch cp-switch"><input type="checkbox" data-engine="${esc(mode)}" ${on ? 'checked' : ''}
                 aria-label="Toggle ${esc(label)} engine in this preset"> <span>${on ? 'On' : 'Off'}</span></label>
-              ${on && !primary ? `<button type="button" class="cp-detail" data-primary="${esc(mode)}"
-                aria-label="Make ${esc(label)} the engine that runs today">Run this one today</button>` : ''}
+              ${on && pipelineOrder.length > 1 ? `<button type="button" class="cp-detail" data-move="${esc(mode)}:-1" ${stageIdx === 0 ? 'disabled' : ''}
+                aria-label="Move ${esc(label)} earlier in the pipeline">Earlier</button>
+              <button type="button" class="cp-detail" data-move="${esc(mode)}:1" ${stageIdx === pipelineOrder.length - 1 ? 'disabled' : ''}
+                aria-label="Move ${esc(label)} later in the pipeline">Later</button>` : ''}
             </div>
           </div>`;
         };
@@ -1630,19 +1642,27 @@ PAGES.compression = {
           const mode = box.dataset.engine;
           if (box.checked) {
             engineSet.add(mode); expandedEngines.add(mode);
+            if (!pipelineOrder.includes(mode)) pipelineOrder.push(mode);
             $('c-enabled').checked = true;
-            if (!activeMode || !engineSet.has(activeMode)) activeMode = mode;
-            notify(`${mode} engine on — config below, defaults applied. Only the engine marked Runs today runs; the rest are pending stacked execution (flagged for eris).`);
+            activeMode = pipelineOrder[0] || mode;
+            notify(pipelineOrder.length > 1
+              ? `${mode} added as stage ${pipelineOrder.length} — stages run in order: ${pipelineOrder.join(' → ')}. Save to persist.`
+              : `${mode} engine on — config below, defaults applied. Save to persist.`);
           } else {
             engineSet.delete(mode); expandedEngines.delete(mode);
-            if (activeMode === mode) activeMode = [...engineSet][0] || 'off';
+            pipelineOrder = pipelineOrder.filter((m) => m !== mode);
+            activeMode = pipelineOrder[0] || 'off';
             if (!engineSet.size) $('c-enabled').checked = false;
           }
           renderEngines(); renderLrcFields(); refreshPresetState();
         }));
-        $('c-engines').querySelectorAll('[data-primary]').forEach((b) => b.addEventListener('click', () => {
-          activeMode = b.dataset.primary;
-          notify(`${activeMode} now runs today. Save to persist`);
+        $('c-engines').querySelectorAll('[data-move]').forEach((b) => b.addEventListener('click', () => {
+          const [mode, d] = b.dataset.move.split(':');
+          const i = pipelineOrder.indexOf(mode); const j = i + Number(d);
+          if (i < 0 || j < 0 || j >= pipelineOrder.length) return;
+          [pipelineOrder[i], pipelineOrder[j]] = [pipelineOrder[j], pipelineOrder[i]];
+          activeMode = pipelineOrder[0];
+          notify(`Pipeline order: ${pipelineOrder.join(' → ')}. Save to persist.`);
           renderEngines(); refreshPresetState();
         }));
         const lrcEngineSel = $('cp-lrc-profile');
@@ -1658,6 +1678,10 @@ PAGES.compression = {
       $('cp-minlen').value = c.min_message_length ?? 50;
       if ($('cp-rtk-lines')) $('cp-rtk-lines').value = c.rtk_max_lines ?? 120;
       $('cp-preserve').checked = c.preserve_system_prompt !== false;
+      ['cp-auto-tokens','cp-auto-mode'].forEach((id) => { const el = $(id);
+        if (el && !el.dataset.autodirty) { el.dataset.autodirty = '1';
+          el.addEventListener('input', () => { autoDirty = true; });
+          el.addEventListener('change', () => { autoDirty = true; }); } });
       refreshPresetState();
       const SAMPLE = [
         '[system] You are a careful coding assistant. Always explain your reasoning briefly, cite file paths, and never invent APIs that do not exist in the codebase.',
@@ -1847,6 +1871,15 @@ PAGES.compression = {
         min_message_length: num('cp-minlen'),
         rtk_max_lines: num('cp-rtk-lines') ?? c.rtk_max_lines,
         preserve_system_prompt: $('cp-preserve').checked,
+        pipeline: pipelineOrder.length > 1
+          ? pipelineOrder.map((m) => m === 'lrc'
+              ? 'lrc:' + (($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced') : m)
+          : [],
+        ...(autoDirty ? { auto_trigger_pipeline: Number($('cp-auto-tokens').value) > 0
+          && validAutoMode($('cp-auto-mode').value) !== 'off'
+          ? [validAutoMode($('cp-auto-mode').value) === 'lrc'
+              ? 'lrc:' + (($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced')
+              : validAutoMode($('cp-auto-mode').value)] : [] } : {}),
       };
       document.querySelectorAll('[data-lrc]').forEach((el) => {
         const k = el.dataset.lrc;
@@ -1860,6 +1893,9 @@ PAGES.compression = {
         await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         c.enabled = body.enabled;
         c.default_mode = body.default_mode;
+        c.pipeline = body.pipeline;
+        if (body.auto_trigger_pipeline) c.auto_trigger_pipeline = body.auto_trigger_pipeline;
+        autoDirty = false;
         summary(); render();
         $('c-msg').innerHTML = `<span class="s-ok">${esc(cw('saved', 'saved'))}</span> <span class="muted small">${esc(cw('persistedTo', 'persisted to'))} <code>${esc((c.persisted_path || 'omniroute.toml'))}</code></span>`;
         if (prim) prim.announce(cw('saved', 'saved'));
