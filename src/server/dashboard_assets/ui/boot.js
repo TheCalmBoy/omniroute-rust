@@ -332,40 +332,43 @@
     const id = String(m.id || m.model || idHint || '').toLowerCase();
     const tags = []; const seen = new Set();
     const add = (label, inferred) => { if (!seen.has(label)) { seen.add(label); tags.push({ label, inferred: !!inferred }); } };
+    const list = (x) => (Array.isArray(x) ? x : []).map((v) => String(v || '').toLowerCase());
+    const input = [...list(m.input), ...list(caps.input), ...list(m.inputModalities), ...list(caps.inputModalities)];
+    const output = [...list(m.output), ...list(caps.output), ...list(m.outputModalities), ...list(caps.outputModalities)];
     const words = [m.type, m.kind, m.category, caps.type, caps.kind,
-      ...(Array.isArray(m.modalities) ? m.modalities : []),
-      ...(Array.isArray(m.input) ? m.input : []), ...(Array.isArray(caps.input) ? caps.input : []),
-      ...(Array.isArray(m.output) ? m.output : []), ...(Array.isArray(caps.output) ? caps.output : []),
-      ...(Array.isArray(m.tags) ? m.tags : []), ...(Array.isArray(caps.tags) ? caps.tags : [])]
+      ...list(m.modalities), ...list(m.tags), ...list(caps.tags)]
       .map((x) => String(x || '').toLowerCase());
     const has = (...xs) => xs.some((x) => words.includes(x));
+    const inHas = (...xs) => xs.some((x) => input.includes(x));
+    const outHas = (...xs) => xs.some((x) => output.includes(x));
+    // Direction matters: understanding a modality is not creating it.
+    if (inHas('image') || m.supportsVision || caps.supportsVision || has('vision','image-to-text','image-understanding')) add('image-in · vision');
+    if (outHas('image') || has('image-generation','text-to-image','image-gen')) add('image-out · generation');
+    if (inHas('audio') || has('stt','speech-to-text','transcription','audio-understanding')) add('audio-in · transcription');
+    if (outHas('audio') || has('tts','text-to-speech','speech-synthesis')) add('audio-out · voice');
+    if (inHas('video') || has('video-understanding','video-to-text')) add('video-in');
+    if (outHas('video') || has('text-to-video','video-generation')) add('video-out · generation');
+    if (inHas('pdf') || m.supportsPdf || caps.supportsPdf) add('pdf-in');
     if (has('embedding','embeddings','embed')) add('embedding');
     if (has('rerank','reranker')) add('rerank');
-    if (has('image','image-generation','text-to-image')) add('image');
-    if (has('video','text-to-video')) add('video');
-    if (has('audio','tts','text-to-speech','speech')) add('voice');
-    if (has('stt','speech-to-text','transcription')) add('transcription');
-    if (has('music')) add('music');
+    if (has('music','music-generation')) add('music-out');
     if (has('search','websearch','web-search')) add('search');
-    if (has('vision','image-to-text')) add('vision');
-    if (m.supportsVision || caps.supportsVision) add('vision');
-    if (m.supportsPdf || caps.supportsPdf) add('pdf');
-    if (m.supportsReasoning || m.reasoning || m.supportsThinking || caps.supportsReasoning) add('thinking');
-    if (has('chat','llm','text')) add('chat');
+    if (m.supportsReasoning || m.reasoning || m.supportsThinking || caps.supportsReasoning || caps.supportsThinking) add('thinking');
+    if (m.supportsTools || m.tools || caps.supportsTools || caps.tools || has('tools','tool-use','function-calling')) add('tools');
+    if (has('chat','llm') || inHas('text') || outHas('text')) add('chat');
     if (has('code','coding')) add('code');
-    // Name heuristics only for tags metadata did not already establish.
     const guess = (re, label) => { if (!seen.has(label) && re.test(id)) add(label, true); };
     guess(/embed|bge-|e5-|gte-|nomic|voyage|jina-embed/, 'embedding');
     guess(/rerank/, 'rerank');
-    guess(/whisper|transcri|speech-to-text|stt[-_/]/, 'transcription');
-    guess(/tts|text-to-speech|voice|speech[-_/]|eleven|kokoro|orpheus/, 'voice');
-    guess(/dall-e|gpt-image|imagen|flux|stable-diffusion|sdxl|midjourney|image[-_/]/, 'image');
-    guess(/veo|sora|kling|runway|video[-_/]|wan[-_/]/, 'video');
-    guess(/suno|music|audio-gen/, 'music');
+    guess(/whisper|transcri|speech-to-text|stt[-_/]/, 'audio-in · transcription');
+    guess(/tts|text-to-speech|voice|eleven|kokoro|orpheus/, 'audio-out · voice');
+    guess(/dall-e|gpt-image|imagen|flux|stable-diffusion|sdxl|midjourney|image-gen/, 'image-out · generation');
+    guess(/vision|vl[-_/]|llava|pixtral|maverick|image-to-text/, 'image-in · vision');
+    guess(/veo|sora|kling|runway|video-gen|wan[-_/]/, 'video-out · generation');
+    guess(/suno|music/, 'music-out');
     guess(/search|sonar|perplexity|brave|tavily/, 'search');
     guess(/reason|thinking|qwq|deepseek-r1|(^|[-_/])o[134]([-_/]|$)|opus/, 'thinking');
     guess(/coder|codex|codestral|code[-_/]/, 'code');
-    guess(/vision|vl[-_/]|llava|pixtral|maverick/, 'vision');
     if (!tags.length && id) add('chat', true);
     return tags;
   }
