@@ -79,8 +79,15 @@
   if (typeof window.uiStyle === 'function') { try { window.uiStyle('providers', CSS); } catch (e) {} }
   else { const el = document.createElement('style'); el.id = 'ui-style-providers'; el.textContent = CSS; document.head.appendChild(el); }
 
-  const CATS = [['','All categories'],['oauth','OAuth'],['ide','IDE'],['free','Free tier'],['no-auth','No auth'],['upstream-proxy','Upstream proxy'],['apikey','API key'],['compatible','Compatible'],['webcookie','Web cookie'],['search','Search'],['webfetch','Web fetch'],['audio','Audio'],['local','Local'],['cloudagent','Cloud agent']];
-  const MEDIA = [['','Any output'],['image','Image'],['video','Video'],['music','Music'],['tts','Text → speech'],['stt','Speech → text'],['embedding','Embedding']];
+  // Every secOf() result must be pickable here, or those providers are
+  // reachable only under "All categories" (aggregators/enterprise/image/
+  // video/embedding were missing).
+  const CATS = [['','All categories'],['oauth','OAuth'],['ide','IDE'],['free','Free tier'],['no-auth','No auth'],['upstream-proxy','Upstream proxy'],['apikey','API key'],['aggregators','Aggregators'],['enterprise','Enterprise'],['compatible','Compatible'],['webcookie','Web cookie'],['search','Search'],['webfetch','Web fetch'],['audio','Audio'],['image','Image'],['video','Video'],['embedding','Embedding'],['local','Local'],['cloudagent','Cloud agent']];
+  // Only outputs the catalog actually flags: serviceKinds carries
+  // llm/imageToText/webSearch/webFetch/video, and imageOnly/videoGen/
+  // embeddingRerank mark the media providers. Music/TTS/STT options
+  // matched nothing, ever.
+  const MEDIA = [['','Any output'],['image','Image'],['video','Video'],['embedding','Embedding'],['vision','Vision input']];
   const KIND = { llm:'Chat', embedding:'Embed', image:'Image', imageToText:'Vision', tts:'TTS', stt:'STT', webSearch:'Search', webFetch:'Fetch', video:'Video', music:'Music' };
   const PREFIX = { openai:'openai-compatible-', anthropic:'anthropic-compatible-', cc:'anthropic-compatible-cc-' };
   const num = (v) => Number.isFinite(Number(v)) ? Number(v) : 0;
@@ -107,7 +114,13 @@
   const inCat = (p, cat) => !cat || (cat === 'free' ? !!p.freeTier
     : cat === 'webfetch' ? arr(p.serviceKinds).includes('webFetch') : secOf(p) === cat);
   const mediaHit = (p, mk) => { const k = arr(p.serviceKinds);
-    return mk === 'image' ? (k.includes('image') || k.includes('imageToText')) : k.includes(mk); };
+    // imageToText is vision *input*, not image generation; the catalog
+    // flags generators with imageOnly/videoGen/embeddingRerank.
+    if (mk === 'image') return !!p.imageOnly || k.includes('image');
+    if (mk === 'video') return !!p.videoGen || k.includes('video');
+    if (mk === 'embedding') return !!p.embeddingRerank || k.includes('embedding');
+    if (mk === 'vision') return k.includes('imageToText');
+    return k.includes(mk); };
   const cKey = (c) => c.api_key || c.apiKey || '';
   const cBase = (c) => c.baseUrl || c.base_url || '';
   const cProxy = (c) => c.proxyUrl || c.proxy_url || '';
@@ -209,10 +222,14 @@
             api('/v1/account-quotas').catch(() => null),
             api('/v1/provider-prefixes').catch(() => ({ prefixes:[] })) ]);
           const quotas = {}; arr(quota && quota.accounts).forEach((a) => { if (a && a.provider) quotas[a.provider] = a; });
+          // /v1/account-quotas returns { groups: [{ probe, accounts: [row] }] }
+          // where each row is one credential with accounts[{connectionId}],
+          // windows[] and balance. Reading acct.accounts (never sent) left
+          // every quota chip permanently empty.
           const acctQ = {};
-          arr(acct && acct.accounts).forEach((a) => {
+          arr(acct && acct.groups).forEach((g) => arr(g && g.accounts).forEach((a) => {
             arr(a.accounts).forEach((x) => { if (x && x.connectionId) acctQ[x.connectionId] = a; });
-            if (a && a.connectionId) acctQ[a.connectionId] = a; });
+          }));
           const prefixes = {};
           arr(prefixDoc && prefixDoc.prefixes).forEach((r) => { if (r && r.provider) prefixes[r.provider] = r; });
           setData({ loading:false, error:null, catalog:arr(cat && cat.providers), prefixes,
