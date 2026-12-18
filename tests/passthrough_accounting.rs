@@ -126,8 +126,11 @@ async fn passthrough_and_search_are_quota_charged_logged_and_paired() {
         let _ = r.text().await.unwrap();
     }
     {
-        let hits = seen.lock().unwrap().clone();
-        assert_eq!(hits.len(), 2);
+        // Connection creation may probe /v1/models on the mock; only the
+        // embeddings dispatches are this test's subject.
+        let hits: Vec<_> = seen.lock().unwrap().iter()
+            .filter(|h| h.path.ends_with("/embeddings")).cloned().collect();
+        assert_eq!(hits.len(), 2, "{hits:?}");
         assert!(hits.iter().all(|h| h.path == "/first/embeddings"), "{hits:?}");
         assert!(hits.iter().all(|h| h.authorization.as_deref() == Some("Bearer key-first")), "{hits:?}");
         assert!(hits.iter().all(|h| h.body["model"] == "emb-1"), "{hits:?}");
@@ -139,7 +142,11 @@ async fn passthrough_and_search_are_quota_charged_logged_and_paired() {
     assert_eq!(r.status(), 429);
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["error"]["code"], "quota_exhausted");
-    assert_eq!(seen.lock().unwrap().len(), 2, "quota-denied request dispatched");
+    assert_eq!(
+        seen.lock().unwrap().iter().filter(|h| h.path.ends_with("/embeddings")).count(),
+        2,
+        "quota-denied request dispatched"
+    );
 
     // Search: charged and logged the same way.
     let r = auth(client.post(format!("{gw}/v1/search")))
@@ -219,7 +226,8 @@ async fn header_pinned_provider_keeps_native_slash_model_verbatim() {
     assert_eq!(r.status(), 200);
     let _ = r.text().await.unwrap();
 
-    let hits = seen.lock().unwrap().clone();
+    let hits: Vec<_> = seen.lock().unwrap().iter()
+        .filter(|h| h.path.ends_with("/embeddings")).cloned().collect();
     assert_eq!(hits.len(), 2, "{hits:?}");
     assert_eq!(hits[0].body["model"], "openai/gpt-4o", "native slash id stripped: {hits:?}");
     assert_eq!(hits[1].body["model"], "emb-1", "routing id not stripped: {hits:?}");
@@ -258,7 +266,10 @@ async fn config_credential_keeps_pinned_proxy_exit() {
         .send().await.unwrap();
     // Fail closed through the pinned exit: never a direct dispatch.
     assert_ne!(r.status(), 200, "pinned proxy dropped for config credential");
-    assert!(seen.lock().unwrap().is_empty(), "dispatched direct, bypassing pinned proxy");
+    assert!(
+        seen.lock().unwrap().iter().all(|h| !h.path.ends_with("/embeddings")),
+        "dispatched direct, bypassing pinned proxy"
+    );
 }
 
 #[tokio::test]
