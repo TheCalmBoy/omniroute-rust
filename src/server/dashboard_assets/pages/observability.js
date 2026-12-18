@@ -352,7 +352,11 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
    * via GET /v1/logs/export. Facets/search/sort are client-side over that
    * sample and labelled as such; pagination/facet counts need eris. */
 
-  const LOG_PAGE = 100; // rows per page; windowing keeps DOM bounded at any sample size
+  const LOG_PAGE = (() => { try {
+    const p = JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null');
+    const n = Number(p && p.log_page_size);
+    return [25, 50, 100, 200].includes(n) ? n : 100;
+  } catch (e) { return 100; } })(); // rows per page (dashboard preference)
   const SRC_LABEL = { durable: 'durable JSONL', ring: 'in-memory ring' };
   const WINDOW_MS = { '15m': 9e5, '1h': 36e5, '24h': 864e5 };
   const providerOf = (r) => r.provider || '(unrouted)';
