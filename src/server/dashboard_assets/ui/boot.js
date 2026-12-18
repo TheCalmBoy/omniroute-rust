@@ -488,6 +488,133 @@
     }
   };
 
+
+  // ── custom select dropdowns (design system, everywhere) ────────────────
+  // Native <select> popups cannot be styled and clash with the charcoal/
+  // copper system, so every select is enhanced in place: the native element
+  // stays in the DOM (value, change events, form semantics untouched) and a
+  // styled button + listbox drives it. Works for classic and Preact pages.
+  let cselectSeq = 0;
+  function enhanceSelect(sel) {
+    if (!sel || sel.dataset.uiCselect || sel.multiple || sel.size > 1) return;
+    sel.dataset.uiCselect = '1';
+    const wrap = document.createElement('span');
+    wrap.className = 'ui-cselect';
+    sel.parentNode.insertBefore(wrap, sel);
+    wrap.appendChild(sel);
+    sel.classList.add('ui-cselect-native');
+    sel.setAttribute('aria-hidden', 'true');
+    sel.tabIndex = -1;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ui-cselect-btn';
+    btn.setAttribute('aria-haspopup', 'listbox');
+    btn.setAttribute('aria-expanded', 'false');
+    const label = sel.getAttribute('aria-label') ||
+      (sel.id && document.querySelector('label[for="' + sel.id + '"]') || {}).textContent;
+    if (label) btn.setAttribute('aria-label', String(label).trim());
+    const text = document.createElement('span');
+    text.className = 'ui-cselect-text';
+    const chev = document.createElement('span');
+    chev.className = 'material-symbols-outlined ui-cselect-chev';
+    chev.setAttribute('aria-hidden', 'true');
+    chev.textContent = 'expand_more';
+    btn.append(text, chev);
+    wrap.appendChild(btn);
+    let list = null;
+    const sync = () => {
+      const opt = sel.options[sel.selectedIndex];
+      text.textContent = opt ? opt.textContent.trim() : '';
+      btn.disabled = sel.disabled;
+      wrap.classList.toggle('is-disabled', sel.disabled);
+    };
+    const close = () => {
+      if (list) { list.remove(); list = null; }
+      btn.setAttribute('aria-expanded', 'false');
+      document.removeEventListener('pointerdown', onDoc, true);
+    };
+    const onDoc = (e) => { if (!wrap.contains(e.target) && !(list && list.contains(e.target))) close(); };
+    const choose = (i) => {
+      const opt = sel.options[i];
+      if (!opt || opt.disabled) return;
+      sel.selectedIndex = i;
+      sel.dispatchEvent(new Event('input', { bubbles: true }));
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      sync(); close(); btn.focus();
+    };
+    const open = () => {
+      if (sel.disabled) return;
+      if (list) { close(); return; }
+      list = document.createElement('div');
+      list.className = 'ui-cselect-list';
+      list.setAttribute('role', 'listbox');
+      list.id = 'ui-cselect-' + (++cselectSeq);
+      btn.setAttribute('aria-controls', list.id);
+      [...sel.options].forEach((opt, i) => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'ui-cselect-item' + (i === sel.selectedIndex ? ' is-selected' : '');
+        item.setAttribute('role', 'option');
+        item.setAttribute('aria-selected', String(i === sel.selectedIndex));
+        item.disabled = opt.disabled;
+        item.textContent = opt.textContent.trim();
+        item.addEventListener('click', () => choose(i));
+        list.appendChild(item);
+      });
+      document.body.appendChild(list);
+      const r = btn.getBoundingClientRect();
+      list.style.left = Math.max(8, Math.min(r.left, innerWidth - r.width - 8)) + 'px';
+      list.style.minWidth = r.width + 'px';
+      const below = innerHeight - r.bottom;
+      if (below < 220 && r.top > below) {
+        list.style.bottom = (innerHeight - r.top + 4) + 'px';
+        list.style.maxHeight = Math.min(320, r.top - 12) + 'px';
+      } else {
+        list.style.top = (r.bottom + 4) + 'px';
+        list.style.maxHeight = Math.min(320, below - 12) + 'px';
+      }
+      btn.setAttribute('aria-expanded', 'true');
+      document.addEventListener('pointerdown', onDoc, true);
+      const cur = list.querySelector('.is-selected') || list.firstElementChild;
+      if (cur) { cur.focus(); cur.scrollIntoView({ block: 'nearest' }); }
+      list.addEventListener('keydown', (e) => {
+        const items = [...list.querySelectorAll('.ui-cselect-item:not([disabled])')];
+        const i = items.indexOf(document.activeElement);
+        if (e.key === 'Escape') { e.preventDefault(); close(); btn.focus(); }
+        else if (e.key === 'ArrowDown') { e.preventDefault(); (items[i + 1] || items[0]).focus(); }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); (items[i - 1] || items[items.length - 1]).focus(); }
+        else if (e.key === 'Home') { e.preventDefault(); items[0].focus(); }
+        else if (e.key === 'End') { e.preventDefault(); items[items.length - 1].focus(); }
+        else if (e.key.length === 1) {
+          const hit = items.find((x) => x.textContent.trim().toLowerCase().startsWith(e.key.toLowerCase()));
+          if (hit) hit.focus();
+        }
+      });
+    };
+    btn.addEventListener('click', open);
+    btn.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); open(); }
+    });
+    sel.addEventListener('change', sync);
+    new MutationObserver(sync).observe(sel, { childList: true, attributes: true,
+      attributeFilter: ['disabled'] });
+    sync();
+  }
+  function enhanceSelects(root) {
+    (root || document).querySelectorAll('select').forEach(enhanceSelect);
+  }
+  window.uiEnhanceSelects = enhanceSelects;
+  new MutationObserver((muts) => {
+    for (const m of muts) for (const n of m.addedNodes) {
+      if (n.nodeType !== 1) continue;
+      if (n.tagName === 'SELECT') enhanceSelect(n);
+      else if (n.querySelectorAll) enhanceSelects(n);
+    }
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  if (document.readyState === 'loading')
+    document.addEventListener('DOMContentLoaded', () => enhanceSelects());
+  else enhanceSelects();
+
   function redispatch() {
     try {
       if (typeof setPage === 'function' && typeof CURRENT_PAGE === 'string') {
