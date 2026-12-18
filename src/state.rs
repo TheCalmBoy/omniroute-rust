@@ -771,6 +771,7 @@ impl AppState {
             model_catalog_auto_update: false,
             model_catalog_ttl_hours: 24,
             model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
+            free_catalog_sync_url: crate::free_catalog_sync::MNFST_DATA_URL.to_string(),
             opencode_free_auto_update: false,
             opencode_free_ttl_seconds: crate::opencode_free::DEFAULT_REFRESH_SECONDS,
             opencode_free_url: crate::opencode_free::ZEN_BASE_URL.to_string(),
