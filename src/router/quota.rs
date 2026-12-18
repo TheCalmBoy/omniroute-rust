@@ -32,6 +32,14 @@
 //!   documents written before it existed bucket exactly as they did.
 //! * [`QuotaLimits`] holds provider defaults plus per-account overrides and is
 //!   persisted atomically to `$DATA_DIR/quota-limits.json`.
+//! * [`QuotaPool`]s group connections (provider keys) under one shared
+//!   budget: admission charges the account's own set *and* every enabled
+//!   pool containing it, atomically, and selection headroom is the min
+//!   across both. A limit set's `unit` says what its token-side (`t*`)
+//!   budgets measure — `tokens` (default), `requests`, `neurons`, or
+//!   `usd`; neuron/usd sets convert settled tokens through the operator's
+//!   `units_per_1k_tokens` rate and count in milli-units internally, so
+//!   a `tpd: 10000, unit: neurons` pool is a shared 10k-neuron day.
 //! * [`QuotaTracker`] keeps *bounded* counters per account: no event log, no
 //!   per-request timestamp vector. Bucket rings (one bucket past the window
 //!   span, so an entry is never forgotten before its window has fully
@@ -152,8 +160,49 @@ pub struct LimitWindows {
     pub tp_month: WindowMode,
 }
 
-/// Budgets for one provider default or one account override.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+
+/// What a limit set's token-side (`t*`) budgets measure. The request-side
+/// (`r*`) budgets always count requests. Absent in a stored document =
+/// `tokens`, the historic meaning, so old documents parse unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuotaUnit {
+    #[default]
+    Tokens,
+    Requests,
+    Neurons,
+    Usd,
+}
+
+impl QuotaUnit {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tokens" | "token" => Some(Self::Tokens),
+            "requests" | "request" | "req" => Some(Self::Requests),
+            "neurons" | "neuron" => Some(Self::Neurons),
+            "usd" | "dollars" | "dollar" | "$" => Some(Self::Usd),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tokens => "tokens",
+            Self::Requests => "requests",
+            Self::Neurons => "neurons",
+            Self::Usd => "usd",
+        }
+    }
+
+    /// Converted units are counted in milli-units so fractional neuron /
+    /// dollar charges keep three decimals of precision in u64 counters.
+    pub fn milli_scaled(self) -> bool {
+        matches!(self, Self::Neurons | Self::Usd)
+    }
+}
+
+/// Budgets for one provider default, one account override, or one pool.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LimitSet {
     pub rps: Option<u64>,
@@ -176,9 +225,49 @@ pub struct LimitSet {
     pub tp_month: Option<u64>,
     /// Window mode for each limit above; absent means [`WindowMode::Rolling`].
     pub windows: LimitWindows,
+    /// What the `t*` budgets measure (see [`QuotaUnit`]).
+    #[serde(default, skip_serializing_if = "is_default_unit")]
+    pub unit: QuotaUnit,
+    /// Conversion rate for `neurons`/`usd` units: units charged per
+    /// 1,000 settled (or reserved) tokens. Required (> 0) when the unit
+    /// is converted and any `t*` budget is set; ignored otherwise.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "units_per_1k_tokens"
+    )]
+    pub units_per_1k_tokens: Option<f64>,
+}
+
+fn is_default_unit(unit: &QuotaUnit) -> bool {
+    *unit == QuotaUnit::Tokens
 }
 
 impl LimitSet {
+    /// Validate unit metadata. `label` names the set in error messages.
+    pub fn validate_unit(&self, label: &str) -> Result<(), String> {
+        if let Some(rate) = self.units_per_1k_tokens {
+            if !rate.is_finite() || rate <= 0.0 || rate > 1_000_000.0 {
+                return Err(format!(
+                    "{label}: units_per_1k_tokens must be a finite number in (0, 1000000], got {rate}"
+                ));
+            }
+        }
+        let has_token_budget = self.tps.is_some()
+            || self.tpm.is_some()
+            || self.tph.is_some()
+            || self.tpd.is_some()
+            || self.tpw.is_some()
+            || self.tp_month.is_some();
+        if self.unit.milli_scaled() && has_token_budget && self.units_per_1k_tokens.is_none() {
+            return Err(format!(
+                "{label}: unit '{}' with a token-side budget requires units_per_1k_tokens (units per 1000 tokens)",
+                self.unit.as_str()
+            ));
+        }
+        Ok(())
+    }
+
     /// True when no budget is configured (everything allowed).
     pub fn is_empty(&self) -> bool {
         self.rps.is_none()
@@ -196,14 +285,139 @@ impl LimitSet {
     }
 }
 
+/// One member of a [`QuotaPool`]: a managed connection (provider key).
+/// `provider` may be omitted when the connection id is unambiguous — ids
+/// are unique across providers — and is then matched on id alone. The
+/// config/env credential of a provider joins a pool as
+/// `{provider: "<id>", connection_id: "<id>"}` (its quota key is the
+/// provider id).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PoolMember {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(alias = "connection_id")]
+    pub connection_id: String,
+}
+
+impl PoolMember {
+    pub fn matches(&self, provider: &str, account_key: &str) -> bool {
+        self.connection_id == account_key
+            && self
+                .provider
+                .as_deref()
+                .is_none_or(|member_provider| member_provider == provider)
+    }
+}
+
+/// A shared budget over a group of connections: every member's admitted
+/// request charges the pool counters as well as its own, so the group
+/// stops at the pool ceiling no matter which member spent it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuotaPool {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub members: Vec<PoolMember>,
+    pub limits: LimitSet,
+    #[serde(default = "pool_enabled_default")]
+    pub enabled: bool,
+}
+
+fn pool_enabled_default() -> bool {
+    true
+}
+
+impl Default for QuotaPool {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            members: Vec::new(),
+            limits: LimitSet::default(),
+            enabled: true,
+        }
+    }
+}
+
+/// Pool/member caps: a pool is an operator grouping, not a roster dump.
+pub const MAX_POOLS: usize = 128;
+pub const MAX_POOL_MEMBERS: usize = 256;
+
+impl QuotaPool {
+    pub fn contains(&self, provider: &str, account_key: &str) -> bool {
+        self.enabled
+            && self
+                .members
+                .iter()
+                .any(|member| member.matches(provider, account_key))
+    }
+
+    /// Shape validation for write paths (CRUD + limits document).
+    pub fn validate(&self) -> Result<(), String> {
+        let id = self.id.trim();
+        if id.is_empty() || id.chars().count() > 64 {
+            return Err("pool id must be 1..=64 characters".to_string());
+        }
+        if !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(format!(
+                "pool id '{id}' may only contain letters, digits, '-', '_' and '.'"
+            ));
+        }
+        if self.name.chars().count() > 120 {
+            return Err(format!("pool '{id}' name is longer than 120 characters"));
+        }
+        if self.members.is_empty() {
+            return Err(format!("pool '{id}' needs at least one member"));
+        }
+        if self.members.len() > MAX_POOL_MEMBERS {
+            return Err(format!(
+                "pool '{id}' has {} members, at most {MAX_POOL_MEMBERS} allowed",
+                self.members.len()
+            ));
+        }
+        let mut seen: Vec<(Option<&str>, &str)> = Vec::new();
+        for member in &self.members {
+            let connection_id = member.connection_id.trim();
+            if connection_id.is_empty() || connection_id.chars().count() > 200 {
+                return Err(format!(
+                    "pool '{id}' member connection_id must be 1..=200 characters"
+                ));
+            }
+            if let Some(provider) = &member.provider {
+                if provider.trim().is_empty() || provider.chars().count() > 100 {
+                    return Err(format!(
+                        "pool '{id}' member provider must be 1..=100 characters"
+                    ));
+                }
+            }
+            let key = (member.provider.as_deref(), connection_id);
+            if seen.contains(&key) {
+                return Err(format!(
+                    "pool '{id}' lists member '{connection_id}' twice"
+                ));
+            }
+            seen.push(key);
+        }
+        self.limits.validate_unit(&format!("pool '{id}'"))
+    }
+}
+
 /// The persisted quota document.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct QuotaLimits {
     /// Provider-level defaults, keyed by provider id.
     pub provider_defaults: HashMap<String, LimitSet>,
     /// Per-account budgets, keyed by account connection id.
     pub accounts: HashMap<String, LimitSet>,
+    /// Shared budgets over groups of connections.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<QuotaPool>,
     /// Suggested wait for a caller that got [`Verdict::Busy`].
     pub queue_wait_ms: u64,
 }
@@ -213,6 +427,7 @@ impl Default for QuotaLimits {
         Self {
             provider_defaults: HashMap::new(),
             accounts: HashMap::new(),
+            pools: Vec::new(),
             queue_wait_ms: 5_000,
         }
     }
@@ -264,6 +479,45 @@ impl QuotaLimits {
         }
         self.provider_defaults.get(provider)
     }
+
+    /// Enabled pools containing this account, in document order.
+    pub fn pools_for(&self, provider: &str, account_key: &str) -> Vec<&QuotaPool> {
+        self.pools
+            .iter()
+            .filter(|pool| pool.contains(provider, account_key))
+            .collect()
+    }
+
+    /// Validate the whole document's pools + unit metadata (write paths).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.pools.len() > MAX_POOLS {
+            return Err(format!(
+                "at most {MAX_POOLS} quota pools allowed, got {}",
+                self.pools.len()
+            ));
+        }
+        let mut ids: Vec<&str> = Vec::new();
+        for pool in &self.pools {
+            pool.validate()?;
+            if ids.contains(&pool.id.trim()) {
+                return Err(format!("duplicate pool id '{}'", pool.id.trim()));
+            }
+            ids.push(pool.id.trim());
+        }
+        for (provider, set) in &self.provider_defaults {
+            set.validate_unit(&format!("provider '{provider}'"))?;
+        }
+        for (account, set) in &self.accounts {
+            set.validate_unit(&format!("account '{account}'"))?;
+        }
+        Ok(())
+    }
+}
+
+/// State key for a pool's counters. The leading control character keeps
+/// pool keys out of the `provider\u{1f}account` namespace entirely.
+fn pool_state_key(pool_id: &str) -> String {
+    format!("\u{1}pool\u{1f}{pool_id}")
 }
 
 // ---------------------------------------------------------------------------
@@ -292,21 +546,28 @@ pub enum Verdict {
 /// while the pump's clone lives.
 pub struct Permit {
     tracker: QuotaTracker,
-    key: Option<String>,
-    /// Account generation at admission. A reset or limit shape change bumps
-    /// the generation; a permit stamped with an older one settles as a
+    /// One charge per budget set the request was admitted against: the
+    /// account's own set plus every pool containing it. Empty = untracked.
+    charges: Vec<PermitCharge>,
+    released: AtomicBool,
+}
+
+/// One budget set's slice of a [`Permit`].
+struct PermitCharge {
+    key: String,
+    /// Entry generation at admission. A reset or limit shape change bumps
+    /// the generation; a charge stamped with an older one settles as a
     /// no-op rather than decrementing the new generation's in-flight count
     /// or charging its counters.
     generation: u64,
     token_limits: Vec<Limiter>,
-    /// Tokens reserved against `token_limits` at admission (non-streamed
-    /// requests), and the bucket each reservation landed in, so settlement
-    /// can refund the reservation from its own bucket before charging the
-    /// actual usage to the settle-time bucket.
-    reserved_tokens: u64,
+    /// Amount reserved against each of `token_limits` at admission
+    /// (converted into that limiter's unit), and the bucket each
+    /// reservation landed in, so settlement can refund the reservation
+    /// from its own bucket before charging actual usage at settle time.
+    reserved_amounts: Vec<u64>,
     reserved_buckets: Vec<Option<i64>>,
     counted: bool,
-    released: AtomicBool,
 }
 
 impl Permit {
@@ -322,46 +583,54 @@ impl Permit {
         if self.released.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(key) = self.key.as_deref() else {
+        if self.charges.is_empty() {
             return;
-        };
+        }
         let total = tokens_in.saturating_add(tokens_out);
         let mut state = self.tracker.lock_state();
-        let Some(entry) = state.get_mut(key) else {
-            return;
-        };
-        if entry.generation != self.generation {
-            // Reset or shape-changed under this permit: the slots and
-            // counters now in the entry belong to a newer generation.
-            return;
-        }
-        for (limiter, reserved_bucket) in self.token_limits.iter().zip(&self.reserved_buckets) {
-            // Never `ensure` here: recreating a pruned counter or resetting
-            // a shape-changed one from a stale permit would resurrect
-            // budgets the operator removed. A missing or reshaped counter
-            // simply does not take this settlement.
-            let Some((_, counter)) = entry
-                .counters
-                .iter_mut()
-                .find(|(name, _)| *name == limiter.name)
-            else {
+        for charge in &self.charges {
+            let Some(entry) = state.get_mut(&charge.key) else {
                 continue;
             };
-            if counter.shape != Shape::of(limiter) {
+            if entry.generation != charge.generation {
+                // Reset or shape-changed under this permit: the slots and
+                // counters now in the entry belong to a newer generation.
                 continue;
             }
-            if self.reserved_tokens > 0 {
-                if let Some(bucket) = reserved_bucket {
-                    counter.sub(*bucket, self.reserved_tokens);
+            for ((limiter, reserved_bucket), reserved_amount) in charge
+                .token_limits
+                .iter()
+                .zip(&charge.reserved_buckets)
+                .zip(&charge.reserved_amounts)
+            {
+                // Never `ensure` here: recreating a pruned counter or resetting
+                // a shape-changed one from a stale permit would resurrect
+                // budgets the operator removed. A missing or reshaped counter
+                // simply does not take this settlement.
+                let Some((_, counter)) = entry
+                    .counters
+                    .iter_mut()
+                    .find(|(name, _)| *name == limiter.name)
+                else {
+                    continue;
+                };
+                if counter.shape != Shape::of(limiter) {
+                    continue;
+                }
+                if *reserved_amount > 0 {
+                    if let Some(bucket) = reserved_bucket {
+                        counter.sub(*bucket, *reserved_amount);
+                    }
+                }
+                let amount = limiter.charge_amount(total);
+                if amount > 0 {
+                    let bucket = counter.key(now_ms);
+                    counter.add(bucket, amount);
                 }
             }
-            if total > 0 {
-                let bucket = counter.key(now_ms);
-                counter.add(bucket, total);
+            if charge.counted {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
             }
-        }
-        if self.counted {
-            entry.in_flight = entry.in_flight.saturating_sub(1);
         }
         drop(state);
         self.tracker.mark_dirty();
@@ -371,12 +640,7 @@ impl Permit {
     fn untracked(tracker: QuotaTracker) -> Arc<Permit> {
         Arc::new(Permit {
             tracker,
-            key: None,
-            generation: 0,
-            token_limits: Vec::new(),
-            reserved_tokens: 0,
-            reserved_buckets: Vec::new(),
-            counted: false,
+            charges: Vec::new(),
             released: AtomicBool::new(false),
         })
     }
@@ -653,6 +917,32 @@ impl QuotaTracker {
             .save(data_dir)
     }
 
+    /// Every budget set governing this account: its own resolved set
+    /// (account override or provider default) plus every enabled pool
+    /// containing it. An empty account override disables only its own
+    /// set — a pool is a shared ceiling its members cannot override
+    /// away; remove the member or disable the pool instead.
+    fn budget_sets(
+        limits: &QuotaLimits,
+        provider: &str,
+        account_key: &str,
+    ) -> Vec<(String, Vec<Limiter>)> {
+        let mut sets = Vec::new();
+        if let Some(set) = limits.resolve(provider, account_key) {
+            let limiters = limiters_of(set);
+            if !limiters.is_empty() {
+                sets.push((state_key(provider, account_key), limiters));
+            }
+        }
+        for pool in limits.pools_for(provider, account_key) {
+            let limiters = limiters_of(&pool.limits);
+            if !limiters.is_empty() {
+                sets.push((pool_state_key(&pool.id), limiters));
+            }
+        }
+        sets
+    }
+
     /// Decide whether a request may start right now.
     ///
     /// When several limits are violated at once the verdict names the one
@@ -660,25 +950,24 @@ impl QuotaTracker {
     /// for the soonest reset would retry into a budget that is still spent.
     /// (Across sibling accounts the soonest reset wins instead — any of them
     /// can serve — but that aggregation is the caller's, not this verdict's.)
+    /// Pool budgets verdict exactly like account budgets.
     pub fn check(&self, provider: &str, account_key: &str, now_ms: u64) -> Verdict {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
-        let Some(set) = limits.resolve(provider, account_key) else {
-            return Verdict::Allowed;
-        };
-        let limiters = limiters_of(set);
-        if limiters.is_empty() {
+        let sets = Self::budget_sets(&limits, provider, account_key);
+        if sets.is_empty() {
             return Verdict::Allowed;
         }
         let mut state = self.lock_state();
-        let entry = state
-            .entry(state_key(provider, account_key))
-            .or_default();
-        entry.active = true;
-        entry.prune_to(&limiters);
-        for limiter in &limiters {
-            entry.ensure(limiter);
+        let mut verdict = Verdict::Allowed;
+        for (key, limiters) in &sets {
+            let entry = state.entry(key.clone()).or_default();
+            entry.active = true;
+            entry.prune_to(limiters);
+            for limiter in limiters {
+                entry.ensure(limiter);
+            }
+            verdict = combine_verdicts(verdict, verdict_for(entry, limiters, now_ms));
         }
-        let verdict = verdict_for(entry, &limiters, now_ms);
         drop(state);
         self.maybe_save_usage(now_ms, false);
         verdict
@@ -701,22 +990,17 @@ impl QuotaTracker {
         reserved_tokens: u64,
     ) -> Arc<Permit> {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
-        let Some(set) = limits.resolve(provider, account_key) else {
-            return Permit::untracked(self.clone());
-        };
-        let limiters = limiters_of(set);
-        if limiters.is_empty() {
+        let sets = Self::budget_sets(&limits, provider, account_key);
+        if sets.is_empty() {
             return Permit::untracked(self.clone());
         }
-        let key = state_key(provider, account_key);
         let mut state = self.lock_state();
-        let entry = state.entry(key.clone()).or_default();
-        entry.active = true;
-        entry.prune_to(&limiters);
-        for limiter in &limiters {
-            entry.ensure(limiter);
-        }
-        self.charge(entry, key, limiters, now_ms, reserved_tokens)
+        let charges = self.charge_all(&mut state, sets, now_ms, reserved_tokens);
+        Arc::new(Permit {
+            tracker: self.clone(),
+            charges,
+            released: AtomicBool::new(false),
+        })
     }
 
     /// Check and charge in one step.
@@ -727,7 +1011,8 @@ impl QuotaTracker {
     /// its budget, and for the RPS/TPS in-flight cap — a hard concurrency wall,
     /// not a soft budget — that is the wrong direction to fail in. This method
     /// keeps the whole decision and the charge under the same `state` guard and
-    /// returns the refusal instead of a permit.
+    /// returns the refusal instead of a permit. Account and pool sets are
+    /// decided and charged together: a pool refusal charges nothing.
     ///
     /// Lock order is unchanged (`limits` read, then `state`), and no guard
     /// escapes: the returned [`Permit`] owns a tracker clone, not a lock.
@@ -756,75 +1041,87 @@ impl QuotaTracker {
         reserved_tokens: u64,
     ) -> Result<Arc<Permit>, Verdict> {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
-        let Some(set) = limits.resolve(provider, account_key) else {
-            return Ok(Permit::untracked(self.clone()));
-        };
-        let limiters = limiters_of(set);
-        if limiters.is_empty() {
+        let sets = Self::budget_sets(&limits, provider, account_key);
+        if sets.is_empty() {
             return Ok(Permit::untracked(self.clone()));
         }
-        let key = state_key(provider, account_key);
         let mut state = self.lock_state();
-        let entry = state.entry(key.clone()).or_default();
-        entry.active = true;
-        entry.prune_to(&limiters);
-        for limiter in &limiters {
-            entry.ensure(limiter);
+        let mut verdict = Verdict::Allowed;
+        for (key, limiters) in &sets {
+            let entry = state.entry(key.clone()).or_default();
+            entry.active = true;
+            entry.prune_to(limiters);
+            for limiter in limiters {
+                entry.ensure(limiter);
+            }
+            verdict = combine_verdicts(verdict, verdict_for(entry, limiters, now_ms));
         }
-        let verdict = verdict_for(entry, &limiters, now_ms);
         if verdict != Verdict::Allowed {
             return Err(verdict);
         }
         // Charged with the same guard that decided: no other request can slip
         // into the slot this call just admitted to.
-        Ok(self.charge(entry, key, limiters, now_ms, reserved_tokens))
+        let charges = self.charge_all(&mut state, sets, now_ms, reserved_tokens);
+        Ok(Arc::new(Permit {
+            tracker: self.clone(),
+            charges,
+            released: AtomicBool::new(false),
+        }))
     }
 
-    /// Charge request counters, the token reservation and the in-flight slot
-    /// for an admitted request, stamping the permit with the account's
-    /// current generation (after any prune/shape-change bump above).
-    fn charge(
+    /// Charge every budget set for an admitted request: request counters,
+    /// the token reservation (converted per limiter unit) and in-flight
+    /// slots, stamping each charge with its entry's current generation
+    /// (after any prune/shape-change bump above).
+    fn charge_all(
         &self,
-        entry: &mut AccountState,
-        key: String,
-        limiters: Vec<Limiter>,
+        state: &mut HashMap<String, AccountState>,
+        sets: Vec<(String, Vec<Limiter>)>,
         now_ms: u64,
         reserved_tokens: u64,
-    ) -> Arc<Permit> {
-        let capped = is_capped(&limiters);
-        let mut token_limits = Vec::new();
-        let mut reserved_buckets = Vec::new();
-        for limiter in &limiters {
-            let index = entry.ensure(limiter);
-            let counter = &mut entry.counters[index].1;
-            let bucket = counter.key(now_ms);
-            match limiter.metric {
-                Metric::Requests => counter.add(bucket, 1),
-                Metric::Tokens => {
-                    if reserved_tokens > 0 {
-                        counter.add(bucket, reserved_tokens);
-                        reserved_buckets.push(Some(bucket));
-                    } else {
-                        reserved_buckets.push(None);
+    ) -> Vec<PermitCharge> {
+        let mut charges = Vec::with_capacity(sets.len());
+        for (key, limiters) in sets {
+            let entry = state.entry(key.clone()).or_default();
+            entry.active = true;
+            entry.prune_to(&limiters);
+            let capped = is_capped(&limiters);
+            let mut token_limits = Vec::new();
+            let mut reserved_amounts = Vec::new();
+            let mut reserved_buckets = Vec::new();
+            for limiter in &limiters {
+                let index = entry.ensure(limiter);
+                let counter = &mut entry.counters[index].1;
+                let bucket = counter.key(now_ms);
+                match limiter.metric {
+                    Metric::Requests => counter.add(bucket, 1),
+                    Metric::Tokens => {
+                        let amount = limiter.charge_amount(reserved_tokens);
+                        if amount > 0 {
+                            counter.add(bucket, amount);
+                            reserved_buckets.push(Some(bucket));
+                        } else {
+                            reserved_buckets.push(None);
+                        }
+                        reserved_amounts.push(amount);
+                        token_limits.push(limiter.clone());
                     }
-                    token_limits.push(limiter.clone());
                 }
             }
-        }
-        if capped {
-            entry.in_flight = entry.in_flight.saturating_add(1);
+            if capped {
+                entry.in_flight = entry.in_flight.saturating_add(1);
+            }
+            charges.push(PermitCharge {
+                key,
+                generation: entry.generation,
+                token_limits,
+                reserved_amounts,
+                reserved_buckets,
+                counted: capped,
+            });
         }
         self.mark_dirty();
-        Arc::new(Permit {
-            tracker: self.clone(),
-            key: Some(key),
-            generation: entry.generation,
-            token_limits,
-            reserved_tokens,
-            reserved_buckets,
-            counted: capped,
-            released: AtomicBool::new(false),
-        })
+        charges
     }
 
     /// Requests currently in flight for an account (0 when untracked).
@@ -835,29 +1132,108 @@ impl QuotaTracker {
             .unwrap_or(0)
     }
 
+    /// Remaining-budget fraction (0..=1) across every pool containing
+    /// this account: the minimum `1 - used/limit` over pool limiters,
+    /// or `None` when no pool governs it. Selection takes the min of
+    /// this and its learned/user-limit headroom, so a nearly-spent
+    /// shared pool steers traffic to siblings outside it.
+    pub fn pool_headroom(&self, provider: &str, account_key: &str, now_ms: u64) -> Option<f64> {
+        let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
+        let pools = limits.pools_for(provider, account_key);
+        if pools.is_empty() {
+            return None;
+        }
+        let mut state = self.lock_state();
+        let mut headroom: Option<f64> = None;
+        for pool in pools {
+            let limiters = limiters_of(&pool.limits);
+            if limiters.is_empty() {
+                continue;
+            }
+            let entry = state.entry(pool_state_key(&pool.id)).or_default();
+            entry.active = true;
+            entry.prune_to(&limiters);
+            for limiter in &limiters {
+                let index = entry.ensure(limiter);
+                let used = entry.counters[index].1.used(now_ms);
+                let fraction = if limiter.limit == 0 {
+                    0.0
+                } else {
+                    1.0 - (used as f64 / limiter.limit as f64)
+                }
+                .clamp(0.0, 1.0);
+                headroom = Some(headroom.map_or(fraction, |known: f64| known.min(fraction)));
+            }
+        }
+        headroom
+    }
+
+    /// Usage recorded against one pool limit right now, in the limit's
+    /// display unit (milli-units divided back out), or `None` when the
+    /// pool or limit is not configured. Observability only.
+    pub fn pool_used(&self, pool_id: &str, limit_name: &'static str, now_ms: u64) -> Option<f64> {
+        let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
+        let pool = limits.pools.iter().find(|pool| pool.id == pool_id)?;
+        let limiters = limiters_of(&pool.limits);
+        let limiter = limiters.iter().find(|l| l.name == limit_name)?;
+        let mut state = self.lock_state();
+        let entry = state.entry(pool_state_key(pool_id)).or_default();
+        entry.active = true;
+        entry.prune_to(&limiters);
+        let index = entry.ensure(limiter);
+        Some(limiter.display_used(entry.counters[index].1.used(now_ms)))
+    }
+
     /// Drop recorded usage without touching the configuration.
     ///
     /// The operator escape hatch behind `POST /v1/quota/reset`: an account
     /// stuck behind a spent budget (or a counter that outlived a bug) can be
     /// zeroed without editing the limits file or restarting the gateway. Every
     /// counter the account had is discarded, so the next check starts from an
-    /// empty budget. Returns how many accounts were cleared.
+    /// empty budget. Returns how many entries were cleared. Resetting an
+    /// account also clears every pool containing it (the shared counters
+    /// are that account's spend too); resetting a provider clears its
+    /// accounts and any pool with a member of that provider; resetting
+    /// everything clears pools as well.
     ///
     /// The entry itself stays as a tombstone with a bumped generation: a
     /// request still in flight from before the reset holds a permit stamped
     /// with the old generation, and its settlement must not decrement the
     /// fresh in-flight count or charge the fresh counters.
     pub fn reset(&self, provider: Option<&str>, account_key: Option<&str>) -> usize {
+        let pool_keys: Vec<String> = {
+            let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
+            limits
+                .pools
+                .iter()
+                .filter(|pool| match (provider, account_key) {
+                    (None, _) => true,
+                    (Some(provider), Some(account_key)) => {
+                        pool.contains(provider, account_key)
+                            || pool.members.iter().any(|member| {
+                                member.connection_id == account_key
+                                    && member.provider.as_deref() == Some(provider)
+                            })
+                    }
+                    (Some(provider), None) => pool
+                        .members
+                        .iter()
+                        .any(|member| member.provider.as_deref() == Some(provider)),
+                })
+                .map(|pool| pool_state_key(&pool.id))
+                .collect()
+        };
         let mut state = self.lock_state();
         let mut cleared = 0;
         for (key, entry) in state.iter_mut() {
-            let matches = match provider {
-                None => true,
-                Some(provider) => match account_key {
-                    Some(account_key) => key == &state_key(provider, account_key),
-                    None => key.starts_with(&format!("{provider}\u{1f}")),
-                },
-            };
+            let matches = pool_keys.contains(key)
+                || match provider {
+                    None => true,
+                    Some(provider) => match account_key {
+                        Some(account_key) => key == &state_key(provider, account_key),
+                        None => key.starts_with(&format!("{provider}\u{1f}")),
+                    },
+                };
             if !matches {
                 continue;
             }
@@ -875,8 +1251,31 @@ impl QuotaTracker {
         cleared
     }
 
+    /// Clear one pool's counters by id. `false` when no such pool/entry.
+    pub fn reset_pool(&self, pool_id: &str) -> bool {
+        let mut state = self.lock_state();
+        let cleared = match state.get_mut(&pool_state_key(pool_id)) {
+            Some(entry) if entry.active => {
+                entry.counters.clear();
+                entry.in_flight = 0;
+                entry.generation = entry.generation.wrapping_add(1);
+                entry.active = false;
+                true
+            }
+            _ => false,
+        };
+        drop(state);
+        if cleared {
+            self.mark_dirty();
+            self.maybe_save_usage(now_ms(), true);
+        }
+        cleared
+    }
+
     /// Usage recorded against one limit right now, or `None` when that limit
     /// is not configured for the account. Observability and tests only.
+    /// Converted-unit counters report their internal milli-unit count;
+    /// use [`QuotaTracker::pool_used`] for display units.
     pub fn used(
         &self,
         provider: &str,
@@ -898,6 +1297,33 @@ impl QuotaTracker {
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, HashMap<String, AccountState>> {
         self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Worst of two verdicts: exhaustion outranks busy, and within a kind
+/// the longest wait wins (waiting less retries into a spent budget).
+fn combine_verdicts(a: Verdict, b: Verdict) -> Verdict {
+    use Verdict::*;
+    match (a, b) {
+        (Allowed, other) => other,
+        (other, Allowed) => other,
+        (
+            Exhausted { retry_after_ms: ra, limit: la },
+            Exhausted { retry_after_ms: rb, limit: lb },
+        ) => {
+            if rb > ra {
+                Exhausted { retry_after_ms: rb, limit: lb }
+            } else {
+                Exhausted { retry_after_ms: ra, limit: la }
+            }
+        }
+        (Exhausted { retry_after_ms, limit }, Busy { retry_after_ms: busy })
+        | (Busy { retry_after_ms: busy }, Exhausted { retry_after_ms, limit }) => {
+            Exhausted { retry_after_ms: retry_after_ms.max(busy), limit }
+        }
+        (Busy { retry_after_ms: ra }, Busy { retry_after_ms: rb }) => {
+            Busy { retry_after_ms: ra.max(rb) }
+        }
     }
 }
 
@@ -991,8 +1417,13 @@ impl Window {
 #[derive(Clone, Debug)]
 struct Limiter {
     name: &'static str,
+    /// Effective ceiling in counter units (milli-units for converted
+    /// neuron/usd token-side limits).
     limit: u64,
     metric: Metric,
+    /// Unit of the owning set; only token-side limiters convert.
+    unit: QuotaUnit,
+    units_per_1k_tokens: f64,
     window: Window,
     fixed: bool,
     month_anchor_day: Option<u32>,
@@ -1002,6 +1433,38 @@ struct Limiter {
     anchor_ms: u64,
     /// How many buckets make up the measured window.
     span: usize,
+}
+
+impl Limiter {
+    /// Counter amount for `tokens` settled/reserved tokens under this
+    /// limiter's unit. Converted units ceil to the next milli-unit so a
+    /// fractional charge is never rounded down to free.
+    fn charge_amount(&self, tokens: u64) -> u64 {
+        if tokens == 0 {
+            return 0;
+        }
+        match self.unit {
+            QuotaUnit::Tokens | QuotaUnit::Requests => tokens,
+            QuotaUnit::Neurons | QuotaUnit::Usd => {
+                // milli-units: tokens/1000 * rate * 1000 = tokens * rate
+                let amount = (tokens as f64 * self.units_per_1k_tokens).ceil();
+                if amount.is_finite() && amount > 0.0 {
+                    amount.min(u64::MAX as f64) as u64
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// Counter value back in display units (whole neurons/dollars).
+    fn display_used(&self, used: u64) -> f64 {
+        if self.metric == Metric::Tokens && self.unit.milli_scaled() {
+            used as f64 / 1000.0
+        } else {
+            used as f64
+        }
+    }
 }
 
 fn limiters_of(set: &LimitSet) -> Vec<Limiter> {
@@ -1061,10 +1524,22 @@ fn limiters_of(set: &LimitSet) -> Vec<Limiter> {
                 (false, basis_ms, 0, span, None)
             }
         };
+        // Unit semantics: `requests` makes token-side budgets count
+        // requests (charged once at admission, never at settlement);
+        // converted units scale the ceiling into milli-units.
+        let (metric, limit) = match (metric, set.unit) {
+            (Metric::Tokens, QuotaUnit::Requests) => (Metric::Requests, limit),
+            (Metric::Tokens, unit) if unit.milli_scaled() => {
+                (metric, limit.saturating_mul(1000))
+            }
+            _ => (metric, limit),
+        };
         out.push(Limiter {
             name,
             limit,
             metric,
+            unit: set.unit,
+            units_per_1k_tokens: set.units_per_1k_tokens.unwrap_or(0.0),
             window,
             fixed,
             month_anchor_day,
@@ -1508,6 +1983,187 @@ mod tests {
         let mut limits = QuotaLimits::default();
         limits.provider_defaults.insert(P.to_string(), set);
         QuotaTracker::new(limits)
+    }
+
+    fn pool(id: &str, members: &[&str], limits: LimitSet) -> QuotaPool {
+        QuotaPool {
+            id: id.to_string(),
+            name: String::new(),
+            members: members
+                .iter()
+                .map(|connection_id| PoolMember {
+                    provider: Some(P.to_string()),
+                    connection_id: connection_id.to_string(),
+                })
+                .collect(),
+            limits,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn a_pool_budget_is_shared_across_members() {
+        let mut limits = QuotaLimits::default();
+        let mut set = LimitSet::default();
+        set.rpm = Some(2);
+        limits.pools.push(pool("shared", &["conn-a", "conn-b"], set));
+        let tracker = QuotaTracker::new(limits);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+        // No account/provider set at all: the pool alone governs members.
+        drop(tracker.try_acquire(P, "conn-a", now).unwrap());
+        drop(tracker.try_acquire(P, "conn-b", now).unwrap());
+        assert!(matches!(
+            tracker.try_acquire(P, "conn-a", now),
+            Err(Verdict::Exhausted { limit: "rpm", .. })
+        ), "either member hits the shared ceiling");
+        assert!(matches!(
+            tracker.check(P, "conn-b", now),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+        assert_eq!(
+            tracker.check(P, "conn-outside", now),
+            Verdict::Allowed,
+            "non-members are untouched"
+        );
+        assert_eq!(tracker.pool_used("shared", "rpm", now), Some(2.0));
+        assert_eq!(tracker.pool_headroom(P, "conn-a", now), Some(0.0));
+        assert_eq!(tracker.pool_headroom(P, "conn-outside", now), None);
+        // Resetting one member clears the shared counters.
+        assert_eq!(tracker.reset(Some(P), Some("conn-a")), 1);
+        assert_eq!(tracker.check(P, "conn-b", now), Verdict::Allowed);
+    }
+
+    #[test]
+    fn a_pool_refusal_charges_nothing_to_the_account() {
+        let mut limits = QuotaLimits::default();
+        let mut account = LimitSet::default();
+        account.rpm = Some(100);
+        limits.provider_defaults.insert(P.to_string(), account);
+        let mut set = LimitSet::default();
+        set.rpm = Some(1);
+        limits.pools.push(pool("shared", &["conn-a", "conn-b"], set));
+        let tracker = QuotaTracker::new(limits);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+        drop(tracker.try_acquire(P, "conn-b", now).unwrap());
+        assert!(tracker.try_acquire(P, "conn-a", now).is_err());
+        assert_eq!(
+            tracker.used(P, "conn-a", "rpm", now),
+            Some(0),
+            "atomic admission: pool refusal must not charge the account"
+        );
+    }
+
+    #[test]
+    fn neuron_and_usd_units_convert_settled_tokens() {
+        // 10 neurons/day at 0.02 neurons per 1k tokens: a 250k-token
+        // request costs 5 neurons.
+        let mut limits = QuotaLimits::default();
+        let mut set = LimitSet::default();
+        set.tpd = Some(10);
+        set.unit = QuotaUnit::Neurons;
+        set.units_per_1k_tokens = Some(0.02);
+        limits.pools.push(pool("cf", &["conn-a", "conn-b"], set));
+        let tracker = QuotaTracker::new(limits);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+        let permit = tracker
+            .try_acquire_with_reservation(P, "conn-a", now, 250_000)
+            .unwrap();
+        assert_eq!(tracker.pool_used("cf", "tpd", now), Some(5.0), "reservation converts");
+        permit.release_at(now, 200_000, 50_000);
+        assert_eq!(tracker.pool_used("cf", "tpd", now), Some(5.0), "settlement reconciles");
+        let permit = tracker.try_acquire(P, "conn-b", now).unwrap();
+        permit.release_at(now, 250_000, 0);
+        assert_eq!(tracker.pool_used("cf", "tpd", now), Some(10.0));
+        assert!(matches!(
+            tracker.check(P, "conn-a", now),
+            Verdict::Exhausted { limit: "tpd", .. }
+        ), "shared neuron budget spent by both members");
+
+        // USD with milli precision: $5/day at $0.003 per 1k tokens.
+        let mut limits = QuotaLimits::default();
+        let mut set = LimitSet::default();
+        set.tpd = Some(5);
+        set.unit = QuotaUnit::Usd;
+        set.units_per_1k_tokens = Some(0.003);
+        limits.accounts.insert("conn-a".to_string(), set);
+        let tracker = QuotaTracker::new(limits);
+        let permit = tracker.try_acquire(P, "conn-a", now).unwrap();
+        permit.release_at(now, 100_000, 0);
+        assert_eq!(
+            tracker.used(P, "conn-a", "tpd", now),
+            Some(300),
+            "100k tokens at $0.003/1k = $0.300 = 300 milli-dollars"
+        );
+    }
+
+    #[test]
+    fn requests_unit_makes_token_side_budgets_count_requests() {
+        let mut set = LimitSet::default();
+        set.tpd = Some(2);
+        set.unit = QuotaUnit::Requests;
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+        for _ in 0..2 {
+            let permit = tracker
+                .try_acquire_with_reservation(P, "acct", now, 999_999)
+                .unwrap();
+            permit.release_at(now, 999_999, 0);
+        }
+        assert_eq!(tracker.used(P, "acct", "tpd", now), Some(2));
+        assert!(matches!(
+            tracker.check(P, "acct", now),
+            Verdict::Exhausted { limit: "tpd", .. }
+        ));
+    }
+
+    #[test]
+    fn pools_and_units_persist_and_disabled_pools_do_not_enforce() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut limits = QuotaLimits::default();
+        let mut set = LimitSet::default();
+        set.rpm = Some(1);
+        set.unit = QuotaUnit::Neurons;
+        set.units_per_1k_tokens = Some(1.5);
+        let mut shared = pool("shared", &["conn-a"], set);
+        limits.pools.push(shared.clone());
+        limits.save(dir.path()).unwrap();
+        let tracker = QuotaTracker::load(dir.path());
+        assert_eq!(tracker.limits(), limits, "pool + unit metadata round-trip");
+        let now = now_ms();
+        drop(tracker.try_acquire(P, "conn-a", now).unwrap());
+        tracker.flush_usage();
+        let reloaded = QuotaTracker::load(dir.path());
+        assert_eq!(
+            reloaded.pool_used("shared", "rpm", now_ms()),
+            Some(1.0),
+            "pool usage counters survive restart"
+        );
+        shared.enabled = false;
+        let mut limits = QuotaLimits::default();
+        limits.pools.push(shared);
+        let tracker = QuotaTracker::new(limits);
+        for _ in 0..3 {
+            assert!(tracker.try_acquire(P, "conn-a", now).is_ok());
+        }
+    }
+
+    #[test]
+    fn pool_and_unit_validation_refuses_bad_shapes() {
+        let mut set = LimitSet::default();
+        set.tpd = Some(10);
+        set.unit = QuotaUnit::Neurons;
+        assert!(set.validate_unit("pool 'x'").is_err(), "rate required");
+        set.units_per_1k_tokens = Some(0.0);
+        assert!(set.validate_unit("pool 'x'").is_err(), "rate must be > 0");
+        set.units_per_1k_tokens = Some(1.0);
+        assert!(set.validate_unit("pool 'x'").is_ok());
+        assert!(pool("bad id!", &["a"], LimitSet::default()).validate().is_err());
+        assert!(pool("ok", &[], LimitSet::default()).validate().is_err());
+        assert!(pool("ok", &["a", "a"], LimitSet::default()).validate().is_err());
+        let mut limits = QuotaLimits::default();
+        limits.pools.push(pool("dup", &["a"], LimitSet::default()));
+        limits.pools.push(pool("dup", &["b"], LimitSet::default()));
+        assert!(limits.validate().is_err(), "duplicate pool ids");
     }
 
     #[test]

@@ -2762,6 +2762,14 @@ async fn admit_account(
                     Some(upstream) => headroom.min(upstream),
                     None => headroom,
                 };
+                // Shared pool budgets: a nearly-spent pool lowers this
+                // account's headroom exactly like upstream quota does, so
+                // selection steers to siblings outside the pool. Pool
+                // enforcement itself is in the tracker admission below.
+                let headroom = match state.quota.pool_headroom(provider, &quota_key, now) {
+                    Some(pool) => headroom.min(pool),
+                    None => headroom,
+                };
                 eligible.push(crate::router::selection::AccountSignals {
                     account_key: quota_key.clone(),
                     headroom,
@@ -9494,6 +9502,53 @@ mod quota_dispatch_tests {
         assert_eq!(resp.status(), 200, "next candidate serves");
         assert_eq!(lanes.a.load(Ordering::SeqCst), 0, "sibling not substituted");
         assert_eq!(lanes.fail.load(Ordering::SeqCst), 0, "spent pin not dispatched");
+        assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "beta served");
+    }
+
+    /// A shared pool ceiling spent by one member gates every member at
+    /// admission; the combo fails over instead of dispatching a sibling.
+    #[tokio::test]
+    async fn a_spent_pool_gates_all_members_and_the_combo_fails_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let combo = ComboConfig {
+            name: "poolqc".into(),
+            strategy: Some("priority".into()),
+            providers: vec![format!("{ALPHA}/m1"), format!("{BETA}/m2")],
+            models: vec![],
+        };
+        let state = state_for(quota_cfg(dir.path(), &base, vec![combo], true)).await;
+        state.account_pools.write().unwrap().insert(
+            ALPHA.into(),
+            vec![
+                account("conn-a", &base, "a"),
+                account("conn-b", &base, "fail"),
+            ],
+        );
+        let mut limits = QuotaLimits::default();
+        let mut set = LimitSet::default();
+        set.rpm = Some(1);
+        limits.pools.push(crate::router::quota::QuotaPool {
+            id: "alpha-shared".into(),
+            name: String::new(),
+            members: ["conn-a", "conn-b"]
+                .iter()
+                .map(|connection_id| crate::router::quota::PoolMember {
+                    provider: Some(ALPHA.to_string()),
+                    connection_id: connection_id.to_string(),
+                })
+                .collect(),
+            limits: set,
+            enabled: true,
+        });
+        limits.queue_wait_ms = 0;
+        state.quota.set_limits(limits);
+        // Spend the shared pool through conn-a.
+        drop(state.quota.acquire(ALPHA, "conn-a", crate::router::quota::now_ms()));
+        let resp = handle_chat(state.clone(), req("poolqc")).await;
+        assert_eq!(resp.status(), 200, "beta serves after the pool gate");
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 0, "pool member not dispatched");
+        assert_eq!(lanes.fail.load(Ordering::SeqCst), 0, "sibling member not dispatched");
         assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "beta served");
     }
 
