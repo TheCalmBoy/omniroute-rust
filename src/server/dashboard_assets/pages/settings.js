@@ -210,7 +210,7 @@
       ['Thinking mode', r.thinking_mode],
       ['Thinking budget', budgetText],
       ['Compression mode', r.compression_default_mode],
-      ['API auth', r.api_auth === 'required' ? 'required' : 'open'],
+      ['API auth', r.api_auth === 'key-required' || r.api_auth === 'required' ? 'required' : 'open'],
       // timeouts_ms is nested: these four were prepared by the backend and shown
       // nowhere, so a slow first token looked like a hang instead of a 80 s
       // stream-readiness budget.

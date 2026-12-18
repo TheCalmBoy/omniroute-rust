@@ -1,8 +1,15 @@
 // pages/home.js — Gateway Overview, Preact + htm (the one component model).
 //
-// Home answers three questions: is it healthy, how much is it being used,
-// what needs attention? Recent requests are demoted to a recent-errors
-// strip; the full log lives on the logs page.
+// Home is a live cockpit + money/quota board: traffic right now, provider
+// lights, per-account quota windows with reset countdowns, OpenCode
+// subscription + free-lane headroom, cache/compression savings, burn
+// forecast, and what needs attention. Historical analytics lives on Usage;
+// recent requests are demoted to a recent-errors strip.
+//
+// Exposure: /v1/account-quotas, /v1/opencode-usage, /v1/opencode-free,
+// /v1/quotas (free/subscription lanes) and /v1/cache/health were returned
+// by the backend and fetched by no page; they render here. Credential
+// fingerprints, cache file paths and upstream URLs are never shown.
 //
 // Data honesty: /v1/stats has no today-window/tokens/latency fields in
 // production, so "today" KPIs come from the analytics dailyTrend's latest
@@ -17,7 +24,7 @@
 import {
   html, useState, useApi, useApiOptional,
   PageHeader, Card, Button, Badge, DataTable, Empty, ErrorBox, Skeleton,
-  Icon, Kpi, ShareBar, Sparkline, BarChart,
+  Icon, Kpi, ShareBar, BarChart,
   fmtCompact, fmtExact, fmtPct,
 } from '../ui/kit.js';
 
@@ -54,43 +61,73 @@ const STATUS_ORDER = { error: 0, cooldown: 1, ok: 2, disabled: 3 };
 const STATUS_TONE = { error: 'err', cooldown: 'warn', ok: 'ok', disabled: '' };
 const STATUS_LABEL = { error: 'error', cooldown: 'cooldown', ok: 'active', disabled: 'disabled' };
 
+const fmtDur = (ms) => {
+  const v = numOr(ms);
+  if (v == null) return '—';
+  if (v <= 0) return 'now';
+  const s = Math.round(v / 1000);
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.round(s / 60) + 'm';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+  return Math.floor(s / 86400) + 'd ' + Math.floor((s % 86400) / 3600) + 'h';
+};
+const untilLabel = (ts) => {
+  const t = numOr(ts);
+  return t == null ? 'no reset reported' : 'resets in ' + fmtDur(t - Date.now());
+};
+const money = (v, cur) => {
+  const n = numOr(v);
+  if (n == null) return null;
+  return (cur ? cur + ' ' : '') + n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+};
+
 function Overview() {
   const analytics = useApi('/v1/usage/analytics');
   const stats = useApiOptional('/v1/stats');
   const providerStats = useApiOptional('/v1/stats/providers');
   const providers = useApiOptional('/v1/providers');
   const quotas = useApiOptional('/v1/provider-quotas');
+  const accountQuotas = useApiOptional('/v1/account-quotas');
+  const opencodeUsage = useApiOptional('/v1/opencode-usage');
+  const opencodeFree = useApiOptional('/v1/opencode-free');
+  const lanes = useApiOptional('/v1/quotas');
+  const cacheHealth = useApiOptional('/v1/cache/health');
   const comboHealth = useApiOptional('/v1/combo-health');
   const history = useApiOptional('/v1/history?days=1&limit=500');
   const [showAllProviders, setShowAllProviders] = useState(false);
   const reloadAll = () => {
     analytics.reload(); stats.reload(); providerStats.reload(); providers.reload();
-    quotas.reload(); comboHealth.reload(); history.reload();
+    quotas.reload(); accountQuotas.reload(); opencodeUsage.reload();
+    opencodeFree.reload(); lanes.reload(); cacheHealth.reload();
+    comboHealth.reload(); history.reload();
   };
 
   const trend = arr(analytics.data?.dailyTrend);
   const today = trend[trend.length - 1] || null;
-  const yesterday = trend[trend.length - 2] || null;
-  const delta = (cur, prev) => {
-    const c = numOr(cur), p = numOr(prev);
-    if (c == null || !p) return null;
-    const pct = ((c - p) / p) * 100;
-    return { text: `${pct >= 0 ? '▲' : '▼'} ${Math.abs(pct).toFixed(0)}% vs yesterday`,
-      tone: pct >= 0 ? 'up' : 'down' };
-  };
-  const reqDelta = today && yesterday ? delta(today.requests, yesterday.requests) : null;
-  const tokDelta = today && yesterday ? delta(today.totalTokens, yesterday.totalTokens) : null;
-
   const entries = arr(history.data?.entries);
-  // dailyTrend buckets carry no errors field, so the error rate comes from
-  // the last hour of the history sample and is labelled as a sample (the
-  // cockpit slice in #23 keeps this errRate60 derivation).
-  const rows60 = entries.filter((e) => numOr(e.ts_ms, 0) >= Date.now() - 3600000);
-  const err60 = rows60.filter((e) => numOr(e.status, 0) >= 400).length;
-  const errRate60 = rows60.length ? (err60 / rows60.length) * 100 : null;
+  const writer = history.data?.writer || null;
   const latencies = entries.map((e) => numOr(e.latency_ms)).filter((v) => v != null)
     .sort((a, b) => a - b);
   const p50 = percentile(latencies, 50), p95 = percentile(latencies, 95);
+
+  // Live rates from the history sample. If the 500-row sample is full and
+  // spans less than the window, the rate is a floor and labelled "≥".
+  const rate = (windowMin) => {
+    const cutoff = Date.now() - windowMin * 60000;
+    const rows = entries.filter((e) => numOr(e.ts_ms, 0) >= cutoff);
+    if (!rows.length) return { req: 0, tok: 0, err: 0, rows: 0, floor: false };
+    const oldest = Math.min(...rows.map((e) => numOr(e.ts_ms, Date.now())));
+    const spanMin = Math.max(1, (Date.now() - oldest) / 60000);
+    const denom = entries.length >= 500 ? Math.min(windowMin, spanMin) : windowMin;
+    const tok = rows.reduce((s, e) => s + numOr(e.prompt_tokens, 0) + numOr(e.completion_tokens, 0), 0);
+    return {
+      req: rows.length / denom, tok: tok / denom,
+      err: rows.filter((e) => numOr(e.status, 0) >= 400).length,
+      rows: rows.length, floor: entries.length >= 500 && spanMin < windowMin,
+    };
+  };
+  const live15 = rate(15), live60 = rate(60);
+  const errRate60 = live60.rows ? (live60.err / live60.rows) * 100 : null;
   const hourBars = (() => {
     const bars = Array.from({ length: 24 }, (_, h) => ({ label: `${h}:00`, value: 0, errValue: 0 }));
     const start = new Date(); start.setHours(0, 0, 0, 0);
@@ -104,6 +141,9 @@ function Overview() {
     return bars;
   })();
   const recentErrors = entries.filter((e) => numOr(e.status, 0) >= 400).slice(0, 5);
+  const sampleCacheRead = entries.reduce((s, e) => s + numOr(e.cache_read_tokens, 0), 0);
+  const sampleSaved = entries.reduce((s, e) => s + numOr(e.tokens_saved, 0), 0);
+  const sampleCompressed = entries.filter((e) => e.compressed).length;
 
   const statRows = arr(providerStats.data?.providers);
   const listRows = arr(providers.data?.providers || providers.data);
@@ -113,10 +153,48 @@ function Overview() {
       (numOr(b.requests, 0) - numOr(a.requests, 0)));
   const visibleProviders = showAllProviders ? healthRows : healthRows.slice(0, 6);
   const activeCount = healthRows.filter((r) => r._status === 'ok' || r._status === 'cooldown').length;
+  const inFlight = healthRows.reduce((s, r) =>
+    s + numOr(r.in_flight ?? r.inFlight ?? r.concurrent, 0), 0);
 
-  const quotaRows = arr(quotas.data?.accounts)
-    .map((a) => ({ ...a, pct: numOr(a.cutoff) ? (numOr(a.windowHits, 0) / a.cutoff) * 100 : null }))
-    .sort((a, b) => (b.pct ?? -1) - (a.pct ?? -1));
+  // Per-credential quota windows (never fetched before this slice).
+  const accountRows = arr(accountQuotas.data?.groups).flatMap((g) =>
+    arr(g.accounts).map((a) => ({
+      label: arr(a.accounts).map((x) => x.account).filter(Boolean).join(', ') ||
+        arr(a.providers).join(', ') || 'account',
+      providers: arr(a.providers).join(', '),
+      windows: arr(a.windows), source: a.source, error: a.error,
+      balance: money(a.balance ?? a.manualBalance, a.currency),
+      manual: a.balance == null && a.manualBalance != null,
+      fetchedAtMs: numOr(a.fetchedAtMs),
+    })));
+  const lowestRemaining = accountRows.flatMap((a) => a.windows)
+    .map((w) => numOr(w.remainingPercent)).filter((v) => v != null)
+    .sort((a, b) => a - b)[0] ?? null;
+
+  const sub = opencodeUsage.data?.usage || lanes.data?.opencodeSubscription || null;
+  const subWindows = ['rolling', 'weekly', 'monthly']
+    .map((kind) => {
+      const w = sub?.[kind];
+      if (!w) return null;
+      return { kind, used: numOr(w.used_percent ?? w.usedPercent),
+        resets: numOr(w.resets_at_ms ?? w.resetsAtMs), status: w.status };
+    }).filter(Boolean);
+  const gatedMs = numOr(opencodeUsage.data?.gatedForMs ?? sub?.gatedForMs, 0);
+
+  const free = opencodeFree.data || null;
+  const freeCreds = arr(free?.budget?.credentials);
+  const freeRemaining = freeCreds.reduce((s, c) =>
+    s + Math.max(0, numOr(c.effectiveLimit ?? c.limit, 0) - numOr(c.used, 0)), 0);
+  const freeExhausted = freeCreds.filter((c) => c.exhausted).length;
+  const laneFree = lanes.data?.opencodeFreeLane || null;
+  const rosterDenied = free ? arr(free.roster).filter((r) => !r.allowed).length
+    : arr(laneFree?.denied).length;
+  const rosterVerified = free ? arr(free.roster).filter((r) => r.allowed).length
+    : arr(laneFree?.verified).length;
+  const egressExits = arr(free?.egress?.exits);
+
+  const dedup = cacheHealth.data?.dedup || null;
+  const quotaSummary = quotas.data?.summary || quotas.data?.totals || null;
   const degradedCombos = arr(comboHealth.data?.combos).filter((c) => {
     if (c.healthy === false) return true;
     const members = arr(c.model_status);
@@ -128,19 +206,33 @@ function Overview() {
     if (r._status === 'cooldown') {
       attention.push({ tone: 'warn', icon: 'schedule',
         text: `${r.provider || r.name || r.id} in cooldown`,
-        sub: `${Math.ceil(numOr(r.cooldownMs ?? r.cooldown_ms, 0) / 1000)}s remaining` });
+        sub: `${fmtDur(numOr(r.cooldownMs ?? r.cooldown_ms, 0))} remaining` });
     } else if (r._status === 'error') {
       attention.push({ tone: 'err', icon: 'error',
         text: `${r.provider || r.name || r.id} erroring`,
         sub: String(r.last_error || r.error || 'see providers').slice(0, 64) });
     }
   }
-  for (const q of quotaRows) {
-    if (q.severity === 'critical' || q.severity === 'warning') {
-      attention.push({ tone: q.severity === 'critical' ? 'err' : 'warn', icon: 'speed',
-        text: `Quota ${q.severity}: ${q.provider}`,
-        sub: q.pct != null ? `${q.pct.toFixed(0)}% of window cutoff` : 'window hits near cutoff' });
-    }
+  if (lowestRemaining != null && lowestRemaining < 25) {
+    attention.push({ tone: lowestRemaining < 10 ? 'err' : 'warn', icon: 'speed',
+      text: `Lowest account quota ${fmtPct(lowestRemaining, 0)} remaining`,
+      sub: 'per-credential window — see quota card' });
+  }
+  if (gatedMs > 0) {
+    attention.push({ tone: 'warn', icon: 'pause_circle',
+      text: 'OpenCode subscription lane gated',
+      sub: `parked for ${fmtDur(gatedMs)}` });
+  }
+  if (freeExhausted) {
+    attention.push({ tone: 'warn', icon: 'battery_alert',
+      text: `${freeExhausted} free-lane credential${freeExhausted === 1 ? '' : 's'} exhausted`,
+      sub: free?.budget?.windowResetAtMs
+        ? 'window ' + untilLabel(free.budget.windowResetAtMs) : 'see free lane card' });
+  }
+  if (writer && numOr(writer.dropped, 0) > 0) {
+    attention.push({ tone: 'err', icon: 'history',
+      text: `History writer dropped ${fmtExact(writer.dropped)} records`,
+      sub: 'durable history is incomplete — disk not keeping up' });
   }
   for (const c of degradedCombos) {
     const members = arr(c.model_status);
@@ -152,7 +244,7 @@ function Overview() {
   if (errRate60 != null && errRate60 >= 5) {
     attention.push({ tone: 'err', icon: 'trending_up',
       text: `Error rate ${fmtPct(errRate60)} in the last hour`,
-      sub: `${fmtExact(err60)} errors in sample — open logs` });
+      sub: `${fmtExact(live60.err)} errors in sample — open logs` });
   }
 
   const topModels = arr(analytics.data?.byModel)
@@ -160,12 +252,19 @@ function Overview() {
   const modelTotal = topModels.reduce((s, m) => s + numOr(m.totalTokens, 0), 0);
   const uptime = numOr(stats.data?.uptime_s);
   const loadingMain = analytics.loading && !analytics.data;
+  const copyEndpoint = async () => {
+    const url = location.origin + '/v1';
+    try { await navigator.clipboard.writeText(url); } catch (e) { /* toast below still names it */ }
+    if (typeof window.toast === 'function') window.toast('endpoint copied: ' + url, true);
+  };
+  const grid2 = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:12px';
 
   return html`
     <div class="ui-page">
       <${PageHeader} title="Overview"
-        sub=${'Gateway health, usage and what needs attention' +
-          (uptime != null ? ` · up ${Math.floor(uptime / 3600)}h ${Math.floor((uptime % 3600) / 60)}m` : '')}
+        sub=${'Live cockpit, quota and savings' +
+          (uptime != null ? ` · up ${Math.floor(uptime / 3600)}h ${Math.floor((uptime % 3600) / 60)}m` : '') +
+          (today ? ` · ${fmtCompact(today.requests)} requests, ${fmtCompact(today.totalTokens)} tokens on ${today.date}` : '')}
         actions=${html`
           <${Button} icon="refresh" onClick=${reloadAll}>Refresh</${Button}>
           <${Button} variant="primary" icon="play_arrow" onClick=${go('/dashboard/playground')}>
@@ -177,54 +276,193 @@ function Overview() {
             onRetry=${analytics.reload} />`
         : null}
 
-      <div class="ui-kpi-grid" aria-label="Today at a glance">
-        ${loadingMain
+      <div class="ui-kpi-grid" aria-label="Live traffic">
+        ${history.loading && !history.data
           ? html`<${Skeleton} rows=${2} /><${Skeleton} rows=${2} /><${Skeleton} rows=${2} /><${Skeleton} rows=${2} />`
           : html`
-            <${Kpi} icon="swap_horiz" label=${today ? `Requests · ${today.date}` : 'Requests'}
-              value=${fmtCompact(today?.requests ?? stats.data?.requests)}
-              title=${fmtExact(today?.requests ?? stats.data?.requests)}
-              sub=${today ? 'latest analytics day' : 'lifetime (no daily analytics)'}
-              delta=${reqDelta?.text} deltaTone=${reqDelta?.tone}
-              spark=${trend.length > 1
-                ? html`<${Sparkline} values=${trend.map((d) => d.requests)} label="requests per day trend" />`
-                : null} />
-            <${Kpi} icon="token" label=${today ? `Tokens · ${today.date}` : 'Tokens'}
-              value=${fmtCompact(today?.totalTokens ?? stats.data?.tokens)}
-              title=${fmtExact(today?.totalTokens ?? stats.data?.tokens)}
-              sub=${today
-                ? `in ${fmtCompact(today.promptTokens)} · out ${fmtCompact(today.completionTokens)}`
-                : 'lifetime (no daily analytics)'}
-              delta=${tokDelta?.text} deltaTone=${tokDelta?.tone}
-              spark=${trend.length > 1
-                ? html`<${Sparkline} values=${trend.map((d) => d.totalTokens)} label="tokens per day trend" />`
-                : null} />
+            <${Kpi} icon="swap_horiz" label="Requests / min"
+              value=${(live15.floor ? '≥' : '') + (live15.req < 10 ? live15.req.toFixed(1) : fmtCompact(Math.round(live15.req)))}
+              sub=${`last 15m sample · ${fmtExact(live15.rows)} requests`} />
+            <${Kpi} icon="token" label="Tokens / min"
+              value=${(live15.floor ? '≥' : '') + fmtCompact(Math.round(live15.tok))}
+              title=${fmtExact(Math.round(live15.tok))}
+              sub=${`projected ${fmtCompact(live15.tok * 1440)} tokens/day at this rate`} />
             <${Kpi} icon="error" label="Error rate · 1h"
               value=${errRate60 != null ? fmtPct(errRate60) : '—'}
               tone=${errRate60 != null && errRate60 >= 5 ? 'err' : errRate60 != null && errRate60 >= 2 ? 'warn' : null}
-              sub=${rows60.length
-                ? `${fmtExact(err60)} errors · ${fmtExact(rows60.length)} sampled`
-                : 'no history sample in the last hour'} />
+              sub=${`${fmtExact(live60.err)} errors · ${fmtExact(live60.rows)} sampled`} />
             <${Kpi} icon="timer" label="Latency p50"
               value=${msLabel(p50)}
               sub=${p95 != null
-                ? `p95 ${msLabel(p95)} · ${fmtExact(entries.length)}-request sample`
+                ? `p95 ${msLabel(p95)} · ${fmtExact(inFlight)} in flight`
                 : 'no history sample yet'} />`}
       </div>
 
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:12px">
-        <${Card} title="Throughput today" sub="Requests per hour · errors at the base"
-          actions=${html`<${Button} variant="ghost" sm icon="analytics"
-            onClick=${go('/dashboard/analytics')}>Usage</${Button}>`}>
-          ${history.loading && !history.data
-            ? html`<${Skeleton} rows=${3} />`
-            : entries.length
-              ? html`<${BarChart} bars=${hourBars} height=${110}
-                  label=${`requests per hour today, ${fmtExact(entries.length)} sampled requests`} />
-                <div class="ui-small ui-muted" style="display:flex;justify-content:space-between">
-                  <span>00:00</span><span>sample of last ${fmtExact(entries.length)} requests</span><span>23:00</span>
+      <${Card} title="Provider lights" sub="Worst first · cooldowns and in-flight are live"
+        chip=${html`<${Badge}>${activeCount} active</${Badge}>`}
+        actions=${html`<${Button} variant="ghost" sm icon="dns"
+          onClick=${go('/dashboard/providers')}>Manage</${Button}>`}>
+        ${healthRows.length
+          ? html`<div style="display:flex;flex-wrap:wrap;gap:8px">
+              ${healthRows.map((r) => html`
+                <span key=${r.provider || r.id || r.name}
+                  style="display:inline-flex;align-items:center;gap:6px">
+                  <${Badge} tone=${STATUS_TONE[r._status]} dot>
+                    ${r.name || r.provider || r.id}
+                  </${Badge}>
+                  <span class="ui-small ui-muted">${r._status === 'cooldown'
+                    ? fmtDur(numOr(r.cooldownMs ?? r.cooldown_ms, 0))
+                    : STATUS_LABEL[r._status]}${numOr(r.in_flight ?? r.inFlight, 0) > 0
+                      ? ` · ${r.in_flight ?? r.inFlight} flying` : ''}</span>
+                </span>`)}
+            </div>`
+          : html`<${Empty} icon="dns" text="No providers configured yet."
+              action=${html`<${Button} variant="primary" icon="add"
+                onClick=${go('/dashboard/providers')}>Add a provider</${Button}>`} />`}
+      </${Card}>
+
+      <div style=${grid2}>
+        <${Card} title="Account quotas" sub="Per-credential windows from upstream"
+          chip=${lowestRemaining != null
+            ? html`<${Badge} tone=${lowestRemaining < 10 ? 'err' : lowestRemaining < 25 ? 'warn' : 'ok'}>
+                lowest ${fmtPct(lowestRemaining, 0)} left</${Badge}>` : null}
+          actions=${html`<${Button} variant="ghost" sm icon="speed"
+            onClick=${go('/dashboard/quota')}>Quota</${Button}>`}>
+          ${accountQuotas.loading && !accountQuotas.data
+            ? html`<${Skeleton} rows=${4} />`
+            : accountRows.length
+              ? html`<div class="ui-stack">
+                  ${accountRows.slice(0, 4).map((a) => html`
+                    <div key=${a.label + a.providers}>
+                      <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
+                        <b>${a.label}</b>
+                        <span class="ui-small ui-muted">${a.providers}</span>
+                        ${a.balance ? html`<span class="ui-small">${a.balance}${a.manual ? ' (manual)' : ''}</span>` : null}
+                        ${a.source && a.source !== 'upstream'
+                          ? html`<${Badge} tone="warn">${a.source}</${Badge}>` : null}
+                        ${a.fetchedAtMs ? html`<span class="ui-small ui-muted">read ${agoLabel(a.fetchedAtMs)}</span>` : null}
+                      </div>
+                      ${a.error ? html`<div class="ui-small ui-muted">${String(a.error).slice(0, 96)}</div>` : null}
+                      ${a.windows.length
+                        ? a.windows.map((w) => html`
+                          <${ShareBar} key=${w.kind} label=${w.kind}
+                            value=${`${fmtPct(w.remainingPercent, 0)} left · ${untilLabel(w.resetsAtMs)}`}
+                            pct=${numOr(w.remainingPercent, 0)}
+                            tone=${numOr(w.remainingPercent, 100) < 10 ? 'err'
+                              : numOr(w.remainingPercent, 100) < 25 ? 'warn' : null} />`)
+                        : html`<div class="ui-small ui-muted">no window reading yet</div>`}
+                    </div>`)}
+                  ${subWindows.length ? html`
+                    <div>
+                      <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
+                        <b>OpenCode subscription</b>
+                        ${gatedMs > 0 ? html`<${Badge} tone="warn">gated ${fmtDur(gatedMs)}</${Badge}>` : null}
+                        ${sub?.fetchedAtMs || sub?.fetched_at_ms
+                          ? html`<span class="ui-small ui-muted">read ${agoLabel(sub.fetchedAtMs ?? sub.fetched_at_ms)}</span>` : null}
+                      </div>
+                      ${subWindows.map((w) => html`
+                        <${ShareBar} key=${w.kind} label=${w.kind}
+                          value=${`${fmtPct(w.used, 0)} used · ${untilLabel(w.resets)}`}
+                          pct=${numOr(w.used, 0)}
+                          tone=${numOr(w.used, 0) >= 90 ? 'err' : numOr(w.used, 0) >= 75 ? 'warn' : null} />`)}
+                    </div>` : null}
                 </div>`
-              : html`<${Empty} icon="bar_chart" text="No requests in today's history sample yet." />`}
+              : subWindows.length
+                ? html`<div class="ui-stack">
+                    <div><b>OpenCode subscription</b>
+                      ${gatedMs > 0 ? html` <${Badge} tone="warn">gated ${fmtDur(gatedMs)}</${Badge}>` : null}</div>
+                    ${subWindows.map((w) => html`
+                      <${ShareBar} key=${w.kind} label=${w.kind}
+                        value=${`${fmtPct(w.used, 0)} used · ${untilLabel(w.resets)}`}
+                        pct=${numOr(w.used, 0)}
+                        tone=${numOr(w.used, 0) >= 90 ? 'err' : numOr(w.used, 0) >= 75 ? 'warn' : null} />`)}
+                  </div>`
+                : html`<${Empty} icon="speed"
+                    text="No per-account quota readings — connect a provider with a usage probe, or set a manual balance on the quota page." />`}
+          ${quotaSummary ? html`<div class="ui-small ui-muted" style="margin-top:8px">
+            Local window severity: ${fmtExact(quotaSummary.critical)} critical ·
+            ${fmtExact(quotaSummary.warning)} warning · ${fmtExact(quotaSummary.healthy)} healthy
+            of ${fmtExact(quotaSummary.total)} accounts</div>` : null}
+        </${Card}>
+
+        <${Card} title="Free lane headroom" sub="OpenCode anonymous lane, learned budget"
+          chip=${free?.status || laneFree?.status
+            ? html`<${Badge}>${free?.status || laneFree.status}</${Badge}>` : null}
+          actions=${html`<${Button} variant="ghost" sm icon="dns"
+            onClick=${go('/dashboard/providers')}>Providers</${Button}>`}>
+          ${opencodeFree.loading && !opencodeFree.data && !laneFree
+            ? html`<${Skeleton} rows=${4} />`
+            : freeCreds.length
+              ? html`<div class="ui-stack">
+                  <div class="ui-small ui-muted">
+                    ${fmtExact(freeRemaining)} requests of headroom across
+                    ${fmtExact(freeCreds.length)} credential${freeCreds.length === 1 ? '' : 's'}
+                    ${live15.req > 0
+                      ? ` · ≈${fmtDur((freeRemaining / live15.req) * 60000)} at current rate` : ''}
+                    ${free.budget?.windowResetAtMs
+                      ? ` · window ${untilLabel(free.budget.windowResetAtMs)}` : ''}
+                  </div>
+                  ${freeCreds.slice(0, 4).map((c) => {
+                    const limit = numOr(c.effectiveLimit ?? c.limit, 0);
+                    const used = numOr(c.used, 0);
+                    return html`<${ShareBar} key=${c.id} label=${c.label || 'credential'}
+                      value=${`${fmtExact(used)} / ${fmtExact(limit)}${c.exhausted ? ' · exhausted' : ''}${
+                        numOr(c.cooldownUntilMs, 0) > Date.now()
+                          ? ' · cooldown ' + fmtDur(c.cooldownUntilMs - Date.now()) : ''}${
+                        numOr(c.inFlight, 0) ? ` · ${c.inFlight} in flight` : ''}`}
+                      pct=${limit ? (used / limit) * 100 : 0}
+                      tone=${c.exhausted ? 'err' : limit && used / limit >= 0.75 ? 'warn' : null} />`;
+                  })}
+                  <div class="ui-small ui-muted">
+                    Roster ${fmtExact(rosterVerified)} allowed · ${fmtExact(rosterDenied)} denied
+                    ${free.totals ? ` · ${fmtExact(free.totals.successes)} successes, ${fmtExact(free.totals.failures)} failures` : ''}
+                    ${free.directory ? ` · directory ${fmtExact(free.directory.count)} models` : ''}
+                    ${egressExits.length ? ` · ${fmtExact(egressExits.length)} egress exits` : ''}
+                  </div>
+                </div>`
+              : laneFree
+                ? html`<div class="ui-stack">
+                    <div class="ui-small ui-muted">
+                      ${arr(laneFree.models).length} free models exposed ·
+                      ${fmtExact(rosterVerified)} verified · ${fmtExact(rosterDenied)} denied ·
+                      ${fmtExact(laneFree.successes)} successes, ${fmtExact(laneFree.failures)} failures
+                    </div>
+                    ${arr(laneFree.denied).slice(0, 3).map((d) => html`
+                      <div key=${d.model} class="ui-small">
+                        <span class="ui-mono">${d.model}</span>
+                        <span class="ui-muted"> denied (${d.reason || d.status || 'learned'})</span>
+                      </div>`)}
+                  </div>`
+                : html`<${Empty} icon="battery_charging_full"
+                    text="Free lane status unavailable from /v1/opencode-free." />`}
+        </${Card}>
+      </div>
+
+      <div style=${grid2}>
+        <${Card} title="Savings & burn" sub="Cache, compression and projected usage">
+          <div class="ui-stack">
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <${Badge} tone="ok">${fmtCompact(dedup?.tokensSaved ?? sampleSaved)} tokens saved</${Badge}>
+              <span class="ui-small ui-muted">
+                ${dedup
+                  ? `${fmtExact(dedup.requestsCompressed)} compressed of ${fmtExact(cacheHealth.data.sampled ?? entries.length)} sampled · ${fmtPct(dedup.savedRatioPct)} saved ratio`
+                  : `${fmtExact(sampleCompressed)} compressed in history sample`}
+              </span>
+            </div>
+            <div class="ui-small ui-muted">
+              Cache read ${fmtCompact(sampleCacheRead)} tokens in sample ·
+              semantic cache ${cacheHealth.data?.semanticCache?.enabled ? 'on' : 'not in this build'}
+            </div>
+            <div class="ui-small ui-muted">
+              Burn ${fmtCompact(Math.round(live15.tok))} tokens/min →
+              ${fmtCompact(live15.tok * 1440)} projected next 24h at this rate
+              ${today ? ` · ${fmtCompact(today.totalTokens)} so far on ${today.date}` : ''}
+            </div>
+            ${writer ? html`<div class="ui-small ui-muted">
+              History writer ${fmtExact(writer.written)} written ·
+              ${fmtExact(writer.dropped)} dropped · ${fmtExact(writer.pruned)} pruned ·
+              ${fmtExact(writer.retention_days)}d retention</div>` : null}
+          </div>
         </${Card}>
 
         <${Card} title="Needs attention"
@@ -244,7 +482,50 @@ function Overview() {
                   </div>`)}
               </div>`
             : html`<${Empty} icon="check_circle"
-                text="Nothing needs attention — no cooldowns, quota warnings or degraded combos." />`}
+                text="Nothing needs attention — no cooldowns, quota warnings, gated lanes or degraded combos." />`}
+        </${Card}>
+      </div>
+
+      <${Card} title="Quick actions">
+        <div style="display:flex;flex-wrap:wrap;gap:8px">
+          <${Button} icon="add" onClick=${go('/dashboard/providers')}>Add provider</${Button}>
+          <${Button} icon="hub" onClick=${go('/dashboard/combos')}>Create combo</${Button}>
+          <${Button} icon="key" onClick=${go('/dashboard/api-manager')}>API keys</${Button}>
+          <${Button} icon="content_copy" onClick=${copyEndpoint}>Copy endpoint</${Button}>
+          <${Button} icon="terminal" onClick=${go('/dashboard/logs')}>Logs</${Button}>
+          <${Button} icon="analytics" onClick=${go('/dashboard/analytics')}>Usage</${Button}>
+          <${Button} icon="speed" onClick=${go('/dashboard/quota')}>Quota</${Button}>
+        </div>
+      </${Card}>
+
+      <div style=${grid2}>
+        <${Card} title="Throughput today" sub="Requests per hour · errors at the base"
+          actions=${html`<${Button} variant="ghost" sm icon="analytics"
+            onClick=${go('/dashboard/analytics')}>Usage</${Button}>`}>
+          ${history.loading && !history.data
+            ? html`<${Skeleton} rows=${3} />`
+            : entries.length
+              ? html`<${BarChart} bars=${hourBars} height=${110}
+                  label=${`requests per hour today, ${fmtExact(entries.length)} sampled requests`} />
+                <div class="ui-small ui-muted" style="display:flex;justify-content:space-between">
+                  <span>00:00</span><span>sample of last ${fmtExact(entries.length)} requests</span><span>23:00</span>
+                </div>`
+              : html`<${Empty} icon="bar_chart" text="No requests in today's history sample yet." />`}
+        </${Card}>
+
+        <${Card} title="Top models" sub="By tokens, analytics window"
+          actions=${html`<${Button} variant="ghost" sm icon="analytics"
+            onClick=${go('/dashboard/analytics')}>Usage</${Button}>`}>
+          ${loadingMain
+            ? html`<${Skeleton} rows=${4} />`
+            : topModels.length
+              ? html`<div class="ui-stack">
+                  ${topModels.map((m) => html`
+                    <${ShareBar} key=${m.model} label=${m.model}
+                      value=${`${fmtCompact(m.totalTokens)} · ${modelTotal ? fmtPct((numOr(m.totalTokens, 0) / modelTotal) * 100, 0) : '—'}`}
+                      pct=${modelTotal ? (numOr(m.totalTokens, 0) / modelTotal) * 100 : 0} />`)}
+                </div>`
+              : html`<${Empty} icon="model_training" text="No model usage in the analytics window yet." />`}
         </${Card}>
       </div>
 
@@ -299,7 +580,7 @@ function Overview() {
                 if (c.key === 'detail') {
                   if (r._status === 'cooldown') {
                     return html`<span class="ui-small ui-muted">
-                      ${Math.ceil(numOr(r.cooldownMs ?? r.cooldown_ms, 0) / 1000)}s cooldown</span>`;
+                      ${fmtDur(numOr(r.cooldownMs ?? r.cooldown_ms, 0))} cooldown</span>`;
                   }
                   const e = r.last_error || r.error;
                   return e
@@ -309,41 +590,6 @@ function Overview() {
                 return null;
               }} />`}
       </${Card}>
-
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:12px">
-        <${Card} title="Top models" sub="By tokens, analytics window"
-          actions=${html`<${Button} variant="ghost" sm icon="analytics"
-            onClick=${go('/dashboard/analytics')}>Usage</${Button}>`}>
-          ${loadingMain
-            ? html`<${Skeleton} rows=${4} />`
-            : topModels.length
-              ? html`<div class="ui-stack">
-                  ${topModels.map((m) => html`
-                    <${ShareBar} key=${m.model} label=${m.model}
-                      value=${`${fmtCompact(m.totalTokens)} · ${modelTotal ? fmtPct((numOr(m.totalTokens, 0) / modelTotal) * 100, 0) : '—'}`}
-                      pct=${modelTotal ? (numOr(m.totalTokens, 0) / modelTotal) * 100 : 0} />`)}
-                </div>`
-              : html`<${Empty} icon="model_training" text="No model usage in the analytics window yet." />`}
-        </${Card}>
-
-        <${Card} title="Quota headroom" sub="Window hits against cutoff"
-          actions=${html`<${Button} variant="ghost" sm icon="speed"
-            onClick=${go('/dashboard/quota')}>Quota</${Button}>`}>
-          ${quotas.loading && !quotas.data
-            ? html`<${Skeleton} rows=${4} />`
-            : quotaRows.length
-              ? html`<div class="ui-stack">
-                  ${quotaRows.slice(0, 5).map((q) => html`
-                    <${ShareBar} key=${q.provider} label=${q.provider}
-                      value=${q.pct != null
-                        ? `${fmtExact(q.windowHits)} / ${fmtExact(q.cutoff)} · ${q.pct.toFixed(0)}%`
-                        : `${fmtExact(q.windowHits)} hits · no cutoff`}
-                      pct=${q.pct ?? 0}
-                      tone=${q.severity === 'critical' ? 'err' : q.severity === 'warning' ? 'warn' : null} />`)}
-                </div>`
-              : html`<${Empty} icon="speed" text="No provider quotas reported." />`}
-        </${Card}>
-      </div>
 
       ${recentErrors.length
         ? html`<${Card} title="Recent errors" flush
@@ -355,6 +601,7 @@ function Overview() {
                 { key: 'when', label: 'When', width: '92px' },
                 { key: 'status', label: 'Status', width: '86px' },
                 { key: 'model', label: 'Model / provider' },
+                { key: 'requester', label: 'API key' },
                 { key: 'latency', label: 'Latency', align: 'right', width: '92px' },
               ]}
               rows=${recentErrors}
@@ -367,8 +614,10 @@ function Overview() {
                   <div style="min-width:0">
                     <div class="ui-mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
                       title=${r.model || ''}>${r.model || '—'}</div>
-                    <div class="ui-small ui-muted">${r.provider || '—'}${r.combo ? ' · ' + r.combo : ''}</div>
+                    <div class="ui-small ui-muted">${r.provider || '—'}${r.account ? ' · ' + r.account : ''}${r.combo ? ' · ' + r.combo : ''}</div>
                   </div>`;
+                if (c.key === 'requester') return html`
+                  <span class="ui-small" title=${r.requester || ''}>${r.requester || '—'}</span>`;
                 if (c.key === 'latency') return msLabel(r.latency_ms);
                 return null;
               }} />

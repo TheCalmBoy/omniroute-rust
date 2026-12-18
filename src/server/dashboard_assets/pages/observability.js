@@ -60,7 +60,8 @@ html[data-theme="light"] .lg-counters .err { color: var(--ui-err); }
 .lg-tbl .t { color: var(--color-text-muted); font-size: var(--fs-2); }
 .lg-tbl .model { font-weight: 550; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
 .lg-tbl .model small { display: block; font-weight: 400; color: var(--color-text-muted); font-size: var(--fs-1); overflow: hidden; text-overflow: ellipsis; }
-.lg-tbl .prov, .lg-tbl .lg-combo { color: var(--color-text-muted); max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.lg-tbl .prov, .lg-tbl .lg-combo, .lg-tbl .lg-key, .lg-tbl .lg-acct, .lg-tbl .lg-endpoint { color: var(--color-text-muted); max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.lg-tbl .lg-key { color: var(--color-text-main); }
 .lg-tbl .cache-hit { color: var(--ui-ok); }
 .lg-status { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
 .lg-foot { display: flex; flex-wrap: wrap; gap: var(--sp-2); padding: 6px var(--sp-4); border-top: 1px solid var(--table-cell-border); font-size: var(--fs-1); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
@@ -89,8 +90,11 @@ html[data-theme="light"] .lg-counters .err { color: var(--ui-err); }
 .obs-json pre { margin: 0; padding: var(--sp-2); max-height: 200px; overflow: auto; background: var(--color-bg-alt); border: 1px solid var(--color-border); border-radius: var(--r-1); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-1); line-height: 1.55; color: var(--color-text-main); }
 .obs-note { font-size: var(--fs-1); color: var(--color-text-muted); }
 .lg-drawer-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-4); }
+@media (max-width: 1280px) {
+  .lg-tbl .c-endpoint, .lg-tbl .c-saved { display: none; }
+}
 @media (max-width: 760px) {
-  .lg-tbl .c-combo, .lg-tbl .c-cache, .lg-tbl .c-in, .lg-tbl .c-out, .lg-tbl .prov, .lg-tbl th:nth-child(4) { display: none; }
+  .lg-tbl .c-combo, .lg-tbl .c-cache, .lg-tbl .c-in, .lg-tbl .c-out, .lg-tbl .prov, .lg-tbl .c-prov, .lg-tbl .c-key, .lg-tbl .c-acct, .lg-tbl .c-endpoint, .lg-tbl .c-saved { display: none; }
   .lg-tbl .model { max-width: 128px; }
   .lg-tbl { min-width: 0; }
   .lg-tbl td, .lg-tbl th { padding-left: 6px; padding-right: 6px; }
@@ -303,6 +307,16 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
   const providerOf = (r) => r.provider || '(unrouted)';
   const modelOf = (r) => r.routed_model || r.model || '(none)';
   const comboOf = (r) => r.combo || '(none)';
+  const requesterOf = (r) => r.requester || '(no key)';
+  const accountOf = (r) => r.account || '(none)';
+  const endpointOf = (r) => r.endpoint || '(unknown)';
+  const maskIp = (ip) => {
+    const s = String(ip || '');
+    if (!s) return '—';
+    if (s.includes(':')) return s.split(':').slice(0, 2).join(':') + ':…';
+    const parts = s.split('.');
+    return parts.length === 4 ? parts.slice(0, 3).join('.') + '.*' : s;
+  };
   const keyOf = (r) => String(N(r.ts_ms)) + '|' + modelOf(r) + '|' + N(r.status) + '|' + providerOf(r);
 
   async function mountLogs(host) {
@@ -319,17 +333,22 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       { key: 'ts', label: 'Time', sortable: true },
       { key: 'status', label: 'Status', sortable: true },
       { key: 'model', label: 'Model', sortable: true },
-      { key: 'provider', label: 'Provider', sortable: true },
+      { key: 'provider', label: 'Provider', sortable: true, cls: 'c-prov' },
       { key: 'combo', label: 'Combo', sortable: true, cls: 'c-combo' },
+      { key: 'requester', label: 'API key', sortable: true, cls: 'c-key' },
+      { key: 'account', label: 'Account', sortable: true, cls: 'c-acct' },
+      { key: 'endpoint', label: 'Endpoint', sortable: true, cls: 'c-endpoint' },
       { key: 'in', label: 'In', sortable: true, align: 'right', cls: 'c-in' },
       { key: 'out', label: 'Out', sortable: true, align: 'right', cls: 'c-out' },
       { key: 'cache', label: 'Cache', sortable: true, align: 'right', cls: 'c-cache' },
+      { key: 'saved', label: 'Saved', sortable: true, align: 'right', cls: 'c-saved' },
       { key: 'latency', label: 'Latency', sortable: true, align: 'right' },
     ];
     const sortVal = (r, k) => ({
       ts: N(r.ts_ms), status: N(r.status), model: modelOf(r), provider: providerOf(r),
-      combo: comboOf(r), in: N(r.prompt_tokens), out: N(r.completion_tokens),
-      cache: N(r.cache_read_tokens), latency: N(r.latency_ms),
+      combo: comboOf(r), requester: requesterOf(r), account: accountOf(r),
+      endpoint: endpointOf(r), in: N(r.prompt_tokens), out: N(r.completion_tokens),
+      cache: N(r.cache_read_tokens), saved: N(r.tokens_saved), latency: N(r.latency_ms),
     }[k]);
 
     function LogsApp() {
@@ -344,7 +363,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       const [q, setQ] = useState('');
       const [seg, setSeg] = useState('all');
       const [win, setWin] = useState('all');
-      const [filters, setFilters] = useState({ status: [], provider: [], combo: [], model: [], streamOnly: false });
+      const [filters, setFilters] = useState({ status: [], provider: [], combo: [], model: [],
+        requester: [], account: [], endpoint: [], streamOnly: false });
       const [filtersOpen, setFiltersOpen] = useState(false);
       const [facetQ, setFacetQ] = useState('');
       const [sort, setSort] = useState({ key: 'ts', dir: 'desc' });
@@ -354,7 +374,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       const wrapRef = useRef(null);
       const stateRef = useRef({});
       const facetCount = filters.status.length + filters.provider.length +
-        filters.combo.length + filters.model.length + (filters.streamOnly ? 1 : 0);
+        filters.combo.length + filters.model.length + filters.requester.length +
+        filters.account.length + filters.endpoint.length + (filters.streamOnly ? 1 : 0);
       const filtersActive = facetCount > 0 || !!q || seg !== 'all' || win !== 'all';
       stateRef.current = { live, filtersActive };
 
@@ -420,6 +441,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         if (filters.provider.length && !filters.provider.includes(providerOf(r))) return false;
         if (filters.combo.length && !filters.combo.includes(comboOf(r))) return false;
         if (filters.model.length && !filters.model.includes(modelOf(r))) return false;
+        if (filters.requester.length && !filters.requester.includes(requesterOf(r))) return false;
+        if (filters.account.length && !filters.account.includes(accountOf(r))) return false;
+        if (filters.endpoint.length && !filters.endpoint.includes(endpointOf(r))) return false;
         if (q) {
           const hay = [r.model, r.routed_model, r.provider, r.combo, r.endpoint, r.requester, r.account]
             .filter(Boolean).join(' ').toLowerCase();
@@ -443,7 +467,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         for (const r of rows) {
           const k = group === 'status' ? Math.floor(N(r.status) / 100) + 'xx'
             : group === 'provider' ? providerOf(r)
-            : group === 'combo' ? comboOf(r) : modelOf(r);
+            : group === 'combo' ? comboOf(r)
+            : group === 'requester' ? requesterOf(r)
+            : group === 'account' ? accountOf(r)
+            : group === 'endpoint' ? endpointOf(r) : modelOf(r);
           map.set(k, (map.get(k) || 0) + 1);
         }
         return [...map.entries()]
@@ -456,11 +483,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       }));
       const clearAll = () => {
         setQ(''); setSeg('all'); setWin('all');
-        setFilters({ status: [], provider: [], combo: [], model: [], streamOnly: false });
+        setFilters({ status: [], provider: [], combo: [], model: [],
+          requester: [], account: [], endpoint: [], streamOnly: false });
       };
       const onSort = (key) => setSort((s) => s.key === key
         ? { key, dir: s.dir === 'asc' ? 'desc' : 'asc' }
-        : { key, dir: key === 'model' || key === 'provider' || key === 'combo' ? 'asc' : 'desc' });
+        : { key, dir: ['model', 'provider', 'combo', 'requester', 'account', 'endpoint'].includes(key) ? 'asc' : 'desc' });
 
       const doExport = async () => {
         const p = new URLSearchParams({ limit: '1000', format: exportFmt, durable: '1' });
@@ -523,6 +551,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         ...filters.provider.map((v) => ['provider', v]),
         ...filters.combo.map((v) => ['combo', v]),
         ...filters.model.map((v) => ['model', v]),
+        ...filters.requester.map((v) => ['requester', v]),
+        ...filters.account.map((v) => ['account', v]),
+        ...filters.endpoint.map((v) => ['endpoint', v]),
         ...(filters.streamOnly ? [['streamOnly', 'stream only']] : []),
       ];
 
@@ -542,7 +573,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         if (r.endpoint) req.endpoint = r.endpoint;
         req.stream = !!r.stream;
         if (r.requester) req.requester = r.requester;
-        if (r.client_ip) req.client_ip = r.client_ip;
+        if (r.client_ip) req.client_ip = maskIp(r.client_ip);
         if (r.reasoning_effort) req.reasoning_effort = r.reasoning_effort;
         const res = { status: st, latency_ms: lat };
         if (r.provider) res.provider = r.provider;
@@ -563,16 +594,20 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             ${kv('Endpoint', r.endpoint || '—')}
             ${kv('Model asked', r.model || '—')}
             ${r.routed_model && r.routed_model !== r.model ? kv('Served as', r.routed_model) : null}
-            ${kv('Provider', providerOf(r) + (r.account ? ' · ' + r.account : ''))}
+            ${kv('Provider', providerOf(r))}
+            ${kv('Account', r.account || '—')}
             ${kv('Combo', r.combo || '—')}
-            ${kv('Requester', r.requester || '—')}
-            ${kv('Client IP', r.client_ip || '—')}
+            ${kv('API key', r.requester || '—')}
+            ${kv('Client IP', maskIp(r.client_ip))}
+            ${kv('Reasoning effort', r.reasoning_effort || '—')}
             ${kv('Stream', r.stream ? 'yes' : 'no')}
             ${kv('Tokens in', fmtExact(r.prompt_tokens))}
             ${kv('Tokens out', fmtExact(r.completion_tokens) +
               (N(r.reasoning_tokens) ? ` · ${fmtExact(r.reasoning_tokens)} reasoning` : ''))}
             ${kv('Cache read', N(r.cache_read_tokens) ? fmtExact(r.cache_read_tokens) : 'not reported')}
             ${kv('Cache write', N(r.cache_write_tokens) ? fmtExact(r.cache_write_tokens) : 'not reported')}
+            ${kv('Reasoning tokens', N(r.reasoning_tokens) ? fmtExact(r.reasoning_tokens) : 'not reported')}
+            ${kv('Tokens saved', N(r.tokens_saved) ? fmtExact(r.tokens_saved) : '—')}
             ${kv('Compressed', r.compressed ? `yes · ${fmtExact(r.tokens_saved)} tokens saved` : 'no')}
           </div>
           <div class="obs-sec-h">Timing <span class="obs-note">across ${fmtExact(stats.n)} filtered requests</span></div>
@@ -593,14 +628,14 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               <${IconButton} icon="content_copy" title="Copy request"
                 onClick=${() => copyText(JSON.stringify(req, null, 2))} />
             </div>
-            <pre>${JSON.stringify(req, null, 2)}</pre>
+            <pre tabindex="0" aria-label="Request JSON">${JSON.stringify(req, null, 2)}</pre>
           </div>
           <div class="obs-json">
             <div class="obs-sec-h">Response JSON
               <${IconButton} icon="content_copy" title="Copy response"
                 onClick=${() => copyText(JSON.stringify(res, null, 2))} />
             </div>
-            <pre>${JSON.stringify(res, null, 2)}</pre>
+            <pre tabindex="0" aria-label="Response JSON">${JSON.stringify(res, null, 2)}</pre>
           </div>
           <div class="obs-note">The ring keeps no bodies — these blocks are the record's request and response halves, nothing inferred.</div>
           <div class="lg-drawer-actions">
@@ -613,6 +648,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             <${Button} variant="ghost" icon="filter_alt"
               onClick=${() => { setFilters((f) => ({ ...f, model: [modelOf(r)] })); setSel(null); }}>
               Filter to model</${Button}>
+            ${r.requester ? html`<${Button} variant="ghost" icon="key"
+              onClick=${() => { setFilters((f) => ({ ...f, requester: [requesterOf(r)] })); setSel(null); }}>
+              Filter to API key</${Button}>` : null}
+            ${r.account ? html`<${Button} variant="ghost" icon="account_circle"
+              onClick=${() => { setFilters((f) => ({ ...f, account: [accountOf(r)] })); setSel(null); }}>
+              Filter to account</${Button}>` : null}
           </div>`;
       })() : null;
 
@@ -629,7 +670,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           <div class="ui-card lg-card">
             <${Toolbar} label="Log filters" wrap>
               <${Search} id="lg-q" label="Search requests" value=${q} onInput=${setQ}
-                placeholder="Model, provider, combo, endpoint…  ( / )" />
+                placeholder="Model, provider, API key, account, endpoint…  ( / )" />
               <${Segmented} label="Status" value=${seg} onChange=${setSeg} options=${[
                 { value: 'all', label: 'All' },
                 { value: 'errors', label: 'Errors' },
@@ -655,6 +696,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                       ${facetGroup('provider', 'Provider')}
                       ${facetGroup('combo', 'Combo')}
                       ${facetGroup('model', 'Model')}
+                      ${facetGroup('requester', 'API key')}
+                      ${facetGroup('account', 'Account')}
+                      ${facetGroup('endpoint', 'Endpoint')}
                     </div>
                     <label class="lg-check">
                       <input type="checkbox" checked=${filters.streamOnly}
@@ -759,14 +803,21 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                                   </td>
                                   <td class="prov" title=${providerOf(r)}>${providerOf(r)}</td>
                                   <td class="lg-combo c-combo" title=${comboOf(r)}>${r.combo || '—'}</td>
+                                  <td class="lg-key c-key" title=${requesterOf(r)}>${r.requester || '—'}</td>
+                                  <td class="lg-acct c-acct" title=${accountOf(r)}>${r.account || '—'}</td>
+                                  <td class="lg-endpoint c-endpoint" title=${endpointOf(r)}>${r.endpoint || '—'}</td>
                                   <td class="num c-in" title=${'input ' + fmtExact(tin)}>
                                     ${tin ? fmtCompact(tin) : '—'}</td>
                                   <td class="num c-out" title=${'output ' + fmtExact(tout) +
                                     (N(r.reasoning_tokens) ? ` · ${fmtExact(r.reasoning_tokens)} reasoning` : '')}>
                                     ${tout ? fmtCompact(tout) : '—'}</td>
                                   <td class=${'num c-cache' + (tcache ? ' cache-hit' : '')}
-                                    title=${'cache read ' + (tcache ? fmtExact(tcache) : 'not reported')}>
+                                    title=${'cache read ' + (tcache ? fmtExact(tcache) : 'not reported') +
+                                      ' · cache write ' + (N(r.cache_write_tokens) ? fmtExact(r.cache_write_tokens) : 'not reported')}>
                                     ${tcache ? fmtCompact(tcache) : '—'}</td>
+                                  <td class="num c-saved"
+                                    title=${'tokens saved by compression ' + (N(r.tokens_saved) ? fmtExact(r.tokens_saved) : '—')}>
+                                    ${N(r.tokens_saved) ? fmtCompact(r.tokens_saved) : '—'}</td>
                                   <td class="num">${nMs(r.latency_ms)}</td>
                                 </tr>`;
                             })}

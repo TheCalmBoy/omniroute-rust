@@ -229,7 +229,7 @@
     try {
       const res = await api('/v1/provider-quotas');
       state.accounts = (res && res.accounts) || [];
-      state.totals = (res && res.totals) || { total: state.accounts.length };
+      state.totals = (res && (res.summary || res.totals)) || { total: state.accounts.length };
       state.error = null;
     } catch (e) {
       state.error = (e && e.message) || 'Could not read provider quotas';

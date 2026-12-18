@@ -535,7 +535,7 @@
       </dl>
       ${lastErr ? `<div class="pv-tile-err" title="${esc(lastErr)}">${esc(lastErr)}</div>` : ''}
       <div class="pv-tile-foot">
-        <span class="ui-small ui-muted">${esc(g.p.free ? 'free tier' : 'paid')}</span>
+        <span class="ui-small ui-muted">${esc(g.p.freeTier ? 'free tier' : 'paid')}</span>
         <button class="pv-test" data-act="testall" data-mode="provider" data-provider="${esc(g.id)}">Test</button>
       </div>
     </article>`;
@@ -584,7 +584,7 @@
     const has = (p, re) => (p.serviceKinds || []).some((k) => re.test(k));
     const oauth = all.filter((p) => has(p, /oauth/i)).length;
     const key = Math.max(0, total - oauth);
-    const free = all.filter((p) => p.free).length;
+    const free = all.filter((p) => p.freeTier).length;
     const models = new Set();
     v.groups.forEach((g) => (g.p.models || []).forEach((m) => models.add(g.id + '/' + m)));
     const cell = (label, val, cls) => `<span class="pv-leg ${cls || ''}"><b class="num">${val}</b>${esc(label)}</span>`;
