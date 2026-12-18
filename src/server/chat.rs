@@ -114,11 +114,11 @@ async fn run(
     };
     // Secret redaction: mask before compression/translation/dispatch so
     // only labels ever reach the provider, logs or cache-affinity hashing.
-    let redaction = match crate::server::secret_redaction::mask_request(&state, &headers, &mut body)
-    {
-        Ok(outcome) => outcome,
-        Err(e) => return e.into(),
-    };
+    let redaction =
+        match crate::server::secret_redaction::mask_request(&state, &headers, &mut body, true) {
+            Ok(outcome) => outcome,
+            Err(e) => return e.into(),
+        };
     let stream = stream_flag(&body);
     let compression_header = headers
         .get("x-omniroute-compression")
@@ -332,20 +332,23 @@ async fn passthrough(
         // body is forwarded untouched — redaction is a JSON-content
         // feature and rewriting multipart framing would corrupt uploads.
         if let Ok(mut body) = parse_body(&bytes) {
-            let redaction =
-                match crate::server::secret_redaction::mask_request(&state, &headers, &mut body) {
-                    Ok(outcome) => outcome,
-                    Err(e) => return e.into(),
-                };
-            let response = forward_single_provider(
-                state,
-                provider,
-                sub,
-                Bytes::from(body.to_string()),
-                None,
-                reqwest::Method::POST,
-            )
-            .await;
+            let redaction = match crate::server::secret_redaction::mask_request(
+                &state, &headers, &mut body, false,
+            ) {
+                Ok(outcome) => outcome,
+                Err(e) => return e.into(),
+            };
+            // Verbatim unless masking actually changed the body:
+            // reserializing collapses duplicate keys and loses >2^53
+            // integer precision on a feature that is off by default.
+            let forwarded = if redaction.is_some() {
+                Bytes::from(body.to_string())
+            } else {
+                bytes.clone()
+            };
+            let response =
+                forward_single_provider(state, provider, sub, forwarded, None, reqwest::Method::POST)
+                    .await;
             return match redaction {
                 Some(outcome) => {
                     crate::server::secret_redaction::restore_response(response, outcome)
@@ -378,20 +381,18 @@ async fn passthrough(
             return crate::errors::ApiError::model_not_allowed(&entry.name, &model).into();
         }
     }
-    let redaction = match crate::server::secret_redaction::mask_request(&state, &headers, &mut body)
-    {
-        Ok(outcome) => outcome,
-        Err(e) => return e.into(),
+    let redaction =
+        match crate::server::secret_redaction::mask_request(&state, &headers, &mut body, false) {
+            Ok(outcome) => outcome,
+            Err(e) => return e.into(),
+        };
+    let forwarded = if redaction.is_some() {
+        Bytes::from(body.to_string())
+    } else {
+        bytes.clone()
     };
-    let response = forward_single_provider(
-        state,
-        provider,
-        sub,
-        Bytes::from(body.to_string()),
-        None,
-        reqwest::Method::POST,
-    )
-    .await;
+    let response =
+        forward_single_provider(state, provider, sub, forwarded, None, reqwest::Method::POST).await;
     match redaction {
         Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
         None => response,
@@ -777,10 +778,17 @@ pub async fn passthrough_search(
     let mut redaction = None;
     let bytes = match parse_body(&bytes.0) {
         Ok(mut body) => {
-            match crate::server::secret_redaction::mask_request(&state, &headers, &mut body) {
+            match crate::server::secret_redaction::mask_request(
+                &state, &headers, &mut body, false,
+            ) {
                 Ok(outcome) => {
+                    let forwarded = if outcome.is_some() {
+                        Bytes::from(body.to_string())
+                    } else {
+                        bytes.0.clone()
+                    };
                     redaction = outcome;
-                    Bytes::from(body.to_string())
+                    forwarded
                 }
                 Err(e) => return e.into(),
             }
@@ -1055,10 +1063,17 @@ async fn passthrough_raw(
     let bytes = if ct.as_deref().is_some_and(|c| c.contains("json")) {
         match parse_body(&bytes) {
             Ok(mut body) => {
-                match crate::server::secret_redaction::mask_request(&state, &headers, &mut body) {
+                match crate::server::secret_redaction::mask_request(
+                    &state, &headers, &mut body, false,
+                ) {
                     Ok(outcome) => {
+                        let forwarded = if outcome.is_some() {
+                            Bytes::from(body.to_string())
+                        } else {
+                            bytes.clone()
+                        };
                         redaction = outcome;
-                        Bytes::from(body.to_string())
+                        forwarded
                     }
                     Err(e) => return e.into(),
                 }

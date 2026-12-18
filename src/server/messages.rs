@@ -32,7 +32,7 @@ pub async fn messages(
     }
     let stream = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     // Secret redaction, same funnel rule as the OpenAI-shaped handlers.
-    let redaction = match crate::server::secret_redaction::mask_request(&state, &headers, &mut body)
+    let redaction = match crate::server::secret_redaction::mask_request(&state, &headers, &mut body, true)
     {
         Ok(outcome) => outcome,
         Err(e) => return e.into(),

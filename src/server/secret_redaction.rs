@@ -709,7 +709,7 @@ fn inject_model_note(body: &mut Value) {
                 s.push_str(MODEL_NOTE);
                 return;
             }
-            Value::Array(blocks) => {
+            Value::Array(blocks) if blocks.iter().all(Value::is_object) => {
                 blocks.push(json!({ "type": "text", "text": MODEL_NOTE }));
                 return;
             }
@@ -726,6 +726,13 @@ fn inject_model_note(body: &mut Value) {
     // system messages, so the operator's own prompt keeps its position.
     for key in ["messages", "input"] {
         if let Some(Value::Array(rows)) = body.get_mut(key) {
+            // Chat-shaped only: an embeddings `input` array holds strings
+            // or token arrays, and inserting a system-message object into
+            // it corrupts the request. Responses `input` items and chat
+            // `messages` are objects.
+            if !rows.iter().all(Value::is_object) {
+                continue;
+            }
             let at = rows
                 .iter()
                 .rposition(|m| m.get("role").and_then(Value::as_str) == Some("system"))
@@ -751,6 +758,7 @@ pub fn mask_request(
     state: &AppState,
     headers: &HeaderMap,
     body: &mut Value,
+    inject_note: bool,
 ) -> Result<Option<MaskOutcome>, ApiError> {
     let key_id = crate::server::auth::bearer_of(headers)
         .and_then(|k| state.api_keys.by_key(&k))
@@ -784,7 +792,12 @@ pub fn mask_request(
             ),
         ));
     }
-    inject_model_note(body);
+    // The note is for a model reading a conversation; passthrough,
+    // search and raw surfaces have no conversation to annotate (and an
+    // embeddings `input` array must never gain a system object).
+    if inject_note {
+        inject_model_note(body);
+    }
     Ok(Some(MaskOutcome {
         restore: mode == "vault" && cfg.storage == "ram",
         restore_tool_args: cfg.restore_tool_args,
@@ -1166,7 +1179,10 @@ pub async fn put_config(
     };
     // Merge onto the current document: a panel sending only what changed
     // must not reset the rest to defaults.
-    let incoming = merge_put(&state.secret_redaction.get(), &patch);
+    let incoming = match merge_put(&state.secret_redaction.get(), &patch) {
+        Ok(c) => c,
+        Err(e) => return e.into(),
+    };
     match state.secret_redaction.replace(incoming) {
         Ok(saved) => {
             state.audit(
@@ -1184,14 +1200,20 @@ pub async fn put_config(
 }
 
 /// Merge a PUT body onto the current config (see `put_config`).
-pub fn merge_put(current: &SecretRedactionConfig, patch: &Map<String, Value>) -> SecretRedactionConfig {
+/// A wrong-typed field is a 400 with no state change — never a silent
+/// reset to disabled defaults, which would turn redaction off on a typo.
+pub fn merge_put(
+    current: &SecretRedactionConfig,
+    patch: &Map<String, Value>,
+) -> Result<SecretRedactionConfig, ApiError> {
     let mut base = serde_json::to_value(current).unwrap_or_else(|_| json!({}));
     if let Value::Object(object) = &mut base {
         for (key, value) in patch {
             object.insert(key.clone(), value.clone());
         }
     }
-    serde_json::from_value(base).unwrap_or_default()
+    serde_json::from_value(base)
+        .map_err(|e| ApiError::new(400, format!("invalid secret-redaction config: {e}")))
 }
 
 #[cfg(test)]
@@ -1380,6 +1402,53 @@ mod tests {
                 .contains(&label),
             "tool args keep the label"
         );
+    }
+
+    #[test]
+    fn model_note_never_corrupts_embeddings_input() {
+        for input in [
+            json!(["embed sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"]),
+            json!([[1, 2, 3], [4, 5]]),
+            json!(["a", { "role": "user", "content": "b" }]),
+        ] {
+            let mut body = json!({ "model": "m", "input": input });
+            let before = body.clone();
+            inject_model_note(&mut body);
+            assert_eq!(body, before, "non-chat input array must be untouched");
+        }
+        // Responses-shaped input items do get the note.
+        let mut body = json!({
+            "input": [{ "role": "user", "content": "hi" }]
+        });
+        inject_model_note(&mut body);
+        let rows = body["input"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["role"], "system");
+        // A `system` array of strings is not Anthropic blocks.
+        let mut body = json!({ "system": ["a", "b"], "messages": [] });
+        inject_model_note(&mut body);
+        assert_eq!(body["system"], json!(["a", "b"]));
+    }
+
+    #[test]
+    fn merge_put_rejects_wrong_typed_fields() {
+        let mut current = cfg();
+        current.mode = "block".into();
+        for patch in [
+            json!({ "enabled": "yes" }),
+            json!({ "categories": { "pii": "yes" } }),
+            json!({ "overrides": { "key_1": { "enabled": 1 } } }),
+            json!({ "restore_tool_args": null }),
+        ] {
+            let patch = patch.as_object().unwrap().clone();
+            let err = merge_put(&current, &patch).unwrap_err();
+            assert_eq!(err.status, 400, "{patch:?}");
+        }
+        // A valid partial patch preserves untouched fields.
+        let patch = json!({ "mode": "placeholder" }).as_object().unwrap().clone();
+        let merged = merge_put(&current, &patch).unwrap();
+        assert!(merged.enabled);
+        assert_eq!(merged.mode, "placeholder");
     }
 
     #[test]
