@@ -812,11 +812,20 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                 .map(|_| ())
                 .map_err(|e| format!("invalid provider connections document: {e}"))
         }
-        "provider-connection-extras.json" => serde_json::from_str::<
-            std::collections::HashMap<String, crate::server::providers_admin::ConnectionExtras>,
-        >(text)
-        .map(|_| ())
-        .map_err(|e| format!("invalid connection extras document: {e}")),
+        "provider-connection-extras.json" => {
+            let rows = serde_json::from_str::<std::collections::HashMap<
+                String,
+                crate::server::providers_admin::ConnectionExtras,
+            >>(text)
+            .map_err(|e| format!("invalid connection extras document: {e}"))?;
+            // A masked header value in a restore would overwrite the real
+            // secret with its own mask, exactly as in the extras PUT.
+            for extras in rows.values() {
+                crate::server::providers_admin::reject_masked_header_values(&extras.headers)
+                    .map_err(|e| format!("invalid connection extras document: {e}"))?;
+            }
+            Ok(())
+        }
         "api-keys.json" => serde_json::from_str::<Vec<crate::server::security::ApiKeyEntry>>(text)
             .map(|_| ())
             .map_err(|e| format!("invalid api keys document: {e}")),

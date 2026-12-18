@@ -248,6 +248,31 @@ pub fn mask_header_value(value: &str) -> String {
     }
 }
 
+/// The mask marker every read surface substitutes for a secret value.
+pub const MASK_MARKER: &str = "••••";
+
+/// Refuse a header value that still carries the mask marker.
+///
+/// Reads mask values (`acme••••oken`, or plain `••••` when short), so a
+/// client that round-trips a GET into the replace-all PUT would otherwise
+/// overwrite the real secret with its own mask — destroying the credential
+/// while reporting success. The dashboard already refuses this client-side
+/// (Eli PRs #29/#31); this is the server-side guard behind it. A genuine
+/// value containing four consecutive bullets is rejected too: it is
+/// indistinguishable from a mask, and re-entering it differently is cheap
+/// next to silently losing the secret.
+pub fn reject_masked_header_values(headers: &[ConnectionHeader]) -> Result<(), String> {
+    for h in headers {
+        if h.value.contains(MASK_MARKER) {
+            return Err(format!(
+                "header '{}' value looks masked (contains {MASK_MARKER}); re-enter the real value instead of the masked one",
+                h.name.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Header view for a JSON response: names verbatim, values masked.
 pub fn mask_headers(headers: &[ConnectionHeader]) -> Vec<(String, String)> {
     headers
@@ -808,8 +833,10 @@ impl ProviderConnectionStore {
     }
 
     /// Replace a connection's extras. Headers are sanitized here, so an
-    /// injection payload never reaches disk.
+    /// injection payload never reaches disk, and a masked value is refused
+    /// here too so no caller can overwrite a secret with its own mask.
     pub fn set_extras(&self, id: &str, extras: ConnectionExtras) -> Result<(), String> {
+        reject_masked_header_values(&extras.headers)?;
         let mut snapshot = self
             .extras
             .read()
@@ -1193,8 +1220,9 @@ pub async fn provider_connection_extras_get(
 ///
 /// Body: `{"headers":[{"name","value"}],"timeoutMs":N}` or a bare header array.
 /// Returns 400 with the offending entry's reason when a name or value fails the
-/// injection guard, so the operator learns what to fix instead of having it
-/// silently dropped.
+/// injection guard, and likewise when a value still carries the `••••` mask
+/// from a read — a replace-all PUT must never overwrite a secret with its
+/// own mask.
 pub async fn provider_connection_extras_put(
     State(state): State<Arc<crate::server::AppState>>,
     headers: axum::http::HeaderMap,
@@ -1212,6 +1240,9 @@ pub async fn provider_connection_extras_put(
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
     if let Err(e) = sanitize_headers(&extras.headers) {
+        return crate::errors::ApiError::new(400, e).into();
+    }
+    if let Err(e) = reject_masked_header_values(&extras.headers) {
         return crate::errors::ApiError::new(400, e).into();
     }
     if let Err(e) = state.provider_connections.set_extras(&id, extras) {
@@ -1429,6 +1460,43 @@ mod header_guard_tests {
         let raw =
             std::fs::read_to_string(dir.path().join("provider-connection-extras.json")).unwrap();
         assert!(!raw.contains("acme-secret-token"));
+    }
+
+    #[test]
+    fn masked_header_values_are_refused_before_they_can_overwrite_a_secret() {
+        // Both mask shapes a read can produce: short and first/last-4.
+        for masked in ["••••", "acme••••oken"] {
+            let headers = vec![ConnectionHeader {
+                name: "X-Tenant".into(),
+                value: masked.into(),
+            }];
+            let err = reject_masked_header_values(&headers)
+                .expect_err("a masked value must be refused");
+            assert!(err.contains("X-Tenant") && err.contains("masked"), "{err}");
+        }
+        // Real values, blanks, and a stray bullet or three pass.
+        for ok in ["acme-secret-token", "", "a•b••c•••d"] {
+            let headers = vec![ConnectionHeader {
+                name: "X-Tenant".into(),
+                value: ok.into(),
+            }];
+            assert!(reject_masked_header_values(&headers).is_ok(), "{ok:?}");
+        }
+        // The store refuses too, and the previously stored secret survives.
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        let real = ConnectionExtras {
+            headers: vec![ConnectionHeader {
+                name: "X-Tenant".into(),
+                value: "acme-secret-token".into(),
+            }],
+            timeout_ms: None,
+        };
+        store.set_extras("conn-1", real.clone()).unwrap();
+        let mut masked = real.clone();
+        masked.headers[0].value = "acme••••oken".into();
+        assert!(store.set_extras("conn-1", masked).is_err());
+        assert_eq!(store.extras("conn-1"), real, "the real secret must survive");
     }
 
     #[test]
