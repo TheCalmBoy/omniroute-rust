@@ -163,6 +163,9 @@ pub enum SelectionReason {
     RoundRobin,
     /// Only one eligible account.
     OnlyAccount,
+    /// Combo step pinned this connection (`connection_id` on the step);
+    /// smart selection was not consulted for the step.
+    StepPinned,
 }
 
 impl SelectionReason {
@@ -176,6 +179,7 @@ impl SelectionReason {
             Self::Headroom => "headroom",
             Self::RoundRobin => "round-robin",
             Self::OnlyAccount => "only-account",
+            Self::StepPinned => "step-pinned",
         }
     }
 }
