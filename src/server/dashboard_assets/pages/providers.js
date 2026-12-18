@@ -588,8 +588,8 @@
               <${IconButton} icon="list" title="Models" onClick=${() => od({ kind:'models', conn:c })} />
               <${IconButton} icon="edit" title="Edit connection" onClick=${() => od({ kind:'conn', conn:c })} />
               <${IconButton} icon="lan" title="Egress proxy" onClick=${() => od({ kind:'conn', conn:c, focusProxy:true })} />
-              <${IconButton} icon="delete" title="Delete connection" onClick=${() => {
-                if (!window.confirm('Delete the connection "' + (c.name || c.id) + '" of ' + c.provider + '?')) return;
+              <${IconButton} icon="delete" title="Delete connection" onClick=${(e) => {
+                if (!window.uiArmConfirm(e.currentTarget)) return;
                 doAct('del', async () => { await api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' });
                   say('Connection deleted'); reload(); }); }} />
             </div>
@@ -625,8 +625,8 @@
                 say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); reload(); })} />
               <${IconButton} icon="list" title="Models" onClick=${() => od({ kind:'models', conn:c })} />
               <${IconButton} icon="edit" title="Edit connection" onClick=${() => od({ kind:'conn', conn:c })} />
-              <${IconButton} icon="delete" title="Delete connection" onClick=${() => {
-                if (!window.confirm('Delete the connection "' + (c.name || c.id) + '"?')) return;
+              <${IconButton} icon="delete" title="Delete connection" onClick=${(e) => {
+                if (!window.uiArmConfirm(e.currentTarget)) return;
                 doAct('del', async () => { await api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' });
                   say('Connection deleted'); reload(); }); }} />
             </div></article>`; };
@@ -656,8 +656,8 @@
         const setModelHidden = (m, hide) => doAct('mhide', async () => {
           const targets = g.conns.filter((c) =>
             arr(c.hiddenModels || c.hidden_models).includes(m) !== hide);
-          if (targets.length > 20 && !window.confirm((hide ? 'Hide ' : 'Show ') + m
-            + ' on ' + targets.length + ' accounts?')) return;
+          if (targets.length > 20 && !await window.uiConfirmDialog((hide ? 'Hide ' : 'Show ') + m,
+            (hide ? 'Hide ' : 'Show ') + m + ' on ' + targets.length + ' accounts?', hide ? 'Hide' : 'Show')) return;
           const r = await batchVisibility(hide ? 'hide' : 'show', [m], { provider:g.id });
           say((hide ? 'Hidden ' : 'Shown ') + m + ' on ' + r.connections_updated
             + '/' + r.connections_matched + ' account(s)'); reload(); });
@@ -791,8 +791,8 @@
                 <${Button} variant="ghost" sm onClick=${() => bulk('bsync', async (c) => {
                   const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
                   if (!r || !r.ok) throw new Error((r && r.detail) || 'sync failed'); }, 'Synced')}>Sync models<//>
-                <${Button} variant="ghost" sm onClick=${() => {
-                  if (!window.confirm('Delete ' + sel.size + ' selected connection(s)?')) return;
+                <${Button} variant="ghost" sm onClick=${(e) => {
+                  if (!window.uiArmConfirm(e.currentTarget)) return;
                   bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete<//>
                 <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
               </div>`}
@@ -1340,9 +1340,9 @@
         const testable = cards.filter((y) => !y.hidden);
         const testAll = async () => {
           if (m.testing || !testable.length) return;
-          if (!window.confirm('Test ' + testable.length + ' visible model'
-            + (testable.length === 1 ? '' : 's')
-            + '? Each test sends one upstream request, run sequentially — this can take a while and may cost quota.')) return;
+          if (!await window.uiConfirmDialog('Test visible models',
+            'Test ' + testable.length + ' visible model' + (testable.length === 1 ? '' : 's')
+            + '? Each test sends one upstream request, run sequentially — this can take a while and may cost quota.', 'Test')) return;
           setM((s) => ({ ...s, testing:true }));
           let ok = 0, fail = 0;
           for (const x of testable) {
@@ -1418,7 +1418,7 @@
                   <${IconButton} icon="edit" title="Edit model details"
                     onClick=${() => setDrawer({ kind:'model-edit', provider:view.provider, model:x.model, meta:caps })} />
                   ${x.source === 'manual' && html`<${IconButton} icon="delete" title="Remove this manual model"
-                    onClick=${() => { if (!window.confirm('Remove the manual model "' + x.model + '"?')) return;
+                    onClick=${(e) => { if (!window.uiArmConfirm(e.currentTarget, 'Confirm remove')) return;
                       act('mdel', async () => {
                         await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/models/'
                           + encodeURIComponent(x.model), { method:'DELETE' });

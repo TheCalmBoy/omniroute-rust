@@ -401,6 +401,57 @@
         (win.page >= win.pages - 1 ? ' disabled' : '') + '>Next</button></nav>';
   }
 
+
+  // Inline destructive confirm: first click arms the button itself (red
+  // "Confirm delete"), second click within 4s runs the action, timeout or
+  // blur disarms. No native popups anywhere in the dashboard.
+  window.uiArmConfirm = function (btn, label) {
+    if (!btn) return true;
+    if (btn.dataset.armed === '1') {
+      clearTimeout(Number(btn.dataset.armTimer) || 0);
+      delete btn.dataset.armed; delete btn.dataset.armTimer;
+      btn.classList.remove('ui-armed');
+      if (btn.dataset.armHtml != null) { btn.innerHTML = btn.dataset.armHtml; delete btn.dataset.armHtml; }
+      if (btn.dataset.armLabel != null) { btn.setAttribute('aria-label', btn.dataset.armLabel); delete btn.dataset.armLabel; }
+      return true;
+    }
+    btn.dataset.armed = '1';
+    btn.dataset.armHtml = btn.innerHTML;
+    btn.dataset.armLabel = btn.getAttribute('aria-label') || '';
+    btn.classList.add('ui-armed');
+    btn.textContent = label || 'Confirm delete';
+    btn.setAttribute('aria-label', (label || 'Confirm delete') + ' — click again to confirm');
+    announce((label || 'Confirm delete') + ' — click again within 4 seconds to confirm, or it cancels.', true);
+    const disarm = () => {
+      if (btn.dataset.armed !== '1') return;
+      delete btn.dataset.armed; delete btn.dataset.armTimer;
+      btn.classList.remove('ui-armed');
+      if (btn.dataset.armHtml != null) { btn.innerHTML = btn.dataset.armHtml; delete btn.dataset.armHtml; }
+      if (btn.dataset.armLabel != null) { btn.setAttribute('aria-label', btn.dataset.armLabel); delete btn.dataset.armLabel; }
+    };
+    btn.dataset.armTimer = String(setTimeout(disarm, 4000));
+    btn.addEventListener('blur', () => setTimeout(disarm, 150), { once: true });
+    return false;
+  };
+
+  // Non-destructive confirmations use the shared modal, never window.confirm.
+  window.uiConfirmDialog = function (title, text, actionLabel) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+      openDialog({ kind: 'modal', title: title || 'Confirm',
+        body: '<p class="ui-small">' + escHtml(text || '') + '</p>',
+        foot: '<button type="button" class="ui-btn ghost" data-confirm="cancel">Cancel</button>' +
+          '<button type="button" class="ui-btn danger" data-confirm="ok">' + escHtml(actionLabel || 'Confirm') + '</button>',
+        initialFocus: '[data-confirm="cancel"]',
+        onClose: () => done(false),
+        mount: (rootEl) => {
+          rootEl.querySelector('[data-confirm="cancel"]').addEventListener('click', closeDialog);
+          rootEl.querySelector('[data-confirm="ok"]').addEventListener('click', () => { done(true); closeDialog(); });
+        } });
+    });
+  };
+
   window.ui = {
     btn: uiBtn, badge: uiBadge, kpi: uiKpi, compactStat: uiCompactStat,
     shareBar: uiShareBar, card: uiCard, pageHead: uiPageHead,

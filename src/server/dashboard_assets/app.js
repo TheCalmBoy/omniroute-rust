@@ -1145,10 +1145,9 @@ PAGES.limits = {
       }).join('')}</tbody></table></div>`;
     };
 
-    // Confirm through the shared modal primitive; falls back to confirm()
-    // only if a cached shell predates uiPrimitives.
+    // Confirm through the shared modal primitive; never a native popup.
     const confirmAction = (title, text, actionLabel) => new Promise((resolve) => {
-      if (!prim.openModal) { resolve(window.confirm(text)); return; }
+      if (!prim.openModal) { resolve(false); return; }
       let settled = false;
       const done = (v) => { if (!settled) { settled = true; resolve(v); } };
       const dlg = prim.openModal({
@@ -1592,7 +1591,7 @@ PAGES.compression = {
       }));
       $('c-presets').querySelectorAll('[data-delpreset]').forEach((b) => b.addEventListener('click', () => {
         const name = b.dataset.delpreset;
-        if (!window.confirm(`Delete custom preset “${name}”? It only exists in this browser.`)) return;
+        if (!window.uiArmConfirm(b)) return;
         storeCustomPresets(customPresets().filter((x) => x.name !== name));
         notify(`Custom preset ${name} deleted`);
         render();
@@ -2074,10 +2073,9 @@ PAGES.storage = {
       return s + ` (${Math.round(age / 86400000)}d ago)`;
     };
 
-    // Confirm through the shared modal primitive; falls back to confirm()
-    // only if a cached shell predates uiPrimitives.
+    // Confirm through the shared modal primitive; never a native popup.
     const confirmAction = (title, text, actionLabel) => new Promise((resolve) => {
-      if (!prim.openModal) { resolve(window.confirm(text)); return; }
+      if (!prim.openModal) { resolve(false); return; }
       let settled = false;
       const done = (v) => { if (!settled) { settled = true; resolve(v); } };
       prim.openModal({
@@ -3546,9 +3544,9 @@ async function bootAuth() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); }
     if (e.key === 'Escape') $('modal').style.display = 'none';
   });
-  const serviceAction = async (action) => {
+  const serviceAction = async (action, btn) => {
     const which = action === 'restart' ? (T('sidebar.restart') || 'Restart service') : (T('sidebar.shutdown') || 'Stop service');
-    if (!confirm(which + '?')) return;
+    if (!window.uiArmConfirm(btn, 'Confirm ' + (action === 'restart' ? 'restart' : 'stop'))) return;
     try {
       const r = await fetch('/v1/admin/service/' + action, {
         method: 'POST',
@@ -3557,9 +3555,9 @@ async function bootAuth() {
       toast(r.ok ? which + ' …' : 'HTTP ' + r.status, r.ok);
     } catch (e) { toast(String(e), false); }
   };
-  $('svc-restart').addEventListener('click', () => serviceAction('restart'));
-  $('svc-stop').addEventListener('click', () => serviceAction('stop'));
-  $('power-btn').addEventListener('click', () => serviceAction('restart'));
+  $('svc-restart').addEventListener('click', (e) => serviceAction('restart', e.currentTarget));
+  $('svc-stop').addEventListener('click', (e) => serviceAction('stop', e.currentTarget));
+  $('power-btn').addEventListener('click', (e) => serviceAction('restart', e.currentTarget));
 
   // auth boot decides login screen.
   // Parity: the original LanguageSelector detects the browser locale on first

@@ -729,9 +729,9 @@
     const px = state.proxies.find((x) => x.id === draft.proxy_id);
     const exitName = px ? (px.name || px.id) : draft.proxy_id;
     if (draft.enabled && !up.enabled) {
-      if (!window.confirm('Enable the global upstream chain via "' + exitName + '"? This reroutes all traffic that has no account- or provider-level proxy through that exit.')) return;
+      if (!await window.uiConfirmDialog('Enable global upstream chain', 'Enable the global upstream chain via "' + exitName + '"? This reroutes all traffic that has no account- or provider-level proxy through that exit.', 'Enable chain')) return;
     } else if (draft.enabled && up.enabled && draft.proxy_id !== (up.proxy_id || '')) {
-      if (!window.confirm('Switch the global upstream chain exit to "' + exitName + '"? All traffic relying on the chain moves to that exit immediately.')) return;
+      if (!await window.uiConfirmDialog('Switch chain exit', 'Switch the global upstream chain exit to "' + exitName + '"? All traffic relying on the chain moves to that exit immediately.', 'Switch exit')) return;
     }
     state.upSaving = true;
     syncUpstreamCard();
@@ -827,8 +827,7 @@
       if (!p) return;
       const wasChain = !!(state.upstream && state.upstream.proxy_id === p.id);
       const chainWasOn = wasChain && !!state.upstream.enabled;
-      if (!window.confirm('Delete the proxy "' + (p.name || p.id) + '"? Providers using it are unassigned'
-        + (wasChain ? ' and the global upstream chain is ' + (chainWasOn ? 'disabled' : 'cleared') : '') + '.')) return;
+      if (!window.uiArmConfirm(el)) return;
       try {
         const res = await api('/v1/proxies/' + encodeURIComponent(p.id), { method: 'DELETE' });
         const unassigned = (res && Array.isArray(res.unassigned_providers)) ? res.unassigned_providers : [];

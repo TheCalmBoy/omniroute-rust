@@ -934,7 +934,7 @@
       await loadDetail();
     },
     'pool-reset': async (el) => {
-      if (!window.confirm('Reset usage counters for pool ' + el.dataset.pool + '?')) return;
+      if (!window.uiArmConfirm(el, 'Confirm reset')) return;
       try {
         await api('/v1/quota/reset', { method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ pool_id: el.dataset.pool }) });
@@ -943,7 +943,7 @@
       await loadDetail();
     },
     'pool-delete': async (el) => {
-      if (!window.confirm('Delete pool ' + el.dataset.pool + '? Members keep their own limits.')) return;
+      if (!window.uiArmConfirm(el)) return;
       try {
         await api('/v1/quota/pools/' + encodeURIComponent(el.dataset.pool), { method: 'DELETE' });
         say('Pool deleted');
