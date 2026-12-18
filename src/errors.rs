@@ -180,7 +180,7 @@ impl ApiError {
             status: 400,
             message: format!("model '{model}' does not accept {modality}"),
             etype: "invalid_request_error".into(),
-            code: "bisect_generic".into(),
+            code: "unsupported_modality".into(),
             rate_limit: None,
         }
     }
@@ -193,7 +193,7 @@ impl ApiError {
             status: 503,
             message: format!("combo '{combo}' has no active targets at this time"),
             etype: "server_error".into(),
-            code: "bisect_generic".into(),
+            code: "combo_schedule_inactive".into(),
             rate_limit: None,
         }
     }
@@ -205,7 +205,7 @@ impl ApiError {
     /// blames the model id.
     pub fn unknown_provider(status: u16, provider: &str) -> Self {
         let mut e = Self::new(status, format!("unknown provider '{provider}'"));
-        e.code = "bisect_generic".into();
+        e.code = "provider_not_found".into();
         e
     }
 
@@ -232,6 +232,7 @@ impl ApiError {
             "error": {
                 "message": self.message,
                 "type": self.etype,
+                "param": Value::Null,
                 "code": self.code,
             }
         })
@@ -247,7 +248,6 @@ impl ApiError {
     /// Gemini has no inbound route today; its shape is rendered anyway so a
     /// future Gemini funnel cannot silently inherit the OpenAI envelope.
     pub fn to_json_for(&self, format: Format) -> Value {
-        if std::env::var_os("OMNIROUTE_BISECT_SHAPE").is_none() { return self.to_json(); }
         match format {
             Format::Claude => json!({
                 "type": "error",
@@ -335,7 +335,6 @@ fn google_error_status(status: u16) -> &'static str {
 /// transport-error detail before it is shown to a client. The operator
 /// still gets the full error in the gateway log at the call site.
 fn sanitize_transport_detail(detail: &str) -> String {
-    if std::env::var_os("OMNIROUTE_BISECT_SANITIZE").is_none() { return detail.to_string(); }
     let mut out = String::with_capacity(detail.len());
     let mut rest = detail;
     loop {
@@ -902,7 +901,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "bisect"]
     fn anthropic_shape_uses_anthropic_types_and_keeps_the_code() {
         // 403 maps to OpenAI `insufficient_quota`; Anthropic clients must see
         // `permission_error` in the `{"type":"error",...}` envelope instead.
@@ -925,7 +923,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "bisect"]
     fn gemini_shape_uses_google_status_vocabulary() {
         let v = ApiError::new(429, "slow down").to_json_for(Format::Gemini);
         assert_eq!(v["error"]["code"], 429);
@@ -934,14 +931,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "bisect"]
     fn openai_shape_carries_param_null() {
         let v = ApiError::new(400, "bad").to_json();
         assert!(v["error"]["param"].is_null());
     }
 
     #[test]
-    #[ignore = "bisect"]
     fn network_error_never_leaks_the_upstream_url() {
         let e = ApiError::network_error(
             "error sending request for url (https://user:secret@internal.example:8443/v1/chat?key=abc123)",
@@ -954,7 +949,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "bisect"]
     fn modality_and_schedule_codes_are_fields_not_message_text() {
         let e = ApiError::unsupported_modality("m", "image input");
         assert_eq!((e.status, e.code.as_str()), (400, "unsupported_modality"));

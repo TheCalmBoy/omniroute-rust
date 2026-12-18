@@ -1917,7 +1917,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // what clients branch on, and re-deriving it from the status alone
     // (`server_error` / `rate_limit_error`) throws that verdict away. A
     // synthetic status (nothing dispatched) keeps its own honest type.
-    if let Some(t) = terminal.as_ref().filter(|t| t.status == status && !t.etype.is_empty() && std::env::var_os("OMNIROUTE_BISECT_ETYPE").is_some()) {
+    if let Some(t) = terminal.as_ref().filter(|t| t.status == status && !t.etype.is_empty()) {
         error.etype = t.etype.clone();
     }
     if quota_gated {
