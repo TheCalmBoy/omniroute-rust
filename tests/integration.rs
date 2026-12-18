@@ -2699,7 +2699,7 @@ async fn error_envelope_matches_the_inbound_api() {
     let r = client
         .post(format!("{gw}/v1/messages"))
         .bearer_auth("test-key")
-        .json(&json!({"model": "no-such-model-xyz", "max_tokens": 8,
+        .json(&json!({"model": "no-such-provider/xyz", "max_tokens": 8,
             "messages": [{"role": "user", "content": "hi"}]}))
         .send().await.unwrap();
     assert_eq!(r.status(), 404);
@@ -2722,7 +2722,7 @@ async fn error_envelope_matches_the_inbound_api() {
     let r = client
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth("test-key")
-        .json(&json!({"model": "no-such-model-xyz",
+        .json(&json!({"model": "no-such-provider/xyz",
             "messages": [{"role": "user", "content": "hi"}]}))
         .send().await.unwrap();
     assert_eq!(r.status(), 404);
