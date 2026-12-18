@@ -11,12 +11,53 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// True when every number lexeme in the document survives an f64
+/// round-trip. serde_json parses high-precision numbers to f64, so
+/// minifying `{"id":9007199254740993}` silently rewrote the id to
+/// `9007199254740992.0` — the reparse self-check compared f64 to f64
+/// and saw no change. More than 15 significant digits cannot be
+/// trusted; bail and keep the document verbatim.
+fn numbers_are_f64_safe(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                in_string = !in_string;
+                i += 1;
+            }
+            b'\\' if in_string => i += 2,
+            b'-' | b'0'..=b'9' if !in_string => {
+                let start = i;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                let token = &text[start..i];
+                let mantissa = token.split(['e', 'E']).next().unwrap_or(token);
+                let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
+                let significant = digits.trim_start_matches('0').trim_end_matches('0');
+                if significant.len() > 15 {
+                    return false;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
 /// Minify a single JSON document. Lossless at the value level: the output
 /// reparses to an equal `Value` (key order preserved via serde_json's
 /// `preserve_order`). Number lexemes may normalise (`1e2` -> `100.0`),
 /// which is value-equal but not byte-equal; duplicate keys collapse to the
 /// last, matching every JSON consumer's view.
 pub fn json_minify(text: &str) -> Option<String> {
+    if !numbers_are_f64_safe(text) {
+        return None;
+    }
     let t = text.trim();
     if !(t.starts_with('{') || t.starts_with('[')) {
         return None;
@@ -42,6 +83,9 @@ pub fn json_minify(text: &str) -> Option<String> {
 /// unambiguous, and unless it beats plain minification by a margin (the
 /// output is no longer JSON, so it must earn that).
 pub fn json_tabular(text: &str) -> Option<String> {
+    if !numbers_are_f64_safe(text) {
+        return None;
+    }
     let t = text.trim();
     let v: Value = serde_json::from_str(t).ok()?;
     let arr = v.as_array()?;
@@ -53,6 +97,9 @@ pub fn json_tabular(text: &str) -> Option<String> {
         return None;
     }
     let cols: Vec<&String> = first.keys().collect();
+    if cols.iter().any(|c| c.contains('|') || c.contains('\n') || c.contains('\r')) {
+        return None;
+    }
     // Uniformity: every record is an object with exactly the same key set.
     for rec in arr {
         let obj = rec.as_object()?;
@@ -62,7 +109,9 @@ pub fn json_tabular(text: &str) -> Option<String> {
     }
     let cell = |val: &Value| -> Option<String> {
         let s = match val {
-            Value::Null => return Some(String::new()),
+            // Null would render as an empty cell, indistinguishable
+            // from an empty string; bail rather than lose the type.
+            Value::Null => return None,
             Value::Bool(b) => b.to_string(),
             Value::Number(n) => n.to_string(),
             Value::String(s) => s.clone(),
@@ -550,6 +599,14 @@ mod tests {
         assert!(out.starts_with("{\"b\""), "key order preserved: {out}");
         assert!(json_minify("{\"a\":1}").is_none(), "already minimal");
         assert!(json_minify("not json").is_none());
+    }
+
+    #[test]
+    fn json_minify_refuses_high_precision_numbers() {
+        let doc = "{\n  \"id\": 9007199254740993,\n  \"note\": \"keep me verbatim please\"\n}";
+        assert!(json_minify(doc).is_none(), "id would be rewritten by f64");
+        let ok = "{\n  \"id\": 900719925474099,\n  \"note\": \"fine\"\n}";
+        assert!(json_minify(ok).is_some());
     }
 
     #[test]

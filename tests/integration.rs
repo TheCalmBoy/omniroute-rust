@@ -5797,7 +5797,7 @@ async fn lrc_compacts_the_tools_schema_without_changing_the_callable_shape() {
     assert!(props.contains_key("file_path"), "parameter names preserved");
     assert_eq!(f["parameters"]["required"], json!(["file_path"]), "required preserved");
     let dumped = serde_json::to_string(&sent).unwrap();
-    assert!(!dumped.contains("additionalProperties"), "noise keys must be stripped");
+    assert!(dumped.contains("additionalProperties"), "additionalProperties is semantic (strict tools) and must survive");
     assert!(!dumped.contains("\"title\""), "title noise must be stripped");
 }
 
