@@ -22,11 +22,29 @@
 //!   ever *lowers* selection headroom — it never hard-blocks dispatch
 //!   and never raises a user limit.
 //!
+//! Anchor + delta accounting (Pedro's design): the upstream reading
+//! anchors remaining quota at fetch time; local per-response accounting
+//! covers the analytics lag after that. We know the cap and each
+//! model's neuron price, so estimated remaining =
+//! cap − anchor_used − local_delta_since_anchor, where the delta uses
+//! response-reported neurons when present and tokens × price otherwise.
+//! On the next fetch the anchor moves and the delta keeps only the part
+//! analytics has not caught up with yet:
+//! `new_delta = max(0, old_anchor + old_delta − new_anchor)`, so usage
+//! is never double-counted and estimated used never drops below either
+//! known lower bound. Cloudflare analytics expose no data-as-of time
+//! (date filter only), so the delta counts from fetch time — the
+//! conservative direction (remaining is understated, never overstated,
+//! for gateway traffic). Anchor + delta persist across restarts in
+//! `<data_dir>/upstream-quota-anchors.json` (fingerprint-keyed, no
+//! secrets); delta saves are throttled to 5s, so a crash loses at most
+//! ~5s of delta, which the next anchor then re-covers.
+//!
 //! Secrets: the token is used as a bearer header and never logged,
 //! stored in a reading, or returned. Readings key on the credential
 //! fingerprint ([`crate::usage_probe::credential_id`]).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -36,13 +54,18 @@ pub const CF_FREE_NEURONS_PER_DAY: f64 = 10_000.0;
 pub const CF_USD_PER_NEURON: f64 = 0.000_011;
 /// A reading older than this is stale for selection (still shown, marked).
 pub const FRESH_MS: u128 = 30 * 60_000;
+/// How long an anchor + local delta stays trusted for selection. The
+/// delta covers gateway traffic, so the estimate stays honest far past
+/// the upstream reading's own freshness; the cap exists because usage
+/// outside this gateway is invisible to the delta.
+pub const ANCHOR_TRUST_MS: u128 = 6 * 3_600_000;
 /// Model pricing changes rarely; cache it far longer than usage.
 pub const PRICE_TTL_MS: u128 = 6 * 3_600_000;
 /// Assumed shape of one "typical request" for remaining-request estimates.
 pub const EST_INPUT_TOKENS: f64 = 1_000.0;
 pub const EST_OUTPUT_TOKENS: f64 = 500.0;
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPrice {
     pub model: String,
@@ -80,6 +103,19 @@ impl ModelPrice {
         self
     }
 
+    /// Neurons for one response's token counts. Cached input bills at
+    /// the cached rate when known, else the fresh-input rate.
+    pub fn neurons_for(&self, prompt: u64, completion: u64, cache_read: u64) -> Option<f64> {
+        let input = self.neurons_per_m_input_tokens?;
+        let output = self.neurons_per_m_output_tokens?;
+        let cached_rate = self.neurons_per_m_cached_input_tokens.unwrap_or(input);
+        let cached = cache_read.min(prompt) as f64;
+        let fresh = (prompt as f64 - cached).max(0.0);
+        Some(
+            fresh * input / 1e6 + cached * cached_rate / 1e6 + completion as f64 * output / 1e6,
+        )
+    }
+
     /// Whole typical requests the remaining neurons could still buy.
     pub fn est_requests_remaining(&self, remaining_neurons: f64) -> Option<u64> {
         let per = self.est_neurons_per_request.filter(|p| *p > 0.0)?;
@@ -87,7 +123,7 @@ impl ModelPrice {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelUsage {
     pub model: String,
@@ -108,9 +144,42 @@ pub struct QuotaReading {
     pub account_id_masked: Option<String>,
     pub unit: String,
     pub allocation_per_day: f64,
+    /// Upstream-reported used today at anchor time (analytics floor).
     pub used_today: f64,
+    /// `allocation − used_today`: what upstream alone says is left.
     pub remaining_today: f64,
+    /// Same as `used_today`, named for the anchor/delta contract.
+    pub upstream_used_today: f64,
+    /// Same as `remaining_today`, named for the anchor/delta contract.
+    pub upstream_remaining_today: f64,
+    /// When the anchor reading was fetched (== `fetched_at_ms`).
+    pub anchor_fetched_at_ms: u128,
+    /// Analytics data-as-of time when the provider exposes one.
+    /// Cloudflare does not (date filter only), so this stays null and
+    /// the local delta counts from fetch time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_as_of_ms: Option<u128>,
+    /// Neurons this gateway burned after the anchor — the amount of
+    /// analytics lag the local accounting covers.
+    pub local_delta_neurons: f64,
+    /// Alias of `local_delta_neurons` for the dashboard.
+    pub lag_covered_neurons: f64,
+    pub local_delta_requests: u64,
+    /// Of those, how many were token×price estimates rather than
+    /// response-reported neurons.
+    pub local_delta_estimated_requests: u64,
+    /// Requests since the anchor with neither reported neurons nor a
+    /// known model price; counted, never guessed into the delta.
+    pub local_unpriced_requests: u64,
+    pub last_local_usage_at_ms: u128,
+    /// `upstream_used + local_delta`: best estimate of true used.
+    pub estimated_used_today: f64,
+    /// `allocation − estimated_used`: best estimate of true remaining.
+    pub estimated_remaining_today: f64,
+    /// 0..=1 estimated headroom (what selection consumes).
+    pub estimated_headroom: f64,
     /// 0..=1 of the daily allocation still unused (clamped).
+    /// Equals `estimated_headroom`.
     pub headroom: f64,
     pub resets_at_ms: u128,
     pub fetched_at_ms: u128,
@@ -119,6 +188,8 @@ pub struct QuotaReading {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
     pub per_model_usage: Vec<ModelUsage>,
+    /// Local delta broken down by model since the anchor.
+    pub per_model_local_delta: Vec<ModelUsage>,
     pub model_prices: Vec<ModelPrice>,
     /// Analytics lag warning / plan caveat for the dashboard to show.
     pub note: String,
@@ -129,6 +200,16 @@ impl QuotaReading {
         self.error.is_empty()
             && self.fetched_at_ms > 0
             && now.saturating_sub(self.fetched_at_ms) <= FRESH_MS
+    }
+
+    /// Anchor + delta estimate is usable for selection: same UTC day
+    /// as the anchor and inside the trust window (see ANCHOR_TRUST_MS).
+    pub fn estimated_fresh(&self, now: u128) -> bool {
+        // A failed refresh does not invalidate the anchor + delta;
+        // only age and day rollover do.
+        self.anchor_fetched_at_ms > 0
+            && utc_date_string(now) == utc_date_string(self.anchor_fetched_at_ms)
+            && now.saturating_sub(self.anchor_fetched_at_ms) <= ANCHOR_TRUST_MS
     }
 }
 
@@ -329,6 +410,19 @@ pub fn build_reading(
         allocation_per_day: CF_FREE_NEURONS_PER_DAY,
         used_today,
         remaining_today: remaining,
+        upstream_used_today: used_today,
+        upstream_remaining_today: remaining,
+        anchor_fetched_at_ms: now,
+        data_as_of_ms: None,
+        local_delta_neurons: 0.0,
+        lag_covered_neurons: 0.0,
+        local_delta_requests: 0,
+        local_delta_estimated_requests: 0,
+        local_unpriced_requests: 0,
+        last_local_usage_at_ms: 0,
+        estimated_used_today: used_today,
+        estimated_remaining_today: remaining,
+        estimated_headroom: (remaining / CF_FREE_NEURONS_PER_DAY).clamp(0.0, 1.0),
         headroom: (remaining / CF_FREE_NEURONS_PER_DAY).clamp(0.0, 1.0),
         resets_at_ms: next_utc_midnight_ms(now),
         fetched_at_ms: now,
@@ -336,12 +430,292 @@ pub fn build_reading(
         stale: false,
         error: String::new(),
         per_model_usage,
+        per_model_local_delta: Vec::new(),
         model_prices,
-        note: "Cloudflare analytics lag real usage by hours; used_today is a floor. \
-               Free allocation is 10,000 neurons/day resetting 00:00 UTC; Workers Paid \
-               bills overage instead of stopping."
+        note: "Cloudflare analytics lag real usage by hours; upstream used is a floor. \
+               Estimated remaining adds this gateway's own per-response accounting \
+               since the anchor fetch. Free allocation is 10,000 neurons/day resetting \
+               00:00 UTC; Workers Paid bills overage instead of stopping."
             .into(),
     }
+}
+
+
+// --- Anchor + delta accounting (durable) ---
+
+/// One credential's anchor: the last upstream reading plus the local
+/// delta burned through this gateway since. Persisted fingerprint-keyed;
+/// never contains the secret.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Anchor {
+    pub credential: String,
+    pub provider: String,
+    pub connection_id: String,
+    pub connection_name: String,
+    pub account_id_masked: Option<String>,
+    /// UTC date the anchor's used_today belongs to.
+    pub day: String,
+    pub anchor_used: f64,
+    pub anchor_per_model: Vec<ModelUsage>,
+    pub anchor_fetched_at_ms: u128,
+    pub data_as_of_ms: Option<u128>,
+    pub prices: Vec<ModelPrice>,
+    pub prices_fetched_at_ms: u128,
+    pub local_delta_neurons: f64,
+    pub local_per_model: BTreeMap<String, f64>,
+    pub local_delta_requests: u64,
+    pub local_delta_estimated_requests: u64,
+    pub local_unpriced_requests: u64,
+    pub last_local_usage_at_ms: u128,
+}
+
+impl Anchor {
+    pub fn estimated_used(&self) -> f64 {
+        self.anchor_used + self.local_delta_neurons
+    }
+    pub fn estimated_remaining(&self) -> f64 {
+        (CF_FREE_NEURONS_PER_DAY - self.estimated_used()).max(0.0)
+    }
+}
+
+fn anchors() -> &'static RwLock<BTreeMap<String, Anchor>> {
+    static ANCHORS: OnceLock<RwLock<BTreeMap<String, Anchor>>> = OnceLock::new();
+    ANCHORS.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn persist_path() -> &'static RwLock<Option<std::path::PathBuf>> {
+    static PATH: OnceLock<RwLock<Option<std::path::PathBuf>>> = OnceLock::new();
+    PATH.get_or_init(|| RwLock::new(None))
+}
+
+static LAST_SAVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Point persistence at `<data_dir>/upstream-quota-anchors.json` and
+/// load any saved anchors (once; later calls just keep the path).
+/// Loaded anchors also seed the reading cache so the dashboard and
+/// selection see the estimate before the first fetch of this run.
+pub fn init(data_dir: &std::path::Path) {
+    let path = data_dir.join("upstream-quota-anchors.json");
+    {
+        let mut guard = persist_path().write().unwrap_or_else(|e| e.into_inner());
+        if guard.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        *guard = Some(path.clone());
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(loaded) = serde_json::from_str::<BTreeMap<String, Anchor>>(&text) else {
+        tracing::warn!("upstream quota: ignoring unreadable anchor file");
+        return;
+    };
+    let now = crate::usage_probe::now_ms();
+    let mut guard = anchors().write().unwrap_or_else(|e| e.into_inner());
+    for (cred, anchor) in loaded {
+        // Yesterday's anchor says nothing about today's allocation.
+        if anchor.day != utc_date_string(now) {
+            continue;
+        }
+        guard.entry(cred).or_insert_with(|| {
+            let reading = reading_from_anchor(&anchor);
+            cache()
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(anchor.credential.clone())
+                .or_insert_with(|| Arc::new(reading));
+            anchor
+        });
+    }
+}
+
+fn reading_from_anchor(anchor: &Anchor) -> QuotaReading {
+    let mut reading = build_reading(
+        &anchor.provider,
+        &anchor.connection_id,
+        &anchor.connection_name,
+        &anchor.credential,
+        None,
+        anchor.anchor_used,
+        anchor.anchor_per_model.clone(),
+        anchor.prices.clone(),
+        anchor.prices_fetched_at_ms,
+        anchor.anchor_fetched_at_ms,
+    );
+    reading.account_id_masked = anchor.account_id_masked.clone();
+    apply_anchor(&mut reading, anchor);
+    reading
+}
+
+/// Overlay an anchor's delta onto a reading's estimated fields.
+fn apply_anchor(reading: &mut QuotaReading, anchor: &Anchor) {
+    reading.anchor_fetched_at_ms = anchor.anchor_fetched_at_ms;
+    reading.data_as_of_ms = anchor.data_as_of_ms;
+    reading.local_delta_neurons = anchor.local_delta_neurons;
+    reading.lag_covered_neurons = anchor.local_delta_neurons;
+    reading.local_delta_requests = anchor.local_delta_requests;
+    reading.local_delta_estimated_requests = anchor.local_delta_estimated_requests;
+    reading.local_unpriced_requests = anchor.local_unpriced_requests;
+    reading.last_local_usage_at_ms = anchor.last_local_usage_at_ms;
+    reading.estimated_used_today = anchor.estimated_used();
+    reading.estimated_remaining_today = anchor.estimated_remaining();
+    reading.estimated_headroom =
+        (reading.estimated_remaining_today / CF_FREE_NEURONS_PER_DAY).clamp(0.0, 1.0);
+    reading.headroom = reading.estimated_headroom;
+    let mut per: Vec<ModelUsage> = anchor
+        .local_per_model
+        .iter()
+        .map(|(model, neurons)| ModelUsage { model: model.clone(), neurons: *neurons })
+        .collect();
+    per.sort_by(|a, b| b.neurons.partial_cmp(&a.neurons).unwrap_or(std::cmp::Ordering::Equal));
+    reading.per_model_local_delta = per;
+}
+
+fn save_anchors(force: bool) {
+    let now = crate::usage_probe::now_ms() as u64;
+    if !force {
+        let last = LAST_SAVE_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) < 5_000 {
+            return;
+        }
+    }
+    let Some(path) = persist_path().read().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    let snapshot = anchors().read().unwrap_or_else(|e| e.into_inner()).clone();
+    let Ok(text) = serde_json::to_string(&snapshot) else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        LAST_SAVE_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Reconcile a fresh upstream reading into the anchor store: the anchor
+/// moves to the new reading and the delta keeps only what analytics
+/// has not caught up with (`max(0, old_anchor + old_delta − new)`), so
+/// nothing double-counts. A new UTC day resets the delta outright.
+fn reconcile(reading: &QuotaReading) -> Anchor {
+    let day = utc_date_string(reading.fetched_at_ms);
+    let mut guard = anchors().write().unwrap_or_else(|e| e.into_inner());
+    let prev = guard.get(&reading.credential).cloned();
+    let (delta, per_model, reqs, est_reqs, unpriced, last_local) = match prev {
+        Some(old) if old.day == day => {
+            let keep = (old.estimated_used() - reading.used_today).max(0.0);
+            // Scale the per-model split to the kept remainder; the
+            // split is informational, the total is the contract.
+            let scale = if old.local_delta_neurons > 0.0 {
+                keep / old.local_delta_neurons
+            } else {
+                0.0
+            };
+            let per = old
+                .local_per_model
+                .iter()
+                .map(|(m, n)| (m.clone(), n * scale))
+                .filter(|(_, n)| *n > 0.0)
+                .collect();
+            (
+                keep,
+                per,
+                old.local_delta_requests,
+                old.local_delta_estimated_requests,
+                old.local_unpriced_requests,
+                old.last_local_usage_at_ms,
+            )
+        }
+        _ => (0.0, BTreeMap::new(), 0, 0, 0, 0),
+    };
+    let anchor = Anchor {
+        credential: reading.credential.clone(),
+        provider: reading.provider.clone(),
+        connection_id: reading.connection_id.clone(),
+        connection_name: reading.connection_name.clone(),
+        account_id_masked: reading.account_id_masked.clone(),
+        day,
+        anchor_used: reading.used_today,
+        anchor_per_model: reading.per_model_usage.clone(),
+        anchor_fetched_at_ms: reading.fetched_at_ms,
+        data_as_of_ms: reading.data_as_of_ms,
+        prices: reading.model_prices.clone(),
+        prices_fetched_at_ms: reading.prices_fetched_at_ms,
+        local_delta_neurons: delta,
+        local_per_model: per_model,
+        local_delta_requests: reqs,
+        local_delta_estimated_requests: est_reqs,
+        local_unpriced_requests: unpriced,
+        last_local_usage_at_ms: last_local,
+    };
+    guard.insert(anchor.credential.clone(), anchor.clone());
+    drop(guard);
+    save_anchors(true);
+    anchor
+}
+
+/// True when any anchor exists — the request hot path checks this
+/// before doing any credential resolution.
+pub fn has_anchors() -> bool {
+    !anchors().read().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+fn price_for<'a>(prices: &'a [ModelPrice], model: &str) -> Option<&'a ModelPrice> {
+    if let Some(p) = prices.iter().find(|p| p.model == model) {
+        return Some(p);
+    }
+    // Routed model may carry a provider prefix (`cf/@cf/…`) or omit the
+    // `@cf/` namespace the catalog uses.
+    prices.iter().find(|p| {
+        model.ends_with(&p.model) || p.model.ends_with(model)
+    })
+}
+
+/// Record one served response against its credential's anchor.
+/// `reported_neurons` wins when the provider sent it; otherwise the
+/// delta is estimated from tokens × the model's neuron price. No
+/// anchor (never fetched, or a new day) records nothing — the next
+/// upstream fetch anchors first, per Pedro's design.
+#[allow(clippy::too_many_arguments)]
+pub fn record_local_usage(
+    api_key: &str,
+    model: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cache_read_tokens: u64,
+    reported_neurons: f64,
+    now: u128,
+) {
+    let credential = crate::usage_probe::credential_id(api_key);
+    let mut guard = anchors().write().unwrap_or_else(|e| e.into_inner());
+    let Some(anchor) = guard.get_mut(&credential) else { return };
+    if anchor.day != utc_date_string(now) {
+        return;
+    }
+    let (neurons, estimated) = if reported_neurons > 0.0 {
+        (reported_neurons, false)
+    } else {
+        match price_for(&anchor.prices, model)
+            .and_then(|p| p.neurons_for(prompt_tokens, completion_tokens, cache_read_tokens))
+        {
+            Some(n) => (n, true),
+            None => {
+                anchor.local_unpriced_requests += 1;
+                anchor.last_local_usage_at_ms = now;
+                drop(guard);
+                save_anchors(false);
+                return;
+            }
+        }
+    };
+    anchor.local_delta_neurons += neurons;
+    *anchor.local_per_model.entry(model.to_string()).or_insert(0.0) += neurons;
+    anchor.local_delta_requests += 1;
+    if estimated {
+        anchor.local_delta_estimated_requests += 1;
+    }
+    anchor.last_local_usage_at_ms = now;
+    drop(guard);
+    save_anchors(false);
 }
 
 // --- Cache (fail-soft: an error keeps the last good reading, marked) ---
@@ -351,11 +725,27 @@ fn cache() -> &'static RwLock<BTreeMap<String, Arc<QuotaReading>>> {
     CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
-pub fn install(reading: QuotaReading) {
+pub fn install(mut reading: QuotaReading) {
+    let anchor = reconcile(&reading);
+    apply_anchor(&mut reading, &anchor);
     cache()
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(reading.credential.clone(), Arc::new(reading));
+}
+
+/// Overlay the live anchor delta onto a cached reading at read time,
+/// so estimates move with traffic between upstream fetches.
+fn with_live_delta(reading: &QuotaReading) -> Arc<QuotaReading> {
+    let guard = anchors().read().unwrap_or_else(|e| e.into_inner());
+    match guard.get(&reading.credential) {
+        Some(anchor) if anchor.day == utc_date_string(crate::usage_probe::now_ms()) => {
+            let mut r = reading.clone();
+            apply_anchor(&mut r, anchor);
+            Arc::new(r)
+        }
+        _ => Arc::new(reading.clone()),
+    }
 }
 
 pub fn snapshot_all() -> Vec<Arc<QuotaReading>> {
@@ -363,7 +753,7 @@ pub fn snapshot_all() -> Vec<Arc<QuotaReading>> {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .values()
-        .cloned()
+        .map(|r| with_live_delta(r))
         .collect()
 }
 
@@ -372,16 +762,18 @@ pub fn snapshot_for_credential(credential: &str) -> Option<Arc<QuotaReading>> {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(credential)
-        .cloned()
+        .map(|r| with_live_delta(r))
 }
 
-/// Selection signal: fresh upstream headroom for this credential, if any.
-/// Callers take `min(local_headroom, this)` — upstream can only lower
-/// headroom, never raise it past user limits or learned cooldowns.
+/// Selection signal: estimated headroom (anchor + local delta) for
+/// this credential, if any. Callers take `min(local_headroom, this)` —
+/// upstream can only lower headroom, never raise it past user limits
+/// or learned cooldowns. The delta keeps the estimate honest between
+/// fetches, so the trust window is ANCHOR_TRUST_MS, not FRESH_MS.
 pub fn headroom_for_key(api_key: Option<&str>, now: u128) -> Option<f64> {
     let key = api_key.filter(|k| !k.trim().is_empty())?;
     let reading = snapshot_for_credential(&crate::usage_probe::credential_id(key))?;
-    reading.fresh(now).then_some(reading.headroom)
+    reading.estimated_fresh(now).then_some(reading.estimated_headroom)
 }
 
 /// Record a failed refresh without losing the last good numbers.
@@ -583,6 +975,7 @@ async fn fetch_one(state: &crate::state::AppState, target: &Target, now: u128) -
 /// Refresh every covered connection (deduplicated by credential).
 /// Returns how many readings were updated (success or recorded error).
 pub async fn refresh_all(state: &crate::state::AppState) -> usize {
+    init(&state.config.data_dir);
     let now = crate::usage_probe::now_ms();
     let mut updated = 0;
     for target in targets(state) {
@@ -608,6 +1001,7 @@ pub async fn refresh_all(state: &crate::state::AppState) -> usize {
 }
 
 pub fn spawn_background(state: Arc<crate::state::AppState>, ttl_seconds: u64) {
+    init(&state.config.data_dir);
     tokio::spawn(async move {
         let ttl = ttl_seconds.max(300);
         loop {
@@ -713,5 +1107,93 @@ mod tests {
         assert!(r.stale);
         assert_eq!(r.used_today, 100.0);
         assert!(!r.fresh(now), "errored reading must not drive selection");
+    }
+    fn priced(model: &str, input: f64, output: f64) -> ModelPrice {
+        ModelPrice {
+            model: model.into(),
+            neurons_per_m_input_tokens: Some(input),
+            neurons_per_m_output_tokens: Some(output),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn anchor_delta_covers_analytics_lag() {
+        // Lag simulation: upstream anchors at 4,000 used; the gateway
+        // then burns 1,500 neurons analytics cannot see yet. Estimated
+        // remaining must reflect the burn, upstream remaining must not.
+        let now = crate::usage_probe::now_ms();
+        let key = format!("lag-key-{now}");
+        let cred = crate::usage_probe::credential_id(&key);
+        install(build_reading(
+            "cloudflare-workers-ai", "c1", "cf", &cred, None, 4_000.0, vec![],
+            vec![priced("@cf/meta/llama-3.1-8b-instruct-fp8-fast", 4_119.0, 34_868.0)],
+            now, now,
+        ));
+        // Reported neurons win.
+        record_local_usage(&key, "@cf/meta/llama-3.1-8b-instruct-fp8-fast", 0, 0, 0, 1_000.0, now);
+        // Token x price estimate: 100k in + 10k out = 411.9 + 348.68.
+        record_local_usage(&key, "@cf/meta/llama-3.1-8b-instruct-fp8-fast", 100_000, 10_000, 0, 0.0, now);
+        // Unpriced model: counted, never guessed.
+        record_local_usage(&key, "@cf/unknown/model", 100_000, 10_000, 0, 0.0, now);
+
+        let r = snapshot_for_credential(&cred).unwrap();
+        assert_eq!(r.upstream_remaining_today, 6_000.0);
+        assert!((r.local_delta_neurons - 1_760.58).abs() < 0.01, "{}", r.local_delta_neurons);
+        assert_eq!(r.lag_covered_neurons, r.local_delta_neurons);
+        assert!((r.estimated_remaining_today - 4_239.42).abs() < 0.01);
+        assert_eq!(r.local_delta_requests, 2);
+        assert_eq!(r.local_delta_estimated_requests, 1);
+        assert_eq!(r.local_unpriced_requests, 1);
+        assert!(r.estimated_fresh(now));
+        let h = headroom_for_key(Some(&key), now).unwrap();
+        assert!((h - 0.423942).abs() < 0.0001, "{h}");
+    }
+
+    #[test]
+    fn reconcile_never_double_counts_when_analytics_catches_up() {
+        let now = crate::usage_probe::now_ms();
+        let key = format!("reconcile-key-{now}");
+        let cred = crate::usage_probe::credential_id(&key);
+        install(build_reading("cloudflare-workers-ai", "c1", "cf", &cred, None, 4_000.0, vec![], vec![], now, now));
+        record_local_usage(&key, "@cf/m", 0, 0, 0, 1_500.0, now);
+        // Analytics catches up partially: anchor 5,000 (1,000 of the
+        // delta now visible). Kept delta = 5,500 - 5,000 = 500.
+        install(build_reading("cloudflare-workers-ai", "c1", "cf", &cred, None, 5_000.0, vec![], vec![], now, now));
+        let r = snapshot_for_credential(&cred).unwrap();
+        assert_eq!(r.local_delta_neurons, 500.0);
+        assert_eq!(r.estimated_used_today, 5_500.0);
+        // Analytics fully catches up and external usage appears:
+        // anchor 6,200 > old estimate; delta drops to zero, estimate
+        // follows upstream, never below it.
+        install(build_reading("cloudflare-workers-ai", "c1", "cf", &cred, None, 6_200.0, vec![], vec![], now, now));
+        let r = snapshot_for_credential(&cred).unwrap();
+        assert_eq!(r.local_delta_neurons, 0.0);
+        assert_eq!(r.estimated_used_today, 6_200.0);
+        assert_eq!(r.estimated_remaining_today, 3_800.0);
+    }
+
+    #[test]
+    fn anchor_persists_and_reloads_same_day() {
+        let now = crate::usage_probe::now_ms();
+        let dir = std::env::temp_dir().join(format!("uq-anchor-test-{now}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        init(&dir);
+        let key = format!("persist-key-{now}");
+        let cred = crate::usage_probe::credential_id(&key);
+        install(build_reading(
+            "cloudflare-workers-ai", "c1", "cf", &cred, None, 2_000.0, vec![],
+            vec![priced("@cf/m", 1_000.0, 1_000.0)], now, now,
+        ));
+        record_local_usage(&key, "@cf/m", 0, 0, 0, 250.0, now);
+        save_anchors(true);
+        let text = std::fs::read_to_string(dir.join("upstream-quota-anchors.json")).unwrap();
+        assert!(!text.contains(&key), "anchor file must not contain the secret");
+        let loaded: BTreeMap<String, Anchor> = serde_json::from_str(&text).unwrap();
+        let a = &loaded[&cred];
+        assert_eq!(a.anchor_used, 2_000.0);
+        assert_eq!(a.local_delta_neurons, 250.0);
+        assert_eq!(a.estimated_remaining(), 7_750.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

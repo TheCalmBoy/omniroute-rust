@@ -927,6 +927,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 reasoning_tokens: 0,
+                neurons: 0.0,
                 stream: req.stream,
                 selection_reason: None,
             });
@@ -1504,6 +1505,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             cache_read_tokens: u.cache_read,
                             cache_write_tokens: u.cache_write,
                             reasoning_tokens: u.reasoning,
+                            neurons: u.neurons,
                             // The field means "the client asked for a stream",
                             // and this writer also covers the case where the
                             // client streamed but the upstream answered JSON —
@@ -1788,6 +1790,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         cache_read_tokens: 0,
         cache_write_tokens: 0,
         reasoning_tokens: 0,
+        neurons: 0.0,
         stream: req.stream,
         selection_reason: last_selection_reason,
     });
@@ -5249,6 +5252,7 @@ fn synthesized_usage(prompt_tokens: u64, reply_text: &str) -> crate::state::Toke
         cache_read: 0,
         cache_write: 0,
         reasoning: 0,
+        neurons: 0.0,
     }
 }
 
@@ -5919,6 +5923,7 @@ fn stream_response_pump(
                 cache_read_tokens: usage.cache_read,
                 cache_write_tokens: usage.cache_write,
                 reasoning_tokens: usage.reasoning,
+                neurons: usage.neurons,
                 stream: true,
                 selection_reason: selection_reason.clone(),
             });
@@ -5985,6 +5990,7 @@ fn stream_response_pump(
                 cache_read_tokens: usage.cache_read,
                 cache_write_tokens: usage.cache_write,
                 reasoning_tokens: usage.reasoning,
+                neurons: usage.neurons,
                 stream: true,
                 selection_reason: selection_reason.clone(),
             });
@@ -6042,6 +6048,7 @@ fn stream_response_pump(
                 cache_read_tokens: usage.cache_read,
                 cache_write_tokens: usage.cache_write,
                 reasoning_tokens: usage.reasoning,
+                neurons: usage.neurons,
                 stream: true,
                 selection_reason: selection_reason.clone(),
             });
@@ -6061,6 +6068,7 @@ fn stream_response_pump(
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
+                neurons: 0.0,
             };
             tracing::warn!(
                 model = %request_model, provider = %provider, stream = true,
@@ -6123,6 +6131,7 @@ fn stream_response_pump(
             cache_read_tokens: usage.cache_read,
             cache_write_tokens: usage.cache_write,
             reasoning_tokens: usage.reasoning,
+            neurons: usage.neurons,
             stream: true,
             selection_reason: selection_reason.clone(),
         });

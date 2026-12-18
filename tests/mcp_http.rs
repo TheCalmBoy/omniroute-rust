@@ -51,6 +51,7 @@ fn test_state() -> Arc<AppState> {
         cache_read_tokens: 0,
         cache_write_tokens: 0,
         reasoning_tokens: 0,
+        neurons: 0.0,
         stream: false,
         selection_reason: None,
     });
