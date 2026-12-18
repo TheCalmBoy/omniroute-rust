@@ -106,6 +106,21 @@ html[data-theme="light"] .lg-counters .err { color: var(--ui-err); }
   .lg-toolbar .ui-search { max-width: none; flex-basis: 100%; }
 }
 
+/* ── analytics consolidation tabs ───────────────────────────────────────── */
+.ua-tabs { display:flex; gap:2px; flex-wrap:wrap; border-bottom:1px solid var(--color-border); }
+.ua-tabs [role="tab"] { appearance:none; background:none; border:0; border-bottom:2px solid transparent;
+  color:var(--color-text-muted); font:inherit; font-size:var(--fs-3); font-weight:550;
+  padding:8px 12px; cursor:pointer; min-height:36px; }
+.ua-tabs [role="tab"]:hover { color:var(--color-text-main); }
+.ua-tabs [role="tab"][aria-selected="true"] { color:var(--color-primary); border-bottom-color:var(--color-primary); }
+.ua-tabs [role="tab"]:focus-visible { outline:var(--ui-focus-ring); outline-offset:-2px; }
+.ua-section { display:flex; flex-direction:column; gap:var(--sp-3); min-width:0; }
+.ua-section h1 { font-size:var(--fs-5); margin:0; }
+.ua-section table { width:100%; }
+.ua-section .s-err { color:#f87171; }
+html[data-theme="light"] .ua-section .s-err { color:var(--ui-err); }
+@media (max-width:760px){ .ua-tabs [role="tab"]{ padding:8px; font-size:var(--fs-2);} }
+
 /* ── usage: KPI + chart + table ─────────────────────────────────────────── */
 .ua-kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--sp-2); }
 .ua-kpi { padding: var(--sp-3); display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -887,6 +902,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     days: [], loading: true, error: null, seq: 0,
     range: 'all', fmt: 'compact', on: { requests: true, totalTokens: true, errs: true },
     sort: { provider: ['requests', -1], model: ['requests', -1], key: ['requests', -1], error: ['count', -1], tier: ['requests', -1] },
+    tab: 'overview',
     wired: false, resizeT: null,
   };
 
@@ -1592,6 +1608,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
   }
 
   function onUsageClick(ev) {
+    const tabBtn = ev.target.closest('[data-tab]');
+    if (tabBtn) { activateTab(tabBtn.dataset.tab); return; }
     const t = ev.target.closest('[data-act],[data-k],[data-range],[data-fmt],[data-sort]');
     if (!t) return;
     if (t.dataset.sort) {
@@ -1630,7 +1648,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         paintChart();
         break;
       }
-      case 'reload': loadUsage(false); break;
+      case 'reload':
+        if (U.tab !== 'overview') loadSection(U.tab); else loadUsage(false);
+        break;
       default: break;
     }
   }
@@ -1640,6 +1660,18 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     if (!page || page.dataset.wired === '1') return;
     page.dataset.wired = '1';
     page.addEventListener('click', onUsageClick);
+    page.addEventListener('keydown', (ev) => {
+      const tabBtn = ev.target.closest && ev.target.closest('[data-tab]');
+      if (!tabBtn) return;
+      const ids = UA_TABS.map(([id]) => id);
+      const i = ids.indexOf(tabBtn.dataset.tab);
+      let next = null;
+      if (ev.key === 'ArrowRight') next = ids[(i + 1) % ids.length];
+      else if (ev.key === 'ArrowLeft') next = ids[(i - 1 + ids.length) % ids.length];
+      else if (ev.key === 'Home') next = ids[0];
+      else if (ev.key === 'End') next = ids[ids.length - 1];
+      if (next) { ev.preventDefault(); activateTab(next, { focus: true }); }
+    });
   }
 
   if (!U.resized) {
@@ -1648,6 +1680,69 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       if (U.resizeT) clearTimeout(U.resizeT);
       U.resizeT = setTimeout(() => { if (document.getElementById('ua-chart-wrap')) paintChart(); }, 150);
     });
+  }
+
+  /* Analytics consolidation: Combo Health / Provider Stats / Compression /
+   * Cache / Utilization are sections of this page, not sidebar tabs. Their
+   * renderers still live in app.js (PAGES.*) and mount into the section
+   * host; old deep links alias here via ANALYTICS_SECTION_BY_PATH. */
+  const UA_TABS = [
+    ['overview', 'Overview'], ['providers', 'Providers'], ['combos', 'Combos'],
+    ['compression-cache', 'Compression & cache'], ['utilization', 'Utilization'],
+  ];
+  const UA_SECTION_PAGES = {
+    providers: ['providerstats'], combos: ['combohealth'],
+    'compression-cache': ['compressionstats', 'cachehealth'],
+    utilization: ['utilization'],
+  };
+  const UA_SECTION_PATH = {
+    overview: '/dashboard/analytics', providers: '/dashboard/provider-stats',
+    combos: '/dashboard/analytics/combo-health',
+    'compression-cache': '/dashboard/analytics/compression',
+    utilization: '/dashboard/analytics/utilization',
+  };
+
+  async function loadSection(tab) {
+    const host = document.getElementById('ua-section');
+    if (!host) return;
+    const pages = UA_SECTION_PAGES[tab] || [];
+    host.innerHTML = pages.map((id) =>
+      `<section class="ua-section" aria-label="${esc((PAGES[id] || {}).title || id)}">${(PAGES[id] || { body: () => '' }).body()}</section>`
+    ).join('');
+    for (const id of pages) {
+      try { if (PAGES[id] && PAGES[id].after) await PAGES[id].after(); }
+      catch (e) {
+        host.insertAdjacentHTML('beforeend',
+          `<div class="ui-error" role="alert">Could not load ${esc((PAGES[id] || {}).title || id)} — ${esc(e && e.message || 'request failed')}</div>`);
+      }
+      if (U.tab !== tab) return; // user switched away mid-load
+    }
+  }
+
+  function activateTab(tab, { focus = false, pushUrl = true } = {}) {
+    if (!UA_TABS.some(([id]) => id === tab)) tab = 'overview';
+    U.tab = tab;
+    window.__analyticsSection = tab;
+    document.querySelectorAll('#ua-tabs [role="tab"]').forEach((b) => {
+      const on = b.dataset.tab === tab;
+      b.setAttribute('aria-selected', String(on));
+      b.tabIndex = on ? 0 : -1;
+      if (on && focus) b.focus();
+    });
+    const body = document.getElementById('ua-body');
+    const section = document.getElementById('ua-section');
+    const actions = document.getElementById('ua-actions');
+    if (body) body.hidden = tab !== 'overview';
+    if (section) section.hidden = tab === 'overview';
+    if (actions) actions.hidden = tab !== 'overview';
+    if (pushUrl && UA_SECTION_PATH[tab] && location.pathname !== UA_SECTION_PATH[tab]) {
+      history.replaceState(history.state, '', UA_SECTION_PATH[tab]);
+    }
+    if (window.uiPrimitives) {
+      const label = (UA_TABS.find(([id]) => id === tab) || [])[1] || tab;
+      window.uiPrimitives.announce('Analytics section: ' + label);
+    }
+    if (tab !== 'overview') loadSection(tab);
   }
 
   PAGES.usage = {
@@ -1663,23 +1758,29 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             <h2>Usage analytics</h2>
             <div class="ui-phead-sub" id="ua-sub">reading the analytics aggregate…</div>
           </div>
-          <div class="ui-phead-actions">
+          <div class="ui-phead-actions" id="ua-actions">
             ${seg('fmt', [['compact', 'Compact', U.fmt === 'compact'], ['exact', 'Exact', U.fmt === 'exact']], 'Number format')}
             ${seg('range', [['1', '1D', String(U.range) === '1'], ['7', '7D', String(U.range) === '7'], ['all', 'All', U.range === 'all']], 'Window: 1D and 7D are client-filtered from the request sample; All is the analytics ring window')}
             ${window.ui ? window.ui.btn('Refresh', { kind: 'primary', icon: 'refresh', attrs: ' data-act="reload"' })
               : '<button type="button" class="ui-btn primary" data-act="reload"><span class="material-symbols-outlined">refresh</span>Refresh</button>'}
           </div>
         </div>
-        <div class="ua-body" id="ua-body"></div>
+        <div class="ua-tabs" id="ua-tabs" role="tablist" aria-label="Analytics sections">
+          ${UA_TABS.map(([id, label]) => `<button type="button" role="tab" id="ua-tab-${id}" data-tab="${id}" aria-selected="${U.tab === id}" tabindex="${U.tab === id ? 0 : -1}">${label}</button>`).join('')}
+        </div>
+        <div class="ua-body" id="ua-body" role="tabpanel" aria-labelledby="ua-tab-overview"></div>
+        <div class="ua-section" id="ua-section" role="tabpanel" hidden></div>
       </div>`;
     },
     async after() {
       ensureStyle();
+      U.tab = window.__analyticsSection || 'overview';
       U.seq += 1;
       U.loading = !U.data;
       U.error = null;
       wireUsage();
       paintUsage();
+      activateTab(U.tab);
       await loadUsage(!U.data);
     },
   };
