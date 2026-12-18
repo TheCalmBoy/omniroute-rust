@@ -1324,9 +1324,9 @@ PAGES.compression = {
       <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
     </div>
     <p class="muted small cp-intro">Shrink prompts before they reach the provider to cut token usage.
-      Pick a preset below; each preset is a set of engines you can toggle, and turning one on
-      shows its settings. <b>One limit today:</b> only one engine runs today (marked “Runs today”) —
-      toggled-on others are pending stacked execution, flagged for eris. Savings show up in Usage → Compression &amp; cache.</p>
+      Pick a measured preset below — the backend runs <b>one mode</b> per request, so each preset is a
+      single engine with measured reduction, canary fidelity and latency (eris benchmark, synthetic corpus).
+      Stacked execution is not live; extra toggled engines do not run. Savings show up in Usage → Compression &amp; cache.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1338,7 +1338,9 @@ PAGES.compression = {
       <h3 id="cp-pipeline-h">Compression preset</h3>
       <p class="muted small cp-note"><b>Click a preset to use it, then press Save.</b> The highlighted preset is the one
         that will run on your requests. “Risk” is how much meaning compression can remove;
-        when in doubt start with Safe or Balanced.</p>
+        when in doubt start with Conservative or Balanced.
+        <b>Cache warning:</b> rewriting cached history breaks exact-prefix cache and can cost more than it saves
+        at cache-read prices — prefer compressing fresh tool output before its first cache write.</p>
       <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Compression preset"></div>
       <div class="cp-custom-preset">
         <label for="cp-custom-name">Save current settings as a preset</label>
@@ -1425,19 +1427,23 @@ PAGES.compression = {
 
     // Named presets over existing backend fields (review §6). Applying one
     // fills the form; Save persists. Mode picker is the preset's mode.
+    // Measured single-mode presets (eris benchmark, catchup/COMPRESSION-REVIEW.md):
+    // synthetic corpus, chars/4 estimator, canary = exact-substring fidelity.
     const PRESETS = [
-      ['off', 'Off', 'none', 'Compression disabled. Full fidelity, full token cost.',
-        'Exact prompts, debugging', 'No savings', { enabled: false, engines: [] }],
-      ['safe', 'Safe', 'low', 'LRC conservative + Lite tidy only (whitespace/dedupe, no tool truncation). Stacking pending backend; main engine runs today.',
-        'Lossless-ish, set-and-forget', 'Small savings', { enabled: true, mode: 'lite', engines: ['lrc', 'lite'], lrcProfile: 'conservative', autoTokens: 80000, autoMode: 'lrc' }],
-      ['balanced', 'Balanced', 'low–medium', 'LRC balanced + Caveman lite + Lite tidy only. Order LRC → Caveman → Lite; stacking pending, main engine runs today.',
-        'Best daily coding balance', 'Older history compacted', { enabled: true, mode: 'lrc', engines: ['lrc', 'standard', 'lite'], caveman: 'lite', lrcProfile: 'balanced' }],
-      ['tool-heavy', 'Tool-heavy', 'low', 'LRC balanced + RTK (120 lines) + Lite tidy only. Order LRC → RTK → Lite; stacking pending, main engine runs today.',
-        'Massive tool-output savings', 'Does little for plain chat', { enabled: true, mode: 'rtk', engines: ['lrc', 'rtk', 'lite'], rtkLines: 120, lrcProfile: 'balanced' }],
-      ['long-session', 'Long-session', 'medium', 'LRC aggressive + Caveman lite (user role only in stack): deep reversible history compression. Stacking pending, main engine runs today.',
-        'Very long sessions stay affordable', 'Older detail summarised', { enabled: true, mode: 'lrc', engines: ['lrc', 'standard'], caveman: 'lite', lrcProfile: 'aggressive' }],
-      ['max', 'Max', 'high', 'LRC aggressive + RTK (80 lines) + Ultra scoped prose pruning at 50% keep-rate. No Caveman/Aggressive. Stacking pending, main engine runs today.',
-        'Biggest token cut', 'Fidelity risk — review outputs', { enabled: true, mode: 'ultra', engines: ['lrc', 'rtk', 'ultra'], ultraRate: 0.5, rtkLines: 80, lrcProfile: 'aggressive' }],
+      ['off', 'Off', 'none', 'Compression disabled. Measured 0% smaller · 100% canary fidelity.',
+        'Exact prompts, debugging', 'No savings', { enabled: false, autoTokens: 0, engines: [] }],
+      ['conservative', 'Conservative', 'low', 'LRC conservative only. Measured 12.1% smaller · 97% canary · ~5.5ms. Default-safe.',
+        'Bucket-aware, fail-open gates', 'Modest savings', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
+      ['balanced', 'Balanced', 'low', 'LRC balanced only. Measured 30.1% smaller · 97% canary · ~9ms. Recommended default for agent/tool traffic.',
+        'Best general savings/fidelity', 'Does nothing for plain prose', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
+      ['coding', 'Coding', 'low', 'LRC aggressive only. Measured 28.2% smaller · 100% canary · ~9ms. Best fidelity-adjusted; never caveman/ultra/aggressive on code.',
+        'Code and identifiers preserved', 'Slightly less reduction than Balanced', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
+      ['chat', 'Chat / prose', 'low', 'Caveman lite only, opt-in for prose. Measured 1.6% smaller · 100% canary · slow ~71ms. LRC does nothing for prose.',
+        'Only engine that touches prose', 'Slow, and savings are tiny', { enabled: true, autoTokens: 0, mode: 'standard', engines: ['standard'], caveman: 'lite' }],
+      ['tool-logs', 'Tool-logs only', 'low', 'RTK capped at 40 lines only. Measured 8.9% smaller · 97% canary · ~2.5ms. Safe cheap tool-output cap.',
+        'Fast, targeted', 'Only helps tool output', { enabled: true, autoTokens: 0, mode: 'rtk', engines: ['rtk'], rtkLines: 40 }],
+      ['max', 'Max savings', 'high', 'LRC extreme only, explicit opt-in lossy. Measured 29.7% smaller · 92% canary · ~10ms. MCP namespace prune can make tools uncallable.',
+        'Maximum measured LRC reduction', 'Lossy — review outputs, tool risk', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
     ];
     // Preset is chosen by clicking its card — no separate Default mode select. Held in closure state,
     // persisted as default_mode on Save.
@@ -1569,26 +1575,26 @@ PAGES.compression = {
       }
       $('c-autobudget').innerHTML = `<b>Very large prompts</b>: ${Number(c.auto_trigger_tokens) > 0 ? `over ${esc(String(c.auto_trigger_tokens))} tokens switch to <code>${esc(c.auto_trigger_mode || '—')}</code> (change under Advanced)` : 'no special handling (set under Advanced)'}`;
       const ENGINES = [
-        ['Lite', 'lite', 'Whitespace/formatting cleanup; tool results trimmed. Lossless-ish.',
+        ['Lite (deprecated)', 'lite', 'Deprecated as a preset: measured 15.6% smaller but 81% canary — head-truncates tool results over 2000 chars, breaks JSON, loses tail errors.',
           '<span class="muted small">Uses the message-length and system-prompt settings under Advanced below.</span>'],
-        ['Caveman', 'standard', 'Rule-based prose compression; respects preserve-system and min length.',
+        ['Caveman', 'standard', 'Prose only. Measured 1.6% (lite, 100% canary, 71ms) to 5.4% (full, 78% canary, 151ms); hedging/contrast removal can flip meaning at full.',
           `<div class="cp-field"><label for="cp-caveman">Caveman intensity</label>
              <select id="cp-caveman">${[['lite','Lite — light filler removal'],['full','Full — stronger filler removal'],['ultra','Ultra — maximum filler removal']].map(([m,label]) => `<option value="${m}"${m === 'lite' ? ' selected' : ''}>${label}</option>`).join('')}</select>
              <span class="muted small">Higher removes more filler words from prose. Saves more, but wording changes more. Default: lite.</span></div>`],
-        ['RTK', 'rtk', 'Command-output filtering: caps lines per tool result, drops noise lines.',
+        ['RTK', 'rtk', 'Command-output filtering. At 40 lines measured 8.9% smaller · 97% canary · ~2.5ms.',
           `<div class="cp-field"><label for="cp-rtk-lines">RTK max lines per tool result</label>
              <input type="number" id="cp-rtk-lines" min="1" inputmode="numeric">
              <span class="muted small">Long command output is cut to this many lines. Lower saves more but can hide the line you needed. Default: 120.</span></div>`],
-        ['Aggressive', 'aggressive', 'Summary + aging of old turns once messages pass its size threshold.',
+        ['Aggressive (deprecated)', 'aggressive', 'Deprecated as a preset: measured 34.8% smaller but 62% canary — extractive summariser destroys facts/code, not idempotent.',
           '<span class="muted small">Its thresholds cannot be edited from the dashboard yet — flagged for eris.</span>'],
-        ['Ultra', 'ultra', 'Scores content and prunes below the keep-rate / min-score you set.',
+        ['Ultra (deprecated)', 'ultra', 'Deprecated as a preset: measured 13.3% smaller but 68% canary; rate knob inert at defaults, kills fact canaries, breaks embedded JSON.',
           `<div class="cp-field"><label for="cp-ultra-rate">Ultra keep-rate (0–1)</label>
              <input type="number" id="cp-ultra-rate" min="0" max="1" step="0.05" inputmode="decimal">
              <span class="muted small">Share of older content Ultra keeps; the rest is dropped. Lower saves more, risks losing context. Default: 0.5.</span></div>
            <div class="cp-field"><label for="cp-ultra-score">Ultra min score (0–1)</label>
              <input type="number" id="cp-ultra-score" min="0" max="1" step="0.05" inputmode="decimal">
              <span class="muted small">Content scoring below this is dropped first. Higher drops more. Default: 0.3.</span></div>`],
-        ['LRC', 'lrc', 'Shrinks old conversation history and tool results in a way that can be undone. Best for long coding sessions.',
+        ['LRC', 'lrc', 'Bucket-aware history/tool compression, fail-open gates. Conservative 12.1%/97%, balanced 30.1%/97%, aggressive 28.2%/100%, extreme 29.7%/92% (measured). Schema prune can make MCP tools uncallable.',
           `<div class="cp-field"><label for="cp-lrc-profile">How hard LRC works</label>
              <select id="cp-lrc-profile" data-lrc="lrc_profile">${['conservative','balanced','aggressive','extreme'].map((x) => `<option value="${x}">${x}</option>`).join('')}</select>
              <span class="muted small">Sets the starting point for every setting below. Balanced suits most people; extreme saves the most but removes the most detail.</span></div>
