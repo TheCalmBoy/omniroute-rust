@@ -96,7 +96,8 @@ impl ApiKeyEntry {
 
     fn roll_spend_windows(&mut self, now_ms: u128) {
         let day = (now_ms / 86_400_000) as i64;
-        let week = day / 7;
+        // Monday-start UTC weeks (epoch day 0 was a Thursday).
+        let week = (day + 3) / 7;
         if self.spend_day != day {
             self.spend_day = day;
             self.daily_spent_usd = 0.0;
@@ -123,6 +124,14 @@ impl ApiKeyEntry {
             }
         }
         None
+    }
+
+    /// (daily, weekly) spend as of `now`, with stale windows rolled —
+    /// yesterday's spend must not display as today's.
+    pub fn spend_view(&self, now_ms: u128) -> (f64, f64) {
+        let mut view = self.clone();
+        view.roll_spend_windows(now_ms);
+        (view.daily_spent_usd, view.weekly_spent_usd)
     }
 
     pub fn record_spend(&mut self, cost_usd: Option<f64>, now_ms: u128) {
@@ -393,6 +402,7 @@ pub struct ApiKeyStore {
     persist_state: std::sync::Mutex<PersistState>,
     generation: std::sync::atomic::AtomicU64,
     last_touch_persist_attempt_ms: std::sync::atomic::AtomicU64,
+    last_spend_persist_attempt_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -460,6 +470,7 @@ impl ApiKeyStore {
             persist_state: std::sync::Mutex::new(PersistState::default()),
             generation: std::sync::atomic::AtomicU64::new(0),
             last_touch_persist_attempt_ms: std::sync::atomic::AtomicU64::new(0),
+            last_spend_persist_attempt_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -778,16 +789,64 @@ impl ApiKeyStore {
             .cloned()
     }
 
-    /// Attribute one response's cost to a key and persist the ledger.
-    /// Best-effort: a persist failure is logged, not surfaced to the
-    /// request that already completed.
+    /// Attribute one response's cost to a key.
+    ///
+    /// The write lock is held across mutate+persist, so concurrent
+    /// responses cannot clone-snapshot-swap each other's spend away.
+    /// A capped key's ledger persists immediately — a restart must not
+    /// reset spend below its limit. An uncapped key's cost counters
+    /// are bookkeeping like `touch`: they persist throttled (and on
+    /// `flush`), not with an fsync of the whole secret file per
+    /// priced response. Best-effort: a persist failure is logged,
+    /// not surfaced to the request that already completed.
     pub fn record_spend(&self, id: &str, cost_usd: Option<f64>) {
-        let result = self.mutate(|keys| {
-            let entry = keys.iter_mut().find(|x| x.id == id)?;
-            entry.record_spend(cost_usd, now_ms());
-            Some(())
-        });
-        if let Err(e) = result {
+        let now = now_ms();
+        let snapshot = {
+            let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = keys.iter_mut().find(|x| x.id == id) else {
+                return;
+            };
+            let before = (
+                entry.cost_usd,
+                entry.daily_spent_usd,
+                entry.weekly_spent_usd,
+                entry.unpriced_requests,
+                entry.spend_day,
+                entry.spend_week,
+            );
+            entry.record_spend(cost_usd, now);
+            let after = (
+                entry.cost_usd,
+                entry.daily_spent_usd,
+                entry.weekly_spent_usd,
+                entry.unpriced_requests,
+                entry.spend_day,
+                entry.spend_week,
+            );
+            if before == after {
+                return; // nothing to record (e.g. a priced-at-zero response)
+            }
+            let capped = entry.daily_usage_limit_usd.is_some()
+                || entry.weekly_usage_limit_usd.is_some();
+            let generation = self
+                .generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if !capped {
+                let last_attempt = self
+                    .last_spend_persist_attempt_ms
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if (now as u64).saturating_sub(last_attempt)
+                    < TOUCH_PERSIST_INTERVAL_MS
+                {
+                    return;
+                }
+                self.last_spend_persist_attempt_ms
+                    .store(now as u64, std::sync::atomic::Ordering::SeqCst);
+            }
+            (keys.clone(), generation)
+        };
+        if let Err(e) = self.persist_snapshot(&snapshot.0, snapshot.1) {
             tracing::warn!(error = %e, "failed to persist api key spend ledger");
         }
     }
@@ -1282,5 +1341,69 @@ mod auth_tests {
         assert!(patched.daily_usage_limit_usd.is_none());
         assert!(patched.no_log);
         assert!(patched.usage_limit_enabled, "weekly limit remains");
+    }
+
+    #[test]
+    fn concurrent_record_spend_loses_nothing() {
+        let dir = tempdir().unwrap();
+        let store = std::sync::Arc::new(ApiKeyStore::new(dir.path()));
+        let created = store.create(
+            "capped", "default", Some("all"), vec![], vec![],
+            false, false, false, Some(100.0), None, false, None,
+        );
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            let id = created.id.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    store.record_spend(&id, Some(0.01));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let after = store.by_id(&created.id).unwrap();
+        assert!(
+            (after.daily_spent_usd - 2.0).abs() < 1e-9,
+            "every concurrent charge must land, got {}",
+            after.daily_spent_usd
+        );
+        // Capped ledger persists immediately: a reload sees it all.
+        let reloaded = ApiKeyStore::new(dir.path());
+        let disk = reloaded.by_id(&created.id).unwrap();
+        assert!((disk.daily_spent_usd - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn uncapped_spend_persists_throttled_not_per_response() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let created = store.create(
+            "uncapped", "default", Some("all"), vec![], vec![],
+            false, false, false, None, None, false, None,
+        );
+        // Pretend a spend persist just happened: the next charges are
+        // bookkeeping and must stay off disk until flush.
+        store.last_spend_persist_attempt_ms.store(
+            now_ms() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        store.record_spend(&created.id, Some(0.5));
+        store.record_spend(&created.id, Some(0.0)); // no-op
+        assert!((store.by_id(&created.id).unwrap().cost_usd - 0.5).abs() < 1e-9);
+        let reloaded = ApiKeyStore::new(dir.path());
+        assert_eq!(
+            reloaded.by_id(&created.id).unwrap().cost_usd,
+            0.0,
+            "throttled spend stays off disk"
+        );
+        store.flush().unwrap();
+        let reloaded = ApiKeyStore::new(dir.path());
+        assert!(
+            (reloaded.by_id(&created.id).unwrap().cost_usd - 0.5).abs() < 1e-9,
+            "flush persists the ledger"
+        );
     }
 }

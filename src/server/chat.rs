@@ -300,6 +300,9 @@ async fn passthrough(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
+    if let Some(e) = crate::server::auth::spend_limit_error(&state, &headers) {
+        return e.into();
+    }
     // provider resolution: header override first, then body
     if let Some(p) = headers
         .get("x-omniroute-provider")
@@ -727,6 +730,9 @@ pub async fn passthrough_search(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
+    if let Some(e) = crate::server::auth::spend_limit_error(&state, &headers) {
+        return e.into();
+    }
     // Header routing first, mirroring the passthrough priority.
     if let Some(p) = headers
         .get("x-omniroute-provider")
@@ -959,6 +965,9 @@ async fn passthrough_raw(
     method: reqwest::Method,
 ) -> axum::response::Response {
     if let Err(e) = crate::server::auth::require(&state, &headers) {
+        return e.into();
+    }
+    if let Some(e) = crate::server::auth::spend_limit_error(&state, &headers) {
         return e.into();
     }
     let (provider, model) = match resolve_passthrough_provider(&state, &headers, &bytes) {
