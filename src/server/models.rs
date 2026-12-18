@@ -1139,11 +1139,26 @@ pub async fn compression_config_update(
             ));
         }
     }
-    if b.ultra_compression_rate.is_some() || b.ultra_min_score.is_some() {
-        errors.push(
-            "ultra_compression_rate/ultra_min_score belong to the removed ultra engine and have no effect; omit them"
-                .to_string(),
-        );
+    {
+        // ultra_* belong to the removed ultra engine. Reject *changing*
+        // them, but accept a GET→POST round-trip carrying the current
+        // values back unchanged.
+        let current = state
+            .compression_config
+            .read()
+            .map(|c| (c.ultra_compression_rate, c.ultra_min_score))
+            .unwrap_or((0.5, 0.3));
+        let changed = b
+            .ultra_compression_rate
+            .is_some_and(|v| (v - current.0).abs() > f64::EPSILON)
+            || b.ultra_min_score
+                .is_some_and(|v| (v - current.1).abs() > f64::EPSILON);
+        if changed {
+            errors.push(
+                "ultra_compression_rate/ultra_min_score belong to the removed ultra engine and have no effect; omit them"
+                    .to_string(),
+            );
+        }
     }
     if let Some(p) = &b.lrc_profile {
         if crate::compression::lrc::Profile::parse(p).is_none() {
@@ -1275,7 +1290,11 @@ pub async fn compression_config_update(
                 Some(std::path::PathBuf::from(v))
             };
         }
-        if c.lrc_dump && c.lrc_dump_dir.is_none() {
+        // Default the dump directory only on an explicit enable in
+        // this request. A pre-existing `lrc_dump: true` with no
+        // directory was inert; an unrelated save must not activate
+        // writing elided content to disk.
+        if b.lrc_dump == Some(true) && c.lrc_dump_dir.is_none() {
             c.lrc_dump_dir = Some(state.config.data_dir.join("lrc-dumps"));
         }
         if let Some(v) = b.lrc_dump_max_files {
@@ -1312,12 +1331,16 @@ pub async fn compression_config_update(
     {
         let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
         let mut doc = store.load();
-        crate::server::settings::seed_pristine(&state, &mut doc);
+        crate::server::settings::seed_inert_groups(&state, &mut doc);
         doc.compression_defaults.enabled = applied.enabled;
         doc.compression_defaults.default_mode = applied.default_mode.as_str().to_string();
         doc.compression_defaults.auto_trigger_tokens = applied.auto_trigger_tokens;
         doc.compression_defaults.min_message_length = applied.min_message_length;
         doc.prompt_cache.preserve_system_prompt = applied.preserve_system_prompt;
+        // This edit is the operator opting into these groups; their
+        // other fields were seeded from the runtime above.
+        doc.mark_group_live("compression_defaults");
+        doc.mark_group_live("prompt_cache");
         match store.replace(doc) {
             Ok(saved) => state.refresh_settings(&saved),
             Err(e) => tracing::warn!(error = %e,

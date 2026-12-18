@@ -230,12 +230,21 @@ pub async fn compression_preview(
             }
             (sample.clone(), sample_to_messages(sample))
         }
-        Some(Value::Array(messages)) => (
-            messages_to_sample(messages),
-            messages.clone(),
-        ),
+        Some(Value::Array(messages)) => {
+            let before = messages_to_sample(messages);
+            if before.len() > MAX_SAMPLE_BYTES {
+                return bad_request("sample too large".into());
+            }
+            (before, messages.clone())
+        }
         _ => match req.get("messages").and_then(|m| m.as_array()) {
-            Some(messages) => (messages_to_sample(messages), messages.clone()),
+            Some(messages) => {
+                let before = messages_to_sample(messages);
+                if before.len() > MAX_SAMPLE_BYTES {
+                    return bad_request("sample too large".into());
+                }
+                (before, messages.clone())
+            }
             None => return bad_request("sample is required".into()),
         },
     };
