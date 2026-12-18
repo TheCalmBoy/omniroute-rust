@@ -330,7 +330,7 @@
   // what the t* budgets measure (tokens/requests/neurons/usd).
   const POOL_WINDOWS = [['rps','req/sec'],['tps','tok/sec'],['rpm','req/min'],['tpm','tok/min'],
     ['rph','req/hour'],['tph','tok/hour'],['rpd','req/day'],['tpd','tok/day'],
-    ['rpw','req/week'],['tpw','tok/week'],['rp_month','req/month'],['tp_month','tok/month']];
+    ['rpw','req/week'],['tpw','tok/week'],['rp_month','req/month','rpMonth'],['tp_month','tok/month','tpMonth']];
   function poolsHtml() {
     const pools = state.pools;
     if (!pools) return '';
@@ -340,8 +340,8 @@
       const limits = pool.limits || {};
       const used = pool.used || {};
       const unit = pool.unit || limits.unit || 'tokens';
-      const wins = POOL_WINDOWS.filter(([k]) => limits[k] != null).map(([k, label]) => {
-        const lim = Number(limits[k]) || 0;
+      const wins = POOL_WINDOWS.filter(([k, , lk]) => limits[lk || k] != null).map(([k, label, lk]) => {
+        const lim = Number(limits[lk || k]) || 0;
         const u = Number(used[k]) || 0;
         const pctLeft = lim ? Math.max(0, Math.round((1 - u / lim) * 100)) : null;
         const winUnit = k.startsWith('t') ? unit : 'requests';
