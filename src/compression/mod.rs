@@ -103,6 +103,12 @@ pub struct CompressionConfig {
     /// estimated tokens ≥ this triggers `auto_trigger_mode` (0 = off)
     pub auto_trigger_tokens: i64,
     pub auto_trigger_mode: CompressionMode,
+    /// LRC profile implied by a legacy removed-mode name for the default
+    /// (`aggressive` -> aggressive, `ultra` -> extreme). Kept separate
+    /// from `lrc_profile` so a legacy auto-trigger does not silently
+    /// re-profile the default mode, and vice versa.
+    pub default_mode_profile: Option<String>,
+    pub auto_trigger_mode_profile: Option<String>,
     /// Stacked preset set executed in order instead of `default_mode`
     /// (canonical stage specs, e.g. `["rtk", "lrc:balanced"]`). Empty =
     /// single-mode behaviour, unchanged.
@@ -150,6 +156,8 @@ impl Default for CompressionConfig {
             default_mode: CompressionMode::Off,
             auto_trigger_tokens: 0,
             auto_trigger_mode: CompressionMode::Lrc,
+            default_mode_profile: None,
+            auto_trigger_mode_profile: None,
             pipeline: Vec::new(),
             auto_trigger_pipeline: Vec::new(),
             preserve_system_prompt: true,
@@ -193,6 +201,8 @@ impl CompressionConfig {
             if let Some(m) = t.get("default_mode").and_then(|v| v.as_str()) {
                 if let Some(parsed) = CompressionMode::parse(m) {
                     c.default_mode = parsed;
+                    c.default_mode_profile =
+                        CompressionMode::legacy_profile(m).map(str::to_string);
                     if let Some(profile) = CompressionMode::legacy_profile(m) {
                         c.lrc_profile = profile.to_string();
                     }
@@ -204,6 +214,10 @@ impl CompressionConfig {
             if let Some(m) = t.get("auto_trigger_mode").and_then(|v| v.as_str()) {
                 if let Some(parsed) = CompressionMode::parse(m) {
                     c.auto_trigger_mode = parsed;
+                    // Legacy auto-trigger names used to lose their profile
+                    // entirely and run balanced instead of extreme.
+                    c.auto_trigger_mode_profile =
+                        CompressionMode::legacy_profile(m).map(str::to_string);
                 }
             }
             for (key, slot) in [
@@ -270,6 +284,15 @@ impl CompressionConfig {
             }
             if let Some(v) = t.get("lrc_profile").and_then(|v| v.as_str()) {
                 c.lrc_profile = v.to_string();
+                if c.default_mode_profile.as_deref() != Some(v) {
+                    c.default_mode_profile = None;
+                }
+            }
+            if let Some(v) = t.get("default_mode_profile").and_then(|v| v.as_str()) {
+                c.default_mode_profile = Some(v.to_string());
+            }
+            if let Some(v) = t.get("auto_trigger_mode_profile").and_then(|v| v.as_str()) {
+                c.auto_trigger_mode_profile = Some(v.to_string());
             }
             if let Some(v) = t.get("lrc_recent_turns").and_then(|v| v.as_u64()) {
                 c.lrc_recent_turns = Some(v as usize);
@@ -330,6 +353,13 @@ impl CompressionConfig {
                 Some(m) => {
                     c.enabled = true;
                     c.default_mode = m;
+                    // A single-mode env override must beat a configured
+                    // pipeline, which otherwise wins precedence and
+                    // silently ignores the operator's env setting.
+                    c.pipeline.clear();
+                    c.auto_trigger_pipeline.clear();
+                    c.default_mode_profile =
+                        CompressionMode::legacy_profile(&v).map(str::to_string);
                     if let Some(profile) = CompressionMode::legacy_profile(&v) {
                         c.lrc_profile = profile.to_string();
                     }
@@ -362,6 +392,9 @@ impl CompressionConfig {
             }
         }
         if let Some(v) = env("OMNIROUTE_COMPRESSION_LRC_PROFILE") {
+            if c.default_mode_profile.as_deref() != Some(v.as_str()) {
+                c.default_mode_profile = None;
+            }
             c.lrc_profile = v;
         }
         if let Some(v) = env("OMNIROUTE_COMPRESSION_LRC_SCHEMA") {
@@ -384,7 +417,16 @@ impl CompressionConfig {
 
     /// Build the effective LRC configuration: profile preset + explicit overrides.
     pub fn lrc_config(&self) -> lrc::LrcConfig {
-        let profile = lrc::Profile::parse(&self.lrc_profile).unwrap_or(lrc::Profile::Balanced);
+        self.lrc_config_with_profile(None)
+    }
+
+    /// Like [`Self::lrc_config`] with the preset overridden for one stage
+    /// (`lrc:extreme`, legacy `ultra`). Explicit operator overrides still
+    /// apply on top of the stage preset — previously the stage preset
+    /// replaced the whole config, silently discarding every override.
+    pub fn lrc_config_with_profile(&self, stage_profile: Option<lrc::Profile>) -> lrc::LrcConfig {
+        let profile = stage_profile
+            .unwrap_or_else(|| lrc::Profile::parse(&self.lrc_profile).unwrap_or(lrc::Profile::Balanced));
         let mut cfg = lrc::LrcConfig::preset(profile);
         if let Some(v) = self.lrc_recent_turns {
             cfg.recent_turns = v;
@@ -596,13 +638,25 @@ impl Plan {
     }
 
     fn single(mode: CompressionMode, source: PlanSource) -> Self {
+        Self::single_with_profile(mode, source, None)
+    }
+
+    fn single_with_profile(
+        mode: CompressionMode,
+        source: PlanSource,
+        profile: Option<lrc::Profile>,
+    ) -> Self {
+        let profile = if mode == CompressionMode::Lrc { profile } else { None };
         let stages = if mode == CompressionMode::Off {
             Vec::new()
         } else {
             vec![Stage {
                 mode,
-                profile: None,
-                spec: mode.as_str().to_string(),
+                profile,
+                spec: match profile {
+                    Some(p) => format!("lrc:{}", p.as_str()),
+                    None => mode.as_str().to_string(),
+                },
             }]
         };
         Self { stages, source, is_pipeline: false }
@@ -634,7 +688,14 @@ pub fn resolve_plan(
             if !configured.is_empty() {
                 return Plan::pipeline(configured, PlanSource::RequestHeader);
             }
-            return Plan::single(config.default_mode, PlanSource::RequestHeader);
+            return Plan::single_with_profile(
+                config.default_mode,
+                PlanSource::RequestHeader,
+                config
+                    .default_mode_profile
+                    .as_deref()
+                    .and_then(lrc::Profile::parse),
+            );
         }
         if lower.contains('+') || lower.contains(',') {
             if let Ok(stages) = parse_pipeline(&lower) {
@@ -657,14 +718,28 @@ pub fn resolve_plan(
         if !auto.is_empty() {
             return Plan::pipeline(auto, PlanSource::AutoTrigger);
         }
-        return Plan::single(config.auto_trigger_mode, PlanSource::AutoTrigger);
+        return Plan::single_with_profile(
+            config.auto_trigger_mode,
+            PlanSource::AutoTrigger,
+            config
+                .auto_trigger_mode_profile
+                .as_deref()
+                .and_then(lrc::Profile::parse),
+        );
     }
     // 4. configured pipeline, else the single default mode
     let configured = stored_pipeline(&config.pipeline);
     if !configured.is_empty() {
         return Plan::pipeline(configured, PlanSource::Default);
     }
-    Plan::single(config.default_mode, PlanSource::Default)
+    Plan::single_with_profile(
+        config.default_mode,
+        PlanSource::Default,
+        config
+            .default_mode_profile
+            .as_deref()
+            .and_then(lrc::Profile::parse),
+    )
 }
 
 /// Resolve the effective mode (parity: `resolveBasePlan`). Compat
@@ -855,14 +930,10 @@ fn run_stage(
             (out, Some(stats), Restore::Messages(original_messages))
         }
         CompressionMode::Lrc => {
-            let mut cfg = config.lrc_config();
-            if let Some(profile) = stage.profile {
-                // `lrc:<profile>` (or a legacy removed-mode name) overrides
-                // the configured profile for this stage only.
-                let mut preset = lrc::LrcConfig::preset(profile);
-                preset.dump = cfg.dump.clone();
-                cfg = preset;
-            }
+            // `lrc:<profile>` (or a legacy removed-mode name) overrides
+            // the configured preset for this stage only; explicit
+            // operator overrides still apply on top.
+            let cfg = config.lrc_config_with_profile(stage.profile);
             match lrc::apply(&body, &cfg) {
                 Some(outcome) => {
                     lrc_profile = Some(outcome.profile);
@@ -1211,6 +1282,39 @@ mod tests {
         let (m, s) = resolve_mode(&c, Some("bogus"), 100);
         assert_eq!(m, CompressionMode::Rtk);
         assert_eq!(s, PlanSource::Default);
+    }
+
+    #[test]
+    fn legacy_auto_trigger_keeps_its_profile() {
+        let toml = json!({"enabled": true, "default_mode": "lrc",
+            "auto_trigger_tokens": 100, "auto_trigger_mode": "ultra"});
+        let c = CompressionConfig::from_toml_and_env(Some(&toml), &|_| None);
+        let plan = resolve_plan(&c, None, 5000);
+        assert_eq!(plan.stages[0].spec, "lrc:extreme");
+        // ...without re-profiling the default mode.
+        let plan = resolve_plan(&c, None, 10);
+        assert_eq!(plan.stages[0].spec, "lrc");
+    }
+
+    #[test]
+    fn stage_profile_keeps_explicit_overrides() {
+        let mut c = config();
+        c.lrc_recent_turns = Some(9);
+        c.lrc_retire_args = Some(false);
+        let cfg = c.lrc_config_with_profile(Some(lrc::Profile::Extreme));
+        assert_eq!(cfg.profile, lrc::Profile::Extreme);
+        assert_eq!(cfg.recent_turns, 9, "override must survive stage preset");
+        assert!(!cfg.retire_args);
+    }
+
+    #[test]
+    fn env_single_mode_beats_configured_pipeline() {
+        let toml = json!({"enabled": true, "pipeline": ["lrc:balanced", "standard"]});
+        let c = CompressionConfig::from_toml_and_env(Some(&toml), &|name| {
+            (name == "OMNIROUTE_COMPRESSION").then(|| "rtk".to_string())
+        });
+        assert!(c.pipeline.is_empty());
+        assert_eq!(resolve_plan(&c, None, 0).mode(), CompressionMode::Rtk);
     }
 
     #[test]

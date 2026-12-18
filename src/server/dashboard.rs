@@ -387,7 +387,7 @@ impl Query {
                 if let Some((k, v)) = kv.split_once('=') {
                     m.insert(
                         k.to_string(),
-                        percent_decode(v),
+                        crate::percent_decode(v, true),
                     );
                 }
             }
@@ -405,34 +405,6 @@ impl Query {
     }
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'%');
-                i += 1;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
 
 /// Does this log entry belong to this combo?
 ///
@@ -1089,7 +1061,10 @@ pub async fn providers_test_batch(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
+    let body: serde_json::Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
     let mode = body.get("mode").and_then(|m| m.as_str()).unwrap_or("all");
     let provider_id = body.get("providerId").and_then(|p| p.as_str()).unwrap_or_default();
     let wanted_ids: std::collections::HashSet<String> = body
@@ -1414,7 +1389,7 @@ pub async fn usage_analytics(
     let mut providers: std::collections::BTreeSet<String> = Default::default();
     let mut daily: std::collections::BTreeMap<String, (u64, u64, u64, u64, f64)> = Default::default();
     let mut activity: std::collections::BTreeMap<String, u64> = Default::default();
-    // model -> (provider, requests, prompt, completion, total, last ts, avg latency)
+    // model -> (provider, requests, prompt, completion, total, last ts, latency sum)
     type ModelAgg = (String, u64, u64, u64, u64, u128, u64);
     let mut by_model: std::collections::BTreeMap<String, ModelAgg> = Default::default();
     let mut by_provider: std::collections::BTreeMap<String, (u64, u64, u64, u64, u64, u128)> = Default::default();
@@ -1459,19 +1434,21 @@ pub async fn usage_analytics(
         *activity.entry(day).or_insert(0) += total;
         let m = by_model
             .entry(served)
-            .or_insert((provider.clone(), 0, 0, 0, 0, e.ts_ms, e.latency_ms));
+            .or_insert((provider.clone(), 0, 0, 0, 0, e.ts_ms, 0));
         m.1 += 1;
         m.2 += e.prompt_tokens;
         m.3 += e.completion_tokens;
         m.4 += total;
         m.5 = m.5.max(e.ts_ms);
-        m.6 = (m.6 + e.latency_ms) / 2;
+        // True mean below: (avg + next) / 2 is an exponential decay that
+        // weights the last request at 50%, not an average.
+        m.6 += e.latency_ms;
         let p = by_provider.entry(provider).or_insert((0, 0, 0, 0, 0, e.ts_ms));
         p.0 += 1;
         p.1 += e.prompt_tokens;
         p.2 += e.completion_tokens;
         p.3 += total;
-        p.4 = (p.4 + e.latency_ms) / 2;
+        p.4 += e.latency_ms;
         p.5 = p.5.max(e.ts_ms);
         let wd = weekday_index(e.ts_ms);
         weekly_tokens[wd] += total;
@@ -1511,21 +1488,21 @@ pub async fn usage_analytics(
 
     let model_rows: Vec<serde_json::Value> = by_model
         .iter()
-        .map(|(model, (provider, req, pt, ct, tt, last, avg))| {
+        .map(|(model, (provider, req, pt, ct, tt, last, lat_sum))| {
             serde_json::json!({
                 "model": model, "provider": provider, "requests": req,
                 "promptTokens": pt, "completionTokens": ct, "totalTokens": tt,
-                "avgLatencyMs": avg, "lastUsed": iso_from_ms(*last), "cost": 0,
+                "avgLatencyMs": lat_sum.checked_div(*req).unwrap_or(0), "lastUsed": iso_from_ms(*last), "cost": 0,
             })
         })
         .collect();
     let provider_rows: Vec<serde_json::Value> = by_provider
         .iter()
-        .map(|(provider, (req, pt, ct, tt, avg, last))| {
+        .map(|(provider, (req, pt, ct, tt, lat_sum, last))| {
             serde_json::json!({
                 "provider": provider, "requests": req, "promptTokens": pt,
                 "completionTokens": ct, "totalTokens": tt,
-                "avgLatencyMs": avg, "lastUsed": iso_from_ms(*last), "cost": 0,
+                "avgLatencyMs": lat_sum.checked_div(*req).unwrap_or(0), "lastUsed": iso_from_ms(*last), "cost": 0,
             })
         })
         .collect();
@@ -1720,7 +1697,13 @@ pub async fn combos_upsert(
         return crate::errors::ApiError::new(400, message).into();
     }
     combo.name = combo.name.trim().to_string();
-    let saved = state.combos.upsert(combo);
+    let saved = match state.combos.try_upsert(combo) {
+        Ok(saved) => saved,
+        Err(e) => {
+            state.audit("combo.upsert", "persist failed", false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
     // Echo the expanded step list: a step may name another combo or an
     // `auto/*` virtual combo, and the operator needs to see what that resolves
     // to right now (an empty list means every step was unknown or hidden).
@@ -1747,10 +1730,20 @@ pub async fn combos_patch(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
+    let patch: serde_json::Value = match crate::parse_json_object_body(&bytes) {
+        Ok(patch) => patch,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
     if let Some(enabled) = patch.get("enabled").and_then(|e| e.as_bool()) {
-        if !state.combos.set_enabled(&id, enabled) {
-            return crate::errors::ApiError::new(404, "combo not found (config combos are read-only)").into();
+        match state.combos.set_enabled(&id, enabled) {
+            Ok(true) => {}
+            Ok(false) => {
+                return crate::errors::ApiError::new(404, "combo not found (config combos are read-only)").into();
+            }
+            Err(e) => {
+                state.audit("combo.toggle", format!("id={id} persist failed"), false);
+                return crate::errors::ApiError::new(500, e).into();
+            }
         }
         state.audit("combo.toggle", format!("id={id} enabled={enabled}"), true);
     }
@@ -1771,11 +1764,16 @@ pub async fn combos_delete(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    if state.combos.remove(&id) {
-        state.audit("combo.remove", format!("id={id}"), true);
-        (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true }))).into_response()
-    } else {
-        crate::errors::ApiError::new(404, "combo not found").into()
+    match state.combos.remove(&id) {
+        Ok(true) => {
+            state.audit("combo.remove", format!("id={id}"), true);
+            (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true }))).into_response()
+        }
+        Ok(false) => crate::errors::ApiError::new(404, "combo not found").into(),
+        Err(e) => {
+            state.audit("combo.remove", format!("id={id} persist failed"), false);
+            crate::errors::ApiError::new(500, e).into()
+        }
     }
 }
 
@@ -1982,7 +1980,10 @@ pub async fn provider_quotas_upsert(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
+    let body: serde_json::Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
     let mut o = state
         .quota_overrides
         .list()
@@ -2011,7 +2012,13 @@ pub async fn provider_quotas_upsert(
     if let Some(v) = body.get("concurrent").and_then(|v| v.as_u64()) {
         o.concurrent = Some(v);
     }
-    let saved = state.quota_overrides.upsert(o);
+    let saved = match state.quota_overrides.try_upsert(o) {
+        Ok(saved) => saved,
+        Err(e) => {
+            state.audit("quota.upsert", format!("provider={provider} persist failed"), false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
     state.audit("quota.upsert", format!("provider={provider}"), true);
     (
         StatusCode::OK,
@@ -2374,8 +2381,18 @@ pub async fn endpoints_overview(
         ("audio-transcriptions", "/v1/audio/transcriptions", "audio", media_models("audio")),
         ("audio-speech", "/v1/audio/speech", "audio", media_models("audio")),
         ("music-generations", "/v1/music/generations", "music", media_models("music")),
+        ("videos", "/v1/videos", "video", media_models("video")),
         ("videos-generations", "/v1/videos/generations", "video", media_models("video")),
         ("search", "/v1/search", "search", media_models("webSearch")),
+        // Real routes the catalogue used to omit, forcing the dashboard to
+        // patch the list client-side (and hide music/videos/search as
+        // "phantom" long after those routes landed).
+        ("count-tokens", "/v1/messages/count_tokens", "chat", models_total),
+        ("images-upscale", "/v1/images/upscale", "image", media_models("image")),
+        ("audio-translations", "/v1/audio/translations", "audio", media_models("audio")),
+        ("speech-to-text", "/v1/speech-to-text", "audio", media_models("audio")),
+        ("text-to-speech", "/v1/text-to-speech", "audio", media_models("audio")),
+        ("ocr", "/v1/ocr", "ocr", 0),
         ("rerank", "/v1/rerank", "rerank", 0),
         ("moderations", "/v1/moderations", "moderation", 0),
         ("batches", "/v1/batches", "batch", 0),
@@ -2449,7 +2466,10 @@ pub async fn custom_system_prompt_set(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}));
+    let body: serde_json::Value = match crate::parse_json_object_body(&bytes) {
+        Ok(body) => body,
+        Err(e) => return crate::errors::ApiError::new(400, e).into(),
+    };
     let value = body
         .get("prompt")
         .and_then(|p| p.as_str())

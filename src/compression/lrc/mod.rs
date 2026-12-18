@@ -108,11 +108,11 @@ impl DumpStore {
         if std::fs::create_dir_all(&self.dir).is_err() {
             return None;
         }
-        prune(&self.dir, self.max_files);
         let path = self.dir.join(format!("{}.txt", short_hash(content)));
         if path.exists() {
             return Some(path.display().to_string());
         }
+        prune(&self.dir, self.max_files);
         std::fs::write(&path, content).ok()?;
         Some(path.display().to_string())
     }
@@ -489,7 +489,17 @@ pub fn apply(body: &Value, cfg: &LrcConfig) -> Option<Outcome> {
     let mut techniques: Vec<String> = Vec::new();
     let mut gates: Vec<&'static str> = Vec::new();
 
-    let used_tools = tool_names(messages);
+    let mut used_tools = tool_names(messages);
+    // A forced tool_choice names a tool the model MUST call; pruning its
+    // namespace would leave the request naming a tool that no longer
+    // exists in `tools`, which upstreams reject.
+    if let Some(name) = body
+        .pointer("/tool_choice/function/name")
+        .or_else(|| body.pointer("/tool_choice/name"))
+        .and_then(|v| v.as_str())
+    {
+        used_tools.insert(name.to_string());
+    }
     let call_map = call_names(messages);
 
     // ---- B1: tools schema -------------------------------------------------
@@ -609,18 +619,25 @@ pub fn apply(body: &Value, cfg: &LrcConfig) -> Option<Outcome> {
                         }
                         seen_results.insert(key, i);
                     }
-                    let dump = cfg
-                        .dump
-                        .as_ref()
-                        .and_then(|store| store.put(&text));
-                    if let Some(filtered) = filter::filter_tool_output(&text, tool.as_deref(), &cfg.filter, dump.as_deref()) {
+                    if let Some(filtered) = filter::filter_tool_output(&text, tool.as_deref(), &cfg.filter, None) {
+                        // Dump the original only once elision is certain:
+                        // writing (and pruning) on every old tool result
+                        // churned disk and stored content that was then
+                        // sent verbatim anyway.
+                        if let Some(store) = &cfg.dump {
+                            let _ = store.put(&text);
+                        }
                         arr[i]["content"] = Value::String(filtered.text);
                         ledger.add("tool_result", filtered.original_tokens, filtered.filtered_tokens);
                         techniques.extend(filtered.techniques);
                     }
                 }
                 "user" => {
-                    // Claude-shaped tool results live in user messages
+                    // Claude-shaped tool results live in user messages.
+                    // Filter text in place: joining text parts and
+                    // replacing the whole content with a string silently
+                    // dropped image/document parts (and per-part
+                    // cache_control) from history.
                     let Some(parts) = arr[i].get("content").and_then(|c| c.as_array()).cloned() else { continue };
                     let mut changed = false;
                     let mut new_parts = Vec::with_capacity(parts.len());
@@ -630,34 +647,53 @@ pub fn apply(body: &Value, cfg: &LrcConfig) -> Option<Outcome> {
                                 .get("tool_use_id")
                                 .and_then(|v| v.as_str())
                                 .and_then(|id| call_map.get(id).cloned());
-                            let inner = part.get("content").cloned();
-                            let text = match &inner {
-                                Some(Value::String(s)) => Some(s.clone()),
-                                Some(Value::Array(items)) => Some(
-                                    items
-                                        .iter()
-                                        .filter_map(|it| {
-                                            if it.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                                it.get("text").and_then(|t| t.as_str())
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n"),
-                                ),
-                                _ => None,
-                            };
-                            if let Some(text) = text {
-                                let dump = cfg.dump.as_ref().and_then(|store| store.put(&text));
-                                if let Some(filtered) =
-                                    filter::filter_tool_output(&text, tool.as_deref(), &cfg.filter, dump.as_deref())
-                                {
-                                    part["content"] = Value::String(filtered.text);
-                                    ledger.add("tool_result", filtered.original_tokens, filtered.filtered_tokens);
-                                    techniques.extend(filtered.techniques);
-                                    changed = true;
+                            match part.get("content").cloned() {
+                                Some(Value::String(text)) => {
+                                    if let Some(filtered) = filter::filter_tool_output(
+                                        &text,
+                                        tool.as_deref(),
+                                        &cfg.filter,
+                                        None,
+                                    ) {
+                                        if let Some(store) = &cfg.dump {
+                                            let _ = store.put(&text);
+                                        }
+                                        part["content"] = Value::String(filtered.text);
+                                        ledger.add("tool_result", filtered.original_tokens, filtered.filtered_tokens);
+                                        techniques.extend(filtered.techniques);
+                                        changed = true;
+                                    }
                                 }
+                                Some(Value::Array(items)) => {
+                                    let mut new_items = Vec::with_capacity(items.len());
+                                    for mut item in items {
+                                        if item.get("type").and_then(|t| t.as_str()) == Some("text") {
+                                            if let Some(text) =
+                                                item.get("text").and_then(|t| t.as_str()).map(str::to_string)
+                                            {
+                                                if let Some(filtered) = filter::filter_tool_output(
+                                                    &text,
+                                                    tool.as_deref(),
+                                                    &cfg.filter,
+                                                    None,
+                                                ) {
+                                                    if let Some(store) = &cfg.dump {
+                                                        let _ = store.put(&text);
+                                                    }
+                                                    item["text"] = Value::String(filtered.text);
+                                                    ledger.add("tool_result", filtered.original_tokens, filtered.filtered_tokens);
+                                                    techniques.extend(filtered.techniques);
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                        new_items.push(item);
+                                    }
+                                    if changed {
+                                        part["content"] = Value::Array(new_items);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         new_parts.push(part);
@@ -822,9 +858,50 @@ mod tests {
         let body = body_with_history();
         let outcome = apply(&body, &cfg()).expect("applies");
         let s = serde_json::to_string(&outcome.body["tools"]).unwrap();
-        assert!(!s.contains("additionalProperties"));
+        assert!(s.contains("additionalProperties"), "semantic key kept: {s}");
         assert!(!s.contains("\"title\""));
         assert!(s.contains("command"));
+    }
+
+    #[test]
+    fn claude_tool_result_image_parts_survive_filtering() {
+        let mut messages = vec![json!({"role":"user","content":"start"})];
+        messages.push(json!({"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"bash","input":{}}]}));
+        messages.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[
+            {"type":"text","text": long_log(200)},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}
+        ]}]}));
+        for _ in 0..4 {
+            messages.push(json!({"role":"assistant","content":"ok"}));
+            messages.push(json!({"role":"user","content":"go"}));
+        }
+        let body = json!({"model":"m","messages":messages});
+        let outcome = apply(&body, &cfg()).expect("applies");
+        let parts = outcome.body["messages"][2]["content"][0]["content"]
+            .as_array()
+            .expect("content stays an array of parts");
+        assert_eq!(parts.len(), 2, "image part must not be dropped: {parts:?}");
+        assert_eq!(parts[1]["type"], "image");
+    }
+
+    #[test]
+    fn forced_tool_choice_is_never_pruned() {
+        let mut body = body_with_history();
+        body["tools"] = json!([
+            {"type":"function","function":{"name":"mcp__docs__search","description":"Search",
+                "parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}},
+            {"type":"function","function":{"name":"bash","description":"run",
+                "parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}
+        ]);
+        body["tool_choice"] = json!({"type":"function","function":{"name":"mcp__docs__search"}});
+        let outcome = apply(&body, &LrcConfig::preset(Profile::Extreme)).expect("applies");
+        let names: Vec<&str> = outcome.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"mcp__docs__search"), "forced tool pruned: {names:?}");
     }
 
     #[test]

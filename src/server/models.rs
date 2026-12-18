@@ -997,6 +997,8 @@ pub async fn compression_config(State(state): State<Arc<AppState>>, headers: Hea
         "default_mode": c.default_mode.as_str(),
         "auto_trigger_tokens": c.auto_trigger_tokens,
         "auto_trigger_mode": c.auto_trigger_mode.as_str(),
+        "default_mode_profile": c.default_mode_profile,
+        "auto_trigger_mode_profile": c.auto_trigger_mode_profile,
         "pipeline": c.pipeline,
         "auto_trigger_pipeline": c.auto_trigger_pipeline,
         "pipeline_syntax": "stage+stage (max 8); stage = standard|rtk|lrc[:conservative|balanced|aggressive|extreme]; legacy lite|aggressive|ultra map to surviving presets",
@@ -1181,6 +1183,8 @@ pub async fn compression_config_update(
         if let Some(m) = &b.default_mode {
             if let Some(parsed) = crate::compression::CompressionMode::parse(m) {
                 c.default_mode = parsed;
+                c.default_mode_profile =
+                    crate::compression::CompressionMode::legacy_profile(m).map(str::to_string);
                 if let Some(profile) = crate::compression::CompressionMode::legacy_profile(m) {
                     c.lrc_profile = profile.to_string();
                 }
@@ -1190,8 +1194,10 @@ pub async fn compression_config_update(
             c.auto_trigger_tokens = v;
         }
         if let Some(m) = &b.auto_trigger_mode {
-            if let Some(m) = crate::compression::CompressionMode::parse(m) {
-                c.auto_trigger_mode = m;
+            if let Some(parsed) = crate::compression::CompressionMode::parse(m) {
+                c.auto_trigger_mode = parsed;
+                c.auto_trigger_mode_profile =
+                    crate::compression::CompressionMode::legacy_profile(m).map(str::to_string);
             }
         }
         if let Some(v) = b.preserve_system_prompt {
@@ -1218,6 +1224,11 @@ pub async fn compression_config_update(
             c.rtk_max_lines = v.clamp(10, 5000);
         }
         if let Some(v) = b.lrc_profile {
+            // An explicit profile change wins over a legacy default-mode
+            // profile unless this same update set that legacy mode.
+            if c.default_mode_profile.as_deref() != Some(v.as_str()) {
+                c.default_mode_profile = None;
+            }
             c.lrc_profile = v;
         }
         if let Some(v) = b.lrc_schema_mode {
