@@ -190,32 +190,12 @@ const NAV = [
     { id: 'api-manager', p: 'apikeys', k: 'apiManager', icon: 'vpn_key', label: 'API Manager', sub: 'Client API keys' },
     { id: 'providers', p: 'providers', k: 'providers', icon: 'dns', label: 'Providers', sub: 'Connections & catalog' },
     { id: 'proxies', p: 'proxies', k: 'proxies', icon: 'lan', label: 'Proxies', sub: 'Egress pool' },
-    { id: 'embedded-services', p: 'embeddedservices', k: 'embeddedServices', icon: 'deployed_code', label: 'Embedded services', sub: 'Local executors' },
+    { id: 'embedded-services', p: 'embeddedservices', k: 'localServices', icon: 'deployed_code', label: 'Local services', sub: 'Local models & executors' },
     { id: 'combos', p: 'combos', k: 'combos', icon: 'layers', label: 'Combos', sub: 'Routing chains' },
-    { id: 'combos-live', p: 'combostudio', k: 'combosLive', icon: 'account_tree', label: 'Combo Studio', sub: 'Live routing cascade' },
-    { id: 'quota', p: 'quota', k: 'providerQuota', icon: 'tune', label: 'Provider Quota', sub: 'Rate-limit state' },
-    { id: 'limits', p: 'limits', k: 'limits', icon: 'speed', label: 'Limits', sub: 'Budgets & enforcement' },
-    { id: 'costs-quota-share', p: 'quotashare', k: 'costsQuotaShare', icon: 'pie_chart', label: 'Quota share', sub: 'Budget across keys' },
-    { title: 'Compression Context', k: 'compressionContextGroup', grp: true },
-    { id: 'context-settings', p: 'compression', k: 'contextSettings', icon: 'settings', label: 'Compression Settings', sub: 'Global defaults' },
-    { id: 'context-combos', p: 'compression', k: 'contextCombos', icon: 'hub', label: 'Engine stacks', sub: 'Compression chains' },
-    { id: 'context-caveman', p: 'compression', k: 'contextCaveman', icon: 'compress', label: 'Caveman', sub: 'Rule engine' },
-    { id: 'context-rtk', p: 'compression', k: 'contextRtk', icon: 'filter_alt', label: 'RTK', sub: 'Output filters' },
-    { id: 'context-headroom', p: 'compression', k: 'contextHeadroom', icon: 'table_rows', label: 'Headroom', sub: 'Tabular compaction' },
-    { id: 'context-session-dedup', p: 'compression', k: 'contextSessionDedup', icon: 'content_copy', label: 'Session Dedup', sub: 'Cross-turn dedup' },
-    { id: 'context-ccr', p: 'compression', k: 'contextCcr', icon: 'archive', label: 'CCR', sub: 'Retrieve markers' },
-    { id: 'context-llmlingua', p: 'compression', k: 'contextLlmlingua', icon: 'psychology', label: 'LLMLingua', sub: 'Semantic pruning' },
-    { id: 'context-lite', p: 'compression', k: 'contextLite', icon: 'compress', label: 'Lite', sub: 'Fast whitespace cleanup' },
-    { id: 'context-aggressive', p: 'compression', k: 'contextAggressive', icon: 'speed', label: 'Aggressive', sub: 'Summary + aging' },
-    { id: 'context-ultra', p: 'compression', k: 'contextUltra', icon: 'bolt', label: 'Ultra', sub: 'Heuristic pruning' },
-    { id: 'context-omniglyph', p: 'compression', k: 'contextOmniglyph', icon: 'grain', label: 'OmniGlyph', sub: 'Context-as-image' },
-    { id: 'compression-studio', p: 'compression', k: 'compressionStudio', icon: 'monitoring', label: 'Compression Studio', sub: 'Live engine cascade' },
-    { id: 'compression-exclusions', p: 'compression', k: 'compressionExclusions', icon: 'block', label: 'Exclusions', sub: 'Per-model/endpoint bypass' },
+    { id: 'quota', p: 'quota', k: 'quotaMerged', icon: 'tune', label: 'Quota', sub: 'Provider quota · limits · sharing' },
+    { id: 'context-settings', p: 'compression', k: 'compressionMerged', icon: 'compress', label: 'Compression', sub: 'Modes, engines & savings' },
     { title: 'Tools', k: 'toolsGroup', grp: true },
     { id: 'cli-code', p: 'clicode', k: 'cliCode', icon: 'terminal', label: 'CLI Code', sub: 'Connect coding CLIs' },
-    { id: 'traffic-inspector', p: 'logs', k: 'trafficInspector', icon: 'network_check', label: 'Traffic inspector', sub: 'Request details' },
-    { title: 'Integrations', k: 'integrationsGroup', grp: true },
-    { id: 'log-export', p: 'logexport', k: 'logExport', icon: 'cloud_upload', label: 'Log export', sub: 'Ship call logs out' },
   ]},
   { title: 'Analytics', k: 'analyticsSection', items: [
     { id: 'analytics', p: 'usage', k: 'usage', icon: 'analytics', label: 'Usage', sub: 'Analytics · providers · combos · cache' },
@@ -225,8 +205,6 @@ const NAV = [
     { id: 'radar', p: 'routingtrace', k: 'radar', icon: 'radar', label: 'Radar', sub: 'Routing decisions', pending: true },
   ]},
   { title: 'Monitoring', k: 'monitoringSection', items: [
-    { id: 'activity', p: 'logs', k: 'activity', icon: 'timeline', label: 'Activity', sub: 'Recent traffic' },
-    { title: 'Logs', k: 'logsGroup', grp: true },
     { id: 'logs', p: 'logs', k: 'logs', icon: 'description', label: 'Logs', sub: 'Request ring' },
     { title: 'Audit', k: 'auditGroup', grp: true, pending: true },
     { id: 'audit', p: 'audit', k: 'auditLog', icon: 'policy', label: 'Audit log', sub: 'Management actions', pending: true },
@@ -248,13 +226,12 @@ const NAV = [
     { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'Settings · General', sub: 'Limits & auth', subKey: 'sidebar.settingsGeneralSubtitle' },
     { id: 'settings-storage', p: 'backup', k: 'settingsBackup', icon: 'backup', label: 'Settings · Backup & Restore', sub: 'Snapshots, export & restore' },
     { id: 'settings-appearance', p: 'appearance', k: 'settingsAppearance', icon: 'palette', label: 'Settings · Appearance', sub: 'Theme & language' },
-    { id: 'settings-resilience', p: 'resilience', k: 'settingsResilience', icon: 'health_and_safety', label: 'Settings · Resilience', sub: 'Cooldown profiles' },
     { id: 'settings-security', p: 'security', k: 'settingsSecurity', icon: 'shield', label: 'Settings · Security', sub: 'Password & auth' },
     { id: 'settings-sidebar', p: 'sidebarsettings', k: 'settingsSidebar', icon: 'view_sidebar', label: 'Settings · Sidebar', sub: 'Visible sections' },
   ]},
   { title: 'Help', k: 'helpSection', items: [
     { id: 'docs', label: 'Docs', k: 'docs', icon: 'menu_book', sub: 'Upstream docs', href: 'https://github.com/diegosouzapw/OmniRoute' },
-    { id: 'issues', label: 'Issues', k: 'issues', icon: 'bug_report', sub: 'Report a bug', href: 'https://github.com/diegosouzapw/OmniRoute/issues' },
+    { id: 'issues', label: 'Issues', k: 'issues', icon: 'bug_report', sub: 'Report a bug in this build', href: 'https://github.com/TheCalmBoy/omniroute-rust/issues' },
     { id: 'changelog', p: 'changelog', k: 'changelog', icon: 'campaign', label: 'Changelog', sub: 'Release notes' },
   ]},
 ];
@@ -442,6 +419,24 @@ function itemFromPath(pathname) {
   if (clean === '/dashboard/resilience/cooldowns') {
     for (const sec of NAV) for (const it of sec.items) if (it.id === 'resilience-connections') return it;
   }
+  // IA dedupe: old duplicate entries alias to the one canonical entry.
+  // (Sidebar visibility prefs may still hold the removed ids; harmless.)
+  const PATH_ALIAS = {
+    '/dashboard/limits': 'quota', '/dashboard/costs/quota-share': 'quota',
+    '/dashboard/context/combos': 'context-settings', '/dashboard/context/caveman': 'context-settings',
+    '/dashboard/context/rtk': 'context-settings', '/dashboard/context/headroom': 'context-settings',
+    '/dashboard/context/session-dedup': 'context-settings', '/dashboard/context/ccr': 'context-settings',
+    '/dashboard/context/llmlingua': 'context-settings', '/dashboard/context/lite': 'context-settings',
+    '/dashboard/context/aggressive': 'context-settings', '/dashboard/context/ultra': 'context-settings',
+    '/dashboard/context/omniglyph': 'context-settings', '/dashboard/compression/studio': 'context-settings',
+    '/dashboard/compression/exclusions': 'context-settings',
+    '/dashboard/logs/traffic-inspector': 'logs', '/dashboard/log-export': 'logs',
+    '/dashboard/logs/activity': 'logs', '/dashboard/combos/live': 'combos',
+    '/dashboard/settings/resilience': 'resilience-connections',
+  };
+  if (PATH_ALIAS[clean]) {
+    for (const sec of NAV) for (const it of sec.items) if (it.id === PATH_ALIAS[clean]) return it;
+  }
   for (const sec of NAV) {
     for (const it of sec.items) {
       if (it.href) continue;
@@ -501,6 +496,11 @@ function pageFromPath() {
   if (location.pathname === '/home' || location.pathname === '/dashboard' || location.pathname === '/dashboard/') return 'home';
   const section = ANALYTICS_SECTION_BY_PATH[location.pathname.replace(/\/+$/, '')];
   if (section) { window.__analyticsSection = section; return 'usage'; }
+  const cleanPath = location.pathname.replace(/\/+$/, '');
+  if (cleanPath === '/dashboard/limits') { window.__quotaTab = 'limits'; return 'quota'; }
+  if (cleanPath === '/dashboard/costs/quota-share') { window.__quotaTab = 'share'; return 'quota'; }
+  if (cleanPath === '/dashboard/log-export') { window.__logsTab = 'export'; return 'logs'; }
+  if (cleanPath === '/dashboard/combos/live') return 'combostudio';
   const it = itemFromPath(location.pathname);
   if (it) return it.p;
   // Unknown route: the server already 404s unknown sections, so land on Home
@@ -531,6 +531,12 @@ function setPage(id, { sync = true, itemId = null, push = false } = {}) {
     window.__analyticsSection = ANALYTICS_SECTION_BY_PAGE[id];
     id = 'usage'; itemId = 'analytics';
   }
+  // IA dedupe: merged pages are tabs of their canonical page now.
+  if (id === 'limits' || id === 'quotashare') {
+    window.__quotaTab = id === 'limits' ? 'limits' : 'share';
+    id = 'quota'; itemId = 'quota';
+  }
+  if (id === 'logexport') { window.__logsTab = 'export'; id = 'logs'; itemId = 'logs'; }
   const p = PAGES[id];
   if (!p) return;
   if (itemId) CURRENT_ITEM = itemId;
@@ -1233,8 +1239,11 @@ PAGES.compression = {
       <h2 style="margin:0">${esc(pw('contextSettings', 'Prompt compression'))}</h2>
       <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small cp-intro">${esc(pw('contextSettingsSubtitle', 'Compress prompts before they reach the provider to cut token usage'))}
-      <a href="https://github.com/diegosouzapw/OmniRoute" target="_blank" rel="noopener noreferrer" aria-label="${esc(cw('fullDocs', 'Full compression guide'))} (opens in new tab)">${esc(cw('fullDocs', 'Full compression guide'))} <span aria-hidden="true">↗</span></a></p>
+    <p class="muted small cp-intro">Shrink prompts before they reach the provider to cut token usage.
+      Exactly <b>one mode</b> runs per request — modes are alternatives, not a stack you toggle piece by piece
+      (that is why there are no per-engine switches: the gateway has no such setting).
+      Precedence: master switch off &gt; per-request <code>x-omniroute-compression</code> header &gt;
+      auto-trigger for large prompts &gt; the default mode below. Savings show up in Usage → Compression &amp; cache.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1243,13 +1252,17 @@ PAGES.compression = {
     <div id="cp-state">${prim ? prim.stateLoading('Loading compression settings') : ''}</div>
     <div id="cp-content" hidden>
     <section class="section-card cp-card" id="cp-pipeline-card" aria-labelledby="cp-pipeline-h">
-      <h3 id="cp-pipeline-h">${esc(cw('activePipeline', 'Effective pipeline'))}</h3>
-      <div class="info-strip" id="c-pipeline">—</div>
+      <h3 id="cp-pipeline-h">Default mode — pick a preset</h3>
+      <p class="muted small cp-note">Applied to every request unless the auto-trigger or a request header overrides it.
+        “Risk” is how much meaning the mode can remove; when in doubt start with Lite or LRC balanced.</p>
+      <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Default compression mode"></div>
       <div class="info-strip" id="c-autobudget">—</div>
     </section>
     <section class="section-card cp-card" id="cp-engines-card" aria-labelledby="cp-engines-h">
-      <h3 id="cp-engines-h">${esc(cw('engines', 'Engines'))}</h3>
-      <p class="muted small cp-note">${esc(cw('engineTogglesNote', 'Per-engine switches show the current pipeline only — the compression API does not persist them. Use the global switch above and the default mode.'))}</p>
+      <h3 id="cp-engines-h">What each engine actually does</h3>
+      <p class="muted small cp-note">Only the engines below exist in this gateway. Session-dedup, CCR, headroom,
+        LLMLingua and OmniGlyph from the upstream UI are not implemented here, so they are not shown as switches —
+        flagged for eris as backend work.</p>
       <div id="c-engines"></div>
     </section>
     <section class="section-card cp-card" id="c-lrc" aria-labelledby="cp-lrc-h">
@@ -1272,9 +1285,42 @@ PAGES.compression = {
       <div class="cp-actions"><button type="button" class="ui-btn ghost" id="c-lrc-save">${esc(cw('saveLrc', 'Save LRC settings'))}</button>
         <span id="c-lrc-msg" class="small" role="status" aria-live="polite"></span></div>
     </section>
+    <section class="section-card cp-card" id="cp-preview-card" aria-labelledby="cp-preview-h">
+      <h3 id="cp-preview-h">Preview size</h3>
+      <p class="muted small cp-note">Paste a prompt to estimate its size and see which mode would run.
+        This is a local estimate only — the gateway has no dry-run endpoint yet (flagged for eris),
+        so no transformed text is faked here.</p>
+      <div class="cp-field"><label for="cp-preview-text">Sample prompt</label>
+        <textarea id="cp-preview-text" rows="4" placeholder="Paste a prompt or tool output…"></textarea></div>
+      <p class="muted small" id="cp-preview-out" role="status">—</p>
+    </section>
     <section class="section-card cp-card" id="cp-runtime-card" aria-labelledby="cp-runtime-h">
-      <h3 id="cp-runtime-h">${esc(cw('manualConfig', 'Runtime values'))}</h3>
-      <dl class="metric-grid cp-grid" id="c-values"></dl>
+      <h3 id="cp-runtime-h">Tune</h3>
+      <p class="muted small cp-note">Every field here is honoured by the gateway and saved with the Save button above.
+        Aggressive-mode thresholds and per-model exclusions have no API yet (flagged for eris), so they are not faked here.</p>
+      <div class="metric-grid cp-grid">
+        <div class="cp-field"><label for="cp-auto-tokens">Auto-trigger at (tokens, 0 = off)</label>
+          <input type="number" id="cp-auto-tokens" min="0" step="1000" inputmode="numeric">
+          <span class="muted small">Prompts estimated at/above this use the auto-trigger mode instead of the default.</span></div>
+        <div class="cp-field"><label for="cp-auto-mode">Auto-trigger mode</label>
+          <select id="cp-auto-mode">${['lite','standard','rtk','aggressive','ultra','lrc'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select></div>
+        <div class="cp-field"><label for="cp-caveman">Caveman intensity (Standard mode)</label>
+          <select id="cp-caveman">${['lite','full','ultra'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select>
+          <span class="muted small">Higher strips more filler words.</span></div>
+        <div class="cp-field"><label for="cp-minlen">Min message length (chars)</label>
+          <input type="number" id="cp-minlen" min="0" inputmode="numeric">
+          <span class="muted small">Shorter messages are left alone.</span></div>
+        <div class="cp-field"><label for="cp-ultra-rate">Ultra keep-rate (0–1)</label>
+          <input type="number" id="cp-ultra-rate" min="0" max="1" step="0.05" inputmode="decimal">
+          <span class="muted small">Fraction of scored content Ultra keeps.</span></div>
+        <div class="cp-field"><label for="cp-ultra-score">Ultra min score (0–1)</label>
+          <input type="number" id="cp-ultra-score" min="0" max="1" step="0.05" inputmode="decimal"></div>
+        <div class="cp-field"><label for="cp-rtk-lines">RTK max lines per tool result</label>
+          <input type="number" id="cp-rtk-lines" min="1" inputmode="numeric"></div>
+        <div class="cp-field"><label class="switch cp-switch"><input type="checkbox" id="cp-preserve"> <span>Preserve system prompt</span></label>
+          <span class="muted small">Never compress system-role messages.</span></div>
+      </div>
+      <dl class="metric-grid cp-grid" id="c-values" style="margin-top:12px"></dl>
     </section>
     </div>
     </div>`;
@@ -1290,55 +1336,109 @@ PAGES.compression = {
       $('cp-summary').textContent = `${c.enabled ? cw('enabled', 'enabled') : cw('disabled', 'disabled')} · ${cw('mode', 'mode')} ${c.default_mode || '—'}`;
     };
 
+    // Named presets over existing backend fields (review §6). Applying one
+    // fills the form; Save persists. Mode picker is the preset's mode.
+    const PRESETS = [
+      ['off', 'Off', 'none', 'Compression disabled. Full fidelity, full token cost.',
+        'Exact prompts, debugging', 'No savings', { enabled: false }],
+      ['safe', 'Safe', 'low', 'Lite cleanup always; Standard only for very large prompts.',
+        'Lossless-ish, set-and-forget', 'Small savings', { enabled: true, mode: 'lite', autoTokens: 80000, autoMode: 'standard' }],
+      ['balanced', 'Balanced', 'low–medium', 'LRC balanced profile: protects code/ids, compacts history and tool payloads.',
+        'Best daily coding balance', 'Older history compacted', { enabled: true, mode: 'lrc', lrcProfile: 'balanced' }],
+      ['tool-heavy', 'Tool-heavy', 'low', 'RTK filters shell/test/tool output to the useful lines.',
+        'Massive tool-output savings', 'Does little for plain chat', { enabled: true, mode: 'rtk', rtkLines: 80 }],
+      ['long-session', 'Long-session', 'medium', 'LRC aggressive: deep, reversible history compression.',
+        'Very long sessions stay affordable', 'Older detail summarised', { enabled: true, mode: 'lrc', lrcProfile: 'aggressive' }],
+      ['max', 'Max', 'high', 'Ultra pruning to a 35% keep-rate.',
+        'Biggest token cut', 'Fidelity risk — review outputs', { enabled: true, mode: 'ultra', ultraRate: 0.35 }],
+    ];
     const render = () => {
-      const ENGINES = [
-        ['session-dedup', 'SESSION-DEDUP', T('compression.sessionDedup') || 'Cross-turn block deduplication', 'safe', false],
-        ['ccr', 'CCR', T('compression.ccr') || 'Content-addressed retrieval markers', 'safe', false],
-        ['lite', 'LITE', T('compression.lite') || 'Whitespace and formatting cleanup', 'safe', false],
-        ['rtk', 'RTK', T('compression.rtk') || 'Command-output filtering', null, true],
-        ['codex-responses', 'CODEX-RESPONSES', T('compression.codexResponses') || 'Conservative compaction of supported Responses tool output', null, false],
-        ['headroom', 'HEADROOM', T('compression.headroom') || 'Tabular JSON compaction', 'safe', false],
-        ['caveman', 'CAVEMAN', T('compression.caveman') || 'Rule-engine prompt compression', 'safe', false],
-        ['aggressive', 'AGGRESSIVE', T('compression.aggressive') || 'Summary + aging of old turns', null, false],
-        ['ultra', 'ULTRA', T('compression.ultra') || 'Heuristic score pruning', null, false],
-      ];
       const active = c.enabled;
       $('c-enabled').checked = active;
       summary();
-      $('c-pipeline').innerHTML = `<b>${esc(cw('activePipeline', 'Effective pipeline'))}</b>: ${esc(cw('mode', 'mode'))}: <code>${esc(c.default_mode || '—')}</code>`;
-      $('c-autobudget').innerHTML = `<b>${esc(cw('adaptiveBudget', 'Adaptive context budget'))}</b>: ${Number(c.auto_trigger_tokens) > 0 ? `${esc(String(c.auto_trigger_tokens))} tokens → ${esc(c.auto_trigger_mode || '—')}` : esc(cw('disabled', 'off'))}`;
-      $('c-engines').innerHTML = ENGINES.map(([id, label, desc, safety, hasIntensity]) => `
-      <div class="engine-row" id="cp-engine-${esc(id)}">
+      $('c-presets').innerHTML = PRESETS.map(([id, label, risk, desc, pro, con]) => `
+      <button type="button" class="cp-preset" data-preset="${id}">
+        <span class="cp-preset-main">
+          <b>${esc(label)}</b> <span class="tag">risk: ${esc(risk)}</span>
+          <span class="muted small">${esc(desc)}</span>
+          <span class="muted small">+ ${esc(pro)}<br>− ${esc(con)}</span>
+        </span>
+      </button>`).join('') + `
+      <div class="cp-field" style="grid-column:1/-1"><label for="cp-mode">Default mode (what presets set)</label>
+        <select id="cp-mode">${['off','lite','standard','rtk','aggressive','ultra','lrc'].map((m) =>
+          `<option value="${m}" ${c.default_mode === m ? 'selected' : ''}>${m}</option>`).join('')}</select></div>`;
+      $('c-presets').querySelectorAll('[data-preset]').forEach((b) => b.addEventListener('click', () => {
+        const preset = PRESETS.find(([id]) => id === b.dataset.preset);
+        if (!preset) return;
+        const set = preset[6];
+        $('c-enabled').checked = set.enabled;
+        if (set.mode) $('cp-mode').value = set.mode;
+        if (set.autoTokens !== undefined) $('cp-auto-tokens').value = set.autoTokens;
+        if (set.autoMode) $('cp-auto-mode').value = set.autoMode;
+        if (set.rtkLines !== undefined) $('cp-rtk-lines').value = set.rtkLines;
+        if (set.ultraRate !== undefined) $('cp-ultra-rate').value = set.ultraRate;
+        if (set.lrcProfile) { const sel = $('cp-lrc-profile'); if (sel) sel.value = set.lrcProfile; }
+        $('c-presets').querySelectorAll('.cp-preset').forEach((el) =>
+          el.classList.toggle('is-on', el === b));
+        notify(`${preset[1]} preset applied to the form — Save to persist`);
+      }));
+      $('c-autobudget').innerHTML = `<b>Auto-trigger</b>: ${Number(c.auto_trigger_tokens) > 0 ? `${esc(String(c.auto_trigger_tokens))} tokens → <code>${esc(c.auto_trigger_mode || '—')}</code>` : 'off'} · per-request override header <code>${esc(c.per_request_header || 'x-omniroute-compression')}</code>`;
+      const ENGINES = [
+        ['Lite', 'lite', 'Whitespace/formatting cleanup; tool results trimmed. Lossless-ish.'],
+        ['Caveman', 'standard', 'Rule-based prose compression at lite/full/ultra intensity; respects preserve-system and min length.'],
+        ['RTK', 'rtk', 'Command-output filtering: caps lines per tool result, drops noise lines.'],
+        ['Aggressive', 'aggressive', 'Summary + aging of old turns once messages pass its size threshold.'],
+        ['Ultra', 'ultra', 'Scores content and prunes below the keep-rate / min-score you set.'],
+        ['LRC', 'lrc', 'Bucket-aware reversible pipeline (protect → lossless → lossy-reversible → gate). Tuned in the LRC card below.'],
+      ];
+      $('c-engines').innerHTML = ENGINES.map(([label, mode, desc]) => `
+      <div class="engine-row" id="cp-engine-${esc(mode)}">
         <div class="engine-main">
-          <h4 class="engine-title">${esc(label)} <span class="muted small">${esc(id.toUpperCase())}</span></h4>
+          <h4 class="engine-title">${esc(label)} <span class="muted small">mode: ${esc(mode)}</span></h4>
           <div class="muted small">${esc(desc)}</div>
-          <div class="engine-badges">
-            ${safety ? `<span class="tag">${esc(cw('safeDefault', 'safe default'))}</span>` : ''}
-            <button type="button" class="cp-detail" data-detail="${esc(id)}" aria-label="${esc(label)} ${esc(cw('details', 'details'))}">${esc(cw('details', 'details'))}</button>
-          </div>
         </div>
         <div class="engine-controls">
-          ${hasIntensity ? `<label class="cp-field-label" for="cp-rtk-intensity">${esc(cw('rtkIntensity', 'RTK intensity'))}
-            <select id="cp-rtk-intensity" data-intensity="${esc(id)}">${['minimal', 'standard', 'aggressive'].map((x) => `<option ${x === (c.rtk_intensity || 'standard') ? 'selected' : ''}>${x}</option>`).join('')}</select></label>` : ''}
-          <label class="switch cp-switch"><input type="checkbox" data-engine="${esc(id)}" disabled ${active && ['lite', 'caveman'].includes(id) ? 'checked' : ''} aria-label="${esc(label)} ${esc(cw('engineDisplayOnly', 'engine, display only'))}"> <span>${esc(cw('displayOnly', 'display only'))}</span></label>
+          ${c.default_mode === mode && active
+            ? '<span class="tag">default mode</span>'
+            : `<button type="button" class="cp-detail" data-usemode="${esc(mode)}">Use as default</button>`}
         </div>
       </div>`).join('');
-      $('c-engines').querySelectorAll('[data-detail]').forEach((b) => b.addEventListener('click', () => {
-        notify(`${b.dataset.detail}: ${cw('detailsInDocs', 'see the compression guide for the full rule set')}`);
+      $('c-engines').querySelectorAll('[data-usemode]').forEach((b) => b.addEventListener('click', () => {
+        const sel = $('cp-mode');
+        if (sel) { sel.value = b.dataset.usemode; sel.focus(); }
+        notify(`Default mode set to ${b.dataset.usemode} — Save to persist`);
       }));
+      // Tune fields (all backend-honoured)
+      $('cp-auto-tokens').value = c.auto_trigger_tokens ?? 0;
+      $('cp-auto-mode').value = c.auto_trigger_mode || 'lite';
+      $('cp-caveman').value = c.caveman_intensity || 'lite';
+      $('cp-minlen').value = c.min_message_length ?? 50;
+      $('cp-ultra-rate').value = c.ultra_compression_rate ?? 0.5;
+      $('cp-ultra-score').value = c.ultra_min_score ?? 0.3;
+      $('cp-rtk-lines').value = c.rtk_max_lines ?? 120;
+      $('cp-preserve').checked = c.preserve_system_prompt !== false;
+      const pv = $('cp-preview-text');
+      if (pv && !pv.dataset.wired) {
+        pv.dataset.wired = '1';
+        pv.addEventListener('input', () => {
+          const text = pv.value;
+          const est = Math.ceil(text.length / 4);
+          const mode = $('cp-mode') ? $('cp-mode').value : c.default_mode;
+          const auto = Number($('cp-auto-tokens').value) || 0;
+          const runs = !$('c-enabled').checked ? 'off (master switch)'
+            : auto > 0 && est >= auto ? $('cp-auto-mode').value + ' (auto-trigger)'
+            : mode + ' (default)';
+          $('cp-preview-out').textContent = text
+            ? `${text.length.toLocaleString()} chars ≈ ${est.toLocaleString()} tokens (chars/4 estimate) · would run: ${runs}`
+            : '—';
+        });
+      }
       $('c-values').innerHTML = Object.entries({
-        default_mode: c.default_mode,
-        auto_trigger_tokens: c.auto_trigger_tokens,
-        auto_trigger_mode: c.auto_trigger_mode,
-        caveman_intensity: c.caveman_intensity,
-        preserve_system_prompt: c.preserve_system_prompt,
-        compress_roles: arr(c.compress_roles).join(','),
-        min_message_length: c.min_message_length,
-        ultra_compression_rate: c.ultra_compression_rate,
-        ultra_min_score: c.ultra_min_score,
-        aggressive_max_tokens_per_message: c.aggressive_max_tokens_per_message,
-        aggressive_min_savings: c.aggressive_min_savings,
-        rtk_max_lines: c.rtk_max_lines,
+        'compress roles': arr(c.compress_roles).join(', ') || '—',
+        'skip rules': arr(c.skip_rules).join(', ') || 'none',
+        'aggressive max tokens/message (read-only)': c.aggressive_max_tokens_per_message,
+        'aggressive min savings (read-only)': c.aggressive_min_savings,
+        'persisted to': c.persisted_path || 'omniroute.toml',
       }).map(([k, v]) => `<div><dt class="muted small">${esc(k)}</dt><dd><b>${esc(v === undefined || v === null || v === '' ? '—' : String(v))}</b></dd></div>`).join('');
       // ---- LRC block -------------------------------------------------------
       const lrcProfile = (c.lrc_profile || 'balanced');
@@ -1367,26 +1467,6 @@ PAGES.compression = {
         `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="lrc_dump" ${c.lrc_dump ? 'checked' : ''}> <span>${esc(T('compression.lrcFieldDump') || 'lrc_dump')}</span></label></div>`,
         `<div class="cp-field"><label for="cp-lrc_dump_dir">${esc(T('compression.lrcFieldDumpDir') || 'lrc_dump_dir')}</label><input type="text" id="cp-lrc_dump_dir" data-lrc="lrc_dump_dir" value="${esc(c.lrc_dump_dir || '')}"></div>`,
       ].join('');
-      // Highlight where the sidebar entry the user came from points.
-      const ENTRY_TARGET = {
-        'context-settings': 'cp-pipeline-card',
-        'context-combos': 'cp-engines-card',
-        'compression-studio': 'cp-engines-card',
-        'compression-exclusions': 'cp-runtime-card',
-        'context-caveman': 'cp-engine-caveman',
-        'context-rtk': 'cp-engine-rtk',
-        'context-headroom': 'cp-engine-headroom',
-        'context-session-dedup': 'cp-engine-session-dedup',
-        'context-ccr': 'cp-engine-ccr',
-        'context-lite': 'cp-engine-lite',
-        'context-aggressive': 'cp-engine-aggressive',
-        'context-ultra': 'cp-engine-ultra',
-      };
-      const target = document.getElementById(ENTRY_TARGET[CURRENT_ITEM] || '');
-      if (target && CURRENT_ITEM !== 'context-settings') {
-        target.classList.add('cp-current');
-        target.scrollIntoView({ block: 'nearest' });
-      }
     };
 
     const load = async () => {
@@ -1436,15 +1516,26 @@ PAGES.compression = {
     });
     $('c-save').addEventListener('click', async () => {
       if (!c) return;
+      const modeRadio = $('cp-mode');
+      const num = (id) => { const v = Number($(id).value); return Number.isFinite(v) ? v : undefined; };
       const body = {
         enabled: $('c-enabled').checked,
-        default_mode: c.default_mode,
-        rtk_intensity: (($('c-engines').querySelector('[data-intensity]') || {}).value) || 'standard',
+        default_mode: modeRadio ? modeRadio.value : c.default_mode,
+        lrc_profile: ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced',
+        auto_trigger_tokens: num('cp-auto-tokens'),
+        auto_trigger_mode: $('cp-auto-mode').value,
+        caveman_intensity: $('cp-caveman').value,
+        min_message_length: num('cp-minlen'),
+        ultra_compression_rate: num('cp-ultra-rate'),
+        ultra_min_score: num('cp-ultra-score'),
+        rtk_max_lines: num('cp-rtk-lines'),
+        preserve_system_prompt: $('cp-preserve').checked,
       };
       try {
         await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         c.enabled = body.enabled;
-        summary();
+        c.default_mode = body.default_mode;
+        summary(); render();
         $('c-msg').innerHTML = `<span class="s-ok">${esc(cw('saved', 'saved'))}</span> <span class="muted small">${esc(cw('persistedTo', 'persisted to'))} <code>${esc((c.persisted_path || 'omniroute.toml'))}</code></span>`;
         if (prim) prim.announce(cw('saved', 'saved'));
       } catch (e) {
@@ -2289,327 +2380,6 @@ PAGES.providerstats = {
   },
 };
 
-// ── Analytics: free tiers (parity: /dashboard/free-tiers) ──
-PAGES.freetiers = {
-  title: 'Free tiers',
-  body: () => {
-    const pw = (k, fb) => T('providers.' + k) || fb;
-    const cw = (k, fb) => T('common.' + k) || fb;
-    return `
-    <h1>${esc(T('sidebar.costsFreeTiers') || 'Free tiers')}</h1>
-    <p class="muted small">${esc(pw('freeAggregated', 'Providers with a free tier, from the gateway catalog — connected ones first'))}</p>
-    <div class="filter-card"><div class="filter-row">
-      <div class="search-wrap"><span class="material-symbols-outlined">search</span>
-        <input type="search" id="ft-q" placeholder="${esc(pw('searchProviders', 'Search free providers'))}" autocomplete="off"></div>
-      <div class="chip-row" id="ft-cats" style="margin-top:0"></div>
-    </div></div>
-    <div id="ft-summary" class="muted small" style="margin:10px 0"></div>
-    <div id="ft-grid" class="card-grid4"><span class="muted">${esc(cw('loading', 'loading…'))}</span></div>
-    <section class="section-card" aria-labelledby="ft-disc-h" style="margin-top:18px">
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <h2 id="ft-disc-h" style="margin:0">${esc(pw('discoveredCandidates', 'Discovered candidates'))}</h2>
-        <span class="muted small" id="ft-disc-summary" role="status" aria-live="polite">—</span>
-        <span style="margin-left:auto">
-          <button type="button" class="ui-btn ghost" id="ft-disc-refresh" aria-label="${esc(pw('refreshDiscovery', 'Refresh discovered candidates from catalogs'))}"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> ${esc(cw('refresh', 'Refresh'))}</button>
-        </span>
-      </div>
-      <p class="muted small">${esc(pw('discoveredNote', 'Free providers found in external catalogs. Candidates only — never auto-enabled; probe one, then create a provider connection to use it. Refresh re-pulls the catalogs.'))}</p>
-      <div id="ft-disc-note" aria-live="polite"></div>
-      <div id="ft-disc"><span class="muted">${esc(cw('loading', 'loading…'))}</span></div>
-    </section>`;
-  },
-  after: async () => {
-    const pw = (k, fb) => T('providers.' + k) || fb;
-    const cw = (k, fb) => T('common.' + k) || fb;
-
-    // ── discovered candidates (/v1/discovery/candidates + /probe) ──
-    // Independent of the catalog grid above: a discovery failure must not
-    // blank the free-tiers page, and vice versa.
-    const prim = window.uiPrimitives || {};
-    const discBox = $('ft-disc');
-    let candidates = [];
-    let discMeta = {};
-    let discBusy = false;
-    const discLoading = (label) => (prim.stateLoading ? prim.stateLoading(label) : `<div class="na-note" role="status">${esc(label)}</div>`);
-    const discEmpty = (text) => (prim.stateEmpty ? prim.stateEmpty('travel_explore', text) : `<div class="na-note">${esc(text)}</div>`);
-    const discError = (text) => (prim.stateError
-      ? prim.stateError(text, 'data-disc-retry="1"')
-      : `<div class="na-note" role="alert">${esc(text)} <button type="button" class="ui-btn ghost" data-disc-retry="1">Retry</button></div>`);
-    const fmtWhenDisc = (ms) => {
-      const n = Number(ms);
-      return Number.isFinite(n) && n > 0 ? new Date(n).toLocaleString() : '';
-    };
-    const chip = (text, tone) => `<span class="ui-chip${tone ? ' ' + tone : ''}">${esc(text)}</span>`;
-    // Link labels show the host only (paths/IPs stay out of the rendered
-    // text); the href itself is the catalog URL, http(s)-checked.
-    const hostLabel = (url) => {
-      try {
-        const h = new URL(url).hostname;
-        return /^(?:\d{1,3}\.){3}\d{1,3}$/.test(h) ? '•••.•••.•••.•••' : h;
-      } catch { return ''; }
-    };
-    const extLink = (url, label) => {
-      const href = safeHttpUrl(url);
-      return href ? `<a class="mini" href="${esc(href)}" target="_blank" rel="noreferrer" aria-label="${esc(label)} (${esc(hostLabel(href))})">${esc(label)}</a>` : '';
-    };
-    const quotaText = (q) => {
-      const o = obj(q);
-      const parts = [
-        ['rpm', 'req/min'], ['rpd', 'req/day'], ['tpm', 'tok/min'],
-        ['tpd', 'tok/day'], ['monthly_token_budget', 'tok/month'],
-      ].filter(([k]) => o[k] != null && Number.isFinite(Number(o[k])))
-        .map(([k, unit]) => `${Number(o[k]).toLocaleString('en-US')} ${unit}`);
-      return parts.length ? parts.join(' · ') : '—';
-    };
-    const verdictTone = (v) => (v === 'free' ? 'ok' : v === 'paid_or_invalid' ? 'err' : 'warn');
-
-    const drawDiscovery = () => {
-      if (!discBox || $('ft-disc') !== discBox) return;
-      const summary = $('ft-disc-summary');
-      if (summary) {
-        summary.textContent = `${discMeta.total ?? candidates.length} candidates · ${discMeta.auto_free_eligible ?? candidates.filter((c) => c.auto_free_eligible).length} auto-free eligible`;
-      }
-      const note = $('ft-disc-note');
-      if (note) {
-        note.innerHTML = discMeta.refresh_error
-          ? `<div class="ui-error" role="alert">${esc(pw('discoveryRefreshFailed', 'Catalog refresh failed — showing the last saved list.'))} ${esc(scrubDetail(discMeta.refresh_error))}</div>`
-          : (discMeta.refreshed ? `<p class="muted small" role="status">${esc(pw('discoveryRefreshed', 'Catalogs refreshed.'))}</p>` : '');
-      }
-      if (!candidates.length) {
-        discBox.innerHTML = discEmpty(pw('noCandidates', 'No discovered candidates yet — Refresh pulls the external catalogs.'));
-        return;
-      }
-      const rows = candidates.map((c, i) => {
-        const guard = obj(c.guard);
-        const reasons = arr(guard.reasons).map(String).filter(Boolean);
-        const probe = obj(c.last_probe);
-        const models = arr(c.models).map(String).filter(Boolean);
-        const sources = arr(c.sources).map(String).filter(Boolean);
-        const verifiedBits = [
-          c.verified_by ? `verified: ${c.verified_by}` : '',
-          fmtWhenDisc(c.verified_at_ms),
-          c.catalog_verified_at ? `catalog: ${c.catalog_verified_at}` : '',
-        ].filter(Boolean);
-        return `<tr>
-          <th scope="row"><b>${esc(c.name || c.id)}</b> ${chip(c.category || '—', 'accent')}
-            ${c.offering ? `<div class="muted small">${esc(c.offering)}</div>` : ''}
-            ${c.limits ? `<div class="muted small">${esc(c.limits)}</div>` : ''}
-            ${verifiedBits.length ? `<div class="muted small">${esc(verifiedBits.join(' · '))}</div>` : ''}
-          </th>
-          <td>${guard.blocked ? chip('guard blocked', 'err') : chip('guard clear', 'ok')}
-            ${reasons.length ? `<div class="small">${reasons.map((r) => esc(r)).join('<br>')}</div>` : ''}</td>
-          <td><div class="small">trains on data: ${c.trains_on_data == null ? chip('unknown', 'warn') : c.trains_on_data ? chip('yes', 'err') : chip('no', 'ok')}</div>
-            <div class="small">card required: ${c.card_required ? chip('yes', 'warn') : chip('no', 'ok')}</div></td>
-          <td class="small">${esc(quotaText(c.quota))}</td>
-          <td class="small">${models.length
-            ? `<details><summary aria-label="${esc(models.length + ' models for ' + (c.name || c.id))}">${models.length} ${esc(cw('models', 'models'))}</summary><ul class="st-doc-list">${models.slice(0, 12).map((m) => `<li>${esc(m)}</li>`).join('')}${models.length > 12 ? `<li class="muted">+${models.length - 12} more</li>` : ''}</ul></details>`
-            : '—'}</td>
-          <td><div>${c.auto_free_eligible ? chip('auto-free eligible', 'ok') : chip('not auto-free eligible', '')}</div>
-            <div>${c.enabled ? chip('enabled', 'ok') : chip('disabled', '')}</div>
-            ${c.source ? `<div class="muted small">source: ${esc(c.source)}${sources.length ? ` (${sources.length})` : ''}</div>` : ''}</td>
-          <td class="small">${c.last_probe
-            ? `${chip(probe.verdict || 'unknown', verdictTone(probe.verdict))}${probe.status != null ? ` <span class="muted">HTTP ${esc(probe.status)}</span>` : ''}${fmtWhenDisc(probe.at_ms) ? `<div class="muted">${esc(fmtWhenDisc(probe.at_ms))}</div>` : ''}${probe.detail ? `<div class="muted" title="${esc(scrubDetail(probe.detail))}">${esc(scrubDetail(probe.detail).slice(0, 120))}</div>` : ''}`
-            : '<span class="muted">not probed</span>'}</td>
-          <td><div style="display:flex;gap:6px;flex-wrap:wrap">
-            ${extLink(c.key_url, pw('getKey', 'get key'))}
-            ${extLink(c.url, pw('siteLabel', 'site'))}
-            ${extLink(c.api_base_url, 'API')}
-            ${sources.slice(0, 2).map((s, n) => extLink(s, 'source ' + (n + 1))).join('')}
-          </div></td>
-          <td><button type="button" class="ui-btn ghost" data-disc-probe="${i}" aria-label="${esc(pw('probeCandidate', 'Probe'))} ${esc(c.name || c.id)}">${esc(pw('probe', 'Probe'))}</button></td>
-        </tr>`;
-      }).join('');
-      discBox.innerHTML = `<div class="ui-table-wrap" tabindex="0" role="region" aria-label="${esc(pw('candidatesTable', 'Discovered candidates table, scrollable'))}">
-        <table class="ui-tbl"><caption class="sr-only">${esc(pw('discoveredCandidates', 'Discovered candidates'))}</caption>
-        <thead><tr>
-          <th scope="col">candidate</th><th scope="col">guard</th><th scope="col">data / card</th>
-          <th scope="col">quota</th><th scope="col">models</th><th scope="col">eligibility</th>
-          <th scope="col">last probe</th><th scope="col">links</th>
-          <th scope="col"><span class="sr-only">actions</span></th>
-        </tr></thead><tbody>${rows}</tbody></table></div>`;
-    };
-
-    const loadDiscovery = async (refresh) => {
-      if (discBusy || !discBox) return;
-      discBusy = true;
-      const btn = $('ft-disc-refresh');
-      if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
-      if (!candidates.length) discBox.innerHTML = discLoading(pw('loadingCandidates', 'Loading discovered candidates'));
-      else if ($('ft-disc-summary')) $('ft-disc-summary').textContent = pw('refreshingDiscovery', 'Refreshing catalogs…');
-      try {
-        const j = obj(await apiDetailed('/v1/discovery/candidates' + (refresh ? '?refresh=1' : '')));
-        if ($('ft-disc') !== discBox) return;
-        candidates = arr(j.candidates).map(obj);
-        discMeta = j;
-        drawDiscovery();
-      } catch (e) {
-        if ($('ft-disc') !== discBox) return;
-        if ($('ft-disc-summary')) $('ft-disc-summary').textContent = pw('discoveryUnavailable', 'discovery unavailable');
-        discBox.innerHTML = discError(`${pw('candidatesFailed', 'Could not load discovered candidates.')} ${e && e.message ? e.message : ''}`);
-      } finally {
-        discBusy = false;
-        const b = $('ft-disc-refresh');
-        if (b && $('ft-disc') === discBox) { b.disabled = false; b.removeAttribute('aria-busy'); }
-      }
-    };
-
-    // Probe dialog: optional write-only API key (password input, cleared
-    // before the request is even sent, never stored/logged/echoed) and an
-    // optional model. The server records the verdict; it never enables.
-    const openProbe = (c) => {
-      const models = arr(c.models).map(String).filter(Boolean);
-      const body = `
-        <p class="muted small">${esc(pw('probeNote', 'Sends one 1-token chat request to this candidate and records whether it answers for free. Probing never enables the candidate.'))}</p>
-        <div class="ui-field">
-          <label for="ft-probe-model">${esc(pw('probeModel', 'model (optional)'))}</label>
-          <input type="text" id="ft-probe-model" list="ft-probe-models" value="${esc(models[0] || '')}" autocomplete="off" aria-describedby="ft-probe-model-help">
-          <datalist id="ft-probe-models">${models.map((m) => `<option value="${esc(m)}"></option>`).join('')}</datalist>
-          <span class="ui-help" id="ft-probe-model-help">${esc(pw('probeModelHelp', 'Defaults to the first listed model.'))}</span>
-        </div>
-        <div class="ui-field">
-          <label for="ft-probe-key">${esc(pw('probeKey', 'API key (optional)'))}</label>
-          <input type="password" id="ft-probe-key" autocomplete="off" aria-describedby="ft-probe-key-help">
-          <span class="ui-help" id="ft-probe-key-help">${esc(pw('probeKeyHelp', 'Leave blank to probe unauthenticated. The key is sent only to this candidate (https only), never stored, logged, or shown back.'))}</span>
-        </div>
-        <div id="ft-probe-result" aria-live="polite"></div>`;
-      const foot = `<button type="button" class="ui-btn ghost" data-probe-act="cancel">${esc(cw('cancel', 'Cancel'))}</button>
-        <button type="button" class="ui-btn primary" data-probe-act="run">${esc(pw('probe', 'Probe'))}</button>`;
-      let rootEl = null;
-      let legacyModal = false;
-      const clearKey = () => { const k = rootEl && rootEl.querySelector('#ft-probe-key'); if (k) k.value = ''; };
-      const close = () => {
-        clearKey();
-        if (legacyModal) { if ($('modal')) $('modal').style.display = 'none'; }
-        else if (prim.closeDialog) prim.closeDialog();
-      };
-      const mount = (root) => {
-        rootEl = root;
-        root.querySelector('[data-probe-act="cancel"]').addEventListener('click', close);
-        root.querySelector('[data-probe-act="run"]').addEventListener('click', async (e) => {
-          const btn = e.currentTarget;
-          const keyInput = root.querySelector('#ft-probe-key');
-          const modelInput = root.querySelector('#ft-probe-model');
-          const result = root.querySelector('#ft-probe-result');
-          let key = keyInput.value.trim();
-          const model = modelInput.value.trim();
-          keyInput.value = '';
-          btn.disabled = true;
-          result.innerHTML = discLoading(pw('probing', 'Probing candidate'));
-          const scrubKey = (s) => scrubDetail(key ? String(s ?? '').split(key).join('••••') : s);
-          try {
-            const payload = { id: c.id };
-            if (key) payload.api_key = key;
-            if (model) payload.model = model;
-            const j = obj(await apiDetailed('/v1/discovery/probe', {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify(payload),
-            }));
-            const probe = obj(j.probe);
-            result.innerHTML = `<div class="small" role="status">
-              ${chip(probe.verdict || 'unknown', verdictTone(probe.verdict))}
-              ${probe.status != null ? `<span class="muted">HTTP ${esc(probe.status)}</span>` : ''}
-              <div>${j.auto_free_eligible ? chip('auto-free eligible', 'ok') : chip('not auto-free eligible', '')}
-              ${j.cached ? chip('cached verdict', '') : ''}</div>
-              ${probe.detail ? `<div class="muted">${esc(scrubKey(probe.detail))}</div>` : ''}
-              ${j.note ? `<div class="muted">${esc(scrubKey(j.note))}</div>` : ''}
-            </div>`;
-            // Reflect the persisted verdict in the table behind the dialog.
-            c.last_probe = probe;
-            if (typeof j.auto_free_eligible === 'boolean') c.auto_free_eligible = j.auto_free_eligible;
-            // Only a definitive verdict sets verified_by=probe server-side;
-            // an unknown one must not mask the previous verification.
-            if (probe.verdict === 'free' || probe.verdict === 'paid_or_invalid') {
-              c.verified_by = 'probe';
-              c.verified_at_ms = probe.at_ms || Date.now();
-            }
-            drawDiscovery();
-          } catch (err) {
-            result.innerHTML = `<div class="ui-error" role="alert">${esc(pw('probeFailed', 'Probe failed.'))} ${esc(scrubKey(err && err.message ? err.message : err))}</div>`;
-          } finally {
-            key = '';
-            clearKey();
-            btn.disabled = false;
-          }
-        });
-      };
-      if (prim.openModal) {
-        prim.openModal({
-          title: `${pw('probe', 'Probe')} — ${c.name || c.id}`,
-          body, foot,
-          initialFocus: '#ft-probe-model',
-          onClose: clearKey,
-          mount,
-        });
-      } else if ($('modal') && $('modal-card')) {
-        legacyModal = true;
-        // Legacy modal shell (same pattern as the language picker).
-        $('modal-card').innerHTML = `<h2 style="text-transform:none;letter-spacing:0;font-size:15px">${esc(pw('probe', 'Probe'))} — ${esc(c.name || c.id)}</h2>${body}<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">${foot}</div>`;
-        $('modal').style.display = 'flex';
-        mount($('modal-card'));
-        const m = $('modal-card').querySelector('#ft-probe-model');
-        if (m) m.focus();
-      }
-    };
-
-    if (discBox) {
-      discBox.addEventListener('click', (e) => {
-        if (e.target.closest('[data-disc-retry]')) { loadDiscovery(false); return; }
-        const b = e.target.closest('[data-disc-probe]');
-        if (b && candidates[Number(b.dataset.discProbe)]) openProbe(candidates[Number(b.dataset.discProbe)]);
-      });
-      const refreshBtn = $('ft-disc-refresh');
-      if (refreshBtn) refreshBtn.addEventListener('click', () => loadDiscovery(true));
-      loadDiscovery(false);
-    }
-
-    const v = await api('/v1/free-tiers').catch(() => ({ summary: {}, tiers: [] }));
-    const tiers = arr(obj(v).tiers).map(obj);
-    const s = obj(obj(v).summary);
-    let cat = 'all';
-    const draw = () => {
-      const q = ($('ft-q').value || '').toLowerCase().trim();
-      const cats = ['all', ...Object.keys(obj(s.byCategory))];
-      $('ft-cats').innerHTML = cats.map((c) => {
-        const n = c === 'all' ? tiers.length : obj(s.byCategory)[c];
-        return `<button class="chip ${c === cat ? 'active' : ''}" data-cat="${esc(c)}">${esc(c)} <b>${n}</b></button>`;
-      }).join('');
-      $('ft-cats').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { cat = b.dataset.cat; draw(); }));
-      $('ft-summary').textContent = `${s.freeProviders || tiers.length} ${pw('freeTierProviders', 'free-tier providers')} · ${s.connected || 0} ${pw('connected', 'connected')}`;
-      const list = tiers.filter((t) => (cat === 'all' || t.category === cat)
-        && (!q || ((t.name || '') + ' ' + t.provider).toLowerCase().includes(q)));
-      $('ft-grid').innerHTML = list.length ? list.map((t) => `
-        <div class="pcard2 ${t.connected ? 'connected' : ''}">
-          <div class="pcard2-head">
-            ${provIcon(t)}
-            <div class="pcard2-name" title="${esc(t.name || t.provider)}">${esc(t.name || t.provider)}</div>
-            <div class="pcard2-dots">${t.connected ? '<span class="cdot" style="background:var(--ok)"></span>' : ''}</div>
-          </div>
-          <div class="muted small">${esc(t.freeNote || T('common.freeTierLabel') || 'Free tier available — see the provider site for current quotas.')}</div>
-          <div class="pcard2-tags"><span class="tag info">${esc(t.category || 'apikey')}</span>
-            ${arr(t.models).length ? `<span class="tag">${arr(t.models).length} ${esc(cw('models', 'models'))}</span>` : ''}</div>
-          <div class="pcard2-foot">
-            <span class="small ${t.connected ? 's-ok' : 'muted'}">${t.connected ? esc(pw('connected', 'connected')) : esc(pw('notConnected', 'not connected'))}</span>
-            <span style="margin-left:auto;display:flex;gap:6px">
-              ${safeHttpUrl(t.website) ? `<a class="mini" href="${esc(safeHttpUrl(t.website))}" target="_blank" rel="noreferrer">${esc(pw('siteLabel', 'site'))}</a>` : ''}
-              <button class="mini" data-open="${esc(t.provider)}">${esc(pw('openInProviders', 'open in Providers'))}</button>
-            </span>
-          </div>
-        </div>`).join('') : `<div class="na-note">${esc(pw('noProvidersMatch', 'no free-tier providers match'))}</div>`;
-      $('ft-grid').querySelectorAll('[data-open]').forEach((b) => b.addEventListener('click', () => {
-        try {
-          const u = new URL(location.href);
-          u.searchParams.set('search', b.dataset.open);
-          history.replaceState(history.state, '', u.toString());
-        } catch {}
-        setPage('providers');
-      }));
-    };
-    $('ft-q').addEventListener('input', draw);
-    draw();
-  },
-};
-
 // ── Tools: playground (real chat call through the gateway) ──
 // Migrated onto the shared primitives (ui/boot.js). The wire behaviour is
 // unchanged: GET /v1/models fills the picker, POST /v1/chat/completions
@@ -2887,43 +2657,6 @@ PAGES.playground = {
   },
 };
 
-// ── Configuration: appearance ──
-PAGES.appearance = {
-  title: 'Settings · Appearance',
-  body: () => {
-    const sw = (k, fb) => T('settings.' + k) || fb;
-    return `
-    <h1>${esc(T('sidebar.settingsAppearance') || 'Settings · Appearance')}</h1>
-    <h2>${esc(sw('theme', 'Theme'))}</h2>
-    <div class="combo">
-      <label>${esc(sw('theme', 'theme'))}</label><select id="ap-theme"><option value="dark">${esc(sw('themeDark', 'dark'))}</option><option value="light">${esc(sw('themeLight', 'light'))}</option></select>
-      <div class="muted small" style="margin-top:6px">${esc(sw('topbarNote', 'Also available from the topbar sun/moon button.'))}</div>
-    </div>
-    <h2>${esc(sw('language', 'Language'))}</h2>
-    <div class="combo">
-      <label>${esc(sw('language', 'locale'))}</label><select id="ap-locale"></select>
-      <div class="muted small" style="margin-top:6px">${sw('localesNote', '66 locales, message packs copied from the upstream <code>src/i18n/messages</code>.')}</div>
-    </div>`;
-  },
-  after: async () => {
-    $('ap-theme').value = document.documentElement.dataset.theme || 'dark';
-    $('ap-theme').addEventListener('change', () => {
-      $('theme-toggle').click();
-      $('ap-theme').value = document.documentElement.dataset.theme;
-    });
-    const langs = await (await fetch('/dashboard/languages.json')).json();
-    $('ap-locale').innerHTML = arr(langs).map((l) => `<option value="${esc(obj(l).code)}">${esc(obj(l).flag || '')} ${esc(obj(l).native || obj(l).name)}</option>`).join('');
-    $('ap-locale').value = localStorage.getItem('omniroute_locale') || 'en';
-    $('ap-locale').addEventListener('change', async () => {
-      await loadPack($('ap-locale').value);
-      localStorage.setItem('omniroute_locale', $('ap-locale').value);
-      document.cookie = 'omniroute_locale=' + $('ap-locale').value + '; Path=/dashboard; Max-Age=31536000; SameSite=Lax';
-      buildSidebar($('nav-search').value);
-      setPage('appearance');
-    });
-  },
-};
-
 // ── Configuration: sidebar visibility ──
 // Migrated onto the shared primitives (ui/boot.js). Persistence is
 // unchanged: localStorage 'omniroute_hidden_nav' holds a JSON array of
@@ -3087,92 +2820,6 @@ PAGES.sidebarsettings = {
 };
 
 // ── Configuration: resilience (live rate limits) ──
-
-// ── Embedded services ──
-PAGES.embeddedservices = {
-  title: 'Embedded Services',
-  body: () => {
-    const ew = (k, fb) => T('embeddedServices.' + k) || fb;
-    const cw = (k, fb) => T('common.' + k) || fb;
-    return `
-    <h1>${esc(ew('title', 'Embedded services'))}</h1>
-    <p class="muted small">${esc(ew('description', 'Local execution surfaces bundled with the gateway'))}</p>
-    <h2>${esc(ew('localInference', 'Local inference providers'))}</h2>
-    <div id="es-local" class="card-grid"></div>
-    <h2>${esc(ew('bundledExecutors', 'Bundled executors'))}</h2>
-    <table><thead><tr><th>${esc(ew('executorCol', 'executor'))}</th><th>${esc(cw('description', 'description'))}</th><th>${esc(cw('status', 'status'))}</th></tr></thead><tbody id="es-exec"></tbody></table>`;
-  },
-  after: async () => {
-    const ew = (k, fb) => T('embeddedServices.' + k) || fb;
-    let v = await api('/v1/embedded-services').catch(() => null);
-    if (!v) { $('es-local').innerHTML = `<div class="na-note">${esc(T('common.unavailable') || 'unavailable')}</div>`; return; }
-    v = obj(v);
-    $('es-local').innerHTML = arr(v.localProviders).length
-      ? arr(v.localProviders).map(obj).map((p) => `<div class="pcard">
-          <div class="pcard-head"><span class="plogo" style="background:var(--ci-color-accent-surface-subtle);color:var(--color-primary)"><span class="material-symbols-outlined">memory</span></span>
-            <div class="pcard-name">${esc(p.id)}</div>
-            <div class="pcard-flags"><span class="dot ${p.cooldownMs > 0 ? '' : 'ok'}"></span></div></div>
-          <div class="chain">${esc(p.baseUrl || ew('registryDefault', 'registry default'))}</div>
-          <div class="pcard-foot"><span class="muted small">${p.hasKey ? esc(ew('keySet', 'key set')) : esc(T('common.noKey') || 'no key')} · ${p.inFlight} ${esc(T('common.inFlight') || 'in-flight')}</span></div>
-        </div>`).join('')
-      : `<div class="na-note">${esc(ew('noLocalProviders', 'no local providers registered — add ollama/lmstudio to your config'))}</div>`;
-    $('es-exec').innerHTML = arr(v.bundledExecutors).map(obj).map((e) => `<tr>
-      <td>${esc(e.id)}</td><td class="muted small">${esc(e.description)}</td>
-      <td>${e.available ? `<span class="s-ok">${esc(ew('available', 'available'))}</span>` : `<span class="muted small">${esc(e.reason || T('common.unavailable') || 'not available')}</span>`}</td></tr>`).join('');
-  },
-};
-
-// ── Quota share ──
-PAGES.quotashare = {
-  title: 'Quota Share',
-  body: () => {
-    const sw = (k, fb) => T('quotaShare.' + k) || fb;
-    return `
-    <h1>${esc(sw('title', 'Quota share'))}</h1>
-    <p class="muted small">${esc(sw('description', "How each provider's budget is shared across your API keys"))}</p>
-    <div class="cards" id="qs-cards"></div>
-    <table><thead><tr><th>${esc(T('logs.provider') || 'provider')}</th><th>${esc(sw('sharedRpm', 'shared rpm'))}</th><th>${esc(sw('keysInPool', 'keys in pool'))}</th><th>${esc(sw('perKeyRpm', 'advisory per-key rpm'))}</th><th>${esc(sw('windowHits', 'window hits'))}</th><th>${esc(sw('concurrent', 'concurrent'))}</th><th>${esc(sw('tierColumn', 'tier'))}</th></tr></thead><tbody id="qs-rows"></tbody></table>
-    <div id="qs-note" class="na-note" style="margin-top:12px"></div>`;
-  },
-  after: async () => {
-    const sw = (k, fb) => T('quotaShare.' + k) || fb;
-    let v = await api('/v1/quota-share').catch(() => null);
-    if (!v) { $('qs-rows').innerHTML = `<tr><td colspan="7" class="muted small">${esc(T('common.unavailable') || 'unavailable')}</td></tr>`; return; }
-    v = obj(v);
-    $('qs-cards').innerHTML = [
-      [v.totalKeys, T('apiManager.registeredKeys') || 'registered keys'], [v.enabledKeys, T('apiManager.enabledKeys') || 'enabled keys'], [arr(v.shares).length, sw('sharedProviders', 'shared providers')],
-    ].map(([n, l]) => `<div class="card"><div class="n">${n}</div><div class="l">${esc(l)}</div></div>`).join('');
-    $('qs-rows').innerHTML = arr(v.shares).length ? arr(v.shares).map(obj).map((s) => `<tr>
-      <td>${esc(s.provider)}</td><td>${s.sharedRpm}</td><td>${s.keysInPool}</td><td>${s.perKeyRpm}</td>
-      <td>${s.windowHits}</td><td>${s.inFlight}/${s.concurrent}</td><td><span class="tag">${esc(s.tier)}</span></td></tr>`).join('')
-      : `<tr><td colspan="7" class="muted small">${esc(sw('noOverridesYet', 'no quota overrides yet — set one on the Provider quota page'))}</td></tr>`;
-    $('qs-note').textContent = v.note || '';
-  },
-};
-
-// ── Route tracing ──
-PAGES.routingtrace = {
-  title: 'Route Tracing',
-  body: () => {
-    const rw = (k, fb) => T('radarPage.' + k) || fb;
-    return `
-    <h1>${esc(T('sidebar.radar') || 'Route tracing')}</h1>
-    <p class="muted small">${esc(rw('routeTraceDesc', 'Recent requests with the candidate chain that was resolved for them'))}</p>
-    <table><thead><tr><th>${esc(T('common.time') || 'time')}</th><th>${esc(T('logs.model') || 'model')}</th><th>${esc(rw('servedBy', 'served by'))}</th><th>${esc(rw('position', 'position'))}</th><th>${esc(rw('chain', 'chain'))}</th><th>${esc(T('common.status') || 'status')}</th><th>${esc(T('health.latency') || 'ms')}</th></tr></thead><tbody id="rt2-rows"></tbody></table>`;
-  },
-  after: async () => {
-    const rw = (k, fb) => T('radarPage.' + k) || fb;
-    const v = await api('/v1/routing/trace?limit=100').catch(() => ({ traces: [] }));
-    $('rt2-rows').innerHTML = arr(obj(v).traces).length ? arr(obj(v).traces).map(obj).map((t) => `<tr>
-      <td>${new Date(t.ts_ms).toLocaleTimeString()}</td>
-      <td>${esc(t.model)}</td>
-      <td>${esc(t.provider || '-')}${t.fallback ? ` <span class="tag warn">${esc(rw('fallback', 'fallback'))}</span>` : ''}</td>
-      <td>${t.served_position ? t.served_position + '/' + t.chain_len : '—'}</td>
-      <td class="muted small">${esc(arr(t.candidate_chain).map((c) => obj(c).provider).join(' → ') || rw('direct', 'direct'))}</td>
-      <td>${statusBadge(t.status)}</td><td>${t.latency_ms}</td></tr>`).join('')
-      : `<tr><td colspan="7" class="muted small">${esc(T('usage.noDataYet', 'no requests recorded yet'))}</td></tr>`;
-  },
-};
 
 // ── Cache health ──
 PAGES.cachehealth = {

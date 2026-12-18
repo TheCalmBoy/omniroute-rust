@@ -1113,3 +1113,21 @@ input[type="radio"]:disabled { border-style: dashed; cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) {
   input, select, textarea { transition: none; }
 }
+
+/* checkbox/radio label alignment: centre the box on the text line */
+label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) {
+  display: inline-flex; align-items: center; gap: var(--sp-2);
+}
+label > input[type="checkbox"], label > input[type="radio"] { align-self: center; }
+
+/* ── tabs (one canonical page, in-page sections) ───────────────────────── */
+.ui-tabs { display: flex; gap: 2px; flex-wrap: wrap; border-bottom: 1px solid var(--color-border); margin-bottom: var(--sp-3); }
+.ui-tabs [role="tab"] { appearance: none; background: none; border: 0; border-bottom: 2px solid transparent;
+  color: var(--color-text-muted); font: inherit; font-size: var(--fs-3); font-weight: 550;
+  padding: 8px 12px; cursor: pointer; min-height: 36px; }
+.ui-tabs [role="tab"]:hover { color: var(--color-text-main); }
+.ui-tabs [role="tab"][aria-selected="true"] { color: var(--color-primary); border-bottom-color: var(--color-primary); }
+.ui-tabs [role="tab"]:focus-visible { outline: var(--ui-focus-ring); outline-offset: -2px; }
+@media (max-width: 760px) { .ui-tabs [role="tab"] { padding: 8px; font-size: var(--fs-2); } }
+
+.ui-switch + .ui-help { display: block; margin-top: 2px; }

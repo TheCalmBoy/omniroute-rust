@@ -1266,3 +1266,749 @@
   reg('batch', page('batch', 'Batch'));
   reg('batchfiles', page('batchfiles', 'Batch Files'));
 })();
+
+// ── Legacy batch 3: Appearance / Embedded / Free tiers / Quota share / Trace ─
+// Preact+htm on the shared kit (dynamic import, embedded files only).
+// Behaviour/endpoints preserved; previously hidden returned fields are now
+// shown (connection counts, service kinds, cooldowns, chain models/positions,
+// stream/compression/token economics, runtime flags, headline reason).
+(function () {
+  'use strict';
+  const CSS = `
+.lb3-page{display:grid;gap:var(--sp-4);padding:0 0 var(--sp-6)}
+.lb3-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:var(--sp-3)}
+.lb3-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:var(--sp-3)}
+.lb3-toolbar{flex-wrap:wrap;position:relative;overflow:visible}
+.lb3-search{flex:1 1 220px;max-width:380px;min-width:0}
+.lb3-form{display:grid;gap:var(--sp-3)}
+.lb3-note{font-size:var(--fs-2);color:var(--color-text-muted);overflow-wrap:anywhere}
+.lb3-note code,.lb3-mono{font-family:ui-monospace,monospace;color:var(--color-primary);overflow-wrap:anywhere}
+.lb3-detail{font-size:var(--fs-2);color:var(--color-text-muted);overflow-wrap:anywhere}
+.lb3-chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.lb3-cardtitle{display:flex;gap:8px;align-items:center;min-width:0}
+.lb3-cardtitle b{overflow-wrap:anywhere}
+.lb3-avatar{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;flex:0 0 auto;background:var(--ci-color-accent-surface-subtle);color:var(--color-primary);font-weight:650}
+.lb3-linkbtn{background:none;border:0;padding:4px 2px;min-height:24px;font:inherit;font-weight:650;color:var(--color-primary);text-decoration:underline;cursor:pointer;text-align:left;overflow-wrap:anywhere}
+.lb3-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.lb3-models{margin:6px 0 0;padding-left:18px;max-height:180px;overflow:auto}
+.lb3-share{min-width:130px}
+@media(max-width:720px){.lb3-search{max-width:none}.lb3-grid{grid-template-columns:1fr}}
+`;
+  if (typeof window.uiStyle === 'function') { try { window.uiStyle('legacy-batch-3', CSS); } catch (e) {} }
+  const N = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  const when = (ms) => (N(ms) ? new Date(N(ms)).toLocaleString() : '—');
+  const time = (ms) => (N(ms) ? new Date(N(ms)).toLocaleTimeString() : '—');
+  const secs = (ms) => (N(ms) > 0 ? Math.ceil(N(ms) / 1000) + 's' : '—');
+  const hostLabel = (url) => {
+    try {
+      const h = new URL(url).hostname;
+      return /^(?:\d{1,3}\.){3}\d{1,3}$/.test(h) ? '•••.•••.•••.•••' : h;
+    } catch (e) { return ''; }
+  };
+  const maskedUrl = (url) => {
+    const href = typeof safeHttpUrl === 'function' ? safeHttpUrl(url) : '';
+    if (!href) return url ? 'configured' : 'registry default';
+    try {
+      const u = new URL(href);
+      return u.protocol + '//' + hostLabel(href) + (u.port ? ':' + u.port : '') + (u.pathname === '/' ? '' : '/•••');
+    } catch (e) { return 'configured'; }
+  };
+
+  async function mount(kind, host) {
+    let kit, render;
+    try { kit = await import('../ui/kit.js'); ({ render } = await import('preact')); }
+    catch (e) { host.innerHTML = '<div class="ui-error" role="alert">Could not load the page module. Reload to retry.</div>'; return; }
+    const { html, useState, useEffect, PageHeader, Card, Toolbar, Spacer, Search,
+      Segmented, Button, Badge, Kpi, DataTable, Empty, ErrorBox, Skeleton,
+      Field, Drawer, ShareBar, fmtCompact, fmtExact } = kit;
+
+    function useLoad(loader, deps) {
+      const [st, setSt] = useState({ loading: true, error: null, data: null });
+      const [nonce, setNonce] = useState(0);
+      useEffect(() => { let alive = true;
+        setSt((s) => ({ ...s, loading: true, error: null }));
+        loader().then((data) => { if (alive) setSt({ loading: false, error: null, data }); })
+          .catch((e) => { if (alive) setSt({ loading: false, error: (e && e.message) || String(e), data: null }); });
+        return () => { alive = false; };
+      }, [...(deps || []), nonce]);
+      return { ...st, reload: () => setNonce((n) => n + 1),
+        setData: (fn) => setSt((s) => ({ ...s, data: typeof fn === 'function' ? fn(s.data) : fn })) };
+    }
+    const Shell = ({ title, sub, actions, children }) => html`
+      <div class="ui-page lb3-page">
+        <${PageHeader} title=${title} sub=${sub} actions=${actions} />${children}
+      </div>`;
+    const statusBadge = (s) => html`<${Badge} status=${N(s) < 400 ? 'ok' : 'error'} dot>${s ?? '—'}<//>`;
+    const extLink = (url, label) => {
+      const href = typeof safeHttpUrl === 'function' ? safeHttpUrl(url) : '';
+      return href ? html`<a class="ui-btn ghost sm" href=${href} target="_blank" rel="noreferrer"
+        aria-label=${label + ' (' + hostLabel(href) + ')'}>${label}</a>` : null;
+    };
+
+    function Appearance() {
+      const [theme, setTheme] = useState(document.documentElement.dataset.theme || 'dark');
+      const [accent, setAccentState] = useState(() => {
+        try { return localStorage.getItem('omniroute_accent') === 'red' ? 'red' : 'copper'; }
+        catch (e) { return 'copper'; }
+      });
+      const [density, setDensity] = useState(document.documentElement.dataset.density || 'comfortable');
+      const [locale, setLocale] = useState(() => {
+        try { return localStorage.getItem('omniroute_locale') || 'en'; } catch (e) { return 'en'; }
+      });
+      const [q, setQ] = useState('');
+      const [busy, setBusy] = useState(false);
+      const load = useLoad(async () => {
+        const r = await fetch('/dashboard/languages.json');
+        if (!r.ok) throw new Error('languages.json: HTTP ' + r.status);
+        return arr(await r.json()).map(obj);
+      });
+      const langs = arr(load.data);
+      const shown = langs.filter((l) => !q.trim()
+        || ((l.code || '') + ' ' + (l.native || '') + ' ' + (l.name || '') + ' ' + (l.english || ''))
+          .toLowerCase().includes(q.trim().toLowerCase()));
+      const current = langs.find((l) => l.code === locale) || {};
+      const changeTheme = (next) => {
+        if (next !== (document.documentElement.dataset.theme || 'dark')) {
+          const btn = document.getElementById('theme-toggle');
+          if (btn) btn.click();
+        }
+        setTheme(document.documentElement.dataset.theme || next);
+      };
+      const changeAccent = (next) => {
+        if (typeof setAccent === 'function') setAccent(next);
+        setAccentState(next);
+      };
+      const changeDensity = (next) => {
+        if (next !== (document.documentElement.dataset.density || 'comfortable')) {
+          const btn = document.getElementById('shell-density');
+          if (btn) btn.click();
+          else {
+            document.documentElement.dataset.density = next;
+            try { localStorage.setItem('omniroute_shell_density', next); } catch (e) {}
+          }
+        }
+        setDensity(document.documentElement.dataset.density || next);
+      };
+      async function changeLocale(code) {
+        if (!code || code === locale || busy) return;
+        setBusy(true);
+        try {
+          await loadPack(code);
+          try { localStorage.setItem('omniroute_locale', code); } catch (e) {}
+          document.cookie = 'omniroute_locale=' + code + '; Path=/dashboard; Max-Age=31536000; SameSite=Lax';
+          document.documentElement.lang = code;
+          document.documentElement.dir = ['ar', 'fa', 'he', 'ur'].includes(code) ? 'rtl' : 'ltr';
+          const lang = langs.find((l) => l.code === code) || {};
+          const flag = document.getElementById('lang-flag');
+          const label = document.getElementById('lang-label');
+          if (flag) flag.textContent = lang.flag || '🌐';
+          if (label) label.textContent = (lang.code || code).toUpperCase();
+          const nav = document.getElementById('nav-search');
+          if (typeof buildSidebar === 'function') buildSidebar(nav ? nav.value : '');
+          setLocale(code);
+          if (typeof setPage === 'function') setPage('appearance');
+        } finally { setBusy(false); }
+      }
+      return html`<${Shell} title="Settings · Appearance" sub="Theme, accent, density and language for this browser">
+        <div class="lb3-kpis">
+          <${Kpi} icon="dark_mode" label="Theme" value=${theme} sub="also on the topbar toggle" />
+          <${Kpi} icon="palette" label="Accent" value=${accent} sub="copper is the design-system accent" />
+          <${Kpi} icon="density_medium" label="Row density" value=${density} sub="table row height" />
+          <${Kpi} icon="language" label="Language" value=${(current.flag || '') + ' ' + (current.native || current.name || locale)}
+            sub=${langs.length ? langs.length + ' locales available' : 'loading locales'} />
+        </div>
+        <div class="lb3-grid">
+          <${Card} title="Display" sub="Saved per browser, applied immediately">
+            <div class="lb3-form">
+              <${Field} id="lb3-theme" label="Theme" help="Also available from the topbar sun/moon button.">
+                <select class="ui-select" id="lb3-theme" value=${theme}
+                  onChange=${(e) => changeTheme(e.currentTarget.value)}>
+                  <option value="dark">Dark</option><option value="light">Light</option>
+                </select><//>
+              <${Field} id="lb3-accent" label="Accent" help="Copper is the current design; red is the legacy opt-out.">
+                <select class="ui-select" id="lb3-accent" value=${accent}
+                  onChange=${(e) => changeAccent(e.currentTarget.value)}>
+                  <option value="copper">Copper</option><option value="red">Legacy red</option>
+                </select><//>
+              <${Field} id="lb3-density" label="Row density" help="Compact fits more table rows on screen.">
+                <select class="ui-select" id="lb3-density" value=${density}
+                  onChange=${(e) => changeDensity(e.currentTarget.value)}>
+                  <option value="comfortable">Comfortable</option><option value="compact">Compact</option>
+                </select><//>
+            </div>
+          <//>
+          <${Card} title="Language" sub="Message packs copied from the upstream catalog">
+            ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
+            : load.loading && !load.data ? html`<${Skeleton} rows=${4} label="Loading languages" />`
+            : html`<div class="lb3-form">
+                <div class="lb3-search"><${Search} id="lb3-lang-q" label="Search languages"
+                  placeholder="Search languages…" value=${q} onInput=${setQ} /></div>
+                <${Field} id="lb3-locale" label="Locale"
+                  help=${shown.length + ' of ' + langs.length + ' locales shown'}>
+                  <select class="ui-select" id="lb3-locale" value=${locale} disabled=${busy || null}
+                    onChange=${(e) => changeLocale(e.currentTarget.value)}>
+                    ${shown.length ? shown.map((l) => html`<option key=${l.code} value=${l.code}>
+                      ${(l.flag || '') + ' ' + (l.native || l.name || l.code)}</option>`)
+                    : html`<option value=${locale}>No languages match</option>`}
+                  </select><//>
+                ${!shown.length ? html`<${Empty} icon="language" title="No languages match"
+                  text="Clear the search to see every locale."
+                  action=${html`<${Button} variant="ghost" onClick=${() => setQ('')}>Clear search<//>`} />` : null}
+                <p class="lb3-note">Current: <code>${locale}</code>${current.english ? ' · ' + current.english : ''}
+                  · direction ${document.documentElement.dir || 'ltr'} · persisted in local storage and a cookie.</p>
+              </div>`}
+          <//>
+        </div>
+        <${Card} title="About" sub="Attribution">
+          <p class="lb3-note">OmniRoute (Rust) is MIT-licensed. It derives from the upstream
+            <a href="https://github.com/diegosouzapw/OmniRoute" target="_blank" rel="noopener noreferrer">OmniRoute</a>
+            project (MIT, © Cheaper Inference / Diego Souza); full notices ship in the repository's
+            <code>THIRD-PARTY-NOTICES.md</code>.</p>
+        <//>
+      <//>`;
+    }
+
+    function Embedded() {
+      const [q, setQ] = useState(''); const [view, setView] = useState('all');
+      const load = useLoad(async () => obj(await api('/v1/embedded-services')));
+      const local = arr(load.data && load.data.localProviders).map(obj);
+      const execs = arr(load.data && load.data.bundledExecutors).map(obj);
+      const match = (x) => !q.trim() || JSON.stringify(x).toLowerCase().includes(q.trim().toLowerCase());
+      const shownLocal = local.filter(match);
+      const shownExec = execs.filter((e) => match(e)
+        && (view === 'all' || (view === 'available') === !!e.available));
+      const cooling = local.filter((p) => N(p.cooldownMs) > 0).length;
+      return html`<${Shell} title="Local services"
+        sub="Local inference providers (Ollama, LM Studio…) and bundled executors. Connections are managed on Providers; this is the live status view."
+        actions=${html`<span class="lb3-actions">
+          <${Button} variant="ghost" icon="dns" onClick=${() => { if (typeof setPage === 'function') setPage('providers'); }}>Manage connections<//>
+          <${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//></span>`}>
+        <${Toolbar} label="Embedded service controls" standalone wrap>
+          <div class="lb3-search"><${Search} id="lb3-es-q" label="Search embedded services"
+            placeholder="Search providers or executors…" value=${q} onInput=${setQ} /></div>
+          <${Segmented} label="Executor availability" value=${view} onChange=${setView}
+            options=${[{ value: 'all', label: 'All' }, { value: 'available', label: 'Available' },
+              { value: 'unavailable', label: 'Unavailable' }]} />
+          <${Spacer} />
+          <span class="ui-small ui-muted" role="status">${shownLocal.length} local · ${shownExec.length} executors</span>
+        <//>
+        ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
+        : load.loading && !load.data ? html`<${Skeleton} rows=${6} label="Loading embedded services" />`
+        : html`
+          <div class="lb3-kpis">
+            <${Kpi} icon="memory" label="Local providers" value=${fmtExact(local.length)}
+              sub=${cooling ? cooling + ' in cooldown' : 'none in cooldown'} />
+            <${Kpi} icon="swap_calls" label="In-flight" value=${fmtExact(local.reduce((a, p) => a + N(p.inFlight), 0))}
+              sub="across local providers" />
+            <${Kpi} icon="deployed_code" label="Bundled executors" value=${fmtExact(execs.length)}
+              sub=${execs.filter((e) => e.available).length + ' available'} />
+            <${Kpi} icon="terminal" label="Runtimes"
+              value=${(load.data.pythonRuntime ? 'Python ' : '') + (load.data.nodeRuntime ? 'Node' : '') || 'none'}
+              sub=${'python ' + (load.data.pythonRuntime ? 'yes' : 'no') + ' · node ' + (load.data.nodeRuntime ? 'yes' : 'no')} />
+          </div>
+          <${Card} title="Local inference providers" sub="Ollama / LM Studio family from the live runtime snapshot">
+            ${shownLocal.length ? html`<div class="lb3-grid">${shownLocal.map((p) => html`
+              <article class="ui-card" key=${p.id}>
+                <div class="ui-card-body lb3-form">
+                  <div class="lb3-cardtitle"><span class="lb3-avatar" aria-hidden="true">${String(p.id || '?').slice(0, 1).toUpperCase()}</span>
+                    <b>${p.id || '—'}</b><${Spacer} />
+                    <${Badge} status=${N(p.cooldownMs) > 0 ? 'cooldown' : 'ok'} dot>
+                      ${N(p.cooldownMs) > 0 ? 'cooldown ' + secs(p.cooldownMs) : 'ready'}<//></div>
+                  <div class="lb3-chips">
+                    ${p.format ? html`<${Badge}>${p.format}<//>` : null}
+                    ${p.kind ? html`<${Badge}>${p.kind}<//>` : null}
+                    <${Badge}>${p.hasKey ? 'key set' : 'no key'}<//>
+                    <${Badge}>${fmtExact(p.inFlight)} in-flight<//>
+                  </div>
+                  <p class="lb3-note">Base URL <code>${maskedUrl(p.baseUrl)}</code></p>
+                </div>
+              </article>`)}</div>`
+            : html`<${Empty} icon="memory" title=${local.length ? 'No local providers match' : 'No local providers registered'}
+                text=${local.length ? 'Clear the search.' : 'Add ollama/lmstudio to your config.'} />`}
+          <//>
+          <${Card} title="Bundled executors" sub="Browser/CLI surfaces reported honestly, never faked">
+            <${DataTable} caption="Bundled executors" wrapLabel="Bundled executors, scrollable"
+              cols=${[{ key: 'id', label: 'Executor' }, { key: 'description', label: 'Description' },
+                { key: 'status', label: 'Status' }]}
+              rows=${shownExec} rowKey=${(r) => r.id}
+              empty=${html`<${Empty} icon="deployed_code" title="No executors match"
+                text="Clear the search or availability filter." />`}
+              render=${(r, c) => c.key === 'id' ? html`<b>${r.id || '—'}</b>`
+                : c.key === 'description' ? html`<span class="lb3-detail">${r.description || '—'}</span>`
+                : r.available ? html`<${Badge} status="ok" dot>available<//>`
+                : html`<span class="lb3-detail">${r.reason || 'not available'}</span>`} />
+          <//>`}
+      <//>`;
+    }
+
+    function FreeTiers() {
+      const [q, setQ] = useState(''); const [cat, setCat] = useState('all');
+      const [conn, setConn] = useState('all');
+      const [probeFor, setProbeFor] = useState(null);
+      const [probeModel, setProbeModel] = useState('');
+      const [probeBusy, setProbeBusy] = useState(false);
+      const [probeResult, setProbeResult] = useState(null);
+      const tiersLoad = useLoad(async () => obj(await api('/v1/free-tiers')));
+      const discLoad = useLoad(async () => obj(await apiDetailed('/v1/discovery/candidates')));
+      const tiers = arr(tiersLoad.data && tiersLoad.data.tiers).map(obj);
+      const summary = obj(tiersLoad.data && tiersLoad.data.summary);
+      const byCat = obj(summary.byCategory);
+      const cats = ['all', ...Object.keys(byCat).sort()];
+      const shown = tiers.filter((t) => (cat === 'all' || t.category === cat)
+        && (conn === 'all' || (conn === 'connected') === !!t.connected)
+        && (!q.trim() || ((t.name || '') + ' ' + (t.provider || '') + ' ' + arr(t.models).join(' '))
+          .toLowerCase().includes(q.trim().toLowerCase())));
+      const candidates = arr(discLoad.data && discLoad.data.candidates).map(obj);
+      const discMeta = obj(discLoad.data);
+      const quotaText = (quota) => {
+        const o = obj(quota);
+        const parts = [['rpm', 'req/min'], ['rpd', 'req/day'], ['tpm', 'tok/min'],
+          ['tpd', 'tok/day'], ['monthly_token_budget', 'tok/month']]
+          .filter(([k]) => o[k] != null && Number.isFinite(Number(o[k])))
+          .map(([k, unit]) => fmtExact(o[k]) + ' ' + unit);
+        return parts.length ? parts.join(' · ') : '—';
+      };
+      const verdictTone = (v) => (v === 'free' ? 'ok' : v === 'paid_or_invalid' ? 'err' : 'warn');
+      const openProviders = (provider) => {
+        try {
+          const u = new URL(location.href);
+          u.searchParams.set('search', provider);
+          history.replaceState(history.state, '', u.toString());
+        } catch (e) {}
+        if (typeof setPage === 'function') setPage('providers');
+      };
+      async function refreshDiscovery() {
+        try {
+          const j = obj(await apiDetailed('/v1/discovery/candidates?refresh=1'));
+          discLoad.setData(j);
+          toast('Discovery catalogs refreshed');
+        } catch (e) { toast((e && e.message) || 'Discovery refresh failed', false); }
+      }
+      async function runProbe() {
+        const c = probeFor;
+        if (!c || probeBusy) return;
+        const keyInput = document.getElementById('lb3-probe-key');
+        let key = keyInput ? keyInput.value.trim() : '';
+        if (keyInput) keyInput.value = '';
+        const model = probeModel.trim();
+        setProbeBusy(true); setProbeResult(null);
+        const scrubKey = (s) => {
+          const raw = key ? String(s ?? '').split(key).join('••••') : s;
+          return typeof scrubDetail === 'function' ? scrubDetail(raw) : String(raw ?? '');
+        };
+        try {
+          const payload = { id: c.id };
+          if (key) payload.api_key = key;
+          if (model) payload.model = model;
+          const j = obj(await apiDetailed('/v1/discovery/probe', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload),
+          }));
+          const probe = obj(j.probe);
+          setProbeResult({ probe, eligible: j.auto_free_eligible, cached: j.cached,
+            note: scrubKey(j.note), detail: scrubKey(probe.detail) });
+          discLoad.setData((prev) => {
+            const next = { ...obj(prev) };
+            next.candidates = arr(next.candidates).map((x) => {
+              const row = { ...obj(x) };
+              if (row.id !== c.id) return row;
+              row.last_probe = probe;
+              if (typeof j.auto_free_eligible === 'boolean') row.auto_free_eligible = j.auto_free_eligible;
+              if (probe.verdict === 'free' || probe.verdict === 'paid_or_invalid') {
+                row.verified_by = 'probe';
+                row.verified_at_ms = probe.at_ms || Date.now();
+              }
+              return row;
+            });
+            return next;
+          });
+        } catch (e) {
+          setProbeResult({ error: scrubKey(e && e.message ? e.message : e) });
+        } finally {
+          key = '';
+          const input = document.getElementById('lb3-probe-key');
+          if (input) input.value = '';
+          setProbeBusy(false);
+        }
+      }
+      const probeModels = probeFor ? arr(probeFor.models).map(String).filter(Boolean) : [];
+      return html`<${Shell} title="Free tiers"
+        sub="Providers with a free tier, from the gateway catalog — connected ones first"
+        actions=${html`<${Button} variant="primary" icon="refresh" onClick=${() => { tiersLoad.reload(); discLoad.reload(); }}>Refresh<//>`}>
+        <${Toolbar} label="Free tier controls" standalone wrap>
+          <div class="lb3-search"><${Search} id="lb3-ft-q" label="Search free providers"
+            placeholder="Search provider or model…" value=${q} onInput=${setQ} /></div>
+          <${Field} id="lb3-ft-cat" label="Category">
+            <select class="ui-select" id="lb3-ft-cat" value=${cat}
+              onChange=${(e) => setCat(e.currentTarget.value)}>
+              ${cats.map((c) => html`<option key=${c} value=${c}>${c} (${c === 'all' ? tiers.length : byCat[c]})</option>`)}
+            </select><//>
+          <${Segmented} label="Connection" value=${conn} onChange=${setConn}
+            options=${[{ value: 'all', label: 'All' }, { value: 'connected', label: 'Connected' },
+              { value: 'not', label: 'Not connected' }]} />
+          <${Spacer} />
+          <span class="ui-small ui-muted" role="status">${shown.length} of ${tiers.length} providers</span>
+        <//>
+        ${tiersLoad.error ? html`<${ErrorBox} message=${tiersLoad.error} onRetry=${tiersLoad.reload} />`
+        : tiersLoad.loading && !tiersLoad.data ? html`<${Skeleton} rows=${6} label="Loading free tiers" />`
+        : html`
+          <div class="lb3-kpis">
+            <${Kpi} icon="request_quote" label="Free-tier providers" value=${fmtExact(summary.freeProviders ?? tiers.length)}
+              sub=${fmtExact(summary.connected || 0) + ' connected'} />
+            <${Kpi} icon="link" label="Enabled accounts"
+              value=${fmtExact(tiers.reduce((a, t) => a + N(t.enabledConnections), 0))}
+              sub=${'of ' + fmtExact(tiers.reduce((a, t) => a + N(t.totalConnections), 0)) + ' total accounts'} />
+            <${Kpi} icon="model_training" label="Free models"
+              value=${fmtExact(tiers.reduce((a, t) => a + arr(t.models).length, 0))}
+              sub="across the catalog" />
+            <${Kpi} icon="category" label="Categories" value=${fmtExact(Object.keys(byCat).length)}
+              sub=${Object.entries(byCat).map(([k, v]) => k + ' ' + v).join(' · ') || '—'} />
+          </div>
+          ${tiersLoad.data.headlineReason ? html`<p class="lb3-note">Headline budget: ${tiersLoad.data.headlineTokensPerMonth == null
+            ? 'not summed — ' + tiersLoad.data.headlineReason
+            : fmtCompact(tiersLoad.data.headlineTokensPerMonth) + ' tokens/month'}</p>` : null}
+          ${shown.length ? html`<div class="lb3-grid">${shown.map((t) => {
+            const models = arr(t.models).map(String).filter(Boolean);
+            return html`<article class="ui-card" key=${t.provider}>
+              <div class="ui-card-body lb3-form">
+                <div class="lb3-cardtitle">
+                  <span class="lb3-avatar" aria-hidden="true">${String(t.iconText || (t.name || t.provider || '?').slice(0, 1)).slice(0, 2)}</span>
+                  <b>${t.name || t.provider}</b><${Spacer} />
+                  <${Badge} status=${t.connected ? 'ok' : ''} dot>${t.connected ? 'connected' : 'not connected'}<//>
+                </div>
+                <p class="lb3-note">${t.freeNote || 'Free tier available — see the provider site for current quotas.'}</p>
+                <div class="lb3-chips">
+                  <${Badge} tone="accent">${t.category || 'apikey'}<//>
+                  ${arr(t.serviceKinds).map((k) => html`<${Badge} key=${k}>${k}<//>`)}
+                  <${Badge}>${fmtExact(t.enabledConnections)} of ${fmtExact(t.totalConnections)} accounts enabled<//>
+                  <${Badge}>${models.length} models<//>
+                </div>
+                ${models.length ? html`<details><summary aria-label=${models.length + ' models for ' + (t.name || t.provider)}>
+                    ${models.length} models</summary>
+                    <ul class="lb3-models">${models.slice(0, 20).map((m) => html`<li key=${m}>${m}</li>`)}
+                    ${models.length > 20 ? html`<li class="lb3-detail">+${models.length - 20} more</li>` : null}</ul>
+                  </details>` : null}
+                <div class="lb3-actions">
+                  ${extLink(t.website, 'Site')}
+                  <${Button} variant="ghost" sm onClick=${() => openProviders(t.provider)}>Open in Providers<//>
+                </div>
+              </div>
+            </article>`;
+          })}</div>`
+          : html`<${Empty} icon="request_quote" title="No free-tier providers match"
+              text="Clear the search or filters."
+              action=${html`<${Button} variant="ghost" onClick=${() => { setQ(''); setCat('all'); setConn('all'); }}>Clear filters<//>`} />`}`}
+        <${Card} title="Discovered candidates"
+          sub="Free providers found in external catalogs — candidates only, never auto-enabled"
+          actions=${html`<${Button} variant="ghost" icon="refresh" onClick=${refreshDiscovery}>Refresh catalogs<//>`}>
+          <p class="lb3-note" role="status">${discMeta.total ?? candidates.length} candidates ·
+            ${discMeta.auto_free_eligible ?? candidates.filter((c) => c.auto_free_eligible).length} auto-free eligible.
+            Probe one, then create a provider connection to use it.</p>
+          ${discMeta.refresh_error ? html`<div class="ui-error" role="alert">Catalog refresh failed — showing the last saved list.
+            ${typeof scrubDetail === 'function' ? scrubDetail(discMeta.refresh_error) : ''}</div>` : null}
+          ${discMeta.refreshed ? html`<p class="lb3-note" role="status">Catalogs refreshed.</p>` : null}
+          ${discLoad.error ? html`<${ErrorBox} message=${discLoad.error} onRetry=${discLoad.reload} />`
+          : discLoad.loading && !discLoad.data ? html`<${Skeleton} rows=${5} label="Loading discovered candidates" />`
+          : html`<${DataTable} caption="Discovered candidates" wrapLabel="Discovered candidates, scrollable"
+              cols=${[{ key: 'candidate', label: 'Candidate' }, { key: 'guard', label: 'Guard' },
+                { key: 'data', label: 'Data / card' }, { key: 'quota', label: 'Quota' },
+                { key: 'models', label: 'Models' }, { key: 'eligibility', label: 'Eligibility' },
+                { key: 'probe', label: 'Last probe' }, { key: 'links', label: 'Links' },
+                { key: 'actions', label: 'Actions' }]}
+              rows=${candidates} rowKey=${(r, i) => r.id || i}
+              empty=${html`<${Empty} icon="travel_explore" title="No discovered candidates yet"
+                text="Refresh pulls the external catalogs." />`}
+              render=${(c, col) => {
+                const guard = obj(c.guard); const reasons = arr(guard.reasons).map(String).filter(Boolean);
+                const probe = obj(c.last_probe); const models = arr(c.models).map(String).filter(Boolean);
+                const sources = arr(c.sources).map(String).filter(Boolean);
+                const verified = [c.verified_by ? 'verified: ' + c.verified_by : '',
+                  c.verified_at_ms ? when(c.verified_at_ms) : '',
+                  c.catalog_verified_at ? 'catalog: ' + c.catalog_verified_at : ''].filter(Boolean);
+                if (col.key === 'candidate') return html`<div><b>${c.name || c.id}</b>
+                  <${Badge} tone="accent">${c.category || '—'}<//>
+                  ${c.offering ? html`<div class="lb3-detail">${c.offering}</div>` : null}
+                  ${c.limits ? html`<div class="lb3-detail">${c.limits}</div>` : null}
+                  ${verified.length ? html`<div class="lb3-detail">${verified.join(' · ')}</div>` : null}</div>`;
+                if (col.key === 'guard') return html`<div>
+                  <${Badge} status=${guard.blocked ? 'error' : 'ok'}>${guard.blocked ? 'guard blocked' : 'guard clear'}<//>
+                  ${reasons.map((r) => html`<div class="lb3-detail" key=${r}>${r}</div>`)}</div>`;
+                if (col.key === 'data') return html`<div class="lb3-detail">
+                  trains on data: ${c.trains_on_data == null ? 'unknown' : c.trains_on_data ? 'yes' : 'no'}<br />
+                  card required: ${c.card_required ? 'yes' : 'no'}</div>`;
+                if (col.key === 'quota') return html`<span class="lb3-detail">${quotaText(c.quota)}</span>`;
+                if (col.key === 'models') return models.length
+                  ? html`<details><summary aria-label=${models.length + ' models for ' + (c.name || c.id)}>${models.length} models</summary>
+                      <ul class="lb3-models">${models.slice(0, 12).map((m) => html`<li key=${m}>${m}</li>`)}
+                      ${models.length > 12 ? html`<li class="lb3-detail">+${models.length - 12} more</li>` : null}</ul></details>`
+                  : '—';
+                if (col.key === 'eligibility') return html`<div class="lb3-chips">
+                  <${Badge} status=${c.auto_free_eligible ? 'ok' : ''}>${c.auto_free_eligible ? 'auto-free eligible' : 'not auto-free eligible'}<//>
+                  <${Badge} status=${c.enabled ? 'ok' : ''}>${c.enabled ? 'enabled' : 'disabled'}<//>
+                  ${c.source ? html`<span class="lb3-detail">source: ${c.source}${sources.length ? ' (' + sources.length + ')' : ''}</span>` : null}</div>`;
+                if (col.key === 'probe') return c.last_probe
+                  ? html`<div><${Badge} tone=${verdictTone(probe.verdict)}>${probe.verdict || 'unknown'}<//>
+                      ${probe.status != null ? html`<span class="lb3-detail"> HTTP ${probe.status}</span>` : null}
+                      ${probe.at_ms ? html`<div class="lb3-detail">${when(probe.at_ms)}</div>` : null}
+                      ${probe.detail ? html`<div class="lb3-detail">${String(typeof scrubDetail === 'function' ? scrubDetail(probe.detail) : probe.detail).slice(0, 120)}</div>` : null}</div>`
+                  : html`<span class="lb3-detail">not probed</span>`;
+                if (col.key === 'links') return html`<div class="lb3-actions">
+                  ${extLink(c.key_url, 'Get key')}${extLink(c.url, 'Site')}${extLink(c.api_base_url, 'API')}
+                  ${sources.slice(0, 2).map((s, i) => extLink(s, 'Source ' + (i + 1)))}</div>`;
+                return html`<${Button} variant="ghost" sm ariaLabel=${'Probe ' + (c.name || c.id)}
+                  onClick=${() => { setProbeFor(c); setProbeModel(models[0] || ''); setProbeResult(null); }}>Probe<//>`;
+              }} />`}
+        <//>
+        <${Drawer} open=${!!probeFor} title=${probeFor ? 'Probe — ' + (probeFor.name || probeFor.id) : 'Probe'}
+          onClose=${() => { const i = document.getElementById('lb3-probe-key'); if (i) i.value = ''; setProbeFor(null); }}
+          footer=${html`<div class="lb3-actions">
+            <${Button} variant="ghost" onClick=${() => setProbeFor(null)}>Cancel<//>
+            <${Button} variant="primary" disabled=${probeBusy} onClick=${runProbe}>${probeBusy ? 'Probing…' : 'Probe'}<//>
+          </div>`}>
+          ${probeFor ? html`<div class="lb3-form">
+            <p class="lb3-note">Sends one 1-token chat request to this candidate and records whether it
+              answers for free. Probing never enables the candidate.</p>
+            <${Field} id="lb3-probe-model" label="Model (optional)" help="Defaults to the first listed model.">
+              <input class="ui-input" id="lb3-probe-model" list="lb3-probe-models" value=${probeModel}
+                autocomplete="off" onInput=${(e) => setProbeModel(e.currentTarget.value)} />
+              <datalist id="lb3-probe-models">${probeModels.map((m) => html`<option key=${m} value=${m}></option>`)}</datalist>
+            <//>
+            <${Field} id="lb3-probe-key" label="API key (optional)"
+              help="Leave blank to probe unauthenticated. Sent only to this candidate (https only), never stored, logged, or shown back.">
+              <input class="ui-input" type="password" id="lb3-probe-key" autocomplete="off" />
+            <//>
+            <div aria-live="polite">
+              ${probeBusy ? html`<${Skeleton} rows=${2} label="Probing candidate" />` : null}
+              ${probeResult && probeResult.error ? html`<div class="ui-error" role="alert">Probe failed. ${probeResult.error}</div>` : null}
+              ${probeResult && probeResult.probe ? html`<div class="lb3-form" role="status">
+                <div class="lb3-chips">
+                  <${Badge} tone=${verdictTone(probeResult.probe.verdict)}>${probeResult.probe.verdict || 'unknown'}<//>
+                  ${probeResult.probe.status != null ? html`<span class="lb3-detail">HTTP ${probeResult.probe.status}</span>` : null}
+                  <${Badge} status=${probeResult.eligible ? 'ok' : ''}>${probeResult.eligible ? 'auto-free eligible' : 'not auto-free eligible'}<//>
+                  ${probeResult.cached ? html`<${Badge}>cached verdict<//>` : null}
+                </div>
+                ${probeResult.detail ? html`<p class="lb3-note">${probeResult.detail}</p>` : null}
+                ${probeResult.note ? html`<p class="lb3-note">${probeResult.note}</p>` : null}
+              </div>` : null}
+            </div>
+          </div>` : null}
+        <//>
+      <//>`;
+    }
+
+    function QuotaShare() {
+      const [q, setQ] = useState(''); const [tier, setTier] = useState('all');
+      const [sort, setSort] = useState({ key: 'provider', dir: 'asc' });
+      const load = useLoad(async () => obj(await api('/v1/quota-share')));
+      const shares = arr(load.data && load.data.shares).map(obj);
+      const tiers = ['all', ...new Set(shares.map((s) => s.tier || 'unknown'))].sort();
+      let rows = shares.filter((s) => (tier === 'all' || (s.tier || 'unknown') === tier)
+        && (!q.trim() || String(s.provider || '').toLowerCase().includes(q.trim().toLowerCase())));
+      rows = [...rows].sort((a, b) => {
+        const av = a[sort.key], bv = b[sort.key];
+        const cmp = typeof av === 'number' || typeof bv === 'number'
+          ? N(av) - N(bv) : String(av || '').localeCompare(String(bv || ''));
+        return sort.dir === 'asc' ? cmp : -cmp;
+      });
+      const onSort = (key) => setSort((s) => ({ key, dir: s.key === key && s.dir === 'asc' ? 'desc' : 'asc' }));
+      const cooling = shares.filter((s) => N(s.cooldownMs) > 0);
+      return html`<${Shell} title="Quota share"
+        sub="How each provider's budget is shared across your API keys"
+        actions=${html`<${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//>`}>
+        <${Toolbar} label="Quota share controls" standalone wrap>
+          <div class="lb3-search"><${Search} id="lb3-qs-q" label="Search providers"
+            placeholder="Search providers…" value=${q} onInput=${setQ} /></div>
+          <${Field} id="lb3-qs-tier" label="Tier">
+            <select class="ui-select" id="lb3-qs-tier" value=${tier}
+              onChange=${(e) => setTier(e.currentTarget.value)}>
+              ${tiers.map((t) => html`<option key=${t} value=${t}>${t === 'all' ? 'All tiers' : t}</option>`)}
+            </select><//>
+          <${Spacer} />
+          <span class="ui-small ui-muted" role="status">${rows.length} of ${shares.length} shared providers</span>
+        <//>
+        ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
+        : load.loading && !load.data ? html`<${Skeleton} rows=${6} label="Loading quota share" />`
+        : html`
+          <div class="lb3-kpis">
+            <${Kpi} icon="key" label="Registered keys" value=${fmtExact(load.data.totalKeys)}
+              sub=${fmtExact(load.data.enabledKeys) + ' enabled'} />
+            <${Kpi} icon="pie_chart" label="Shared providers" value=${fmtExact(shares.length)}
+              sub="with quota overrides" />
+            <${Kpi} icon="speed" label="Window hits"
+              value=${fmtCompact(shares.reduce((a, s) => a + N(s.windowHits), 0))}
+              title=${fmtExact(shares.reduce((a, s) => a + N(s.windowHits), 0))}
+              sub="current rate windows" />
+            <${Kpi} icon="swap_calls" label="In-flight"
+              value=${fmtExact(shares.reduce((a, s) => a + N(s.inFlight), 0))}
+              sub=${cooling.length ? cooling.length + ' provider(s) cooling down' : 'none cooling down'}
+              tone=${cooling.length ? 'warn' : null} />
+          </div>
+          <${Card} title="Shared budgets" sub="One shared budget per provider; per-key split is advisory">
+            <${DataTable} caption="Quota share by provider" wrapLabel="Quota share, scrollable"
+              cols=${[{ key: 'provider', label: 'Provider', sortable: true },
+                { key: 'sharedRpm', label: 'Shared rpm', align: 'right', sortable: true },
+                { key: 'keysInPool', label: 'Keys in pool', align: 'right', sortable: true },
+                { key: 'perKeyRpm', label: 'Advisory per-key rpm', align: 'right', sortable: true },
+                { key: 'windowHits', label: 'Window use', sortable: true },
+                { key: 'concurrent', label: 'Concurrent', align: 'right', sortable: true },
+                { key: 'cooldownMs', label: 'Cooldown', align: 'right', sortable: true },
+                { key: 'tier', label: 'Tier', sortable: true }]}
+              rows=${rows} rowKey=${(r) => r.provider} sort=${sort} onSort=${onSort}
+              empty=${html`<${Empty} icon="pie_chart" title=${shares.length ? 'No providers match' : 'No quota overrides yet'}
+                text=${shares.length ? 'Clear the search or tier filter.' : 'Set one on the Provider quota page.'} />`}
+              render=${(r, c) => {
+                if (c.key === 'provider') return html`<b>${r.provider || '—'}</b>`;
+                if (c.key === 'windowHits') {
+                  const pct = N(r.sharedRpm) ? (N(r.windowHits) / N(r.sharedRpm)) * 100 : 0;
+                  return html`<div class="lb3-share"><${ShareBar} inline label=${(r.provider || '') + ' window use'}
+                    pct=${pct} tone=${pct >= 90 ? 'err' : pct >= 70 ? 'warn' : null} />
+                    <span class="lb3-detail">${fmtExact(r.windowHits)} / ${fmtExact(r.sharedRpm)} (${pct.toFixed(0)}%)</span></div>`;
+                }
+                if (c.key === 'concurrent') return fmtExact(r.inFlight) + ' / ' + fmtExact(r.concurrent);
+                if (c.key === 'cooldownMs') return N(r.cooldownMs) > 0
+                  ? html`<${Badge} status="cooldown" dot>${secs(r.cooldownMs)}<//>` : '—';
+                if (c.key === 'tier') return html`<${Badge}>${r.tier || 'unknown'}<//>`;
+                return fmtExact(r[c.key]);
+              }} />
+          <//>
+          ${load.data.note ? html`<p class="lb3-note">${load.data.note}</p>` : null}`}
+      <//>`;
+    }
+
+    function RoutingTrace() {
+      const [q, setQ] = useState(''); const [view, setView] = useState('all');
+      const [limit, setLimit] = useState('100');
+      const [detail, setDetail] = useState(null);
+      const load = useLoad(async () => obj(await api('/v1/routing/trace?limit=' + limit)), [limit]);
+      const traces = arr(load.data && load.data.traces).map(obj);
+      const rows = traces.filter((t) => {
+        const isErr = N(t.status) >= 400;
+        if (view === 'ok' && isErr) return false;
+        if (view === 'errors' && !isErr) return false;
+        if (view === 'fallback' && !t.fallback) return false;
+        if (!q.trim()) return true;
+        const hay = (t.model || '') + ' ' + (t.provider || '') + ' '
+          + arr(t.candidate_chain).map((c) => (obj(c).provider || '') + '/' + (obj(c).model || '')).join(' ');
+        return hay.toLowerCase().includes(q.trim().toLowerCase());
+      });
+      const errors = traces.filter((t) => N(t.status) >= 400).length;
+      const fallbacks = traces.filter((t) => t.fallback).length;
+      const avgMs = traces.length
+        ? Math.round(traces.reduce((a, t) => a + N(t.latency_ms), 0) / traces.length) : 0;
+      const chainText = (t) => arr(t.candidate_chain).map((c) => {
+        const x = obj(c);
+        return (x.position ? x.position + '. ' : '') + (x.provider || '?') + (x.model ? '/' + x.model : '');
+      }).join(' → ') || 'direct';
+      return html`<${Shell} title="Route tracing"
+        sub="Recent requests with the candidate chain resolved for them"
+        actions=${html`<${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//>`}>
+        <${Toolbar} label="Route trace controls" standalone wrap>
+          <div class="lb3-search"><${Search} id="lb3-rt-q" label="Search traces"
+            placeholder="Search model, provider or chain…" value=${q} onInput=${setQ} /></div>
+          <${Segmented} label="Result" value=${view} onChange=${setView}
+            options=${[{ value: 'all', label: 'All' }, { value: 'ok', label: 'OK' },
+              { value: 'errors', label: 'Errors', count: errors || null },
+              { value: 'fallback', label: 'Fallback', count: fallbacks || null }]} />
+          <${Field} id="lb3-rt-limit" label="Limit">
+            <select class="ui-select" id="lb3-rt-limit" value=${limit}
+              onChange=${(e) => setLimit(e.currentTarget.value)}>
+              ${['50', '100', '250', '500'].map((n) => html`<option key=${n} value=${n}>${n}</option>`)}
+            </select><//>
+          <${Spacer} />
+          <span class="ui-small ui-muted" role="status">${rows.length} of ${load.data && load.data.count != null ? load.data.count : traces.length} traces</span>
+        <//>
+        ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
+        : load.loading && !load.data ? html`<${Skeleton} rows=${6} label="Loading route traces" />`
+        : html`
+          <div class="lb3-kpis">
+            <${Kpi} icon="radar" label="Traces" value=${fmtExact(traces.length)}
+              sub=${'limit ' + limit + ' · newest first'} />
+            <${Kpi} icon="error" label="Errors" value=${fmtExact(errors)}
+              tone=${errors ? 'err' : null}
+              sub=${traces.length ? (errors / traces.length * 100).toFixed(1) + '% of traces' : '—'} />
+            <${Kpi} icon="alt_route" label="Fallback" value=${fmtExact(fallbacks)}
+              sub="served after a failure" />
+            <${Kpi} icon="timer" label="Avg latency" value=${fmtExact(avgMs) + ' ms'}
+              sub=${fmtCompact(traces.reduce((a, t) => a + N(t.prompt_tokens) + N(t.completion_tokens), 0))
+                + ' tokens · ' + fmtCompact(traces.reduce((a, t) => a + N(t.tokens_saved), 0)) + ' saved'} />
+          </div>
+          <${Card} title="Recent routing decisions"
+            sub="Chain is resolved from current config; per-attempt diagnostics are not returned yet">
+            <${DataTable} caption="Route traces" wrapLabel="Route traces, scrollable"
+              cols=${[{ key: 'ts', label: 'Time' }, { key: 'model', label: 'Model' },
+                { key: 'provider', label: 'Served by' }, { key: 'position', label: 'Position', align: 'right' },
+                { key: 'chain', label: 'Chain' }, { key: 'status', label: 'Status' },
+                { key: 'tokens', label: 'In / out', align: 'right' },
+                { key: 'saved', label: 'Saved', align: 'right' },
+                { key: 'ms', label: 'Latency', align: 'right' }]}
+              rows=${rows} rowKey=${(r, i) => (r.ts_ms || '') + '-' + i}
+              empty=${html`<${Empty} icon="radar" title=${traces.length ? 'No traces match' : 'No requests recorded yet'}
+                text=${traces.length ? 'Clear the search or result filter.' : 'Traces appear after the gateway serves traffic.'} />`}
+              render=${(t, c) => {
+                if (c.key === 'ts') return time(t.ts_ms);
+                if (c.key === 'model') return html`<button type="button" class="lb3-linkbtn"
+                  aria-label=${'Trace detail for ' + (t.model || 'request')}
+                  onClick=${() => setDetail(t)}>${t.model || '—'}</button>`;
+                if (c.key === 'provider') return html`<span>${t.provider || '—'}
+                  ${t.provider_healthy === true ? html`<${Badge} status="ok" dot>healthy<//>`
+                    : t.provider_healthy === false ? html`<${Badge} status="cooldown" dot>cooling<//>` : null}
+                  ${t.fallback ? html`<${Badge} tone="warn">fallback<//>` : null}</span>`;
+                if (c.key === 'position') return t.served_position
+                  ? t.served_position + '/' + (t.chain_len || arr(t.candidate_chain).length) : '—';
+                if (c.key === 'chain') return html`<span class="lb3-detail">${chainText(t)}</span>`;
+                if (c.key === 'status') return statusBadge(t.status);
+                if (c.key === 'tokens') return fmtCompact(t.prompt_tokens) + ' / ' + fmtCompact(t.completion_tokens);
+                if (c.key === 'saved') return fmtCompact(t.tokens_saved);
+                return N(t.latency_ms) ? fmtExact(t.latency_ms) + ' ms' : '—';
+              }} />
+          <//>
+          <p class="lb3-note">${fmtExact(traces.filter((t) => t.stream).length)} streamed ·
+            ${fmtExact(traces.filter((t) => t.compressed).length)} compressed ·
+            backend gap flagged for eris: per-attempt account/egress/skip reasons are transient and not returned.</p>`}
+        <${Drawer} open=${!!detail} title=${detail ? 'Trace — ' + (detail.model || '') : 'Trace'}
+          onClose=${() => setDetail(null)}
+          footer=${html`<${Button} variant="ghost" onClick=${() => setDetail(null)}>Close<//>`}>
+          ${detail ? html`<div class="lb3-form">
+            <div class="lb3-chips">${statusBadge(detail.status)}
+              ${detail.fallback ? html`<${Badge} tone="warn">fallback<//>` : null}
+              ${detail.stream ? html`<${Badge}>stream<//>` : null}
+              ${detail.compressed ? html`<${Badge}>compressed<//>` : null}
+              ${detail.provider_healthy === true ? html`<${Badge} status="ok" dot>provider healthy<//>`
+                : detail.provider_healthy === false ? html`<${Badge} status="cooldown" dot>provider cooling<//>` : null}
+            </div>
+            <dl class="lb3-form">
+              <div><dt class="lb3-detail">Time</dt><dd>${when(detail.ts_ms)}</dd></div>
+              <div><dt class="lb3-detail">Served by</dt><dd>${detail.provider || '—'}
+                ${detail.served_position ? ' · position ' + detail.served_position + '/' + (detail.chain_len || arr(detail.candidate_chain).length) : ''}</dd></div>
+              <div><dt class="lb3-detail">Latency</dt><dd>${fmtExact(detail.latency_ms)} ms</dd></div>
+              <div><dt class="lb3-detail">Tokens</dt><dd>${fmtExact(detail.prompt_tokens)} in ·
+                ${fmtExact(detail.completion_tokens)} out · ${fmtExact(detail.tokens_saved)} saved</dd></div>
+              <div><dt class="lb3-detail">Candidate chain</dt><dd class="lb3-detail">${chainText(detail)}</dd></div>
+            </dl>
+          </div>` : null}
+        <//>
+      <//>`;
+    }
+
+    const App = { appearance: Appearance, embeddedservices: Embedded,
+      freetiers: FreeTiers, quotashare: QuotaShare, routingtrace: RoutingTrace }[kind];
+    render(html`<${App} />`, host);
+  }
+
+  const page = (kind, title) => ({
+    title,
+    body() { return '<div id="lb3-' + kind + '-root"><div class="ui-page">'
+      + '<div class="ui-skel" style="height:22px;width:40%"></div></div></div>'; },
+    after() { const host = document.getElementById('lb3-' + kind + '-root');
+      if (host) mount(kind, host); },
+  });
+  const reg = (id, p) => { if (typeof window.registerPage === 'function') window.registerPage(id, p);
+    else if (typeof PAGES !== 'undefined') PAGES[id] = p; };
+  reg('appearance', page('appearance', 'Settings · Appearance'));
+  reg('embeddedservices', page('embeddedservices', 'Embedded Services'));
+  reg('freetiers', page('freetiers', 'Free Tiers'));
+  reg('quotashare', page('quotashare', 'Quota Share'));
+  reg('routingtrace', page('routingtrace', 'Route Tracing'));
+})();
