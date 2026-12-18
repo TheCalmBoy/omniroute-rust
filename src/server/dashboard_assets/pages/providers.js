@@ -56,6 +56,11 @@
 .pv2-mfacts dd{margin:2px 0 0;font-size:var(--fs-2);font-weight:650;overflow-wrap:anywhere}
 .pv2-models li{border:1px solid var(--color-border);border-radius:var(--r-1);padding:6px 8px;font-size:var(--fs-2);overflow-wrap:anywhere}
 .pv2-stack{display:grid;gap:var(--sp-3)} .pv2-grow{flex:1;min-width:0}
+.pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-3);padding:var(--sp-3) var(--sp-4)}
+.pv2-acct{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);align-content:start;background:var(--color-surface)}
+.pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
+.pv2-acct-top{display:flex;gap:var(--sp-2);align-items:flex-start}
+.pv2-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--table-cell-border)}
 @media(max-width:700px){.pv2-row{grid-template-columns:auto minmax(0,1fr)}.pv2-acts{grid-column:2;justify-content:flex-start}.pv2-metrics{grid-template-columns:repeat(2,1fr)}.pv2-xrow{grid-template-columns:1fr}}
 `;
   if (typeof window.uiStyle === 'function') { try { window.uiStyle('providers', CSS); } catch (e) {} }
@@ -119,7 +124,7 @@
 
     function App() {
       const [data, setData] = useState({ loading:true, error:null, catalog:[], compat:[], conns:[],
-        quotas:{}, acct:{}, live:new Map(), modelCount:0, stats:null });
+        quotas:{}, acct:{}, live:new Map(), modelCount:0, models:[], stats:null });
       const [q, setQ] = useState(''); const [mode, setMode] = useState('all');
       const [filt, setFilt] = useState({ cat:'', media:'', model:'', free:false });
       const [pop, setPop] = useState(false); const [detail, setDetail] = useState(null);
@@ -152,7 +157,7 @@
             compat:arr(cat && cat.compatibleNodes), stats:(cat && cat.stats) || null,
             conns: Array.isArray(conn) ? conn : arr(conn && conn.connections), quotas, acct:acctQ,
             live:new Map((Array.isArray(live) ? live : arr(live && live.providers)).map((p) => [p.id, p])),
-            modelCount: arr(models && models.data).length });
+            modelCount: arr(models && models.data).length, models: arr(models && models.data) });
         } catch (e) { setData((d) => ({ ...d, loading:false, error:(e && e.message) || String(e) })); }
       }
       useEffect(() => { try {
@@ -364,6 +369,9 @@
         const [sort, setSort] = useState('priority');
         const [sel, setSel] = useState(new Set());
         const [panel, setPanel] = useState(''); // batch|proxies|reorder
+        const [aview, setAview] = useState('cards'); const [apage, setApage] = useState(0);
+        const [mq, setMq] = useState(''); const [mvis, setMvis] = useState('all');
+        const [msort, setMsort] = useState('name'); const [mlimit, setMlimit] = useState(24);
         const [proxySel, setProxySel] = useState(null); // {list, value, note}
         useEffect(() => { let alive = true;
           Promise.all([api('/v1/proxies').catch(() => null),
@@ -378,6 +386,7 @@
                 inherit: up && up.enabled ? 'None — inherit global chain' + (upName ? ' (' + upName + ')' : '')
                   : 'None — inherit global (chain off — direct)' }); });
           return () => { alive = false; }; }, [g.id]);
+        useEffect(() => { setApage(0); }, [dq, dmode, sort, g.id]);
         let conns = g.conns.filter((c) => {
           const st = rowStatus(c, p).k;
           if (dmode === 'ok' && st !== 'ok') return false;
@@ -387,6 +396,9 @@
           return !n || [c.name, c.id, cKey(c)].some((x) => x && String(x).toLowerCase().includes(n)); });
         if (sort === 'name') conns = conns.slice().sort((a, b2) => String(a.name).localeCompare(String(b2.name)));
         if (sort === 'sync') conns = conns.slice().sort((a, b2) => cSynced(b2) - cSynced(a));
+        const PAGE = 24, pages = Math.max(1, Math.ceil(conns.length / PAGE));
+        const page = Math.min(apage, pages - 1);
+        const pageConns = conns.slice(page * PAGE, page * PAGE + PAGE);
         const toggleSel = (id) => { const s = new Set(sel); s.has(id) ? s.delete(id) : s.add(id); setSel(s); };
         const selConns = g.conns.filter((c) => sel.has(c.id));
         const bulk = (label, fn, done) => doAct(label, async () => {
@@ -451,7 +463,85 @@
                   say('Connection deleted'); reload(); }); }} />
             </div>
           </div>`; };
+        const acctCard = (c) => { const st = rowStatus(c, p);
+          const models2 = cModels(c).length + arr(c.syncedModels || c.synced_models).length;
+          return html`<article class=${'pv2-acct' + (sel.has(c.id) ? ' sel' : '')} key=${c.id}>
+            <div class="pv2-acct-top">
+              <input type="checkbox" checked=${sel.has(c.id)} aria-label=${'Select ' + (c.name || c.id)}
+                onChange=${() => toggleSel(c.id)} />
+              <div class="pv2-grow pv2-row-main">
+                <div class="pv2-row-name">${c.name || c.id}
+                  <button class="pv2-idchip" title="Copy connection ID"
+                    onClick=${() => copyText(c.id, 'connection ID')}>${c.id}</button></div>
+                ${cKey(c) && html`<span class="ui-mono ui-small ui-muted">${cKey(c)}</span>`}
+              </div>
+              <${Badge} tone=${st.tone} dot>${st.label}<//>
+            </div>
+            <div class="pv2-chips">${quotaChip(c)}
+              ${cProxy(c) ? html`<${Badge}>via proxy<//>` : html`<${Badge}>direct<//>`}
+              <${Badge}>${models2} models<//>
+              <${Badge} tone=${cSynced(c) ? '' : 'warn'}>synced ${rel(cSynced(c))}<//>
+              ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}</div>
+            ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 120)}</div>`}
+            <div class="pv2-acts" style="justify-content:flex-start">
+              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, true)}>Test<//>
+              <label class="pv2-check"><input type="checkbox" role="switch" checked=${!!c.enabled}
+                aria-label=${(c.enabled ? 'Disable ' : 'Enable ') + (c.name || c.id)}
+                onChange=${(e) => doAct('toggle', async () => {
+                  await patchConn(c.id, { enabled: e.currentTarget.checked }); reload(); })} /></label>
+              <${IconButton} icon="sync" title="Sync models" onClick=${() => doAct('sync', async () => {
+                const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
+                say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); reload(); })} />
+              <${IconButton} icon="list" title="Models" onClick=${() => od({ kind:'models', conn:c })} />
+              <${IconButton} icon="edit" title="Edit connection" onClick=${() => od({ kind:'conn', conn:c })} />
+              <${IconButton} icon="delete" title="Delete connection" onClick=${() => {
+                if (!window.confirm('Delete the connection "' + (c.name || c.id) + '"?')) return;
+                doAct('del', async () => { await api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' });
+                  say('Connection deleted'); reload(); }); }} />
+            </div></article>`; };
         const models = arr(p.models);
+        // Rich model rows: union catalogue + per-account synced/manual +
+        // routable /v1/models entries (which carry capability metadata).
+        const metaBy = new Map();
+        arr(d.models).forEach((x) => { if (x && x.provider === g.id) {
+          metaBy.set(x.name || String(x.id || '').split('/').slice(1).join('/'), x); } });
+        const modelNames = new Set(models);
+        g.conns.forEach((c) => { cModels(c).forEach((m) => modelNames.add(m));
+          arr(c.syncedModels || c.synced_models).forEach((m) => modelNames.add(m)); });
+        metaBy.forEach((x, m) => modelNames.add(m));
+        const hiddenOn = (m) => g.conns.filter((c) =>
+          arr(c.hiddenModels || c.hidden_models).includes(m)).length;
+        const fmtCtx2 = (n) => n >= 1000000 ? (n / 1000000).toFixed(n % 1000000 ? 1 : 0) + 'M'
+          : n >= 1000 ? Math.round(n / 1000) + 'K' : String(n || '—');
+        let modelRows = Array.from(modelNames).map((m) => {
+          const meta2 = metaBy.get(m) || {};
+          const hidden = g.conns.length > 0 && hiddenOn(m) === g.conns.length;
+          return { m, meta:meta2, hidden, hiddenCount:hiddenOn(m),
+            ctx:num(meta2.contextWindow || meta2.contextLength) }; });
+        modelRows = modelRows.filter((r) =>
+          (mvis === 'all' || (mvis === 'visible') !== r.hidden)
+          && (!mq || r.m.toLowerCase().includes(mq.toLowerCase())));
+        modelRows.sort((a, b2) => msort === 'context' ? b2.ctx - a.ctx : a.m.localeCompare(b2.m));
+        const setModelHidden = (m, hide) => doAct('mhide', async () => {
+          const targets = g.conns.filter((c) =>
+            arr(c.hiddenModels || c.hidden_models).includes(m) !== hide);
+          if (targets.length > 20 && !window.confirm((hide ? 'Hide ' : 'Show ') + m
+            + ' on ' + targets.length + ' accounts?')) return;
+          let ok = 0, fail = 0;
+          for (const c of targets) {
+            const h = new Set(arr(c.hiddenModels || c.hidden_models));
+            hide ? h.add(m) : h.delete(m);
+            try { await patchConn(c.id, { hidden_models:Array.from(h) }); ok++; } catch (e) { fail++; } }
+          say((hide ? 'Hidden ' : 'Shown ') + m + ' on ' + ok + ' account(s)'
+            + (fail ? ' · ' + fail + ' failed' : ''), !fail); reload(); });
+        const testModel = (m) => doAct('mtest', async () => {
+          const c = g.conns.find((x) => x.enabled) || g.conns[0];
+          if (!c) { say('No account to test with', false); return; }
+          const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
+            { method:'POST', headers:{ 'content-type':'application/json' },
+              body: JSON.stringify({ model:m }) });
+          say(v && v.ok ? 'ok · ' + (v.latency_ms || 0) + 'ms · ' + m
+            : ((v && v.detail) || 'Test failed'), !!(v && v.ok)); });
         const website = typeof safeHttpUrl === 'function' ? safeHttpUrl(p.website) : null;
         return html`<div class="pv2-stack">
           <div><${Button} variant="ghost" sm icon="arrow_back" onClick=${back}>All providers<//></div>
@@ -519,10 +609,10 @@
             <div style="padding:var(--sp-3) var(--sp-4);display:grid;gap:var(--sp-3)">
               <${Toolbar} label="Connection filters" wrap>
                 <label class="pv2-check"><input type="checkbox"
-                  checked=${conns.length > 0 && conns.every((c) => sel.has(c.id))}
+                  checked=${pageConns.length > 0 && pageConns.every((c) => sel.has(c.id))}
                   aria-label="Select all visible connections"
-                  onChange=${(e) => setSel(e.currentTarget.checked ? new Set(conns.map((c) => c.id)) : new Set())} />
-                  ${sel.size ? sel.size + ' selected' : g.conns.length + ' accounts'}</label>
+                  onChange=${(e) => setSel(e.currentTarget.checked ? new Set(pageConns.map((c) => c.id)) : new Set())} />
+                  ${sel.size ? sel.size + ' selected' : conns.length + ' of ' + g.conns.length + ' accounts'}</label>
                 <div class="pv2-search"><${Search} label="Search accounts" placeholder="Search accounts…"
                   value=${dq} onInput=${setDq} /></div>
                 <${Segmented} label="Account state" value=${dmode} onChange=${setDmode}
@@ -534,6 +624,8 @@
                   onChange=${(e) => setSort(e.currentTarget.value)} style="width:auto">
                   <option value="priority">Priority</option><option value="name">Name</option>
                   <option value="sync">Last sync</option></select>
+                <${Segmented} label="Account layout" value=${aview} onChange=${setAview}
+                  options=${[{ value:'cards', label:'Cards' }, { value:'list', label:'List' }]} />
               <//>
               <span class="ui-small ui-muted">Banned / credits-exhausted filters need backend fields that do not exist yet — flagged for eris, not faked.</span>
               ${sel.size > 0 && html`<div class="pv2-bulk" role="toolbar" aria-label="Bulk actions">
@@ -559,23 +651,81 @@
                 no priority/reorder endpoint, so up/down controls would fake it. Flagged for eris;
                 list order does not change which account serves first — rotation does.</div>`}
             </div>
-            ${conns.length ? conns.map(row)
+            ${conns.length ? (aview === 'cards'
+              ? html`<div class="pv2-acct-grid">${pageConns.map(acctCard)}</div>`
+              : pageConns.map(row))
               : html`<${Empty} icon="search_off" text="No account matches this filter." />`}
+            ${conns.length > PAGE && html`<nav class="pv2-pager" aria-label="Account pages">
+              <${Button} variant="ghost" sm disabled=${page === 0}
+                onClick=${() => setApage(page - 1)}>Previous<//>
+              <span class="ui-small ui-muted">Page ${page + 1} of ${pages} ·
+                showing ${page * PAGE + 1}–${Math.min(conns.length, page * PAGE + PAGE)} of ${conns.length}</span>
+              <${Button} variant="ghost" sm disabled=${page >= pages - 1}
+                onClick=${() => setApage(page + 1)}>Next<//>
+              ${conns.length > PAGE && html`<${Button} variant="ghost" sm
+                onClick=${() => setSel(new Set(conns.map((c) => c.id)))}>Select all ${conns.length} filtered<//>`}
+            </nav>`}
           <//>
-          <${Card} title=${'Available models ' + models.length}
-            actions=${html`<${Button} variant="ghost" sm icon="sync" disabled=${!g.conns.length}
+          <${Card} title=${'Available models ' + modelNames.size}
+            actions=${html`<span class="pv2-bulk">
+              <${Button} variant="ghost" sm icon="visibility_off" disabled=${!g.conns.length}
+                onClick=${() => { if (!window.confirm('Hide all ' + modelNames.size
+                  + ' models on ' + g.conns.length + ' account(s)? They leave /v1/models and routing.')) return;
+                  doAct('hideall', async () => { let ok = 0, fail = 0;
+                    for (const c of g.conns) { try {
+                      await patchConn(c.id, { hidden_models:Array.from(modelNames) }); ok++;
+                    } catch (e) { fail++; } }
+                    say('All models hidden on ' + ok + ' account(s)' + (fail ? ' · ' + fail + ' failed' : ''), !fail);
+                    reload(); }); }}>Hide all<//>
+              <${Button} variant="ghost" sm icon="sync" disabled=${!g.conns.length}
               onClick=${() => doAct('syncall', async () => {
                 for (const c of g.conns)
                   await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
-                say('Sync requested'); reload(); })}>Sync<//>`}>
-            ${models.length ? html`<div class="pv2-mgrid">${models.slice(0, 60).map((m) => {
-              const tags = window.modelTags ? window.modelTags({}, m) : [];
-              return html`<article key=${m} class="pv2-mcard">
-                <span class="ui-mono pv2-mname">${m}</span>
-                <div class="pv2-chips">${tags.map((t) => html`<${Badge} key=${t.label}>${t.label}${t.inferred ? ' (inferred)' : ''}<//>`)}</div>
+                say('Sync requested'); reload(); })}>Sync<//></span>`}>
+            <div class="pv2-stack">
+              <${Toolbar} label="Model filters" wrap>
+                <div class="pv2-search"><${Search} label="Filter models" placeholder="Filter models…"
+                  value=${mq} onInput=${setMq} /></div>
+                <${Segmented} label="Model visibility" value=${mvis} onChange=${setMvis}
+                  options=${[{ value:'all', label:'All' }, { value:'visible', label:'Visible' },
+                    { value:'hidden', label:'Hidden' }]} />
+                <select class="ui-select" aria-label="Sort models" value=${msort} style="width:auto"
+                  onChange=${(e) => setMsort(e.currentTarget.value)}>
+                  <option value="name">Name</option><option value="context">Context</option></select>
+                <span class="ui-small ui-muted">${modelRows.length} shown ·
+                  hidden models leave <span class="ui-mono">/v1/models</span> and routing</span>
+              <//>
+            ${modelRows.length ? html`<div class="pv2-mgrid">${modelRows.slice(0, mlimit).map((r) => {
+              const tags = window.modelTags ? window.modelTags(r.meta, r.m) : [];
+              return html`<article key=${r.m} class=${'pv2-mcard' + (r.hidden ? ' is-hidden' : '')}>
+                <div class="pv2-mcard-top">
+                  <span class="ui-mono pv2-mname" title=${g.id + '/' + r.m}>${r.m}</span>
+                  <${Badge} tone=${r.hidden ? '' : 'ok'} dot=${!r.hidden}>
+                    ${r.hidden ? 'hidden' : r.hiddenCount ? 'hidden on ' + r.hiddenCount : 'visible'}<//>
+                </div>
+                <div class="pv2-chips">
+                  <${Badge} tone=${p.freeTier || r.meta.free ? 'ok' : ''}>${p.freeTier || r.meta.free ? 'free' : 'unknown'}<//>
+                  ${tags.map((t) => html`<${Badge} key=${t.label}>${t.label}${t.inferred ? ' (inferred)' : ''}<//>`)}
+                </div>
+                <dl class="pv2-mfacts">
+                  <div><dt>Context</dt><dd>${r.ctx ? fmtCtx2(r.ctx) : '—'}</dd></div>
+                  <div><dt>Max out</dt><dd>${num(r.meta.maxOutputTokens) ? fmtCtx2(num(r.meta.maxOutputTokens)) : '—'}</dd></div>
+                  <div><dt>Thinking</dt><dd>${r.meta.supportsReasoning ? 'yes' : '—'}</dd></div>
+                </dl>
+                <div class="pv2-acts" style="justify-content:flex-start">
+                  <${IconButton} icon="play_arrow" title="Test this model" onClick=${() => testModel(r.m)} />
+                  <${IconButton} icon=${r.hidden ? 'visibility' : 'visibility_off'}
+                    title=${r.hidden ? 'Show on all accounts' : 'Hide on all accounts'}
+                    onClick=${() => setModelHidden(r.m, !r.hidden)} />
+                  <${IconButton} icon="content_copy" title="Copy gateway id"
+                    onClick=${() => copyText(g.id + '/' + r.m)} />
+                </div>
               </article>`; })}</div>
-              ${models.length > 60 && html`<p class="ui-small ui-muted">Showing 60 of ${models.length}</p>`}`
-            : html`<${Empty} icon="model_training" text="No models synced yet — run Sync to pull the catalogue." />`}
+              ${modelRows.length > mlimit && html`<div><${Button} variant="ghost" sm
+                onClick=${() => setMlimit(mlimit + 24)}>Show more (${modelRows.length - mlimit} left)<//></div>`}`
+            : html`<${Empty} icon="model_training"
+                text=${modelNames.size ? 'No model matches this filter.' : 'No models synced yet — run Sync to pull the catalogue.'} />`}
+            </div>
           <//>
         </div>`;
       }
