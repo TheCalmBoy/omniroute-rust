@@ -154,6 +154,9 @@ pub struct RequestLogEntry {
     /// Reasoning tokens, already included in `completion_tokens`.
     #[serde(default)]
     pub reasoning_tokens: u64,
+    /// Provider-reported neurons (Cloudflare), 0 when not reported.
+    #[serde(default)]
+    pub neurons: f64,
     /// true when the client asked for a stream
     #[serde(default)]
     pub stream: bool,
@@ -188,7 +191,7 @@ impl ModelAggregate {
 }
 
 /// Token usage reported by an upstream provider.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TokenUsage {
     pub prompt: u64,
     pub completion: u64,
@@ -204,6 +207,9 @@ pub struct TokenUsage {
     /// Reasoning tokens, a subset of `completion` on reasoning models
     /// (`usage.completion_tokens_details.reasoning_tokens`).
     pub reasoning: u64,
+    /// Provider-reported metered units for this response (Cloudflare
+    /// Workers AI `usage.neurons`). 0 = not reported.
+    pub neurons: f64,
 }
 
 impl TokenUsage {
@@ -241,6 +247,7 @@ pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
                 cache_read: cached,
                 cache_write: 0,
                 reasoning: get(&comp_details, "reasoning_tokens"),
+                neurons: u.get("neurons").and_then(|n| n.as_f64()).unwrap_or(0.0),
             };
         }
         // anthropic naming
@@ -253,6 +260,7 @@ pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
                 cache_read: get(u, "cache_read_input_tokens"),
                 cache_write: get(u, "cache_creation_input_tokens"),
                 reasoning: 0,
+                neurons: 0.0,
             };
         }
     }
@@ -267,6 +275,7 @@ pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
                 cache_read: get(u, "cachedContentTokenCount"),
                 cache_write: 0,
                 reasoning: get(u, "thoughtsTokenCount"),
+                neurons: 0.0,
             };
         }
     }
@@ -861,6 +870,36 @@ impl AppState {
 
     /// Append a request-log entry (ring buffer cap 500).
     pub fn log_request(&self, entry: RequestLogEntry) {
+        // Anchor + delta quota accounting: a served response on an
+        // anchored credential (Cloudflare neurons today) adds its
+        // burn to the local delta covering analytics lag. Gated on
+        // has_anchors so the hot path stays free when unused.
+        if entry.status < 400
+            && (entry.neurons > 0.0 || entry.prompt_tokens > 0 || entry.completion_tokens > 0)
+            && crate::upstream_quota::has_anchors()
+        {
+            if let (Some(provider), Some(account)) = (&entry.provider, &entry.account) {
+                if let Some(conn) = self.provider_connections.all_unmasked().into_iter().find(|c| {
+                    &c.provider == provider && (&c.name == account || &c.id == account)
+                }) {
+                    if let Some(key) = conn.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                        let routed = entry.routed_model.as_deref().unwrap_or(&entry.model);
+                        let model = routed
+                            .strip_prefix(&format!("{provider}/"))
+                            .unwrap_or(routed);
+                        crate::upstream_quota::record_local_usage(
+                            key,
+                            model,
+                            entry.prompt_tokens,
+                            entry.completion_tokens,
+                            entry.cache_read_tokens,
+                            entry.neurons,
+                            entry.ts_ms,
+                        );
+                    }
+                }
+            }
+        }
         use std::sync::atomic::Ordering;
         self.request_log_total.fetch_add(1, Ordering::Relaxed);
         if entry.status >= 400 {
@@ -1635,6 +1674,7 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 reasoning_tokens: 0,
+                neurons: 0.0,
             });
         }
         // The ring has already dropped the first half…
@@ -1680,6 +1720,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
+            neurons: 0.0,
         }
     }
 
@@ -2115,6 +2156,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
+            neurons: 0.0,
         });
         let row = state
             .request_log_snapshot(1)
@@ -2156,6 +2198,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
+            neurons: 0.0,
         };
         let json = serde_json::to_value(&row).unwrap();
         assert!(

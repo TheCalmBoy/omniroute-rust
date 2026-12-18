@@ -117,6 +117,8 @@ pub struct HistoryRecord {
     #[serde(default)]
     pub reasoning_tokens: u64,
     #[serde(default)]
+    pub neurons: f64,
+    #[serde(default)]
     pub stream: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_reason: Option<String>,
@@ -152,6 +154,7 @@ impl HistoryRecord {
             cache_read_tokens: entry.cache_read_tokens,
             cache_write_tokens: entry.cache_write_tokens,
             reasoning_tokens: entry.reasoning_tokens,
+            neurons: entry.neurons,
             stream: entry.stream,
             selection_reason: entry.selection_reason.clone(),
         }
@@ -183,6 +186,7 @@ impl HistoryRecord {
             cache_read_tokens: self.cache_read_tokens,
             cache_write_tokens: self.cache_write_tokens,
             reasoning_tokens: self.reasoning_tokens,
+            neurons: self.neurons,
             stream: self.stream,
             selection_reason: self.selection_reason.clone(),
         }
@@ -614,6 +618,7 @@ mod tests {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
+            neurons: 0.0,
             stream: false,
             selection_reason: None,
         }

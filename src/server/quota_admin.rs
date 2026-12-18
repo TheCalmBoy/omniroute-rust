@@ -636,6 +636,7 @@ fn upstream_view(reading: &crate::upstream_quota::QuotaReading, now: u128) -> Va
     let mut value = serde_json::to_value(reading).unwrap_or_else(|_| json!({}));
     if let Some(map) = value.as_object_mut() {
         map.insert("fresh".into(), json!(reading.fresh(now)));
+        map.insert("estimatedFresh".into(), json!(reading.estimated_fresh(now)));
         map.insert(
             "estRequestShape".into(),
             json!({
@@ -648,7 +649,7 @@ fn upstream_view(reading: &crate::upstream_quota::QuotaReading, now: u128) -> Va
                 if let Some(row) = row.as_object_mut() {
                     row.insert(
                         "estRequestsRemaining".into(),
-                        match price.est_requests_remaining(reading.remaining_today) {
+                        match price.est_requests_remaining(reading.estimated_remaining_today) {
                             Some(n) => json!(n),
                             None => Value::Null,
                         },
