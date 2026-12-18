@@ -997,6 +997,8 @@ pub async fn compression_config(State(state): State<Arc<AppState>>, headers: Hea
         "default_mode": c.default_mode.as_str(),
         "auto_trigger_tokens": c.auto_trigger_tokens,
         "auto_trigger_mode": c.auto_trigger_mode.as_str(),
+        "default_mode_profile": c.default_mode_profile,
+        "auto_trigger_mode_profile": c.auto_trigger_mode_profile,
         "pipeline": c.pipeline,
         "auto_trigger_pipeline": c.auto_trigger_pipeline,
         "pipeline_syntax": "stage+stage (max 8); stage = standard|rtk|lrc[:conservative|balanced|aggressive|extreme]; legacy lite|aggressive|ultra map to surviving presets",
@@ -1170,6 +1172,8 @@ pub async fn compression_config_update(
         if let Some(m) = &b.default_mode {
             if let Some(parsed) = crate::compression::CompressionMode::parse(m) {
                 c.default_mode = parsed;
+                c.default_mode_profile =
+                    crate::compression::CompressionMode::legacy_profile(m).map(str::to_string);
                 if let Some(profile) = crate::compression::CompressionMode::legacy_profile(m) {
                     c.lrc_profile = profile.to_string();
                 }
@@ -1179,8 +1183,10 @@ pub async fn compression_config_update(
             c.auto_trigger_tokens = v;
         }
         if let Some(m) = &b.auto_trigger_mode {
-            if let Some(m) = crate::compression::CompressionMode::parse(m) {
-                c.auto_trigger_mode = m;
+            if let Some(parsed) = crate::compression::CompressionMode::parse(m) {
+                c.auto_trigger_mode = parsed;
+                c.auto_trigger_mode_profile =
+                    crate::compression::CompressionMode::legacy_profile(m).map(str::to_string);
             }
         }
         if let Some(v) = b.preserve_system_prompt {
@@ -1213,6 +1219,11 @@ pub async fn compression_config_update(
             c.rtk_max_lines = v.clamp(10, 5000);
         }
         if let Some(v) = b.lrc_profile {
+            // An explicit profile change wins over a legacy default-mode
+            // profile unless this same update set that legacy mode.
+            if c.default_mode_profile.as_deref() != Some(v.as_str()) {
+                c.default_mode_profile = None;
+            }
             c.lrc_profile = v;
         }
         if let Some(v) = b.lrc_schema_mode {
@@ -1283,6 +1294,23 @@ pub async fn compression_config_update(
                 .into_response();
         }
     };
+    // Keep settings.json compression_defaults in step: a later settings
+    // save applies that group live, and must not revert this edit.
+    {
+        let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
+        let mut doc = store.load();
+        crate::server::settings::seed_pristine(&state, &mut doc);
+        doc.compression_defaults.enabled = applied.enabled;
+        doc.compression_defaults.default_mode = applied.default_mode.as_str().to_string();
+        doc.compression_defaults.auto_trigger_tokens = applied.auto_trigger_tokens;
+        doc.compression_defaults.min_message_length = applied.min_message_length;
+        doc.prompt_cache.preserve_system_prompt = applied.preserve_system_prompt;
+        match store.replace(doc) {
+            Ok(saved) => state.refresh_settings(&saved),
+            Err(e) => tracing::warn!(error = %e,
+                "compression edit not mirrored into settings.json"),
+        }
+    }
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({
@@ -1326,12 +1354,12 @@ pub async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
             "thinking_budget": state.config.thinking_budget,
             "api_auth": if state.config.api_key.is_some() || !state.api_keys.list().iter().all(|k| !k.enabled) { "key-required" } else { "open" },
             "timeouts_ms": {
-                "request": state.config.request_timeout_ms,
-                "connect": state.config.connect_timeout_ms,
-                "stream_idle": state.config.stream_idle_timeout_ms,
+                "request": state.effective_timeouts().request_ms,
+                "connect": state.effective_timeouts().connect_ms,
+                "stream_idle": state.effective_timeouts().stream_idle_ms,
                 "stream_readiness": state.config.readiness_timeout_ms,
                 "stream_readiness_max": state.config.readiness_max_timeout_ms,
-                "sse_heartbeat": state.config.heartbeat_ms,
+                "sse_heartbeat": state.effective_timeouts().heartbeat_ms,
                 "disconnect_grace": state.config.disconnect_grace_ms,
             },
         })),

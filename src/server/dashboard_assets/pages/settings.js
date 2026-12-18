@@ -50,13 +50,18 @@
   const MODES = ['off', 'standard', 'rtk', 'lrc'];
   const MODE_LABELS = { off: 'off — no compression', standard: 'standard — Caveman lite (prose)', rtk: 'rtk — cut tool output', lrc: 'lrc — shrink old history (recommended)' };
   const LEGACY_MODES = { lite: 'rtk', aggressive: 'lrc', ultra: 'lrc', caveman: 'standard' };
-  const STRATEGIES = ['priority', 'round-robin', 'weighted', 'random', 'least-used', 'p2c', 'cost-optimized', 'context-optimized', 'lkgp', 'smart', 'cache-optimized', 'quota-weighted', 'reset-aware'];
+  // Mirrors router::combo::STRATEGIES + the smart aliases; `decision`
+  // (and fill-first/auto) were missing, so a stored decision default
+  // rendered as a removed legacy mode.
+  const STRATEGIES = ['priority', 'round-robin', 'fill-first', 'weighted', 'random', 'least-used', 'p2c', 'cost-optimized', 'context-optimized', 'lkgp', 'auto', 'smart', 'decision', 'cache-optimized', 'quota-weighted', 'reset-aware'];
+  const SELECTION_MODES = ['smart', 'headroom', 'round-robin'];
+  const SELECTION_LABELS = { smart: 'smart — cache affinity + quota headroom + load (recommended)', headroom: 'headroom — most quota left first', 'round-robin': 'round-robin — rotate accounts in order' };
   const THEMES = ['system', 'dark', 'light'];
 
   const SECTIONS = [
     {
-      id: 'compression', title: 'Compression defaults', path: 'compression_defaults', inert: true,
-      blurb: 'Used by combos and providers that do not set their own.',
+      id: 'compression', title: 'Compression defaults', path: 'compression_defaults',
+      blurb: 'Applied live to the gateway compression config and persisted.',
       fields: [
         { key: 'enabled', label: 'Compress by default', type: 'bool', help: 'Off means new combos send the request unchanged.' },
         { key: 'default_mode', label: 'Default mode', type: 'select', options: MODES, optionLabels: MODE_LABELS, help: 'Which engine compresses by default. Measured: lrc balanced 32.0% smaller at 98.2% fidelity; rtk 11.4% at 98.2%; caveman lite 1.3% at 100%.' },
@@ -65,7 +70,7 @@
       ],
     },
     {
-      id: 'cache', title: 'Prompt cache', path: 'prompt_cache', inert: true,
+      id: 'cache', title: 'Prompt cache', path: 'prompt_cache',
       blurb: 'What the gateway keeps stable across requests so upstream caches still hit.',
       fields: [
         { key: 'strip_historical_reasoning', label: 'Strip historical reasoning', type: 'bool', help: 'Drops old thinking blocks from the prompt.' },
@@ -75,8 +80,8 @@
       ],
     },
     {
-      id: 'timeouts', title: 'Upstream timeouts', path: 'provider_defaults', inert: true,
-      blurb: 'Per-connection defaults; a provider or connection can override any of these.',
+      id: 'timeouts', title: 'Upstream timeouts', path: 'provider_defaults',
+      blurb: 'Gateway-wide upstream budgets; a connection timeout override wins over the request budget.',
       fields: [
         { key: 'request_timeout_ms', label: 'Request timeout', type: 'int', unit: 'ms', help: 'Total budget for one upstream request.' },
         { key: 'connect_timeout_ms', label: 'Connect timeout', type: 'int', unit: 'ms', help: 'Time allowed to establish the connection.' },
@@ -85,16 +90,28 @@
       ],
     },
     {
-      id: 'routing', title: 'Routing defaults', path: 'proxy_defaults', inert: true,
+      id: 'routing', title: 'Routing defaults', path: 'proxy_defaults',
       blurb: 'Applied when a combo or provider has no strategy of its own.',
       fields: [
-        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, optionLabels: { auto: 'auto — gateway picks per request (stored only, not enforced yet)' }, help: 'How a combo picks its next connection. Stored only today; routing does not read it yet.' },
+        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'How a combo picks its next connection when the combo names no strategy.' },
         { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', zeroMeansOff: true, help: 'Reuse the same connection for this long. 0 means no stickiness.' },
         { key: 'egress_proxy_url', label: 'Default egress proxy', type: 'text', nullable: true, placeholder: 'http://host:port', help: 'Fallback proxy for providers with no assignment of their own.' },
       ],
     },
     {
-      id: 'logs', title: 'Log retention', path: 'log_retention', inert: true,
+      // cache_groups (connection -> org label) has no scalar control here;
+      // it stays editable via the settings document/API.
+      id: 'selection', title: 'Account selection', path: 'selection',
+      blurb: 'Which account serves a request. Enforced immediately on save.',
+      fields: [
+        { key: 'mode', label: 'Selection mode', type: 'select', options: SELECTION_MODES, optionLabels: SELECTION_LABELS, help: 'Smart keeps a conversation on one account so its prompt cache stays warm; new conversations spread by quota headroom.' },
+        { key: 'affinity_ttl_seconds', label: 'Affinity pin lifetime', type: 'int', unit: 's', zeroMeansOff: true, min: 0, max: 86400, help: 'How long a conversation stays pinned to its account. 0 disables affinity.' },
+        { key: 'break_headroom_threshold', label: 'Break pin below headroom', type: 'float', min: 0, max: 1, step: 0.01, help: 'Pinned account quota headroom (0-1) below which the conversation moves before the key rate-limits.' },
+        { key: 'hysteresis', label: 'Challenger margin', type: 'float', min: 0, max: 5, step: 0.05, help: 'Extra score a challenger needs over the pinned account to take over.' },
+      ],
+    },
+    {
+      id: 'logs', title: 'Log retention', path: 'log_retention',
       blurb: 'How much request history the dashboard keeps on disk.',
       fields: [
         { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', help: 'Older entries are pruned.' },
@@ -176,6 +193,7 @@
       return on + ' of ' + sec.fields.length + ' on';
     }
     if (sec.id === 'timeouts') return 'request ' + fmtMs(g('request_timeout_ms'));
+    if (sec.id === 'selection') return g('mode') + ' · pin ' + g('affinity_ttl_seconds') + 's';
     if (sec.id === 'routing') return g('default_strategy') + (g('sticky_session_window_seconds') ? ' · sticky ' + g('sticky_session_window_seconds') + 's' : ' · no sticky');
     if (sec.id === 'logs') return g('max_age_days') + ' days · ' + Number(g('max_entries') || 0).toLocaleString() + ' rows';
     if (sec.id === 'ui') return String(g('theme') || 'system');
@@ -193,7 +211,7 @@
       </div>`;
     }).join('');
     return `<section class="ui-card st-sec${sec.inert ? ' st-inert' : ''}" data-sec="${esc(sec.id)}">
-      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}${sec.local ? '<span class="ui-chip">this browser · editable</span>' : ''}</div>
+      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}${sec.id === 'selection' ? '<span class="ui-chip ok">enforced</span>' : ''}${sec.local ? '<span class="ui-chip">this browser · editable</span>' : ''}</div>
       <div class="st-rows">${rows}</div>
     </section>`;
   }
@@ -280,7 +298,7 @@
     }
     const updated = state.doc && state.doc.updated_at_ms ? new Date(Number(state.doc.updated_at_ms)).toLocaleString() : null;
     return `<section class="ui-card st-sec"><div class="ui-card-body">
-      <div role="note">Gateway document sections below are <b>stored only — the gateway does not enforce them yet</b>, so their controls are disabled rather than pretending to work. Dashboard preferences are editable and saved in this browser. Effective gateway behaviour comes from the runtime limits card${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
+      <div role="note">Account selection below is <b>enforced</b> and editable. The other gateway document sections are <b>stored only — the gateway does not enforce them yet</b>, so their controls are disabled rather than pretending to work. Dashboard preferences are editable and saved in this browser. Effective gateway behaviour comes from the runtime limits card${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
     </div></section>` + catalogHtml() + SECTIONS.map(sectionHtml).join('') + runtimeHtml();
   }
 
@@ -288,7 +306,7 @@
     const d = state.doc ? diff() : { count: 0 };
     return `<div class="ui-card ui-toolbar" id="st-toolbar">
       <span class="ui-eyebrow">Settings</span>
-      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Gateway document read-only until enforced · dashboard preferences editable'}</span>
+      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Account selection enforced · other gateway sections read-only until enforced'}</span>
       <span class="ui-spacer"></span>
       <button class="ui-btn ghost" data-act="revert" ${d.count && !state.saving ? '' : 'disabled'}>${icon('undo')}Revert</button>
       <button class="ui-btn primary" data-act="save" ${d.count && !state.saving ? '' : 'disabled'}>${icon(state.saving ? 'hourglass_empty' : 'save')}${state.saving ? 'Saving…' : 'Save changes'}</button>
@@ -1597,6 +1615,13 @@
         return arr(await r.json()).map(obj);
       });
       const langs = arr(load.data);
+      // Only en/zh-CN packs are served now; a stored code from the old
+      // 66-locale catalogue would leave the select showing a language
+      // that is not rendered. Snap to the served equivalent.
+      useEffect(() => {
+        if (!langs.length || langs.some((l) => l.code === locale)) return;
+        setLocale(/^zh/i.test(locale) && langs.some((l) => l.code === 'zh-CN') ? 'zh-CN' : 'en');
+      }, [load.data]);
       const shown = langs.filter((l) => !q.trim()
         || ((l.code || '') + ' ' + (l.native || '') + ' ' + (l.name || '') + ' ' + (l.english || ''))
           .toLowerCase().includes(q.trim().toLowerCase()));

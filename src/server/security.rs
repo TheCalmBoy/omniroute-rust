@@ -56,6 +56,20 @@ pub struct ApiKeyEntry {
     /// accumulated spend attributed to this key (USD, 0.0 when unpriced)
     #[serde(default)]
     pub cost_usd: f64,
+    /// Spend in the current UTC day / epoch-week window (limit ledger).
+    #[serde(default)]
+    pub daily_spent_usd: f64,
+    #[serde(default)]
+    pub weekly_spent_usd: f64,
+    /// Window stamps: UTC days since epoch, and days/7.
+    #[serde(default)]
+    pub spend_day: i64,
+    #[serde(default)]
+    pub spend_week: i64,
+    /// Responses whose model had no published price: counted, costed 0.
+    /// Surfaced so a spend limit's blind spot is visible, not silent.
+    #[serde(default)]
+    pub unpriced_requests: u64,
     #[serde(default)]
     pub created_at_ms: u128,
     #[serde(default)]
@@ -78,6 +92,50 @@ impl ApiKeyEntry {
 
     pub fn is_active_at(&self, now: u128) -> bool {
         self.enabled && !self.is_expired_at(now)
+    }
+
+    fn roll_spend_windows(&mut self, now_ms: u128) {
+        let day = (now_ms / 86_400_000) as i64;
+        let week = day / 7;
+        if self.spend_day != day {
+            self.spend_day = day;
+            self.daily_spent_usd = 0.0;
+        }
+        if self.spend_week != week {
+            self.spend_week = week;
+            self.weekly_spent_usd = 0.0;
+        }
+    }
+
+    /// Which spend limit (if any) this key has already reached at `now`.
+    /// A limit of 0 blocks everything priced; unset means no limit.
+    pub fn spend_limit_exceeded(&self, now_ms: u128) -> Option<&'static str> {
+        let mut view = self.clone();
+        view.roll_spend_windows(now_ms);
+        if let Some(limit) = view.daily_usage_limit_usd {
+            if view.daily_spent_usd >= limit {
+                return Some("daily");
+            }
+        }
+        if let Some(limit) = view.weekly_usage_limit_usd {
+            if view.weekly_spent_usd >= limit {
+                return Some("weekly");
+            }
+        }
+        None
+    }
+
+    pub fn record_spend(&mut self, cost_usd: Option<f64>, now_ms: u128) {
+        self.roll_spend_windows(now_ms);
+        match cost_usd {
+            Some(cost) if cost.is_finite() && cost > 0.0 => {
+                self.cost_usd += cost;
+                self.daily_spent_usd += cost;
+                self.weekly_spent_usd += cost;
+            }
+            Some(_) => {}
+            None => self.unpriced_requests += 1,
+        }
     }
 }
 
@@ -329,7 +387,25 @@ impl AuthStore {
 pub struct ApiKeyStore {
     keys: RwLock<Vec<ApiKeyEntry>>,
     path: std::path::PathBuf,
+    /// Serializes snapshot writes and orders them by generation, so a
+    /// throttled `touch` snapshot taken before a revoke can never land
+    /// after it and resurrect the revoked key on disk.
+    persist_state: std::sync::Mutex<PersistState>,
+    generation: std::sync::atomic::AtomicU64,
+    last_touch_persist_attempt_ms: std::sync::atomic::AtomicU64,
 }
+
+#[derive(Default)]
+struct PersistState {
+    persisted_generation: u64,
+}
+
+/// `touch` (last-used / request counter) is bookkeeping, not a credential
+/// change: rewriting and fsyncing the whole secret file on every
+/// authenticated request made the hot path pay disk IO and widened the
+/// lost-update window. Counters persist at most this often; a crash loses
+/// at most one window of counts, never a key.
+const TOUCH_PERSIST_INTERVAL_MS: u64 = 30_000;
 
 /// The free lane answers to two provider names for the same upstream and
 /// catalogue (`opencode` and `opencode-zen`). An allow entry may name either
@@ -378,17 +454,71 @@ impl ApiKeyStore {
         if normalized {
             Self::write_normalized(&path, &keys);
         }
-        Self { keys: RwLock::new(keys), path }
+        Self {
+            keys: RwLock::new(keys),
+            path,
+            persist_state: std::sync::Mutex::new(PersistState::default()),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            last_touch_persist_attempt_ms: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
-    fn persist(&self, keys: &[ApiKeyEntry]) {
-        if let Err(e) = crate::write_secret_file(
-            &self.path,
-            &serde_json::to_string_pretty(keys).unwrap_or_default(),
-        ) {
-            tracing::warn!(path = %self.path.display(), error = %e,
-                "failed to persist api keys; memory and disk may diverge");
+    /// Write one snapshot, unless a newer generation already reached disk.
+    fn persist_snapshot(&self, keys: &[ApiKeyEntry], generation: u64) -> Result<(), String> {
+        let mut state = self
+            .persist_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A snapshot older than what is on disk must never land: it may
+        // predate a revoke/create that already persisted.
+        if generation <= state.persisted_generation {
+            return Ok(());
         }
+        let text = serde_json::to_string_pretty(keys)
+            .map_err(|e| format!("failed to serialize api keys: {e}"))?;
+        crate::write_secret_file(&self.path, &text)
+            .map_err(|e| format!("failed to persist api keys to {}: {e}", self.path.display()))?;
+        state.persisted_generation = generation;
+        Ok(())
+    }
+
+    /// Apply one credential mutation and persist it before reporting
+    /// success.
+    ///
+    /// The write lock is held across mutate+persist: the old
+    /// clone-persist-swap shape let two concurrent mutations (or a `touch`
+    /// racing a revoke) each persist their own snapshot, and whichever
+    /// swapped last silently dropped the other's change — a created key
+    /// could vanish, a revoked key could come back. Holding the lock makes
+    /// mutations linearizable; they are rare management writes, and readers
+    /// only wait out one fsync. On a persist error the in-memory change is
+    /// rolled back and the caller gets the error instead of a false
+    /// success that a restart would undo.
+    fn mutate<T>(
+        &self,
+        apply: impl FnOnce(&mut Vec<ApiKeyEntry>) -> Option<T>,
+    ) -> Result<Option<T>, String> {
+        let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
+        let backup = keys.clone();
+        let Some(out) = apply(&mut keys) else {
+            return Ok(None);
+        };
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if let Err(e) = self.persist_snapshot(&keys, generation) {
+            *keys = backup;
+            return Err(e);
+        }
+        Ok(Some(out))
+    }
+
+    /// Persist pending `touch` counters now (shutdown / tests).
+    pub fn flush(&self) -> Result<(), String> {
+        let keys = self.list();
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        self.persist_snapshot(&keys, generation)
     }
 
     /// One-time normalization of pre-scoping key files (see `new`).
@@ -408,8 +538,44 @@ impl ApiKeyStore {
 
     /// Create a key; returns the entry with its full secret (shown once).
     /// Field parity with the original `createKeySchema` (keys.ts).
+    /// Best-effort wrapper for tests and internal seeding; management
+    /// handlers use [`Self::try_create`] so a persist failure is a 500,
+    /// not a key that vanishes on restart.
     #[allow(clippy::too_many_arguments)]
     pub fn create(
+        &self,
+        name: &str,
+        role: &str,
+        model_access_mode: Option<&str>,
+        allowed_models: Vec<String>,
+        allowed_combos: Vec<String>,
+        no_log: bool,
+        allow_usage_command: bool,
+        usage_limit_enabled: bool,
+        daily_usage_limit_usd: Option<f64>,
+        weekly_usage_limit_usd: Option<f64>,
+        chaos_mode_enabled: bool,
+        expires_at_ms: Option<u128>,
+    ) -> ApiKeyEntry {
+        self.try_create(
+            name,
+            role,
+            model_access_mode,
+            allowed_models,
+            allowed_combos,
+            no_log,
+            allow_usage_command,
+            usage_limit_enabled,
+            daily_usage_limit_usd,
+            weekly_usage_limit_usd,
+            chaos_mode_enabled,
+            expires_at_ms,
+        )
+        .unwrap_or_else(|e| panic!("api key create failed to persist: {e}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_create(
         &self,
         name: &str,
         role: &str,
@@ -423,7 +589,7 @@ impl ApiKeyStore {
         weekly_usage_limit_usd: Option<f64>,
         chaos_mode_enabled: bool,
         expires_at_ms: Option<u128>,
-    ) -> ApiKeyEntry {
+    ) -> Result<ApiKeyEntry, String> {
         let entry = ApiKeyEntry {
             id: format!("key_{}", random_hex(8)),
             name: if name.is_empty() { "default".into() } else { name.to_string() },
@@ -448,35 +614,42 @@ impl ApiKeyStore {
             },
             expires_at_ms: expires_at_ms.filter(|exp| *exp > 0),
             cost_usd: 0.0,
+            daily_spent_usd: 0.0,
+            weekly_spent_usd: 0.0,
+            spend_day: 0,
+            spend_week: 0,
+            unpriced_requests: 0,
             created_at_ms: now_ms(),
             last_used_at_ms: None,
             total_requests: 0,
         };
-        let mut snapshot = self.keys.read().unwrap_or_else(|e| e.into_inner()).clone();
-        snapshot.push(entry.clone());
-        self.persist(&snapshot);
-        *self.keys.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
-        entry
+        let entry = self
+            .mutate(|keys| {
+                keys.push(entry.clone());
+                Some(entry)
+            })?
+            .expect("create always applies");
+        Ok(entry)
     }
 
-    pub fn revoke(&self, id: &str) -> bool {
-        let mut snapshot = self.keys.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let before = snapshot.len();
-        snapshot.retain(|x| x.id != id);
-        self.persist(&snapshot);
-        *self.keys.write().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
-        snapshot.len() != before
+    pub fn revoke(&self, id: &str) -> Result<bool, String> {
+        Ok(self
+            .mutate(|keys| {
+                let before = keys.len();
+                keys.retain(|x| x.id != id);
+                (keys.len() != before).then_some(())
+            })?
+            .is_some())
     }
 
-    pub fn set_enabled(&self, id: &str, enabled: bool) -> bool {
-        let mut snapshot = self.keys.read().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(e) = snapshot.iter_mut().find(|x| x.id == id) {
-            e.enabled = enabled;
-            self.persist(&snapshot);
-            *self.keys.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
-            return true;
-        }
-        false
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool, String> {
+        Ok(self
+            .mutate(|keys| {
+                let entry = keys.iter_mut().find(|x| x.id == id)?;
+                entry.enabled = enabled;
+                Some(())
+            })?
+            .is_some())
     }
 
     /// Derived status (parity: 启用 / 已禁用 / 已封禁 / 已过期).
@@ -503,21 +676,23 @@ impl ApiKeyStore {
     }
 
     /// Rotate the secret of one key (parity: the row's rotate action).
-    pub fn rotate(&self, id: &str) -> Option<ApiKeyEntry> {
-        let mut snapshot = self.keys.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let entry = snapshot.iter_mut().find(|x| x.id == id)?;
-        entry.key = format!("sk-or-{}", random_hex(32));
-        entry.last_used_at_ms = None;
-        let out = entry.clone();
-        self.persist(&snapshot);
-        *self.keys.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
-        Some(out)
+    pub fn rotate(&self, id: &str) -> Result<Option<ApiKeyEntry>, String> {
+        self.mutate(|keys| {
+            let entry = keys.iter_mut().find(|x| x.id == id)?;
+            entry.key = format!("sk-or-{}", random_hex(32));
+            entry.last_used_at_ms = None;
+            Some(entry.clone())
+        })
     }
 
     /// Patch name / type / expiry (PATCH parity beyond `enabled`).
-    pub fn update_fields(&self, id: &str, patch: &serde_json::Value) -> Option<ApiKeyEntry> {
-        let mut snapshot = self.keys.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let entry = snapshot.iter_mut().find(|x| x.id == id)?;
+    pub fn update_fields(
+        &self,
+        id: &str,
+        patch: &serde_json::Value,
+    ) -> Result<Option<ApiKeyEntry>, String> {
+        self.mutate(|keys| {
+        let entry = keys.iter_mut().find(|x| x.id == id)?;
         if let Some(n) = patch.get("name").and_then(|v| v.as_str()) {
             if !n.trim().is_empty() {
                 entry.name = n.to_string();
@@ -573,19 +748,79 @@ impl ApiKeyStore {
             entry.allowed_combos.sort();
             entry.allowed_combos.dedup();
         }
-        let out = entry.clone();
-        self.persist(&snapshot);
-        *self.keys.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
-        Some(out)
+        // Privacy / spend fields (camelCase parity with create). A null
+        // limit clears it; usageLimitEnabled is derived, never stored raw.
+        if let Some(v) = patch.get("noLog").and_then(|v| v.as_bool()) {
+            entry.no_log = v;
+        }
+        for (field, slot) in [
+            ("dailyUsageLimitUsd", &mut entry.daily_usage_limit_usd),
+            ("weeklyUsageLimitUsd", &mut entry.weekly_usage_limit_usd),
+        ] {
+            if let Some(v) = patch.get(field) {
+                *slot = v.as_f64().filter(|n| n.is_finite() && *n >= 0.0);
+            }
+        }
+        entry.usage_limit_enabled = usage_limit_enabled_marker(
+            entry.daily_usage_limit_usd,
+            entry.weekly_usage_limit_usd,
+        );
+        Some(entry.clone())
+        })
     }
 
+    pub fn by_id(&self, id: &str) -> Option<ApiKeyEntry> {
+        self.keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|x| x.id == id)
+            .cloned()
+    }
+
+    /// Attribute one response's cost to a key and persist the ledger.
+    /// Best-effort: a persist failure is logged, not surfaced to the
+    /// request that already completed.
+    pub fn record_spend(&self, id: &str, cost_usd: Option<f64>) {
+        let result = self.mutate(|keys| {
+            let entry = keys.iter_mut().find(|x| x.id == id)?;
+            entry.record_spend(cost_usd, now_ms());
+            Some(())
+        });
+        if let Err(e) = result {
+            tracing::warn!(error = %e, "failed to persist api key spend ledger");
+        }
+    }
+
+    /// Record one authenticated use. In-memory counters update on every
+    /// call; the file rewrite is throttled (see
+    /// [`TOUCH_PERSIST_INTERVAL_MS`]) and generation-ordered, so the hot
+    /// path neither fsyncs per request nor can roll disk state back.
     pub fn touch(&self, key: &str) {
-        let mut snapshot = self.keys.read().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(e) = snapshot.iter_mut().find(|x| x.key == key) {
-            e.last_used_at_ms = Some(now_ms());
-            e.total_requests += 1;
-            self.persist(&snapshot);
-            *self.keys.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        let now = now_ms() as u64;
+        let snapshot = {
+            let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = keys.iter_mut().find(|x| x.key == key) else {
+                return;
+            };
+            entry.last_used_at_ms = Some(now as u128);
+            entry.total_requests += 1;
+            let generation = self
+                .generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let last_attempt = self
+                .last_touch_persist_attempt_ms
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if now.saturating_sub(last_attempt) < TOUCH_PERSIST_INTERVAL_MS {
+                return;
+            }
+            self.last_touch_persist_attempt_ms
+                .store(now, std::sync::atomic::Ordering::SeqCst);
+            (keys.clone(), generation)
+        };
+        if let Err(e) = self.persist_snapshot(&snapshot.0, snapshot.1) {
+            tracing::warn!(error = %e, "failed to persist api key usage counters; will retry");
         }
     }
 
@@ -833,13 +1068,101 @@ mod auth_tests {
         // Clearing the expiry revives the key; 0 means never expires too.
         let cleared = store
             .update_fields(&expired.id, &serde_json::json!({"expiresAtMs": null}))
+            .unwrap()
             .unwrap();
         assert_eq!(cleared.expires_at_ms, None);
         assert!(store.matches_enabled(&expired.key));
         let zeroed = store
             .update_fields(&live.id, &serde_json::json!({"expiresAtMs": 0}))
+            .unwrap()
             .unwrap();
         assert_eq!(zeroed.expires_at_ms, None);
+    }
+
+
+    #[test]
+    fn concurrent_creates_and_touches_lose_no_keys() {
+        // The old clone-persist-swap mutation let concurrent writers drop
+        // each other's keys. Every created key must survive, in memory and
+        // on disk, while touches race the creates.
+        let dir = tempdir().unwrap();
+        let store = std::sync::Arc::new(ApiKeyStore::new(dir.path()));
+        let seed = store.create(
+            "seed", "default", None, vec![], vec![],
+            false, false, false, None, None, false, None,
+        );
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                store.create(
+                    &format!("k{i}"), "default", None, vec![], vec![],
+                    false, false, false, None, None, false, None,
+                )
+            }));
+        }
+        for _ in 0..4 {
+            let store = store.clone();
+            let key = seed.key.clone();
+            let seed = seed.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    store.touch(&key);
+                }
+                seed
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(store.list().len(), 9, "no create may be lost");
+        store.flush().unwrap();
+        let reloaded = ApiKeyStore::new(dir.path());
+        assert_eq!(reloaded.list().len(), 9, "disk must hold every key");
+        let seed_after = reloaded.by_key(&seed.key).unwrap();
+        assert_eq!(seed_after.total_requests, 100, "every touch counted");
+    }
+
+    #[test]
+    fn a_failed_persist_is_an_error_and_rolls_back() {
+        // api-keys.json as a directory: the atomic rename cannot land.
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("api-keys.json")).unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let err = store
+            .try_create(
+                "x", "default", None, vec![], vec![],
+                false, false, false, None, None, false, None,
+            )
+            .expect_err("persist failure must not report success");
+        assert!(err.contains("persist"), "{err}");
+        assert!(store.list().is_empty(), "the un-persisted key is rolled back");
+    }
+
+    #[test]
+    fn touch_counters_persist_throttled_and_on_flush() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let created = store.create(
+            "t", "default", None, vec![], vec![],
+            false, false, false, None, None, false, None,
+        );
+        // Pretend a touch persist just happened: the next touch must update
+        // memory only, not rewrite the secret file.
+        store.last_touch_persist_attempt_ms.store(
+            now_ms() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        store.touch(&created.key);
+        let on_disk = ApiKeyStore::new(dir.path());
+        assert_eq!(
+            on_disk.by_key(&created.key).unwrap().total_requests,
+            0,
+            "throttled touch stays off disk"
+        );
+        store.flush().unwrap();
+        let on_disk = ApiKeyStore::new(dir.path());
+        assert_eq!(on_disk.by_key(&created.key).unwrap().total_requests, 1);
     }
 
     #[test]
@@ -922,5 +1245,42 @@ mod auth_tests {
         let auth = AuthStore::new(dir.path(), None);
         let result = auth.login("wrong");
         assert!(result.is_none(), "Login should fail with wrong password");
+    }
+
+    #[test]
+    fn spend_limits_enforce_and_roll_over() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let created = store.create(
+            "capped", "default", Some("all"), vec![], vec![],
+            false, false, false, Some(1.0), Some(2.0), false, None,
+        );
+        let now = now_ms();
+        assert!(created.spend_limit_exceeded(now).is_none());
+        store.record_spend(&created.id, Some(0.6));
+        let after = store.by_id(&created.id).unwrap();
+        assert!(after.spend_limit_exceeded(now).is_none());
+        assert!((after.cost_usd - 0.6).abs() < 1e-9);
+        store.record_spend(&created.id, Some(0.5));
+        let capped = store.by_id(&created.id).unwrap();
+        assert_eq!(capped.spend_limit_exceeded(now), Some("daily"));
+        // Tomorrow the daily window rolls; weekly still counts.
+        let tomorrow = now + 86_400_000;
+        assert!(capped.spend_limit_exceeded(tomorrow).is_none()
+            || capped.spend_limit_exceeded(tomorrow) == Some("weekly"));
+        // Unpriced responses are counted, not silently free.
+        store.record_spend(&created.id, None);
+        assert_eq!(store.by_id(&created.id).unwrap().unpriced_requests, 1);
+        // PATCH can clear a limit and toggle noLog.
+        let patched = store
+            .update_fields(
+                &created.id,
+                &serde_json::json!({"dailyUsageLimitUsd": null, "noLog": true}),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(patched.daily_usage_limit_usd.is_none());
+        assert!(patched.no_log);
+        assert!(patched.usage_limit_enabled, "weekly limit remains");
     }
 }

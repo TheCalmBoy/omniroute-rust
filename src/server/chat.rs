@@ -50,12 +50,9 @@ struct PassthroughCtx {
     endpoint: String,
     requester: Option<String>,
     /// Dashboard API-key id that admitted the request (`None` = master key
-    /// or open access). Carried for spend attribution / `noLog`: #127 adds
-    /// `api_key_id` to `RequestLogEntry` and does the accounting inside
-    /// `log_request` — when that lands, pass this id in the entry below
-    /// and drop the `no_log` early-return so spend still records.
+    /// or open access). Passed to `log_request` for spend attribution and
+    /// `noLog`, exactly like the chat funnel (#127).
     api_key_id: Option<String>,
-    no_log: bool,
     /// Estimated prompt tokens reserved at admission and settled when the
     /// upstream reports no usage (0 for binary/multipart bodies).
     est_tokens: u64,
@@ -81,8 +78,7 @@ impl PassthroughCtx {
             routed_model,
             endpoint: format!("/v1/{sub}"),
             requester: crate::server::auth::inference_requester(state, headers),
-            api_key_id: key_entry.as_ref().map(|entry| entry.id.clone()),
-            no_log: key_entry.is_some_and(|entry| entry.no_log),
+            api_key_id: key_entry.map(|entry| entry.id),
             est_tokens,
             started: std::time::Instant::now(),
         }
@@ -96,13 +92,8 @@ impl PassthroughCtx {
         status: u16,
         usage: crate::state::TokenUsage,
     ) {
-        // A `noLog` key leaves no per-request metadata on any surface.
-        // (#127 moves this into `log_request` via `api_key_id`; see the
-        // field comment — spend accounting must still run there.)
-        if self.no_log {
-            return;
-        }
-        let _ = &self.api_key_id;
+        // Spend attribution and `noLog` are handled inside `log_request`
+        // from `api_key_id`; passthrough must not bypass either.
         state.log_request(crate::state::RequestLogEntry {
             ts_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -115,6 +106,7 @@ impl PassthroughCtx {
             provider: provider.map(str::to_string),
             account,
             requester: self.requester.clone(),
+            api_key_id: self.api_key_id.clone(),
             endpoint: self.endpoint.clone(),
             reasoning_effort: None,
             client_ip: None,
@@ -305,6 +297,7 @@ async fn run(
         client_ip: crate::core::chat_core::client_ip_from_headers(&headers, remote),
         reasoning_effort: None,
         requester: crate::server::auth::inference_requester(&state, &headers),
+        api_key_id: None,
         compression_header,
         compression_pipeline_ran: false,
         body_tokens: 0,
@@ -801,7 +794,7 @@ async fn execute_search(
                 upstream.method,
                 upstream.headers,
                 upstream.body,
-                state.config.request_timeout_ms,
+                state.request_timeout_for(&cand.connection_id),
                 "search provider unavailable",
             )
             .await;
@@ -1709,7 +1702,7 @@ async fn forward_single_provider_owned(
             method,
             headers_v,
             body,
-            state.config.request_timeout_ms,
+            state.request_timeout_for(&conn_id),
         )
         .await
     {

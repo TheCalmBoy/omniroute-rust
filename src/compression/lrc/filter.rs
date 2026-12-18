@@ -71,7 +71,13 @@ impl Default for FilterCfg {
     }
 }
 
-/// Strip ANSI escape sequences (CSI and OSC forms).
+/// Strip ANSI escape sequences (CSI, OSC and nF forms).
+///
+/// Sequence grammar matters: a CSI final byte is 0x40..=0x7E, not just a
+/// letter — `ESC[200~` (bracketed paste) used to consume the following
+/// word while hunting for an alphabetic byte, eating real output. OSC
+/// ends at BEL *or* ST (`ESC \`); hunting only for BEL deleted the rest
+/// of the block after a hyperlinked line.
 pub fn strip_ansi(text: &str) -> (String, bool) {
     if !text.contains('\x1b') {
         return (text.to_string(), false);
@@ -79,29 +85,53 @@ pub fn strip_ansi(text: &str) -> (String, bool) {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek() {
-                Some('[') => {
-                    chars.next();
-                    for c2 in chars.by_ref() {
-                        if c2.is_ascii_alphabetic() || c2 == 'm' {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    for c2 in chars.by_ref() {
-                        if c2 == '\x07' {
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if c != '\x1b' {
+            out.push(c);
             continue;
         }
-        out.push(c);
+        match chars.peek() {
+            // CSI: parameter/intermediate bytes 0x20..=0x3F, one final
+            // byte 0x40..=0x7E.
+            Some('[') => {
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c2) {
+                        break;
+                    }
+                    if !('\u{20}'..='\u{3f}').contains(&c2) {
+                        // Malformed sequence: keep the byte that broke it
+                        // rather than swallowing real text.
+                        out.push(c2);
+                        break;
+                    }
+                }
+            }
+            // OSC: until BEL or ST (ESC \).
+            Some(']') => {
+                chars.next();
+                let mut prev_esc = false;
+                for c2 in chars.by_ref() {
+                    if c2 == '\x07' || (prev_esc && c2 == '\\') {
+                        break;
+                    }
+                    prev_esc = c2 == '\x1b';
+                }
+            }
+            // nF / charset sequences: intermediates 0x20..=0x2F then a
+            // final byte 0x30..=0x7E (e.g. ESC ( B).
+            Some(&next) if ('\u{20}'..='\u{2f}').contains(&next) => {
+                for c2 in chars.by_ref() {
+                    if !('\u{20}'..='\u{2f}').contains(&c2) {
+                        break;
+                    }
+                }
+            }
+            // Single-character escape (ESC c, ESC 7, ...): drop both.
+            Some(&next) if ('\u{30}'..='\u{7e}').contains(&next) => {
+                chars.next();
+            }
+            _ => {}
+        }
     }
     (out, true)
 }
@@ -129,15 +159,21 @@ pub fn fold_cr(text: &str) -> (String, bool) {
     (out, changed)
 }
 
-fn is_progress_line(line: &str) -> bool {
+/// True only for lines that are *shaped* like a progress frame: a bracketed
+/// bar (`[#####-----] 50%`), a bare percent, or a pure `#` bar.
+///
+/// The previous heuristic deleted any short line containing `%` (so
+/// `coverage: 87%` and `width: 50%;` vanished from history, including
+/// never-lossy file reads) and, in the rtk engine, any bracketed line
+/// containing `-`/`=` (so `[2026-12-18] INFO ...` log lines and LRC's own
+/// `[omni-elided ... sha8=...]` markers were deleted by a stacked rtk
+/// stage). A progress frame must now prove it is one.
+pub fn is_progress_line(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() || t.len() > 200 {
         return false;
     }
-    // A diff hunk line is never a progress bar. A deletion of a dashed rule
-    // (`-  ---------------`) is 100% bar characters, so the ratio test below
-    // would eat it — and eating a hunk line silently corrupts the patch the
-    // agent is about to apply. Diff markers therefore veto the test.
+    // A diff hunk line is never a progress bar.
     if t.starts_with('-')
         || t.starts_with('+')
         || t.starts_with("diff --git")
@@ -146,17 +182,43 @@ fn is_progress_line(line: &str) -> bool {
     {
         return false;
     }
-    let has_percent = t.contains('%');
-    let has_bar = t.contains('[') && t.chars().any(|c| matches!(c, '#' | '=' | '>'));
-    let barish = t
-        .chars()
-        .filter(|c| matches!(c, '#' | '=' | '-' | '|' | '/' | '\\' | '>' | '<' | '_' | '.'))
-        .count();
+    // Bracketed bar anywhere in the line: the bracket contents are only
+    // bar glyphs/spaces and carry at least three filled cells.
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(close) = t[i..].find(']') {
+                let inner = &t[i + 1..i + close];
+                let filled = inner.chars().filter(|c| matches!(c, '#' | '=' | '>')).count();
+                let bar_only = !inner.is_empty()
+                    && inner
+                        .chars()
+                        .all(|c| matches!(c, '#' | '=' | '>' | '-' | ' ' | '.' | '|' | '/'));
+                if bar_only && filled >= 3 {
+                    return true;
+                }
+                i += close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    // Bare percent frame (`50%`, `50.0%` alone on the line).
+    if let Some(num) = t.strip_suffix('%') {
+        if !num.is_empty()
+            && num.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && num.chars().any(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    // Pure `#` bar with no words (`##########`); separators made of
+    // `-`/`=` are document structure (rules, heading underlines), not bars.
     let total = t.chars().count();
-    // A pure bar (no words) is a progress bar; a bar mixed with prose is
-    // ordinary output that merely contains dashes.
-    let has_word = t.chars().any(|c| c.is_alphanumeric());
-    (has_percent && (has_bar || total < 80)) || (total > 0 && barish * 100 / total >= 70 && has_word)
+    total >= 5
+        && t.chars().all(|c| matches!(c, '#' | ' ' | '.' | '-'))
+        && t.chars().filter(|c| *c == '#').count() * 2 >= total
 }
 
 /// Drop progress-bar style lines.
@@ -193,8 +255,16 @@ pub fn dedupe_consecutive(text: &str) -> (String, bool) {
     let mut run_is_json = false;
     for line in text.split('\n') {
         let line_is_json = is_json_line(line);
+        // Blank lines and pure-punctuation lines (closing braces, brackets)
+        // are structure, not repeated log output: folding them into
+        // `} [x2]` / ` [x3]` corrupts code and documents the agent reads
+        // back. They always pass through verbatim.
+        let structural = {
+            let t = line.trim();
+            t.is_empty() || t.chars().all(|c| !c.is_alphanumeric())
+        };
         match run {
-            Some((prev, n)) if prev == line && !run_is_json && !line_is_json => {
+            Some((prev, n)) if prev == line && !run_is_json && !line_is_json && !structural => {
                 run = Some((prev, n + 1));
                 changed = true;
             }
@@ -553,8 +623,13 @@ pub fn filter_tool_output(
         }
         return None;
     }
-    if let Some(out) = crate::compression::lrc::content::csv_hoist_constants(text) {
-        return finish(out, "lrc-csv-hoist", &techniques);
+    // CSV hoisting rewrites every row: it is a lossy-shape transform, so
+    // Light mode and never-lossy (file-read) results must not take it —
+    // previously it ran before both gates and rewrote read CSV files.
+    if full && !never_lossy {
+        if let Some(out) = crate::compression::lrc::content::csv_hoist_constants(text) {
+            return finish(out, "lrc-csv-hoist", &techniques);
+        }
     }
 
     // ---- JSON payloads are decided FIRST --------------------------------
@@ -582,10 +657,16 @@ pub fn filter_tool_output(
         cur = next;
         techniques.push("lrc-progress".into());
     }
-    let (next, changed) = dedupe_consecutive(&cur);
-    if changed {
-        cur = next;
-        techniques.push("lrc-dedup".into());
+    // Consecutive-duplicate folding rewrites lines (`line [xN]`): fine for
+    // logs, corrupting for a file read whose repeated lines are content.
+    // Never-lossy results skip it; ANSI/CR/progress-frame removal above
+    // is the whole lossless stage for them.
+    if !never_lossy {
+        let (next, changed) = dedupe_consecutive(&cur);
+        if changed {
+            cur = next;
+            techniques.push("lrc-dedup".into());
+        }
     }
     if full && !never_lossy {
         if let Some(out) = crate::compression::lrc::content::html_to_text(&cur) {
@@ -1026,6 +1107,45 @@ mod tests {
         let (out, changed) = dedupe_consecutive("a\na\na\nb");
         assert!(changed);
         assert_eq!(out, "a [x3]\nb");
+    }
+
+    #[test]
+    fn progress_predicate_keeps_bracketed_logs_and_percent_prose() {
+        for keep in [
+            "[2026-12-18] INFO server started",
+            "[omni-elided 100 lines \u{b7} 5000 chars \u{b7} sha8=abcd1234]",
+            "[identical to an earlier result in this conversation \u{b7} 900 chars \u{b7} sha8=abcd1234]",
+            "coverage: 87%",
+            "width: 50%;",
+            "[WARN] retry-2 scheduled",
+            "----------",
+            "==========",
+        ] {
+            assert!(!is_progress_line(keep), "must keep: {keep}");
+        }
+        for drop in ["[#####-----] 50%", "Downloading [====>    ] 50%", "50%", "##########"] {
+            assert!(is_progress_line(drop), "must drop: {drop}");
+        }
+    }
+
+    #[test]
+    fn ansi_strip_respects_sequence_grammar() {
+        // Bracketed paste final byte is `~`, not a letter.
+        assert_eq!(strip_ansi("\x1b[200~hello world").0, "hello world");
+        // OSC hyperlink terminated by ST, not BEL.
+        assert_eq!(
+            strip_ansi("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ tail").0,
+            "link tail"
+        );
+        // Charset sequence ESC ( B.
+        assert_eq!(strip_ansi("\x1b(Bplain").0, "plain");
+        assert_eq!(strip_ansi("\x1b[1;31mred\x1b[0m").0, "red");
+    }
+
+    #[test]
+    fn dedupe_keeps_structural_lines_verbatim() {
+        let (out, _) = dedupe_consecutive("}\n}\n\n\nstep\nstep");
+        assert_eq!(out, "}\n}\n\n\nstep [x2]");
     }
 
     #[test]
