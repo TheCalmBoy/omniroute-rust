@@ -1324,10 +1324,12 @@ PAGES.compression = {
       <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
     </div>
     <p class="muted small cp-intro">Shrink prompts before they reach the provider to cut token usage.
-      Exactly <b>one mode</b> runs per request — modes are alternatives, not a stack you toggle piece by piece
-      (that is why there are no per-engine switches: the gateway has no such setting).
+      A preset is a set of engines toggled on or off, each with its own config.
+      <b>Honest limit:</b> the gateway currently runs exactly <b>one mode</b> per request, so an active
+      preset applies its <b>primary engine</b> plus knobs today; other toggled engines are recorded in
+      the preset but do not stack until stacked multi-engine execution lands (flagged for eris).
       Precedence: master switch off &gt; per-request <code>x-omniroute-compression</code> header &gt;
-      auto-trigger for large prompts &gt; the default mode below. Savings show up in Usage → Compression &amp; cache.</p>
+      auto-trigger for large prompts &gt; the active mode below. Savings show up in Usage → Compression &amp; cache.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1336,18 +1338,26 @@ PAGES.compression = {
     <div id="cp-state">${prim ? prim.stateLoading('Loading compression settings') : ''}</div>
     <div id="cp-content" hidden>
     <section class="section-card cp-card" id="cp-pipeline-card" aria-labelledby="cp-pipeline-h">
-      <h3 id="cp-pipeline-h">Default mode — pick a preset</h3>
-      <p class="muted small cp-note">Applied to every request unless the auto-trigger or a request header overrides it.
+      <h3 id="cp-pipeline-h">Active mode — pick a preset</h3>
+      <p class="muted small cp-note">Clicking a preset chooses it. The active mode applies to every request
+        unless the per-request header or the auto-trigger overrides it.
         “Risk” is how much meaning the mode can remove; when in doubt start with Lite or LRC balanced.</p>
-      <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Default compression mode"></div>
+      <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Active compression mode preset"></div>
+      <div class="cp-custom-preset">
+        <label for="cp-custom-name">Save current settings as a preset</label>
+        <input type="text" id="cp-custom-name" maxlength="60" placeholder="My preset" autocomplete="off">
+        <button type="button" class="ui-btn ghost" id="cp-custom-save">Save preset</button>
+        <span class="muted small">Custom presets are stored in this browser only (localStorage) until the gateway supports them — they do not sync or apply on other devices.</span>
+      </div>
       <p class="muted small" id="c-preset-state" role="status" aria-live="polite"></p>
       <div class="info-strip" id="c-autobudget">—</div>
     </section>
     <section class="section-card cp-card" id="cp-engines-card" aria-labelledby="cp-engines-h">
-      <h3 id="cp-engines-h">What each engine actually does</h3>
-      <p class="muted small cp-note">Only the engines below exist in this gateway. Session-dedup, CCR, headroom,
-        LLMLingua and OmniGlyph from the upstream UI are not implemented here, so they are not shown as switches —
-        flagged for eris as backend work.</p>
+      <h3 id="cp-engines-h">Engines in this preset</h3>
+      <p class="muted small cp-note">Toggle engines on or off; activating one drops down its config with
+        good defaults you can change. Only the engines below exist in this gateway — session-dedup, CCR,
+        headroom, LLMLingua and OmniGlyph are not implemented here (flagged for eris).
+        Stacked execution is not live yet: today only the <b>primary</b> engine runs per request.</p>
       <div id="c-engines"></div>
     </section>
     <section class="section-card cp-card" id="c-lrc" aria-labelledby="cp-lrc-h">
@@ -1381,27 +1391,17 @@ PAGES.compression = {
     </section>
     <section class="section-card cp-card" id="cp-runtime-card" aria-labelledby="cp-runtime-h">
       <h3 id="cp-runtime-h">Tune</h3>
-      <p class="muted small cp-note">Every field here is honoured by the gateway and saved with the Save button above.
+      <p class="muted small cp-note">Global fields honoured by the gateway and saved with the Save button above. Per-engine config lives under each engine toggle.
         Aggressive-mode thresholds and per-model exclusions have no API yet (flagged for eris), so they are not faked here.</p>
       <div class="metric-grid cp-grid">
         <div class="cp-field"><label for="cp-auto-tokens">Auto-trigger at (tokens, 0 = off)</label>
           <input type="number" id="cp-auto-tokens" min="0" step="1000" inputmode="numeric">
-          <span class="muted small">Prompts estimated at/above this use the auto-trigger mode instead of the default.</span></div>
+          <span class="muted small">Prompts estimated at/above this use the auto-trigger mode instead of the active mode.</span></div>
         <div class="cp-field"><label for="cp-auto-mode">Auto-trigger mode</label>
           <select id="cp-auto-mode">${['lite','standard','rtk','aggressive','ultra','lrc'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select></div>
-        <div class="cp-field"><label for="cp-caveman">Caveman intensity (Standard mode)</label>
-          <select id="cp-caveman">${['lite','full','ultra'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select>
-          <span class="muted small">Higher strips more filler words.</span></div>
         <div class="cp-field"><label for="cp-minlen">Min message length (chars)</label>
           <input type="number" id="cp-minlen" min="0" inputmode="numeric">
           <span class="muted small">Shorter messages are left alone.</span></div>
-        <div class="cp-field"><label for="cp-ultra-rate">Ultra keep-rate (0–1)</label>
-          <input type="number" id="cp-ultra-rate" min="0" max="1" step="0.05" inputmode="decimal">
-          <span class="muted small">Fraction of scored content Ultra keeps.</span></div>
-        <div class="cp-field"><label for="cp-ultra-score">Ultra min score (0–1)</label>
-          <input type="number" id="cp-ultra-score" min="0" max="1" step="0.05" inputmode="decimal"></div>
-        <div class="cp-field"><label for="cp-rtk-lines">RTK max lines per tool result</label>
-          <input type="number" id="cp-rtk-lines" min="1" inputmode="numeric"></div>
         <div class="cp-field"><label class="switch cp-switch"><input type="checkbox" id="cp-preserve"> <span>Preserve system prompt</span></label>
           <span class="muted small">Never compress system-role messages.</span></div>
       </div>
@@ -1427,113 +1427,247 @@ PAGES.compression = {
     // fills the form; Save persists. Mode picker is the preset's mode.
     const PRESETS = [
       ['off', 'Off', 'none', 'Compression disabled. Full fidelity, full token cost.',
-        'Exact prompts, debugging', 'No savings', { enabled: false }],
+        'Exact prompts, debugging', 'No savings', { enabled: false, engines: [] }],
       ['safe', 'Safe', 'low', 'Lite cleanup always; Standard only for very large prompts.',
-        'Lossless-ish, set-and-forget', 'Small savings', { enabled: true, mode: 'lite', autoTokens: 80000, autoMode: 'standard' }],
+        'Lossless-ish, set-and-forget', 'Small savings', { enabled: true, mode: 'lite', engines: ['lite', 'standard'], autoTokens: 80000, autoMode: 'standard' }],
       ['balanced', 'Balanced', 'low–medium', 'LRC balanced profile: protects code/ids, compacts history and tool payloads.',
-        'Best daily coding balance', 'Older history compacted', { enabled: true, mode: 'lrc', lrcProfile: 'balanced' }],
+        'Best daily coding balance', 'Older history compacted', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
       ['tool-heavy', 'Tool-heavy', 'low', 'RTK filters shell/test/tool output to the useful lines.',
-        'Massive tool-output savings', 'Does little for plain chat', { enabled: true, mode: 'rtk', rtkLines: 80 }],
+        'Massive tool-output savings', 'Does little for plain chat', { enabled: true, mode: 'rtk', engines: ['rtk'], rtkLines: 80 }],
       ['long-session', 'Long-session', 'medium', 'LRC aggressive: deep, reversible history compression.',
-        'Very long sessions stay affordable', 'Older detail summarised', { enabled: true, mode: 'lrc', lrcProfile: 'aggressive' }],
+        'Very long sessions stay affordable', 'Older detail summarised', { enabled: true, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
       ['max', 'Max', 'high', 'Ultra pruning to a 35% keep-rate.',
-        'Biggest token cut', 'Fidelity risk — review outputs', { enabled: true, mode: 'ultra', ultraRate: 0.35 }],
+        'Biggest token cut', 'Fidelity risk — review outputs', { enabled: true, mode: 'ultra', engines: ['ultra'], ultraRate: 0.35 }],
     ];
+    // Active mode is chosen by clicking a preset (or Set as active mode on
+    // an engine) — no separate Default mode select. Held in closure state,
+    // persisted as default_mode on Save.
+    let activeMode = null;
+    let engineSet = null;
+    let expandedEngines = new Set();
+    let basePreset = null;
+    const CUSTOM_KEY = 'omniroute_compression_presets_v1';
+    const customPresets = () => {
+      try {
+        const raw = JSON.parse(localStorage.getItem(CUSTOM_KEY) || '[]');
+        return Array.isArray(raw) ? raw.filter((x) => x && x.name && x.settings && typeof x.settings === 'object') : [];
+      } catch (_) { return []; }
+    };
+    const storeCustomPresets = (list) => {
+      try { localStorage.setItem(CUSTOM_KEY, JSON.stringify(list)); return true; } catch (_) { return false; }
+    };
+    const currentSettings = () => ({ enabled: $('c-enabled').checked, mode: activeMode, engines: engineSet ? [...engineSet] : [],
+      autoTokens: Number(($('cp-auto-tokens') || {}).value), autoMode: ($('cp-auto-mode') || {}).value,
+      caveman: ($('cp-caveman') || {}).value, minLen: Number(($('cp-minlen') || {}).value),
+      ultraRate: Number(($('cp-ultra-rate') || {}).value), ultraScore: Number(($('cp-ultra-score') || {}).value),
+      rtkLines: Number(($('cp-rtk-lines') || {}).value), preserve: ($('cp-preserve') || {}).checked,
+      lrcProfile: ($('cp-lrc-profile') || {}).value });
+    const applySettings = (set) => {
+      if (set.enabled !== undefined) $('c-enabled').checked = !!set.enabled;
+      if (set.mode) activeMode = set.mode;
+      engineSet = new Set(Array.isArray(set.engines) ? set.engines : (set.mode ? [set.mode] : []));
+      expandedEngines = new Set(engineSet);
+      const put = (id, v) => { const el = $(id); if (el && v !== undefined && v !== null) el.value = v; };
+      put('cp-auto-tokens', set.autoTokens); put('cp-auto-mode', set.autoMode);
+      put('cp-caveman', set.caveman); put('cp-minlen', set.minLen);
+      put('cp-ultra-rate', set.ultraRate); put('cp-ultra-score', set.ultraScore);
+      put('cp-rtk-lines', set.rtkLines); put('cp-lrc-profile', set.lrcProfile);
+      if (set.preserve !== undefined && $('cp-preserve')) $('cp-preserve').checked = !!set.preserve;
+    };
+    const allPresets = () => [...PRESETS,
+      ...customPresets().map((x) => ['custom:' + x.name, x.name, 'custom',
+        'Your saved settings (browser-local preset).', 'Exactly your tuning', 'Only in this browser', x.settings])];
     // Preset diff / Custom detection: compare the live form against each
     // preset's fields; exact match highlights it, otherwise "Custom" with
     // the closest preset and what differs.
     const presetDiff = (set) => {
-      const cur = { enabled: $('c-enabled').checked,
-        mode: ($('cp-mode') || {}).value,
-        autoTokens: Number(($('cp-auto-tokens') || {}).value),
-        autoMode: ($('cp-auto-mode') || {}).value,
-        rtkLines: Number(($('cp-rtk-lines') || {}).value),
-        ultraRate: Number(($('cp-ultra-rate') || {}).value),
-        lrcProfile: ($('cp-lrc-profile') || {}).value };
-      const labels = { enabled: 'enabled', mode: 'default mode', autoTokens: 'auto-trigger tokens',
-        autoMode: 'auto-trigger mode', rtkLines: 'RTK max lines', ultraRate: 'ultra keep-rate', lrcProfile: 'LRC profile' };
-      return Object.keys(set).filter((k) => String(cur[k]) !== String(set[k]))
+      const cur = currentSettings();
+      const labels = { enabled: 'enabled', mode: 'active mode', autoTokens: 'auto-trigger tokens',
+        autoMode: 'auto-trigger mode', caveman: 'caveman intensity', minLen: 'min message length',
+        rtkLines: 'RTK max lines', ultraRate: 'ultra keep-rate', ultraScore: 'ultra min score',
+        preserve: 'preserve system prompt', lrcProfile: 'LRC profile', engines: 'engines' };
+      return Object.keys(set).filter((k) => k === 'engines'
+        ? [...(cur.engines || [])].sort().join(',') !== [...(set.engines || [])].sort().join(',')
+        : String(cur[k]) !== String(set[k]))
         .map((k) => `${labels[k] || k}: ${cur[k]} (preset ${set[k]})`);
     };
     const refreshPresetState = () => {
       const box = $('c-presets'); const out = $('c-preset-state');
       if (!box || !out) return;
       let best = null;
-      for (const p of PRESETS) { const d = presetDiff(p[6]);
-        const score = d.length - ((p[6].mode && ($('cp-mode') || {}).value === p[6].mode) ? 0.5 : 0);
+      for (const p of allPresets()) { const d = presetDiff(p[6]);
+        const score = d.length - ((p[6].mode && activeMode === p[6].mode) ? 0.5 : 0);
         if (!best || score < best.score) best = { p, d, score }; }
-      box.querySelectorAll('.cp-preset').forEach((el) => {
+      box.querySelectorAll('[data-preset]').forEach((el) => {
         const on = best && best.d.length === 0 && el.dataset.preset === best.p[0];
         el.classList.toggle('is-on', !!on);
         el.setAttribute('aria-checked', on ? 'true' : 'false');
+        const wrap = el.closest('[data-preset-wrap]');
+        if (wrap) wrap.classList.toggle('is-on', !!on);
       });
+      if (best && best.d.length === 0) basePreset = best.p[1];
       out.textContent = !best ? '' : best.d.length === 0
         ? `Current form matches the ${best.p[1]} preset.`
-        : `Custom — closest preset is ${best.p[1]}; differs in ${best.d.join('; ')}.`;
+        : basePreset
+          ? `Custom set based on ${basePreset} — unsaved. Editing forked it; the ${basePreset} preset itself is unchanged. Save current settings as a named preset to keep this set. Differs in ${best.d.join('; ')}.`
+          : `Custom set — unsaved; closest preset is ${best.p[1]}; differs in ${best.d.join('; ')}. Save current settings as a named preset to keep it.`;
     };
     const render = () => {
       const active = c.enabled;
       $('c-enabled').checked = active;
       summary();
-      $('c-presets').innerHTML = PRESETS.map(([id, label, risk, desc, pro, con]) => `
-      <button type="button" role="radio" aria-checked="false" class="cp-preset" data-preset="${id}">
+      if (activeMode === null) activeMode = c.default_mode || 'lite';
+      if (engineSet === null) { engineSet = new Set(active ? [activeMode] : []); expandedEngines = new Set(engineSet); }
+      $('c-presets').innerHTML = allPresets().map(([id, label, risk, desc, pro, con]) => {
+        const custom = id.startsWith('custom:');
+        const card = `
         <span class="cp-preset-main">
-          <b>${esc(label)}</b> <span class="tag">risk: ${esc(risk)}</span>
+          <b>${esc(label)}</b> <span class="tag">${custom ? 'custom · browser-local' : 'risk: ' + esc(risk)}</span>
           <span class="muted small">${esc(desc)}</span>
           <span class="muted small">+ ${esc(pro)}<br>− ${esc(con)}</span>
-        </span>
-      </button>`).join('') + `
-      <div class="cp-field" style="grid-column:1/-1"><label for="cp-mode">Default mode (what presets set)</label>
-        <select id="cp-mode">${['off','lite','standard','rtk','aggressive','ultra','lrc'].map((m) =>
-          `<option value="${m}" ${c.default_mode === m ? 'selected' : ''}>${m}</option>`).join('')}</select></div>`;
+        </span>`;
+        return custom
+          ? `<div class="cp-preset cp-preset-custom" data-preset-wrap="${esc(id)}">
+              <button type="button" role="radio" aria-checked="false" class="cp-preset-apply" data-preset="${esc(id)}"
+                aria-label="Apply custom preset ${esc(label)}">${card}</button>
+              <button type="button" class="ui-btn ghost sm" data-delpreset="${esc(label)}"
+                aria-label="Delete custom preset ${esc(label)}">Delete</button>
+            </div>`
+          : `<button type="button" role="radio" aria-checked="false" class="cp-preset" data-preset="${esc(id)}">${card}</button>`;
+      }).join('');
       $('c-presets').querySelectorAll('[data-preset]').forEach((b) => b.addEventListener('click', () => {
-        const preset = PRESETS.find(([id]) => id === b.dataset.preset);
+        const preset = allPresets().find(([id]) => id === b.dataset.preset);
         if (!preset) return;
-        const set = preset[6];
-        $('c-enabled').checked = set.enabled;
-        if (set.mode) $('cp-mode').value = set.mode;
-        if (set.autoTokens !== undefined) $('cp-auto-tokens').value = set.autoTokens;
-        if (set.autoMode) $('cp-auto-mode').value = set.autoMode;
-        if (set.rtkLines !== undefined) $('cp-rtk-lines').value = set.rtkLines;
-        if (set.ultraRate !== undefined) $('cp-ultra-rate').value = set.ultraRate;
-        if (set.lrcProfile) { const sel = $('cp-lrc-profile'); if (sel) sel.value = set.lrcProfile; }
+        basePreset = preset[1];
+        applySettings(preset[6]);
+        if (typeof renderEngines === 'function') { renderEngines(); applySettings(preset[6]); renderEngines(); }
         notify(`${preset[1]} preset applied to the form — Save to persist`);
         refreshPresetState();
       }));
+      $('c-presets').querySelectorAll('[data-delpreset]').forEach((b) => b.addEventListener('click', () => {
+        const name = b.dataset.delpreset;
+        if (!window.confirm(`Delete custom preset “${name}”? It only exists in this browser.`)) return;
+        storeCustomPresets(customPresets().filter((x) => x.name !== name));
+        notify(`Custom preset ${name} deleted`);
+        render();
+      }));
+      const customSave = $('cp-custom-save');
+      if (customSave && !customSave.dataset.wired) {
+        customSave.dataset.wired = '1';
+        customSave.addEventListener('click', () => {
+          const name = ($('cp-custom-name').value || '').trim();
+          if (!name) { notify('Name your preset first', false); $('cp-custom-name').focus(); return; }
+          if (PRESETS.some((p) => p[1].toLowerCase() === name.toLowerCase())) {
+            notify(`“${name}” is a built-in preset name — pick another`, false); return;
+          }
+          const list = customPresets().filter((x) => x.name.toLowerCase() !== name.toLowerCase());
+          list.push({ name, settings: currentSettings() });
+          if (!storeCustomPresets(list)) { notify('Could not store preset in this browser', false); return; }
+          $('cp-custom-name').value = '';
+          notify(`Custom preset ${name} saved in this browser`);
+          render();
+        });
+      }
       $('c-autobudget').innerHTML = `<b>Auto-trigger</b>: ${Number(c.auto_trigger_tokens) > 0 ? `${esc(String(c.auto_trigger_tokens))} tokens → <code>${esc(c.auto_trigger_mode || '—')}</code>` : 'off'} · per-request override header <code>${esc(c.per_request_header || 'x-omniroute-compression')}</code>`;
       const ENGINES = [
-        ['Lite', 'lite', 'Whitespace/formatting cleanup; tool results trimmed. Lossless-ish.'],
-        ['Caveman', 'standard', 'Rule-based prose compression at lite/full/ultra intensity; respects preserve-system and min length.'],
-        ['RTK', 'rtk', 'Command-output filtering: caps lines per tool result, drops noise lines.'],
-        ['Aggressive', 'aggressive', 'Summary + aging of old turns once messages pass its size threshold.'],
-        ['Ultra', 'ultra', 'Scores content and prunes below the keep-rate / min-score you set.'],
-        ['LRC', 'lrc', 'Bucket-aware reversible pipeline (protect → lossless → lossy-reversible → gate). Tuned in the LRC card below.'],
+        ['Lite', 'lite', 'Whitespace/formatting cleanup; tool results trimmed. Lossless-ish.',
+          '<span class="muted small">Uses the global min message length and preserve-system settings in Tune below.</span>'],
+        ['Caveman', 'standard', 'Rule-based prose compression; respects preserve-system and min length.',
+          `<div class="cp-field"><label for="cp-caveman">Caveman intensity</label>
+             <select id="cp-caveman">${['lite','full','ultra'].map((m) => `<option value="${m}">${m}</option>`).join('')}</select>
+             <span class="muted small">Higher strips more filler words. Default: lite.</span></div>`],
+        ['RTK', 'rtk', 'Command-output filtering: caps lines per tool result, drops noise lines.',
+          `<div class="cp-field"><label for="cp-rtk-lines">RTK max lines per tool result</label>
+             <input type="number" id="cp-rtk-lines" min="1" inputmode="numeric">
+             <span class="muted small">Default: 120. Tool-heavy preset uses 80.</span></div>`],
+        ['Aggressive', 'aggressive', 'Summary + aging of old turns once messages pass its size threshold.',
+          '<span class="muted small">Thresholds are read-only in the gateway today (shown in Tune) — no editable config yet, flagged for eris.</span>'],
+        ['Ultra', 'ultra', 'Scores content and prunes below the keep-rate / min-score you set.',
+          `<div class="cp-field"><label for="cp-ultra-rate">Ultra keep-rate (0–1)</label>
+             <input type="number" id="cp-ultra-rate" min="0" max="1" step="0.05" inputmode="decimal">
+             <span class="muted small">Fraction of scored content Ultra keeps. Default: 0.5.</span></div>
+           <div class="cp-field"><label for="cp-ultra-score">Ultra min score (0–1)</label>
+             <input type="number" id="cp-ultra-score" min="0" max="1" step="0.05" inputmode="decimal">
+             <span class="muted small">Default: 0.3.</span></div>`],
+        ['LRC', 'lrc', 'Bucket-aware reversible pipeline (protect → lossless → lossy-reversible → gate).',
+          `<div class="cp-field"><label for="cp-lrc-profile-engine">LRC profile</label>
+             <select id="cp-lrc-profile-engine">${['conservative','balanced','aggressive','extreme'].map((x) => `<option value="${x}">${x}</option>`).join('')}</select>
+             <span class="muted small">Default: balanced. Full LRC tuning is in the LRC card below.</span></div>`],
       ];
-      $('c-engines').innerHTML = ENGINES.map(([label, mode, desc]) => `
-      <div class="engine-row" id="cp-engine-${esc(mode)}">
-        <div class="engine-main">
-          <h4 class="engine-title">${esc(label)} <span class="muted small">mode: ${esc(mode)}</span></h4>
-          <div class="muted small">${esc(desc)}</div>
-        </div>
-        <div class="engine-controls">
-          ${c.default_mode === mode && active
-            ? '<span class="tag">default mode</span>'
-            : `<button type="button" class="cp-detail" data-usemode="${esc(mode)}">Use as default</button>`}
-        </div>
-      </div>`).join('');
-      $('c-engines').querySelectorAll('[data-usemode]').forEach((b) => b.addEventListener('click', () => {
-        const sel = $('cp-mode');
-        if (sel) { sel.value = b.dataset.usemode; sel.focus(); }
-        notify(`Default mode set to ${b.dataset.usemode} — Save to persist`);
-      }));
+      const renderEngines = () => {
+        const keep = {};
+        ['cp-caveman','cp-rtk-lines','cp-ultra-rate','cp-ultra-score','cp-lrc-profile-engine'].forEach((id) => {
+          const el = $(id); if (el) keep[id] = el.value;
+        });
+        $('c-engines').innerHTML = ENGINES.map(([label, mode, desc, config]) => {
+          const on = engineSet.has(mode);
+          const primary = on && activeMode === mode;
+          const expanded = on && expandedEngines.has(mode);
+          return `
+          <div class="engine-row" id="cp-engine-${esc(mode)}">
+            <div class="engine-main">
+              <h4 class="engine-title">${esc(label)} <span class="muted small">mode: ${esc(mode)}</span>
+                ${primary ? '<span class="tag">primary — runs today</span>' : on ? '<span class="tag">in preset · stacking not live yet</span>' : ''}</h4>
+              <div class="muted small">${esc(desc)}</div>
+              ${expanded ? `<div class="cp-engine-config">${config}</div>` : ''}
+            </div>
+            <div class="engine-controls">
+              <label class="switch cp-switch"><input type="checkbox" data-engine="${esc(mode)}" ${on ? 'checked' : ''}
+                aria-label="Toggle ${esc(label)} engine in this preset"> <span>${on ? 'On' : 'Off'}</span></label>
+              ${on && !primary ? `<button type="button" class="cp-detail" data-primary="${esc(mode)}"
+                aria-label="Make ${esc(label)} the primary engine">Make primary</button>` : ''}
+              ${c.default_mode === mode && active ? '<span class="tag">currently active</span>'
+                : `<button type="button" class="cp-detail" data-usemode="${esc(mode)}"
+                    aria-label="Set ${esc(label)} as active mode">Set as active mode</button>`}
+            </div>
+          </div>`;
+        }).join('');
+        // restore config values after re-render
+        const vals = { 'cp-caveman': c.caveman_intensity || 'lite', 'cp-rtk-lines': c.rtk_max_lines ?? 120,
+          'cp-ultra-rate': c.ultra_compression_rate ?? 0.5, 'cp-ultra-score': c.ultra_min_score ?? 0.3,
+          'cp-lrc-profile-engine': c.lrc_profile || 'balanced' };
+        // keep unsaved edits: only fill when empty-ish first render handled by tune init below
+        for (const [id, v] of Object.entries(vals)) { const el = $(id); if (el) el.value = keep[id] !== undefined ? keep[id] : v; }
+        $('c-engines').querySelectorAll('[data-engine]').forEach((box) => box.addEventListener('change', () => {
+          const mode = box.dataset.engine;
+          if (box.checked) {
+            engineSet.add(mode); expandedEngines.add(mode);
+            $('c-enabled').checked = true;
+            if (!activeMode || !engineSet.has(activeMode)) activeMode = mode;
+            notify(`${mode} engine on — config below, defaults applied. Only the primary engine runs today; stacking is flagged for eris.`);
+          } else {
+            engineSet.delete(mode); expandedEngines.delete(mode);
+            if (activeMode === mode) activeMode = [...engineSet][0] || 'off';
+            if (!engineSet.size) $('c-enabled').checked = false;
+          }
+          renderEngines(); refreshPresetState();
+        }));
+        $('c-engines').querySelectorAll('[data-primary]').forEach((b) => b.addEventListener('click', () => {
+          activeMode = b.dataset.primary;
+          notify(`${activeMode} is now the primary engine — the one that runs today. Save to persist`);
+          renderEngines(); refreshPresetState();
+        }));
+        $('c-engines').querySelectorAll('[data-usemode]').forEach((b) => b.addEventListener('click', () => {
+          activeMode = b.dataset.usemode;
+          engineSet.add(activeMode); expandedEngines.add(activeMode);
+          $('c-enabled').checked = true;
+          notify(`Active mode set to ${b.dataset.usemode} — it applies to every request unless the header or auto-trigger overrides it. Save to persist`);
+          renderEngines(); refreshPresetState();
+        }));
+        const lrcEngineSel = $('cp-lrc-profile-engine');
+        if (lrcEngineSel) lrcEngineSel.addEventListener('change', () => {
+          const sel = $('cp-lrc-profile'); if (sel) sel.value = lrcEngineSel.value;
+        });
+      };
+      renderEngines();
       // Tune fields (all backend-honoured)
       $('cp-auto-tokens').value = c.auto_trigger_tokens ?? 0;
       $('cp-auto-mode').value = c.auto_trigger_mode || 'lite';
-      $('cp-caveman').value = c.caveman_intensity || 'lite';
+      if ($('cp-caveman')) $('cp-caveman').value = c.caveman_intensity || 'lite';
       $('cp-minlen').value = c.min_message_length ?? 50;
-      $('cp-ultra-rate').value = c.ultra_compression_rate ?? 0.5;
-      $('cp-ultra-score').value = c.ultra_min_score ?? 0.3;
-      $('cp-rtk-lines').value = c.rtk_max_lines ?? 120;
+      if ($('cp-ultra-rate')) $('cp-ultra-rate').value = c.ultra_compression_rate ?? 0.5;
+      if ($('cp-ultra-score')) $('cp-ultra-score').value = c.ultra_min_score ?? 0.3;
+      if ($('cp-rtk-lines')) $('cp-rtk-lines').value = c.rtk_max_lines ?? 120;
       $('cp-preserve').checked = c.preserve_system_prompt !== false;
       refreshPresetState();
       const pv = $('cp-preview-text');
@@ -1542,11 +1676,11 @@ PAGES.compression = {
         pv.addEventListener('input', () => {
           const text = pv.value;
           const est = Math.ceil(text.length / 4);
-          const mode = $('cp-mode') ? $('cp-mode').value : c.default_mode;
+          const mode = activeMode || c.default_mode;
           const auto = Number($('cp-auto-tokens').value) || 0;
           const runs = !$('c-enabled').checked ? 'off (master switch)'
             : auto > 0 && est >= auto ? $('cp-auto-mode').value + ' (auto-trigger)'
-            : mode + ' (default)';
+            : mode + ' (active mode)';
           $('cp-preview-out').textContent = text
             ? `${text.length.toLocaleString()} chars ≈ ${est.toLocaleString()} tokens (chars/4 estimate) · would run: ${runs}`
             : '—';
@@ -1563,6 +1697,7 @@ PAGES.compression = {
       const lrcProfile = (c.lrc_profile || 'balanced');
       const lrcSel = $('cp-lrc-profile');
       if (lrcSel) lrcSel.value = lrcProfile;
+      const lrcEngineSel2 = $('cp-lrc-profile-engine'); if (lrcEngineSel2) lrcEngineSel2.value = lrcProfile;
       $('c-lrc-on').checked = active && (c.default_mode === 'lrc' || c.lrc_profile !== undefined);
       const LRC_FIELDS = [
         ['lrc_schema', c.lrc_schema || 'preset', ['preset', 'off', 'spec', 'stub', 'prune'], 'lrcFieldSchema'],
@@ -1635,19 +1770,19 @@ PAGES.compression = {
     });
     $('c-save').addEventListener('click', async () => {
       if (!c) return;
-      const modeRadio = $('cp-mode');
-      const num = (id) => { const v = Number($(id).value); return Number.isFinite(v) ? v : undefined; };
+      const modeRadio = null;
+      const num = (id) => { const el = $(id); if (!el) return undefined; const v = Number(el.value); return Number.isFinite(v) ? v : undefined; };
       const body = {
         enabled: $('c-enabled').checked,
-        default_mode: modeRadio ? modeRadio.value : c.default_mode,
+        default_mode: activeMode || c.default_mode,
         lrc_profile: ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced',
         auto_trigger_tokens: num('cp-auto-tokens'),
         auto_trigger_mode: $('cp-auto-mode').value,
-        caveman_intensity: $('cp-caveman').value,
+        caveman_intensity: ($('cp-caveman') || {}).value || c.caveman_intensity || 'lite',
         min_message_length: num('cp-minlen'),
-        ultra_compression_rate: num('cp-ultra-rate'),
-        ultra_min_score: num('cp-ultra-score'),
-        rtk_max_lines: num('cp-rtk-lines'),
+        ultra_compression_rate: num('cp-ultra-rate') ?? c.ultra_compression_rate,
+        ultra_min_score: num('cp-ultra-score') ?? c.ultra_min_score,
+        rtk_max_lines: num('cp-rtk-lines') ?? c.rtk_max_lines,
         preserve_system_prompt: $('cp-preserve').checked,
       };
       try {

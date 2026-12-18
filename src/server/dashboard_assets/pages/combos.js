@@ -149,6 +149,53 @@
     return flat.filter(Boolean).map((target) => ({ target, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }));
   }
 
+  // ── nested combos ───────────────────────────────────────────────────
+  // A step may name another combo (bare name or combo/<name>) or an auto/*
+  // virtual combo. Backend expands it, but today only the outermost
+  // strategy orders the flattened leaves — the nested strategy is ignored
+  // until eris lands hierarchical unit ordering (NESTED-COMBOS.md §5).
+  // UI must say so honestly instead of implying inner routing applies.
+  const nestedNameOf = (target) => {
+    const t = String(target || '').trim();
+    if (!t) return '';
+    if (t.startsWith('combo/')) return t.slice(6);
+    if (/^auto\//.test(t)) return t;
+    return C.combos.some((c) => c.name === t) ? t : '';
+  };
+  const nestedComboByName = (name) => C.combos.find((c) => c.name === name) || null;
+  const nestedOf = (target) => {
+    const name = nestedNameOf(target);
+    if (!name) return null;
+    const combo = nestedComboByName(name);
+    return { name, combo, strategy: combo ? (combo.strategy || 'priority') : 'auto',
+      members: combo ? targetsOf(combo) : [], virtual: !combo };
+  };
+  // Cycle path through the combo graph with the edited combo's steps
+  // substituted, e.g. ['a','b','a']; null when acyclic. Self-reference is
+  // the length-2 case. Backend silently skips cyclic steps at dispatch,
+  // so blocking at save is the honest UX (backend validation still owed).
+  function cyclePath(editedName, editedTargets) {
+    const graph = new Map();
+    for (const c of C.combos) {
+      graph.set(c.name, targetsOf(c).filter((t) => t.enabled !== false).map((t) => nestedNameOf(t.target)).filter(Boolean));
+    }
+    if (editedName) graph.set(editedName, editedTargets.filter((t) => t.enabled !== false).map((t) => nestedNameOf(t.target)).filter(Boolean));
+    const stack = []; const seen = new Set();
+    const dfs = (node) => {
+      const at = stack.indexOf(node);
+      if (at >= 0) return [...stack.slice(at), node];
+      if (seen.has(node) || !graph.has(node)) return null;
+      stack.push(node);
+      for (const next of graph.get(node)) {
+        const hit = dfs(next);
+        if (hit) return hit;
+      }
+      stack.pop(); seen.add(node);
+      return null;
+    };
+    return editedName ? dfs(editedName) : null;
+  }
+
   function healthOf(combo) {
     const h = COMBO_HEALTH.get(combo.name);
     if (combo.enabled === false) return { kind: 'off', label: 'Disabled', reach: 0, total: 0 };
@@ -262,6 +309,14 @@
       .cb-dead p { margin: 0; font-size: var(--fs-2); line-height: 1.55; }
       .cb-dead-acts { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
       @media (max-width: 560px) { .cb-step-head .cb-weight { order: 3; } }
+      .cb-nested { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+      .cb-nested-members { margin: var(--sp-2) 0 0; padding: var(--sp-2) var(--sp-3); border: 1px solid var(--table-cell-border);
+        border-radius: var(--r-1); background: var(--color-bg-alt); display: flex; flex-direction: column; gap: 4px; }
+      .cb-nested-members ol { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-2); }
+      .cb-nested-warn { color: var(--ui-warn); font-size: var(--fs-2); line-height: 1.5; }
+      .cb-pick-group { font-size: var(--fs-1); font-weight: 650; letter-spacing: .04em; text-transform: uppercase;
+        color: var(--color-text-muted); margin-top: var(--sp-2); }
+      .cb-list-switch { display: inline-flex; align-items: center; }
 
       /* combos: preset catalog */
       .cb-tpl-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-2); }
@@ -346,7 +401,11 @@
       <td><span class="ui-chip ${chipClass(h)}">${dot(h)}${esc(h.label)}${h.total ? ` ${h.reach}/${h.total}` : ''}</span></td>
       <td class="num ui-muted cb-col-last">${esc(ago(C.lastUsed.get(c.name)))}</td>
       <td><div class="ui-row-actions">
-        <button type="button" class="ui-iconbtn" data-act="toggle" title="${ro ? 'Config combos are read-only' : (c.enabled === false ? 'Enable combo' : 'Disable combo')}" aria-label="${c.enabled === false ? 'Enable' : 'Disable'} ${esc(c.name)}" ${ro ? 'disabled' : ''}>${ICON(c.enabled === false ? 'toggle_off' : 'toggle_on')}</button>
+        <label class="ui-switch cb-list-switch" title="${ro ? 'Config combos are read-only' : (c.enabled === false ? 'Enable combo' : 'Disable combo')}">
+          <input type="checkbox" data-act="toggle" role="switch" ${c.enabled === false ? '' : 'checked'} ${ro ? 'disabled' : ''}
+            aria-label="${c.enabled === false ? 'Enable' : 'Disable'} ${esc(c.name)}" />
+          <span class="sr-only">${c.enabled === false ? 'Disabled' : 'Enabled'}</span>
+        </label>
         <button type="button" class="ui-iconbtn" data-act="test" title="Test cascade" aria-label="Test ${esc(c.name)}">${ICON('bolt')}</button>
         <button type="button" class="ui-iconbtn" data-act="dup" title="Duplicate" aria-label="Duplicate ${esc(c.name)}">${ICON('content_copy')}</button>
         <button type="button" class="ui-iconbtn" data-act="edit" title="${ro ? 'Config combos are read-only' : 'Edit'}" aria-label="Edit ${esc(c.name)}" ${ro ? 'disabled' : ''}>${ICON('edit')}</button>
@@ -583,6 +642,7 @@
       const [picked, setPicked] = useState([]);
       const [bulk, setBulk] = useState('');
       const [bulkErr, setBulkErr] = useState('');
+      const [openNested, setOpenNested] = useState([]);
       const dirty = JSON.stringify(st) !== JSON.stringify(initial);
       const dragUid = useRef(null);
       const patch = (p) => { setSaveWarn(null); setSt((s) => ({ ...s, ...p })); };
@@ -601,6 +661,10 @@
           ? `Strategy “${st.strategy}” is redundant (it routes exactly like Priority) and was removed. Switch to Priority to save.`
           : `Strategy “${st.strategy}” is not supported by this gateway (it silently routes as priority). Pick a supported strategy.`;
         if (!st.targets.length) return 'Add at least one target before saving.';
+        if (st.targets.some((t) => nestedNameOf(t.target) === name))
+          return `“${name}” cannot contain itself as a step — remove the self-reference.`;
+        const cycle = cyclePath(name, st.targets);
+        if (cycle) return `Nested combo cycle: ${cycle.join(' → ')}. The gateway silently skips cyclic steps, so remove one link before saving.`;
         const seen = new Set();
         for (const t of st.targets) {
           const key = [t.target.trim().toLowerCase(), t.quota ? 'quota' : '',
@@ -738,27 +802,33 @@
       const addTarget = () => {
         const id = addQ.trim();
         if (!id) return;
+        if (nestedNameOf(id) && nestedNameOf(id) === st.name.trim()) { setErr('A combo cannot contain itself as a step.'); return; }
         setErr('');
         const uid = ++editorSeq;
         patch({ targets: [...st.targets, { uid, target: id, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }] });
         setAddQ(''); setOpenUid(uid);
       };
 
-      const addMany = (ids) => {
-        const fresh = ids.filter((id) => id && !st.targets.some((t) => t.target === id));
+      const addMany = (items) => {
+        const norm = items.map((it) => (typeof it === 'string' ? { id: it, weight: 0 } : it));
+        const fresh = norm.filter((it) => it.id && !st.targets.some((t) => t.target === it.id));
         if (!fresh.length) { setErr('Nothing new to add — those targets are already steps.'); return 0; }
         if (st.targets.length + fresh.length > 64) { setErr('A combo accepts at most 64 steps.'); return 0; }
         setErr('');
-        patch({ targets: [...st.targets, ...fresh.map((id) => ({ uid: ++editorSeq, target: id, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }))] });
+        patch({ targets: [...st.targets, ...fresh.map((it) => ({ uid: ++editorSeq, target: it.id, weight: Number(it.weight) || 0, quota: false, hidden: false, label: '', enabled: true, schedule: null }))] });
         return fresh.length;
       };
       const addBulk = () => {
         const lines = bulk.split(/\n+/).map((l) => l.trim()).filter(Boolean);
         const ids = []; const errs = [];
         lines.forEach((line, i) => {
-          const m = line.match(/^([A-Za-z0-9_\-.]+\/[A-Za-z0-9_\-./:]+)(?:\s*=\s*(\d+(?:\.\d+)?))?$/);
-          if (!m) errs.push(`Line ${i + 1}: “${line}” is not provider/model`);
-          else ids.push(m[1]);
+          const m = line.match(/^([A-Za-z0-9_\-./:]+)(?:\s*=\s*(\d+(?:\.\d+)?))?$/);
+          if (!m) errs.push(`Line ${i + 1}: “${line}” is not provider/model or a combo name`);
+          else if (!m[1].includes('/') && !nestedComboByName(m[1]))
+            errs.push(`Line ${i + 1}: “${line}” is not provider/model and no combo named “${m[1]}” exists`);
+          else if (nestedNameOf(m[1]) && nestedNameOf(m[1]) === st.name.trim())
+            errs.push(`Line ${i + 1}: a combo cannot contain itself`);
+          else ids.push({ id: m[1], weight: m[2] ? Number(m[2]) : 0 });
         });
         setBulkErr(errs.join(' · '));
         if (ids.length && addMany(ids)) setBulk('');
@@ -773,7 +843,30 @@
         ...(st.defModel && !st.targets.some((t) => t.target === st.defModel)
           ? ['Default model is outside the chain.'] : []),
         ...(dirty && !isNew ? ['Unsaved changes — Test cascade and Probe use the saved combo, not these edits.'] : []),
+        ...st.targets.map((t) => nestedOf(t.target)).filter((n) => n && !n.virtual && n.strategy !== 'priority')
+          .map((n) => `Nested combo “${n.name}” uses ${stratLabel(n.strategy)}, but nested strategies are currently ignored — this combo's ${stratLabel(st.strategy)} strategy orders all flattened targets until the gateway orders nested blocks hierarchically.`),
+        ...(() => { const c = cyclePath(st.name.trim(), st.targets);
+          return c ? [`Nested combo cycle: ${c.join(' → ')} — saving is blocked.`] : []; })(),
       ];
+      // Context fallback honesty: steps may advertise different context
+      // windows. A request larger than a step's window skips that step;
+      // if it exceeds the larger window too the request fails — there is
+      // no truncation or compression escalation to make it fit. Label the
+      // assumed window from catalogue data where available.
+      const ctxOf = (id, seen) => {
+        const meta = modelMetaOf(id);
+        const direct = meta ? Number(meta.contextWindow || meta.contextLength) || 0 : 0;
+        if (direct) return direct;
+        const n = nestedOf(id);
+        if (n && n.members.length && !(seen && seen.has(n.name))) {
+          const next = new Set(seen || []); next.add(n.name);
+          const wins = n.members.filter((m) => m.enabled !== false).map((m) => ctxOf(m.target, next)).filter(Boolean);
+          return wins.length ? Math.min(...wins) : 0;
+        }
+        return 0;
+      };
+      const ctxSteps = st.targets.map((t, i) => ({ i, target: t.target, ctx: ctxOf(t.target) })).filter((x) => x.ctx);
+      const ctxDistinct = [...new Set(ctxSteps.map((x) => x.ctx))].sort((a, b) => a - b);
       const capChips = (id) => {
         const parts = capParts(modelMetaOf(id));
         if (!parts.length) return null;
@@ -821,6 +914,13 @@
         </div>` : null}
 
         ${warnings.length ? html`<div class="ui-error" role="status"><ul>${warnings.map((w) => html`<li>${w}</li>`)}</ul></div>` : null}
+        ${ctxDistinct.length > 1 ? html`<div class="ui-error" role="status">
+          Mixed context windows: ${ctxSteps.map((x) => `step ${x.i + 1} (${x.target}) assumed ${fmtCtx(x.ctx)} ctx`).join(' · ')}.
+          Requests larger than the smaller window (${fmtCtx(ctxDistinct[0])}) skip that step; if a request also exceeds the larger window (${fmtCtx(ctxDistinct[ctxDistinct.length - 1])}) it fails — there is no truncation or compression escalation to make it fit.
+        </div>` : ctxSteps.length ? html`<div class="ui-small ui-muted" role="status">
+          Assumed context window: ${ctxSteps.map((x) => `step ${x.i + 1} (${x.target}) ${fmtCtx(x.ctx)} ctx`).join(' · ')}.
+          Requests larger than a step's window skip that step; beyond every step's window the request fails — no truncation or compression escalation.
+        </div>` : null}
         <${Card} title="Basics">
           <div class="cb-form-grid">
             <div class="ui-field">
@@ -840,6 +940,7 @@
                   <span><b>${label}</b><span class="ui-help">${desc}</span></span>
                 </label>`)}
               </div>
+              <span class="ui-help">Strategy orders the steps (provider/model targets), not accounts. Which account serves a step is separate: smart selection pins a conversation to one account for prompt-cache warmth and spreads new conversations by quota headroom, skipping any cooling down or out of quota, and retries the same step on a sibling account if one key refuses.</span>
             </div>
             <div class="ui-field">
               <label for="cb-f-tags">Tags</label>
@@ -859,9 +960,9 @@
               <span class="ui-help">What a caller receives when it names the combo without picking a member.</span>
             </div>
           </div>
-          <${SwitchField} id="cb-f-enabled" label="Combo enabled" checked=${st.enabled}
-            help="Disabled combos stay saved but are not routed to."
-            onChange=${(v) => patch({ enabled: v })} />
+          <div class="ui-small ui-muted">${isNew
+            ? 'New combos are created enabled. Enable/disable lives on the combos list.'
+            : `This combo is currently ${st.enabled ? 'enabled' : 'disabled'} — toggle it from the combos list. Saving here preserves that state.`}</div>
         <//>
 
         <${Card} title="Quick presets" sub="One click sets strategy (and weights where relevant); targets stay as they are">
@@ -899,6 +1000,20 @@
                 <span class="cb-grip" title="Drag to reorder"><${Icon} name="drag_indicator" /><b class="cb-ord">${i + 1}</b></span>
                 <code class="cb-target" title=${t.target}>${t.label ? `${t.label} · ` : ''}${t.target}</code>
                 ${capChips(t.target)}
+                ${(() => { const n = nestedOf(t.target); if (!n) return null;
+                  return html`<span class="cb-nested">
+                    <${Badge} tone="warn">combo step<//>
+                    <${Badge}>${stratLabel(n.strategy)}${n.virtual ? '' : ' (ignored while nested)'}<//>
+                    ${n.combo ? html`<${Badge}>${n.members.length} member${n.members.length === 1 ? '' : 's'}<//>
+                      <button type="button" class="ui-btn ghost sm" aria-expanded=${openNested.includes(t.uid)}
+                        aria-label=${`${openNested.includes(t.uid) ? 'Hide' : 'Show'} members of nested combo ${n.name}`}
+                        onClick=${() => setOpenNested(openNested.includes(t.uid) ? openNested.filter((u) => u !== t.uid) : [...openNested, t.uid])}>
+                        ${openNested.includes(t.uid) ? 'Hide members' : 'Show members'}</button>
+                      ${n.combo.source !== 'config' ? html`<button type="button" class="ui-btn ghost sm"
+                        aria-label=${`Edit nested combo ${n.name}`}
+                        onClick=${() => { if (!dirty || window.confirm('Discard unsaved changes and edit the nested combo?')) openEditor(n.combo); }}>Edit ${n.name}</button>` : null}`
+                      : html`<${Badge}>virtual roster<//>`}
+                  </span>`; })()}
                 ${t.enabled === false ? html`<${Badge}>disabled<//>` : null}
                 ${t.schedule ? html`<${Badge} tone=${scheduleActiveNow(t.schedule) ? 'ok' : 'warn'}>schedule ${scheduleActiveNow(t.schedule) ? 'active' : 'inactive'}<//>` : null}
                 ${t.hidden ? html`<${Badge}>hidden<//>` : null}
@@ -922,6 +1037,14 @@
                   <button type="button" class="ui-iconbtn" aria-label=${`Remove step ${i + 1}`} onClick=${() => patch({ targets: st.targets.filter((x) => x.uid !== t.uid) })}><${Icon} name="close" /></button>
                 </span>
               </div>
+              ${(() => { const n = nestedOf(t.target);
+                if (!n || !n.combo || !openNested.includes(t.uid)) return null;
+                return html`<div class="cb-nested-members">
+                  <div class="ui-small"><b>${n.name}</b> · ${stratLabel(n.strategy)} · ${n.combo.enabled === false ? 'disabled (does not resolve as a step)' : 'enabled'}</div>
+                  ${n.strategy !== 'priority' ? html`<div class="cb-nested-warn" role="status">Nested strategy is currently ignored: this combo's strategy orders the flattened targets, so “${n.name}” will not route by ${stratLabel(n.strategy)} until hierarchical ordering lands in the gateway.</div>` : null}
+                  ${n.members.length ? html`<ol>${n.members.map((m) => html`<li><code>${m.target}</code>${m.enabled === false ? ' (disabled)' : ''}${nestedOf(m.target) ? ` — nested combo, ${stratLabel(nestedOf(m.target).strategy)}` : ''}</li>`)}</ol>`
+                    : html`<div class="ui-small ui-muted">No members saved on this combo.</div>`}
+                </div>`; })()}
               ${openUid === t.uid ? html`
               <div class="cb-step-body">
                 <div class="cb-form-grid">
@@ -934,7 +1057,7 @@
                     <label for=${`cb-target-${t.uid}`}>Target</label>
                     <input class="ui-input" id=${`cb-target-${t.uid}`} value=${t.target} spellcheck="false"
                       onInput=${(e) => patchTarget(t.uid, { target: e.currentTarget.value })} />
-                    <span class="ui-help">provider or provider/model${capLabel(modelMetaOf(t.target)) ? ` · ${capLabel(modelMetaOf(t.target))}` : ''}</span>
+                    <span class="ui-help">provider, provider/model, or another combo${capLabel(modelMetaOf(t.target)) ? ` · ${capLabel(modelMetaOf(t.target))}` : ''}</span>
                   </div>
                 </div>
                 <div class="cb-flags">
@@ -983,7 +1106,7 @@
             <div class="cb-weightbar"><${ShareBar} label=${`Weight total ${weightTotal}`} value=${weightTotal} pct=${Math.min(100, weightTotal)} /></div>` : null}
           <div class="cb-add">
             <label class="sr-only" for="cb-add-q">Add a target</label>
-            <input class="ui-input" id="cb-add-q" value=${addQ} list="cb-models" placeholder="Search provider/model, or type a manual id…"
+            <input class="ui-input" id="cb-add-q" value=${addQ} list="cb-models" placeholder="Search provider/model or combo name, or type a manual id…"
               autocomplete="off" spellcheck="false"
               onInput=${(e) => setAddQ(e.currentTarget.value)}
               onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); addTarget(); } }} />
@@ -1000,22 +1123,44 @@
           <div class="cb-picker">
             <div class="ui-small ui-muted">Pick several${addQ.trim() ? ` matching “${addQ.trim()}”` : ''}:</div>
             <div class="cb-picklist" role="group" aria-label="Pick targets to add">
-              ${C.models.filter((id) => !addQ.trim() || id.toLowerCase().includes(addQ.trim().toLowerCase())).slice(0, 12).map((id) => {
-                const inCombo = st.targets.some((t) => t.target === id);
-                return html`<label class="ui-check" key=${id}><input type="checkbox" disabled=${inCombo}
-                  checked=${picked.includes(id)}
-                  onChange=${(e) => setPicked(e.currentTarget.checked ? [...picked, id] : picked.filter((x) => x !== id))} />
-                  <code>${id}</code>${inCombo ? ' (already a step)' : ''}</label>`;
-              })}
+              ${(() => {
+                const q = addQ.trim().toLowerCase();
+                const match = (id) => !q || id.toLowerCase().includes(q);
+                const modelIds = C.models.filter((id) => match(id) && !(modelMetaOf(id) && modelMetaOf(id).isCombo)).slice(0, 12);
+                const comboIds = [...new Set([...C.combos.map((c) => c.name),
+                  ...C.models.filter((id) => modelMetaOf(id) && modelMetaOf(id).isCombo)])].filter(match).slice(0, 12);
+                const row = (id, note, blocked) => {
+                  const inCombo = st.targets.some((t) => t.target === id);
+                  const off = inCombo || blocked;
+                  return html`<label class="ui-check" key=${id}><input type="checkbox" disabled=${off}
+                    checked=${picked.includes(id)}
+                    onChange=${(e) => setPicked(e.currentTarget.checked ? [...picked, id] : picked.filter((x) => x !== id))} />
+                    <code>${id}</code>${note ? ` ${note}` : ''}${inCombo ? ' (already a step)' : ''}</label>`;
+                };
+                return html`
+                  <div class="cb-pick-group" id="cb-pick-models">Models</div>
+                  ${modelIds.length ? modelIds.map((id) => row(id, capLabel(modelMetaOf(id)), false))
+                    : html`<div class="ui-small ui-muted">No models match.</div>`}
+                  <div class="cb-pick-group" id="cb-pick-combos">Combos (nested steps)</div>
+                  ${comboIds.length ? comboIds.map((id) => {
+                    const n = nestedOf(id);
+                    const self = nestedNameOf(id) === st.name.trim();
+                    const cyc = !self && !!cyclePath(st.name.trim(), [...st.targets, { target: id }]);
+                    const note = self ? '(this combo — cannot nest itself)'
+                      : cyc ? '(would create a cycle)'
+                      : n ? `— ${stratLabel(n.strategy)}${n.combo ? `, ${n.members.length} members` : ''}${n.combo && n.combo.enabled === false ? ', disabled' : ''}` : '';
+                    return row(id, note, self || cyc);
+                  }) : html`<div class="ui-small ui-muted">No combos match.</div>`}`;
+              })()}
             </div>
             <${Button} variant="ghost" icon="add" disabled=${!picked.length}
               onClick=${() => { if (addMany(picked)) setPicked([]); }}>Add ${picked.length || ''} selected<//>
           </div>
           <details class="cb-bulk">
             <summary>Bulk paste targets</summary>
-            <label class="sr-only" for="cb-bulk">Bulk paste provider/model lines</label>
+            <label class="sr-only" for="cb-bulk">Bulk paste provider/model or combo name lines</label>
             <textarea class="ui-input" id="cb-bulk" rows="4" value=${bulk} spellcheck="false"
-              placeholder=${'provider/model\nprovider/other-model = 20'}
+              placeholder=${'provider/model\nprovider/other-model = 20\nmy-nested-combo\ncombo/other-combo = 10'}
               onInput=${(e) => setBulk(e.currentTarget.value)}></textarea>
             ${bulkErr ? html`<div class="ui-error" role="alert">${bulkErr}</div>` : null}
             <${Button} variant="ghost" icon="add" disabled=${!bulk.trim()} onClick=${addBulk}>Add pasted targets<//>
@@ -1306,7 +1451,7 @@
               renderCombosBody();
               return;
             }
-            const btn = e.target.closest('button[data-act]');
+            const btn = e.target.closest('[data-act]');
             if (!btn) return;
             const tr = btn.closest('tr[data-id]');
             const combo = tr && C.combos.find((c) => c.id === tr.dataset.id);
@@ -1318,12 +1463,13 @@
             if (act === 'test') { openTest(combo); return; }
             if (act === 'toggle') {
               if (combo.source === 'config') return;
-              const next = combo.enabled === false;
+              const next = btn.checked !== undefined ? !!btn.checked : combo.enabled === false;
+              btn.disabled = true;
               try {
                 await api(`/v1/combos/managed/${encodeURIComponent(combo.id)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: next }) });
                 toast(`${combo.name} ${next ? 'enabled' : 'disabled'}`);
                 loadCombos();
-              } catch (err) { toast((err && err.message) || 'Toggle failed', false); }
+              } catch (err) { btn.checked = !next; btn.disabled = false; toast((err && err.message) || 'Toggle failed', false); }
               return;
             }
             if (act === 'del') {

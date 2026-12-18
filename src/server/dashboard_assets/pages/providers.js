@@ -400,7 +400,7 @@
               <span title="Failover order">#${g.conns.indexOf(c) + 1}</span></div>
             <div class="pv2-row-main">
               <div class="pv2-row-name">${c.name || c.id}
-                <button class="pv2-idchip" title="Copy connection ID for x-omniroute-connection pinning"
+                <button class="pv2-idchip" title="Copy connection ID"
                   onClick=${() => copyText(c.id, 'connection ID')}>${c.id}</button>
                 ${cKey(c) && html`<span class="ui-mono ui-small ui-muted">${cKey(c)}</span>`}
               </div>
@@ -453,10 +453,11 @@
               onClick=${() => bt('provider', g.id)}>Test all<//>
             <${Button} variant="primary" icon="add"
               onClick=${() => od({ kind:'conn', provider:g.id })}>Add connection<//></div>
-          <div class="pv2-tip">Tip: to pin a request to one account, send its connection ID in the
-            <code>x-omniroute-connection</code> request header (click the ID chip on a connection to copy it).
-            The pinned account is used exclusively; while it is cooling down or out of quota,
-            requests fall back to the other accounts.</div>
+          <div class="pv2-tip">Accounts are picked by smart selection by default: conversations stay
+            pinned to one account so its prompt cache stays warm, new conversations spread by quota
+            headroom, and cooling, busy, or out-of-quota accounts are skipped. If one key refuses,
+            the same model retries on a sibling account. Mode is configurable in Settings
+            (smart / headroom / round-robin).</div>
           <${Card} title="Details" actions=${html`<${Button} variant="ghost" sm icon="edit"
               onClick=${() => od({ kind:'conn', provider:g.id })}>Add / edit<//>`}>
             <dl class="pv2-facts">
@@ -472,12 +473,10 @@
             </dl><//>
           <${Card} title="Routing">
             <div class="pv2-stack">
-              <${Field} id="pv2-strategy" label="Account strategy"
-                help="How requests are spread across this provider's accounts. Stored per provider where the backend supports it; inherit uses the global default.">
-                <select class="ui-select" id="pv2-strategy" aria-label="Account strategy"
-                  onChange=${(e) => say('Account strategy is not exposed by the backend yet — flagged for eris', false)}>
-                  <option value="">Inherit global default</option><option value="round_robin">Round robin</option>
-                  <option value="fill_first">Fill first</option><option value="priority">Priority order</option>
+              <${Field} id="pv2-strategy" label="Account strategy — smart (default)"
+                help="Smart selection (cache affinity + quota headroom + load) is the gateway-wide default; change the mode in Settings. This per-provider control is disabled because the setting is global, not per-provider.">
+                <select class="ui-select" id="pv2-strategy" aria-label="Account strategy (smart default, configured in Settings)" disabled>
+                  <option value="smart">Smart — cache-aware (default)</option>
                 </select><//>
               <${Field} id="pv2-egress" label="Egress proxy"
                 help="Requests for this provider leave through this pool entry, or inherit the global upstream chain. Manage the pool and the chain on the Proxies page.">
@@ -545,14 +544,14 @@
               <div class="pv2-bulk">
                 <${Button} variant="ghost" sm icon="library_add"
                   onClick=${() => setPanel(panel === 'batch' ? '' : 'batch')}>Batch add<//>
-                <span class="ui-small ui-muted">Order is the failover order — first healthy account wins.</span>
+                <span class="ui-small ui-muted">Requests rotate across accounts; cooling or out-of-quota accounts are skipped. List order is not a priority order.</span>
               </div>
               ${panel === 'batch' && html`<${BatchAdd} g=${g} reload=${reload} />`}
               ${panel === 'proxies' && html`<${Distribute} g=${g} reload=${reload} />`}
               ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
                 Reorder is not persisted yet: the backend stores connections in file order and exposes
                 no priority/reorder endpoint, so up/down controls would fake it. Flagged for eris;
-                current order above is the failover order.</div>`}
+                list order does not change which account serves first — rotation does.</div>`}
             </div>
             ${conns.length ? conns.map(row)
               : html`<${Empty} icon="search_off" text="No account matches this filter." />`}
