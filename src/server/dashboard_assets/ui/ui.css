@@ -917,3 +917,25 @@ input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate
 .ui-cselect-item:hover, .ui-cselect-item:focus-visible { background:var(--ci-color-accent-surface-subtle); outline:none; }
 .ui-cselect-item.is-selected { color:var(--color-primary); font-weight:650; }
 .ui-cselect-item:disabled { color:var(--color-text-muted); cursor:not-allowed; }
+
+/* ── home account quota tiles ─────────────────────────────────────────── */
+.ui-quota-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(230px,100%),1fr)); gap: var(--sp-3); }
+.ui-quota-tile { background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--r-2); padding: var(--sp-3); display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.ui-quota-tile.warn { border-color: color-mix(in srgb, var(--ui-warn) 45%, var(--color-border)); }
+.ui-quota-tile.err { border-color: color-mix(in srgb, var(--ui-err) 50%, var(--color-border)); }
+.ui-quota-head { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.ui-quota-name { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.ui-quota-meta { font-size: var(--fs-2); color: var(--color-text-muted); }
+.ui-quota-windows { display: grid; grid-template-columns: repeat(auto-fit,minmax(86px,1fr)); gap: var(--sp-2); }
+.ui-quota-window { min-width: 0; }
+.ui-quota-kind { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); }
+.ui-quota-left { font-size: var(--fs-6); font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.ui-quota-left small { font-size: var(--fs-2); font-weight: 500; color: var(--color-text-muted); }
+.ui-quota-left.warn { color: var(--ui-warn); }
+.ui-quota-left.err { color: var(--ui-err); }
+.ui-quota-meter { height: 5px; border-radius: var(--r-pill); background: var(--color-bg-alt); border: 1px solid var(--table-cell-border); overflow: hidden; margin: 3px 0; }
+.ui-quota-meter > div { height: 100%; border-radius: var(--r-pill); background: var(--color-primary); }
+.ui-quota-meter > div.warn { background: var(--ui-warn); }
+.ui-quota-meter > div.err { background: var(--ui-err); }
+.ui-quota-reset { font-size: var(--fs-2); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+.ui-quota-severity { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--sp-3); }
