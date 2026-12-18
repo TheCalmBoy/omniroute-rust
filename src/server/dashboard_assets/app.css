@@ -856,6 +856,16 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
 .st-restart { margin-top: 4px; }
 .st-check { display: flex; align-items: center; gap: 8px; cursor: pointer; min-height: 32px; }
 .st-check input { width: 18px; height: 18px; flex: none; }
+.st-export-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; }
+.st-export-group { border: 1px solid var(--color-border); border-radius: var(--radius); padding: 12px; margin: 0; display: grid; gap: 8px; align-content: start; }
+.st-export-group legend { padding: 0 4px; font-weight: 600; }
+.st-export-doc { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; padding: 8px; border-radius: var(--radius-control); }
+.st-export-doc:hover { background: var(--color-bg-alt); }
+.st-export-doc input { width: 18px; height: 18px; flex: none; margin-top: 2px; }
+.st-export-doc span, .st-include-secrets span { display: grid; gap: 2px; }
+.st-export-doc small, .st-include-secrets small { color: var(--color-text-muted); }
+.st-include-secrets { align-items: flex-start; border: 1px solid var(--color-border); border-radius: var(--radius); padding: 12px; }
+.st-include-secrets input { margin-top: 2px; }
 .st-msg { margin-top: 12px; min-height: 18px; }
 .st-confirm-text { margin: 0; line-height: 1.5; }
 /* --bad (#ef4444) on the dark card is ~4.4:1, under AA for button text. */
