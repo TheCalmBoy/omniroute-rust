@@ -648,6 +648,30 @@ pub fn model_ids_from_listing(body: &serde_json::Value) -> Vec<String> {
 
 // ── store ───────────────────────────────────────────────────────────────────
 
+/// Which connections a batch hide/show applies to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchVisibilitySelector {
+    Connections(Vec<String>),
+    Provider(String),
+    All,
+}
+
+/// One connection's result from a batch hide/show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchVisibilityOutcome {
+    pub connection_id: String,
+    pub provider: String,
+    pub hidden_models: Vec<String>,
+    pub entries_changed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchVisibilityError {
+    UnknownConnection(String),
+    NoProviderConnections(String),
+    Persist(String),
+}
+
 pub struct ProviderConnectionStore {
     connections: std::sync::RwLock<Vec<ProviderConnection>>,
     extras: std::sync::RwLock<std::collections::HashMap<String, ConnectionExtras>>,
@@ -800,6 +824,82 @@ impl ProviderConnectionStore {
         self.persist_extras(&snapshot)?;
         *self.extras.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
         Ok(())
+    }
+
+    /// Hide or show `models` across many connections in one locked,
+    /// single-persist update. Validation (unknown ids, empty provider
+    /// match) happens before any mutation, and the in-memory list is
+    /// only replaced after the file write succeeds, so a refused or
+    /// failed batch changes nothing. A batch that changes no entries
+    /// skips the write entirely.
+    pub fn batch_models_visibility(
+        &self,
+        hide: bool,
+        models: &[String],
+        selector: &BatchVisibilitySelector,
+    ) -> Result<Vec<BatchVisibilityOutcome>, BatchVisibilityError> {
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let targets: Vec<usize> = match selector {
+            BatchVisibilitySelector::Connections(ids) => {
+                let mut targets = Vec::with_capacity(ids.len());
+                for id in ids {
+                    match connections.iter().position(|c| &c.id == id) {
+                        Some(pos) => targets.push(pos),
+                        None => {
+                            return Err(BatchVisibilityError::UnknownConnection(id.clone()));
+                        }
+                    }
+                }
+                targets
+            }
+            BatchVisibilitySelector::Provider(provider) => {
+                let targets: Vec<usize> = connections
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| &c.provider == provider)
+                    .map(|(pos, _)| pos)
+                    .collect();
+                if targets.is_empty() {
+                    return Err(BatchVisibilityError::NoProviderConnections(
+                        provider.clone(),
+                    ));
+                }
+                targets
+            }
+            BatchVisibilitySelector::All => (0..connections.len()).collect(),
+        };
+        let mut snapshot = connections.clone();
+        let mut outcomes = Vec::with_capacity(targets.len());
+        let mut total_changed = 0usize;
+        for pos in targets {
+            let conn = &mut snapshot[pos];
+            let mut entries_changed = 0usize;
+            if hide {
+                for model in models {
+                    if !conn.hidden_models.contains(model) {
+                        conn.hidden_models.push(model.clone());
+                        entries_changed += 1;
+                    }
+                }
+            } else {
+                let before = conn.hidden_models.len();
+                conn.hidden_models.retain(|model| !models.contains(model));
+                entries_changed = before - conn.hidden_models.len();
+            }
+            total_changed += entries_changed;
+            outcomes.push(BatchVisibilityOutcome {
+                connection_id: conn.id.clone(),
+                provider: conn.provider.clone(),
+                hidden_models: conn.hidden_models.clone(),
+                entries_changed,
+            });
+        }
+        if total_changed > 0 {
+            self.persist(&snapshot)
+                .map_err(BatchVisibilityError::Persist)?;
+            *connections = snapshot;
+        }
+        Ok(outcomes)
     }
 
     pub fn upsert(&self, conn: ProviderConnection) -> Result<(), String> {
@@ -1822,5 +1922,91 @@ mod connection_serialization_tests {
         );
         assert!(store.update_project("conn-1", "proj".into()).is_err());
         assert!(store.remove("conn-1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod batch_visibility_tests {
+    use super::*;
+
+    fn conn(id: &str, provider: &str, hidden: &[&str]) -> ProviderConnection {
+        ProviderConnection {
+            id: id.to_string(),
+            provider: provider.to_string(),
+            hidden_models: hidden.iter().map(|m| m.to_string()).collect(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn store(dir: &std::path::Path) -> ProviderConnectionStore {
+        let store = ProviderConnectionStore::new(dir);
+        store.upsert(conn("a1", "alpha", &["keep"])).unwrap();
+        store.upsert(conn("a2", "alpha", &[])).unwrap();
+        store.upsert(conn("b1", "beta", &["m1"])).unwrap();
+        store
+    }
+
+    #[test]
+    fn hide_and_show_across_connections_with_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let models = vec!["m1".to_string(), "m2".to_string()];
+        let outcomes = store
+            .batch_models_visibility(
+                true,
+                &models,
+                &BatchVisibilitySelector::Connections(vec!["a1".into(), "a2".into()]),
+            )
+            .unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].hidden_models, ["keep", "m1", "m2"]);
+        assert_eq!(outcomes[0].entries_changed, 2);
+        assert_eq!(outcomes[1].entries_changed, 2);
+        // Idempotent repeat: zero changed, order preserved.
+        let outcomes = store
+            .batch_models_visibility(true, &models, &BatchVisibilitySelector::Provider("alpha".into()))
+            .unwrap();
+        assert!(outcomes.iter().all(|o| o.entries_changed == 0));
+        // Show removes only the requested models, provider-wide.
+        let outcomes = store
+            .batch_models_visibility(
+                false,
+                &["m1".to_string()],
+                &BatchVisibilitySelector::Provider("alpha".into()),
+            )
+            .unwrap();
+        assert_eq!(outcomes[0].hidden_models, ["keep", "m2"]);
+        assert_eq!(outcomes[1].hidden_models, ["m2"]);
+        // Persisted: a fresh store over the same dir sees it.
+        let reloaded = ProviderConnectionStore::new(dir.path());
+        assert_eq!(reloaded.get("a1").unwrap().hidden_models, ["keep", "m2"]);
+        assert_eq!(reloaded.get("b1").unwrap().hidden_models, ["m1"], "beta untouched");
+    }
+
+    #[test]
+    fn unknown_connection_or_provider_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let models = vec!["m9".to_string()];
+        let error = store
+            .batch_models_visibility(
+                true,
+                &models,
+                &BatchVisibilitySelector::Connections(vec!["a1".into(), "ghost".into()]),
+            )
+            .unwrap_err();
+        assert_eq!(error, BatchVisibilityError::UnknownConnection("ghost".into()));
+        assert_eq!(store.get("a1").unwrap().hidden_models, ["keep"], "no partial write");
+        let error = store
+            .batch_models_visibility(true, &models, &BatchVisibilitySelector::Provider("nope".into()))
+            .unwrap_err();
+        assert_eq!(error, BatchVisibilityError::NoProviderConnections("nope".into()));
+        // All selector covers every stored connection.
+        let outcomes = store
+            .batch_models_visibility(true, &models, &BatchVisibilitySelector::All)
+            .unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert!(outcomes.iter().all(|o| o.hidden_models.contains(&"m9".to_string())));
     }
 }

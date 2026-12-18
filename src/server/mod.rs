@@ -115,6 +115,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/free-tiers", get(dashboard::free_tiers))
         .route("/v1/provider-connections/test-all", post(dashboard::provider_connections_test_all))
         .route("/v1/provider-connections/import", post(dashboard::provider_connections_import))
+        .route(
+            "/v1/provider-connections/batch-models-visibility",
+            post(admin::provider_connections_batch_models_visibility),
+        )
         .route("/v1/compression", get(models::compression_config))
         .route("/v1/compression", post(models::compression_config_update))
         .route("/v1/model-catalog", get(models::model_catalog))

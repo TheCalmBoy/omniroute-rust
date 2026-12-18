@@ -2,7 +2,9 @@
 //! provider-connection CRUD + connection test (parity: original dashboard
 //! auth + `/api/keys` + `/api/providers` management).
 
-use crate::server::providers_admin::{mask_key, ProviderConnection};
+use crate::server::providers_admin::{
+    mask_key, BatchVisibilityError, BatchVisibilitySelector, ProviderConnection,
+};
 use crate::state::AppState;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::HeaderMap;
@@ -992,6 +994,208 @@ pub fn apply_connection(
 /// Requests draw their credential from this pool, so it has to follow every
 /// create/update/delete — otherwise a newly added account stays invisible until
 /// the next restart.
+/// Parsed `POST /v1/provider-connections/batch-models-visibility` body.
+struct BatchVisibilityRequest {
+    hide: bool,
+    models: Vec<String>,
+    selector: BatchVisibilitySelector,
+}
+
+fn parse_batch_visibility(body: &Value) -> Result<BatchVisibilityRequest, String> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| "body must be a JSON object".to_string())?;
+    // Action: `action: "hide"|"show"` or `hidden: true|false`; both
+    // present must agree.
+    let from_action = match object.get("action") {
+        None => None,
+        Some(Value::String(action)) => match action.trim().to_ascii_lowercase().as_str() {
+            "hide" => Some(true),
+            "show" => Some(false),
+            other => {
+                return Err(format!(
+                    "action must be \"hide\" or \"show\", got \"{other}\""
+                ))
+            }
+        },
+        Some(other) => return Err(format!("action must be a string, got {other}")),
+    };
+    let from_hidden = match object.get("hidden") {
+        None => None,
+        Some(Value::Bool(hidden)) => Some(*hidden),
+        Some(other) => return Err(format!("hidden must be a boolean, got {other}")),
+    };
+    let hide = match (from_action, from_hidden) {
+        (Some(a), Some(b)) if a != b => {
+            return Err("action and hidden disagree".to_string());
+        }
+        (Some(a), _) => a,
+        (None, Some(b)) => b,
+        (None, None) => {
+            return Err("action (\"hide\"|\"show\") or hidden (bool) is required".to_string());
+        }
+    };
+    let models_raw = object
+        .get("models")
+        .or_else(|| object.get("model_ids"))
+        .or_else(|| object.get("modelIds"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "models must be an array of model ids".to_string())?;
+    if models_raw.is_empty() || models_raw.len() > 500 {
+        return Err("models must contain 1..=500 model ids".to_string());
+    }
+    let mut models: Vec<String> = Vec::new();
+    for model in models_raw {
+        let model = model
+            .as_str()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .ok_or_else(|| "every model id must be a non-empty string".to_string())?;
+        if model.chars().count() > 200 {
+            return Err(format!("model id '{model}' exceeds 200 characters"));
+        }
+        if !models.iter().any(|seen| seen == model) {
+            models.push(model.to_string());
+        }
+    }
+    // Exactly one selector.
+    let connection_ids = object
+        .get("connection_ids")
+        .or_else(|| object.get("connectionIds"));
+    let provider = object.get("provider");
+    let all = object.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let selectors = usize::from(connection_ids.is_some())
+        + usize::from(provider.is_some())
+        + usize::from(all);
+    if selectors != 1 {
+        return Err(
+            "exactly one selector is required: connection_ids, provider, or all: true"
+                .to_string(),
+        );
+    }
+    let selector = if all {
+        BatchVisibilitySelector::All
+    } else if let Some(provider) = provider {
+        let provider = provider
+            .as_str()
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+            .ok_or_else(|| "provider must be a non-empty string".to_string())?;
+        BatchVisibilitySelector::Provider(provider.to_string())
+    } else {
+        let ids = connection_ids
+            .and_then(Value::as_array)
+            .ok_or_else(|| "connection_ids must be an array of connection ids".to_string())?;
+        if ids.is_empty() || ids.len() > 1000 {
+            return Err("connection_ids must contain 1..=1000 ids".to_string());
+        }
+        let mut deduped: Vec<String> = Vec::new();
+        for id in ids {
+            let id = id
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "every connection id must be a non-empty string".to_string())?;
+            if !deduped.iter().any(|seen| seen == id) {
+                deduped.push(id.to_string());
+            }
+        }
+        BatchVisibilitySelector::Connections(deduped)
+    };
+    Ok(BatchVisibilityRequest { hide, models, selector })
+}
+
+/// `POST /v1/provider-connections/batch-models-visibility` — hide or show
+/// models across many connections in one validated, single-persist
+/// update (instead of one PATCH per connection). Management-gated.
+/// Body: `{action: "hide"|"show"}` (or `hidden: bool`), `models: [...]`,
+/// and exactly one selector: `connection_ids: [...]`, `provider: "..."`
+/// (all stored connections of that provider, disabled included), or
+/// `all: true`. Unknown connection / provider with no connections is a
+/// 404 and writes nothing; malformed input is a 400 and writes nothing.
+pub async fn provider_connections_batch_models_visibility(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> impl IntoResponse {
+    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+        return e.into();
+    }
+    let body: Value = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(e) => {
+            return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into();
+        }
+    };
+    let request = match parse_batch_visibility(&body) {
+        Ok(request) => request,
+        Err(message) => return crate::errors::ApiError::new(400, message).into(),
+    };
+    let outcomes = match state.provider_connections.batch_models_visibility(
+        request.hide,
+        &request.models,
+        &request.selector,
+    ) {
+        Ok(outcomes) => outcomes,
+        Err(BatchVisibilityError::UnknownConnection(id)) => {
+            return crate::errors::ApiError::new(
+                404,
+                format!("connection '{id}' not found; nothing was changed"),
+            )
+            .into();
+        }
+        Err(BatchVisibilityError::NoProviderConnections(provider)) => {
+            return crate::errors::ApiError::new(
+                404,
+                format!("provider '{provider}' has no stored connections; nothing was changed"),
+            )
+            .into();
+        }
+        Err(BatchVisibilityError::Persist(message)) => {
+            return crate::errors::ApiError::new(500, message).into();
+        }
+    };
+    let connections_updated = outcomes.iter().filter(|o| o.entries_changed > 0).count();
+    let entries_changed: usize = outcomes.iter().map(|o| o.entries_changed).sum();
+    let mut providers: Vec<String> = Vec::new();
+    for outcome in &outcomes {
+        if outcome.entries_changed > 0 && !providers.contains(&outcome.provider) {
+            providers.push(outcome.provider.clone());
+        }
+    }
+    for provider in &providers {
+        refresh_account_pool(&state, provider);
+    }
+    state.audit(
+        "provider_connection.batch_models_visibility",
+        format!(
+            "action={} models={} connections_matched={} connections_updated={} entries_changed={}",
+            if request.hide { "hide" } else { "show" },
+            request.models.len(),
+            outcomes.len(),
+            connections_updated,
+            entries_changed,
+        ),
+        true,
+    );
+    axum::Json(json!({
+        "action": if request.hide { "hide" } else { "show" },
+        "hidden": request.hide,
+        "connections_matched": outcomes.len(),
+        "connections_updated": connections_updated,
+        "models_requested": request.models.len(),
+        "entries_changed": entries_changed,
+        "results": outcomes.iter().map(|outcome| json!({
+            "connection_id": outcome.connection_id,
+            "provider": outcome.provider,
+            "hidden_models": outcome.hidden_models,
+            "changed": outcome.entries_changed > 0,
+            "entries_changed": outcome.entries_changed,
+        })).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
 pub fn refresh_account_pool(state: &Arc<AppState>, provider: &str) {
     let accounts: Vec<crate::state::AccountCredential> = state
         .provider_connections
@@ -2133,6 +2337,47 @@ mod tests {
         // A connection without an egress reports null, not an absent key.
         conn.proxy_url = None;
         assert_eq!(conn_json(&conn)["proxyUrl"], Value::Null);
+    }
+
+    #[test]
+    fn batch_visibility_body_parsing_is_strict() {
+        let ok = parse_batch_visibility(&json!({
+            "action": "hide",
+            "models": [" m1 ", "m1", "m2"],
+            "connectionIds": ["a1", "a1", "a2"],
+        }))
+        .unwrap();
+        assert!(ok.hide);
+        assert_eq!(ok.models, ["m1", "m2"], "trimmed + deduped");
+        assert_eq!(
+            ok.selector,
+            BatchVisibilitySelector::Connections(vec!["a1".into(), "a2".into()])
+        );
+        let ok = parse_batch_visibility(&json!({
+            "hidden": false, "model_ids": ["m1"], "provider": "alpha",
+        }))
+        .unwrap();
+        assert!(!ok.hide);
+        assert_eq!(ok.selector, BatchVisibilitySelector::Provider("alpha".into()));
+        let ok = parse_batch_visibility(&json!({
+            "action": "show", "hidden": false, "models": ["m1"], "all": true,
+        }))
+        .unwrap();
+        assert_eq!(ok.selector, BatchVisibilitySelector::All);
+        for (body, needle) in [
+            (json!({"models": ["m"], "all": true}), "action"),
+            (json!({"action": "toggle", "models": ["m"], "all": true}), "hide"),
+            (json!({"action": "hide", "hidden": false, "models": ["m"], "all": true}), "disagree"),
+            (json!({"action": "hide", "models": [], "all": true}), "1..=500"),
+            (json!({"action": "hide", "models": [" "], "all": true}), "non-empty"),
+            (json!({"action": "hide", "models": ["m"]}), "exactly one selector"),
+            (json!({"action": "hide", "models": ["m"], "all": true, "provider": "a"}), "exactly one selector"),
+            (json!({"action": "hide", "models": ["m"], "connection_ids": []}), "1..=1000"),
+            (json!({"action": "hide", "models": ["m"], "provider": " "}), "non-empty"),
+        ] {
+            let error = parse_batch_visibility(&body).err().unwrap();
+            assert!(error.contains(needle), "{error} should contain {needle}");
+        }
     }
 
     #[test]
