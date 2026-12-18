@@ -203,64 +203,6 @@ fn hex16(digest: &[u8]) -> String {
     out
 }
 
-/// A `Write` sink that feeds a hasher through an 8KiB buffer, so
-/// `serde_json::to_writer` can stream a value into the hash without
-/// materialising it (the old path built a String per component, copied
-/// them into one Vec, then hashed the copy — ~41us at 82KB).
-struct HashWriter {
-    hasher: Sha256,
-    buf: [u8; 8192],
-    len: usize,
-}
-
-impl HashWriter {
-    fn new() -> Self {
-        Self {
-            hasher: Sha256::new(),
-            buf: [0; 8192],
-            len: 0,
-        }
-    }
-
-    fn component(&mut self, tag: u8, value: &Value) {
-        use std::io::Write as _;
-        let _ = self.write_all(&[tag]);
-        // Serializing a Value cannot fail into an infallible sink.
-        let _ = serde_json::to_writer(&mut *self, value);
-    }
-
-    fn finish(mut self) -> String {
-        if self.len > 0 {
-            self.hasher.update(&self.buf[..self.len]);
-        }
-        hex16(&self.hasher.finalize())
-    }
-}
-
-impl std::io::Write for HashWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if data.len() >= self.buf.len() {
-            if self.len > 0 {
-                self.hasher.update(&self.buf[..self.len]);
-                self.len = 0;
-            }
-            self.hasher.update(data);
-            return Ok(data.len());
-        }
-        if self.len + data.len() > self.buf.len() {
-            self.hasher.update(&self.buf[..self.len]);
-            self.len = 0;
-        }
-        self.buf[self.len..self.len + data.len()].copy_from_slice(data);
-        self.len += data.len();
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Derive the affinity key + estimated cacheable-prefix tokens for a request.
 ///
 /// Identity precedence: explicit session id (header) > `prompt_cache_key` >
@@ -301,24 +243,22 @@ pub fn affinity_for_request(
     (AffinityKey(key), est_prefix)
 }
 
-/// Hash the stable prefix by streaming each component's JSON spelling into
-/// the hasher, tagged by component kind. (Hash values differ from the old
-/// concatenate-then-hash construction, so pins recorded before this change
-/// simply miss once and re-pin — they expire within the affinity TTL.)
+/// Hash the stable prefix: each component's JSON spelling appended to one
+/// reusable buffer, hashed once. The old path built a String per
+/// component and copied them into a Vec; streaming into the hasher
+/// through a `Write` sink was measured slower (serde_json's writer emits
+/// many small fragments). Buffer-append keeps the fast Vec serializer and
+/// the original hash values, so existing pins stay valid.
 fn stable_prefix_hash(body: &Value) -> String {
-    let mut writer = HashWriter::new();
-    let mut any = false;
+    let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
     if let Some(system) = body.get("system") {
-        writer.component(b's', system);
-        any = true;
+        let _ = serde_json::to_writer(&mut out, system);
     }
     if let Some(tools) = body.get("tools") {
-        writer.component(b't', tools);
-        any = true;
+        let _ = serde_json::to_writer(&mut out, tools);
     }
     if let Some(instructions) = body.get("instructions") {
-        writer.component(b'i', instructions);
-        any = true;
+        let _ = serde_json::to_writer(&mut out, instructions);
     }
     // OpenAI/Claude messages, Gemini contents, Responses input.
     for field in ["messages", "contents", "input"] {
@@ -328,27 +268,21 @@ fn stable_prefix_hash(body: &Value) -> String {
             // identifies the conversation.
             for item in items {
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("");
-                if role == "system" || role == "developer" {
-                    writer.component(b'm', item);
-                    any = true;
-                } else {
-                    writer.component(b'm', item);
-                    any = true;
+                let _ = serde_json::to_writer(&mut out, item);
+                if role != "system" && role != "developer" {
                     break;
                 }
             }
             break;
         }
     }
-    if !any {
+    if out.is_empty() {
         // Legacy completions prompt / unknown shape: hash a bounded head.
         if let Some(prompt) = body.get("prompt").and_then(Value::as_str) {
-            use std::io::Write as _;
-            let _ = writer.write_all(b"p");
-            let _ = writer.write_all(&prompt.as_bytes()[..prompt.len().min(4096)]);
+            out.extend_from_slice(&prompt.as_bytes()[..prompt.len().min(4096)]);
         }
     }
-    writer.finish()
+    hash_hex(&[&out])
 }
 
 fn last_message_tokens(body: &Value) -> u64 {
