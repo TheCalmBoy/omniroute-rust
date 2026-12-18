@@ -57,6 +57,12 @@
 .pq-density-compact .pq-win { font-size: 11px; }
 .pq-density-compact .ui-tbl td { padding-top: 4px; padding-bottom: 4px; }
 
+.pq-pool { display: grid; gap: 6px; }
+.pq-pool .pq-bar { margin-left: 0; width: 100%; height: 8px; }
+.pq-pool-models { display: grid; gap: 4px; font-size: var(--fs-2); }
+.pq-pool-model { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+.pq-pool-model .num { margin-left: auto; font-variant-numeric: tabular-nums; }
+
 @media (max-width: 860px) {
   #pq-toolbar { flex-wrap: wrap; }
   .pq-search { flex: 1 1 100%; max-width: none; }
@@ -242,6 +248,78 @@
     return 'resets in ' + (h ? h + 'h ' : '') + m + 'm';
   }
 
+
+  // Shared-pool quotas (e.g. Cloudflare Neurons): one pool drained by many
+  // models at different rates. The backend does not send pools yet
+  // (PER-MODEL-QUOTA.md), so this renderer is gated on optional `pools[]`
+  // on account-quota rows and renders nothing until the API supplies it —
+  // no hard-coded limits or rates in the dashboard. Aggregate is per
+  // provider + unit only, deduped by poolId so a shared credential is
+  // never double-counted. Estimated requests are labelled with their basis.
+  function poolCardsHtml(acctRows) {
+    const byKey = new Map();
+    for (const a of acctRows) {
+      for (const pool of (a.pools || [])) {
+        if (!pool || pool.used == null || pool.limit == null || !pool.unit) continue;
+        const provider = (a.providers || [])[0] || 'unknown provider';
+        const key = provider + '\u0000' + pool.unit;
+        if (!byKey.has(key)) byKey.set(key, { provider, unit: pool.unit, label: pool.label || pool.unit,
+          used: 0, limit: 0, accounts: 0, resetsAtMs: pool.resetsAtMs, source: pool.source,
+          models: new Map(), seen: new Set() });
+        const agg = byKey.get(key);
+        const dedupe = pool.poolId || (provider + ':' + agg.accounts);
+        if (agg.seen.has(dedupe)) continue;
+        agg.seen.add(dedupe);
+        agg.used += Number(pool.used) || 0;
+        agg.limit += Number(pool.limit) || 0;
+        agg.accounts += 1;
+        if (pool.resetsAtMs && (!agg.resetsAtMs || pool.resetsAtMs < agg.resetsAtMs)) agg.resetsAtMs = pool.resetsAtMs;
+        for (const m of (pool.models || [])) {
+          if (m && m.model && !agg.models.has(m.model)) agg.models.set(m.model, m);
+        }
+      }
+    }
+    if (!byKey.size) return '';
+    const fmt = (n) => Math.round(Number(n) || 0).toLocaleString('en-US');
+    const cards = [...byKey.values()]
+      .map((agg) => ({ ...agg, remaining: Math.max(0, agg.limit - agg.used),
+        pctLeft: agg.limit ? Math.max(0, Math.round((1 - agg.used / agg.limit) * 100)) : null }))
+      .sort((a, b) => (a.pctLeft == null ? 101 : a.pctLeft) - (b.pctLeft == null ? 101 : b.pctLeft))
+      .map((agg) => {
+        const models = [...agg.models.values()]
+          .map((m) => {
+            const perReq = ((Number(m.unitPerMillionIn) || 0) * 500
+              + (Number(m.unitPerMillionOut) || 0) * 300) / 1e6;
+            return { ...m, perReq, est: perReq > 0 ? Math.floor(agg.remaining / perReq) : null };
+          })
+          .sort((a, b) => b.perReq - a.perReq);
+        const shown = models.slice(0, 6);
+        const rateAsOf = models.map((m) => m.rateAsOfMs).filter(Boolean)[0];
+        return `<div class="pq-agg-card pq-pool">
+          <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
+            <b>${esc(agg.provider)} · ${esc(agg.label)}</b>
+            <span class="ui-muted ui-small">shared pool across ${agg.accounts} account${agg.accounts === 1 ? '' : 's'} · every model below drains the same pool</span>
+            ${agg.source === 'estimated' ? '<span class="ui-chip warn">estimated</span>' : ''}
+            ${agg.remaining <= 0 && agg.source !== 'estimated' ? '<span class="ui-chip err">exhausted</span>' : ''}
+            <span class="num" style="margin-left:auto"><b>${fmt(agg.remaining)} / ${fmt(agg.limit)} ${esc(agg.unit)} left${agg.pctLeft == null ? '' : ' · ' + agg.pctLeft + '%'}</b></span>
+          </div>
+          <span class="pq-bar ${agg.pctLeft != null && agg.pctLeft <= 10 ? 'critical' : agg.pctLeft != null && agg.pctLeft <= 25 ? 'warning' : ''}"><span style="width:${agg.pctLeft == null ? 0 : agg.pctLeft}%"></span></span>
+          <span class="ui-muted ui-small">${fmt(agg.used)} ${esc(agg.unit)} used${agg.resetsAtMs ? ' · ' + esc(resetText(agg.resetsAtMs)) : ''}${agg.source ? ' · source ' + esc(agg.source) : ''}</span>
+          ${shown.length ? `<div class="pq-pool-models">${shown.map((m) => `<div class="pq-pool-model">
+              <span>${esc(m.model)}</span>
+              <span class="ui-muted">${fmt(m.unitPerMillionIn)} in · ${fmt(m.unitPerMillionOut)} out ${esc(agg.unit)}/1M tokens${m.rpmCap ? ' · ' + fmt(m.rpmCap) + ' rpm cap' : ''}</span>
+              <span class="num">${m.est == null ? '' : '≈ ' + fmt(m.est) + ' requests left <span class="ui-chip">estimated</span>'}</span>
+            </div>`).join('')}
+            ${models.length > shown.length ? `<div class="ui-muted ui-small">+${models.length - shown.length} more models drain this pool</div>` : ''}
+            <div class="ui-muted ui-small">Estimated at 500 input / 300 output tokens per request${rateAsOf ? ' · rates as of ' + esc(new Date(rateAsOf).toISOString().slice(0, 10)) : ''}. A bigger model drains the pool faster — requests left depends on which model you call.</div>
+          </div>` : ''}
+        </div>`;
+      });
+    return `<div class="ui-card"><div class="ui-card-head"><h2>Shared pools</h2>
+      <span class="ui-muted ui-small">one pool, many models — per provider + unit, never combined across providers</span></div>
+      <div class="ui-card-body"><div class="pq-agg">${cards.join('')}</div></div></div>`;
+  }
+
   function detailHtml() {
     if (state.detailError) return `<div class="ui-card"><div class="ui-card-body"><div class="ui-error" role="alert">${esc(state.detailError)}</div></div></div>`;
     const d = state.detail;
@@ -402,7 +480,7 @@
         <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button><button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button></div>
         <div class="ui-card-body"><div class="ui-empty">${icon('account_balance_wallet')}<div>No per-account quota windows reported yet.</div></div></div></div>`;
 
-    return `<div class="pq-detail">${acct}</div>`;
+    return `<div class="pq-detail">${poolCardsHtml(acctRows)}${acct}</div>`;
   }
 
   async function loadDetail() {
