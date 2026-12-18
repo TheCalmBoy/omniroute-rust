@@ -23,6 +23,11 @@
     ['least-used', 'Least used', 'Prefer the target with the fewest requests.'],
     ['p2c', 'Power of two', 'Sample two targets, take the faster one.'],
     ['cost-optimized', 'Cost optimised', 'Prefer the cheapest reachable target.'],
+    ['context-optimized', 'Context optimised', 'Prefer the target with the largest context window.'],
+    ['smart', 'Smart', 'Score cache affinity, quota headroom, load and latency.'],
+    ['cache-optimized', 'Cache optimised', 'Smart scoring, keeping conversations on their warm prompt cache.'],
+    ['quota-weighted', 'Quota weighted', 'Smart scoring, weighted by remaining quota headroom.'],
+    ['reset-aware', 'Reset aware', 'Smart scoring; quota headroom stands in for reset-window order.'],
     ['lkgp', 'Last known good', 'Stay on the provider that answered last.'],
     ['auto', 'Auto', 'Score every connected provider on every request.'],
   ];
