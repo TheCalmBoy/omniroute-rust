@@ -677,24 +677,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         const related = rows.filter((x) => keyOf(x) !== keyOf(r) &&
           (modelOf(x) === modelOf(r) || providerOf(x) === providerOf(r) ||
            (r.requester && x.requester === r.requester))).slice(0, 12);
-        const tabs = [['overview','Overview'],['conversation','Conversation'],
+        const tabs = [['overview','Overview'],
           ['payload','Payload'],['related','Related (' + related.length + ')']];
         const tabBar = html`<div class="lg-dtabs" role="tablist" aria-label="Request detail sections">
           ${tabs.map(([k,label]) => html`<button type="button" role="tab" key=${k}
             aria-selected=${String(detailTab === k)} onClick=${() => setDetailTab(k)}>${label}</button>`)}
         </div>`;
-        if (detailTab === 'conversation') return html`${tabBar}
-          <div class="obs-kv">
-            ${kv('Asked for', r.model || '—')}
-            ${kv('Served as', r.routed_model || r.model || '—')}
-            ${kv('Via', providerOf(r) + (r.account ? ' · ' + r.account : ''))}
-            ${kv('Endpoint', r.endpoint || '—')}
-            ${kv('Stream', r.stream ? 'streamed reply' : 'single reply')}
-            ${kv('Reasoning effort', r.reasoning_effort || '—')}
-            ${kv('Tokens', fmtExact(r.prompt_tokens) + ' in → ' + fmtExact(r.completion_tokens) + ' out')}
-            ${kv('Outcome', st + ' ' + (STATUS_TEXT[st] || '') + ' · ' + nMs(lat))}
-          </div>
-          <div class="obs-note" style="margin-top:var(--sp-3)">The log keeps no message bodies, so the conversation itself is not stored — this is everything recorded about the exchange, nothing inferred.</div>`;
         if (detailTab === 'payload') return html`${tabBar}
           <div class="obs-json">
             <div class="obs-sec-h">Request JSON
@@ -747,6 +735,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             ${kv('Tokens saved', N(r.tokens_saved) ? fmtExact(r.tokens_saved) : '—')}
             ${kv('Compressed', r.compressed ? `yes · ${fmtExact(r.tokens_saved)} tokens saved` : 'no')}
           </div>
+          <div class="obs-note" style="margin-top:var(--sp-3)">Message bodies are not stored in the log — this is everything recorded about the exchange.</div>
           <div class="obs-sec-h">Timing <span class="obs-note">across ${fmtExact(stats.n)} filtered requests</span></div>
           <div class="obs-kv">
             ${kv('Total latency', nMs(lat))}
