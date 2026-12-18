@@ -3,6 +3,8 @@
 
 use serde_json::{json, Value};
 
+use crate::translate::openai_claude::{clamped_param, tool_arguments_object};
+
 // ---------- request: openai → gemini ----------
 
 /// Convert an openai `image_url` part into a gemini part: data URLs become
@@ -161,9 +163,12 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
             match role {
                 "system" | "developer" => {
-                    system_text.push(crate::translate::openai_claude::flatten_content(
+                    let text = crate::translate::openai_claude::flatten_content(
                         &msg["content"],
-                    ));
+                    );
+                    if !text.is_empty() {
+                        system_text.push(text);
+                    }
                 }
                 "assistant" => {
                     let mut parts: Vec<Value> = Vec::new();
@@ -181,23 +186,26 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
                     if let Some(tcs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
                         for tc in tcs {
                             let f = tc.get("function").cloned().unwrap_or(json!({}));
-                            let args: Value = f
-                                .get("arguments")
-                                .and_then(|a| a.as_str())
-                                .and_then(|s| serde_json::from_str(s).ok())
-                                .unwrap_or(json!({}));
-                            parts.push(json!({"functionCall": {"name": f.get("name").cloned().unwrap_or(json!("")), "args": args}}));
+                            parts.push(json!({"functionCall": {"name": f.get("name").cloned().unwrap_or(json!("")), "args": tool_arguments_object(f.get("arguments"))}}));
                         }
+                    }
+                    // Legacy single `function_call` (pre-tool_calls clients).
+                    if let Some(fc) = msg.get("function_call") {
+                        parts.push(json!({"functionCall": {
+                            "name": fc.get("name").cloned().unwrap_or(json!("")),
+                            "args": tool_arguments_object(fc.get("arguments")),
+                        }}));
                     }
                     contents.push(json!({"role": "model", "parts": parts}));
                 }
-                "tool" => {
+                "tool" | "function" => {
                     // The name the *model* declared, not the id it never saw.
                     let name = msg
                         .get("tool_call_id")
                         .and_then(|v| v.as_str())
                         .and_then(|id| call_name.get(id).cloned())
                         .map(Value::String)
+                        .or_else(|| msg.get("name").cloned())
                         .unwrap_or_else(|| msg.get("tool_call_id").cloned().unwrap_or(json!("")));
                     contents.push(json!({
                         "role": "user",
@@ -212,7 +220,15 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
                             for p in pieces {
                                 let t = p.get("type").and_then(|x| x.as_str()).unwrap_or("text");
                                 match t {
-                                    "text" => parts.push(json!({"text": p.get("text").cloned().unwrap_or(json!(""))})),
+                                    "text" | "input_text" | "output_text" => parts.push(json!({"text": p.get("text").cloned().unwrap_or(json!(""))})),
+                                    "input_image" => {
+                                        // Responses spelling: image_url is a
+                                        // bare string on the part itself.
+                                        let wrapped = json!({"image_url": {"url": p.get("image_url").cloned().unwrap_or(json!(""))}});
+                                        if let Some(part) = openai_image_to_gemini_part(&wrapped) {
+                                            parts.push(part);
+                                        }
+                                    }
                                     "image_url" => {
                                         if let Some(part) = openai_image_to_gemini_part(p) {
                                             parts.push(part);
@@ -263,7 +279,35 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
         }
     }
 
-    let mut out = json!({"contents": contents});
+    // Gemini rejects a content with empty `parts`, and multi-turn requests
+    // must alternate user/model: consecutive tool results (one OpenAI `tool`
+    // message each) or back-to-back user turns otherwise 400. Drop empty
+    // turns and merge same-role neighbours, concatenating parts — several
+    // functionResponse parts in one user content is the documented shape.
+    let mut merged: Vec<Value> = Vec::new();
+    for content in contents {
+        let parts = content
+            .get("parts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if parts.is_empty() {
+            continue;
+        }
+        let role = content.get("role").cloned().unwrap_or(json!("user"));
+        if let Some(last) = merged.last_mut() {
+            if last.get("role") == Some(&role) {
+                if let Some(last_parts) =
+                    last.get_mut("parts").and_then(Value::as_array_mut)
+                {
+                    last_parts.extend(parts);
+                    continue;
+                }
+            }
+        }
+        merged.push(json!({"role": role, "parts": parts}));
+    }
+    let mut out = json!({"contents": merged});
     if !system_text.is_empty() {
         out["systemInstruction"] = json!({"parts": [{"text": system_text.join("\n")}]});
     }
@@ -295,21 +339,62 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
         }
     }
     let mut cfg = json!({});
-    if let Some(t) = body.get("temperature") {
-        cfg["temperature"] = t.clone();
+    if let Some(t) = clamped_param(body.get("temperature"), 0.0, 2.0) {
+        cfg["temperature"] = t;
     }
-    if let Some(tp) = body.get("top_p") {
-        cfg["topP"] = tp.clone();
+    if let Some(tp) = clamped_param(body.get("top_p"), 0.0, 1.0) {
+        cfg["topP"] = tp;
     }
-    // F5: read both spellings, only emit when the client actually asked, and
-    // clamp to the endpoint/model ceiling (translator-explicit-max-tokens-cap).
+    if let Some(k) = body.get("top_k").and_then(Value::as_i64).filter(|k| *k > 0) {
+        cfg["topK"] = json!(k);
+    }
+    if let Some(seed) = body.get("seed").and_then(Value::as_i64) {
+        cfg["seed"] = json!(seed);
+    }
+    // Gemini generationConfig carries both penalties natively; they were
+    // dropped, so a client tuning repetition got default behaviour.
+    if let Some(p) = clamped_param(body.get("presence_penalty"), -2.0, 2.0) {
+        cfg["presencePenalty"] = p;
+    }
+    if let Some(p) = clamped_param(body.get("frequency_penalty"), -2.0, 2.0) {
+        cfg["frequencyPenalty"] = p;
+    }
+    // JSON mode: without this a `response_format` client got free-form
+    // prose (often fenced) and its JSON parser failed downstream.
+    if let Some(format) = body.get("response_format") {
+        match format.get("type").and_then(Value::as_str) {
+            Some("json_object") => {
+                cfg["responseMimeType"] = json!("application/json");
+            }
+            Some("json_schema") => {
+                cfg["responseMimeType"] = json!("application/json");
+                if let Some(schema) = format.pointer("/json_schema/schema") {
+                    cfg["responseSchema"] = sanitize_tool_schema(schema);
+                }
+            }
+            _ => {}
+        }
+    }
+    // F5: read all spellings (max_output_tokens is the Responses name and
+    // arrives here via replayed bodies), only emit when the client actually
+    // asked, and clamp to the endpoint/model ceiling.
     if let Some(req) = body
         .get("max_tokens")
         .or_else(|| body.get("max_completion_tokens"))
+        .or_else(|| body.get("max_output_tokens"))
     {
         if crate::translate::helpers::is_positive_cap(req) {
+            // adjust_max_tokens does not read max_output_tokens; normalise
+            // the spelling first so an explicit cap is honoured, not
+            // replaced by the 64000 default.
+            let mut cap_body = body.clone();
+            if cap_body.get("max_tokens").is_none()
+                && cap_body.get("max_completion_tokens").is_none()
+            {
+                cap_body["max_tokens"] = req.clone();
+            }
             let mt = crate::translate::helpers::adjust_max_tokens(
-                body,
+                &cap_body,
                 crate::translate::helpers::MaxTokensOptions {
                     honor_explicit_cap: true,
                 },
@@ -322,13 +407,40 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
         }
     }
     if let Some(stop) = body.get("stop") {
-        match stop {
-            Value::String(s) => cfg["stopSequences"] = json!([s]),
-            Value::Array(_) => cfg["stopSequences"] = stop.clone(),
-            _ => {}
+        // Gemini accepts at most 5 stop sequences and rejects empty ones.
+        let seqs: Vec<Value> = match stop {
+            Value::String(s) if !s.is_empty() => vec![json!(s)],
+            Value::Array(a) => a
+                .iter()
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                .take(5)
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !seqs.is_empty() {
+            cfg["stopSequences"] = Value::Array(seqs);
         }
     }
-    if let Some(reasoning) = body.get("reasoning") {
+    let effort_none = body
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("none"))
+        || body
+            .pointer("/reasoning/effort")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.eq_ignore_ascii_case("none"))
+        || body.pointer("/reasoning/enabled").and_then(Value::as_bool) == Some(false);
+    if effort_none {
+        // thinkingBudget 0 disables thinking where the model allows it
+        // (Flash); Pro models reject 0, so omit the config there instead
+        // of turning "no reasoning" into a 400. Previously "none" fell
+        // through to a 1024 budget and switched reasoning on.
+        let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+        if !model.to_ascii_lowercase().contains("pro") {
+            cfg["thinkingConfig"] = json!({"thinkingBudget": 0});
+        }
+    } else if let Some(reasoning) = body.get("reasoning") {
         if reasoning
             .get("enabled")
             .and_then(|v| v.as_bool())
@@ -364,6 +476,40 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
     out
 }
 
+/// Gemini `usageMetadata` → OpenAI usage. Thinking tokens
+/// (`thoughtsTokenCount`) are billed output but are not in
+/// `candidatesTokenCount`; omitting them undercounts completion and the
+/// total. Cached prompt tokens surface as `prompt_tokens_details`.
+fn gemini_usage_to_openai(u: &Value) -> Value {
+    let prompt = u.get("promptTokenCount").and_then(Value::as_i64).unwrap_or(0);
+    let candidates = u
+        .get("candidatesTokenCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let thoughts = u.get("thoughtsTokenCount").and_then(Value::as_i64).unwrap_or(0);
+    let completion = candidates + thoughts;
+    let total = u
+        .get("totalTokenCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(prompt + completion);
+    let mut usage = json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+    });
+    if let Some(cached) = u
+        .get("cachedContentTokenCount")
+        .and_then(Value::as_i64)
+        .filter(|c| *c > 0)
+    {
+        usage["prompt_tokens_details"] = json!({"cached_tokens": cached});
+    }
+    if thoughts > 0 {
+        usage["completion_tokens_details"] = json!({"reasoning_tokens": thoughts});
+    }
+    usage
+}
+
 // ---------- response: gemini (JSON) → openai (JSON) ----------
 
 pub fn gemini_response_to_openai(g: &Value, model: &str) -> Value {
@@ -374,13 +520,21 @@ pub fn gemini_response_to_openai(g: &Value, model: &str) -> Value {
         .cloned()
         .unwrap_or(json!({}));
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut media_parts: Vec<Value> = Vec::new();
     let mut tc_idx = 0usize;
     if let Some(parts) = cand.pointer("/content/parts").and_then(|p| p.as_array()) {
         for p in parts {
             if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
-                text.push_str(t);
+                // Thought-summary parts are reasoning, not the answer;
+                // mixing them into content leaks chain-of-thought into
+                // the reply the user reads (and replays as history).
+                if p.get("thought").and_then(Value::as_bool) == Some(true) {
+                    reasoning.push_str(t);
+                } else {
+                    text.push_str(t);
+                }
             }
             // inlineData/fileData were dropped on the way back; media that the
             // model emitted must survive the response lane too.
@@ -400,11 +554,14 @@ pub fn gemini_response_to_openai(g: &Value, model: &str) -> Value {
             }
         }
     }
+    let has_tool_calls = !tool_calls.is_empty();
     let mut message = json!({"role": "assistant"});
     if media_parts.is_empty() {
         // No media: keep the legacy plain-string content exactly as before.
         if !text.is_empty() {
             message["content"] = Value::String(text);
+        } else if has_tool_calls {
+            message["content"] = Value::Null;
         }
     } else {
         // Mixed/media-only content must become an OpenAI content array;
@@ -416,14 +573,34 @@ pub fn gemini_response_to_openai(g: &Value, model: &str) -> Value {
         blocks.extend(media_parts);
         message["content"] = Value::Array(blocks);
     }
-    if !tool_calls.is_empty() {
+    if has_tool_calls {
         message["tool_calls"] = Value::Array(tool_calls);
     }
-    let finish = map_gemini_finish(
-        cand.get("finishReason")
-            .and_then(|f| f.as_str())
-            .unwrap_or("STOP"),
-    );
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = json!(reasoning);
+    }
+    // Gemini reports STOP even when the turn ends in function calls;
+    // OpenAI clients dispatch tools on finish_reason "tool_calls".
+    // A blocked prompt arrives with no candidates at all and only
+    // `promptFeedback.blockReason` — that is a content filter, not an
+    // empty successful reply.
+    let blocked = g
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+        .is_some_and(|r| !r.is_empty() && r != "BLOCK_REASON_UNSPECIFIED");
+    let finish = if blocked && cand.get("finishReason").is_none() {
+        "content_filter"
+    } else if has_tool_calls
+        && cand.get("finishReason").and_then(Value::as_str) == Some("STOP")
+    {
+        "tool_calls"
+    } else {
+        map_gemini_finish(
+            cand.get("finishReason")
+                .and_then(|f| f.as_str())
+                .unwrap_or("STOP"),
+        )
+    };
     let usage = g.get("usageMetadata").cloned().unwrap_or(json!({}));
     json!({
         "id": format!("chatcmpl-gemini-{}", g.get("responseId").and_then(|r| r.as_str()).unwrap_or("0")),
@@ -431,10 +608,7 @@ pub fn gemini_response_to_openai(g: &Value, model: &str) -> Value {
         "created": 0,
         "model": model,
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-        "usage": {
-            "prompt_tokens": usage.get("promptTokenCount").cloned().unwrap_or(json!(0)),
-            "completion_tokens": usage.get("candidatesTokenCount").cloned().unwrap_or(json!(0)),
-        }
+        "usage": gemini_usage_to_openai(&usage)
     })
 }
 
@@ -442,7 +616,10 @@ pub fn map_gemini_finish(fr: &str) -> &'static str {
     match fr {
         "STOP" => "stop",
         "MAX_TOKENS" => "length",
-        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => "content_filter",
+        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
+        | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" => {
+            "content_filter"
+        }
         _ => "stop",
     }
 }
@@ -466,14 +643,45 @@ pub fn gemini_stream_to_openai_chunks(
     state: &mut GeminiStreamState,
 ) -> Vec<Value> {
     let mut chunks = Vec::new();
-    let Some(cands) = data.get("candidates").and_then(|c| c.as_array()) else {
+    if let Some(u) = data.get("usageMetadata") {
+        state.usage = Some(gemini_usage_to_openai(u));
+    }
+    // A blocked prompt streams back with no candidates, only
+    // promptFeedback: surface it as a content_filter finish instead of an
+    // empty stream the pump then reports as a failed turn.
+    let blocked = data
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+        .is_some_and(|r| !r.is_empty() && r != "BLOCK_REASON_UNSPECIFIED");
+    let cands = data
+        .get("candidates")
+        .and_then(|c| c.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if cands.is_empty() && blocked && state.finish.is_none() {
+        state.finish = Some("content_filter".to_string());
+        let mut chunk = openai_chunk(
+            chunk_id,
+            created,
+            model,
+            json!({}),
+            Some("content_filter".to_string()),
+        );
+        if let Some(u) = &state.usage {
+            chunk["usage"] = u.clone();
+        }
+        chunks.push(chunk);
         return chunks;
-    };
-    for cand in cands {
-        let Some(parts) = cand.pointer("/content/parts").and_then(|p| p.as_array()) else {
-            continue;
-        };
-        for part in parts {
+    }
+    for cand in &cands {
+        // A candidate can carry finishReason with no content at all
+        // (SAFETY/MAX_TOKENS before any part); skipping it lost the finish.
+        let parts = cand
+            .pointer("/content/parts")
+            .and_then(|p| p.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for part in &parts {
             let text = part.get("text").and_then(|t| t.as_str()).unwrap_or("");
             if !text.is_empty() {
                 let mut delta = json!({});
@@ -481,7 +689,11 @@ pub fn gemini_stream_to_openai_chunks(
                     delta["role"] = json!("assistant");
                     state.role_sent = true;
                 }
-                delta["content"] = json!(text);
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    delta["reasoning_content"] = json!(text);
+                } else {
+                    delta["content"] = json!(text);
+                }
                 chunks.push(openai_chunk(chunk_id, created, model, delta, None));
             }
             if let Some(fc) = part.get("functionCall") {
@@ -500,14 +712,28 @@ pub fn gemini_stream_to_openai_chunks(
             }
         }
         if let Some(fr) = cand.get("finishReason").and_then(|f| f.as_str()) {
-            state.finish = Some(map_gemini_finish(fr).to_string());
+            // Gemini says STOP for tool-call turns too.
+            let finish = if fr == "STOP" && state.tool_count > 0 {
+                "tool_calls"
+            } else {
+                map_gemini_finish(fr)
+            };
+            state.finish = Some(finish.to_string());
+            // The finish (and usage) used to be recorded in state and then
+            // never emitted: OpenAI clients saw [DONE] with no
+            // finish_reason chunk and no usage at all on this lane.
+            let mut chunk = openai_chunk(
+                chunk_id,
+                created,
+                model,
+                json!({}),
+                Some(finish.to_string()),
+            );
+            if let Some(u) = &state.usage {
+                chunk["usage"] = u.clone();
+            }
+            chunks.push(chunk);
         }
-    }
-    if let Some(u) = data.get("usageMetadata") {
-        state.usage = Some(json!({
-            "prompt_tokens": u.get("promptTokenCount").cloned().unwrap_or(json!(0)),
-            "completion_tokens": u.get("candidatesTokenCount").cloned().unwrap_or(json!(0)),
-        }));
     }
     chunks
 }
@@ -847,5 +1073,151 @@ mod tool_choice_mapping_tests {
             out["toolConfig"]["functionCallingConfig"]["mode"], "AUTO",
             "an absent tool_choice must not change the default"
         );
+    }
+}
+
+#[cfg(test)]
+mod api_compat_edge_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_mode_and_sampling_params_reach_generation_config() {
+        let g = openai_request_to_gemini(&json!({
+            "model": "gemini-2.5-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 2.5, "top_p": 1.4, "top_k": 20, "seed": 7,
+            "presence_penalty": 0.5, "frequency_penalty": -0.5,
+            "max_output_tokens": 123,
+            "stop": ["a", "b", "c", "d", "e", "f", ""],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "r", "schema": {"type": "object",
+                    "properties": {"x": {"type": "string", "additionalProperties": false}}}
+            }}
+        }));
+        let cfg = &g["generationConfig"];
+        assert_eq!(cfg["temperature"], 2.0);
+        assert_eq!(cfg["topP"], 1.0);
+        assert_eq!(cfg["topK"], 20);
+        assert_eq!(cfg["seed"], 7);
+        assert_eq!(cfg["presencePenalty"], 0.5);
+        assert_eq!(cfg["frequencyPenalty"], -0.5);
+        assert_eq!(cfg["maxOutputTokens"], 123);
+        assert_eq!(cfg["stopSequences"].as_array().unwrap().len(), 5);
+        assert_eq!(cfg["responseMimeType"], "application/json");
+        assert_eq!(cfg["responseSchema"]["type"], "object");
+    }
+
+    #[test]
+    fn reasoning_none_disables_thinking_on_flash_but_not_pro() {
+        let g = openai_request_to_gemini(&json!({
+            "model": "gemini-2.5-flash", "reasoning_effort": "none",
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        assert_eq!(
+            g["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0
+        );
+        let g = openai_request_to_gemini(&json!({
+            "model": "gemini-2.5-pro", "reasoning_effort": "none",
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        assert!(g["generationConfig"].get("thinkingConfig").is_none());
+    }
+
+    #[test]
+    fn consecutive_same_role_turns_merge_and_empty_turns_drop() {
+        let g = openai_request_to_gemini(&json!({
+            "messages": [
+                {"role": "user", "content": "run both"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "1"},
+                {"role": "tool", "tool_call_id": "c2", "content": "2"},
+                {"role": "assistant", "content": ""}
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "a"}},
+                {"type": "function", "function": {"name": "b"}}
+            ]
+        }));
+        let contents = g["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3, "contents: {contents:?}");
+        assert_eq!(contents[2]["role"], "user");
+        let parts = contents[2]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["functionResponse"]["name"], "a");
+        assert_eq!(parts[1]["functionResponse"]["name"], "b");
+    }
+
+    #[test]
+    fn thought_parts_are_reasoning_and_tool_turn_finishes_as_tool_calls() {
+        let o = gemini_response_to_openai(&json!({
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [
+                {"text": "secret plan", "thought": true},
+                {"functionCall": {"name": "f", "args": {"a": 1}}}
+            ]}}],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5,
+                              "thoughtsTokenCount": 7, "totalTokenCount": 22,
+                              "cachedContentTokenCount": 4}
+        }), "gemini-2.5-flash");
+        let msg = &o["choices"][0]["message"];
+        assert_eq!(msg["reasoning_content"], "secret plan");
+        assert!(msg["content"].is_null());
+        assert_eq!(o["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(o["usage"]["completion_tokens"], 12);
+        assert_eq!(o["usage"]["total_tokens"], 22);
+        assert_eq!(o["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        assert_eq!(
+            o["usage"]["completion_tokens_details"]["reasoning_tokens"], 7
+        );
+    }
+
+    #[test]
+    fn blocked_prompt_is_a_content_filter_not_an_empty_success() {
+        let o = gemini_response_to_openai(&json!({
+            "promptFeedback": {"blockReason": "SAFETY"}
+        }), "gemini-2.5-flash");
+        assert_eq!(o["choices"][0]["finish_reason"], "content_filter");
+    }
+
+    #[test]
+    fn stream_emits_finish_and_usage_chunks() {
+        let mut st = GeminiStreamState::default();
+        let chunks = gemini_stream_to_openai_chunks(&json!({
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [
+                {"text": "thinking", "thought": true},
+                {"text": "hi"},
+                {"functionCall": {"name": "f", "args": {}}}
+            ]}}],
+            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 8,
+                              "thoughtsTokenCount": 2, "totalTokenCount": 13}
+        }), "m", "id1", 0, &mut st);
+        assert_eq!(
+            chunks[0]["choices"][0]["delta"]["reasoning_content"], "thinking"
+        );
+        let last = chunks.last().unwrap();
+        assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(last["usage"]["completion_tokens"], 10);
+        assert_eq!(last["usage"]["total_tokens"], 13);
+        assert_eq!(st.finish.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn stream_finish_without_content_parts_is_not_lost() {
+        let mut st = GeminiStreamState::default();
+        let chunks = gemini_stream_to_openai_chunks(&json!({
+            "candidates": [{"finishReason": "SAFETY"}]
+        }), "m", "id1", 0, &mut st);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0]["choices"][0]["finish_reason"], "content_filter");
+
+        let mut st = GeminiStreamState::default();
+        let chunks = gemini_stream_to_openai_chunks(&json!({
+            "promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}
+        }), "m", "id1", 0, &mut st);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0]["choices"][0]["finish_reason"], "content_filter");
     }
 }
