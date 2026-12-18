@@ -443,6 +443,10 @@ pub struct Applied {
     pub stats: Option<CompressionStats>,
     /// `X-OmniRoute-Compression` response header value
     pub response_header: Option<String>,
+    /// `estimate_body_tokens` of `body`, when the apply pass already had to
+    /// compute it (auto-trigger probe or stats). Lets the caller reuse the
+    /// number instead of re-walking the body; `None` means not computed.
+    pub body_tokens: Option<i64>,
 }
 
 /// llmtrim's auto-revert gate, factored out so it can be tested directly.
@@ -462,58 +466,125 @@ pub fn revert_if_grew(out: &mut Value, body: &Value, stats: &mut CompressionStat
     }
 }
 
+/// Would `resolve_mode` decide without looking at the token estimate?
+/// Mirrors its first two steps: master switch off, or a request header that
+/// names a mode outright. Only the auto-trigger step reads the estimate, so
+/// when this holds (or no auto-trigger is configured) the body is never
+/// walked just to learn compression is off — the common case, since
+/// compression is opt-in.
+fn mode_decided_without_estimate(config: &CompressionConfig, header: Option<&str>) -> bool {
+    if !config.enabled || config.auto_trigger_tokens <= 0 {
+        return true;
+    }
+    let Some(h) = header.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let lower = h.to_ascii_lowercase();
+    lower == "off"
+        || lower == "default"
+        || lower
+            .strip_prefix("lrc:")
+            .is_some_and(|rest| lrc::Profile::parse(rest).is_some())
+        || CompressionMode::parse(&lower).is_some()
+}
+
+/// Resolve the plan, estimating the body only when the auto-trigger needs
+/// the number. Returns the estimate when computed, for stats/reuse.
+fn plan(
+    body: &Value,
+    config: &CompressionConfig,
+    header: Option<&str>,
+) -> (CompressionMode, PlanSource, Option<i64>) {
+    let estimated = if mode_decided_without_estimate(config, header) {
+        None
+    } else {
+        Some(estimate_body_tokens(body))
+    };
+    let (mode, source) = resolve_mode(config, header, estimated.unwrap_or(0));
+    (mode, source, estimated)
+}
+
 /// Apply compression to an inbound chat body (pre-upstream-translation).
 /// Engines operate on the `messages` array; claude `system` field passes
 /// through untouched (the original preserves the system prompt separately).
 pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> Applied {
-    let (mode, source) = resolve_mode(config, header, estimate_body_tokens(body));
-    // per-request LRC profile override (`x-omniroute-compression: lrc:<profile>`)
-    let request_profile = header
-        .map(|h| h.trim().to_ascii_lowercase())
-        .and_then(|h| {
-            h.strip_prefix("lrc:")
-                .and_then(lrc::Profile::parse)
-                .or_else(|| CompressionMode::legacy_profile(&h).and_then(lrc::Profile::parse))
-        });
-    if mode == CompressionMode::Off {
+    let (mode, source, estimated) = plan(body, config, header);
+    if mode == CompressionMode::Off || !body.get("messages").is_some_and(Value::is_array) {
+        // No engine runs: one clone for the owned result, no estimate walk
+        // beyond what the plan already needed.
         return Applied {
             body: body.clone(),
             mode,
             source,
             stats: None,
-            response_header: None,
+            response_header: (mode != CompressionMode::Off)
+                .then(|| format!("{}; source=skipped", mode.as_str())),
+            body_tokens: estimated,
         };
     }
+    apply_engine(body.clone(), config, header, mode, source, estimated)
+}
 
-    let messages_key = body.get("messages").is_some_and(Value::is_array);
-    if !messages_key {
-        // responses/unknown shapes: engine no-op (documented divergence)
+/// [`apply`] for a caller that owns the body: when no engine runs the body
+/// is handed back as-is — no clone, no estimate — which makes the
+/// compression-off request path free.
+pub fn apply_owned(body: Value, config: &CompressionConfig, header: Option<&str>) -> Applied {
+    let (mode, source, estimated) = plan(&body, config, header);
+    if mode == CompressionMode::Off || !body.get("messages").is_some_and(Value::is_array) {
         return Applied {
-            body: body.clone(),
+            body,
             mode,
             source,
             stats: None,
-            response_header: Some(format!("{}; source=skipped", mode.as_str())),
+            response_header: (mode != CompressionMode::Off)
+                .then(|| format!("{}; source=skipped", mode.as_str())),
+            body_tokens: estimated,
         };
     }
+    apply_engine(body, config, header, mode, source, estimated)
+}
 
-    let mut out = body.clone();
+/// Run the selected engine over an owned body that has a `messages` array.
+fn apply_engine(
+    body: Value,
+    config: &CompressionConfig,
+    header: Option<&str>,
+    mode: CompressionMode,
+    source: PlanSource,
+    estimated: Option<i64>,
+) -> Applied {
+    // The auto-trigger probe already measured the original body; stats
+    // reuse that number instead of walking it a second time.
+    let original_tokens = estimated.unwrap_or_else(|| estimate_body_tokens(&body));
     let mut lrc_profile: Option<lrc::Profile> = None;
     let mut lrc_violations: usize = 0;
     let mut lrc_never_worse: bool = false;
-    let mut stats: Option<CompressionStats> = match mode {
+    // `restore` undoes the engine's edit if the auto-revert gate fires,
+    // without cloning the whole body up front: Standard/Rtk only replace
+    // `messages`, Lrc produces a fresh body and keeps the original intact.
+    let (mut out, mut stats, restore): (Value, Option<CompressionStats>, Restore) = match mode {
         CompressionMode::Standard => {
             let (msgs, stats) = caveman::caveman_compress(&body["messages"], &config.caveman_config());
-            out["messages"] = msgs;
-            Some(stats)
+            let mut out = body;
+            let original_messages = std::mem::replace(&mut out["messages"], msgs);
+            (out, Some(stats), Restore::Messages(original_messages))
         }
         CompressionMode::Rtk => {
             let rc = rtk::RtkConfig { max_lines_per_result: config.rtk_max_lines, enabled_filters: true };
             let (msgs, stats) = rtk::rtk_compress(&body["messages"], &rc);
-            out["messages"] = msgs;
-            Some(stats)
+            let mut out = body;
+            let original_messages = std::mem::replace(&mut out["messages"], msgs);
+            (out, Some(stats), Restore::Messages(original_messages))
         }
         CompressionMode::Lrc => {
+            // per-request LRC profile override (`x-omniroute-compression: lrc:<profile>`)
+            let request_profile = header
+                .map(|h| h.trim().to_ascii_lowercase())
+                .and_then(|h| {
+                    h.strip_prefix("lrc:")
+                        .and_then(lrc::Profile::parse)
+                        .or_else(|| CompressionMode::legacy_profile(&h).and_then(lrc::Profile::parse))
+                });
             let mut cfg = config.lrc_config();
             if let Some(p) = request_profile {
                 let mut preset = lrc::LrcConfig::preset(p);
@@ -522,20 +593,18 @@ pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> 
             }
             match lrc::apply(&body, &cfg) {
                 Some(outcome) => {
-                    out = outcome.body;
                     lrc_profile = Some(outcome.profile);
                     lrc_violations = outcome.gates.len();
                     lrc_never_worse = outcome.never_worse;
-                    Some(outcome.stats)
+                    (outcome.body, Some(outcome.stats), Restore::Body(body))
                 }
-                None => None,
+                None => (body, None, Restore::None),
             }
         }
-        CompressionMode::Off => unreachable!(),
+        CompressionMode::Off => unreachable!("apply_engine called with Off"),
     };
 
     if let Some(s) = stats.as_mut() {
-        let original_tokens = estimate_body_tokens(body);
         let compressed_tokens = estimate_body_tokens(&out);
         s.original_tokens = original_tokens;
         s.compressed_tokens = compressed_tokens;
@@ -560,10 +629,18 @@ pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> 
     //
     // `revert=1` is surfaced in the response header so operators can see which
     // requests the gate caught.
-    let auto_reverted = if let Some(s) = stats.as_mut() {
-        revert_if_grew(&mut out, body, s)
-    } else {
-        false
+    let auto_reverted = match stats.as_mut() {
+        Some(s) if s.compressed_tokens > s.original_tokens => {
+            match restore {
+                Restore::Messages(original_messages) => out["messages"] = original_messages,
+                Restore::Body(original) => out = original,
+                Restore::None => {}
+            }
+            s.compressed_tokens = s.original_tokens;
+            s.savings_percent = 0.0;
+            true
+        }
+        _ => false,
     };
     if auto_reverted {
         response_header.push_str("; revert=1");
@@ -595,13 +672,31 @@ pub fn apply(body: &Value, config: &CompressionConfig, header: Option<&str>) -> 
             }
         }
     }
+    // After a revert the body is the original again and compressed_tokens
+    // was normalised to original_tokens, so either way the stats number
+    // describes the returned body. No stats (LRC no-op): body unchanged,
+    // original_tokens describes it.
+    let body_tokens = Some(
+        stats
+            .as_ref()
+            .map(|s| s.compressed_tokens)
+            .unwrap_or(original_tokens),
+    );
     Applied {
         body: out,
         mode,
         source,
         stats,
         response_header: Some(response_header),
+        body_tokens,
     }
+}
+
+/// How to undo an engine edit for the auto-revert gate.
+enum Restore {
+    Messages(Value),
+    Body(Value),
+    None,
 }
 
 /// Build the bounded ASCII annotation used by the original response header.

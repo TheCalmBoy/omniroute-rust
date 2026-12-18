@@ -352,12 +352,12 @@ impl Permit {
             }
             if self.reserved_tokens > 0 {
                 if let Some(bucket) = reserved_bucket {
-                    counter.ring.sub(*bucket, self.reserved_tokens);
+                    counter.sub(*bucket, self.reserved_tokens);
                 }
             }
             if total > 0 {
                 let bucket = counter.key(now_ms);
-                counter.ring.add(bucket, total);
+                counter.add(bucket, total);
             }
         }
         if self.counted {
@@ -537,7 +537,7 @@ impl QuotaTracker {
                     span: counter.span.clamp(1, 1024),
                     month_anchor_day: counter.month_anchor_day,
                 };
-                let probe = Counter { shape, ring: Ring::with_len(shape.span) };
+                let probe = Counter::with_ring(shape, Ring::with_len(shape.span));
                 let current = probe.key(now);
                 let mut ring = Ring::with_len(shape.span);
                 for (bucket, used) in counter.buckets {
@@ -547,7 +547,7 @@ impl QuotaTracker {
                         ring.add(bucket, used);
                     }
                 }
-                entry.counters.push((static_name, Counter { shape, ring }));
+                entry.counters.push((static_name, Counter::with_ring(shape, ring)));
             }
             if !entry.counters.is_empty() {
                 state.insert(key, entry);
@@ -799,10 +799,10 @@ impl QuotaTracker {
             let counter = &mut entry.counters[index].1;
             let bucket = counter.key(now_ms);
             match limiter.metric {
-                Metric::Requests => counter.ring.add(bucket, 1),
+                Metric::Requests => counter.add(bucket, 1),
                 Metric::Tokens => {
                     if reserved_tokens > 0 {
-                        counter.ring.add(bucket, reserved_tokens);
+                        counter.add(bucket, reserved_tokens);
                         reserved_buckets.push(Some(bucket));
                     } else {
                         reserved_buckets.push(None);
@@ -905,10 +905,10 @@ impl QuotaTracker {
 /// violated limit (the in-flight cap included), naming the limit that
 /// resets last. Exhaustion outranks busy — queueing for a slot cannot help
 /// while a budget is spent — but the wait still covers the busy slot.
-fn verdict_for(entry: &AccountState, limiters: &[Limiter], now_ms: u64) -> Verdict {
+fn verdict_for(entry: &mut AccountState, limiters: &[Limiter], now_ms: u64) -> Verdict {
     let mut worst: Option<(u64, &'static str)> = None;
     for limiter in limiters {
-        let Some((_, counter)) = entry.counters.iter().find(|(n, _)| *n == limiter.name)
+        let Some((_, counter)) = entry.counters.iter_mut().find(|(n, _)| *n == limiter.name)
         else {
             continue;
         };
@@ -1144,15 +1144,6 @@ impl Ring {
         self.buckets[index].used = self.buckets[index].used.saturating_add(amount);
     }
 
-    /// Remove a reservation from the bucket it landed in. A slot since
-    /// reused by a newer era no longer holds the reservation, so there is
-    /// nothing to refund.
-    fn sub(&mut self, key: i64, amount: u64) {
-        let index = key.rem_euclid(self.len() as i64) as usize;
-        if self.buckets[index].key == key {
-            self.buckets[index].used = self.buckets[index].used.saturating_sub(amount);
-        }
-    }
 }
 
 /// Shape of a counter; when the resolved limiter no longer matches, the
@@ -1182,13 +1173,29 @@ impl Shape {
 struct Counter {
     shape: Shape,
     ring: Ring,
+    /// Running sum of the buckets inside the window ending at `total_key`.
+    /// `used` used to re-sum the whole ring on every check — up to 601
+    /// buckets for the minute window, times 12 limits, under the global
+    /// state lock (~11.5us per check with all limits configured). The
+    /// total is maintained incrementally on add/sub and rolled forward by
+    /// expiring/entering buckets as time advances; a large jump (or time
+    /// moving backwards) recomputes from the ring, which stays the
+    /// source of truth for persistence and retry-after walks.
+    total: u64,
+    total_key: Option<i64>,
 }
 
 impl Counter {
     fn new(limiter: &Limiter) -> Self {
+        Self::with_ring(Shape::of(limiter), Ring::with_len(limiter.span))
+    }
+
+    fn with_ring(shape: Shape, ring: Ring) -> Self {
         Self {
-            shape: Shape::of(limiter),
-            ring: Ring::with_len(limiter.span),
+            shape,
+            ring,
+            total: 0,
+            total_key: None,
         }
     }
 
@@ -1200,16 +1207,87 @@ impl Counter {
         }
     }
 
-    fn used(&self, now_ms: u64) -> u64 {
+    /// Is `key` inside the window the running total currently covers?
+    fn in_total_window(&self, key: i64) -> bool {
+        self.total_key
+            .is_some_and(|total_key| key > total_key - self.shape.span as i64 && key <= total_key)
+    }
+
+    fn add(&mut self, key: i64, amount: u64) {
+        let index = key.rem_euclid(self.ring.len() as i64) as usize;
+        let key_in_window = self.in_total_window(key);
+        let (total_key, span) = (self.total_key, self.shape.span as i64);
+        let slot = &mut self.ring.buckets[index];
+        if slot.key != key {
+            // The slot's previous era is discarded; if the running total
+            // still counted it, it stops counting now.
+            let slot_in_window = total_key
+                .is_some_and(|total_key| slot.key > total_key - span && slot.key <= total_key);
+            let discarded = if slot_in_window { slot.used } else { 0 };
+            *slot = Bucket { key, used: 0 };
+            self.total = self.total.saturating_sub(discarded);
+        }
+        slot.used = slot.used.saturating_add(amount);
+        if key_in_window {
+            self.total = self.total.saturating_add(amount);
+        }
+    }
+
+    fn sub(&mut self, key: i64, amount: u64) {
+        let index = key.rem_euclid(self.ring.len() as i64) as usize;
+        let key_in_window = self.in_total_window(key);
+        let slot = &mut self.ring.buckets[index];
+        if slot.key == key {
+            let actual = amount.min(slot.used);
+            slot.used -= actual;
+            if key_in_window {
+                self.total = self.total.saturating_sub(actual);
+            }
+        }
+    }
+
+    fn used(&mut self, now_ms: u64) -> u64 {
         let key = self.key(now_ms);
-        (0..self.shape.span as i64)
-            .map(|offset| self.ring.get(key - offset))
-            .fold(0u64, u64::saturating_add)
+        self.advance_total(key);
+        self.total
+    }
+
+    /// Roll the running total forward to the window ending at `key`.
+    fn advance_total(&mut self, key: i64) {
+        let span = self.shape.span as i64;
+        match self.total_key {
+            Some(total_key) if total_key == key => {}
+            Some(total_key) if key > total_key && (key - total_key) * 2 <= span => {
+                // Expire buckets that left the window, admit buckets that
+                // entered it (future-dated buckets charged early, e.g. a
+                // settlement after clock skew). Expiry first: an entering
+                // bucket shares its slot with the expiring one span below.
+                for expired in (total_key - span + 1)..=(key - span) {
+                    self.total = self.total.saturating_sub(self.ring.get(expired));
+                }
+                for entered in (total_key + 1)..=key {
+                    self.total = self.total.saturating_add(self.ring.get(entered));
+                }
+                self.total_key = Some(key);
+            }
+            _ => {
+                // First use, a jump too large to roll, or time moved
+                // backwards: recompute from the ring.
+                self.total = self
+                    .ring
+                    .buckets
+                    .iter()
+                    .filter(|bucket| bucket.key > key - span && bucket.key <= key)
+                    .map(|bucket| bucket.used)
+                    .fold(0u64, u64::saturating_add);
+                self.total_key = Some(key);
+            }
+        }
     }
 
     /// Milliseconds until the counter would fall below `limit`, assuming no
     /// further usage. Advisory: callers sleep this long and re-check.
-    fn retry_after(&self, limiter: &Limiter, now_ms: u64) -> u64 {
+    fn retry_after(&mut self, limiter: &Limiter, now_ms: u64) -> u64 {
         if self.shape.window == Window::Month {
             return month_retry_after(self.shape.month_anchor_day, now_ms);
         }
@@ -2179,5 +2257,55 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
         assert!(quarantined);
+    }
+
+    /// The running total must always equal a brute-force ring sum, across
+    /// adds to past/future buckets, reservation refunds, slot reuse, small
+    /// and large time jumps, and time moving backwards.
+    #[test]
+    fn running_total_matches_ring_sum() {
+        let shape = Shape {
+            window: Window::Minute,
+            basis_ms: 100,
+            anchor_ms: 0,
+            span: 601,
+            month_anchor_day: None,
+        };
+        let mut counter = Counter::with_ring(shape, Ring::with_len(shape.span));
+        let brute = |counter: &Counter, now_ms: u64| {
+            let key = counter.key(now_ms);
+            (0..shape.span as i64)
+                .map(|offset| counter.ring.get(key - offset))
+                .fold(0u64, u64::saturating_add)
+        };
+        // Deterministic pseudo-random walk over operations and time.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut now = 1_767_225_600_000u64;
+        for step in 0..2_000 {
+            match next() % 5 {
+                0 => {
+                    let key = counter.key(now) + (next() % 5) as i64 - 2;
+                    counter.add(key, next() % 1_000);
+                }
+                1 => {
+                    let key = counter.key(now) - (next() % 700) as i64;
+                    counter.sub(key, next() % 1_000);
+                }
+                2 => now += next() % 5_000,
+                3 => now += next() % 300_000,
+                _ => now = now.saturating_sub(next() % 120_000),
+            }
+            assert_eq!(
+                counter.used(now),
+                brute(&counter, now),
+                "step {step} now {now}"
+            );
+        }
     }
 }

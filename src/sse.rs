@@ -65,45 +65,38 @@ impl SseParser {
             if line_bytes.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.buf.len()) {
                 return Err(SseError::LineTooLarge);
             }
-            self.buf.extend_from_slice(line_bytes);
-            let raw = std::mem::take(&mut self.buf);
-            // Decoding is safe here because `0x0A` can never appear as a
-            // UTF-8 continuation byte, so every byte up to and including
-            // a newline ends on a character boundary.
-            let line: String = match std::str::from_utf8(&raw) {
-                Ok(text) => text.to_string(),
-                Err(_) => String::from_utf8_lossy(&raw).into_owned(),
-            };
-            let line = line.trim_end_matches(['\n', '\r']);
-            if line.is_empty() {
-                if self.saw_data {
-                    events.push(SseEvent {
-                        event: self.cur_event.take(),
-                        data: std::mem::take(&mut self.cur_data),
-                    });
-                    self.saw_data = false;
-                } else {
-                    self.cur_event = None;
+            if self.buf.is_empty() {
+                // Fast path: the whole line is inside this chunk (the
+                // common case — upstream frames arrive whole), so decode
+                // it in place. The old path copied every line into `buf`,
+                // took the buffer (losing its allocation), and allocated
+                // a fresh String per line.
+                // Decoding is safe here because `0x0A` can never appear as
+                // a UTF-8 continuation byte, so every byte up to and
+                // including a newline ends on a character boundary.
+                let raw = &line_bytes[..line_bytes.len() - 1];
+                match std::str::from_utf8(raw) {
+                    Ok(text) => self.process_line(text.trim_end_matches('\r'), &mut events)?,
+                    Err(_) => {
+                        let text = String::from_utf8_lossy(raw);
+                        self.process_line(text.trim_end_matches('\r'), &mut events)?;
+                    }
                 }
-            } else if let Some(v) = line.strip_prefix("data:") {
-                let v = v.strip_prefix(' ').unwrap_or(v);
-                let added = v.len() + usize::from(!self.cur_data.is_empty());
-                if added > MAX_SSE_EVENT_BYTES.saturating_sub(self.cur_data.len()) {
-                    return Err(SseError::EventTooLarge);
-                }
-                if !self.cur_data.is_empty() {
-                    self.cur_data.push('\n');
-                }
-                self.cur_data.push_str(v);
-                self.saw_data = true;
-            } else if let Some(v) = line.strip_prefix("event:") {
-                let v = v.strip_prefix(' ').unwrap_or(v);
-                if v.len() > MAX_SSE_EVENT_BYTES {
-                    return Err(SseError::EventTooLarge);
-                }
-                self.cur_event = Some(v.to_string());
+            } else {
+                self.buf.extend_from_slice(line_bytes);
+                let mut raw = std::mem::take(&mut self.buf);
+                let line = match std::str::from_utf8(&raw) {
+                    Ok(text) => text.trim_end_matches(['\n', '\r']).to_string(),
+                    Err(_) => String::from_utf8_lossy(&raw)
+                        .trim_end_matches(['\n', '\r'])
+                        .to_string(),
+                };
+                let result = self.process_line(&line, &mut events);
+                // Keep the allocation for the next split line.
+                raw.clear();
+                self.buf = raw;
+                result?;
             }
-            // `id:` and comment lines (`: ...`) are ignored
             rest = tail;
         }
         if rest.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.buf.len()) {
@@ -111,6 +104,39 @@ impl SseParser {
         }
         self.buf.extend_from_slice(rest);
         Ok(events)
+    }
+
+    fn process_line(&mut self, line: &str, events: &mut Vec<SseEvent>) -> Result<(), SseError> {
+        if line.is_empty() {
+            if self.saw_data {
+                events.push(SseEvent {
+                    event: self.cur_event.take(),
+                    data: std::mem::take(&mut self.cur_data),
+                });
+                self.saw_data = false;
+            } else {
+                self.cur_event = None;
+            }
+        } else if let Some(v) = line.strip_prefix("data:") {
+            let v = v.strip_prefix(' ').unwrap_or(v);
+            let added = v.len() + usize::from(!self.cur_data.is_empty());
+            if added > MAX_SSE_EVENT_BYTES.saturating_sub(self.cur_data.len()) {
+                return Err(SseError::EventTooLarge);
+            }
+            if !self.cur_data.is_empty() {
+                self.cur_data.push('\n');
+            }
+            self.cur_data.push_str(v);
+            self.saw_data = true;
+        } else if let Some(v) = line.strip_prefix("event:") {
+            let v = v.strip_prefix(' ').unwrap_or(v);
+            if v.len() > MAX_SSE_EVENT_BYTES {
+                return Err(SseError::EventTooLarge);
+            }
+            self.cur_event = Some(v.to_string());
+        }
+        // `id:` and comment lines (`: ...`) are ignored
+        Ok(())
     }
 
     pub fn finish(&mut self) -> Option<SseEvent> {
@@ -128,17 +154,27 @@ impl SseParser {
 
 /// Serialize one `data:` frame.
 pub fn frame_data(payload: &str) -> Bytes {
-    Bytes::from(format!("data: {payload}\n\n"))
+    let mut out = Vec::with_capacity(payload.len() + 8);
+    out.extend_from_slice(b"data: ");
+    out.extend_from_slice(payload.as_bytes());
+    out.extend_from_slice(b"\n\n");
+    Bytes::from(out)
 }
 
 /// Serialize an event with an explicit `event:` name (anthropic wire style).
 pub fn frame_event(event: &str, payload: &str) -> Bytes {
-    Bytes::from(format!("event: {event}\ndata: {payload}\n\n"))
+    let mut out = Vec::with_capacity(event.len() + payload.len() + 16);
+    out.extend_from_slice(b"event: ");
+    out.extend_from_slice(event.as_bytes());
+    out.extend_from_slice(b"\ndata: ");
+    out.extend_from_slice(payload.as_bytes());
+    out.extend_from_slice(b"\n\n");
+    Bytes::from(out)
 }
 
 /// Keepalive comment frame (ignored by SSE clients, resets proxy idle timers).
 pub fn frame_keepalive() -> Bytes {
-    Bytes::from(": keepalive\n\n")
+    Bytes::from_static(b": keepalive\n\n")
 }
 
 pub const DONE_MARKER: &str = "[DONE]";

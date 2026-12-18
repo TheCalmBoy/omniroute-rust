@@ -773,7 +773,7 @@ impl Config {
         // Env-var keys: <PROVIDER>_API_KEY with provider ids uppercased and
         // dashes kept (e.g. OPENAI_API_KEY, GEMINI_API_KEY, ZAI_API_KEY,
         // OPENROUTER_API_KEY, ANTHROPIC_API_KEY...).
-        for id in known_provider_ids() {
+        for &id in known_provider_ids() {
             let var = format!("{}_API_KEY", id.to_uppercase());
             if let Some(key) = env_get(&var) {
                 credentials.entry(id.to_string()).or_default().api_key = Some(key);
@@ -1084,11 +1084,16 @@ impl Config {
 }
 
 /// Ids that participate in `<ID>_API_KEY` env lookup (static registry ids).
-pub fn known_provider_ids() -> Vec<&'static str> {
-    crate::registry::static_registry()
-        .iter()
-        .map(|e| Box::leak(e.id.clone().into_boxed_str()) as &'static str)
-        .collect()
+/// Built once; the previous form rebuilt the whole registry and leaked a
+/// fresh copy of every id on each call.
+pub fn known_provider_ids() -> &'static [&'static str] {
+    static IDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        crate::registry::static_registry()
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect()
+    })
 }
 
 #[cfg(test)]

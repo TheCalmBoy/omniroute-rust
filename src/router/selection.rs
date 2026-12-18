@@ -190,8 +190,17 @@ fn hash_hex(parts: &[&[u8]]) -> String {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part);
     }
-    let digest = hasher.finalize();
-    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+    hex16(&hasher.finalize())
+}
+
+fn hex16(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xF) as usize] as char);
+    }
+    out
 }
 
 /// Derive the affinity key + estimated cacheable-prefix tokens for a request.
@@ -208,18 +217,15 @@ pub fn affinity_for_request(
     body: &Value,
     est_prompt_tokens: u64,
 ) -> (AffinityKey, u64) {
-    let prefix = stable_prefix_bytes(body);
-    let prefix_hash = hash_hex(&[&prefix]);
+    let prefix_hash = stable_prefix_hash(body);
     let explicit = session_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
         .or_else(|| {
             body.get("prompt_cache_key")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
         });
     let key = match explicit {
         Some(id) => hash_hex(&[b"session", id.as_bytes(), prefix_hash.as_bytes()]),
@@ -237,16 +243,22 @@ pub fn affinity_for_request(
     (AffinityKey(key), est_prefix)
 }
 
-fn stable_prefix_bytes(body: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
+/// Hash the stable prefix: each component's JSON spelling appended to one
+/// reusable buffer, hashed once. The old path built a String per
+/// component and copied them into a Vec; streaming into the hasher
+/// through a `Write` sink was measured slower (serde_json's writer emits
+/// many small fragments). Buffer-append keeps the fast Vec serializer and
+/// the original hash values, so existing pins stay valid.
+fn stable_prefix_hash(body: &Value) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
     if let Some(system) = body.get("system") {
-        out.extend_from_slice(serde_json::to_string(system).unwrap_or_default().as_bytes());
+        let _ = serde_json::to_writer(&mut out, system);
     }
     if let Some(tools) = body.get("tools") {
-        out.extend_from_slice(serde_json::to_string(tools).unwrap_or_default().as_bytes());
+        let _ = serde_json::to_writer(&mut out, tools);
     }
     if let Some(instructions) = body.get("instructions") {
-        out.extend_from_slice(serde_json::to_string(instructions).unwrap_or_default().as_bytes());
+        let _ = serde_json::to_writer(&mut out, instructions);
     }
     // OpenAI/Claude messages, Gemini contents, Responses input.
     for field in ["messages", "contents", "input"] {
@@ -254,17 +266,10 @@ fn stable_prefix_bytes(body: &Value) -> Vec<u8> {
             // System/developer turns + first user turn: stable across the
             // conversation's life. Later turns grow the prefix but the head
             // identifies the conversation.
-            let took_first_turn = false;
             for item in items {
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("");
-                if role == "system" || role == "developer" {
-                    out.extend_from_slice(
-                        serde_json::to_string(item).unwrap_or_default().as_bytes(),
-                    );
-                } else if !took_first_turn {
-                    out.extend_from_slice(
-                        serde_json::to_string(item).unwrap_or_default().as_bytes(),
-                    );
+                let _ = serde_json::to_writer(&mut out, item);
+                if role != "system" && role != "developer" {
                     break;
                 }
             }
@@ -277,15 +282,27 @@ fn stable_prefix_bytes(body: &Value) -> Vec<u8> {
             out.extend_from_slice(&prompt.as_bytes()[..prompt.len().min(4096)]);
         }
     }
-    out
+    hash_hex(&[&out])
 }
 
 fn last_message_tokens(body: &Value) -> u64 {
+    /// Counts serialized bytes without materialising them.
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 += data.len() as u64;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
     for field in ["messages", "contents", "input"] {
         if let Some(items) = body.get(field).and_then(Value::as_array) {
             if let Some(last) = items.last() {
-                let text = serde_json::to_string(last).unwrap_or_default();
-                return (text.len() as u64) / 4;
+                let mut counter = Counter(0);
+                let _ = serde_json::to_writer(&mut counter, last);
+                return counter.0 / 4;
             }
         }
     }
