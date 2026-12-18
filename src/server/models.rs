@@ -997,6 +997,8 @@ pub async fn compression_config(State(state): State<Arc<AppState>>, headers: Hea
         "default_mode": c.default_mode.as_str(),
         "auto_trigger_tokens": c.auto_trigger_tokens,
         "auto_trigger_mode": c.auto_trigger_mode.as_str(),
+        "default_mode_profile": c.default_mode_profile,
+        "auto_trigger_mode_profile": c.auto_trigger_mode_profile,
         "pipeline": c.pipeline,
         "auto_trigger_pipeline": c.auto_trigger_pipeline,
         "pipeline_syntax": "stage+stage (max 8); stage = standard|rtk|lrc[:conservative|balanced|aggressive|extreme]; legacy lite|aggressive|ultra map to surviving presets",
@@ -1027,6 +1029,7 @@ pub async fn compression_config(State(state): State<Arc<AppState>>, headers: Hea
         "lrc_tail_lines": c.lrc_tail_lines,
         "modes": ["off", "standard", "rtk", "lrc"],
         "legacy_modes": {"lite": "rtk", "aggressive": "lrc:aggressive", "ultra": "lrc:extreme"},
+        "deprecated_fields": ["ultra_compression_rate", "ultra_min_score", "aggressive_max_tokens_per_message", "aggressive_min_savings"],
         "lrc_profiles": ["conservative", "balanced", "aggressive", "extreme"],
         "persisted_path": state.config.data_dir.join("omniroute.toml").display().to_string(),
         "per_request_header": "x-omniroute-compression",
@@ -1128,8 +1131,33 @@ pub async fn compression_config_update(
         }
     }
     if let Some(i) = &b.caveman_intensity {
-        if !["lite", "full", "ultra"].contains(&i.as_str()) {
-            errors.push(format!("unknown caveman_intensity: {i}"));
+        if i != "lite" {
+            // full/ultra were removed in the compression audit; silently
+            // coercing to lite made the control a lie.
+            errors.push(format!(
+                "caveman_intensity '{i}' was removed; only 'lite' survives"
+            ));
+        }
+    }
+    {
+        // ultra_* belong to the removed ultra engine. Reject *changing*
+        // them, but accept a GET→POST round-trip carrying the current
+        // values back unchanged.
+        let current = state
+            .compression_config
+            .read()
+            .map(|c| (c.ultra_compression_rate, c.ultra_min_score))
+            .unwrap_or((0.5, 0.3));
+        let changed = b
+            .ultra_compression_rate
+            .is_some_and(|v| (v - current.0).abs() > f64::EPSILON)
+            || b.ultra_min_score
+                .is_some_and(|v| (v - current.1).abs() > f64::EPSILON);
+        if changed {
+            errors.push(
+                "ultra_compression_rate/ultra_min_score belong to the removed ultra engine and have no effect; omit them"
+                    .to_string(),
+            );
         }
     }
     if let Some(p) = &b.lrc_profile {
@@ -1170,6 +1198,8 @@ pub async fn compression_config_update(
         if let Some(m) = &b.default_mode {
             if let Some(parsed) = crate::compression::CompressionMode::parse(m) {
                 c.default_mode = parsed;
+                c.default_mode_profile =
+                    crate::compression::CompressionMode::legacy_profile(m).map(str::to_string);
                 if let Some(profile) = crate::compression::CompressionMode::legacy_profile(m) {
                     c.lrc_profile = profile.to_string();
                 }
@@ -1179,8 +1209,10 @@ pub async fn compression_config_update(
             c.auto_trigger_tokens = v;
         }
         if let Some(m) = &b.auto_trigger_mode {
-            if let Some(m) = crate::compression::CompressionMode::parse(m) {
-                c.auto_trigger_mode = m;
+            if let Some(parsed) = crate::compression::CompressionMode::parse(m) {
+                c.auto_trigger_mode = parsed;
+                c.auto_trigger_mode_profile =
+                    crate::compression::CompressionMode::legacy_profile(m).map(str::to_string);
             }
         }
         if let Some(v) = b.preserve_system_prompt {
@@ -1198,21 +1230,20 @@ pub async fn compression_config_update(
             }
         }
         if let Some(i) = &b.caveman_intensity {
-            c.caveman_intensity = "lite".to_string(); let _ = i;
+            c.caveman_intensity = i.clone();
         }
         if let Some(v) = b.min_message_length {
             c.min_message_length = v;
-        }
-        if let Some(v) = b.ultra_compression_rate {
-            c.ultra_compression_rate = v.clamp(0.05, 1.0);
-        }
-        if let Some(v) = b.ultra_min_score {
-            c.ultra_min_score = v.clamp(0.0, 1.0);
         }
         if let Some(v) = b.rtk_max_lines {
             c.rtk_max_lines = v.clamp(10, 5000);
         }
         if let Some(v) = b.lrc_profile {
+            // An explicit profile change wins over a legacy default-mode
+            // profile unless this same update set that legacy mode.
+            if c.default_mode_profile.as_deref() != Some(v.as_str()) {
+                c.default_mode_profile = None;
+            }
             c.lrc_profile = v;
         }
         if let Some(v) = b.lrc_schema_mode {
@@ -1252,7 +1283,19 @@ pub async fn compression_config_update(
             c.lrc_dump = v;
         }
         if let Some(v) = b.lrc_dump_dir {
-            c.lrc_dump_dir = Some(std::path::PathBuf::from(v));
+            let v = v.trim().to_string();
+            c.lrc_dump_dir = if v.is_empty() {
+                None
+            } else {
+                Some(std::path::PathBuf::from(v))
+            };
+        }
+        // Default the dump directory only on an explicit enable in
+        // this request. A pre-existing `lrc_dump: true` with no
+        // directory was inert; an unrelated save must not activate
+        // writing elided content to disk.
+        if b.lrc_dump == Some(true) && c.lrc_dump_dir.is_none() {
+            c.lrc_dump_dir = Some(state.config.data_dir.join("lrc-dumps"));
         }
         if let Some(v) = b.lrc_dump_max_files {
             c.lrc_dump_max_files = v.clamp(10, 100_000);
@@ -1283,6 +1326,27 @@ pub async fn compression_config_update(
                 .into_response();
         }
     };
+    // Keep settings.json compression_defaults in step: a later settings
+    // save applies that group live, and must not revert this edit.
+    {
+        let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
+        let mut doc = store.load();
+        crate::server::settings::seed_inert_groups(&state, &mut doc);
+        doc.compression_defaults.enabled = applied.enabled;
+        doc.compression_defaults.default_mode = applied.default_mode.as_str().to_string();
+        doc.compression_defaults.auto_trigger_tokens = applied.auto_trigger_tokens;
+        doc.compression_defaults.min_message_length = applied.min_message_length;
+        doc.prompt_cache.preserve_system_prompt = applied.preserve_system_prompt;
+        // This edit is the operator opting into these groups; their
+        // other fields were seeded from the runtime above.
+        doc.mark_group_live("compression_defaults");
+        doc.mark_group_live("prompt_cache");
+        match store.replace(doc) {
+            Ok(saved) => state.refresh_settings(&saved),
+            Err(e) => tracing::warn!(error = %e,
+                "compression edit not mirrored into settings.json"),
+        }
+    }
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({
@@ -1326,12 +1390,12 @@ pub async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
             "thinking_budget": state.config.thinking_budget,
             "api_auth": if state.config.api_key.is_some() || !state.api_keys.list().iter().all(|k| !k.enabled) { "key-required" } else { "open" },
             "timeouts_ms": {
-                "request": state.config.request_timeout_ms,
-                "connect": state.config.connect_timeout_ms,
-                "stream_idle": state.config.stream_idle_timeout_ms,
+                "request": state.effective_timeouts().request_ms,
+                "connect": state.effective_timeouts().connect_ms,
+                "stream_idle": state.effective_timeouts().stream_idle_ms,
                 "stream_readiness": state.config.readiness_timeout_ms,
                 "stream_readiness_max": state.config.readiness_max_timeout_ms,
-                "sse_heartbeat": state.config.heartbeat_ms,
+                "sse_heartbeat": state.effective_timeouts().heartbeat_ms,
                 "disconnect_grace": state.config.disconnect_grace_ms,
             },
         })),

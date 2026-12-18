@@ -575,7 +575,7 @@ async fn download_returns_the_snapshot_bytes_with_a_filename() {
     let (s, _, b) = gw
         .call(
             reqwest::Method::POST,
-            &format!("/v1/backup/{id}/restore?dry_run=1"),
+            &format!("/v1/backup/{id}/restore?dry_run=1&allow_redacted=1"),
             Some(&token),
             None,
         )
@@ -691,4 +691,150 @@ async fn export_and_create_accept_1_and_zero_spellings() {
         Some("redacted"),
         "PUT without flag should be redacted by default: {v}"
     );
+}
+
+
+/// Inspect and dry-run run the real restore validation: a broken document,
+/// a future format version, and a redacted backup without the flag all fail
+/// at preview time, not only when the operator commits to the restore.
+#[tokio::test]
+async fn inspect_and_dry_run_reject_what_restore_would_reject() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    let broken = serde_json::json!({
+        "format_version": 1, "mode": "full", "created_at_ms": 1, "app_version": "t",
+        "files": [{"name": "settings.json", "present": true,
+                   "json": "{\"provider_defaults\":{\"request_timeout_ms\":1}}"}]
+    }).to_string();
+    let future = serde_json::json!({
+        "format_version": 99, "mode": "full", "created_at_ms": 1, "app_version": "t",
+        "files": []
+    }).to_string();
+    let redacted = serde_json::json!({
+        "format_version": 1, "mode": "redacted", "created_at_ms": 1, "app_version": "t",
+        "files": []
+    }).to_string();
+    let absent_with_content = serde_json::json!({
+        "format_version": 1, "mode": "full", "created_at_ms": 1, "app_version": "t",
+        "files": [{"name": "combos.json", "present": false, "json": "[]"}]
+    }).to_string();
+
+    for (label, payload) in [
+        ("broken", &broken),
+        ("future", &future),
+        ("redacted", &redacted),
+        ("absent-with-content", &absent_with_content),
+    ] {
+        for path in ["/v1/backup/inspect", "/v1/backup/restore?dry_run=1"] {
+            let (s, _, b) = gw
+                .call(reqwest::Method::POST, path, Some(&token), Some(payload.clone()))
+                .await;
+            assert_eq!(s, 400, "{label} via {path} must fail validation: {b}");
+        }
+    }
+
+    // With the flag, the redacted backup inspects and dry-runs cleanly.
+    for path in [
+        "/v1/backup/inspect?allow_redacted=1",
+        "/v1/backup/restore?dry_run=1&allow_redacted=1",
+    ] {
+        let (s, _, b) = gw
+            .call(reqwest::Method::POST, path, Some(&token), Some(redacted.clone()))
+            .await;
+        assert_eq!(s, 200, "redacted via {path} with flag: {b}");
+    }
+}
+
+/// Full export and snapshot download carry `Cache-Control: no-store`, and
+/// the server-side `documents=` filter exports only the named documents —
+/// an unselected secret-bearing document is never in the response at all.
+#[tokio::test]
+async fn export_filter_and_no_store_headers() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+    std::fs::write(
+        gw._dir.path().join("provider-connections.json"),
+        r#"[{"id":"c1","provider":"openai","api_key":"sk-live-canary-123456","enabled":true}]"#,
+    )
+    .unwrap();
+    std::fs::write(gw._dir.path().join("settings.json"), r#"{"updated_at_ms":5}"#).unwrap();
+
+    // Filtered full export: only settings, no trace of the secret document.
+    let (s, hdr, b) = gw
+        .call(
+            reqwest::Method::GET,
+            "/v1/backup/export?full=1&documents=settings.json",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        hdr.get(reqwest::header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+        "no-store",
+        "full export must be no-store"
+    );
+    assert!(!b.contains("sk-live-canary"), "unselected secret leaked: {b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let files = v["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "filtered export carries one document: {v}");
+    assert_eq!(files[0]["name"], "settings.json");
+
+    // Unknown / empty selections are 400s, not silent full exports.
+    for path in [
+        "/v1/backup/export?documents=mystery.json",
+        "/v1/backup/export?documents=",
+        "/v1/backup/export?documents=settings.json&docs=combos.json",
+    ] {
+        let (s, _, b) = gw.call(reqwest::Method::GET, path, Some(&token), None).await;
+        assert_eq!(s, 400, "{path} must be refused: {b}");
+    }
+
+    // Snapshot download is no-store too (a full snapshot holds secrets).
+    let (s, _, b) = gw
+        .call(reqwest::Method::PUT, "/v1/backup?full=1", Some(&token), None)
+        .await;
+    assert_eq!(s, 201, "{b}");
+    let id = serde_json::from_str::<Value>(&b).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (s, hdr, _) = gw
+        .call(reqwest::Method::GET, &format!("/v1/backup/{id}"), Some(&token), None)
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        hdr.get(reqwest::header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+        "no-store",
+        "snapshot download must be no-store"
+    );
+
+    // A saved redacted snapshot dry-run without the flag fails; with it, ok.
+    let (s, _, b) = gw
+        .call(reqwest::Method::PUT, "/v1/backup", Some(&token), None)
+        .await;
+    assert_eq!(s, 201, "{b}");
+    let redacted_id = serde_json::from_str::<Value>(&b).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            &format!("/v1/backup/{redacted_id}/restore?dry_run=1"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(s, 400, "redacted dry-run without flag must fail: {b}");
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            &format!("/v1/backup/{redacted_id}/restore?dry_run=1&allow_redacted=1"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "redacted dry-run with flag: {b}");
 }

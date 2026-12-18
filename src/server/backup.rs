@@ -17,6 +17,9 @@
 //! | `proxies.json` | proxy store | proxy registry, assignments, chain |
 //! | `quota-limits.json` | quota tracker | provider/account budgets |
 //! | `custom-system-prompt.txt` | app state | gateway-wide system prompt |
+//! | `model-capability-overrides.json` | capability overrides | operator model corrections |
+//! | `provider-prefixes.json` | prefix registry | custom provider prefixes |
+//! | `free-catalog-local.json` | free catalog | operator overrides + tombstones |
 //!
 //! Deliberately **not** included: `omniroute.toml` (a hand-authored config file,
 //! not state the dashboard owns), logs, request history, and anything the
@@ -54,12 +57,13 @@
 //!
 //! # Restore is all-or-nothing
 //!
-//! A restore validates every document, then writes each one through
-//! [`crate::write_secret_file`] (temp file + `rename`, mode 0600). Files are
-//! staged one at a time, so a mid-restore failure leaves a *mixture* of old and
-//! new documents rather than a corrupt one. That is the honest limit of a
-//! filesystem restore without a transaction, and it is documented on the
-//! handler rather than papered over.
+//! A restore validates every document, snapshots the current bytes of every
+//! document it will replace, then writes each one through
+//! [`crate::write_secret_file`] (temp file + `rename`, mode 0600). If a write
+//! fails part-way, the documents already written are rolled back to their
+//! snapshotted bytes (or removed, if they did not exist before), so a failed
+//! restore does not leave a mixture of old and new documents. Rollback is
+//! best-effort — if rolling back also fails, both errors are reported.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -136,6 +140,21 @@ const TRACKED: &[TrackedFile] = &[
         secret: false,
         text: true,
     },
+    TrackedFile {
+        name: "model-capability-overrides.json",
+        secret: false,
+        text: false,
+    },
+    TrackedFile {
+        name: "provider-prefixes.json",
+        secret: false,
+        text: false,
+    },
+    TrackedFile {
+        name: "free-catalog-local.json",
+        secret: false,
+        text: false,
+    },
 ];
 
 /// Backup format version. Bumped only for a change a reader must understand.
@@ -190,8 +209,46 @@ impl Backup {
 /// file that does not exist is recorded as absent rather than omitted, so a
 /// restore onto a fresh deployment can tell "empty" from "not tracked".
 pub fn export(data_dir: &Path, redacted: bool) -> Result<Backup, String> {
-    let mut files = Vec::with_capacity(TRACKED.len());
-    for tracked in TRACKED {
+    export_filtered(data_dir, redacted, None)
+}
+
+/// Like [`export`], but only the named documents are read at all.
+///
+/// `documents` is the server-side filter behind
+/// `GET /v1/backup/export?documents=settings.json,combos.json`: an unselected
+/// secret-bearing document never leaves the data directory, instead of being
+/// transferred to the browser and dropped there. `None` exports every tracked
+/// document; a selection must name at least one known document. The result
+/// carries only the selected entries — a restore treats the missing ones as
+/// "leave untouched", exactly like a backup from an older build.
+pub fn export_filtered(
+    data_dir: &Path,
+    redacted: bool,
+    documents: Option<&[String]>,
+) -> Result<Backup, String> {
+    let selected: Vec<&TrackedFile> = match documents {
+        None => TRACKED.iter().collect(),
+        Some(names) => {
+            if names.is_empty() {
+                return Err(
+                    "documents filter must name at least one document".to_string(),
+                );
+            }
+            for name in names {
+                if !TRACKED.iter().any(|t| t.name == name) {
+                    return Err(format!("unknown document \"{name}\" in documents filter"));
+                }
+            }
+            // Tracked order, duplicates collapsed: the file layout stays
+            // stable whatever order the caller listed names in.
+            TRACKED
+                .iter()
+                .filter(|t| names.iter().any(|n| n == t.name))
+                .collect()
+        }
+    };
+    let mut files = Vec::with_capacity(selected.len());
+    for tracked in selected {
         let path = data_dir.join(tracked.name);
         let json = match std::fs::read_to_string(&path) {
             Ok(text) => Some(text),
@@ -319,8 +376,9 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
                     .flat_map(|c| c.to_lowercase())
                     .collect();
                 match normalized.as_str() {
-                    "apikey" | "accesstoken" | "refreshtoken" | "idtoken" | "password"
-                    | "passwordsha256" | "salt" | "secret" | "clientsecret" | "authorization"
+                    "apikey" | "xapikey" | "accesstoken" | "refreshtoken" | "idtoken"
+                    | "token" | "bearer" | "password" | "passwordsha256" | "salt" | "secret"
+                    | "clientsecret" | "webhooksecret" | "privatekey" | "authorization"
                     | "cookie" | "key" | "relaytoken" | "username" => {
                         if let Some(raw) = slot.as_str() {
                             *slot = serde_json::json!(mask(raw));
@@ -518,20 +576,26 @@ pub struct RestoreReport {
     pub unchanged: Vec<String>,
 }
 
-/// Restore a backup over `data_dir`.
+/// Validate a backup exactly as a restore would, without writing anything.
 ///
-/// Every document is validated *before* any write, so a backup that fails
-/// validation cannot half-apply. Writes then go through
-/// [`crate::write_secret_file`], matching how each store persists.
-///
-/// `allow_redacted` must be true for a backup whose credentials are masked;
-/// otherwise the restore is refused, because writing `sk****` over a real key
-/// would destroy a credential silently.
-pub fn restore(
-    data_dir: &Path,
+/// This is the shared check behind inspect and dry-run: a broken document, a
+/// future format version, an unknown mode, an inconsistent entry
+/// (`present: false` carrying content, `present: true` with none), and a
+/// redacted backup without `allow_redacted` all fail here, so a preview can
+/// never promise a restore that the real thing would refuse. Returns the
+/// names of the documents that would be restored.
+pub fn validate_backup(backup: &Backup, allow_redacted: bool) -> Result<Vec<String>, String> {
+    let (plan, _skipped) = validated_documents(backup, allow_redacted)?;
+    Ok(plan.into_iter().map(|(name, _)| name.to_string()).collect())
+}
+
+/// Header + entry checks, then per-document validation. The restore plan:
+/// `(name, text)` for every present document, plus the tracked names the
+/// backup does not carry (left untouched on disk).
+fn validated_documents(
     backup: &Backup,
     allow_redacted: bool,
-) -> Result<RestoreReport, String> {
+) -> Result<(Vec<(&'static str, String)>, Vec<String>), String> {
     if backup.format_version != FORMAT_VERSION {
         return Err(format!(
             "unsupported backup format version {} (this build reads {FORMAT_VERSION})",
@@ -552,42 +616,131 @@ pub fn restore(
 
     reject_unknown_entries(backup)?;
 
-    // ── validate everything before writing anything ──────────────────────
     let mut plan: Vec<(&'static str, String)> = Vec::new();
     let mut skipped_absent = Vec::new();
     for tracked in TRACKED {
         let Some(entry) = backup.file(tracked.name) else {
-            // A backup from an older build may not carry every document. That
-            // is not an error: the missing ones stay as they are on disk.
+            // A backup from an older build (or a filtered export) may not
+            // carry every document. That is not an error: the missing ones
+            // stay as they are on disk.
             skipped_absent.push(tracked.name.to_string());
             continue;
         };
-        let Some(text) = entry.json.as_deref().filter(|s| !s.trim().is_empty()) else {
+        if !entry.present {
+            // `reject_unknown_entries` has already refused content here.
             skipped_absent.push(tracked.name.to_string());
             continue;
-        };
+        }
+        // Present means content: an empty *text* document is a real value
+        // (a cleared system prompt restores as empty), while an empty JSON
+        // document fails its store validation below.
+        let text = entry.json.as_deref().unwrap_or_default();
         validate_document(tracked.name, text)
             .map_err(|e| format!("refusing to restore {}: {e}", tracked.name))?;
         plan.push((tracked.name, text.to_string()));
     }
+    Ok((plan, skipped_absent))
+}
 
-    // ── write ─────────────────────────────────────────────────────────────
-    let mut written = Vec::new();
+/// Restore a backup over `data_dir`.
+///
+/// Every document is validated *before* any write, so a backup that fails
+/// validation cannot half-apply. The current bytes of every document about
+/// to change are snapshotted first; if a write fails part-way, the documents
+/// already written are rolled back to those bytes (or removed if they did
+/// not exist), so the directory is not left as a mixture of old and new.
+///
+/// `allow_redacted` must be true for a backup whose credentials are masked;
+/// otherwise the restore is refused, because writing `sk****` over a real key
+/// would destroy a credential silently.
+pub fn restore(
+    data_dir: &Path,
+    backup: &Backup,
+    allow_redacted: bool,
+) -> Result<RestoreReport, String> {
+    restore_with_writer(data_dir, backup, allow_redacted, &crate::write_secret_file)
+}
+
+/// [`restore`] with the file writer injected, so tests can fail a write
+/// part-way through and prove the rollback instead of hoping the filesystem
+/// cooperates.
+fn restore_with_writer(
+    data_dir: &Path,
+    backup: &Backup,
+    allow_redacted: bool,
+    write_file: &dyn Fn(&Path, &str) -> std::io::Result<()>,
+) -> Result<RestoreReport, String> {
+    let (plan, skipped_absent) = validated_documents(backup, allow_redacted)?;
+
+    // ── snapshot current state before writing anything ───────────────────
+    // `original: None` means the file does not exist yet, so rolling back
+    // means removing the file this restore created.
+    struct PlannedWrite {
+        name: &'static str,
+        text: String,
+        original: Option<String>,
+    }
+    let mut writes: Vec<PlannedWrite> = Vec::new();
     let mut unchanged = Vec::new();
     for (name, text) in plan {
         let path = data_dir.join(name);
-        let existing = std::fs::read_to_string(&path).ok();
-        if existing.as_deref() == Some(text.as_str()) {
+        let original = match std::fs::read_to_string(&path) {
+            Ok(existing) => Some(existing),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // Unreadable (a directory in the way, permissions): we could
+            // neither compare nor roll back, so refuse before any write
+            // rather than discover it half-way through.
+            Err(e) => {
+                return Err(format!(
+                    "refusing to restore {name}: current document could not be read ({e})"
+                ))
+            }
+        };
+        if original.as_deref() == Some(text.as_str()) {
             unchanged.push(name.to_string());
             continue;
         }
-        crate::write_secret_file(&path, &text)
-            .map_err(|e| format!("writing {name} failed: {e}"))?;
-        written.push(name.to_string());
+        writes.push(PlannedWrite {
+            name,
+            text,
+            original,
+        });
+    }
+
+    // ── write, rolling back on failure ────────────────────────────────────
+    let mut written: Vec<&PlannedWrite> = Vec::new();
+    for write in &writes {
+        let path = data_dir.join(write.name);
+        if let Err(e) = write_file(&path, &write.text) {
+            let mut message = format!("writing {} failed: {e}", write.name);
+            let mut rollback_errors = Vec::new();
+            for done in written.iter().rev() {
+                let done_path = data_dir.join(done.name);
+                let rolled = match &done.original {
+                    Some(original) => write_file(&done_path, original),
+                    None => std::fs::remove_file(&done_path),
+                };
+                if let Err(re) = rolled {
+                    rollback_errors.push(format!("{}: {re}", done.name));
+                }
+            }
+            if rollback_errors.is_empty() {
+                if !written.is_empty() {
+                    message.push_str("; already-written documents were rolled back");
+                }
+            } else {
+                message.push_str(&format!(
+                    "; rollback also failed for {}",
+                    rollback_errors.join(", ")
+                ));
+            }
+            return Err(message);
+        }
+        written.push(write);
     }
 
     Ok(RestoreReport {
-        written,
+        written: written.iter().map(|w| w.name.to_string()).collect(),
         skipped_absent,
         unchanged,
     })
@@ -609,6 +762,22 @@ fn reject_unknown_entries(backup: &Backup) -> Result<(), String> {
         if !seen.insert(entry.name.as_str()) {
             return Err(format!(
                 "backup contains duplicate document \"{}\"",
+                entry.name
+            ));
+        }
+        // Present/absent must agree with the content: an absent entry
+        // carrying bytes is ambiguous (restore it or skip it?), and a
+        // present entry without bytes has nothing to restore. Refuse both
+        // instead of guessing.
+        if !entry.present && entry.json.is_some() {
+            return Err(format!(
+                "backup document \"{}\" is marked absent but carries content; refusing to guess",
+                entry.name
+            ));
+        }
+        if entry.present && entry.json.is_none() {
+            return Err(format!(
+                "backup document \"{}\" is marked present but carries no content",
                 entry.name
             ));
         }
@@ -669,6 +838,49 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                 .map_err(|e| format!("invalid secret-redaction document: {e}"))
         }
         "custom-system-prompt.txt" => Ok(()),
+        "model-capability-overrides.json" => {
+            let rows: Vec<crate::server::capability_overrides::CapabilityOverride> =
+                serde_json::from_str(text)
+                    .map_err(|e| format!("invalid model capability overrides document: {e}"))?;
+            for row in &rows {
+                row.validate()
+                    .map_err(|e| format!("invalid model capability overrides document: {e}"))?;
+            }
+            Ok(())
+        }
+        "provider-prefixes.json" => {
+            let map: std::collections::BTreeMap<String, String> = serde_json::from_str(text)
+                .map_err(|e| format!("invalid provider prefixes document: {e}"))?;
+            let mut claimed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for (provider, prefix) in &map {
+                crate::server::provider_prefixes::validate_provider_shape(provider)
+                    .map_err(|e| format!("invalid provider prefixes document: {e}"))?;
+                crate::server::provider_prefixes::validate_prefix_shape(prefix)
+                    .map_err(|e| format!("invalid provider prefixes document: {e}"))?;
+                if crate::server::provider_prefixes::is_reserved(prefix) {
+                    return Err(format!(
+                        "invalid provider prefixes document: prefix '{prefix}' is reserved"
+                    ));
+                }
+                if !claimed.insert(prefix.as_str()) {
+                    return Err(format!(
+                        "invalid provider prefixes document: prefix '{prefix}' is claimed twice"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "free-catalog-local.json" => {
+            let doc: crate::free_catalog::CatalogFile = serde_json::from_str(text)
+                .map_err(|e| format!("invalid free catalog local document: {e}"))?;
+            if doc.schema_version != 1 {
+                return Err(format!(
+                    "invalid free catalog local document: unsupported schemaVersion {} (expected 1)",
+                    doc.schema_version
+                ));
+            }
+            Ok(())
+        }
         other => Err(format!("unknown tracked file \"{other}\"")),
     }
 }
@@ -1198,6 +1410,267 @@ mod backup_tests {
             suggested_filename(&backup),
             "omniroute-backup-20231114-221320-full.json"
         );
+    }
+
+    fn backup_with(files: Vec<BackupFile>) -> Backup {
+        Backup {
+            format_version: FORMAT_VERSION,
+            mode: "full".into(),
+            created_at_ms: 1,
+            app_version: "test".into(),
+            files,
+        }
+    }
+
+    #[test]
+    fn validate_backup_rejects_broken_future_and_redacted() {
+        // Broken document: settings that the store would refuse.
+        let broken = backup_with(vec![BackupFile {
+            name: "settings.json".into(),
+            json: Some(r#"{"provider_defaults":{"request_timeout_ms":1}}"#.into()),
+            present: true,
+        }]);
+        let err = validate_backup(&broken, false).unwrap_err();
+        assert!(err.contains("settings.json"), "{err}");
+
+        // Future format version.
+        let mut future = backup_with(vec![]);
+        future.format_version = FORMAT_VERSION + 1;
+        assert!(validate_backup(&future, false)
+            .unwrap_err()
+            .contains("format version"));
+
+        // Redacted without the flag; with it, the same backup validates.
+        let mut redacted = backup_with(vec![]);
+        redacted.mode = "redacted".into();
+        assert!(validate_backup(&redacted, false)
+            .unwrap_err()
+            .contains("redacted"));
+        assert!(validate_backup(&redacted, true).is_ok());
+
+        // Unknown mode.
+        let mut weird = backup_with(vec![]);
+        weird.mode = "partial".into();
+        assert!(validate_backup(&weird, true).is_err());
+    }
+
+    #[test]
+    fn absent_with_content_and_present_without_content_are_refused() {
+        let absent = backup_with(vec![BackupFile {
+            name: "combos.json".into(),
+            json: Some("[]".into()),
+            present: false,
+        }]);
+        assert!(validate_backup(&absent, false)
+            .unwrap_err()
+            .contains("absent but carries content"));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(restore(dir.path(), &absent, false).is_err());
+        assert!(!dir.path().join("combos.json").exists());
+
+        let hollow = backup_with(vec![BackupFile {
+            name: "combos.json".into(),
+            json: None,
+            present: true,
+        }]);
+        assert!(validate_backup(&hollow, false)
+            .unwrap_err()
+            .contains("present but carries no content"));
+    }
+
+    #[test]
+    fn empty_text_document_restores_as_empty() {
+        let dir = data_dir_with(&[("custom-system-prompt.txt", "be terse")]);
+        let backup = backup_with(vec![BackupFile {
+            name: "custom-system-prompt.txt".into(),
+            json: Some(String::new()),
+            present: true,
+        }]);
+        let report = restore(dir.path(), &backup, false).unwrap();
+        assert!(report
+            .written
+            .contains(&"custom-system-prompt.txt".to_string()));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("custom-system-prompt.txt")).unwrap(),
+            ""
+        );
+        // An empty JSON document is still broken, not "absent".
+        let empty_json = backup_with(vec![BackupFile {
+            name: "combos.json".into(),
+            json: Some(String::new()),
+            present: true,
+        }]);
+        assert!(validate_backup(&empty_json, false).is_err());
+    }
+
+    #[test]
+    fn failed_write_rolls_back_already_written_documents() {
+        // settings.json (existing) and quotas.json (new) are written first;
+        // the combos.json write is made to fail. Settings must return to its
+        // original bytes and the created quotas file must be removed.
+        let dir = data_dir_with(&[("settings.json", SETTINGS_JSON)]);
+        let new_settings = r#"{"compression_defaults":{"enabled":false},"updated_at_ms":9}"#;
+        let backup = backup_with(vec![
+            BackupFile {
+                name: "settings.json".into(),
+                json: Some(new_settings.into()),
+                present: true,
+            },
+            BackupFile {
+                name: "quotas.json".into(),
+                json: Some("[]".into()),
+                present: true,
+            },
+            BackupFile {
+                name: "provider-connections.json".into(),
+                json: Some("[]".into()),
+                present: true,
+            },
+        ]);
+        let fail_connections = |path: &Path, text: &str| {
+            if path.file_name().is_some_and(|n| n == "provider-connections.json") {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected write failure",
+                ))
+            } else {
+                crate::write_secret_file(path, text)
+            }
+        };
+        let err =
+            restore_with_writer(dir.path(), &backup, false, &fail_connections).unwrap_err();
+        assert!(err.contains("provider-connections.json"), "{err}");
+        assert!(err.contains("rolled back"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("settings.json")).unwrap(),
+            SETTINGS_JSON,
+            "settings must be rolled back to its original bytes"
+        );
+        assert!(
+            !dir.path().join("quotas.json").exists(),
+            "created file must be removed by rollback"
+        );
+    }
+
+    #[test]
+    fn unreadable_current_document_refuses_before_any_write() {
+        // A directory where combos.json belongs cannot be snapshotted for
+        // rollback, so the restore refuses up front and settings is never
+        // touched in the first place.
+        let dir = data_dir_with(&[("settings.json", SETTINGS_JSON)]);
+        std::fs::create_dir(dir.path().join("combos.json")).unwrap();
+        let backup = backup_with(vec![
+            BackupFile {
+                name: "settings.json".into(),
+                json: Some(r#"{"updated_at_ms":9}"#.into()),
+                present: true,
+            },
+            BackupFile {
+                name: "combos.json".into(),
+                json: Some("[]".into()),
+                present: true,
+            },
+        ]);
+        let err = restore(dir.path(), &backup, false).unwrap_err();
+        assert!(err.contains("combos.json"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("settings.json")).unwrap(),
+            SETTINGS_JSON
+        );
+    }
+
+    #[test]
+    fn capability_prefix_and_free_catalog_documents_are_tracked() {
+        let dir = data_dir_with(&[
+            (
+                "model-capability-overrides.json",
+                r#"[{"provider":"openai","model":"gpt-x","contextWindow":128000,"updated_at_ms":1}]"#,
+            ),
+            ("provider-prefixes.json", r#"{"cloudflare-ai":"cf2"}"#),
+            (
+                "free-catalog-local.json",
+                r#"{"schemaVersion":1,"providers":[],"tombstones":["gone"]}"#,
+            ),
+        ]);
+        let backup = export(dir.path(), false).unwrap();
+        for name in [
+            "model-capability-overrides.json",
+            "provider-prefixes.json",
+            "free-catalog-local.json",
+        ] {
+            assert!(backup.file(name).unwrap().present, "{name} not tracked");
+        }
+        let target = tempfile::tempdir().unwrap();
+        restore(target.path(), &backup, false).unwrap();
+        for name in [
+            "model-capability-overrides.json",
+            "provider-prefixes.json",
+            "free-catalog-local.json",
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(target.path().join(name)).unwrap(),
+                std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                "{name} round trip"
+            );
+        }
+        // Each validates with its own store's rules on the way in.
+        for (name, bad) in [
+            ("model-capability-overrides.json", r#"[{"model":""}]"#),
+            ("provider-prefixes.json", r#"{"openai":"auto"}"#),
+            ("provider-prefixes.json", r#"{"openai":"Bad Prefix"}"#),
+            ("free-catalog-local.json", r#"{"schemaVersion":99}"#),
+        ] {
+            let bad_backup = backup_with(vec![BackupFile {
+                name: name.into(),
+                json: Some(bad.into()),
+                present: true,
+            }]);
+            assert!(
+                validate_backup(&bad_backup, false).is_err(),
+                "{name} accepted {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn redaction_covers_wider_credential_names_and_at_in_proxy_password() {
+        let connections = r#"[{"id":"c1","provider":"openai","api_key":"canary-key","token":"canary-token","bearer":"canary-bearer","private_key":"canary-private","webhook_secret":"canary-webhook","x-api-key":"canary-xkey","proxy_url":"http://user:p@ss-canary@proxy.internal:8080","nested":{"token":"canary-nested-token"}}]"#;
+        let dir = data_dir_with(&[("provider-connections.json", connections)]);
+        let backup = export(dir.path(), true).unwrap();
+        let blob = backup.file("provider-connections.json").unwrap().json.clone().unwrap();
+        for canary in [
+            "canary-token",
+            "canary-bearer",
+            "canary-private",
+            "canary-webhook",
+            "canary-xkey",
+            "canary-nested-token",
+            "ss-canary",
+        ] {
+            assert!(!blob.contains(canary), "{canary} leaked: {blob}");
+        }
+        assert!(blob.contains("user:****@proxy.internal:8080"), "{blob}");
+    }
+
+    #[test]
+    fn filtered_export_reads_only_the_named_documents() {
+        let dir = data_dir_with(&[
+            ("settings.json", SETTINGS_JSON),
+            ("provider-connections.json", CONNECTIONS_JSON),
+        ]);
+        let names = vec!["settings.json".to_string()];
+        let backup = export_filtered(dir.path(), false, Some(&names)).unwrap();
+        assert_eq!(backup.files.len(), 1);
+        assert_eq!(backup.files[0].name, "settings.json");
+        // The unselected secret never entered the export at all.
+        assert!(backup.file("provider-connections.json").is_none());
+
+        // Unknown and empty selections are caller errors, not empty backups.
+        let unknown = vec!["mystery.json".to_string()];
+        assert!(export_filtered(dir.path(), false, Some(&unknown))
+            .unwrap_err()
+            .contains("unknown document"));
+        assert!(export_filtered(dir.path(), false, Some(&[])).is_err());
     }
 
     #[test]

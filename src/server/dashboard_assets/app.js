@@ -166,14 +166,13 @@ function iconAccent(_itemId) {
 try {
   const accent = localStorage.getItem('omniroute_accent');
   if (accent === 'copper' || accent === 'red') {
-    document.documentElement.dataset.accent = accent === 'red' ? '' : 'copper';
+    document.documentElement.dataset.accent = accent;
   }
-} catch (e) { /* storage blocked: keep the default red */ }
+} catch (e) { /* storage blocked: keep the default copper */ }
 
 function setAccent(accent) {
   const root = document.documentElement;
-  if (accent === 'copper') root.dataset.accent = 'copper';
-  else delete root.dataset.accent;
+  root.dataset.accent = accent === 'red' ? 'red' : 'copper';
   try { localStorage.setItem('omniroute_accent', accent); } catch (e) {}
 }
 
@@ -254,7 +253,7 @@ function buildSidebar(filter) {
   try { hiddenIds = JSON.parse(localStorage.getItem('omniroute_hidden_nav') || '[]'); } catch {}
   NAV.forEach((sec, si) => {
     const items = visibleItems(sec)
-      .filter((it) => it.id === 'home' || !hiddenIds.includes(it.id))
+      .filter((it) => it.id === 'home' || it.id === 'settings-general' || !hiddenIds.includes(it.id))
       .filter((it) => !q || (it.label + ' ' + (it.sub || '') + ' ' + (label(it.k, ''))).toLowerCase().includes(q));
     if (!items.length) return;
     const isExp = q ? true : (sec.hideTitle ? true : expanded.has(si));
@@ -1656,8 +1655,8 @@ PAGES.compression = {
       let lrcKeep = {};
       const snapshotLrc = () => {
         const host = $('c-lrc-values'); if (!host) return;
-        host.querySelectorAll('[data-lrc],[data-lrc-bool]').forEach((el) => {
-          lrcKeep[el.dataset.lrc || el.dataset.lrcBool] = el.type === 'checkbox' ? el.checked : el.value;
+        host.querySelectorAll('[data-lrc],[data-lrc-bool],[data-lrc-text]').forEach((el) => {
+          lrcKeep[el.dataset.lrc || el.dataset.lrcBool || el.dataset.lrcText] = el.type === 'checkbox' ? el.checked : el.value;
         });
       };
       const renderEngines = () => {
@@ -1839,7 +1838,24 @@ PAGES.compression = {
         const numF = (k, label, lo, hi, brief) => `<div class="cp-field"><label for="cp-${k}">${label}</label>
           <input type="number" id="cp-${k}" data-lrc="${k}" min="${lo}" max="${hi}" inputmode="numeric" value="${esc(String(val(k, '')))}">
           <span class="muted small">${brief}</span></div>`;
-        const boolF = (k, label, brief) => `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="${k}" ${val(k, false) ? 'checked' : ''}> <span>${label}</span></label>
+        // Preset defaults (lrc/mod.rs preset()): retire/dedupe on except
+        // conservative, trim-assistant on for aggressive/extreme. A null
+        // override must render the preset value — rendering unchecked and
+        // saving sent false, silently disabling the defaults.
+        const BOOL_PRESET = {
+          conservative: { lrc_retire_args: false, lrc_dedupe_results: false, lrc_trim_assistant_text: false },
+          balanced: { lrc_retire_args: true, lrc_dedupe_results: true, lrc_trim_assistant_text: false },
+          aggressive: { lrc_retire_args: true, lrc_dedupe_results: true, lrc_trim_assistant_text: true },
+          extreme: { lrc_retire_args: true, lrc_dedupe_results: true, lrc_trim_assistant_text: true },
+        };
+        const boolF = (k, label, brief) => {
+          const preset = (BOOL_PRESET[profile] || BOOL_PRESET.balanced)[k];
+          const current = val(k, preset === undefined ? false : preset);
+          return `<div class="cp-field"><label class="switch cp-switch"><input type="checkbox" data-lrc-bool="${k}" ${current ? 'checked' : ''}> <span>${label}</span></label>
+          <span class="muted small">${brief}</span></div>`;
+        };
+        const textF = (k, label, brief, placeholder) => `<div class="cp-field"><label for="cp-${k}">${label}</label>
+          <input type="text" id="cp-${k}" data-lrc-text="${k}" value="${esc(String(val(k, '')))}" placeholder="${esc(placeholder || '')}">
           <span class="muted small">${brief}</span></div>`;
         host.innerHTML = [
           sel('lrc_schema', 'Tool descriptions', ['preset', 'off', 'spec', 'stub', 'prune'],
@@ -1866,6 +1882,8 @@ PAGES.compression = {
             'Shortens what the assistant said earlier. Saves more; can lose nuance.'),
           boolF('lrc_dump', 'Save removed content to disk',
             'Keeps a local copy of everything removed, so it can be inspected or restored. Uses disk space.'),
+          textF('lrc_dump_dir', 'Removed-content folder',
+            'Where removed content is saved. Empty uses the gateway data folder (lrc-dumps).', 'lrc-dumps'),
         ].join('');
       }
       renderLrcFields();
@@ -1948,6 +1966,7 @@ PAGES.compression = {
         if (el.value) body[k] = el.value;
       });
       document.querySelectorAll('[data-lrc-bool]').forEach((el) => { body[el.dataset.lrcBool] = el.checked; });
+      document.querySelectorAll('[data-lrc-text]').forEach((el) => { body[el.dataset.lrcText] = el.value.trim(); });
       try {
         await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         c.enabled = body.enabled;
@@ -1988,7 +2007,7 @@ PAGES.storage = {
       <h2 style="margin:0">${esc(T('sidebar.settingsStorage') || sw('storageTitle', 'Settings · Storage'))}</h2>
       <span class="muted small" id="st2-summary-line" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small st-intro">${esc(sw('storageIntro', 'Back up every document this server holds, or restore one. Export is redacted by default — set secrets back with an explicit "include secrets".'))}</p>
+    <p class="muted small st-intro">${esc(sw('storageIntro', 'Back up the documents you choose, or restore one. Secrets are left out unless you explicitly include them.'))}</p>
     <div class="st-toolbar" role="toolbar" aria-label="${esc(sw('backupActions', 'Backup actions'))}">
       <button type="button" class="ui-btn ghost" id="st2-snap-refresh" aria-label="${esc(sw('refreshSnapshots', 'Refresh snapshots'))}"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> ${esc(sw('refresh', 'Refresh'))}</button>
       <button type="button" class="ui-btn primary" id="st2-snap-create"><span class="material-symbols-outlined" aria-hidden="true">backup</span> ${esc(sw('snapshotNow', 'Snapshot now'))}</button>
@@ -2000,10 +2019,36 @@ PAGES.storage = {
     <section class="ui-card st-card" aria-labelledby="st2-export-h">
       <div class="ui-card-head"><h2 id="st2-export-h">${esc(sw('exportBackup', 'Export'))}</h2></div>
       <div class="ui-card-body">
-        <p class="muted small st-note">${esc(sw('exportNote', 'Exports include every document except the model catalog, which is regenerated on boot. Redacted exports keep your shapes but replace credentials with placeholders.'))}</p>
+        <p class="muted small st-note">Choose the documents to put in the file. Restoring it only rewrites those documents; everything else stays as it is. The model catalog is not included because it is regenerated on boot.</p>
+        <div class="st-export-groups">
+          <fieldset class="st-export-group"><legend>Configuration</legend>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="settings.json" data-secret="1" checked><span><b>Gateway settings</b><small>settings.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="custom-system-prompt.txt" checked><span><b>Custom system prompt</b><small>custom-system-prompt.txt · exactly as written</small></span></label>
+          </fieldset>
+          <fieldset class="st-export-group"><legend>Routing &amp; quota</legend>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="combos.json" checked><span><b>Combos</b><small>combos.json</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="quotas.json" checked><span><b>Quota overrides</b><small>quotas.json</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="quota-limits.json" checked><span><b>Quota limits</b><small>quota-limits.json</small></span></label>
+          </fieldset>
+          <fieldset class="st-export-group"><legend>Providers &amp; proxies</legend>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="provider-connections.json" data-secret="1" checked><span><b>Provider accounts</b><small>provider-connections.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="provider-connection-extras.json" data-secret="1" checked><span><b>Connection extras</b><small>provider-connection-extras.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="proxies.json" data-secret="1" checked><span><b>Proxies</b><small>proxies.json · contains secrets</small></span></label>
+          </fieldset>
+          <fieldset class="st-export-group"><legend>Access</legend>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="api-keys.json" data-secret="1" checked><span><b>API keys</b><small>api-keys.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="dashboard-auth.json" data-secret="1" checked><span><b>Dashboard password</b><small>dashboard-auth.json · contains secrets</small></span></label>
+          </fieldset>
+        </div>
+        <label class="st-check st-include-secrets" for="st2-include-secrets">
+          <input type="checkbox" id="st2-include-secrets">
+          <span><b>Include secrets</b><small>Off leaves secret-bearing documents out entirely — no masked placeholders. On includes the selected ones exactly as stored.</small></span>
+        </label>
         <div class="st-actions">
-          <button type="button" class="ui-btn ghost" id="st2-dl-redacted"><span class="material-symbols-outlined" aria-hidden="true">download</span> ${esc(sw('exportRedacted', 'Download redacted'))}</button>
-          <button type="button" class="ui-btn danger" id="st2-dl-full"><span class="material-symbols-outlined" aria-hidden="true">key</span> ${esc(sw('exportFull', 'Download full (includes secrets)'))}</button>
+          <button type="button" class="ui-btn ghost" id="st2-export-all">Select all</button>
+          <button type="button" class="ui-btn ghost" id="st2-export-none">Clear</button>
+          <span class="muted small" id="st2-export-summary" role="status" aria-live="polite"></span>
+          <button type="button" class="ui-btn primary" id="st2-dl-filtered"><span class="material-symbols-outlined" aria-hidden="true">download</span> Download selected</button>
         </div>
       </div>
     </section>
@@ -2287,30 +2332,81 @@ PAGES.storage = {
       if (e.target.closest('[data-act="retry-status"]')) loadStatus();
     });
 
-    const download = async (url, name) => {
-      const r = await fetchChecked(url, { headers: authHeader() });
-      const blob = await r.blob();
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = name;
-      a.click();
-      URL.revokeObjectURL(a.href);
+    // Filtered export. The backend currently exports the whole document set
+    // (full, or masked when full is absent), so the dashboard keeps only the
+    // chosen documents before saving. Restore already accepts a backup with
+    // missing documents and leaves those documents untouched. When secrets
+    // are off, secret-bearing documents are excluded entirely rather than
+    // saved with masked placeholders; the masked endpoint is used only as a
+    // transport that never sends real secrets to the browser in that case.
+    // Backend ask for eris: server-side `documents=` filtering so unselected
+    // secret documents are not transferred when selected secrets are exported.
+    const exportDocs = [...document.querySelectorAll('[data-export-doc]')];
+    const includeSecrets = $('st2-include-secrets');
+    const exportButton = $('st2-dl-filtered');
+    const effectiveExportDocs = () => exportDocs.filter((box) =>
+      box.checked && (includeSecrets.checked || box.dataset.secret !== '1'));
+    const updateExportSummary = () => {
+      const effective = effectiveExportDocs();
+      const excludedSecrets = exportDocs.filter((box) =>
+        box.checked && box.dataset.secret === '1' && !includeSecrets.checked).length;
+      $('st2-export-summary').textContent = effective.length
+        ? `${effective.length} document${effective.length === 1 ? '' : 's'} will be downloaded`
+          + (excludedSecrets ? ` · ${excludedSecrets} secret-bearing left out` : '')
+        : 'Choose at least one document that can be included.';
+      exportButton.disabled = !effective.length;
+      exportButton.classList.toggle('danger', includeSecrets.checked
+        && effective.some((box) => box.dataset.secret === '1'));
+      exportButton.classList.toggle('primary', !(includeSecrets.checked
+        && effective.some((box) => box.dataset.secret === '1')));
     };
-
-    $('st2-dl-redacted').addEventListener('click', async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      try { await download('/v1/backup/export', 'omniroute-backup-redacted.json'); msg('ok', sw('exportDownloaded', 'export downloaded')); }
-      catch (err) { msg('err', String(err.message || err)); }
-      finally { btn.disabled = false; }
+    exportDocs.forEach((box) => box.addEventListener('change', updateExportSummary));
+    includeSecrets.addEventListener('change', updateExportSummary);
+    $('st2-export-all').addEventListener('click', () => {
+      exportDocs.forEach((box) => { box.checked = true; });
+      updateExportSummary();
     });
-    $('st2-dl-full').addEventListener('click', async (e) => {
-      if (!(await confirmAction(sw('exportFull', 'Download full (includes secrets)'), sw('confirmFullExport', 'This file contains every provider credential and the dashboard password. Store it accordingly?'), sw('download', 'Download')))) return;
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      try { await download('/v1/backup/export?full=1', 'omniroute-backup-full.json'); msg('ok', sw('exportDownloaded', 'export downloaded')); }
-      catch (err) { msg('err', String(err.message || err)); }
-      finally { btn.disabled = false; }
+    $('st2-export-none').addEventListener('click', () => {
+      exportDocs.forEach((box) => { box.checked = false; });
+      updateExportSummary();
+    });
+    updateExportSummary();
+
+    exportButton.addEventListener('click', async () => {
+      const effective = effectiveExportDocs();
+      if (!effective.length) return;
+      const secretDocs = effective.filter((box) => box.dataset.secret === '1');
+      if (secretDocs.length && !(await confirmAction(
+        'Download with secrets',
+        `This file will contain real secrets from ${secretDocs.length} selected document${secretDocs.length === 1 ? '' : 's'}. Store it accordingly?`,
+        sw('download', 'Download')))) return;
+      exportButton.disabled = true;
+      try {
+        const url = secretDocs.length ? '/v1/backup/export?full=1' : '/v1/backup/export';
+        const r = await fetchChecked(url, { headers: authHeader() });
+        const backup = await r.json();
+        if (!backup || !Array.isArray(backup.files)) throw new Error('Export returned an unexpected shape.');
+        const wanted = new Set(effective.map((box) => box.dataset.exportDoc));
+        backup.files = backup.files.filter((file) => wanted.has(file.name));
+        if (backup.files.length !== wanted.size) throw new Error('Export did not contain every selected document.');
+        backup.mode = 'full';
+        backup.filtered = true;
+        backup.included_documents = [...wanted];
+        backup.include_secrets = secretDocs.length > 0;
+        const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = secretDocs.length
+          ? 'omniroute-backup-selected-with-secrets.json'
+          : 'omniroute-backup-selected.json';
+        a.click();
+        URL.revokeObjectURL(a.href);
+        msg('ok', sw('exportDownloaded', 'export downloaded'));
+      } catch (err) {
+        msg('err', String(err.message || err));
+      } finally {
+        updateExportSummary();
+      }
     });
 
     // ── import / restore ──
@@ -2910,6 +3006,13 @@ PAGES.playground = {
       models = arr(obj(v).data).map(obj).filter((m) => m.id);
       modelSel.innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('')
         || `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
+      // Dashboard preference: pre-select the default combo when it exists.
+      try {
+        const prefs = JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null');
+        const wanted = prefs && prefs.default_combo;
+        if (wanted && models.some((m) => m.id === wanted)) modelSel.value = wanted;
+      } catch (e) {}
+      drawCaps();
       modelSel.disabled = !models.length;
       drawCaps();
       sendBtn.disabled = busy || !models.length;
@@ -3045,7 +3148,8 @@ PAGES.playground = {
 // unchanged: localStorage 'omniroute_hidden_nav' holds a JSON array of
 // hidden nav item ids, exactly as buildSidebar() reads it. Unknown ids in
 // a stored array are preserved on toggle; only "Show all" clears the list.
-// Home is always shown by buildSidebar(), so its toggle is disabled rather
+// Home and Settings-General (hosts Sidebar settings) are always shown by
+// buildSidebar(), so their toggles are disabled rather
 // than pretending to hide it.
 PAGES.sidebarsettings = {
   title: 'Settings · Sidebar',
@@ -3113,7 +3217,7 @@ PAGES.sidebarsettings = {
             rows.push(`<h3 class="sv-group">${esc(label(it.k, it.title) || it.title || '')}</h3>`);
             return;
           }
-          const always = it.id === 'home';
+          const always = it.id === 'home' || it.id === 'settings-general';
           const on = always || !hidden.has(it.id);
           secTotal += 1;
           if (on) secShown += 1;
@@ -3564,9 +3668,14 @@ async function bootAuth() {
   // visit (exact code match, then language-prefix match; zh* resolves to the
   // zh-CN pack). A stored preference always wins.
   const detectLocale = () => {
-    const stored = localStorage.getItem('omniroute_locale');
-    if (stored) return stored;
     const codes = (typeof LANGSGLOBAL !== 'undefined' && Array.isArray(LANGSGLOBAL) ? LANGSGLOBAL : []).map((l) => l.code);
+    const stored = localStorage.getItem('omniroute_locale');
+    // A stored code from when 66 locales were advertised (only en/zh-CN
+    // packs are served) would 404 its pack and render English under a
+    // foreign label; map zh* to the zh-CN pack, anything else served
+    // wins, the rest falls through to browser detection.
+    if (stored && codes.includes(stored)) return stored;
+    if (stored && /^zh/i.test(stored) && codes.includes('zh-CN')) return 'zh-CN';
     const wanted = (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || 'en']).filter(Boolean);
     for (const raw of wanted) {
       const tag = String(raw).toLowerCase().replace(/_/g, '-');

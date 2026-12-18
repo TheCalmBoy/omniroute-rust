@@ -134,13 +134,22 @@ pub fn mask_proxy_url(value: Option<&str>) -> Option<String> {
         Some((scheme, rest)) => (scheme, rest),
         None => return mask_secret(Some(value)),
     };
-    match rest.split_once('@') {
+    // The userinfo ends at the *last* `@` in the authority: a password may
+    // itself contain `@` (`user:p@ss@host`), and splitting at the first one
+    // would leave the tail of the password standing where the host belongs.
+    // An `@` in the path is not userinfo, so only the authority is searched.
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    match authority.rsplit_once('@') {
         Some((userinfo, host)) => {
             let masked_userinfo = match userinfo.split_once(':') {
                 Some((user, _pass)) => format!("{user}:****"),
                 None => "****".to_string(),
             };
-            Some(format!("{scheme}://{masked_userinfo}@{host}"))
+            let suffix = path.map(|p| format!("/{p}")).unwrap_or_default();
+            Some(format!("{scheme}://{masked_userinfo}@{host}{suffix}"))
         }
         None => Some(value.to_string()),
     }
@@ -272,6 +281,17 @@ mod store_tests {
         assert_eq!(
             mask_proxy_url(Some("socks5://proxy.internal:1080")),
             Some("socks5://proxy.internal:1080".to_string())
+        );
+        // A password containing `@` is masked whole: splitting at the first
+        // `@` would leak its tail as if it were the host.
+        assert_eq!(
+            mask_proxy_url(Some("http://user:p@ss-canary@proxy.internal:8080")),
+            Some("http://user:****@proxy.internal:8080".to_string())
+        );
+        // An `@` in the path is not userinfo and does not trigger masking.
+        assert_eq!(
+            mask_proxy_url(Some("http://proxy.internal:8080/path@x")),
+            Some("http://proxy.internal:8080/path@x".to_string())
         );
         // Bare secret → elided.
         assert_eq!(mask_secret(Some("sk-abcdef")), Some("sk****".to_string()));

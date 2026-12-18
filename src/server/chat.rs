@@ -134,6 +134,7 @@ async fn run(
         client_ip: crate::core::chat_core::client_ip_from_headers(&headers, remote),
         reasoning_effort: None,
         requester: crate::server::auth::inference_requester(&state, &headers),
+        api_key_id: None,
         compression_header,
         compression_pipeline_ran: false,
         body_tokens: 0,
@@ -308,6 +309,9 @@ async fn passthrough(
     sub: &'static str,
 ) -> axum::response::Response {
     if let Err(e) = crate::server::auth::require(&state, &headers) {
+        return e.into();
+    }
+    if let Some(e) = crate::server::auth::spend_limit_error(&state, &headers) {
         return e.into();
     }
     // provider resolution: header override first, then body
@@ -610,7 +614,7 @@ async fn execute_search(
                 upstream.method,
                 upstream.headers,
                 upstream.body,
-                state.config.request_timeout_ms,
+                state.request_timeout_for(&cand.connection_id),
                 "search provider unavailable",
             )
             .await;
@@ -770,6 +774,9 @@ pub async fn passthrough_search(
     bytes: ApiBytes,
 ) -> axum::response::Response {
     if let Err(e) = crate::server::auth::require(&state, &headers) {
+        return e.into();
+    }
+    if let Some(e) = crate::server::auth::spend_limit_error(&state, &headers) {
         return e.into();
     }
     // Secret redaction over the JSON body (the query is request content
@@ -1039,6 +1046,9 @@ async fn passthrough_raw(
     method: reqwest::Method,
 ) -> axum::response::Response {
     if let Err(e) = crate::server::auth::require(&state, &headers) {
+        return e.into();
+    }
+    if let Some(e) = crate::server::auth::spend_limit_error(&state, &headers) {
         return e.into();
     }
     let (provider, model) = match resolve_passthrough_provider(&state, &headers, &bytes) {
@@ -1345,7 +1355,7 @@ async fn forward_single_provider_owned(
             method,
             headers_v,
             body,
-            state.config.request_timeout_ms,
+            state.request_timeout_for(&conn_id),
         )
         .await
     {

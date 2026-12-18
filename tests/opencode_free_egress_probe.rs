@@ -748,12 +748,21 @@ async fn a_dead_pool_without_a_direct_dial_fails_without_an_upstream_call() {
     let mut cfg = base_config(dir.path(), &upstream);
     cfg.opencode_free_proxy_pool = vec![first.base.clone(), second.base.clone()];
     cfg.opencode_free_proxy_cooldown_secs = 30;
-    // Take the direct dial away too by pointing the lane at a port nothing
-    // listens on, so every credential in the fallback order has a dead egress.
-    let dead_port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // Take the direct dial away too by pointing the lane at a dead egress,
+    // so every credential in the fallback order fails to reach the upstream.
+    // The listener stays bound for the whole test and drops every accepted
+    // connection: binding :0 and dropping the listener to learn a "free"
+    // port races every other test binding ephemeral ports — one of them
+    // can claim the port and answer the direct dial itself (seen in CI as
+    // a 404 model_not_found from a neighbouring test's gateway instead of
+    // a transport failure).
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in dead_listener.incoming() {
+            drop(stream);
+        }
+    });
     cfg.credentials.insert(
         "opencode-zen".into(),
         omniroute_rust::config::ProviderCredentials {

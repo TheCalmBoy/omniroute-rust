@@ -50,6 +50,11 @@ pub struct SseParser {
     cur_data: String,
     /// True when we saw a data line since the last flush.
     saw_data: bool,
+    /// The previous chunk ended on a bare `\r`: if the next chunk opens
+    /// with `\n` that pair was one CRLF terminator split across chunks,
+    /// not a line ending plus a blank line (which would dispatch the
+    /// event early and split multi-line data).
+    skip_lf: bool,
 }
 
 impl SseParser {
@@ -60,36 +65,49 @@ impl SseParser {
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, SseError> {
         let mut events = Vec::new();
         let mut rest = chunk;
-        while let Some(pos) = rest.iter().position(|b| *b == b'\n') {
-            let (line_bytes, tail) = rest.split_at(pos + 1);
+        if self.skip_lf && !rest.is_empty() {
+            self.skip_lf = false;
+            if rest[0] == b'\n' {
+                rest = &rest[1..];
+            }
+        }
+        // SSE line endings may be LF, CRLF or a bare CR. Scanning only
+        // for `\n` left a CR-only upstream buffering until the line cap
+        // or the idle timeout, however complete its events were.
+        while let Some(pos) = rest.iter().position(|b| *b == b'\n' || *b == b'\r') {
+            let line_bytes = &rest[..pos];
             if line_bytes.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.buf.len()) {
                 return Err(SseError::LineTooLarge);
+            }
+            let terminator = rest[pos];
+            let mut consumed = pos + 1;
+            if terminator == b'\r' {
+                if rest.get(consumed) == Some(&b'\n') {
+                    consumed += 1;
+                } else if consumed == rest.len() {
+                    // Might be half of a CRLF split across chunks.
+                    self.skip_lf = true;
+                }
             }
             if self.buf.is_empty() {
                 // Fast path: the whole line is inside this chunk (the
                 // common case — upstream frames arrive whole), so decode
-                // it in place. The old path copied every line into `buf`,
-                // took the buffer (losing its allocation), and allocated
-                // a fresh String per line.
-                // Decoding is safe here because `0x0A` can never appear as
-                // a UTF-8 continuation byte, so every byte up to and
-                // including a newline ends on a character boundary.
-                let raw = &line_bytes[..line_bytes.len() - 1];
-                match std::str::from_utf8(raw) {
-                    Ok(text) => self.process_line(text.trim_end_matches('\r'), &mut events)?,
+                // it in place. Decoding is safe here because neither
+                // `0x0A` nor `0x0D` can appear as a UTF-8 continuation
+                // byte, so every line ends on a character boundary.
+                match std::str::from_utf8(line_bytes) {
+                    Ok(text) => self.process_line(text, &mut events)?,
                     Err(_) => {
-                        let text = String::from_utf8_lossy(raw);
-                        self.process_line(text.trim_end_matches('\r'), &mut events)?;
+                        let text = String::from_utf8_lossy(line_bytes);
+                        self.process_line(&text, &mut events)?;
                     }
                 }
             } else {
                 self.buf.extend_from_slice(line_bytes);
                 let mut raw = std::mem::take(&mut self.buf);
                 let line = match std::str::from_utf8(&raw) {
-                    Ok(text) => text.trim_end_matches(['\n', '\r']).to_string(),
-                    Err(_) => String::from_utf8_lossy(&raw)
-                        .trim_end_matches(['\n', '\r'])
-                        .to_string(),
+                    Ok(text) => text.to_string(),
+                    Err(_) => String::from_utf8_lossy(&raw).into_owned(),
                 };
                 let result = self.process_line(&line, &mut events);
                 // Keep the allocation for the next split line.
@@ -97,7 +115,10 @@ impl SseParser {
                 self.buf = raw;
                 result?;
             }
-            rest = tail;
+            rest = &rest[consumed..];
+            if terminator == b'\r' && !rest.is_empty() {
+                self.skip_lf = false;
+            }
         }
         if rest.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.buf.len()) {
             return Err(SseError::LineTooLarge);
@@ -107,6 +128,9 @@ impl SseParser {
     }
 
     fn process_line(&mut self, line: &str, events: &mut Vec<SseEvent>) -> Result<(), SseError> {
+        // A UTF-8 BOM before the first field is framing, not content:
+        // left in place it hides the first `data:`/`event:` line.
+        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
         if line.is_empty() {
             if self.saw_data {
                 events.push(SseEvent {
@@ -119,11 +143,13 @@ impl SseParser {
             }
         } else if let Some(v) = line.strip_prefix("data:") {
             let v = v.strip_prefix(' ').unwrap_or(v);
-            let added = v.len() + usize::from(!self.cur_data.is_empty());
+            // Join on `saw_data`, not on non-empty data: an empty first
+            // `data:` line still contributes its newline separator.
+            let added = v.len() + usize::from(self.saw_data);
             if added > MAX_SSE_EVENT_BYTES.saturating_sub(self.cur_data.len()) {
                 return Err(SseError::EventTooLarge);
             }
-            if !self.cur_data.is_empty() {
+            if self.saw_data {
                 self.cur_data.push('\n');
             }
             self.cur_data.push_str(v);
@@ -139,14 +165,36 @@ impl SseParser {
         Ok(())
     }
 
+    /// Flush at end of stream. The final event often arrives without
+    /// its trailing blank line — sometimes without even the final
+    /// newline — when an upstream simply closes after the last chunk.
+    /// That event carries the finish reason and usually the usage, so
+    /// dropping it truncates the reply and loses the accounting.
     pub fn finish(&mut self) -> Option<SseEvent> {
-        if self.saw_data && !self.cur_data.is_empty() {
+        self.skip_lf = false;
+        if !self.buf.is_empty() {
+            let raw = std::mem::take(&mut self.buf);
+            let line = match std::str::from_utf8(&raw) {
+                Ok(text) => text.to_string(),
+                Err(_) => String::from_utf8_lossy(&raw).into_owned(),
+            };
+            let mut events = Vec::new();
+            // Best effort: an oversized tail event is dropped here; the
+            // production paths feed a synthetic blank line at EOF so the
+            // cap error surfaces through `feed` instead.
+            let _ = self.process_line(line.trim_end_matches('\r'), &mut events);
+            if let Some(event) = events.into_iter().next() {
+                return Some(event);
+            }
+        }
+        if self.saw_data {
             self.saw_data = false;
             Some(SseEvent {
                 event: self.cur_event.take(),
                 data: std::mem::take(&mut self.cur_data),
             })
         } else {
+            self.cur_event = None;
             None
         }
     }
@@ -263,6 +311,54 @@ mod tests {
         let mut p = SseParser::default();
         let evs = p.feed(payload.as_bytes()).unwrap();
         assert_eq!(evs.len(), 10_000);
+    }
+
+
+    #[test]
+    fn cr_only_and_mixed_line_endings() {
+        let mut p = SseParser::default();
+        let evs = p.feed(b"event: ping\rdata: {\"a\":1}\r\rdata: [DONE]\r\r").unwrap();
+        assert_eq!(evs.len(), 2, "{evs:?}");
+        assert_eq!(evs[0].event.as_deref(), Some("ping"));
+        assert_eq!(evs[0].data, "{\"a\":1}");
+        assert_eq!(evs[1].data, "[DONE]");
+
+        // CRLF split across chunks is one terminator, not a blank line:
+        // the multi-line event must not dispatch after its first line.
+        let mut p = SseParser::default();
+        assert!(p.feed(b"data: {\"x\":\r").unwrap().is_empty());
+        let evs = p.feed(b"\ndata: 1}\r\n\r\n").unwrap();
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].data, "{\"x\":\n1}");
+    }
+
+    #[test]
+    fn a_leading_bom_does_not_hide_the_first_event() {
+        let mut p = SseParser::default();
+        let evs = p.feed("\u{feff}data: {\"a\":1}\n\n".as_bytes()).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].data, "{\"a\":1}");
+    }
+
+    #[test]
+    fn finish_flushes_an_event_without_its_trailing_blank_line() {
+        // No blank line, and no final newline either: the usage/finish
+        // chunk an upstream sends right before closing.
+        let mut p = SseParser::default();
+        assert!(p.feed(b"data: {\"a\":1}").unwrap().is_empty());
+        assert_eq!(p.finish().unwrap().data, "{\"a\":1}");
+        assert!(p.finish().is_none());
+
+        // Newline-terminated but never blank-line dispatched.
+        let mut p = SseParser::default();
+        assert!(p.feed(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n").unwrap().is_empty());
+        let ev = p.finish().unwrap();
+        assert_eq!(ev.event.as_deref(), Some("message_stop"));
+
+        // An empty data payload is still an event.
+        let mut p = SseParser::default();
+        assert!(p.feed(b"data:\n").unwrap().is_empty());
+        assert_eq!(p.finish().unwrap().data, "");
     }
 
     #[test]

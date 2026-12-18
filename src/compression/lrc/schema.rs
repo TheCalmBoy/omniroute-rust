@@ -45,17 +45,11 @@ impl SchemaMode {
     }
 }
 
-const NOISE_KEYS: &[&str] = &[
-    "additionalProperties",
-    "$schema",
-    "$id",
-    "$comment",
-    "title",
-    "deprecated",
-    "examples",
-    "example",
-    "default",
-];
+/// Keys with no callable semantics. `additionalProperties` is NOT noise:
+/// strict-mode tools require `additionalProperties: false` and upstreams
+/// reject the schema without it. `default`, `examples`, `deprecated` and
+/// `$id` (which `$ref` resolution depends on) are likewise semantic.
+const NOISE_KEYS: &[&str] = &["$schema", "$comment", "title"];
 
 /// OpenAI: `{type:"function", function:{...}}`; Anthropic: `{name, description, input_schema}`.
 fn tool_core(tool: &Value) -> Option<&Value> {
@@ -135,25 +129,59 @@ fn truncate_description(v: &mut Value) {
 
 /// Depth-limited rewrite: noise keys removed everywhere, nested descriptions
 /// dropped below the schema root, `stub` flattens property schemas.
-fn rewrite_schema(node: &Value, mode: SchemaMode, depth: usize, is_root: bool) -> Value {
+fn rewrite_schema(
+    node: &Value,
+    mode: SchemaMode,
+    depth: usize,
+    is_root: bool,
+    keys_are_names: bool,
+) -> Value {
     match node {
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
-                if NOISE_KEYS.contains(&k.as_str()) {
+                // Inside `properties`/`$defs`/etc. the keys are parameter
+                // names, not schema keywords: a parameter literally named
+                // `title` or `description` must never be dropped as noise
+                // (the top-level fingerprint caught that, nested schemas
+                // silently lost the parameter).
+                if !keys_are_names && NOISE_KEYS.contains(&k.as_str()) {
                     continue;
                 }
-                if k == "description" && depth >= 2 {
+                if !keys_are_names && k == "description" && depth >= 2 {
                     continue;
                 }
-                if mode == SchemaMode::Stub && depth >= 3 {
-                    // property bodies collapse to their type only
-                    if k != "type" && k != "enum" && k != "required" {
+                if mode == SchemaMode::Stub && depth >= 3 && !keys_are_names {
+                    // Property bodies collapse, but composition/reference
+                    // keywords stay: dropping `anyOf`/`$ref`/`items` left
+                    // `{}` schemas with no type information at all.
+                    if !matches!(
+                        k.as_str(),
+                        "type"
+                            | "enum"
+                            | "const"
+                            | "required"
+                            | "anyOf"
+                            | "oneOf"
+                            | "allOf"
+                            | "not"
+                            | "$ref"
+                            | "items"
+                            | "properties"
+                            | "format"
+                            | "pattern"
+                    ) {
                         continue;
                     }
                 }
-                let child_is_root = false;
-                out.insert(k.clone(), rewrite_schema(v, mode, depth + 1, child_is_root));
+                let child_keys_are_names = matches!(
+                    k.as_str(),
+                    "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
+                );
+                out.insert(
+                    k.clone(),
+                    rewrite_schema(v, mode, depth + 1, false, child_keys_are_names),
+                );
             }
             if is_root && mode != SchemaMode::Stub {
                 // root descriptions are kept but truncated
@@ -163,7 +191,11 @@ fn rewrite_schema(node: &Value, mode: SchemaMode, depth: usize, is_root: bool) -
             }
             Value::Object(out)
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(|v| rewrite_schema(v, mode, depth, false)).collect()),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| rewrite_schema(v, mode, depth, false, false))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -171,7 +203,7 @@ fn rewrite_schema(node: &Value, mode: SchemaMode, depth: usize, is_root: bool) -
 fn rewrite_tool(tool: &Value, mode: SchemaMode) -> Value {
     let mut out = tool.clone();
     if let Some(core) = out.get("function").cloned() {
-        let mut new_core = rewrite_schema(&core, mode, 0, true);
+        let mut new_core = rewrite_schema(&core, mode, 0, true, false);
         // stub: properties collapse to `{"type": ...}`
         if mode == SchemaMode::Stub {
             let key = if core.get("parameters").is_some() { "parameters" } else { "input_schema" };
@@ -189,7 +221,7 @@ fn rewrite_tool(tool: &Value, mode: SchemaMode) -> Value {
         return out;
     }
     // Anthropic-shaped tool
-    let mut new_tool = rewrite_schema(tool, mode, 0, true);
+    let mut new_tool = rewrite_schema(tool, mode, 0, true, false);
     if mode == SchemaMode::Stub {
         let key = if tool.get("input_schema").is_some() { "input_schema" } else { "parameters" };
         if let Some(schema) = new_tool.get_mut(key).and_then(|s| s.as_object_mut()) {
@@ -256,6 +288,12 @@ pub fn compact_tools(tools: &Value, mode: SchemaMode, used_tools: &HashSet<Strin
         out.push(compacted);
     }
 
+    // Pruning every tool while the request still carries `tools` (and
+    // possibly a forced `tool_choice`) produces an empty array some
+    // upstreams reject outright; keep the original set instead.
+    if out.is_empty() && !arr.is_empty() {
+        return (tools.clone(), Vec::new(), (original_tokens, original_tokens));
+    }
     let value = Value::Array(out);
     let compacted_tokens = estimate_tokens_mixed(&serde_json::to_string(&value).unwrap_or_default());
     (value, techniques, (original_tokens, compacted_tokens))
@@ -299,7 +337,7 @@ mod tests {
         assert!(tech.contains(&"lrc-schema".to_string()));
         // noise keys are gone
         let s = serde_json::to_string(&out).unwrap();
-        assert!(!s.contains("additionalProperties"));
+        assert!(s.contains("additionalProperties"), "semantic key kept: {s}");
         assert!(!s.contains("\"title\""));
     }
 
@@ -322,6 +360,29 @@ mod tests {
         for (orig, new) in tools.as_array().unwrap().iter().zip(out.as_array().unwrap().iter()) {
             assert_eq!(fingerprint(orig), fingerprint(new));
         }
+    }
+
+    #[test]
+    fn strict_schema_and_semantic_keys_survive() {
+        let tools = json!([{"type":"function","function":{"name":"f","strict":true,
+            "parameters":{"type":"object","additionalProperties":false,
+                "properties":{"title":{"type":"string","default":"x"},
+                              "cfg":{"type":"object","additionalProperties":false,
+                                     "properties":{"description":{"type":"string"}}}},
+                "required":["title"]}}}]);
+        let (out, _, _) = compact_tools(&tools, SchemaMode::Spec, &HashSet::new());
+        let text = serde_json::to_string(&out).unwrap();
+        assert!(text.contains("additionalProperties"), "{text}");
+        assert!(text.contains("\"title\":{\"type\":\"string\",\"default\":\"x\"}"), "{text}");
+        assert!(text.contains("\"description\":{\"type\":\"string\"}"), "{text}");
+    }
+
+    #[test]
+    fn prune_never_empties_the_tool_set() {
+        let tools = json!([{"type":"function","function":{"name":"mcp__docs__search",
+            "parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}]);
+        let (out, _, _) = compact_tools(&tools, SchemaMode::Prune, &HashSet::new());
+        assert_eq!(out.as_array().unwrap().len(), 1);
     }
 
     #[test]

@@ -74,6 +74,27 @@ pub fn chat_request_to_responses(chat: &Value) -> Value {
     } else if let Some(effort) = chat.get("reasoning_effort") {
         out["reasoning"] = json!({"effort": effort});
     }
+    // JSON mode: Chat spells it `response_format`, Responses spells it
+    // `text.format` (with the schema fields flattened). Dropping it turned
+    // a structured-output request into free-form prose.
+    if let Some(format) = chat.get("response_format") {
+        match format.get("type").and_then(Value::as_str) {
+            Some("json_object") => {
+                out["text"] = json!({"format": {"type": "json_object"}});
+            }
+            Some("json_schema") => {
+                let inner = format.get("json_schema").cloned().unwrap_or(json!({}));
+                let mut fmt = json!({"type": "json_schema"});
+                for key in ["name", "schema", "strict", "description"] {
+                    if let Some(v) = inner.get(key) {
+                        fmt[key] = v.clone();
+                    }
+                }
+                out["text"] = json!({"format": fmt});
+            }
+            _ => {}
+        }
+    }
 
     let mut instructions: Vec<String> = Vec::new();
     let mut items: Vec<Value> = Vec::new();
@@ -199,6 +220,24 @@ pub fn responses_request_to_chat_for(body: &Value, plain_string_content: bool) -
         out["reasoning"] = reasoning.clone();
         if let Some(effort) = reasoning.get("effort").and_then(Value::as_str) {
             out["reasoning_effort"] = json!(effort);
+        }
+    }
+    if let Some(format) = body.pointer("/text/format") {
+        match format.get("type").and_then(Value::as_str) {
+            Some("json_object") => {
+                out["response_format"] = json!({"type": "json_object"});
+            }
+            Some("json_schema") => {
+                let mut inner = json!({});
+                for key in ["name", "schema", "strict", "description"] {
+                    if let Some(v) = format.get(key) {
+                        inner[key] = v.clone();
+                    }
+                }
+                out["response_format"] =
+                    json!({"type": "json_schema", "json_schema": inner});
+            }
+            _ => {}
         }
     }
     // Responses tools use a flat {"type":"function","name":...} shape; convert.
@@ -1496,5 +1535,33 @@ mod responses_stream_reasoning_tests {
         let output = completed["response"]["output"].as_array().unwrap();
         assert_eq!(output.len(), 1, "unexpected extra output item: {output:?}");
         assert_eq!(output[0]["type"], "message");
+    }
+}
+
+#[cfg(test)]
+mod api_compat_edge_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn response_format_roundtrips_through_text_format() {
+        let schema = json!({"type": "object", "properties": {"x": {"type": "string"}}});
+        let resp = chat_request_to_responses(&json!({
+            "model": "gpt-5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "r", "schema": schema, "strict": true
+            }}
+        }));
+        assert_eq!(resp["text"]["format"]["type"], "json_schema");
+        assert_eq!(resp["text"]["format"]["name"], "r");
+        assert_eq!(resp["text"]["format"]["strict"], true);
+        assert_eq!(resp["text"]["format"]["schema"]["type"], "object");
+
+        let chat = responses_request_to_chat(&json!({
+            "model": "gpt-5", "input": "hi",
+            "text": {"format": {"type": "json_object"}}
+        }));
+        assert_eq!(chat["response_format"], json!({"type": "json_object"}));
     }
 }

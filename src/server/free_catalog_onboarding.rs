@@ -1347,11 +1347,15 @@ async fn run(
         if req.combo_create {
             match &prior_combo {
                 Some(combo) => {
-                    state.combos.upsert(combo.clone());
+                    if let Err(e) = state.combos.try_upsert(combo.clone()) {
+                        tracing::warn!(error = %e, "onboarding rollback could not restore the prior combo");
+                    }
                 }
                 None => {
                     if let Some(id) = created_combo_id {
-                        state.combos.remove(id);
+                        if let Err(e) = state.combos.remove(id) {
+                            tracing::warn!(error = %e, "onboarding rollback could not remove the created combo");
+                        }
                     }
                 }
             }
@@ -1560,7 +1564,18 @@ async fn run(
             return err(400, format!("{message} (rolled back)"));
         }
         let created = prior_combo.is_none();
-        let saved = state.combos.upsert(combo);
+        let saved = match state.combos.try_upsert(combo) {
+            Ok(saved) => saved,
+            Err(e) => {
+                rollback(&state, None);
+                state.audit(
+                    "free_catalog.onboarding_add",
+                    format!("provider={catalog_id} id={planned_id} combo persist failed; rolled back"),
+                    false,
+                );
+                return err(500, format!("{e} (rolled back)"));
+            }
+        };
         combo_result = json!({
             "id": saved.id,
             "name": saved.name,

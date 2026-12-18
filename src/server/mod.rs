@@ -10,6 +10,7 @@ pub mod provider_prefixes;
 pub mod providers_admin;
 pub mod proxies_admin;
 pub mod combos_admin;
+pub mod compression_preview;
 pub mod capability_overrides;
 pub mod discovery_admin;
 pub mod free_catalog_admin;
@@ -132,6 +133,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/compression", get(models::compression_config))
         .route("/v1/compression", post(models::compression_config_update))
+        .route(
+            "/v1/compression/preview",
+            post(compression_preview::compression_preview),
+        )
         .route("/v1/model-catalog", get(models::model_catalog))
         .route("/v1/model-catalog/refresh", post(models::model_catalog_refresh))
         .route("/v1/opencode-free", get(models::opencode_free_status))
