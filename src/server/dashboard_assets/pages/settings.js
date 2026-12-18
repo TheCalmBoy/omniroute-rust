@@ -800,12 +800,17 @@
               rows=${d.overrides} rowKey=${(r) => (r.provider || '*') + '/' + r.model}
               empty=${html`<${Empty} icon="tune" text="No overrides — inferred capabilities apply." />`}
               render=${(r, c) => c.key === 'model' ? ((r.provider && r.provider !== '*') ? r.provider + '/' : '') + r.model
-                : c.key === 'caps' ? [r.contextWindow ? fmtExact(r.contextWindow) + ' ctx' : null,
-                    r.maxOutputTokens ? fmtExact(r.maxOutputTokens) + ' out' : null,
-                    r.supportsVision != null ? 'vision ' + (r.supportsVision ? 'yes' : 'no') : null,
-                    r.supportsPdf != null ? 'pdf ' + (r.supportsPdf ? 'yes' : 'no') : null,
-                    r.supportsReasoning != null ? 'reasoning ' + (r.supportsReasoning ? 'yes' : 'no') : null,
-                  ].filter(Boolean).join(' · ') || '—'
+                : c.key === 'caps' ? (() => { const ctx = r.contextWindow ?? r.context_window;
+                    const out = r.maxOutputTokens ?? r.max_output_tokens;
+                    const vis = r.supportsVision ?? r.supports_vision;
+                    const pdf = r.supportsPdf ?? r.supports_pdf;
+                    const rsn = r.supportsReasoning ?? r.supports_reasoning;
+                    return [ctx ? fmtExact(ctx) + ' ctx' : null,
+                      out ? fmtExact(out) + ' out' : null,
+                      vis != null ? 'vision ' + (vis ? 'yes' : 'no') : null,
+                      pdf != null ? 'pdf ' + (pdf ? 'yes' : 'no') : null,
+                      rsn != null ? 'reasoning ' + (rsn ? 'yes' : 'no') : null,
+                    ].filter(Boolean).join(' · ') || '—'; })()
                 : html`<${Button} variant="ghost" sm disabled=${!!busy}
                     onClick=${() => dropOverride(r)}>Remove<//>`} />
             <div class="sys-form" style="margin-top:var(--sp-3)">
@@ -827,7 +832,7 @@
                     onChange=${(e) => setOv({ ...ov, [k]: e.currentTarget.value })}>
                     <option value="">Inferred</option><option value="yes">Yes</option><option value="no">No</option>
                   </select><//>`)}
-              <div><${Button} variant="primary" disabled=${busy === 'override' || !ov.model.trim()}
+              <div><${Button} variant="primary" disabled=${busy === 'override' || !ov.model.trim() || !(ov.contextWindow || ov.maxOutputTokens || ov.vision || ov.pdf || ov.reasoning)}
                 onClick=${saveOverride}>Save override<//></div>
             </div>
           <//>`}
