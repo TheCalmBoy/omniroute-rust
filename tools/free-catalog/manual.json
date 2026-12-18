@@ -1,0 +1,180 @@
+{
+ "comment": "Hand-curated free-provider entries that neither seed source carries (checked 2026-12-18: the TS OmniRoute baseline and mnfst/awesome-free-llm-apis both miss these two). Edit here, then regenerate the baseline with generate.py. Every entry needs evidence URLs; quota numbers we cannot pin down stay marked uncertain instead of being guessed.",
+ "providers": [
+  {
+   "authType": "api-key",
+   "baseUrl": "https://100milionseek.top/v1",
+   "description": "OpenAI-compatible relay for one model (DeepSeek V4.1 Flash). Free account, no card, one account per person; automated sign-ups are blocked. Official docs currently say the 100M-token allowance is granted once at sign-up and does not refill (paid passes get a daily allowance instead); older pages and third-party listings describe 100M tokens per day. Treat the quota as a one-time credit until probing with your own key proves otherwise. Not affiliated with DeepSeek or OpenAI; the upstream inference source is not named (mvalentsev lists it on its watchlist for exactly that), so do not send sensitive prompts.",
+   "evidenceUrls": [
+    "https://100milionseek.top/docs",
+    "https://100milionseek.top/"
+   ],
+   "firstSeen": "2026-12-18",
+   "gates": [],
+   "id": "100milionseek",
+   "lastSeen": "2026-12-18",
+   "models": [
+    {
+     "category": "credits",
+     "context": 198000,
+     "displayName": "DeepSeek V4.1 Flash (free)",
+     "evidenceUrls": [
+      "https://100milionseek.top/docs"
+     ],
+     "freeType": "one-time-initial",
+     "gates": [],
+     "id": "deepseek-v4.1-flash-free",
+     "maxOutput": 64000,
+     "modalities": [
+      "text"
+     ],
+     "poolKey": "100milionseek",
+     "quotaHint": {
+      "creditTokens": 100000000,
+      "note": "Docs say the free allowance does not refill; the x-quota-* response headers report the live limit/used/remaining/reset, so phase-2 probing can settle this per account. Up to 5 concurrent requests.",
+      "raw": "100,000,000 tokens once at sign-up (official docs, checked 2026-12-18); conflicting once-vs-daily descriptions exist",
+      "uncertain": true
+     },
+     "status": "active",
+     "thinking": true,
+     "tools": null,
+     "vision": false
+    }
+   ],
+   "name": "100milionseek",
+   "signupUrl": "https://100milionseek.top/",
+   "tos": "caution",
+   "websiteUrl": "https://100milionseek.top/"
+  },
+  {
+   "authType": "api-key",
+   "baseUrl": "https://api.tokenrouter.com/v1",
+   "description": "OpenAI-compatible aggregator (PaleBlueDot AI) with a rotating set of zero-priced free models beside metered ones; only the listed free model ids are free, the rest of the catalog is paid. No numerical free request/token budget is published, and free models rotate, so re-check the model list after signup. Not offered in Russia, Iran, Belarus, Syria, Cuba and North Korea. Similarly named gateways on other TLDs are separate services.",
+   "evidenceUrls": [
+    "https://github.com/mvalentsev/awesome-free-ai-coding/blob/HEAD/providers/tokenrouter.md",
+    "https://api.tokenrouter.com/api/pricing",
+    "https://aifree.dev/news/tokenrouter-adds-deepseek-v4-1-flash-1214-to-free-tier"
+   ],
+   "firstSeen": "2026-12-18",
+   "gates": [
+    "region"
+   ],
+   "id": "tokenrouter",
+   "lastSeen": "2026-12-18",
+   "models": [
+    {
+     "category": "unknown",
+     "context": null,
+     "displayName": "DeepSeek V4.1 Flash 1214 (free)",
+     "evidenceUrls": [
+      "https://aifree.dev/news/tokenrouter-adds-deepseek-v4-1-flash-1214-to-free-tier"
+     ],
+     "freeType": "zero-priced-unpublished-quota",
+     "gates": [
+      "region"
+     ],
+     "id": "deepseek/deepseek-v4.1-flash-1214-free",
+     "maxOutput": null,
+     "modalities": [
+      "text"
+     ],
+     "poolKey": "tokenrouter",
+     "quotaHint": {
+      "note": "Zero-priced route; no published request/token budget or end date. Probe with your own key before relying on it.",
+      "raw": "quota unpublished",
+      "uncertain": true
+     },
+     "status": "active",
+     "thinking": null,
+     "tools": null,
+     "vision": null
+    },
+    {
+     "category": "unknown",
+     "context": null,
+     "displayName": "DeepSeek V4.1 Flash 1017 (free)",
+     "evidenceUrls": [
+      "https://aifree.dev/news/tokenrouter-adds-deepseek-v4-1-flash-1214-to-free-tier"
+     ],
+     "freeType": "zero-priced-unpublished-quota",
+     "gates": [
+      "region"
+     ],
+     "id": "deepseek/deepseek-v4.1-flash-1017-free",
+     "maxOutput": null,
+     "modalities": [
+      "text"
+     ],
+     "poolKey": "tokenrouter",
+     "quotaHint": {
+      "note": "Zero-priced route; no published request/token budget or end date.",
+      "raw": "quota unpublished",
+      "uncertain": true
+     },
+     "status": "active",
+     "thinking": null,
+     "tools": null,
+     "vision": null
+    },
+    {
+     "category": "unknown",
+     "context": null,
+     "displayName": "GLM 5.3 Flash (free)",
+     "evidenceUrls": [
+      "https://aifree.dev/news/tokenrouter-adds-deepseek-v4-1-flash-1214-to-free-tier"
+     ],
+     "freeType": "zero-priced-unpublished-quota",
+     "gates": [
+      "region"
+     ],
+     "id": "z-ai/glm-5.3-flash-free",
+     "maxOutput": null,
+     "modalities": [
+      "text"
+     ],
+     "poolKey": "tokenrouter",
+     "quotaHint": {
+      "note": "Zero-priced route; no published request/token budget or end date.",
+      "raw": "quota unpublished",
+      "uncertain": true
+     },
+     "status": "active",
+     "thinking": null,
+     "tools": null,
+     "vision": null
+    },
+    {
+     "category": "unknown",
+     "context": null,
+     "displayName": "Nemotron 3 Nano Omni 30B A3B Reasoning (free)",
+     "evidenceUrls": [
+      "https://github.com/mvalentsev/awesome-free-ai-coding/blob/HEAD/providers/tokenrouter.md"
+     ],
+     "freeType": "zero-priced-unpublished-quota",
+     "gates": [
+      "region"
+     ],
+     "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+     "maxOutput": null,
+     "modalities": [
+      "text"
+     ],
+     "poolKey": "tokenrouter",
+     "quotaHint": {
+      "note": "Probe-verified free route in mvalentsev/awesome-free-ai-coding (Dec 2026); usage allowance amount and period not published.",
+      "raw": "quota unpublished",
+      "uncertain": true
+     },
+     "status": "active",
+     "thinking": true,
+     "tools": null,
+     "vision": null
+    }
+   ],
+   "name": "TokenRouter",
+   "signupUrl": "https://www.tokenrouter.com/console/token",
+   "tos": "caution",
+   "websiteUrl": "https://www.tokenrouter.com/"
+  }
+ ]
+}
