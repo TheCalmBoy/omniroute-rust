@@ -1642,7 +1642,7 @@ pub async fn combos_managed(
                 "models": c.models,
                 "enabled": true,
                 "source": "config",
-                "category": if matches!(strategy.as_str(), "priority" | "failover" | "round-robin" | "fill-first" | "weighted") { "deterministic" } else { "smart" },
+                "category": if crate::router::combo::is_deterministic_strategy(&strategy) { "deterministic" } else { "smart" },
                 "tags": [],
                 "default_model": c.models.first(),
                 "supportsVision": supports_vision,
