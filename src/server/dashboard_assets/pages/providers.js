@@ -209,11 +209,11 @@
       const clearF = () => { setFilt({ cat:'', media:'', model:'', free:false }); setQ(''); };
 
       return html`<div class="ui-page pv2-page">
-        <${PageHeader} title="Providers" sub=${sub} actions=${html`
+        ${!dg && html`<${PageHeader} title="Providers" sub=${sub} actions=${html`
           <${Button} variant="ghost" icon="play_arrow" disabled=${busy === 'testall'}
             onClick=${() => batchTest('all', null)}>Test all<//>
           <${Button} variant="ghost" icon="upload_file"
-            onClick=${() => setDrawer({ kind:'import' })}>Import<//>`} />
+            onClick=${() => setDrawer({ kind:'import' })}>Import<//>`} />`}
         ${dg ? html`<${Detail} g=${dg} data=${data} busy=${busy} act=${act} load=${load}
             back=${closeDetail} testConn=${testConn} batchTest=${batchTest} openDrawer=${setDrawer} />`
         : html`<div>
