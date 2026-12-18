@@ -287,20 +287,10 @@ impl ApiError {
 /// `permission_error`, `rate_limit_error`, ...) stands; OpenAI-only types
 /// (`insufficient_quota`, `server_error`, `not_found`) are translated.
 fn anthropic_error_type(status: u16, etype: &str) -> &str {
-    const ANTHROPIC_TYPES: [&str; 9] = [
-        "invalid_request_error",
-        "authentication_error",
-        "billing_error",
-        "permission_error",
-        "not_found_error",
-        "request_too_large",
-        "rate_limit_error",
-        "api_error",
-        "overloaded_error",
-    ];
-    if ANTHROPIC_TYPES.contains(&etype) {
-        return etype;
-    }
+    // Status wins: the gateway taxonomy reuses `invalid_request_error` for
+    // a 404 model_not_found, but Anthropic clients expect `not_found_error`
+    // there. Only statuses without an Anthropic mapping fall back to an
+    // already-Anthropic upstream type (e.g. `overloaded_error` on a 503).
     match status {
         400 | 405 | 422 => "invalid_request_error",
         401 => "authentication_error",
@@ -310,7 +300,24 @@ fn anthropic_error_type(status: u16, etype: &str) -> &str {
         413 => "request_too_large",
         429 => "rate_limit_error",
         529 => "overloaded_error",
-        _ => "api_error",
+        _ => {
+            const ANTHROPIC_TYPES: [&str; 9] = [
+                "invalid_request_error",
+                "authentication_error",
+                "billing_error",
+                "permission_error",
+                "not_found_error",
+                "request_too_large",
+                "rate_limit_error",
+                "api_error",
+                "overloaded_error",
+            ];
+            if ANTHROPIC_TYPES.contains(&etype) {
+                etype
+            } else {
+                "api_error"
+            }
+        }
     }
 }
 
@@ -909,6 +916,11 @@ mod tests {
         assert_eq!(v["error"]["type"], "permission_error");
         assert_eq!(v["error"]["message"], "denied");
         assert_eq!(v["error"]["code"], "insufficient_quota");
+        // 404 is `not_found_error` even though the gateway taxonomy calls
+        // it `invalid_request_error`.
+        let v = ApiError::new(404, "model not found: x").to_json_for(Format::Claude);
+        assert_eq!(v["error"]["type"], "not_found_error");
+        assert_eq!(v["error"]["code"], "model_not_found");
         // A 5xx is Anthropic `api_error`, never OpenAI `server_error`.
         let v = ApiError::new(503, "down").to_json_for(Format::Claude);
         assert_eq!(v["error"]["type"], "api_error");
