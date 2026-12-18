@@ -254,6 +254,15 @@ impl FailureKind {
         }
     }
 
+    /// Classify an upstream status using its error text for nonstandard 400 rate limits.
+    pub(crate) fn from_status_and_message(status: u16, message: &str) -> Self {
+        if status == 400 && is_nonstandard_400_rate_limit_text(message) {
+            FailureKind::RateLimit
+        } else {
+            Self::from_status(status)
+        }
+    }
+
     pub fn is_fallback_trigger(&self) -> bool {
         matches!(
             self,
@@ -265,6 +274,151 @@ impl FailureKind {
                 | FailureKind::Network
         )
     }
+}
+
+/// Recognize rate-limit wording used by providers that return HTTP 400 instead of 429.
+fn is_nonstandard_400_rate_limit_text(message: &str) -> bool {
+    let text = message.to_lowercase();
+    let malformed = [
+        "improperly formed request",
+        "messages must alternate",
+        "empty message",
+        "empty content",
+        "does not support assistant message prefill",
+        "conversation must end with a user message",
+    ];
+    let overflow = [
+        "input is too long",
+        "input too long",
+        "too many tokens",
+        "prompt is too long",
+        "context window",
+        "maximum context",
+        "context_length_exceeded",
+        "context limit",
+        "context exceeded",
+        "context overflow",
+        "token limit",
+        "request too large",
+    ];
+    let has_bad_function_name = (text.contains("function") || text.contains("tool_call"))
+        && text.contains("name")
+        && ["blank", "empty", "missing"].iter().any(|pattern| text.contains(pattern));
+    let has_invalid_parameter = has_parameter_validation_text(&text);
+    let has_bad_credential = ["invalid api key", "expired api key", "authentication failed"]
+        .iter()
+        .any(|pattern| text.contains(pattern));
+    let model_access = [
+        "model_not_found",
+        "model not found",
+        "model does not exist",
+        "model is not available",
+        "unsupported model",
+        "model access denied",
+        "does not have permission to access this model",
+    ];
+    if malformed.iter().any(|pattern| text.contains(pattern))
+        || has_bad_function_name
+        || overflow.iter().any(|pattern| text.contains(pattern))
+        || has_invalid_parameter
+        || !has_bad_credential && model_access.iter().any(|pattern| text.contains(pattern))
+        || text.contains("function is temporarily degraded")
+        || text.contains("function_degraded")
+    {
+        return false;
+    }
+
+    contains_optional_separator(&text, "high", "frequency")
+        || (text.contains("non-compliant") && text.contains("frequen"))
+        || text.contains("too many requests")
+        || contains_optional_separator(&text, "rate", "limit")
+        || text.contains("频繁")
+        || text.contains("频率")
+}
+
+/// Match the source pattern `left.*right` on one line: JavaScript's `.` does
+/// not cross a line break, so `right` must occur before the next newline.
+fn contains_ordered_on_line(text: &str, left: &str, right: &str) -> bool {
+    text.match_indices(left).any(|(index, matched)| {
+        let suffix = &text[index + matched.len()..];
+        let line_end = suffix.find(|c| c == '\n' || c == '\r').unwrap_or(suffix.len());
+        suffix[..line_end].contains(right)
+    })
+}
+
+/// Match the source pattern `\b<qualifier>\s+<noun>\b` for one qualifier.
+fn contains_qualifier_noun(text: &str, qualifier: &str, nouns: &[&str]) -> bool {
+    text.match_indices(qualifier).any(|(index, matched)| {
+        if index > 0 && is_javascript_word_byte(text.as_bytes().get(index - 1).copied()) {
+            return false;
+        }
+        let rest = &text[index + matched.len()..];
+        let trimmed = rest.trim_start_matches(char::is_whitespace);
+        if trimmed.len() == rest.len() {
+            return false;
+        }
+        nouns.iter().any(|noun| {
+            trimmed
+                .strip_prefix(noun)
+                .is_some_and(|after| !is_javascript_word_byte(after.as_bytes().first().copied()))
+        })
+    })
+}
+
+/// Match the source pattern for `extra`/`additional` inputs, properties, or
+/// fields followed by `not permitted`/`not allowed`.
+fn contains_extra_rejection(text: &str) -> bool {
+    const NOUNS: [&str; 6] = ["input", "inputs", "property", "properties", "field", "fields"];
+    ["extra", "additional"].iter().any(|qualifier| {
+        text.match_indices(qualifier).any(|(index, matched)| {
+            if index > 0 && is_javascript_word_byte(text.as_bytes().get(index - 1).copied()) {
+                return false;
+            }
+            let rest = &text[index + matched.len()..];
+            let trimmed = rest.trim_start_matches(char::is_whitespace);
+            if trimmed.len() == rest.len() {
+                return false;
+            }
+            NOUNS.iter().any(|noun| {
+                let Some(after) = trimmed.strip_prefix(noun) else { return false };
+                if is_javascript_word_byte(after.as_bytes().first().copied()) {
+                    return false;
+                }
+                let line_end = after.find(|c| c == '\n' || c == '\r').unwrap_or(after.len());
+                let tail = &after[..line_end];
+                tail.contains("not permitted") || tail.contains("not allowed")
+            })
+        })
+    })
+}
+
+/// Parameter-validation wording that must keep a 400 out of the rate-limit
+/// class (parity with `PARAM_VALIDATION_PATTERNS` in `accountFallback.ts`).
+fn has_parameter_validation_text(text: &str) -> bool {
+    const FIELD_NOUNS: [&str; 8] = [
+        "field", "fields", "property", "properties", "parameter", "parameters", "input", "inputs",
+    ];
+    contains_ordered_on_line(text, "max_tokens", "illegal")
+        || contains_ordered_on_line(text, "max_tokens", "must be")
+        || contains_ordered_on_line(text, "max_tokens", "range")
+        || text.contains("parameter is illegal")
+        || contains_ordered_on_line(text, "is illegal", "range")
+        || contains_extra_rejection(text)
+        || ["unknown", "unrecognized", "unexpected", "invalid"]
+            .iter()
+            .any(|qualifier| contains_qualifier_noun(text, qualifier, &FIELD_NOUNS))
+}
+
+/// Match the source pattern `left.?right` without bringing a regex dependency into routing.
+fn contains_optional_separator(text: &str, left: &str, right: &str) -> bool {
+    text.match_indices(left).any(|(index, matched)| {
+        let suffix = &text[index + matched.len()..];
+        if suffix.starts_with(right) {
+            return true;
+        }
+        let Some(separator) = suffix.chars().next() else { return false };
+        !matches!(separator, '\n' | '\r') && suffix[separator.len_utf8()..].starts_with(right)
+    })
 }
 
 /// Word-bounded phrases that mean the account's quota is *durably* spent rather
@@ -363,6 +517,58 @@ mod tests {
         assert_eq!(error_type_for(403).1, "insufficient_quota");
         assert_eq!(error_type_for(503).1, "service_unavailable");
         assert_eq!(error_type_for(404).1, "model_not_found");
+    }
+
+    #[test]
+    fn nonstandard_400_rate_limit_text_keeps_its_client_error_exclusions() {
+        for message in [
+            "Detected high-frequency requests",
+            "Detected high frequency requests",
+            "non-compliant frequency of requests",
+            "too many requests",
+            "rate limit exceeded",
+            "频繁请求",
+            "请求频率过高",
+        ] {
+            assert_eq!(
+                FailureKind::from_status_and_message(400, message),
+                FailureKind::RateLimit,
+                "expected rate-limit classification for {message:?}"
+            );
+        }
+
+        for message in [
+            "improperly formed request: high frequency",
+            "maximum context length exceeded: rate limit",
+            "max_tokens range is invalid: rate limit",
+            "model not found: rate limit",
+            "ordinary bad request",
+            "non-compliant content policy violation",
+            "invalid parameter: frequency_penalty out of range",
+        ] {
+            assert_eq!(
+                FailureKind::from_status_and_message(400, message),
+                FailureKind::Client,
+                "expected client classification for {message:?}"
+            );
+        }
+
+        assert_eq!(
+            FailureKind::from_status_and_message(503, "rate limit"),
+            FailureKind::Server
+        );
+    }
+
+    #[test]
+    fn parameter_validation_exclusions_require_a_field_noun() {
+        assert_eq!(
+            FailureKind::from_status_and_message(400, "unknown rate-limit header field"),
+            FailureKind::RateLimit
+        );
+        assert_eq!(
+            FailureKind::from_status_and_message(400, "unknown field: too many requests"),
+            FailureKind::Client
+        );
     }
 
     #[test]

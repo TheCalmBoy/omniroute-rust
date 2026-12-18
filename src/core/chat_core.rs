@@ -1352,7 +1352,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // A 429 answers this key, not the model: with a pool of
                     // keys the same candidate retries on a sibling instead
                     // of walking the chain (smart 429 handling).
-                    let quota_retry = err.status == 429;
+                    // Some providers disguise throttling as a 400 with
+                    // rate-limit wording; treat it like a 429 for sibling
+                    // retry and cooldown scope, but not as learned-limit
+                    // evidence below (a text guess must not tighten the
+                    // interval estimate the way a real 429 does).
+                    let nonstandard_400_rate_limit = err.status == 400
+                        && FailureKind::from_status_and_message(err.status, &err.message)
+                            == FailureKind::RateLimit;
+                    let quota_retry = err.status == 429 || nonstandard_400_rate_limit;
                     let auth_retry = subscription && matches!(err.status, 401 | 403);
                     if !quota_retry && !auth_retry {
                         break AttemptOutcome::Dispatched(
@@ -1365,10 +1373,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         );
                     }
                     if quota_retry {
-                        record_rate_limited(
-                            &state, &cand.provider, &cand.model, &account, err,
-                            reserved_tokens.max(1),
-                        );
+                        if err.status == 429 {
+                            record_rate_limited(
+                                &state, &cand.provider, &cand.model, &account, err,
+                                reserved_tokens.max(1),
+                            );
+                        }
                         state.circuits.record_account_model_failure(
                             &cand.provider, &cand.model, &circuit_key,
                             FailureKind::RateLimit, entry.is_local,
@@ -1590,7 +1600,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         last_err = Some(err);
                         continue;
                     }
-                    let kind = FailureKind::from_status(err.status);
+                    let kind = FailureKind::from_status_and_message(err.status, &err.message);
                     // A request-capability 404 from a multiplexing provider
                     // (OpenRouter) is a statement about the *request*, not about
                     // the model or the key. Cooling either would park every
