@@ -102,8 +102,8 @@
       ],
     },
     {
-      id: 'ui', title: 'Dashboard preferences', path: 'ui', inert: true,
-      blurb: 'Yours, not the gateway\'s: these change how this dashboard renders.',
+      id: 'ui', title: 'Dashboard preferences', path: 'ui', local: true,
+      blurb: 'Yours, not the gateway\'s: saved in this browser and applied immediately.',
       fields: [
         { key: 'theme', label: 'Theme', type: 'select', options: THEMES },
         { key: 'locale', label: 'Locale', type: 'text', placeholder: 'en' },
@@ -193,7 +193,7 @@
       </div>`;
     }).join('');
     return `<section class="ui-card st-sec${sec.inert ? ' st-inert' : ''}" data-sec="${esc(sec.id)}">
-      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}</div>
+      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}${sec.local ? '<span class="ui-chip">this browser · editable</span>' : ''}</div>
       <div class="st-rows">${rows}</div>
     </section>`;
   }
@@ -280,7 +280,7 @@
     }
     const updated = state.doc && state.doc.updated_at_ms ? new Date(Number(state.doc.updated_at_ms)).toLocaleString() : null;
     return `<section class="ui-card st-sec"><div class="ui-card-body">
-      <div role="note">The document sections below are <b>stored only — the gateway does not enforce them yet</b>, so their controls are disabled rather than pretending to work. Effective behaviour comes from the runtime limits card${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
+      <div role="note">Gateway document sections below are <b>stored only — the gateway does not enforce them yet</b>, so their controls are disabled rather than pretending to work. Dashboard preferences are editable and saved in this browser. Effective gateway behaviour comes from the runtime limits card${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
     </div></section>` + catalogHtml() + SECTIONS.map(sectionHtml).join('') + runtimeHtml();
   }
 
@@ -288,7 +288,7 @@
     const d = state.doc ? diff() : { count: 0 };
     return `<div class="ui-card ui-toolbar" id="st-toolbar">
       <span class="ui-eyebrow">Settings</span>
-      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Stored document is read-only until the gateway enforces it'}</span>
+      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Gateway document read-only until enforced · dashboard preferences editable'}</span>
       <span class="ui-spacer"></span>
       <button class="ui-btn ghost" data-act="revert" ${d.count && !state.saving ? '' : 'disabled'}>${icon('undo')}Revert</button>
       <button class="ui-btn primary" data-act="save" ${d.count && !state.saving ? '' : 'disabled'}>${icon(state.saving ? 'hourglass_empty' : 'save')}${state.saving ? 'Saving…' : 'Save changes'}</button>
@@ -402,6 +402,13 @@
       }
       state.doc = doc;
       state.draft = JSON.parse(JSON.stringify(state.doc));
+      try {
+        const local = JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null');
+        if (local && typeof local === 'object') {
+          state.doc.ui = { ...(state.doc.ui || {}), ...local };
+          state.draft.ui = { ...(state.draft.ui || {}), ...local };
+        }
+      } catch (e) {}
       state.runtime = runtime || null;
       state.loading = false;
     } catch (e) {
@@ -418,14 +425,37 @@
     state.saving = true;
     repaintBar();
     try {
-      const saved = await api('/v1/settings', {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(d.patch),
-      });
-      state.doc = saved || state.draft;
+      const localPatch = d.patch.ui;
+      const gatewayPatch = { ...d.patch };
+      delete gatewayPatch.ui;
+      let saved = null;
+      if (Object.keys(gatewayPatch).length) {
+        saved = await api('/v1/settings', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(gatewayPatch),
+        });
+      }
+      if (localPatch) {
+        const prefs = { ...(state.draft.ui || {}) };
+        localStorage.setItem('omniroute_ui_prefs', JSON.stringify(prefs));
+        if (prefs.theme === 'light' || prefs.theme === 'dark') {
+          document.documentElement.dataset.theme = prefs.theme;
+          localStorage.setItem('omniroute_theme', prefs.theme);
+        } else if (prefs.theme === 'system') {
+          const t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+          document.documentElement.dataset.theme = t;
+          localStorage.setItem('omniroute_theme', t);
+        }
+        if (prefs.locale) localStorage.setItem('omniroute_locale', prefs.locale);
+      }
+      const keepUi = state.draft.ui;
+      state.doc = saved || state.doc;
       state.draft = JSON.parse(JSON.stringify(state.doc));
-      toast('Settings saved');
+      state.doc.ui = keepUi;
+      state.draft.ui = JSON.parse(JSON.stringify(keepUi || {}));
+      toast(localPatch && !Object.keys(gatewayPatch).length
+        ? 'Dashboard preferences saved in this browser' : 'Settings saved');
     } catch (e) {
       toast((e && e.message) || 'Save failed', false);
     } finally {
