@@ -660,8 +660,9 @@ mod tests {
                 "{reserved} must be reserved"
             );
         }
-        // Shape: slash, uppercase, whitespace, trailing punctuation.
-        for bad in ["a/b", "Cloud", "a b", "cloud-", "-cloud", ""] {
+        // Shape: slash, whitespace, trailing punctuation. Uppercase is valid
+        // (TS prefixes like DPSK), covered by the import tests.
+        for bad in ["a/b", "a b", "cloud-", "-cloud", ""] {
             if bad.is_empty() {
                 continue; // empty means reset, covered above
             }
