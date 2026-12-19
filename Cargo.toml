@@ -38,6 +38,12 @@ once_cell = "1"
 fancy-regex = "0.15"
 # Dashboard asset precompression; already in the tree via reqwest gzip.
 flate2 = "1"
+# TS OmniRoute storage.sqlite import: bundled SQLite (no system lib),
+# scrypt + AES-256-GCM for enc:v1 credential fields (16-byte IV, so ring's
+# 12-byte-nonce AEAD cannot read them).
+rusqlite = { version = "0.37", features = ["bundled", "serialize"] }
+scrypt = "0.11"
+aes-gcm = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

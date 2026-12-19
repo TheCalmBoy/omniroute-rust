@@ -336,6 +336,44 @@ fn require_operator(
     crate::server::auth::require_operator(state, headers, "backup")
 }
 
+
+/// One state-replacing apply at a time across backup restore and sqlite
+/// import: two tabs (or an import racing a restore) must not interleave
+/// document writes. Previews/dry-runs are read-only and stay lock-free.
+static APPLY_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct ApplyGuard;
+
+impl ApplyGuard {
+    fn acquire() -> Result<Self, ApiError> {
+        use std::sync::atomic::Ordering;
+        if APPLY_LOCK
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(ApiError::new(
+                409,
+                "another backup restore or sqlite import is already applying (in_progress)",
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for ApplyGuard {
+    fn drop(&mut self) {
+        APPLY_LOCK.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn no_store(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
 // ── handlers ──────────────────────────────────────────────────────────────
 
 /// `GET /v1/backup` — list stored snapshots.
@@ -468,6 +506,7 @@ pub async fn restore_upload(
             "would_write": would_restore,
         })));
     }
+    let _guard = ApplyGuard::acquire()?;
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
     .map_err(bad_request)?;
     Ok(Json(serde_json::json!({
@@ -500,6 +539,7 @@ pub async fn restore_saved(
             "would_write": would_write,
         })));
     }
+    let _guard = ApplyGuard::acquire()?;
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
     .map_err(bad_request)?;
     Ok(Json(serde_json::json!({
@@ -545,6 +585,141 @@ pub async fn delete_snapshot(
     Ok(StatusCode::NO_CONTENT)
 }
 
+
+#[derive(Deserialize, Default)]
+pub struct SqliteImportQuery {
+    #[serde(default)]
+    pub dry_run: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub allow_without_credentials: String,
+}
+
+/// `POST /v1/backup/import-sqlite?dry_run=1&mode=merge|replace` — import a
+/// TypeScript OmniRoute `storage.sqlite` (raw bytes body).
+///
+/// Credentials import by default: `enc:v1:` fields decrypt with the
+/// `X-Omniroute-Storage-Key` header (the `STORAGE_ENCRYPTION_KEY` value) or
+/// `X-Omniroute-Storage-Env` (base64 of `server.env`/`.env`, from which the
+/// key is extracted). The key is used in memory only — never logged, never
+/// stored. When credential fields cannot be decrypted the preview reports
+/// `blocked: true` and apply is a 409 unless the operator explicitly passes
+/// `allow_without_credentials=1`. Same operator-session gate as the rest of
+/// the backup surface; API keys are not accepted.
+pub async fn import_sqlite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<SqliteImportQuery>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    require_operator(&state, &headers)?;
+    let dry_run = bool_flag(&q.dry_run)?;
+    let allow_without = bool_flag(&q.allow_without_credentials)?;
+    let mode = crate::server::sqlite_import::ImportMode::parse(&q.mode).map_err(bad_request)?;
+
+    let mut secrets: Vec<String> = Vec::new();
+    if let Some(key) = headers
+        .get("x-omniroute-storage-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        secrets.push(key.to_string());
+    }
+    if let Some(env_b64) = headers
+        .get("x-omniroute-storage-env")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        use base64::Engine;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(env_b64)
+            .map_err(|_| ApiError::new(400, "x-omniroute-storage-env is not valid base64"))?;
+        let text = String::from_utf8_lossy(&decoded);
+        for secret in crate::server::sqlite_import::secrets_from_env_text(&text) {
+            if !secrets.contains(&secret) {
+                secrets.push(secret);
+            }
+        }
+        if secrets.is_empty() {
+            return Err(ApiError::new(
+                400,
+                "no STORAGE_ENCRYPTION_KEY found in the uploaded env file",
+            ));
+        }
+    }
+
+    let _guard = if dry_run {
+        None
+    } else {
+        match ApplyGuard::acquire() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                return Ok(no_store(axum::response::IntoResponse::into_response((
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "another backup restore or sqlite import is already applying",
+                        "code": "in_progress",
+                    })),
+                ))));
+            }
+        }
+    };
+    let data_dir = state.config.data_dir.clone();
+    // SQLite reads + scrypt are CPU/IO work; keep them off the async workers.
+    let result = tokio::task::spawn_blocking(move || {
+        crate::server::sqlite_import::import_sqlite(
+            &data_dir,
+            &body,
+            &secrets,
+            mode,
+            dry_run,
+            allow_without,
+        )
+    })
+    .await
+    .map_err(|e| internal(format_args!("sqlite import task failed: {e}")))?;
+
+    match result {
+        Ok(report) => {
+            let value = serde_json::to_value(&report)
+                .map_err(|e| internal(format_args!("serialize import report: {e}")))?;
+            Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
+        }
+        Err(err) => {
+            // Blocked apply: the report rides along so the UI can show the
+            // preview counts and prompt for the key / explicit override.
+            if let Some(report) = &err.report {
+                let mut value = serde_json::to_value(report).unwrap_or_default();
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("error".into(), serde_json::json!(err.message));
+                }
+                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::CONFLICT);
+                return Ok(no_store(axum::response::IntoResponse::into_response((
+                    status,
+                    Json(value),
+                ))));
+            }
+            let status =
+                StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST);
+            let mut value = serde_json::json!({ "error": err.message });
+            if let Some(code) = &err.code {
+                value["code"] = serde_json::json!(code);
+            }
+            if err.code.as_deref() == Some("too_large") {
+                value["max_upload_bytes"] =
+                    serde_json::json!(crate::server::sqlite_import::MAX_SQLITE_BYTES);
+            }
+            Ok(no_store(axum::response::IntoResponse::into_response((
+                status,
+                Json(value),
+            ))))
+        }
+    }
+}
+
 // ── wiring ────────────────────────────────────────────────────────────────
 
 /// Register the backup routes onto the main router.
@@ -559,6 +734,16 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/v1/backup/export", get(export_current))
         .route("/v1/backup/inspect", post(inspect))
         .route("/v1/backup/restore", post(restore_upload))
+        .route(
+            "/v1/backup/import-sqlite",
+            post(import_sqlite)
+                // Headroom over the import cap so an oversize upload gets
+                // the handler's 413 JSON (code + max_upload_bytes) instead
+                // of the body-limit layer's bare rejection.
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::server::sqlite_import::MAX_SQLITE_BYTES + 16 * 1024 * 1024,
+                )),
+        )
         .route("/v1/backup/{id}/restore", post(restore_saved))
         .route("/v1/backup/{id}", get(get_snapshot).delete(delete_snapshot))
 }
@@ -574,6 +759,7 @@ fn _route_names_are_stable() {
         "/v1/backup/export",
         "/v1/backup/inspect",
         "/v1/backup/restore",
+        "/v1/backup/import-sqlite",
         "/v1/backup/{id}",
         "/v1/backup/{id}/restore",
     ];
