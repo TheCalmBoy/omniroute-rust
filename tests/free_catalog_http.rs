@@ -453,3 +453,36 @@ async fn catalog_detail_quota_card_and_base_url_are_honest_unknowns() {
         .iter()
         .all(|p| p["baseUrlUnknownReason"].as_str().is_some_and(|r| !r.is_empty())));
 }
+
+#[tokio::test]
+async fn catalog_detail_resolves_legacy_family_and_alias_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = spawn(test_state(dir.path().to_path_buf())).await;
+    let client = reqwest::Client::new();
+
+    // Provider detail asks by the group id it shows; a legacy family
+    // connection id must still find its free-catalog entry.
+    for (asked, expected) in [
+        ("openai-compatible-groq", "groq"),
+        ("anthropic-compatible-cc-tokenrouter", "tokenrouter"),
+        ("google", "gemini"),
+    ] {
+        let (status, body) = get(
+            &client,
+            &format!("{gw}/v1/free-catalog/providers/{asked}"),
+            Some(MASTER),
+        )
+        .await;
+        assert_eq!(status, 200, "{asked}: {body}");
+        assert_eq!(body["provider"]["id"], expected, "{asked}");
+    }
+
+    // Unknown ids still 404 rather than resolving to a guess.
+    let (status, _) = get(
+        &client,
+        &format!("{gw}/v1/free-catalog/providers/openai-compatible-no-such"),
+        Some(MASTER),
+    )
+    .await;
+    assert_eq!(status, 404);
+}
