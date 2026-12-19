@@ -345,6 +345,7 @@ pub struct HistoryWriter {
     /// loads repeat the same facet scan over up to 400k rows; the ring
     /// half stays live, durable history changes at writer-flush cadence.
     logs_cache: Arc<Mutex<Option<(String, std::time::Instant, LogPage)>>>,
+}
 
 impl HistoryWriter {
     /// A writer that persists no request history. Used by
