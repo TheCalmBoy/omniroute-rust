@@ -337,6 +337,10 @@ impl Default for RuntimeLimits {
 #[serde(default)]
 pub struct SecuritySettings {
     pub cors_allowed_origins: Vec<String>,
+    /// Show full provider API keys on account cards instead of masked
+    /// values. Off by default; even when on, full keys are only sent to
+    /// an operator session, never to an admin/master API key.
+    pub show_full_api_keys: bool,
 }
 
 /// Normalize one CORS origin (`scheme://host[:port]`), or `None` when it is
@@ -588,6 +592,7 @@ pub struct SettingsPatch {
 #[serde(default)]
 pub struct SecurityPatch {
     pub cors_allowed_origins: Option<Vec<String>>,
+    pub show_full_api_keys: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -677,6 +682,15 @@ pub struct LogRetentionPatch {
 
 fn store(state: &AppState) -> SettingsStore {
     SettingsStore::new(&state.config.data_dir)
+}
+
+/// True when full provider API keys may be sent to this caller: the
+/// operator turned the setting on *and* this request carries an operator
+/// session (or the unconfigured local-dev default). Admin/master API
+/// keys always see masked keys.
+pub fn show_full_api_keys(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
+    crate::server::auth::require_operator(state, headers, "full API keys").is_ok()
+        && store(state).load().security.show_full_api_keys
 }
 
 fn bad_request(message: String) -> Response {
@@ -815,6 +829,7 @@ pub async fn patch_settings(
         }
     }
     let stored_origins = next.security.cors_allowed_origins.clone();
+    let stored_show_full = next.security.show_full_api_keys;
     seed_inert_groups(&state, &mut next);
     if let Err(e) = apply_patch(&mut next, &patch) {
         return bad_request(e);
@@ -826,6 +841,14 @@ pub async fn patch_settings(
             return resp;
         }
         state.audit("settings.cors_allowed_origins", "allowlist updated", true);
+    }
+    if next.security.show_full_api_keys && !stored_show_full {
+        if let Err(e) =
+            crate::server::auth::require_operator(&state, &headers, "showing full API keys")
+        {
+            return e.into();
+        }
+        state.audit("settings.show_full_api_keys", "enabled", true);
     }
     mark_patched_groups(&mut next, &patch);
     next.updated_at_ms = crate::server::security::now_ms();
@@ -906,6 +929,14 @@ pub async fn replace_settings(
             return resp;
         }
         state.audit("settings.cors_allowed_origins", "allowlist updated", true);
+    }
+    if incoming.security.show_full_api_keys && !stored.security.show_full_api_keys {
+        if let Err(e) =
+            crate::server::auth::require_operator(&state, &headers, "showing full API keys")
+        {
+            return e.into();
+        }
+        state.audit("settings.show_full_api_keys", "enabled", true);
     }
 
     match store(&state).replace(incoming) {
@@ -992,6 +1023,9 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) -> Result<(), Str
     if let Some(p) = &patch.security {
         if let Some(origins) = &p.cors_allowed_origins {
             settings.security.cors_allowed_origins = normalize_cors_origins(origins)?;
+        }
+        if let Some(v) = p.show_full_api_keys {
+            settings.security.show_full_api_keys = v;
         }
     }
     if let Some(p) = &patch.selection {

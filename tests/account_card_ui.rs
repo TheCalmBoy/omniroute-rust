@@ -32,3 +32,17 @@ fn account_card_matches_row_actions_and_shortens_id() {
         "egress proxy button must focus the proxy field"
     );
 }
+
+const SETTINGS_JS: &str = include_str!("../src/server/dashboard_assets/pages/settings.js");
+
+#[test]
+fn full_api_keys_are_a_settings_toggle_and_copyable_on_cards() {
+    assert!(SETTINGS_JS.contains("show_full_api_keys"), "settings toggle exists");
+    assert!(SETTINGS_JS.contains("Show full API keys"), "toggle is labelled");
+    assert!(PROVIDERS_JS.contains("c.apiKeyFull"), "card checks the full-key flag");
+    assert!(PROVIDERS_JS.contains("title=\"Copy API key\""), "full key is a copy button");
+    assert!(
+        PROVIDERS_JS.contains("say('Copied API key')"),
+        "copy toast must not echo the key"
+    );
+}

@@ -65,6 +65,8 @@
 .pv2-row-name{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:650}
 .pv2-idchip{font-family:ui-monospace,monospace;font-size:11px;border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:6px;padding:1px 6px;cursor:pointer}
 .pv2-idchip:hover{color:var(--color-primary);border-color:var(--color-primary)}
+.pv2-keychip{font-family:ui-monospace,monospace;font-size:11px;border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:6px;padding:1px 6px;cursor:pointer;max-width:100%;overflow-wrap:anywhere;text-align:left}
+.pv2-keychip:hover{color:var(--color-primary);border-color:var(--color-primary)}
 .pv2-row-sub{font-size:var(--fs-2);color:var(--color-text-muted);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .pv2-acts{display:flex;gap:2px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
 .pv2-bulk{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
@@ -209,6 +211,14 @@
     const copyText = (t, label) => { if (navigator.clipboard && navigator.clipboard.writeText)
       navigator.clipboard.writeText(t).then(() => say('Copied ' + (label || t)), () => say('Copy failed', false));
       else say(t); };
+    // Full keys (Settings → Show full API keys) render as a copy button;
+    // masked values stay plain text. Never toast the key itself.
+    const keyChip = (c) => !cKey(c) ? null : c.apiKeyFull
+      ? html`<button class="pv2-keychip" title="Copy API key"
+          onClick=${() => { if (navigator.clipboard && navigator.clipboard.writeText)
+            navigator.clipboard.writeText(cKey(c)).then(() => say('Copied API key'), () => say('Copy failed', false));
+            else say('Copy failed', false); }}>${cKey(c)}</button>`
+      : html`<span class="ui-mono ui-small ui-muted">${cKey(c)}</span>`;
 
     function App() {
       const [data, setData] = useState({ loading:true, error:null, catalog:[], compat:[], conns:[], prefixes:{},
@@ -1254,7 +1264,7 @@
               <div class="pv2-row-name">${c.name || c.id}
                 <button class="pv2-idchip" title="Copy connection ID"
                   onClick=${() => copyText(c.id, 'connection ID')}>id ${shortId(c.id)}</button>
-                ${cKey(c) && html`<span class="ui-mono ui-small ui-muted">${cKey(c)}</span>`}
+                ${keyChip(c)}
               </div>
               <div class="pv2-chips">
                 <${Badge} tone=${st.tone} dot>${st.label}<//>
@@ -1303,7 +1313,7 @@
                 <div class="pv2-row-name">${c.name || c.id}
                   <button class="pv2-idchip" title="Copy connection ID"
                     onClick=${() => copyText(c.id, 'connection ID')}>id ${shortId(c.id)}</button></div>
-                ${cKey(c) && html`<span class="ui-mono ui-small ui-muted">${cKey(c)}</span>`}
+                ${keyChip(c)}
               </div>
               <${Badge} tone=${st.tone} dot>${st.label}<//>
             </div>

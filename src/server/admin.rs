@@ -704,12 +704,18 @@ pub async fn api_keys_revoke(
 // ── provider connections ────────────────────────────────────────────────
 
 fn conn_json(c: &ProviderConnection) -> Value {
+    conn_json_reveal(c, false)
+}
+
+fn conn_json_reveal(c: &ProviderConnection, reveal_key: bool) -> Value {
     json!({
         "id": c.id, "provider": c.provider, "name": c.name,
         "api_key": match c.api_key.as_ref() {
+            Some(k) if reveal_key => Value::String(k.clone()),
             Some(k) => Value::String(mask_key(k)),
             None => Value::Null,
         },
+        "apiKeyFull": reveal_key && c.api_key.as_ref().is_some_and(|k| !k.trim().is_empty()),
         "baseUrl": c.base_url, "apiType": c.api_type,
         "customKind": c.effective_custom_kind().map(|k| k.as_str()),
         // Optional custom chat path (`psd.chatPath` parity). Echoed as
@@ -789,7 +795,8 @@ fn last_errors_by_connection(
     out
 }
 
-/// `GET /v1/provider-connections` — list (api keys masked).
+/// `GET /v1/provider-connections` — list (api keys masked unless the
+/// operator enabled full-key display and this is an operator session).
 pub async fn provider_connections_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -804,6 +811,7 @@ pub async fn provider_connections_list(
     // request; 16 concurrent polls were a visible slice of peak
     // RSS. conn_json masks keys/proxy URLs and echoes OAuth status
     // only, so borrowing unmasked rows leaks nothing.
+    let reveal_key = crate::server::settings::show_full_api_keys(&state, &headers);
     let st = state.clone();
     let body = tokio::task::spawn_blocking(move || {
         let ring = st.request_log_snapshot(500);
@@ -820,7 +828,7 @@ pub async fn provider_connections_list(
                 if i > 0 {
                     out.push(b',');
                 }
-                let mut v = conn_json(c);
+                let mut v = conn_json_reveal(c, reveal_key);
                 if let Some((msg, at_ms)) = errors.get(&c.id) {
                     v["last_error"] = json!(msg);
                     v["last_error_at_ms"] = json!(at_ms);
@@ -850,7 +858,10 @@ pub async fn provider_connections_list(
     .unwrap_or_else(|_| b"{\"connections\":[]}".to_vec());
     (
         axum::http::StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
         body,
     )
         .into_response()
