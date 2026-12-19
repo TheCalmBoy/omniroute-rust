@@ -260,7 +260,7 @@ export const BarChart = ({ bars = [], label, height = 96 }) => {
  * rows reaches the DOM, so a 500-row log sample or 320 accounts cost the
  * same as 50. Page resets when resetKey changes (search/filter/sort) and
  * clamps when rows shrink (live tail, deletions). Server-side pagination
- * is the backend ask; this keeps the DOM bounded until then.
+ * is future backend work; this keeps the DOM bounded until then.
  */
 export function usePaged(rows, size = 50, resetKey = '') {
   const [page, setPage] = useState(0);

@@ -39,8 +39,7 @@
   --sp-6: 32px;
 
   /* radii: control / card / modal. NOTE: shipped 9/14/18 vs UI-PLAN's
-     6/10/14 — flagged for Pedro (amend plan to shipped, recommended, or
-     change CSS); do not silently change either side. */
+     6/10/14 in the design plan; do not silently change either side. */
   --r-1: 9px;
   --r-2: 14px;
   --r-3: 18px;
