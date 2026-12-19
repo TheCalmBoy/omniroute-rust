@@ -29,7 +29,7 @@ import sys
 import time
 import urllib.request
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:20128"
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:20129"
 KEY = sys.argv[2] if len(sys.argv) > 2 else ""
 MODEL = sys.argv[3] if len(sys.argv) > 3 else "coding-free"
 PROFILES = (sys.argv[4] if len(sys.argv) > 4 else "conservative,balanced,aggressive,extreme").split(",")

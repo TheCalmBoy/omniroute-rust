@@ -159,7 +159,7 @@ opencode-go 这类混合协议 provider 则按已知模型选择出站格式。
 
 ## 8. 配置/CLI
 
-- 端口默认 **20128**（`--port` > `PORT` env > toml > 20128）——与原版一致（8317 只是原版 mitm 子系统端口）。
+- 端口默认 **20129**（`--port` > `PORT` env > toml > 20129）——比原版 20128 高一位，两者可并行运行（8317 只是原版 mitm 子系统端口）。
 - 凭据文件沿用原版 `provider-credentials.json`（camelCase `apiKey`/`baseUrl` 兼容，扁平 schema 也接受）。
 - `.env` 三层 first-wins 加载一致。
 - CLI：原版 88 子命令（ Electron tray、MCP stdio、dashboard 管理、backup/update 等）；Rust 版实现核心 **9 个**：serve(默认)/status/stop/models/providers/combos/mcp/doctor/reset-password，通用 `--output json|table/--api-key/--base-url`（`--port` 为子命令级）。pidfile 停启逻辑同原版 `processSupervisor`。

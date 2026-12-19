@@ -1,6 +1,6 @@
 # omniroute-rust 部署指南（Linux / WSL2 从零部署）
 
-单 crate Rust 网关：OpenAI / Claude / Gemini 兼容端点，默认监听 `127.0.0.1:20128`，
+单 crate Rust 网关：OpenAI / Claude / Gemini 兼容端点，默认监听 `127.0.0.1:20129`，
 数据目录默认 `~/.omniroute-rust`。本指南面向**另一台本地电脑（Ubuntu 22.04+ / WSL2，
 或 macOS）从零部署**，重点覆盖：
 
@@ -52,10 +52,10 @@ systemctl --user daemon-reload && systemctl --user enable --now omniroute-rust
 loginctl enable-linger "$USER"
 
 # 8) 健康检查（首次登录密码默认 CHANGEME，见 §3）
-curl -fsS http://127.0.0.1:20128/healthz && curl -fsS http://127.0.0.1:20128/v1/models >/dev/null
+curl -fsS http://127.0.0.1:20129/healthz && curl -fsS http://127.0.0.1:20129/v1/models >/dev/null
 
 # 9) 免费模型自检（带 "free": true；设了 OMNIROUTE_API_KEY 时加 -H 'Authorization: Bearer <api-key>'）
-curl -sS http://127.0.0.1:20128/v1/models | jq -r '.data[] | select(.free) | .id' | head
+curl -sS http://127.0.0.1:20129/v1/models | jq -r '.data[] | select(.free) | .id' | head
 
 # 10) 免费 lane 出口/预算按需配置（见 §5/§6；drop-in 见 §9.2）；含口令的文件 0600
 install -m 600 deploy/opencode-free.env.example "$HOME/.omniroute-rust/opencode-free.env"
@@ -284,7 +284,7 @@ cp deploy/omniroute-rust.service "$HOME/.config/systemd/user/omniroute-rust.serv
 systemctl --user daemon-reload
 systemctl --user enable --now omniroute-rust
 systemctl --user status omniroute-rust --no-pager
-curl -fsS http://127.0.0.1:20128/healthz      # → ok
+curl -fsS http://127.0.0.1:20129/healthz      # → ok
 ```
 
 - `deploy/omniroute-rust.service` 里 `ExecStart=%h/.local/bin/omniroute serve`、
@@ -302,7 +302,7 @@ EOF
 ```
 
   然后在 Windows PowerShell 执行 `wsl --shutdown`，再重新打开 WSL 即可。
-- 端口/监听地址默认 `127.0.0.1:20128`；改端口用 `--port` / `PORT`，局域网访问需
+- 端口/监听地址默认 `127.0.0.1:20129`；改端口用 `--port` / `PORT`，局域网访问需
   `HOST=0.0.0.0`（注意暴露范围与鉴权，见 §14）。
 
 ### 2.2 前台运行（调试用）
@@ -311,7 +311,7 @@ EOF
 
 ```bash
 OMNIROUTE_DATA_DIR="$HOME/.omniroute-rust" \
-  "$HOME/.local/bin/omniroute" serve --port 20128
+  "$HOME/.local/bin/omniroute" serve --port 20129
 
 # 或从仓库直接跑构建产物
 ./target/release/omniroute serve --port 20129      # 默认监听 127.0.0.1
@@ -379,7 +379,7 @@ chmod 600 "$HOME/.omniroute-rust/.env" 2>/dev/null || true
 
 ## 3. 首次登录与管理员密码
 
-首次部署后管理员密码默认为 **CHANGEME**（与原版一致）。打开 `http://127.0.0.1:20128/dashboard`
+首次部署后管理员密码默认为 **CHANGEME**（与原版一致）。打开 `http://127.0.0.1:20129/dashboard`
 会显示密码输入框，也可以在仪表盘顶部横幅里立即改密。
 
 ```bash
@@ -390,7 +390,7 @@ journalctl --user -u omniroute-rust -n 10 | grep CHANGEME
 改密方式（三选一）：
 
 1. 仪表盘顶部横幅 → 输入新密码 → change now
-2. `curl -X POST http://127.0.0.1:20128/v1/auth/change-password -H ... -d '{"current_password":"CHANGEME","new_password":"..."}'`
+2. `curl -X POST http://127.0.0.1:20129/v1/auth/change-password -H ... -d '{"current_password":"CHANGEME","new_password":"..."}'`
 3. 下次启动带环境变量：`systemctl --user edit omniroute-rust` 加
    `Environment=OMNIROUTE_ADMIN_PASSWORD=你的密码` 并 restart
 
@@ -406,7 +406,7 @@ omniroute reset-password --password-stdin <<< '新密码'  # 整段 stdin 作为
 
 重置写的是 `$DATA_DIR/dashboard-auth.json`，网关会热读取该文件，无需重启。
 
-> 安全提醒：若仪表盘端口对公网开放（如 0.0.0.0:20128），务必先改掉默认的 `CHANGEME`。
+> 安全提醒：若仪表盘端口对公网开放（如 0.0.0.0:20129），务必先改掉默认的 `CHANGEME`。
 
 ## 4. 免费 lane 最小可用配置（OpenCode Zen 匿名档）
 
@@ -424,10 +424,10 @@ omniroute reset-password --password-stdin <<< '新密码'  # 整段 stdin 作为
 
 ```bash
 # 列出当前免费模型 id（设了 OMNIROUTE_API_KEY 时加 -H "Authorization: Bearer <api-key>"）
-curl -sS http://127.0.0.1:20128/v1/models | jq -r '.data[] | select(.free) | .id'
+curl -sS http://127.0.0.1:20129/v1/models | jq -r '.data[] | select(.free) | .id'
 
 # 流式请求一次（模型 id 以 /v1/models 实际返回为准；flint-40b-free 为示例）
-curl -sS -N -i --max-time 120 http://127.0.0.1:20128/v1/chat/completions \
+curl -sS -N -i --max-time 120 http://127.0.0.1:20129/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"opencode/flint-40b-free","stream":true,"messages":[{"role":"user","content":"Reply with the word: pong"}]}' \
   | head -c 800
@@ -498,7 +498,7 @@ proxy_cooldown_secs = 30
 
 ```bash
 # 仪表盘当前没有这个字段，只能 PATCH 或手改 JSON（两者都需管理鉴权）
-curl -sS -X PATCH "http://127.0.0.1:20128/v1/provider-connections/<connection-id>" \
+curl -sS -X PATCH "http://127.0.0.1:20129/v1/provider-connections/<connection-id>" \
   -H "Authorization: Bearer <sess_或admin-key>" \
   -H 'Content-Type: application/json' \
   -d '{"proxyUrl":"socks5h://<user>:<pass>@<socks-host>:1080"}'
@@ -714,25 +714,25 @@ WantedBy=default.target
 
 ```bash
 # 1) 存活
-curl -fsS http://127.0.0.1:20128/healthz                 # → ok
+curl -fsS http://127.0.0.1:20129/healthz                 # → ok
 
 # 2) 免费模型在 /v1/models 里带 "free": true
-curl -sS http://127.0.0.1:20128/v1/models \
+curl -sS http://127.0.0.1:20129/v1/models \
   | jq -r '.data[] | select(.free) | .id'
 
 # 3) 真实流式请求（模型 id 以第 2 步输出为准；设了 OMNIROUTE_API_KEY 时加
 #    -H 'Authorization: Bearer <api-key>'；直连 429 时配置代理池后复测）
-curl -sS -N -i --max-time 120 http://127.0.0.1:20128/v1/chat/completions \
+curl -sS -N -i --max-time 120 http://127.0.0.1:20129/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"opencode/flint-40b-free","stream":true,"messages":[{"role":"user","content":"Reply with the word: pong"}]}' \
   | head -c 800
 # 期望 HTTP 200 + SSE "data:" 行；若 429，记录 body 里的 code 与 Retry-After，按 §8 判断
 
 # 4) 管理态：先登录拿仪表盘会话（密码为 §3 设置的）
-TOKEN=$(curl -fsS -X POST http://127.0.0.1:20128/v1/auth/login \
+TOKEN=$(curl -fsS -X POST http://127.0.0.1:20129/v1/auth/login \
   -H 'Content-Type: application/json' -d '{"password":"<dashboard-password>"}' | jq -r .token)
 
-curl -sS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:20128/v1/opencode-free \
+curl -sS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:20129/v1/opencode-free \
   | jq '{credentialMode, bucketScope, sessionAdmissionSuspected,
          sessionAdmissionBlocked, shortQuotaRefusals,
          egress: {poolSize: .egress.poolSize, maxExitsPerRequest: .egress.maxExitsPerRequest,
@@ -750,7 +750,7 @@ journalctl --user -u omniroute-rust --since '15 min ago' \
 
 # 6) （可选）强制重读免费名册
 curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
-  http://127.0.0.1:20128/v1/opencode-free/refresh | jq '.status, (.exposed | length)'
+  http://127.0.0.1:20129/v1/opencode-free/refresh | jq '.status, (.exposed | length)'
 ```
 
 `egress.exits[]` 里 `source` 为 `pool`（匿名池）/ `account`（账号自己的 proxyUrl）/
@@ -812,7 +812,7 @@ cargo build --release
 install -m 755 target/release/omniroute "$HOME/.local/bin/omniroute"
 systemctl --user restart omniroute-rust
 systemctl --user status omniroute-rust --no-pager
-curl -fsS http://127.0.0.1:20128/healthz
+curl -fsS http://127.0.0.1:20129/healthz
 ```
 
 - 升级后建议复查一次 `GET /v1/opencode-free` 字段与一次免费 lane 请求。
@@ -855,7 +855,7 @@ install -m 755 "$HOME/omniroute-backup-<stamp>/omniroute" "$HOME/.local/bin/omni
 #   rm -rf "$HOME/.omniroute-rust" && mkdir -m 700 "$HOME/.omniroute-rust"
 #   tar -C "$HOME/.omniroute-rust" -xzf "$HOME/omniroute-backup-<stamp>/data.tgz"
 systemctl --user start omniroute-rust
-curl -fsS http://127.0.0.1:20128/healthz
+curl -fsS http://127.0.0.1:20129/healthz
 ```
 
 回滚后检查 `journalctl --user -u omniroute-rust -n 50` 是否有配置解析错误；
@@ -922,11 +922,11 @@ Responses、Chat、Claude 和 Gemini 模型不会再被统一用 Chat 请求探�
 
 ```bash
 # 查看缓存状态
-curl -H "Authorization: Bearer <session>" http://127.0.0.1:20128/v1/model-catalog
+curl -H "Authorization: Bearer <session>" http://127.0.0.1:20129/v1/model-catalog
 
 # 手动立即刷新
 curl -X POST -H "Authorization: Bearer <session>" \
-  http://127.0.0.1:20128/v1/model-catalog/refresh
+  http://127.0.0.1:20129/v1/model-catalog/refresh
 
 # 关闭自动更新 / 改周期 / 换源
 systemctl --user edit omniroute-rust
@@ -942,13 +942,13 @@ id 维度解析，同一模型经任何 provider/relay 访问能力一致。
 
 ```bash
 curl -s -H "Authorization: Bearer $OMNIROUTE_API_KEY" \
-  http://127.0.0.1:20128/v1/models
+  http://127.0.0.1:20129/v1/models
 ```
 
 ## 14. 从 Windows 测试（WSL2）
 
-WSL2 本地端口转发默认开启：Windows 里 `curl http://127.0.0.1:20128/healthz`
-或浏览器打开 `http://127.0.0.1:20128/dashboard`。
+WSL2 本地端口转发默认开启：Windows 里 `curl http://127.0.0.1:20129/healthz`
+或浏览器打开 `http://127.0.0.1:20129/dashboard`。
 需要局域网访问时把 unit 里 host 改成 `0.0.0.0`
 （`Environment=HOST=0.0.0.0`），并注意暴露范围。
 
@@ -979,7 +979,7 @@ restart 依赖 systemd `Restart=on-failure`，stop 为干净退出）。
 
 ## 16. 基准测试注意
 
-做内存/并发基准时**不要占用线上端口**（默认 20128）。用独立端口与独立数据目录：
+做内存/并发基准时**不要占用线上端口**（默认 20129）。用独立端口与独立数据目录：
 
 ```bash
 OMNIROUTE_DATA_DIR=/tmp/omni-bench-rs OMNIROUTE_API_KEY=bench-master \

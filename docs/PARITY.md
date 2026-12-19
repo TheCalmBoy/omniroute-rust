@@ -224,8 +224,9 @@ such as opencode-go select the wire format per known model.
 
 ## 8. Configuration / CLI
 
-- Default port **20128** (`--port` > `PORT` env > toml > 20128) — same as the
-  original (8317 is only the original's mitm subsystem port).
+- Default port **20129** (`--port` > `PORT` env > toml > 20129) — one above
+  the original's 20128 so both can run side by side (8317 is only the
+  original's mitm subsystem port).
 - Credentials file is the original's `provider-credentials.json` (camelCase
   `apiKey`/`baseUrl` compatible; flat schema also accepted).
 - `.env` three-layer first-wins loading is the same.

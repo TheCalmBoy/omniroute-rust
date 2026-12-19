@@ -2,7 +2,7 @@
 # Location: $OMNIROUTE_DATA_DIR/omniroute.toml (default ~/.omniroute-rust/omniroute.toml)
 
 [server]
-port = 20128
+port = 20129
 host = "127.0.0.1"
 
 # Client reasoning policy: passthrough (default), auto, custom, or adaptive.

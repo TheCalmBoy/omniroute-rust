@@ -31,7 +31,7 @@ struct Cli {
 enum Command {
     /// Start the gateway (default subcommand)
     Serve {
-        /// TCP port (defaults: --port > PORT env > 20128)
+        /// TCP port (defaults: --port > PORT env > 20129)
         #[arg(long)]
         port: Option<u16>,
         /// bind address

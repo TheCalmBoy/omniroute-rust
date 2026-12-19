@@ -2,7 +2,7 @@
 //!
 //! Usage:
 //!   cargo run --release --example loadgen -- \
-//!     --url http://127.0.0.1:20128/v1/chat/completions \
+//!     --url http://127.0.0.1:20129/v1/chat/completions \
 //!     --concurrency 32 --duration 8 --mode json|sse \
 //!     --api-key master-key --model "openai-compatible-bench/mock-model"
 //!
