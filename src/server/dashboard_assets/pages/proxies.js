@@ -239,7 +239,7 @@
     if (kind === 'none') {
       return `<div class="ui-card"><div class="ui-empty" style="min-height:118px">
         ${icon('dns')}
-        <div>No proxies yet — add one to route traffic through an exit.</div>
+        <div>No proxies yet.</div>
         <div class="px-empty-actions">
           <button class="ui-btn ghost" data-act="add">${icon('add')}Add proxy</button>
         </div>
@@ -351,7 +351,7 @@
     if (!state.loadError) return '';
     return `<section class="ui-card" role="alert" aria-label="Proxy store load error">
       <div class="px-banner">${icon('error')}
-        <div><b>Proxy store failed to load</b> — the pool below may be incomplete, and writes may be blocked until the store is repaired.
+        <div><b>Proxy store failed to load</b> — the pool may be incomplete and writes blocked.
           <div class="ui-small ui-muted px-banner-detail">${esc(mutePaths(state.loadError))}</div>
         </div>
       </div>
@@ -374,35 +374,34 @@
     const saveBlocked = state.upSaving || !dirty || (draft.enabled && !draft.proxy_id) || draftDisabled;
     const status = state.upSaving ? 'Saving…'
       : draft.enabled && !draft.proxy_id ? 'Pick a proxy before enabling the chain.'
-      : draftDisabled ? 'That proxy is disabled — enabling the chain through it would fail every request that uses it. Enable the proxy first.'
+      : draftDisabled ? 'That proxy is disabled — enable it first.'
       : dirty ? 'Unsaved changes.'
       : !state.proxiesEnabled
-        ? 'Master switch off — all proxy routing is bypassed and traffic goes direct, whatever is stored here.'
+        ? 'Master switch off — traffic goes direct.'
         : up.enabled
-          ? 'On — requests leave through the chain exit (under any account/provider proxy).'
-          : 'Off — only account/provider proxies apply; the rest goes direct.';
+          ? 'On — requests leave through the chain proxy.'
+          : 'Off — only account/provider proxies apply.';
     return `<section class="ui-card" aria-label="Global upstream chain">
       <div class="pv-ghead" style="padding:var(--sp-2) var(--sp-4);border-bottom:1px solid var(--table-cell-border)">
         <span class="pv-logo">${icon('hub')}</span>
         <h2 style="margin:0;font-size:var(--fs-4);font-weight:650">Global upstream chain</h2>
-        <div class="pv-chips">${!state.proxiesEnabled ? chip('master switch off', 'warn', true) : up.enabled ? chip('enabled', 'ok', true) : chip('disabled')}${missing ? chip('proxy missing', 'err', true) : ''}${up.enabled && cur && !cur.enabled ? chip('exit disabled', 'err', true) : ''}</div>
+        <div class="pv-chips">${!state.proxiesEnabled ? chip('master switch off', 'warn', true) : up.enabled ? chip('enabled', 'ok', true) : chip('disabled')}${missing ? chip('proxy missing', 'err', true) : ''}${up.enabled && cur && !cur.enabled ? chip('proxy disabled', 'err', true) : ''}</div>
       </div>
       <div class="px-up-body">
-        <div class="ui-small ui-muted">The gateway-wide exit underneath everything: an account's own proxy or the provider's assigned proxy is dialled <i>through</i> this chain when it is on, and requests with neither leave through it directly.</div>
-        <div class="ui-small ui-muted">Separate from this chain, Settings → Routing defaults has a <b>default egress proxy</b> URL, used only when no account, provider or chain proxy applies. Importing a TypeScript backup fills this pool and the provider assignments; its global proxy lands on that setting (a Cloudflare relay lands on this chain instead).</div>
+        <div class="ui-small ui-muted">Account/provider proxies are dialled through this chain when on. Settings → Routing defaults has a separate <b>default egress proxy</b>, used only when nothing else applies.</div>
         <div class="ui-small px-up-current" role="status">${up.enabled && !state.proxiesEnabled
-          ? `Stored chain exit <b>${esc(cur ? (cur.name || cur.id) : (up.proxy_id || 'none'))}</b> — not in use while the master switch is off; traffic goes direct.`
+          ? `Stored chain proxy <b>${esc(cur ? (cur.name || cur.id) : (up.proxy_id || 'none'))}</b> — not in use while the master switch is off.`
           : up.enabled
           ? (cur && !cur.enabled
-            ? `<span style="color:var(--ui-err)">Enabled, but its exit <b>${esc(cur.name || cur.id)}</b> is disabled — requests using the chain fail closed until the proxy or the chain is fixed.</span>`
+            ? `<span style="color:var(--ui-err)">Enabled, but <b>${esc(cur.name || cur.id)}</b> is disabled — chain requests fail closed.</span>`
             : cur
-            ? `Currently exiting via <b>${esc(cur.name || cur.id)}</b> · ${esc(KIND_LABEL[cur.kind] || cur.kind || '')} · <span class="ui-mono">${esc(cur.url || '—')}</span>`
-            : `<span style="color:var(--ui-err)">Enabled, but its proxy (${esc(up.proxy_id || 'none')}) no longer exists — requests relying on the chain fail closed.</span>`)
+            ? `Currently via <b>${esc(cur.name || cur.id)}</b> · ${esc(KIND_LABEL[cur.kind] || cur.kind || '')} · <span class="ui-mono">${esc(cur.url || '—')}</span>`
+            : `<span style="color:var(--ui-err)">Enabled, but its proxy (${esc(up.proxy_id || 'none')}) no longer exists — chain requests fail closed.</span>`)
           : (cur
-            ? `Stored exit (chain off): <b>${esc(cur.name || cur.id)}</b> · <span class="ui-mono">${esc(cur.url || '—')}</span>`
-            : 'No chain exit stored.')}</div>
+            ? `Stored proxy (chain off): <b>${esc(cur.name || cur.id)}</b> · <span class="ui-mono">${esc(cur.url || '—')}</span>`
+            : 'No chain proxy stored.')}</div>
         <div class="px-up-row">
-          <label class="px-check" for="px-master-enabled"><input type="checkbox" id="px-master-enabled"${state.proxiesEnabled ? ' checked' : ''}${state.masterSaving ? ' disabled' : ''}>Proxies enabled (master switch — assignments stay stored while off)${state.masterSaving ? ' · saving…' : ''}</label>
+          <label class="px-check" for="px-master-enabled"><input type="checkbox" id="px-master-enabled"${state.proxiesEnabled ? ' checked' : ''}${state.masterSaving ? ' disabled' : ''}>Proxies enabled (master switch)${state.masterSaving ? ' · saving…' : ''}</label>
         </div>
         <div class="px-up-row">
           <label class="px-check" for="px-up-enabled"><input type="checkbox" id="px-up-enabled"${draft.enabled ? ' checked' : ''}>Enabled</label>
@@ -437,9 +436,9 @@
       ${list.length
         ? `<div class="px-table-wrap" tabindex="0" aria-label="Provider proxy assignments"><table class="ui-tbl"><thead><tr><th scope="col">Provider</th><th scope="col">Proxy</th><th scope="col" class="px-col-kind">State</th></tr></thead><tbody>${rows}</tbody></table></div>`
         : `<div class="ui-small ui-muted px-assign-empty">No provider is assigned a proxy yet.</div>`}
-      <div class="ui-small ui-muted px-assign-note">Assignment happens on the provider page — this list is read-only.${!state.proxiesEnabled
-        ? ' The master switch is off, so none of these assignments apply right now and traffic goes direct.'
-        : ' A provider assigned a disabled or missing proxy fails closed — it does not fall back. Providers not listed here use only the global upstream chain' + (state.upstream && state.upstream.enabled ? ' (currently on).' : ' (currently off, so direct).')}</div>
+      <div class="ui-small ui-muted px-assign-note">Assigned on the provider page; read-only here.${!state.proxiesEnabled
+        ? ' Master switch off — none apply, traffic goes direct.'
+        : ' A disabled or missing assigned proxy fails closed, with no fallback.'}</div>
     </section>`;
   }
 
@@ -640,7 +639,7 @@
     const body = `
       <div class="ui-eyebrow">Identity</div>
       <div class="ui-field"><label for="px-d-name">Name</label>
-        <input class="ui-input" id="px-d-name" value="${esc(p.name || '')}" placeholder="egress-eu" spellcheck="false"></div>
+        <input class="ui-input" id="px-d-name" value="${esc(p.name || '')}" placeholder="eu-proxy" spellcheck="false"></div>
       <div class="ui-field"><label for="px-d-kind">Kind</label>
         <select class="ui-select" id="px-d-kind">
           ${KINDS.map(([id, label]) => `<option value="${esc(id)}"${kind === id ? ' selected' : ''}>${esc(label)}</option>`).join('')}
@@ -649,8 +648,8 @@
         <input class="ui-input" id="px-d-url" value="${isEdit ? esc(p.url || '') : ''}" autocomplete="off" spellcheck="false"
           placeholder="${esc(KIND_PH[kind] || KIND_PH.http)}">
         <div class="ui-help">${isEdit
-          ? 'Shown masked, exactly as stored reads return it. Type a replacement to change the exit; leave it as-is to keep it.'
-          : 'The tunnel (or relay origin) requests leave through. Credentials below are spliced in, never returned.'}</div></div>
+          ? 'Shown masked. Type a replacement to change it; leave as-is to keep it.'
+          : 'Credentials below are never shown again.'}</div></div>
 
       <div class="ui-eyebrow">Credentials</div>
       <div class="ui-field" id="px-d-userrow"><label for="px-d-user">Username</label>
@@ -664,13 +663,12 @@
       <div class="ui-field" id="px-d-tokenrow"><label for="px-d-token">Relay token</label>
         <input class="ui-input" id="px-d-token" type="password" value="" autocomplete="off" spellcheck="false"
           placeholder="${p.has_relay_token ? 'stored — blank keeps it' : 'relay credential'}">
-        <div class="ui-help">Only a Cloudflare relay authenticates this way; tunnels use user + password.</div>
+        <div class="ui-help">Relays only; tunnels use user + password.</div>
         ${credHelp(p.has_relay_token, 'px-d-token-clear', 'relay token')}</div>
 
       <div class="ui-eyebrow">State</div>
       <label class="px-switch-row"><input type="checkbox" id="px-d-enabled"${p.enabled !== false ? ' checked' : ''}>
-        Enabled
-        <span class="ui-help">A disabled proxy keeps its record but nothing routes through it.</span></label>
+        Enabled</label>
       ${isEdit ? `<div class="ui-eyebrow">This proxy</div>
       <div class="ui-help">Last successful probe ${esc(absTime(p.last_ok_ms))}${num(p.latency_ms) ? ' · ' + num(p.latency_ms) + 'ms' : ''}
         ${p.last_error ? ' · last error: ' + esc(p.last_error) : ''}</div>` : ''}`;
@@ -708,15 +706,15 @@
         throw new Error('Either clear a stored credential or type a replacement — not both.');
       }
       if (kind !== 'cf_relay' && pass && !user && !(isEdit && (state.proxies.find((x) => x.id === root.dataset.proxy) || {}).has_username && !clearUser)) {
-        throw new Error('A password needs a username — the gateway rejects a password on its own.');
+        throw new Error('A password needs a username.');
       }
       if (isEdit) {
         const p = state.proxies.find((x) => x.id === root.dataset.proxy);
         if (!p) throw new Error('proxy disappeared');
         if (!name) throw new Error('Name cannot be blank.');
-        if (!url) throw new Error('URL cannot be blank — type a replacement or leave the masked URL as-is.');
+        if (!url) throw new Error('URL cannot be blank.');
         if (clearUser && !clearPass && p.has_password && !pass) {
-          throw new Error('Clearing the username would strand the stored password — clear or replace the password too.');
+          throw new Error('Clear or replace the stored password too.');
         }
         const body = {};
         if (name !== (p.name || '')) body.name = name;
@@ -788,10 +786,10 @@
       <div class="ui-field"><label for="px-b-lines">Proxy URLs</label>
         <textarea class="ui-textarea" id="px-b-lines" rows="7" spellcheck="false"
           placeholder="socks5h://user:pass@host:1080&#10;http://host:8080&#10;https://relay.example"></textarea>
-        <div class="ui-help">One per line. Credentials can sit in the URL (user:pass@host) and are split off server-side.</div></div>
+        <div class="ui-help">One per line; user:pass@host works.</div></div>
       <div class="ui-field"><label for="px-b-kind">Kind</label>
         <select class="ui-select" id="px-b-kind">
-          <option value="auto">Auto — detect from each URL (socks… → SOCKS5, http://host:port → HTTP, https://… → relay)</option>
+          <option value="auto">Auto — detect from each URL</option>
           ${KINDS.map(([id, label]) => `<option value="${esc(id)}">${esc(label)}</option>`).join('')}
         </select></div>
       <div class="ui-field"><label for="px-b-prefix">Name prefix</label>
@@ -855,7 +853,7 @@
       status.textContent = state.upSaving ? 'Saving…'
         : draft.enabled && !draft.proxy_id ? 'Pick a proxy before enabling the chain.'
         : draftDisabled ? 'That proxy is disabled — enable it before enabling the chain through it.'
-        : dirty ? 'Unsaved changes — Save chain applies them.'
+        : dirty ? 'Unsaved changes.'
         : 'No unsaved changes.';
     }
   }
@@ -870,9 +868,9 @@
     const px = state.proxies.find((x) => x.id === draft.proxy_id);
     const exitName = px ? (px.name || px.id) : draft.proxy_id;
     if (draft.enabled && !up.enabled) {
-      if (!await window.uiConfirmDialog('Enable global upstream chain', 'Enable the global upstream chain via "' + exitName + '"? This reroutes all traffic that has no account- or provider-level proxy through that exit.', 'Enable chain')) return;
+      if (!await window.uiConfirmDialog('Enable global upstream chain', 'Route traffic with no account/provider proxy through "' + exitName + '"?', 'Enable chain')) return;
     } else if (draft.enabled && up.enabled && draft.proxy_id !== (up.proxy_id || '')) {
-      if (!await window.uiConfirmDialog('Switch chain exit', 'Switch the global upstream chain exit to "' + exitName + '"? All traffic relying on the chain moves to that exit immediately.', 'Switch exit')) return;
+      if (!await window.uiConfirmDialog('Switch chain proxy', 'Move chain traffic to "' + exitName + '" immediately?', 'Switch')) return;
     }
     state.upSaving = true;
     syncUpstreamCard();
@@ -883,7 +881,7 @@
       });
       state.upstream = res || state.upstream;
       state.upDraft = null;
-      say(draft.enabled ? 'Global upstream chain enabled' : 'Global upstream chain saved (off)');
+      say(draft.enabled ? 'Chain enabled' : 'Chain saved (off)');
       await refresh();
     } catch (e) {
       say((e && e.message) || 'Chain save failed', false);
@@ -1007,7 +1005,7 @@
           body: JSON.stringify({ enabled: wanted }),
         });
         state.proxiesEnabled = !res || res.proxies_enabled !== false;
-        say(state.proxiesEnabled ? 'Proxies enabled' : 'Proxies off — assignments preserved, traffic direct');
+        say(state.proxiesEnabled ? 'Proxies enabled' : 'Proxies off — traffic direct');
       } catch (e) {
         state.proxiesEnabled = previous;
         say((e && e.message) || 'Update failed', false);
@@ -1059,11 +1057,11 @@
             title: 'Proxy deleted',
             body: `<div class="ui-small">“${esc(p.name || p.id)}” was removed.${chainOff
               ? (chainWasOn
-                ? ' The <b>global upstream chain was disabled</b> — traffic without a more specific proxy now goes direct.'
-                : ' The stored global-chain exit was cleared (the chain was already off).')
+                ? ' The <b>global chain was disabled</b> — other traffic now goes direct.'
+                : ' The stored chain proxy was cleared.')
               : ''}</div>
               ${unassigned.length ? `<div class="ui-eyebrow" style="margin-top:var(--sp-3)">Providers unassigned (${unassigned.length})</div>
-              <div class="ui-small ui-muted">These now inherit the global chain${state.upstream && state.upstream.enabled ? ' (on)' : ' (off — direct)'}:</div>
+              <div class="ui-small ui-muted">These now use the global chain${state.upstream && state.upstream.enabled ? ' (on)' : ' (off — direct)'}:</div>
               <ul class="px-del-list ui-small">${unassigned.map((name) => `<li>${esc(name)}</li>`).join('')}</ul>` : ''}`,
             foot: '<button class="ui-btn primary" data-act="close">Done</button>',
           });
