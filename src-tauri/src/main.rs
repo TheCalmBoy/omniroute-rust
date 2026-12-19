@@ -6,8 +6,10 @@
 //! dashboard changes, and the headless/systemd path is untouched.
 //!
 //! Supervisor rules (Electron parity, with its unbounded restart fixed):
-//! - reuse a healthy gateway already on the port (never fight systemd);
-//!   Quit never kills a gateway we did not spawn
+//! - reuse a gateway already on the port only if /healthz identifies it
+//!   as omniroute-rust (catchup/TAURI-HEALTH-CONTRACT.md); a foreign 200
+//!   is a tray warning — never load the dashboard from it, never kill it,
+//!   and Quit never kills a gateway we did not spawn
 //! - spawn `omniroute serve --port <port> --no-open` otherwise
 //! - crash restart with backoff, max 5 restarts in 5 minutes, then stop
 //! - close window hides to tray; Quit from tray really quits
@@ -28,6 +30,13 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
 const DEFAULT_PORT: u16 = 20128;
+/// Gateway version this shell was packaged with; a mismatch is a tray
+/// warning, not a hard failure.
+const EXPECTED_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// SIGTERM drain is up to 10 s by default
+/// (OMNIROUTE_SHUTDOWN_GRACE_SECONDS, which we do not set when spawning),
+/// plus flush margin, before SIGKILL.
+const STOP_GRACE: Duration = Duration::from_secs(12);
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(300);
 
@@ -65,28 +74,78 @@ fn gateway_binary() -> PathBuf {
     PathBuf::from("omniroute")
 }
 
+/// What answered on the port. A bare 200 proves only that something
+/// listens; the gateway identifies itself with x-omniroute-* headers.
+enum Probe {
+    Down,
+    /// A 200 from something that is not omniroute-rust.
+    Foreign,
+    Ours {
+        instance_id: Option<String>,
+        version: Option<String>,
+    },
+}
+
 /// Plain HTTP/1.0 probe — no HTTP client dependency for one health check.
-fn healthy(port: u16) -> bool {
+fn probe(port: u16) -> Probe {
     let addr = format!("127.0.0.1:{port}");
-    let Ok(sock) = addr.parse() else { return false };
+    let Ok(sock) = addr.parse() else { return Probe::Down };
     let Ok(mut stream) = TcpStream::connect_timeout(&sock, Duration::from_millis(800)) else {
-        return false;
+        return Probe::Down;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-    let req = format!("GET /healthz HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    let req = format!(
+        "GET /healthz HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\n\r\n"
+    );
     if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+        return Probe::Down;
     }
-    let mut buf = [0u8; 64];
-    match stream.read(&mut buf) {
-        Ok(n) => String::from_utf8_lossy(&buf[..n]).contains(" 200"),
-        Err(_) => false,
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() >= 8192 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let mut lines = text.lines();
+    let status_ok = lines
+        .next()
+        .map(|l| l.split_whitespace().nth(1) == Some("200"))
+        .unwrap_or(false);
+    if !status_ok {
+        return Probe::Down;
+    }
+    let header = |name: &str| -> Option<String> {
+        text.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
+        })
+    };
+    if header("x-omniroute-service").as_deref() != Some("omniroute-rust") {
+        return Probe::Foreign;
+    }
+    Probe::Ours {
+        instance_id: header("x-omniroute-instance-id"),
+        version: header("x-omniroute-version"),
     }
 }
 
 struct Inner {
     child: Option<Child>,
     owned: bool,
+    /// instance_id of the gateway we spawned or adopted; a change means
+    /// it restarted or was replaced, so re-adopt deliberately.
+    instance_id: Option<String>,
     navigated: bool,
     restart_requested: bool,
     restarts: Vec<Instant>,
@@ -105,6 +164,7 @@ impl Supervisor {
             inner: Mutex::new(Inner {
                 child: None,
                 owned: false,
+                instance_id: None,
                 navigated: false,
                 restart_requested: false,
                 restarts: Vec::new(),
@@ -138,7 +198,13 @@ impl Supervisor {
                     .arg("-TERM")
                     .arg(child.id().to_string())
                     .status();
-                for _ in 0..15 {
+                // Wait out the gateway's SIGTERM drain (>=12 s) before
+                // SIGKILL, or we kill mid-drain and lose the final flush.
+                // A clean exit 0 here is shell-initiated, not a crash:
+                // stop_owned reaps the child itself, so the supervisor's
+                // crash/backoff path never sees it.
+                let deadline = Instant::now() + STOP_GRACE;
+                while Instant::now() < deadline {
                     if matches!(child.try_wait(), Ok(Some(_))) {
                         break;
                     }
@@ -149,6 +215,7 @@ impl Supervisor {
             let _ = child.wait();
         }
         inner.owned = false;
+        inner.instance_id = None;
         inner.navigated = false;
     }
 
@@ -200,6 +267,7 @@ fn supervise(app: tauri::AppHandle, sup: Arc<Supervisor>, status_item: MenuItem<
             let mut inner = sup.inner.lock().unwrap();
             inner.child = None;
             inner.owned = false;
+            inner.instance_id = None;
             inner.navigated = false;
             let now = Instant::now();
             inner.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
@@ -218,16 +286,46 @@ fn supervise(app: tauri::AppHandle, sup: Arc<Supervisor>, status_item: MenuItem<
         }
 
         let has_child = sup.inner.lock().unwrap().child.is_some();
-        if healthy(sup.port) {
+        let probe = probe(sup.port);
+        if let Probe::Foreign = probe {
+            // Something else owns the port: warn, do not load the
+            // dashboard from it, do not kill it, do not spawn over it.
+            // If it replaced a gateway we owned, our child is gone or
+            // will exit on its own; the reap path above handles that.
+            let mut inner = sup.inner.lock().unwrap();
+            inner.status = "port taken by another program — not OmniRoute".into();
+            inner.navigated = false;
+        } else if let Probe::Ours {
+            instance_id,
+            version,
+        } = probe
+        {
             let navigate = {
                 let mut inner = sup.inner.lock().unwrap();
                 if !has_child {
                     inner.owned = false; // external / systemd gateway
                 }
-                inner.status = if inner.owned {
-                    "running".into()
-                } else {
-                    "running (external)".into()
+                // Re-adopt deliberately when the instance changed
+                // (restart or replacement): reload the dashboard.
+                let changed = match (&inner.instance_id, &instance_id) {
+                    (Some(old), Some(new)) => old != new,
+                    _ => false,
+                };
+                if changed {
+                    inner.navigated = false;
+                    if !has_child {
+                        inner.owned = false;
+                    }
+                }
+                if instance_id.is_some() {
+                    inner.instance_id = instance_id;
+                }
+                inner.status = match &version {
+                    Some(v) if v != EXPECTED_VERSION => {
+                        format!("running (gateway v{v}, shell expects v{EXPECTED_VERSION})")
+                    }
+                    _ if inner.owned => "running".into(),
+                    _ => "running (external)".into(),
                 };
                 if inner.navigated {
                     false
