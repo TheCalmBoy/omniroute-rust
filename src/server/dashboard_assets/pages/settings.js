@@ -44,12 +44,6 @@
 @media (max-width: 720px) { .st-row { grid-template-columns: 1fr; gap: 6px; } .st-row-ctl { justify-content: flex-start; } }
 `;
 
-  // lite/aggressive/ultra were removed in the #51 compression deep audit
-  // (inert/destructive); the backend maps legacy names to the nearest
-  // surviving engine, so the UI only offers surviving modes.
-  const MODES = ['off', 'standard', 'rtk', 'lrc'];
-  const MODE_LABELS = { off: 'off — no compression', standard: 'standard — Caveman lite (prose)', rtk: 'rtk — cut tool output', lrc: 'lrc — shrink old history (recommended)' };
-  const LEGACY_MODES = { lite: 'rtk', aggressive: 'lrc', ultra: 'lrc', caveman: 'standard' };
   // Mirrors router::combo::STRATEGIES + the smart aliases; `decision`
   // (and fill-first/auto) were missing, so a stored decision default
   // rendered as a removed legacy mode.
@@ -66,16 +60,6 @@
   };
 
   const SECTIONS = [
-    {
-      id: 'compression', title: 'Compression defaults', path: 'compression_defaults',
-      blurb: 'Applied live to the gateway compression config and persisted.',
-      fields: [
-        { key: 'enabled', label: 'Compress by default', type: 'bool', help: 'Off means new combos send the request unchanged.' },
-        { key: 'default_mode', label: 'Default mode', type: 'select', options: MODES, optionLabels: MODE_LABELS, help: 'Which engine compresses by default. Measured: lrc balanced 32.0% smaller at 98.2% fidelity; rtk 11.4% at 98.2%; caveman lite 1.3% at 100%.' },
-        { key: 'auto_trigger_tokens', label: 'Auto-trigger above', type: 'int', unit: 'tok', zeroMeansOff: true, help: 'Only compress once the prompt exceeds this size. 0 disables the trigger.' },
-        { key: 'min_message_length', label: 'Minimum message length', type: 'int', unit: 'chr', zeroMeansOff: true, help: 'Shorter messages are left alone. Default 50; 0 means no minimum.' },
-      ],
-    },
     {
       id: 'cache', title: 'Prompt cache', path: 'prompt_cache',
       blurb: 'What the gateway keeps stable across requests so upstream caches still hit.',
@@ -194,7 +178,7 @@
     }
     if (f.type === 'select') {
       const legacy = v != null && !f.options.includes(String(v))
-        ? `<option value="${esc(v)}" selected>${esc(v)} — removed, gateway maps it to ${esc(LEGACY_MODES[v] || 'the nearest surviving mode')}</option>` : '';
+        ? `<option value="${esc(v)}" selected>${esc(v)} — removed, gateway maps it to the nearest surviving mode</option>` : '';
       return `<select class="ui-select" ${attrs}>${legacy}${f.options.map((o) => `<option value="${esc(o)}" ${String(v) === o ? 'selected' : ''}>${esc((f.optionLabels || {})[o] || o)}</option>`).join('')}</select>`;
     }
     if (f.type === 'int' || f.type === 'float') {
@@ -209,7 +193,6 @@
   // shipped defaults (compression is opt-in, 0 means disabled).
   function secState(sec, doc) {
     const g = (k) => at(doc, sec.path + '.' + k);
-    if (sec.id === 'compression') return g('enabled') ? 'on · ' + g('default_mode') : 'off by default';
     if (sec.id === 'cache') {
       const on = sec.fields.filter((f) => g(f.key)).length;
       return on + ' of ' + sec.fields.length + ' on';
@@ -302,8 +285,8 @@
     }
     const updated = state.doc && state.doc.updated_at_ms ? new Date(Number(state.doc.updated_at_ms)).toLocaleString() : null;
     return `<section class="ui-card st-sec"><div class="ui-card-body">
-      <div role="note">Gateway sections below are <b>enforced on save</b> — compression defaults, prompt cache, timeouts, routing, account selection, log retention and runtime limits all apply live. Dashboard preferences are editable and saved in this browser only. Runtime limits are seeded from the config file until you edit them here, then they apply live${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
-    </div></section>` + catalogHtml() + SECTIONS.map(sectionHtml).join('') + runtimeHtml();
+      <div role="note">Gateway sections below are <b>enforced on save</b> — prompt cache, timeouts, routing, account selection, log retention and runtime limits all apply live. Dashboard preferences are editable and saved in this browser only. Runtime limits are seeded from the config file until you edit them here, then they apply live${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
+    </div></section>` + `<section class="ui-card st-sec"><div class="ui-card-head"><h2>Compression</h2><span class="st-sec-blurb">Presets, engines and thresholds live on the Compression page.</span><span class="ui-spacer"></span><a class="ui-btn ghost" href="/dashboard/context/settings">Open Compression</a></div></section>` + catalogHtml() + SECTIONS.map(sectionHtml).join('') + runtimeHtml();
   }
 
   function barHtml() {
