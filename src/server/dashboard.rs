@@ -1895,18 +1895,44 @@ fn analytics_entries(
         .collect();
     let durable_count = entries.len();
 
-    // A ring row can only twin a durable row with the same timestamp, and
-    // the ring holds only recent requests — so serialize just the durable
-    // tail that overlaps the ring window. Serializing every durable entry
-    // (283k JSON strings on an imported install) was the analytics hot spot.
+    // Twin matching by field hash over just the durable tail that
+    // overlaps the ring window: serialising every durable entry
+    // (283k JSON strings on an imported install) was the analytics
+    // hot spot; hashing the tail allocates nothing.
+    fn twin_key(e: &crate::state::RequestLogEntry) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        e.ts_ms.hash(&mut h);
+        e.model.hash(&mut h);
+        e.combo.hash(&mut h);
+        e.combo_known.hash(&mut h);
+        e.routed_model.hash(&mut h);
+        e.provider.hash(&mut h);
+        e.account.hash(&mut h);
+        e.requester.hash(&mut h);
+        e.endpoint.hash(&mut h);
+        e.reasoning_effort.hash(&mut h);
+        e.client_ip.hash(&mut h);
+        e.status.hash(&mut h);
+        e.latency_ms.hash(&mut h);
+        e.tokens_saved.hash(&mut h);
+        e.compressed.hash(&mut h);
+        e.prompt_tokens.hash(&mut h);
+        e.completion_tokens.hash(&mut h);
+        e.cache_read_tokens.hash(&mut h);
+        e.cache_write_tokens.hash(&mut h);
+        e.reasoning_tokens.hash(&mut h);
+        e.neurons.to_bits().hash(&mut h);
+        e.stream.hash(&mut h);
+        e.selection_reason.hash(&mut h);
+        h.finish()
+    }
     let ring = state.request_log_snapshot(usize::MAX);
     let ring_oldest = ring.iter().map(|e| e.ts_ms).min();
-    let mut durable_twins: HashMap<String, usize> = HashMap::new();
+    let mut durable_twins: HashMap<u64, usize> = HashMap::new();
     if let Some(oldest) = ring_oldest {
         for e in entries.iter().filter(|e| e.ts_ms >= oldest) {
-            if let Ok(key) = serde_json::to_string(e) {
-                *durable_twins.entry(key).or_insert(0) += 1;
-            }
+            *durable_twins.entry(twin_key(e)).or_insert(0) += 1;
         }
     }
     let mut ring_only = 0usize;
@@ -1914,9 +1940,8 @@ fn analytics_entries(
         if !in_window(e.ts_ms) {
             continue;
         }
-        let twin = serde_json::to_string(&e)
-            .ok()
-            .and_then(|key| durable_twins.get_mut(&key))
+        let twin = durable_twins
+            .get_mut(&twin_key(&e))
             .filter(|count| **count > 0);
         match twin {
             Some(count) => *count -= 1,
