@@ -21,10 +21,20 @@
 //! | `provider-prefixes.json` | prefix registry | custom provider prefixes |
 //! | `free-catalog-local.json` | free catalog | operator overrides + tombstones |
 //!
-//! Deliberately **not** included: `omniroute.toml` (a hand-authored config file,
-//! not state the dashboard owns), logs, request history, and anything the
-//! process keeps only in memory. A backup restores *what the UI edits*; it is
-//! not a copy of the whole data directory.
+//! A **full** export also carries a consistent snapshot of `history.db`
+//! (request history + audit, `VACUUM INTO`, base64 in the manifest): it is
+//! the one piece of durable state that is not a JSON document, and losing
+//! it on restore would silently erase the analytics/audit record. A
+//! redacted export never carries it — history rows hold requester names
+//! and client IPs, which redaction cannot mask row-wise. Restore stages
+//! the snapshot as `history.db.restore-pending`; it replaces the live
+//! database pre-open on the next boot, never under the running writer.
+//!
+//! Deliberately **not** included: `omniroute.toml` (a hand-authored config
+//! file, not state the dashboard owns), logs, and anything the process
+//! keeps only in memory. A backup restores *what the UI edits* plus, in
+//! full mode, the history database; it is not a copy of the whole data
+//! directory.
 //!
 //! # Why the files are copied verbatim instead of re-serialised
 //!
@@ -188,7 +198,28 @@ pub struct Backup {
     /// Tracked documents, keyed by file name so the order is stable and a
     /// restore can look one up without scanning.
     pub files: Vec<BackupFile>,
+    /// `history.db` snapshot (full exports only; absent in redacted
+    /// exports, filtered exports that did not select it, installs with no
+    /// database yet, and backups from older builds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_db: Option<HistoryDbBackup>,
 }
+
+/// A `history.db` snapshot inside a full backup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryDbBackup {
+    /// Snapshot bytes, base64 (standard alphabet, padded).
+    pub base64: String,
+    /// Decoded byte length, checked against the payload on restore.
+    pub bytes: usize,
+    /// Row counts at snapshot time, checked on restore.
+    pub history_rows: u64,
+    pub audit_rows: u64,
+}
+
+/// Pseudo-document name selecting the history snapshot in a filtered
+/// export (`documents=history.db`); not a tracked JSON document.
+pub const HISTORY_DB_DOCUMENT: &str = "history.db";
 
 impl Backup {
     /// The entry for `name`, if the backup carries it.
@@ -227,6 +258,16 @@ pub fn export_filtered(
     redacted: bool,
     documents: Option<&[String]>,
 ) -> Result<Backup, String> {
+    let want_history_db = match documents {
+        None => true,
+        Some(names) => names.iter().any(|n| n == HISTORY_DB_DOCUMENT),
+    };
+    if want_history_db && redacted && documents.is_some() {
+        return Err(
+            "history.db cannot be included in a redacted export (history rows              carry requester names and client IPs); use a full export"
+                .to_string(),
+        );
+    }
     let selected: Vec<&TrackedFile> = match documents {
         None => TRACKED.iter().collect(),
         Some(names) => {
@@ -236,7 +277,9 @@ pub fn export_filtered(
                 );
             }
             for name in names {
-                if !TRACKED.iter().any(|t| t.name == name) {
+                if name != HISTORY_DB_DOCUMENT
+                    && !TRACKED.iter().any(|t| t.name == name)
+                {
                     return Err(format!("unknown document \"{name}\" in documents filter"));
                 }
             }
@@ -296,12 +339,35 @@ pub fn export_filtered(
         files.push(planned);
     }
 
+    // Full exports snapshot history.db; redacted exports never carry it.
+    let history_db = if want_history_db && !redacted {
+        match crate::history::snapshot_history_db(data_dir)? {
+            Some(bytes) => {
+                let (history_rows, audit_rows) =
+                    crate::history::validate_history_db_bytes(&bytes)
+                        .map_err(|e| format!("refusing export: {e}"))?;
+                use base64::Engine;
+                Some(HistoryDbBackup {
+                    bytes: bytes.len(),
+                    base64: base64::engine::general_purpose::STANDARD
+                        .encode(&bytes),
+                    history_rows,
+                    audit_rows,
+                })
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
     Ok(Backup {
         format_version: FORMAT_VERSION,
         mode: if redacted { "redacted" } else { "full" }.to_string(),
         created_at_ms: crate::server::security::now_ms(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         files,
+        history_db,
     })
 }
 
@@ -575,6 +641,9 @@ pub struct RestoreReport {
     pub skipped_absent: Vec<String>,
     /// Documents whose bytes did not change, so no write was needed.
     pub unchanged: Vec<String>,
+    /// A `history.db` snapshot was staged and will replace the live
+    /// database on the next boot (restart required, as for documents).
+    pub history_db_pending_restart: bool,
 }
 
 /// Validate a backup exactly as a restore would, without writing anything.
@@ -586,17 +655,61 @@ pub struct RestoreReport {
 /// never promise a restore that the real thing would refuse. Returns the
 /// names of the documents that would be restored.
 pub fn validate_backup(backup: &Backup, allow_redacted: bool) -> Result<Vec<String>, String> {
-    let (plan, _skipped) = validated_documents(backup, allow_redacted)?;
-    Ok(plan.into_iter().map(|(name, _)| name.to_string()).collect())
+    let (plan, _skipped, history_db) = validated_documents(backup, allow_redacted)?;
+    let mut names: Vec<String> =
+        plan.into_iter().map(|(name, _)| name.to_string()).collect();
+    if history_db.is_some() {
+        names.push(HISTORY_DB_DOCUMENT.to_string());
+    }
+    Ok(names)
+}
+
+/// Decode and validate the history snapshot, if the backup carries one.
+/// A redacted backup carrying history is refused outright: redacted
+/// exports never produce one, so its presence means the file was assembled
+/// by hand and its provenance is unknown.
+fn validated_history_db(backup: &Backup) -> Result<Option<Vec<u8>>, String> {
+    let Some(snapshot) = &backup.history_db else {
+        return Ok(None);
+    };
+    if backup.is_redacted() {
+        return Err(
+            "backup is marked redacted but carries a history.db snapshot;              refusing to restore history from a redacted backup"
+                .to_string(),
+        );
+    }
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&snapshot.base64)
+        .map_err(|e| format!("history.db snapshot is not valid base64: {e}"))?;
+    if bytes.len() != snapshot.bytes {
+        return Err(format!(
+            "history.db snapshot is {} bytes, manifest says {}",
+            bytes.len(),
+            snapshot.bytes
+        ));
+    }
+    let (history_rows, audit_rows) =
+        crate::history::validate_history_db_bytes(&bytes)?;
+    if history_rows != snapshot.history_rows || audit_rows != snapshot.audit_rows {
+        return Err(format!(
+            "history.db snapshot row counts ({history_rows} history,              {audit_rows} audit) do not match the manifest ({} history,              {} audit)",
+            snapshot.history_rows, snapshot.audit_rows
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 /// Header + entry checks, then per-document validation. The restore plan:
 /// `(name, text)` for every present document, plus the tracked names the
 /// backup does not carry (left untouched on disk).
+/// `(document plan, skipped-absent names, history snapshot bytes)`.
+type ValidatedRestore = (Vec<(&'static str, String)>, Vec<String>, Option<Vec<u8>>);
+
 fn validated_documents(
     backup: &Backup,
     allow_redacted: bool,
-) -> Result<(Vec<(&'static str, String)>, Vec<String>), String> {
+) -> Result<ValidatedRestore, String> {
     if backup.format_version != FORMAT_VERSION {
         return Err(format!(
             "unsupported backup format version {} (this build reads {FORMAT_VERSION})",
@@ -640,7 +753,8 @@ fn validated_documents(
             .map_err(|e| format!("refusing to restore {}: {e}", tracked.name))?;
         plan.push((tracked.name, text.to_string()));
     }
-    Ok((plan, skipped_absent))
+    let history_db = validated_history_db(backup)?;
+    Ok((plan, skipped_absent, history_db))
 }
 
 /// Restore a backup over `data_dir`.
@@ -671,7 +785,8 @@ fn restore_with_writer(
     allow_redacted: bool,
     write_file: &dyn Fn(&Path, &str) -> std::io::Result<()>,
 ) -> Result<RestoreReport, String> {
-    let (plan, skipped_absent) = validated_documents(backup, allow_redacted)?;
+    let (plan, skipped_absent, history_db) =
+        validated_documents(backup, allow_redacted)?;
 
     // ── snapshot current state before writing anything ───────────────────
     // `original: None` means the file does not exist yet, so rolling back
@@ -740,10 +855,54 @@ fn restore_with_writer(
         written.push(write);
     }
 
+    // Stage the history snapshot last: if staging fails, the documents
+    // roll back too, so a restore never half-applies. The staged file
+    // replaces the live database pre-open on the next boot.
+    let mut history_db_pending_restart = false;
+    if let Some(bytes) = &history_db {
+        let pending = data_dir.join(crate::history::PENDING_RESTORE_FILE);
+        let prior_pending = std::fs::read(&pending).ok();
+        if let Err(e) = crate::history::stage_pending_restore(data_dir, bytes) {
+            let mut rollback_errors = Vec::new();
+            for done in written.iter().rev() {
+                let done_path = data_dir.join(done.name);
+                let rolled = match &done.original {
+                    Some(original) => write_file(&done_path, original),
+                    None => std::fs::remove_file(&done_path),
+                };
+                if let Err(re) = rolled {
+                    rollback_errors.push(format!("{}: {re}", done.name));
+                }
+            }
+            // Restore any previously staged snapshot the failed write may
+            // have clobbered.
+            match &prior_pending {
+                Some(prior) => {
+                    let _ = crate::history::stage_pending_restore(data_dir, prior);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&pending);
+                }
+            }
+            let mut message = format!("staging history.db restore failed: {e}");
+            if !written.is_empty() && rollback_errors.is_empty() {
+                message.push_str("; already-written documents were rolled back");
+            } else if !rollback_errors.is_empty() {
+                message.push_str(&format!(
+                    "; rollback also failed for {}",
+                    rollback_errors.join(", ")
+                ));
+            }
+            return Err(message);
+        }
+        history_db_pending_restart = true;
+    }
+
     Ok(RestoreReport {
         written: written.iter().map(|w| w.name.to_string()).collect(),
         skipped_absent,
         unchanged,
+        history_db_pending_restart,
     })
 }
 
@@ -942,8 +1101,13 @@ pub struct BackupSummary {
     pub app_version: String,
     /// One row per document: name, present, and byte size.
     pub documents: Vec<DocumentSummary>,
-    /// Total bytes across all present documents.
+    /// Total bytes across all present documents plus the history
+    /// snapshot, when carried.
     pub total_bytes: usize,
+    /// Decoded `history.db` snapshot size, when the backup carries one.
+    pub history_db_bytes: Option<usize>,
+    pub history_rows: Option<u64>,
+    pub audit_rows: Option<u64>,
 }
 
 /// One row of [`BackupSummary`].
@@ -977,22 +1141,26 @@ impl Backup {
             mode: self.mode.clone(),
             created_at_ms: self.created_at_ms,
             app_version: self.app_version.clone(),
-            total_bytes: documents.iter().map(|d| d.bytes).sum(),
+            total_bytes: documents.iter().map(|d| d.bytes).sum::<usize>()
+                + self.history_db.as_ref().map(|h| h.bytes).unwrap_or(0),
+            history_db_bytes: self.history_db.as_ref().map(|h| h.bytes),
+            history_rows: self.history_db.as_ref().map(|h| h.history_rows),
+            audit_rows: self.history_db.as_ref().map(|h| h.audit_rows),
             documents,
         }
     }
 }
 
+/// Upload cap: JSON documents are kilobytes, but a full backup carries a
+/// base64 history.db snapshot (tens of MB at the retention window).
+pub const MAX_UPLOAD_BYTES: usize = 96 * 1024 * 1024;
+
 /// Parse an uploaded backup document, rejecting anything that is not one
 /// before the handler reaches the filesystem.
 pub fn parse_upload(bytes: &[u8]) -> Result<Backup, String> {
-    // Cap the accepted size: these documents are kilobytes, and a backup is
-    // pasted or uploaded by hand, so a multi-megabyte body is a mistake or an
-    // attempt to exhaust memory rather than a real backup.
-    const MAX_BYTES: usize = 8 * 1024 * 1024;
-    if bytes.len() > MAX_BYTES {
+    if bytes.len() > MAX_UPLOAD_BYTES {
         return Err(format!(
-            "backup is {} bytes, over the {MAX_BYTES}-byte limit",
+            "backup is {} bytes, over the {MAX_UPLOAD_BYTES}-byte limit",
             bytes.len()
         ));
     }
@@ -1286,6 +1454,7 @@ mod backup_tests {
                     present: true,
                 },
             ],
+            history_db: None,
         };
 
         let target = tempfile::tempdir().unwrap();
@@ -1308,6 +1477,7 @@ mod backup_tests {
             created_at_ms: 1,
             app_version: "test".into(),
             files: vec![],
+            history_db: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let err = restore(dir.path(), &backup, false).unwrap_err();
@@ -1348,6 +1518,7 @@ mod backup_tests {
                 json: Some("root:x:0:0".into()),
                 present: true,
             }],
+            history_db: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let err = restore(dir.path(), &backup, false).unwrap_err();
@@ -1396,7 +1567,7 @@ mod backup_tests {
 
     #[test]
     fn upload_size_limit_is_enforced() {
-        let huge = vec![b' '; 8 * 1024 * 1024 + 1];
+        let huge = vec![b' '; MAX_UPLOAD_BYTES + 1];
         let err = parse_upload(&huge).unwrap_err();
         assert!(err.contains("over the"), "unexpected error: {err}");
     }
@@ -1410,6 +1581,7 @@ mod backup_tests {
             created_at_ms: 1_700_000_000_000,
             app_version: "1.0.0".into(),
             files: vec![],
+            history_db: None,
         };
         assert_eq!(
             suggested_filename(&backup),
@@ -1429,6 +1601,7 @@ mod backup_tests {
             created_at_ms: 1,
             app_version: "test".into(),
             files,
+            history_db: None,
         }
     }
 
@@ -1697,5 +1870,96 @@ mod backup_tests {
         }
         assert!(summary.total_bytes > 0);
         assert_eq!(summary.mode, "full");
+    }
+
+    /// Seed a real history.db with one history row and one audit row.
+    fn seed_history_db(dir: &Path) {
+        let writer = crate::history::HistoryWriter::start(dir.to_path_buf(), 30);
+        assert_eq!(writer.backend(), crate::history::Backend::Sqlite);
+        writer.record_audit(&crate::state::AuditEntry {
+            ts_ms: crate::server::security::now_ms(),
+            action: "auth.login".into(),
+            detail: "seeded".into(),
+            ok: true,
+        });
+        writer.flush();
+        drop(writer);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn full_export_carries_history_snapshot_redacted_never_does() {
+        let dir = data_dir_with(&[("settings.json", SETTINGS_JSON)]);
+        seed_history_db(dir.path());
+
+        let full = export(dir.path(), false).unwrap();
+        let snapshot = full.history_db.as_ref().expect("full export snapshot");
+        assert_eq!(snapshot.audit_rows, 1);
+        assert!(snapshot.bytes > 0);
+        let summary = full.summary();
+        assert_eq!(summary.history_db_bytes, Some(snapshot.bytes));
+        assert_eq!(summary.audit_rows, Some(1));
+
+        let redacted = export(dir.path(), true).unwrap();
+        assert!(redacted.history_db.is_none(), "redacted must not carry history");
+
+        // Filtered: unselected history stays out; explicit selection in
+        // redacted mode is an error, in full mode it is the only payload.
+        let names = vec!["settings.json".to_string()];
+        let filtered = export_filtered(dir.path(), false, Some(&names)).unwrap();
+        assert!(filtered.history_db.is_none());
+        let names = vec![HISTORY_DB_DOCUMENT.to_string()];
+        assert!(export_filtered(dir.path(), true, Some(&names)).is_err());
+        let only_db = export_filtered(dir.path(), false, Some(&names)).unwrap();
+        assert!(only_db.files.is_empty());
+        assert!(only_db.history_db.is_some());
+    }
+
+    #[test]
+    fn restore_stages_history_snapshot_for_next_boot() {
+        let dir = data_dir_with(&[("settings.json", SETTINGS_JSON)]);
+        seed_history_db(dir.path());
+        let backup = export(dir.path(), false).unwrap();
+        assert!(validate_backup(&backup, false)
+            .unwrap()
+            .contains(&HISTORY_DB_DOCUMENT.to_string()));
+
+        let target = tempfile::tempdir().unwrap();
+        let report = restore(target.path(), &backup, false).unwrap();
+        assert!(report.history_db_pending_restart);
+        // Live database untouched until boot; staged file is valid.
+        assert!(!target.path().join("history.db").exists());
+        let staged = std::fs::read(
+            target.path().join(crate::history::PENDING_RESTORE_FILE),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::history::validate_history_db_bytes(&staged).unwrap(),
+            (0, 1)
+        );
+        // And the next boot applies it.
+        let writer =
+            crate::history::HistoryWriter::start(target.path().to_path_buf(), 30);
+        assert_eq!(writer.audit_recent(10).len(), 1);
+    }
+
+    #[test]
+    fn tampered_or_redacted_history_snapshot_is_refused() {
+        let dir = data_dir_with(&[("settings.json", SETTINGS_JSON)]);
+        seed_history_db(dir.path());
+        let mut backup = export(dir.path(), false).unwrap();
+
+        backup.history_db.as_mut().unwrap().audit_rows = 99;
+        let err = validate_backup(&backup, false).unwrap_err();
+        assert!(err.contains("row counts"), "{err}");
+
+        let mut backup = export(dir.path(), false).unwrap();
+        backup.mode = "redacted".into();
+        let err = validate_backup(&backup, true).unwrap_err();
+        assert!(err.contains("redacted"), "{err}");
+
+        let mut backup = export(dir.path(), false).unwrap();
+        backup.history_db.as_mut().unwrap().base64 = "!!!not-base64!!!".into();
+        assert!(validate_backup(&backup, false).is_err());
     }
 }

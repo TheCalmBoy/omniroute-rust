@@ -192,6 +192,7 @@ fn new_snapshot_id(created_at_ms: u128) -> String {
         created_at_ms,
         app_version: String::new(),
         files: vec![],
+        history_db: None,
     });
     let stamp = base
         .strip_prefix("omniroute-backup-")
@@ -504,6 +505,7 @@ pub async fn restore_upload(
             "created_at_ms": backup.created_at_ms,
             "documents": would_restore.len(),
             "would_write": would_restore,
+            "history_db_pending_restart": backup.history_db.is_some(),
         })));
     }
     let _guard = ApplyGuard::acquire()?;
@@ -537,6 +539,7 @@ pub async fn restore_saved(
             "created_at_ms": backup.created_at_ms,
             "documents": would_write.len(),
             "would_write": would_write,
+            "history_db_pending_restart": backup.history_db.is_some(),
         })));
     }
     let _guard = ApplyGuard::acquire()?;
@@ -732,8 +735,21 @@ pub fn router() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/v1/backup", get(list).put(create))
         .route("/v1/backup/export", get(export_current))
-        .route("/v1/backup/inspect", post(inspect))
-        .route("/v1/backup/restore", post(restore_upload))
+        // A full backup carries a base64 history.db snapshot; headroom
+        // over the parse cap so oversize uploads get the handler's JSON
+        // error instead of the body-limit layer's bare rejection.
+        .route(
+            "/v1/backup/inspect",
+            post(inspect).layer(axum::extract::DefaultBodyLimit::max(
+                backup::MAX_UPLOAD_BYTES + 16 * 1024 * 1024,
+            )),
+        )
+        .route(
+            "/v1/backup/restore",
+            post(restore_upload).layer(axum::extract::DefaultBodyLimit::max(
+                backup::MAX_UPLOAD_BYTES + 16 * 1024 * 1024,
+            )),
+        )
         .route(
             "/v1/backup/import-sqlite",
             post(import_sqlite)

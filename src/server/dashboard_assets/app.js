@@ -101,8 +101,8 @@ const subLabel = (k, fallback, keyOverride) =>
   (keyOverride ? T(keyOverride) : null) || (k ? T('sidebar.' + k + 'Subtitle') || fallback : fallback);
 
 // ── durable history first ──
-// Every request is appended to $DATA_DIR/history/YYYY-MM-DD.jsonl; /v1/history
-// reads those files and survives a restart, while /v1/logs is a 500-entry ring
+// Every request is persisted to $DATA_DIR/history.db (SQLite); /v1/history
+// queries it and survives a restart, while /v1/logs is a 500-entry ring
 // that forgets everything on boot. Anything that shows request rows goes
 // through here, so a restart no longer empties KPIs, combo detail or export.
 // An empty history is not proof of an idle gateway (the writer flushes on an

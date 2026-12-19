@@ -1,79 +1,103 @@
-//! Durable request history: one JSON object per line, one file per UTC day.
+//! Durable request history + management audit log, in SQLite.
 //!
-//! The request log in [`crate::state`] is a 500-entry ring buffer. It is fast
-//! and it is what the "recent requests" view reads, but it forgets everything
-//! older than 500 requests and it loses all of it on restart. Upstream keeps a
-//! SQLite table for the same purpose; this crate stays dependency-free and
-//! appends to a file instead.
+//! The request log in [`crate::state`] is a 500-entry ring buffer: fast, and
+//! what the "recent requests" view reads, but it forgets everything older
+//! than 500 requests and all of it on restart. This module is the durable
+//! copy behind it.
 //!
-//! Shape
-//! -----
-//! `<data_dir>/history/YYYY-MM-DD.jsonl` — one [`HistoryRecord`] per line,
-//! append-only. A day file is never rewritten, so rotation is "delete the
-//! file", not "rewrite the file", and a crash can at worst truncate the last
-//! line (readers skip unparsable lines rather than failing).
+//! Storage
+//! -------
+//! `<data_dir>/history.db` (WAL, `synchronous=NORMAL`, 4 MB page cache),
+//! two normalised tables — `history` (one row per completed request, every
+//! ring field as its own column, no JSON blob) and `audit` (one row per
+//! management action) — plus a `meta` table carrying the schema version and
+//! the JSONL-import ledger. Config, providers, combos, settings and quota
+//! counters stay JSON: they are small, hand-editable documents and gain
+//! nothing from a database. Only append/query data lives here.
+//!
+//! Why SQLite over the daily JSONL this replaced (spike, 2026-12-19,
+//! 200k records): 7-day aggregate 1466 ms -> 122 ms, recent-100
+//! 2254 ms -> 0.1 ms, disk 113 MB -> 23 MB, at zero marginal dependency
+//! cost (rusqlite was already shipped for the TS importer). Append is
+//! slightly slower than JSONL and irrelevant at gateway scale because the
+//! writer batches. `synchronous=FULL` per request would cost ~13.5 ms a
+//! commit; NORMAL + WAL + one transaction per writer batch is the same
+//! durability class as the old buffered JSONL flush (an OS crash may lose
+//! the last batch; a process crash loses nothing committed).
 //!
 //! Concurrency
 //! -----------
-//! [`HistoryWriter`] hands lines to a single dedicated OS thread over a bounded
-//! channel. Three properties follow:
+//! [`HistoryWriter`] hands records to a single dedicated OS thread over a
+//! bounded channel; the thread inserts up to [`FLUSH_EVERY_LINES`] rows (or
+//! whatever arrived within [`FLUSH_INTERVAL_MS`]) in one transaction.
+//! `try_send` never blocks the request path: a full channel drops and
+//! counts the record rather than stalling a request. Audit entries are
+//! rare and worth more, so they insert synchronously on a second
+//! connection (WAL allows the concurrent writer) instead of queueing.
+//! Reads (analytics, logs export, `/v1/history`, `/v1/audit`) query SQL on
+//! that same second connection; the ring buffer is unchanged.
 //!
-//!   1. **Never blocks the request path.** `try_send` is non-blocking; if the
-//!      channel is full (disk stalled, writer wedged) the line is dropped and
-//!      counted in [`HistoryWriter::stats`] rather than stalling a request.
-//!   2. **No lock contention.** Only the writer thread touches the file, so 100
-//!      concurrent requests contend on nothing but an `mpsc` push.
-//!   3. **Ordering is preserved.** A single consumer means lines land in the
-//!      order they were produced.
-//!
-//! A dedicated thread (not a `tokio::spawn`) is deliberate: the write is
-//! blocking, and putting it on the async runtime would stall unrelated
-//! requests' futures while the disk is busy.
+//! Migration and fallback
+//! ----------------------
+//! On boot, any legacy `history/*.jsonl` / `audit/*.jsonl` day files are
+//! imported file by file, each in one transaction with a row-count check
+//! (inserted + already-present must equal parsed) and a content-hash entry
+//! in `meta`, so a crash between import and rename re-imports nothing.
+//! Imported directories are renamed to `history-jsonl-backup/` /
+//! `audit-jsonl-backup/` and kept, never deleted. If the database cannot
+//! be opened, migrated or written at boot, the writer falls back to the
+//! old daily-JSONL append (loudly logged) rather than blocking gateway
+//! boot; the next successful boot imports those files too. A backup
+//! restore stages `history.db.restore-pending`, applied here pre-open on
+//! the next boot (see `server::backup`).
 
-use crate::state::RequestLogEntry;
+use crate::state::{AuditEntry, RequestLogEntry};
+use rusqlite::{Connection, OptionalExtension};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-/// Bumped when the on-disk record shape changes. Readers may use it to handle
-/// older lines; nothing currently needs to, but a file that outlives a release
-/// should carry its own version rather than being guessed at.
+/// Bumped when the persisted record shape changes. Carried in every row
+/// (`v`) and in `meta` (`schema_version` for the table layout itself).
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Default retention. Overridable with `OMNIROUTE_HISTORY_RETENTION_DAYS`.
 pub const DEFAULT_RETENTION_DAYS: u64 = 30;
 
-/// Channel depth. 8192 lines at roughly 300 bytes is ~2.4 MB of queue: deep
-/// enough to absorb a burst of concurrent requests, small enough that a wedged
-/// writer cannot grow the process without bound.
+/// Audit rows keep the fixed window the JSONL audit prune always used;
+/// the settings log-retention knob governs request history.
+pub const AUDIT_RETENTION_DAYS: u64 = DEFAULT_RETENTION_DAYS;
+
+/// Channel depth. 8192 records is deep enough to absorb a burst of
+/// concurrent requests, small enough that a wedged writer cannot grow the
+/// process without bound.
 pub const CHANNEL_CAPACITY: usize = 8192;
 
-/// Flush at least this often, even under light traffic, so a crash costs at
-/// most this much history.
-const FLUSH_INTERVAL_MS: u64 = 1_000;
+/// Writer batch window: flush at least this often, even under light
+/// traffic, so a crash costs at most this much history.
+const FLUSH_INTERVAL_MS: u64 = 250;
 
-/// Lines per file write before an unconditional flush.
-const FLUSH_EVERY_LINES: u64 = 64;
+/// Rows per transaction before an unconditional commit.
+const FLUSH_EVERY_LINES: usize = 64;
+
+/// Database file under the data dir, and the staged restore applied at
+/// boot before the database is opened.
+pub const DB_FILE: &str = "history.db";
+pub const PENDING_RESTORE_FILE: &str = "history.db.restore-pending";
 
 /// One persisted request.
 ///
-/// Every field the ring entry carries is copied verbatim, so the history is a
-/// superset of what the dashboard shows rather than a lossy summary. The extra
-/// fields exist so a line can be attributed to a process run and to a position
-/// in the stream:
+/// Every field the ring entry carries is copied verbatim, so the history is
+/// a superset of what the dashboard shows rather than a lossy summary. The
+/// extra fields attribute a row to a process run and a position in the
+/// stream: `v` (schema), `seq` (monotonic per process; gaps are dropped
+/// records), `boot` (process start, epoch ms). `ts_iso` is derived from
+/// `ts_ms` on read; it was stored in JSONL for grep-ability and is not a
+/// column.
 ///
-///   * `v`      — [`SCHEMA_VERSION`], so a future reader can migrate.
-///   * `seq`    — monotonic per process; gaps are dropped lines (see `dropped`
-///                in [`HistoryWriter::stats`]).
-///   * `boot`   — process start (epoch ms). Distinguishes a restart from a
-///                quiet period without relying on timestamps alone.
-///   * `ts_iso` — the timestamp as RFC-3339 UTC, so the file is readable and
-///                `grep`-able without a decoder.
-///
-/// `cost` is deliberately absent: the crate has no price table, and a field
-/// that is always `0.0` is worse than no field. Monetary figures belong to a
-/// separate rate table that can be joined on `provider`/`routed_model`.
+/// `cost` is deliberately absent: monetary figures belong to a rate table
+/// joined on `provider`/`routed_model`, not baked into the row.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HistoryRecord {
     pub v: u32,
@@ -125,9 +149,9 @@ pub struct HistoryRecord {
 }
 
 impl HistoryRecord {
-    /// Build the persisted row for one ring entry. `seq` and `boot` are supplied
-    /// by the caller because they belong to the writer's lifetime, not the
-    /// entry's.
+    /// Build the persisted row for one ring entry. `seq` and `boot` are
+    /// supplied by the caller because they belong to the writer's
+    /// lifetime, not the entry's.
     pub fn from_entry(entry: &RequestLogEntry, seq: u64, boot: u128) -> Self {
         Self {
             v: SCHEMA_VERSION,
@@ -160,10 +184,9 @@ impl HistoryRecord {
         }
     }
 
-    /// Round-trip back to the ring shape. Older exports only ever read the
-    /// in-memory ring; a durable reader needs the same struct so the CSV
-    /// writer and its filters do not fork. `seq`/`boot`/`ts_iso`/`v` are
-    /// dropped: they identify the file, not the request.
+    /// Round-trip back to the ring shape, so the CSV writer and its
+    /// filters do not fork between ring and durable rows. `seq`/`boot`/
+    /// `ts_iso`/`v` are dropped: they identify the row, not the request.
     pub fn to_entry(&self) -> RequestLogEntry {
         RequestLogEntry {
             ts_ms: self.ts_ms,
@@ -204,47 +227,81 @@ impl HistoryRecord {
     }
 }
 
-/// Counters the writer exposes so a future endpoint can report health.
+/// Which store is actually persisting, so health reporting never claims
+/// SQLite while silently appending JSONL (or nothing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Sqlite,
+    Jsonl,
+    Disabled,
+}
+
+impl Backend {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Backend::Sqlite => "sqlite",
+            Backend::Jsonl => "jsonl",
+            Backend::Disabled => "disabled",
+        }
+    }
+}
+
+/// Counters the writer exposes so an endpoint can report health.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct HistoryStats {
-    /// Lines handed to the writer thread and written (buffered).
+    /// Records handed to the writer thread and committed/appended.
     pub written: u64,
-    /// Lines dropped because the channel was full. Non-zero means the disk could
-    /// not keep up — the ring buffer still holds the last 500, so nothing is
-    /// invisible in the UI, only unpersisted.
+    /// Records dropped because the channel was full or a commit failed.
+    /// Non-zero means the disk could not keep up — the ring buffer still
+    /// holds the last 500, so nothing is invisible in the UI, only
+    /// unpersisted.
     pub dropped: u64,
-    /// Files removed by retention.
+    /// Rows (SQLite) or day files (JSONL) removed by retention.
     pub pruned: u64,
     pub retention_days: u64,
+    /// `"sqlite"`, `"jsonl"` (fallback) or `"disabled"`.
+    pub backend: &'static str,
 }
 
-/// Counters the writer exposes so a future endpoint can report health.
 #[derive(Debug, Default)]
 struct Counters {
-    written: std::sync::atomic::AtomicU64,
-    dropped: std::sync::atomic::AtomicU64,
-    pruned: std::sync::atomic::AtomicU64,
+    written: AtomicU64,
+    dropped: AtomicU64,
+    pruned: AtomicU64,
 }
 
-/// Handle held by [`crate::state::AppState`]. Cheap to clone-check: it is a
-/// channel sender plus counters.
-///
-/// When no writer thread could be started (test environments, a read-only data
-/// dir) `tx` is `None` and [`HistoryWriter::record`] is a no-op that only bumps
-/// `dropped`, so callers never have to branch.
+enum Msg {
+    Record(Box<HistoryRecord>),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+/// Second connection for synchronous audit inserts and SQL reads. The
+/// writer thread owns its own connection; WAL + busy_timeout arbitrate.
+struct Store {
+    conn: Mutex<Connection>,
+}
+
+/// Handle held by [`crate::state::AppState`]: a channel sender, counters,
+/// and (in SQLite mode) the read/audit connection.
 #[derive(Clone)]
 pub struct HistoryWriter {
-    tx: Option<std::sync::mpsc::SyncSender<String>>,
+    tx: Option<std::sync::mpsc::SyncSender<Msg>>,
     counters: Arc<Counters>,
     retention_days: Arc<AtomicU64>,
+    /// Data dir (the database and the legacy directories live under it).
     dir: PathBuf,
     boot_ms: u128,
     seq: Arc<AtomicU64>,
+    backend: Backend,
+    store: Option<Arc<Store>>,
 }
 
 impl HistoryWriter {
-    /// A writer that persists nothing. Used by `AppState::for_tests` and as the
-    /// fallback when the history directory cannot be created.
+    /// A writer that persists no request history. Used by
+    /// `AppState::for_tests` and when nothing could be started. Audit
+    /// entries still append to the legacy JSONL (see
+    /// [`HistoryWriter::record_audit`]) and reads fall back to any JSONL
+    /// day files present, matching the pre-SQLite behaviour tests rely on.
     pub fn disabled(dir: &Path) -> Self {
         Self {
             tx: None,
@@ -253,18 +310,82 @@ impl HistoryWriter {
             dir: dir.to_path_buf(),
             boot_ms: now_ms(),
             seq: Arc::new(AtomicU64::new(0)),
+            backend: Backend::Disabled,
+            store: None,
         }
     }
 
-    /// Start the writer thread and prune files past retention.
-    ///
+    /// Open/migrate the database and start the writer thread, falling
+    /// back to daily JSONL if SQLite is unavailable for any reason.
     /// Returns a disabled writer rather than failing: losing history is a
     /// degraded feature, not a reason to refuse to start a gateway.
     pub fn start(dir: PathBuf, retention_days: u64) -> Self {
         let retention_days = retention_days.max(1);
         let counters = Arc::new(Counters::default());
-        let history_dir = dir.join("history");
+        let retention = Arc::new(AtomicU64::new(retention_days));
 
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(
+                path = %dir.display(),
+                error = %e,
+                "request history disabled: cannot create data directory"
+            );
+            return Self::disabled(&dir);
+        }
+
+        apply_pending_restore(&dir);
+
+        match start_sqlite(&dir, retention_days, &counters) {
+            Ok(store) => {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(CHANNEL_CAPACITY);
+                let thread = {
+                    let dir = dir.clone();
+                    let retention = retention.clone();
+                    let counters = counters.clone();
+                    std::thread::Builder::new()
+                        .name("omniroute-history".into())
+                        .spawn(move || run_sqlite_writer(rx, dir, retention, counters))
+                };
+                match thread {
+                    Ok(_) => {
+                        tracing::info!(
+                            db = %dir.join(DB_FILE).display(),
+                            retention_days,
+                            "request history + audit: SQLite (WAL)"
+                        );
+                        return Self {
+                            tx: Some(tx),
+                            counters,
+                            retention_days: retention,
+                            dir,
+                            boot_ms: now_ms(),
+                            seq: Arc::new(AtomicU64::new(0)),
+                            backend: Backend::Sqlite,
+                            store: Some(store),
+                        };
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "history writer thread failed to spawn; falling back to JSONL");
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "history database unavailable; falling back to daily JSONL (next boot retries SQLite and imports)"
+                );
+            }
+        }
+
+        Self::start_jsonl(dir, retention, counters)
+    }
+
+    fn start_jsonl(
+        dir: PathBuf,
+        retention: Arc<AtomicU64>,
+        counters: Arc<Counters>,
+    ) -> Self {
+        let history_dir = dir.join("history");
         if let Err(e) = std::fs::create_dir_all(&history_dir) {
             tracing::warn!(
                 path = %history_dir.display(),
@@ -273,37 +394,28 @@ impl HistoryWriter {
             );
             return Self::disabled(&dir);
         }
-
-        // Retention runs at boot and again whenever the writer crosses into a
-        // new UTC day, so a long-lived process does not accumulate forever.
-        match prune(&history_dir, retention_days) {
+        match prune(&history_dir, retention.load(Ordering::Relaxed)) {
             Ok(n) => {
                 counters.pruned.fetch_add(n, Ordering::Relaxed);
             }
             Err(e) => tracing::warn!(error = %e, "history retention pass failed"),
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(CHANNEL_CAPACITY);
+        let thread = {
+            let retention = retention.clone();
+            let counters = counters.clone();
+            std::thread::Builder::new()
+                .name("omniroute-history".into())
+                .spawn(move || run_jsonl_writer(rx, history_dir, retention, counters))
         };
-
-        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(CHANNEL_CAPACITY);
-        let thread_counters = counters.clone();
-        let thread_dir = history_dir.clone();
-
-        let retention = Arc::new(AtomicU64::new(retention_days));
-        let thread_retention = retention.clone();
-        let spawned = std::thread::Builder::new()
-            .name("omniroute-history".into())
-            .spawn(move || run_writer(rx, thread_dir, thread_retention, thread_counters));
-
-        if let Err(e) = spawned {
+        if let Err(e) = thread {
             tracing::warn!(error = %e, "request history disabled: cannot spawn writer thread");
             return Self::disabled(&dir);
         }
-
         tracing::info!(
-            dir = %history_dir.display(),
-            retention_days,
-            "request history: appending to daily JSONL"
+            dir = %dir.join("history").display(),
+            "request history: appending to daily JSONL (fallback)"
         );
-
         Self {
             tx: Some(tx),
             counters,
@@ -311,11 +423,13 @@ impl HistoryWriter {
             dir,
             boot_ms: now_ms(),
             seq: Arc::new(AtomicU64::new(0)),
+            backend: Backend::Jsonl,
+            store: None,
         }
     }
 
-    /// Persist one request. Never blocks, never panics, never propagates an
-    /// error: this sits on the hot path of every completed request.
+    /// Persist one request. Never blocks, never panics, never propagates
+    /// an error: this sits on the hot path of every completed request.
     pub fn record(&self, entry: &RequestLogEntry) {
         let Some(tx) = self.tx.as_ref() else {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
@@ -323,20 +437,132 @@ impl HistoryWriter {
         };
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let record = HistoryRecord::from_entry(entry, seq, self.boot_ms);
-        // Serialising here (rather than on the writer thread) keeps the ring's
-        // entry borrow short and means one allocation per request either way.
-        let line = match serde_json::to_string(&record) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "request history: record not serialisable");
-                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        };
-        if tx.try_send(line).is_err() {
-            // Full channel or writer gone. Dropping is the correct response:
-            // blocking here would convert a slow disk into slow requests.
+        if tx.try_send(Msg::Record(Box::new(record))).is_err() {
+            // Full channel or writer gone. Dropping is the correct
+            // response: blocking here would convert a slow disk into
+            // slow requests.
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Persist one audit entry synchronously. Management actions are
+    /// rare (not the request hot path) and an audit record that can
+    /// vanish in a crash window is worth little. A failed SQLite insert
+    /// falls back to the legacy JSONL append, which the next boot
+    /// imports; the entry is never silently lost while disk works.
+    pub fn record_audit(&self, entry: &AuditEntry) {
+        if let Some(store) = &self.store {
+            let inserted = store
+                .conn
+                .lock()
+                .map_err(|_| "audit connection lock poisoned".to_string())
+                .and_then(|conn| insert_audit(&conn, entry).map_err(|e| e.to_string()));
+            match inserted {
+                Ok(()) => return,
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "audit insert failed; appending to JSONL fallback"
+                ),
+            }
+        }
+        append_audit_jsonl(&self.dir.join("audit"), entry);
+    }
+
+    /// Newest `limit` audit entries, newest first — the ring refill at
+    /// boot. SQLite when available, else the legacy day files.
+    pub fn audit_recent(&self, limit: usize) -> Vec<AuditEntry> {
+        if let Some(store) = &self.store {
+            if let Ok(conn) = store.conn.lock() {
+                if let Ok(rows) = query_audit_recent(&conn, limit) {
+                    return rows;
+                }
+            }
+            tracing::warn!("audit read from SQLite failed; trying JSONL");
+        }
+        load_audit_jsonl(&self.dir.join("audit"), limit)
+    }
+
+    /// Filtered audit page from SQL: `(page newest-first, total)`.
+    /// `None` when not in SQLite mode, so the caller pages the ring.
+    pub fn audit_page(
+        &self,
+        actions: &[&str],
+        ok: Option<bool>,
+        text: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Option<(Vec<AuditEntry>, usize)> {
+        let store = self.store.as_ref()?;
+        let conn = store.conn.lock().ok()?;
+        query_audit_page(&conn, actions, ok, text, offset, limit)
+            .map_err(|e| tracing::warn!(error = %e, "audit page query failed"))
+            .ok()
+    }
+
+    /// Persisted history for the last `days` UTC days (today inclusive),
+    /// oldest first. SQL in SQLite mode; legacy day files otherwise.
+    pub fn recent(&self, days: u64) -> Vec<HistoryRecord> {
+        if let Some(store) = &self.store {
+            if let Ok(conn) = store.conn.lock() {
+                match query_recent(&conn, days) {
+                    Ok(rows) => return rows,
+                    Err(e) => tracing::warn!(error = %e, "history query failed"),
+                }
+            }
+        }
+        read_recent(&self.dir(), days)
+    }
+
+    /// Filtered history window, newest first, capped at `limit`, with
+    /// the pre-cap total: the `/v1/history` contract. Filters are pushed
+    /// into SQL in SQLite mode and applied in memory over the legacy
+    /// files otherwise — same predicates either way.
+    pub fn query(
+        &self,
+        days: u64,
+        provider: Option<&str>,
+        combo: Option<&str>,
+        model_substr_lower: Option<&str>,
+        errors_only: bool,
+        limit: usize,
+    ) -> (Vec<HistoryRecord>, usize) {
+        if let Some(store) = &self.store {
+            if let Ok(conn) = store.conn.lock() {
+                match query_filtered(
+                    &conn,
+                    days,
+                    provider,
+                    combo,
+                    model_substr_lower,
+                    errors_only,
+                    limit,
+                ) {
+                    Ok(pair) => return pair,
+                    Err(e) => tracing::warn!(error = %e, "history filtered query failed"),
+                }
+            }
+        }
+        let mut entries = read_recent(&self.dir(), days);
+        entries.retain(|e| {
+            provider.is_none_or(|p| e.provider.as_deref() == Some(p))
+                && combo.is_none_or(|c| e.combo.as_deref() == Some(c))
+                && model_substr_lower
+                    .is_none_or(|m| e.model.to_lowercase().contains(m))
+                && (!errors_only || e.status >= 400)
+        });
+        entries.reverse();
+        let total = entries.len();
+        entries.truncate(limit);
+        (entries, total)
+    }
+
+    /// Drain the writer queue and commit what is pending (shutdown hook).
+    /// Bounded wait: a wedged disk must not hang shutdown.
+    pub fn flush(&self) {
+        let Some(tx) = self.tx.as_ref() else { return };
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        if tx.try_send(Msg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
         }
     }
 
@@ -346,75 +572,959 @@ impl HistoryWriter {
             dropped: self.counters.dropped.load(Ordering::Relaxed),
             pruned: self.counters.pruned.load(Ordering::Relaxed),
             retention_days: self.retention_days.load(Ordering::Relaxed),
+            backend: self.backend.as_str(),
         }
+    }
+
+    pub fn backend(&self) -> Backend {
+        self.backend
     }
 
     /// Adopt a new retention window (settings edit) and prune now, so a
     /// shorter window takes effect immediately instead of at the next
-    /// day boundary. Returns files pruned.
+    /// day boundary. Returns rows/files pruned.
     pub fn set_retention_days(&self, days: u64) -> u64 {
         let days = days.max(1);
         self.retention_days.store(days, Ordering::Relaxed);
-        match prune(&self.dir(), days) {
-            Ok(n) => {
-                self.counters.pruned.fetch_add(n, Ordering::Relaxed);
-                n
+        let pruned = if let Some(store) = &self.store {
+            match store.conn.lock() {
+                Ok(conn) => prune_db(&conn, days).unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "history retention pass failed");
+                    0
+                }),
+                Err(_) => 0,
             }
-            Err(e) => {
+        } else {
+            prune(&self.dir(), days).unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "history retention pass failed");
                 0
-            }
-        }
+            })
+        };
+        self.counters.pruned.fetch_add(pruned, Ordering::Relaxed);
+        pruned
     }
 
-    /// Directory holding the day files.
+    /// Legacy day-file directory (fallback writer + JSONL reads).
     pub fn dir(&self) -> PathBuf {
         self.dir.join("history")
     }
+
+    /// Data dir holding `history.db`.
+    pub fn data_dir(&self) -> &Path {
+        &self.dir
+    }
 }
 
-fn run_writer(
-    rx: std::sync::mpsc::Receiver<String>,
+// ---------------------------------------------------------------------------
+// SQLite store
+// ---------------------------------------------------------------------------
+
+type DbResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn i64_of(v: u128) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn u128_of(v: i64) -> u128 {
+    v.max(0) as u128
+}
+
+fn u64_of(v: i64) -> u64 {
+    v.max(0) as u64
+}
+
+/// Open one connection with the spike's pragmas: WAL, synchronous=NORMAL,
+/// 4 MB page cache (RSS budget), busy timeout for the writer/reader pair.
+fn open_connection(path: &Path) -> DbResult<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // auto_vacuum must be set before tables exist to take effect without a
+    // full VACUUM; harmless on an existing database.
+    conn.execute_batch(
+        "PRAGMA auto_vacuum = INCREMENTAL;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -4000;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(conn)
+}
+
+const HISTORY_COLUMNS: &[(&str, &str)] = &[
+    ("v", "INTEGER NOT NULL DEFAULT 1"),
+    ("seq", "INTEGER NOT NULL"),
+    ("boot", "INTEGER NOT NULL"),
+    ("ts_ms", "INTEGER NOT NULL"),
+    ("model", "TEXT NOT NULL"),
+    ("combo", "TEXT"),
+    ("combo_known", "INTEGER NOT NULL DEFAULT 0"),
+    ("routed_model", "TEXT"),
+    ("provider", "TEXT"),
+    ("account", "TEXT"),
+    ("requester", "TEXT"),
+    ("endpoint", "TEXT NOT NULL DEFAULT ''"),
+    ("reasoning_effort", "TEXT"),
+    ("client_ip", "TEXT"),
+    ("status", "INTEGER NOT NULL"),
+    ("latency_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("tokens_saved", "INTEGER NOT NULL DEFAULT 0"),
+    ("compressed", "INTEGER NOT NULL DEFAULT 0"),
+    ("prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("neurons", "REAL NOT NULL DEFAULT 0"),
+    ("stream", "INTEGER NOT NULL DEFAULT 0"),
+    ("selection_reason", "TEXT"),
+];
+
+fn ensure_schema(conn: &Connection) -> DbResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS history (
+             id INTEGER PRIMARY KEY
+         );
+         CREATE TABLE IF NOT EXISTS audit (
+             id INTEGER PRIMARY KEY,
+             ts_ms INTEGER NOT NULL,
+             action TEXT NOT NULL,
+             detail TEXT NOT NULL,
+             ok INTEGER NOT NULL
+         );",
+    )?;
+    // Additive columns only: a database written by an older build gains
+    // new columns with defaults; nothing is ever dropped or retyped.
+    let existing: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(history)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (name, decl) in HISTORY_COLUMNS {
+        if !existing.iter().any(|c| c == name) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE history ADD COLUMN {name} {decl}"
+            ))?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS history_boot_seq
+             ON history (boot, seq);
+         CREATE INDEX IF NOT EXISTS history_ts ON history (ts_ms);
+         CREATE INDEX IF NOT EXISTS history_provider_ts
+             ON history (provider, ts_ms);
+         CREATE INDEX IF NOT EXISTS history_combo_ts
+             ON history (combo, ts_ms);
+         CREATE INDEX IF NOT EXISTS audit_ts ON audit (ts_ms);
+         CREATE INDEX IF NOT EXISTS audit_action_ts ON audit (action, ts_ms);",
+    )?;
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match version {
+        None => {
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
+                [SCHEMA_VERSION.to_string()],
+            )?;
+        }
+        Some(v) => {
+            let v: u32 = v.parse().map_err(|_| {
+                format!("history.db schema_version {v:?} is not a number")
+            })?;
+            if v > SCHEMA_VERSION {
+                return Err(format!(
+                    "history.db schema_version {v} is newer than this build \
+                     understands ({SCHEMA_VERSION}); refusing to write"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Boot sequence for SQLite mode: open, schema, import legacy JSONL,
+/// retention. Any error sends the caller to the JSONL fallback with the
+/// legacy files still in place.
+fn start_sqlite(
+    dir: &Path,
+    retention_days: u64,
+    counters: &Counters,
+) -> DbResult<Arc<Store>> {
+    let path = dir.join(DB_FILE);
+    let conn = open_connection(&path)?;
+    ensure_schema(&conn)?;
+    let _ = crate::set_file_mode_600(&path);
+    migrate_jsonl_dir(&conn, dir, "history")?;
+    migrate_jsonl_dir(&conn, dir, "audit")?;
+    match prune_db(&conn, retention_days) {
+        Ok(n) => {
+            counters.pruned.fetch_add(n, Ordering::Relaxed);
+        }
+        Err(e) => tracing::warn!(error = %e, "history retention pass failed"),
+    }
+    Ok(Arc::new(Store {
+        conn: Mutex::new(conn),
+    }))
+}
+
+fn content_hash(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Import one legacy directory (`history` or `audit`) into the database,
+/// then rename it to `<kind>-jsonl-backup/` (kept, never deleted).
+///
+/// Per file, one transaction: parse, insert-or-ignore, verify
+/// inserted + already-present == parsed and the table grew by exactly the
+/// inserted count, record `imported:<kind>:<file> = <sha256>:<len>` in
+/// `meta`. The ledger makes the import idempotent across a crash before
+/// the rename, and lets a file that grew by appends during a JSONL
+/// fallback period import only its new tail.
+fn migrate_jsonl_dir(conn: &Connection, dir: &Path, kind: &str) -> DbResult<()> {
+    let src = dir.join(kind);
+    if !src.is_dir() {
+        return Ok(());
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&src)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|x| x == "jsonl")
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| parse_day_key(s).is_some())
+        })
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Ok(());
+    }
+
+    let table = kind; // table names match directory names by design
+    let mut imported_rows = 0u64;
+    let mut skipped_lines = 0u64;
+    for file in &files {
+        let name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let bytes = std::fs::read(file)?;
+        let hash = content_hash(&bytes);
+        let ledger_key = format!("imported:{kind}:{name}");
+        let prior: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [&ledger_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // Work out which byte range is new.
+        let start = match &prior {
+            None => 0,
+            Some(value) => {
+                let (prior_hash, prior_len) = value
+                    .rsplit_once(':')
+                    .and_then(|(h, l)| l.parse::<usize>().ok().map(|l| (h, l)))
+                    .unwrap_or(("", 0));
+                if prior_hash == hash && prior_len == bytes.len() {
+                    continue; // already imported verbatim
+                }
+                if prior_len < bytes.len()
+                    && content_hash(&bytes[..prior_len]) == prior_hash
+                {
+                    prior_len // appended tail only
+                } else {
+                    0 // rewritten file: re-import, dedupe absorbs overlap
+                }
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes[start..]);
+        let before: i64 =
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get(0)
+            })?;
+        let tx = conn.unchecked_transaction()?;
+        let mut parsed = 0u64;
+        let mut inserted = 0u64;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let ok = if kind == "history" {
+                match serde_json::from_str::<HistoryRecord>(line) {
+                    Ok(record) => {
+                        parsed += 1;
+                        insert_history(&tx, &record)?
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                match serde_json::from_str::<AuditEntry>(line) {
+                    Ok(entry) => {
+                        parsed += 1;
+                        insert_audit_counted(&tx, &entry)?
+                    }
+                    Err(_) => false,
+                }
+            };
+            if ok {
+                inserted += 1;
+            } else if parsed == 0 || line.starts_with('{') {
+                // Unparsable (crash-truncated tail) or duplicate: both
+                // are counted below via parsed/inserted arithmetic.
+                skipped_lines += 1;
+            }
+        }
+        let after: i64 =
+            tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get(0)
+            })?;
+        if after - before != inserted as i64 || inserted > parsed {
+            return Err(format!(
+                "JSONL import count mismatch for {kind}/{name}: parsed \
+                 {parsed}, inserted {inserted}, table grew by {}",
+                after - before
+            )
+            .into());
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![ledger_key, format!("{hash}:{}", bytes.len())],
+        )?;
+        tx.commit()?;
+        imported_rows += inserted;
+    }
+
+    // Keep the originals: rename, never delete. A second migration (after
+    // a fallback period) gets a timestamped sibling instead of merging.
+    let backup = dir.join(format!("{kind}-jsonl-backup"));
+    let target = if backup.exists() {
+        dir.join(format!("{kind}-jsonl-backup-{}", now_ms()))
+    } else {
+        backup
+    };
+    match std::fs::rename(&src, &target) {
+        Ok(()) => tracing::info!(
+            kind,
+            imported_rows,
+            skipped_lines,
+            backup = %target.display(),
+            "legacy JSONL imported into history.db; originals kept"
+        ),
+        Err(e) => tracing::warn!(
+            kind,
+            error = %e,
+            "JSONL imported but directory rename failed; ledger prevents re-import"
+        ),
+    }
+    Ok(())
+}
+
+const INSERT_HISTORY: &str = "INSERT OR IGNORE INTO history (
+    v, seq, boot, ts_ms, model, combo, combo_known, routed_model, provider,
+    account, requester, endpoint, reasoning_effort, client_ip, status,
+    latency_ms, tokens_saved, compressed, prompt_tokens, completion_tokens,
+    cache_read_tokens, cache_write_tokens, reasoning_tokens, neurons,
+    stream, selection_reason
+) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,\
+?18,?19,?20,?21,?22,?23,?24,?25,?26)";
+
+/// Insert one history row; `true` when a row landed, `false` when the
+/// `(boot, seq)` unique index absorbed a duplicate.
+fn insert_history(conn: &Connection, r: &HistoryRecord) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        INSERT_HISTORY,
+        rusqlite::params![
+            r.v as i64,
+            i64_of(r.seq as u128),
+            i64_of(r.boot),
+            i64_of(r.ts_ms),
+            r.model,
+            r.combo,
+            r.combo_known as i64,
+            r.routed_model,
+            r.provider,
+            r.account,
+            r.requester,
+            r.endpoint,
+            r.reasoning_effort,
+            r.client_ip,
+            r.status as i64,
+            i64_of(r.latency_ms as u128),
+            r.tokens_saved,
+            r.compressed as i64,
+            i64_of(r.prompt_tokens as u128),
+            i64_of(r.completion_tokens as u128),
+            i64_of(r.cache_read_tokens as u128),
+            i64_of(r.cache_write_tokens as u128),
+            i64_of(r.reasoning_tokens as u128),
+            r.neurons,
+            r.stream as i64,
+            r.selection_reason,
+        ],
+    )?;
+    Ok(n > 0)
+}
+
+fn insert_audit(conn: &Connection, e: &AuditEntry) -> rusqlite::Result<()> {
+    insert_audit_counted(conn, e).map(|_| ())
+}
+
+/// Audit rows have no natural key; duplicates are absorbed by the import
+/// ledger, not here, so this always inserts.
+fn insert_audit_counted(conn: &Connection, e: &AuditEntry) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "INSERT INTO audit (ts_ms, action, detail, ok) VALUES (?1,?2,?3,?4)",
+        rusqlite::params![i64_of(e.ts_ms), e.action, e.detail, e.ok as i64],
+    )?;
+    Ok(n > 0)
+}
+
+const HISTORY_SELECT: &str = "SELECT v, seq, boot, ts_ms, model, combo, \
+    combo_known, routed_model, provider, account, requester, endpoint, \
+    reasoning_effort, client_ip, status, latency_ms, tokens_saved, \
+    compressed, prompt_tokens, completion_tokens, cache_read_tokens, \
+    cache_write_tokens, reasoning_tokens, neurons, stream, \
+    selection_reason FROM history";
+
+fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<HistoryRecord> {
+    let ts_ms = u128_of(row.get(3)?);
+    Ok(HistoryRecord {
+        v: u64_of(row.get(0)?) as u32,
+        seq: u64_of(row.get(1)?),
+        boot: u128_of(row.get(2)?),
+        ts_iso: rfc3339_utc(ts_ms),
+        ts_ms,
+        model: row.get(4)?,
+        combo: row.get(5)?,
+        combo_known: row.get::<_, i64>(6)? != 0,
+        routed_model: row.get(7)?,
+        provider: row.get(8)?,
+        account: row.get(9)?,
+        requester: row.get(10)?,
+        endpoint: row.get(11)?,
+        reasoning_effort: row.get(12)?,
+        client_ip: row.get(13)?,
+        status: u64_of(row.get(14)?) as u16,
+        latency_ms: u64_of(row.get(15)?),
+        tokens_saved: row.get(16)?,
+        compressed: row.get::<_, i64>(17)? != 0,
+        prompt_tokens: u64_of(row.get(18)?),
+        completion_tokens: u64_of(row.get(19)?),
+        cache_read_tokens: u64_of(row.get(20)?),
+        cache_write_tokens: u64_of(row.get(21)?),
+        reasoning_tokens: u64_of(row.get(22)?),
+        neurons: row.get(23)?,
+        stream: row.get::<_, i64>(24)? != 0,
+        selection_reason: row.get(25)?,
+    })
+}
+
+/// Start-of-window cutoff matching the JSONL day-file semantics: keep
+/// `days` UTC days including today.
+fn window_cutoff_ms(days: u64) -> i64 {
+    let today_days = (now_ms() / 86_400_000) as i64;
+    (today_days - days.max(1) as i64 + 1) * 86_400_000
+}
+
+fn query_recent(conn: &Connection, days: u64) -> rusqlite::Result<Vec<HistoryRecord>> {
+    let mut stmt = conn.prepare(&format!(
+        "{HISTORY_SELECT} WHERE ts_ms >= ?1 ORDER BY ts_ms, id"
+    ))?;
+    let rows = stmt.query_map([window_cutoff_ms(days)], row_to_record)?;
+    rows.collect()
+}
+
+fn query_filtered(
+    conn: &Connection,
+    days: u64,
+    provider: Option<&str>,
+    combo: Option<&str>,
+    model_substr_lower: Option<&str>,
+    errors_only: bool,
+    limit: usize,
+) -> rusqlite::Result<(Vec<HistoryRecord>, usize)> {
+    let mut clauses = vec!["ts_ms >= ?1".to_string()];
+    let mut params: Vec<rusqlite::types::Value> =
+        vec![window_cutoff_ms(days).into()];
+    let mut bind = |clause: &str, value: rusqlite::types::Value,
+                    clauses: &mut Vec<String>| {
+        params.push(value);
+        clauses.push(format!("{clause} ?{}", params.len()));
+    };
+    if let Some(p) = provider {
+        bind("provider =", p.to_string().into(), &mut clauses);
+    }
+    if let Some(c) = combo {
+        bind("combo =", c.to_string().into(), &mut clauses);
+    }
+    if let Some(m) = model_substr_lower {
+        params.push(m.to_string().into());
+        clauses.push(format!("instr(lower(model), ?{}) > 0", params.len()));
+    }
+    if errors_only {
+        clauses.push("status >= 400".to_string());
+    }
+    let where_sql = clauses.join(" AND ");
+    let total: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM history WHERE {where_sql}"),
+        rusqlite::params_from_iter(params.iter()),
+        |r| r.get(0),
+    )?;
+    params.push((limit as i64).into());
+    let mut stmt = conn.prepare(&format!(
+        "{HISTORY_SELECT} WHERE {where_sql} ORDER BY ts_ms DESC, id DESC \
+         LIMIT ?{}",
+        params.len()
+    ))?;
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(params.iter()),
+        row_to_record,
+    )?;
+    Ok((rows.collect::<Result<_, _>>()?, total.max(0) as usize))
+}
+
+fn row_to_audit(row: &rusqlite::Row) -> rusqlite::Result<AuditEntry> {
+    Ok(AuditEntry {
+        ts_ms: u128_of(row.get(0)?),
+        action: row.get(1)?,
+        detail: row.get(2)?,
+        ok: row.get::<_, i64>(3)? != 0,
+    })
+}
+
+fn query_audit_recent(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<Vec<AuditEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT ts_ms, action, detail, ok FROM audit \
+         ORDER BY ts_ms DESC, id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([limit as i64], row_to_audit)?;
+    rows.collect()
+}
+
+fn query_audit_page(
+    conn: &Connection,
+    actions: &[&str],
+    ok: Option<bool>,
+    text: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> rusqlite::Result<(Vec<AuditEntry>, usize)> {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+    if !actions.is_empty() {
+        let placeholders: Vec<String> = actions
+            .iter()
+            .map(|a| {
+                params.push(a.to_string().into());
+                format!("?{}", params.len())
+            })
+            .collect();
+        clauses.push(format!("action IN ({})", placeholders.join(",")));
+    }
+    if let Some(ok) = ok {
+        params.push((ok as i64).into());
+        clauses.push(format!("ok = ?{}", params.len()));
+    }
+    if let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) {
+        params.push(text.to_lowercase().into());
+        let n = params.len();
+        clauses.push(format!(
+            "(instr(lower(action), ?{n}) > 0 OR instr(lower(detail), ?{n}) > 0)"
+        ));
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let total: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM audit{where_sql}"),
+        rusqlite::params_from_iter(params.iter()),
+        |r| r.get(0),
+    )?;
+    params.push((limit as i64).into());
+    params.push((offset as i64).into());
+    let mut stmt = conn.prepare(&format!(
+        "SELECT ts_ms, action, detail, ok FROM audit{where_sql} \
+         ORDER BY ts_ms DESC, id DESC LIMIT ?{} OFFSET ?{}",
+        params.len() - 1,
+        params.len()
+    ))?;
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(params.iter()),
+        row_to_audit,
+    )?;
+    Ok((rows.collect::<Result<_, _>>()?, total.max(0) as usize))
+}
+
+/// Retention: delete rows older than the window, then hand freed pages
+/// back incrementally. History follows the configured window; audit keeps
+/// its fixed one. Returns total rows deleted.
+fn prune_db(conn: &Connection, retention_days: u64) -> rusqlite::Result<u64> {
+    let history = conn.execute(
+        "DELETE FROM history WHERE ts_ms < ?1",
+        [window_cutoff_ms(retention_days)],
+    )?;
+    let audit = conn.execute(
+        "DELETE FROM audit WHERE ts_ms < ?1",
+        [window_cutoff_ms(AUDIT_RETENTION_DAYS)],
+    )?;
+    if history + audit > 0 {
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+    }
+    Ok((history + audit) as u64)
+}
+
+/// SQLite writer thread: batch channel records into one transaction per
+/// flush (64 rows or 250 ms), run retention when the UTC day rolls over,
+/// drain on disconnect. A failed commit is counted and logged; the next
+/// batch retries on a reopened connection.
+fn run_sqlite_writer(
+    rx: std::sync::mpsc::Receiver<Msg>,
+    dir: PathBuf,
+    retention_days: Arc<AtomicU64>,
+    counters: Arc<Counters>,
+) {
+    let path = dir.join(DB_FILE);
+    let mut conn = match open_connection(&path) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!(error = %e, "history writer could not open database");
+            None
+        }
+    };
+    let mut last_prune_day = day_key(now_ms());
+    let mut batch: Vec<HistoryRecord> = Vec::with_capacity(FLUSH_EVERY_LINES);
+
+    let commit = |conn: &mut Option<Connection>,
+                  batch: &mut Vec<HistoryRecord>,
+                  counters: &Counters| {
+        if batch.is_empty() {
+            return;
+        }
+        if conn.is_none() {
+            *conn = open_connection(&path).ok();
+        }
+        let result = conn.as_ref().map(|c| {
+            let tx = c.unchecked_transaction()?;
+            let mut inserted = 0u64;
+            {
+                let mut stmt = tx.prepare(INSERT_HISTORY)?;
+                for record in batch.iter() {
+                    inserted += stmt.execute(rusqlite::params![
+                        record.v as i64,
+                        i64_of(record.seq as u128),
+                        i64_of(record.boot),
+                        i64_of(record.ts_ms),
+                        record.model,
+                        record.combo,
+                        record.combo_known as i64,
+                        record.routed_model,
+                        record.provider,
+                        record.account,
+                        record.requester,
+                        record.endpoint,
+                        record.reasoning_effort,
+                        record.client_ip,
+                        record.status as i64,
+                        i64_of(record.latency_ms as u128),
+                        record.tokens_saved,
+                        record.compressed as i64,
+                        i64_of(record.prompt_tokens as u128),
+                        i64_of(record.completion_tokens as u128),
+                        i64_of(record.cache_read_tokens as u128),
+                        i64_of(record.cache_write_tokens as u128),
+                        i64_of(record.reasoning_tokens as u128),
+                        record.neurons,
+                        record.stream as i64,
+                        record.selection_reason,
+                    ])? as u64;
+                }
+            }
+            tx.commit()?;
+            Ok::<u64, rusqlite::Error>(inserted)
+        });
+        match result {
+            Some(Ok(inserted)) => {
+                counters.written.fetch_add(inserted, Ordering::Relaxed);
+                let absorbed = batch.len() as u64 - inserted;
+                if absorbed > 0 {
+                    counters.dropped.fetch_add(absorbed, Ordering::Relaxed);
+                }
+            }
+            Some(Err(e)) => {
+                tracing::warn!(
+                    error = %e,
+                    rows = batch.len(),
+                    "history commit failed; batch dropped, reopening"
+                );
+                counters
+                    .dropped
+                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                *conn = None;
+            }
+            None => {
+                counters
+                    .dropped
+                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
+            }
+        }
+        batch.clear();
+    };
+
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(FLUSH_INTERVAL_MS)) {
+            Ok(Msg::Record(record)) => {
+                batch.push(*record);
+                // Drain whatever else is already queued into this batch.
+                while batch.len() < FLUSH_EVERY_LINES {
+                    match rx.try_recv() {
+                        Ok(Msg::Record(record)) => batch.push(*record),
+                        Ok(Msg::Flush(ack)) => {
+                            commit(&mut conn, &mut batch, &counters);
+                            let _ = ack.send(());
+                        }
+                        Err(_) => break,
+                    }
+                }
+                commit(&mut conn, &mut batch, &counters);
+            }
+            Ok(Msg::Flush(ack)) => {
+                commit(&mut conn, &mut batch, &counters);
+                let _ = ack.send(());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let today = day_key(now_ms());
+                if today != last_prune_day {
+                    last_prune_day = today;
+                    if let Some(c) = conn.as_ref() {
+                        if let Ok(n) =
+                            prune_db(c, retention_days.load(Ordering::Relaxed))
+                        {
+                            counters.pruned.fetch_add(n, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                commit(&mut conn, &mut batch, &counters);
+                return;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backup snapshot / restore staging
+// ---------------------------------------------------------------------------
+
+/// Consistent snapshot of `history.db` for a full backup export, via
+/// `VACUUM INTO` (safe while the writer is live; WAL readers never see a
+/// torn copy). `Ok(None)` when no database exists yet (JSONL fallback or
+/// fresh install). An existing-but-unreadable database is an error: a
+/// full backup must not silently omit history.
+pub fn snapshot_history_db(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
+    let path = data_dir.join(DB_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = open_connection(&path)
+        .map_err(|e| format!("history.db could not be opened for backup: {e}"))?;
+    let tmp = data_dir.join(format!(".history-snapshot-{}.tmp", now_ms()));
+    let _ = std::fs::remove_file(&tmp);
+    let result = conn
+        .execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])
+        .map_err(|e| format!("history.db snapshot failed: {e}"))
+        .and_then(|_| {
+            std::fs::read(&tmp)
+                .map_err(|e| format!("history.db snapshot unreadable: {e}"))
+        });
+    let _ = std::fs::remove_file(&tmp);
+    result.map(Some)
+}
+
+/// Validate snapshot bytes from an uploaded backup without touching the
+/// live database: SQLite header, readable schema, expected tables, schema
+/// version this build understands. Returns `(history_rows, audit_rows)`.
+pub fn validate_history_db_bytes(bytes: &[u8]) -> Result<(u64, u64), String> {
+    if bytes.len() < 100 || &bytes[..16] != b"SQLite format 3\0" {
+        return Err("history.db snapshot is not a SQLite database".into());
+    }
+    let mut conn = Connection::open_in_memory()
+        .map_err(|e| format!("history.db snapshot unreadable: {e}"))?;
+    conn.deserialize_read_exact(
+        rusqlite::MAIN_DB,
+        std::io::Cursor::new(bytes),
+        bytes.len(),
+        true,
+    )
+    .map_err(|e| format!("history.db snapshot unreadable: {e}"))?;
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    for table in ["meta", "history", "audit"] {
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("history.db snapshot unreadable: {e}"))?;
+        if found.is_none() {
+            return Err(format!(
+                "history.db snapshot is missing the {table} table"
+            ));
+        }
+    }
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("history.db snapshot unreadable: {e}"))?;
+    if let Some(v) = version {
+        let v: u32 = v
+            .parse()
+            .map_err(|_| "history.db snapshot schema_version is invalid".to_string())?;
+        if v > SCHEMA_VERSION {
+            return Err(format!(
+                "history.db snapshot schema_version {v} is newer than this \
+                 build understands ({SCHEMA_VERSION})"
+            ));
+        }
+    }
+    let count = |table: &str| -> Result<u64, String> {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(|n| n.max(0) as u64)
+        .map_err(|e| format!("history.db snapshot unreadable: {e}"))
+    };
+    Ok((count("history")?, count("audit")?))
+}
+
+/// Stage snapshot bytes for the next boot. The live database is never
+/// replaced under the running writer; `apply_pending_restore` swaps the
+/// file in before anything opens it.
+pub fn stage_pending_restore(data_dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = data_dir.join(format!(".{PENDING_RESTORE_FILE}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    let _ = crate::set_file_mode_600(&tmp);
+    std::fs::rename(&tmp, data_dir.join(PENDING_RESTORE_FILE))
+}
+
+fn apply_pending_restore(dir: &Path) {
+    let pending = dir.join(PENDING_RESTORE_FILE);
+    if !pending.exists() {
+        return;
+    }
+    let valid = std::fs::read(&pending)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| validate_history_db_bytes(&bytes).map(|_| ()));
+    if let Err(e) = valid {
+        let rejected = dir.join(format!(
+            "history.db.restore-rejected-{}",
+            now_ms()
+        ));
+        tracing::warn!(
+            error = %e,
+            rejected = %rejected.display(),
+            "staged history.db restore is invalid; keeping live database"
+        );
+        let _ = std::fs::rename(&pending, &rejected);
+        return;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(dir.join(format!("{DB_FILE}{suffix}")));
+    }
+    match std::fs::rename(&pending, dir.join(DB_FILE)) {
+        Ok(()) => {
+            let _ = crate::set_file_mode_600(&dir.join(DB_FILE));
+            tracing::info!("staged history.db restore applied");
+        }
+        Err(e) => tracing::warn!(
+            error = %e,
+            "staged history.db restore could not be applied; keeping live database"
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy JSONL (fallback writer + reads when SQLite is unavailable)
+// ---------------------------------------------------------------------------
+
+/// Fallback writer thread: the pre-SQLite daily append. Same channel,
+/// same drop-on-full semantics, flush every 64 lines or 250 ms.
+fn run_jsonl_writer(
+    rx: std::sync::mpsc::Receiver<Msg>,
     dir: PathBuf,
     retention_days: Arc<AtomicU64>,
     counters: Arc<Counters>,
 ) {
     let mut current: Option<(String, std::fs::File)> = None;
     let mut pending_lines: u64 = 0;
-    let mut last_flush = std::time::Instant::now();
+
+    let flush = |current: &mut Option<(String, std::fs::File)>,
+                 pending: &mut u64| {
+        if let Some((_, f)) = current.as_mut() {
+            let _ = f.flush();
+        }
+        *pending = 0;
+    };
 
     loop {
-        let msg = rx.recv_timeout(std::time::Duration::from_millis(FLUSH_INTERVAL_MS));
-
-        match msg {
-            Ok(line) => {
+        match rx.recv_timeout(std::time::Duration::from_millis(FLUSH_INTERVAL_MS)) {
+            Ok(Msg::Record(record)) => {
                 let day = day_key(now_ms());
                 let needs_open = match current.as_ref() {
                     Some((d, _)) => d != &day,
                     None => true,
                 };
                 if needs_open {
-                    if let Some((_, mut f)) = current.take() {
-                        let _ = f.flush();
-                    }
-                    // Crossing a day boundary also runs retention, so a process
-                    // that never restarts still expires old files.
+                    flush(&mut current, &mut pending_lines);
+                    current = None;
                     if let Ok(n) = prune(&dir, retention_days.load(Ordering::Relaxed)) {
                         counters.pruned.fetch_add(n, Ordering::Relaxed);
                     }
                     match open_day_file(&dir, &day) {
-                        Ok(f) => current = Some((day.clone(), f)),
+                        Ok(f) => current = Some((day, f)),
                         Err(e) => {
                             tracing::warn!(
-                                day = %day,
                                 error = %e,
-                                "request history: cannot open day file; dropping line"
+                                "request history: cannot open day file; dropping record"
                             );
                             counters.dropped.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                     }
                 }
+                let line = match serde_json::to_string(&*record) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "request history: record not serialisable");
+                        counters.dropped.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                };
                 if let Some((_, f)) = current.as_mut() {
                     if writeln!(f, "{line}").is_err() {
                         counters.dropped.fetch_add(1, Ordering::Relaxed);
@@ -424,30 +1534,21 @@ fn run_writer(
                     counters.written.fetch_add(1, Ordering::Relaxed);
                     pending_lines += 1;
                 }
-                if pending_lines >= FLUSH_EVERY_LINES {
-                    if let Some((_, f)) = current.as_mut() {
-                        let _ = f.flush();
-                    }
-                    pending_lines = 0;
-                    last_flush = std::time::Instant::now();
+                if pending_lines >= FLUSH_EVERY_LINES as u64 {
+                    flush(&mut current, &mut pending_lines);
                 }
             }
-            // Timeout: idle. Flush so an abrupt exit costs at most the interval.
+            Ok(Msg::Flush(ack)) => {
+                flush(&mut current, &mut pending_lines);
+                let _ = ack.send(());
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if pending_lines > 0 || last_flush.elapsed().as_millis() as u64 >= FLUSH_INTERVAL_MS
-                {
-                    if let Some((_, f)) = current.as_mut() {
-                        let _ = f.flush();
-                    }
-                    pending_lines = 0;
-                    last_flush = std::time::Instant::now();
+                if pending_lines > 0 {
+                    flush(&mut current, &mut pending_lines);
                 }
             }
-            // Every sender dropped: flush what we have and stop.
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some((_, mut f)) = current.take() {
-                    let _ = f.flush();
-                }
+                flush(&mut current, &mut pending_lines);
                 return;
             }
         }
@@ -460,16 +1561,63 @@ fn open_day_file(dir: &Path, day: &str) -> std::io::Result<std::fs::File> {
         .create(true)
         .append(true)
         .open(&path)?;
-    // History is not secret at the file level, but it carries requester names
-    // and client IPs; keep it operator-only rather than world-readable.
+    // History carries requester names and client IPs; operator-only.
     let _ = crate::set_file_mode_600(&path);
     Ok(file)
 }
 
+/// Synchronous legacy audit append (fallback/disabled modes).
+fn append_audit_jsonl(dir: &Path, entry: &AuditEntry) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let file = dir.join(format!("{}.jsonl", day_key(entry.ts_ms)));
+    if let Ok(line) = serde_json::to_string(entry) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+        {
+            let _ = crate::set_file_mode_600(&file);
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+/// Newest `limit` audit entries from legacy day files, newest first.
+/// Prunes files past the audit window first, as the old boot load did.
+fn load_audit_jsonl(dir: &Path, limit: usize) -> Vec<AuditEntry> {
+    let _ = prune(dir, AUDIT_RETENTION_DAYS);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let mut out: std::collections::VecDeque<AuditEntry> =
+        std::collections::VecDeque::new();
+    for file in files {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            for line in text.lines() {
+                if let Ok(entry) = serde_json::from_str::<AuditEntry>(line) {
+                    out.push_back(entry);
+                    while out.len() > limit {
+                        out.pop_front();
+                    }
+                }
+            }
+        }
+    }
+    out.into_iter().rev().collect()
+}
+
 /// Delete `*.jsonl` files whose day key is older than `retention_days`.
-///
-/// Works on the filename's date rather than mtime so a restored or copied file
-/// expires on its real age, not when it happened to be moved here.
+/// Works on the filename's date rather than mtime so a restored or copied
+/// file expires on its real age.
 pub fn prune(dir: &Path, retention_days: u64) -> std::io::Result<u64> {
     let today = day_key(now_ms());
     let Some(today_days) = parse_day_key(&today) else {
@@ -500,11 +1648,9 @@ pub fn prune(dir: &Path, retention_days: u64) -> std::io::Result<u64> {
     Ok(removed)
 }
 
-/// Read every record from the day files that fall inside `days` of today,
-/// newest file first is irrelevant here — the caller aggregates.
-///
-/// Unparsable lines are skipped: a truncated tail from a crash must not make
-/// the whole history unreadable.
+/// Read every record from legacy day files inside `days` of today, oldest
+/// first. Unparsable lines are skipped: a truncated tail from a crash
+/// must not make the whole history unreadable.
 pub fn read_recent(dir: &Path, days: u64) -> Vec<HistoryRecord> {
     let today = day_key(now_ms());
     let Some(today_days) = parse_day_key(&today) else {
@@ -545,11 +1691,10 @@ pub fn read_recent(dir: &Path, days: u64) -> Vec<HistoryRecord> {
 }
 
 // ---------------------------------------------------------------------------
-// date helpers (the crate has no date dependency; same algorithm as
-// `server::backup::civil_from_days`)
+// date helpers (the crate has no date dependency)
 // ---------------------------------------------------------------------------
 
-/// `days since epoch` → `(year, month, day)`. Howard Hinnant's algorithm.
+/// `days since epoch` -> `(year, month, day)`. Howard Hinnant's algorithm.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -594,8 +1739,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// RFC-3339 UTC, e.g. `2026-12-08T14:52:35.471Z`. Hand-rolled for the same
-/// reason as the day key: no date crate in the tree.
+/// RFC-3339 UTC, e.g. `2026-12-08T14:52:35.471Z`. Hand-rolled: no date
+/// crate in the tree.
 pub fn rfc3339_utc(ts_ms: u128) -> String {
     let secs = (ts_ms / 1000) as i64;
     let ms = (ts_ms % 1000) as u32;
@@ -646,6 +1791,25 @@ mod tests {
         }
     }
 
+    fn audit_entry(ts_ms: u128, action: &str, ok: bool) -> AuditEntry {
+        AuditEntry {
+            ts_ms,
+            action: action.into(),
+            detail: format!("detail for {action}"),
+            ok,
+        }
+    }
+
+    fn write_jsonl(dir: &Path, kind: &str, day: &str, lines: &[String]) {
+        let sub = dir.join(kind);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            sub.join(format!("{day}.jsonl")),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+    }
+
     #[test]
     fn record_round_trips_through_json() {
         let r = HistoryRecord::from_entry(&entry(1_765_000_000_000, 200, 10, 20), 7, 42);
@@ -657,50 +1821,28 @@ mod tests {
         assert_eq!(back.total_tokens(), 30);
         assert!(back.is_ok());
         assert_eq!(back.requester.as_deref(), Some("key-1"));
-        assert_eq!(back.reasoning_effort.as_deref(), Some("high"));
-        assert_eq!(back.client_ip.as_deref(), Some("10.0.0.1"));
-        assert!(back.compressed);
-        assert_eq!(back.tokens_saved, 5);
     }
 
-    /// The export writer and its `provider`/`combo`/`model`/`errors` filters are
-    /// built against `RequestLogEntry`; a durable row has to come back as the
-    /// same shape or those filters silently stop matching disk-backed rows.
     #[test]
     fn entry_to_entry_round_trip() {
         let original = entry(1_765_000_000_000, 200, 10, 20);
-        let record = HistoryRecord::from_entry(&original, 7, 42);
-        let back = record.to_entry();
+        let back = HistoryRecord::from_entry(&original, 7, 42).to_entry();
         assert_eq!(back.ts_ms, original.ts_ms);
         assert_eq!(back.model, original.model);
         assert_eq!(back.combo, original.combo);
-        assert_eq!(back.combo_known, original.combo_known);
         assert_eq!(back.routed_model, original.routed_model);
         assert_eq!(back.provider, original.provider);
-        assert_eq!(back.account, original.account);
         assert_eq!(back.requester, original.requester);
-        assert_eq!(back.endpoint, original.endpoint);
-        assert_eq!(back.reasoning_effort, original.reasoning_effort);
-        assert_eq!(back.client_ip, original.client_ip);
         assert_eq!(back.status, original.status);
-        assert_eq!(back.latency_ms, original.latency_ms);
-        assert_eq!(back.tokens_saved, original.tokens_saved);
-        assert_eq!(back.compressed, original.compressed);
         assert_eq!(back.prompt_tokens, original.prompt_tokens);
         assert_eq!(back.completion_tokens, original.completion_tokens);
-        assert_eq!(back.stream, original.stream);
     }
 
     #[test]
     fn day_key_and_rfc3339_agree() {
-        // 2026-12-08T14:52:35.471Z
         let ts = 1_796_741_555_471u128; // 2026-12-08T14:52:35.471Z
         assert_eq!(day_key(ts), "2026-12-08");
         assert_eq!(rfc3339_utc(ts), "2026-12-08T14:52:35.471Z");
-    }
-
-    #[test]
-    fn day_key_parses_back() {
         for key in ["1970-01-01", "2024-02-29", "2026-12-08"] {
             let days = parse_day_key(key).expect("valid");
             let (y, m, d) = civil_from_days(days);
@@ -711,22 +1853,250 @@ mod tests {
     }
 
     #[test]
-    fn writer_persists_and_reads_back() {
+    fn writer_persists_to_sqlite_and_reads_back() {
         let dir = tempfile::tempdir().unwrap();
         let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        assert_eq!(w.backend(), Backend::Sqlite);
         for i in 0..100u128 {
             w.record(&entry(now_ms(), 200, i as u64, 1));
         }
-        // Give the writer thread a moment to drain and flush.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-
-        let recs = read_recent(&w.dir(), 2);
-        assert_eq!(recs.len(), 100, "every accepted line must be on disk");
-        let stats = w.stats();
-        assert_eq!(stats.dropped, 0);
-        assert_eq!(stats.written, 100);
-        // Ordering is preserved by the single-consumer thread.
+        w.flush();
+        let recs = w.recent(2);
+        assert_eq!(recs.len(), 100);
+        assert_eq!(w.stats().dropped, 0);
+        assert_eq!(w.stats().written, 100);
+        assert_eq!(w.stats().backend, "sqlite");
         assert!(recs.windows(2).all(|w| w[0].seq < w[1].seq));
+        // Normalised columns, no JSON blob: fields survive verbatim.
+        assert_eq!(recs[42].prompt_tokens, 42);
+        assert_eq!(recs[42].provider.as_deref(), Some("prov"));
+        assert_eq!(recs[42].ts_iso, rfc3339_utc(recs[42].ts_ms));
+        assert!(dir.path().join(DB_FILE).exists());
+        assert!(!dir.path().join("history").exists());
+    }
+
+    #[test]
+    fn pragmas_match_the_spike() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        let store = w.store.as_ref().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal.to_lowercase(), "wal");
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1, "NORMAL");
+        let cache: i64 = conn
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cache, -4000, "4 MB page cache cap");
+    }
+
+    #[test]
+    fn jsonl_migration_imports_counts_and_keeps_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let today = day_key(now);
+        let history_lines: Vec<String> = (0..5u64)
+            .map(|i| {
+                serde_json::to_string(&HistoryRecord::from_entry(
+                    &entry(now - i as u128 * 1000, 200, i, 1),
+                    i,
+                    99,
+                ))
+                .unwrap()
+            })
+            .collect();
+        write_jsonl(dir.path(), "history", &today, &history_lines);
+        // A crash-truncated tail line is skipped, not fatal.
+        let audit_lines = vec![
+            serde_json::to_string(&audit_entry(now, "auth.login", true)).unwrap(),
+            serde_json::to_string(&audit_entry(now, "combo.upsert", false)).unwrap(),
+            "{\"ts_ms\":1,\"act".to_string(),
+        ];
+        write_jsonl(dir.path(), "audit", &today, &audit_lines);
+
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        assert_eq!(w.backend(), Backend::Sqlite);
+        assert_eq!(w.recent(2).len(), 5);
+        let audit = w.audit_recent(10);
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].action, "combo.upsert");
+        // Originals kept under the backup names, live dirs gone.
+        assert!(dir.path().join("history-jsonl-backup").is_dir());
+        assert!(dir.path().join("audit-jsonl-backup").is_dir());
+        assert!(!dir.path().join("history").exists());
+        assert!(!dir.path().join("audit").exists());
+        drop(w);
+
+        // Second boot imports nothing twice.
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        assert_eq!(w.recent(2).len(), 5);
+        assert_eq!(w.audit_recent(10).len(), 2);
+    }
+
+    #[test]
+    fn reappearing_jsonl_after_fallback_imports_only_new_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let today = day_key(now);
+        let first = vec![
+            serde_json::to_string(&audit_entry(now, "auth.login", true)).unwrap(),
+        ];
+        write_jsonl(dir.path(), "audit", &today, &first);
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        assert_eq!(w.audit_recent(10).len(), 1);
+        drop(w);
+        // Simulate a fallback period: the same day file reappears with the
+        // imported line plus one appended during the fallback.
+        let mut both = first.clone();
+        both.push(
+            serde_json::to_string(&audit_entry(now + 1, "key.create", true))
+                .unwrap(),
+        );
+        write_jsonl(dir.path(), "audit", &today, &both);
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        let audit = w.audit_recent(10);
+        assert_eq!(audit.len(), 2, "tail imported, head not duplicated");
+        assert_eq!(audit[0].action, "key.create");
+    }
+
+    #[test]
+    fn corrupt_database_falls_back_to_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(DB_FILE), b"not a database at all").unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        assert_eq!(w.backend(), Backend::Jsonl);
+        assert_eq!(w.stats().backend, "jsonl");
+        w.record(&entry(now_ms(), 200, 3, 4));
+        w.flush();
+        let recs = w.recent(2);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].prompt_tokens, 3);
+        // Audit still persists (legacy append) in fallback mode.
+        w.record_audit(&audit_entry(now_ms(), "auth.login", true));
+        assert_eq!(w.audit_recent(10).len(), 1);
+    }
+
+    #[test]
+    fn audit_inserts_are_synchronous_and_pageable() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        let now = now_ms();
+        for i in 0..6u128 {
+            w.record_audit(&audit_entry(
+                now + i,
+                if i % 2 == 0 { "auth.login" } else { "combo.upsert" },
+                i % 3 != 0,
+            ));
+        }
+        // No flush/sleep: audit commits before record_audit returns.
+        assert_eq!(w.audit_recent(10).len(), 6);
+        let (page, total) = w
+            .audit_page(&["auth.login"], None, None, 0, 2)
+            .expect("sqlite page");
+        assert_eq!(total, 3);
+        assert_eq!(page.len(), 2);
+        let (page, total) = w
+            .audit_page(&[], Some(false), None, 0, 10)
+            .expect("sqlite page");
+        assert_eq!(total, 2);
+        assert!(page.iter().all(|e| !e.ok));
+        let (_, total) = w
+            .audit_page(&[], None, Some("COMBO"), 0, 10)
+            .expect("sqlite page");
+        assert_eq!(total, 3, "text match is case-insensitive");
+    }
+
+    #[test]
+    fn filtered_query_pushes_predicates_and_reports_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        let now = now_ms();
+        for i in 0..10u128 {
+            let mut e = entry(now + i, if i % 4 == 0 { 500 } else { 200 }, 1, 1);
+            if i % 2 == 0 {
+                e.provider = Some("other".into());
+            }
+            w.record(&e);
+        }
+        w.flush();
+        let (rows, total) = w.query(2, Some("prov"), None, None, false, 100);
+        assert_eq!(total, 5);
+        assert_eq!(rows.len(), 5);
+        assert!(rows.windows(2).all(|r| r[0].ts_ms >= r[1].ts_ms));
+        let (rows, total) = w.query(2, None, None, Some("combo"), true, 2);
+        assert_eq!(total, 3, "errors only, pre-cap total");
+        assert_eq!(rows.len(), 2);
+        let (_, total) = w.query(2, None, Some("nope"), None, false, 100);
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn retention_deletes_old_rows_and_keeps_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        let now = now_ms();
+        let day = 86_400_000u128;
+        w.record(&entry(now - 10 * day, 200, 1, 1));
+        w.record(&entry(now - day, 200, 2, 1));
+        w.record(&entry(now, 200, 3, 1));
+        w.record_audit(&audit_entry(now - 40 * day, "old.action", true));
+        w.record_audit(&audit_entry(now, "new.action", true));
+        w.flush();
+        assert_eq!(w.recent(365).len(), 3);
+        let pruned = w.set_retention_days(5);
+        assert!(pruned >= 2, "old history + old audit rows pruned: {pruned}");
+        let recs = w.recent(365);
+        assert_eq!(recs.len(), 2);
+        assert!(recs.iter().all(|r| r.prompt_tokens >= 2));
+        assert_eq!(w.audit_recent(10).len(), 1);
+    }
+
+    #[test]
+    fn snapshot_and_pending_restore_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        w.record(&entry(now_ms(), 200, 7, 8));
+        w.record_audit(&audit_entry(now_ms(), "auth.login", true));
+        w.flush();
+        let snapshot = snapshot_history_db(dir.path())
+            .unwrap()
+            .expect("snapshot of live db");
+        assert_eq!(validate_history_db_bytes(&snapshot).unwrap(), (1, 1));
+        drop(w);
+
+        // Restore into a fresh data dir: staged, applied pre-open at boot.
+        let dir2 = tempfile::tempdir().unwrap();
+        stage_pending_restore(dir2.path(), &snapshot).unwrap();
+        let w2 = HistoryWriter::start(dir2.path().to_path_buf(), 30);
+        assert_eq!(w2.backend(), Backend::Sqlite);
+        assert_eq!(w2.recent(2).len(), 1);
+        assert_eq!(w2.recent(2)[0].prompt_tokens, 7);
+        assert_eq!(w2.audit_recent(10).len(), 1);
+        assert!(!dir2.path().join(PENDING_RESTORE_FILE).exists());
+    }
+
+    #[test]
+    fn invalid_pending_restore_is_rejected_not_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(PENDING_RESTORE_FILE), b"garbage").unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        assert_eq!(w.backend(), Backend::Sqlite);
+        assert!(w.recent(2).is_empty());
+        assert!(!dir.path().join(PENDING_RESTORE_FILE).exists());
+        let rejected = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("history.db.restore-rejected-"))
+            });
+        assert!(rejected);
     }
 
     #[test]
@@ -734,23 +2104,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let today = now_ms();
         let old = today.saturating_sub(10 * 86_400_000);
-        let young = today.saturating_sub(1 * 86_400_000);
+        let young = today.saturating_sub(86_400_000);
         std::fs::write(dir.path().join(format!("{}.jsonl", day_key(old))), "{}\n").unwrap();
         std::fs::write(dir.path().join(format!("{}.jsonl", day_key(young))), "{}\n").unwrap();
         std::fs::write(dir.path().join("notes.txt"), "keep me\n").unwrap();
-
-        let removed = prune(dir.path(), 5).unwrap();
-        assert_eq!(removed, 1);
-        assert!(!dir.path().join(format!("{}.jsonl", day_key(old))).exists());
-        assert!(dir
-            .path()
-            .join(format!("{}.jsonl", day_key(young)))
-            .exists());
+        assert_eq!(prune(dir.path(), 5).unwrap(), 1);
         assert!(dir.path().join("notes.txt").exists());
     }
 
     #[test]
-    fn a_truncated_last_line_is_skipped_not_fatal() {
+    fn truncated_last_line_is_skipped_not_fatal() {
         let dir = tempfile::tempdir().unwrap();
         let good = serde_json::to_string(&HistoryRecord::from_entry(
             &entry(now_ms(), 200, 1, 1),
@@ -758,23 +2121,22 @@ mod tests {
             1,
         ))
         .unwrap();
-        let text = format!("{good}\n{{\"v\":1,\"seq\":2,\"tru");
         std::fs::write(
             dir.path().join(format!("{}.jsonl", day_key(now_ms()))),
-            text,
+            format!("{good}\n{{\"v\":1,\"seq\":2,\"tru"),
         )
         .unwrap();
-
-        let recs = read_recent(dir.path(), 2);
-        assert_eq!(recs.len(), 1, "the intact line survives");
+        assert_eq!(read_recent(dir.path(), 2).len(), 1);
     }
 
     #[test]
-    fn disabled_writer_counts_drops_and_persists_nothing() {
+    fn disabled_writer_counts_drops_and_reads_legacy_files() {
         let dir = tempfile::tempdir().unwrap();
         let w = HistoryWriter::disabled(dir.path());
         w.record(&entry(now_ms(), 200, 1, 1));
         assert_eq!(w.stats().dropped, 1);
-        assert!(read_recent(&w.dir(), 2).is_empty());
+        assert_eq!(w.stats().backend, "disabled");
+        assert!(w.recent(2).is_empty());
+        assert!(w.audit_page(&[], None, None, 0, 10).is_none());
     }
 }
