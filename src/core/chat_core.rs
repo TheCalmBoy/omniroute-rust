@@ -8774,7 +8774,11 @@ mod stream_gap_timer_tests {
     /// rebuilt on every heartbeat. Rebuilding it meant a keepalive reset the
     /// idle window, so an upstream that emitted nothing but keepalives never
     /// tripped the timeout and the stream stayed open forever.
-    #[tokio::test]
+    ///
+    /// Paused (virtual) time: on a loaded CI runner the wall-clock
+    /// version coalesced heartbeats and failed with "got 3" ticks even
+    /// though the timer behaved correctly.
+    #[tokio::test(start_paused = true)]
     async fn a_keepalive_does_not_reset_the_gap_timer() {
         let idle = std::time::Duration::from_millis(120);
         let heartbeat = std::time::Duration::from_millis(20);
@@ -8782,7 +8786,7 @@ mod stream_gap_timer_tests {
         // A source that emits a keepalive every 20ms and never any progress.
         let mut gap = Box::pin(tokio::time::sleep(idle));
         let mut ticks = 0usize;
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(heartbeat) => {
@@ -8793,9 +8797,7 @@ mod stream_gap_timer_tests {
             }
         }
         let elapsed = started.elapsed();
-        // Windows timer granularity can coalesce the 20ms sleeps to ~31ms.
-        let minimum_ticks = if cfg!(windows) { 3 } else { 4 };
-        assert!(ticks >= minimum_ticks, "the heartbeat should have fired several times, got {ticks}");
+        assert!(ticks >= 4, "the heartbeat should have fired several times, got {ticks}");
         assert!(
             elapsed.as_millis() >= 120,
             "the gap timer must fire at its own deadline even with keepalives; fired after {elapsed:?}"
@@ -8803,7 +8805,7 @@ mod stream_gap_timer_tests {
     }
 
     /// Progress re-arms the window, so a slow-but-alive stream survives.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn progress_re_arms_the_window() {
         let idle = std::time::Duration::from_millis(150);
         let mut gap = Box::pin(tokio::time::sleep(idle));
@@ -9933,6 +9935,8 @@ mod quota_dispatch_tests {
             opencode_free_session_memo_file: String::new(),
             opencode_quota_auto_update: false,
             opencode_quota_ttl_seconds: 0,
+            admin_password: None,
+            history_retention_days: None,
         }
     }
 
