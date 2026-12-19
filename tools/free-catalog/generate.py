@@ -557,7 +557,13 @@ def main():
         p["lastSeen"] = curated_at
         discontinued = row["freeType"] == "discontinued"
         quota = {}
-        if row["monthlyTokens"]:
+        # OpenRouter free models are request-limited (20 RPM, 50 RPD,
+        # 1,000 RPD after $10 lifetime credits), not token-limited; the
+        # TS seed's monthlyTokens there is an invented conversion.
+        if row["provider"] == "openrouter":
+            quota.update({"rpm": 20, "rpd": 50,
+                          "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"})
+        elif row["monthlyTokens"]:
             quota["monthlyTokens"] = row["monthlyTokens"]
         if row["creditTokens"]:
             quota["creditTokens"] = row["creditTokens"]
