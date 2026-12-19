@@ -1115,6 +1115,17 @@ impl AppState {
             .query(days, provider, combo, model_substr_lower, errors_only, limit)
     }
 
+    /// Durable half of `/v1/logs` from SQL; `None` when SQLite history is
+    /// not live (caller serves the ring alone).
+    pub fn history_logs_page(
+        &self,
+        filter: &crate::history::LogFilter,
+        until_inclusive_ms: Option<u128>,
+        fetch: usize,
+    ) -> Option<crate::history::LogPage> {
+        self.history.logs_page(filter, until_inclusive_ms, fetch)
+    }
+
     /// Filtered audit page from SQL when available; `None` means the
     /// caller pages the in-memory ring (JSONL fallback / tests).
     pub fn audit_page(
