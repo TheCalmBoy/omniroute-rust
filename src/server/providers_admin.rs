@@ -747,6 +747,10 @@ pub struct ProviderConnectionStore {
     extras: std::sync::RwLock<std::collections::HashMap<String, ConnectionExtras>>,
     path: std::path::PathBuf,
     extras_path: std::path::PathBuf,
+    /// Bumped on every mutation (in `persist`): dashboard caches
+    /// key on it, so a connection edit is visible immediately
+    /// instead of after the cache TTL.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl ProviderConnectionStore {
@@ -825,10 +829,19 @@ impl ProviderConnectionStore {
             extras: std::sync::RwLock::new(extras),
             path,
             extras_path,
+            generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn persist(&self, connections: &[ProviderConnection]) -> Result<(), String> {
+        // Bump even if the write then fails: the in-memory roster
+        // already changed, and caches must not serve the old one.
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Never write an empty file on serialisation failure: that would
         // destroy every stored credential while reporting success.
         let payload = serde_json::to_string_pretty(connections)
@@ -841,6 +854,8 @@ impl ProviderConnectionStore {
         &self,
         extras: &std::collections::HashMap<String, ConnectionExtras>,
     ) -> Result<(), String> {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // An empty extras row carries no information: drop it so the sidecar
         // does not grow one entry per connection a user once typed a header
         // into.

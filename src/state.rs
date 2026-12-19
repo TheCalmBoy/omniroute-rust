@@ -327,10 +327,11 @@ pub struct AppState {
     request_log: std::sync::Mutex<std::collections::VecDeque<RequestLogEntry>>,
     /// Short-TTL cache for expensive dashboard aggregate responses
     /// (usage analytics / provider stats over the full durable history).
-    /// Key -> (stored at, JSON body). Bodies are small; the entries they
-    /// summarize are not retained.
+    /// Key -> (stored at, serialised JSON body). Serialised bytes, not
+    /// a Value tree: a cache hit used to clone the whole tree
+    /// (analytics body ~110KB, tree several times that) per request.
     pub dashboard_cache: std::sync::Mutex<
-        std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>,
+        std::collections::HashMap<String, (std::time::Instant, bytes::Bytes)>,
     >,
     /// management-action audit ring (parity: audit-log page), cap 500
     audit_log: std::sync::Mutex<std::collections::VecDeque<AuditEntry>>,
@@ -1117,6 +1118,16 @@ impl AppState {
         self.history.recent(days)
     }
 
+    /// Stream durable history rows without materialising them (see
+    /// `HistoryWriter::for_each_recent`).
+    pub fn for_each_recent_history(
+        &self,
+        days: u64,
+        f: &mut dyn FnMut(&crate::history::HistoryRecord),
+    ) {
+        self.history.for_each_recent(days, f)
+    }
+
     /// Filtered durable history, newest first with pre-cap total
     /// (`/v1/history`); predicates run in SQL when SQLite is live.
     pub fn history_query(
@@ -1141,6 +1152,16 @@ impl AppState {
         fetch: usize,
     ) -> Option<crate::history::LogPage> {
         self.history.logs_page(filter, until_inclusive_ms, fetch)
+    }
+
+    /// Rows-only durable logs query for the boundary twin check.
+    pub fn history_logs_rows(
+        &self,
+        filter: &crate::history::LogFilter,
+        until_inclusive_ms: Option<u128>,
+        fetch: usize,
+    ) -> Option<Vec<crate::history::HistoryRecord>> {
+        self.history.logs_rows(filter, until_inclusive_ms, fetch)
     }
 
     /// Filtered audit page from SQL when available; `None` means the

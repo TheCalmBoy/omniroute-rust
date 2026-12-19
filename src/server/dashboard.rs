@@ -16,16 +16,73 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// aggregate board is invisible; the live history sample stays uncached.
 const DASHBOARD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn dashboard_cache_get(state: &AppState, key: &str) -> Option<serde_json::Value> {
+fn dashboard_cache_get(state: &AppState, key: &str) -> Option<bytes::Bytes> {
     let cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
     let (stored_at, body) = cache.get(key)?;
     (stored_at.elapsed() < DASHBOARD_CACHE_TTL).then(|| body.clone())
 }
 
-fn dashboard_cache_put(state: &AppState, key: String, body: &serde_json::Value) {
+fn dashboard_cache_put(state: &AppState, key: String, body: bytes::Bytes) {
     let mut cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|_, (stored_at, _)| stored_at.elapsed() < DASHBOARD_CACHE_TTL);
-    cache.insert(key, (std::time::Instant::now(), body.clone()));
+    cache.insert(key, (std::time::Instant::now(), body));
+}
+
+/// Single-flight locks for cached dashboard computes, one per surface.
+/// Without these, cache expiry under concurrent load stampeded: the
+/// perf gate (16 workers, 400k history rows) saw 16 simultaneous
+/// full-history analytics scans, ~800MB RSS and multi-second p95s
+/// everywhere as tokio workers saturated. One compute runs (on a
+/// blocking thread, so health/chat keep their workers), the rest
+/// wait asynchronously and then hit the fresh cache entry.
+static ANALYTICS_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static STATS_PROVIDERS_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static COMBO_HEALTH_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static PROVIDER_CATALOG_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CACHE_HEALTH_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn cached_dashboard_body(
+    state: Arc<AppState>,
+    key: String,
+    lock: &'static tokio::sync::Mutex<()>,
+    compute: impl FnOnce(&AppState) -> serde_json::Value + Send + 'static,
+) -> bytes::Bytes {
+    if let Some(body) = dashboard_cache_get(&state, &key) {
+        return body;
+    }
+    let _guard = lock.lock().await;
+    if let Some(body) = dashboard_cache_get(&state, &key) {
+        return body;
+    }
+    let st = state.clone();
+    // Serialise once, inside the blocking compute: cache hits then
+    // clone a refcounted Bytes instead of a JSON tree.
+    let computed = tokio::task::spawn_blocking(move || {
+        serde_json::to_vec(&compute(&st)).unwrap_or_else(|_| b"{}".to_vec())
+    })
+    .await;
+    match computed {
+        Ok(body) => {
+            let body = bytes::Bytes::from(body);
+            dashboard_cache_put(&state, key, body.clone());
+            body
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "dashboard compute panicked");
+            bytes::Bytes::from_static(br#"{"error":"dashboard compute failed"}"#)
+        }
+    }
+}
+
+/// JSON response from pre-serialised cached bytes.
+fn cached_json(body: bytes::Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 const INDEX_HTML: &str = include_str!("dashboard_assets/index.html");
@@ -73,6 +130,18 @@ const LANGUAGES_JSON: &str = include_str!("dashboard_assets/languages.json");
 /// Upstream provider catalog (id/name/alias/icon/color/category/auth flags),
 /// extracted from `src/shared/constants/providers/**` of the original.
 const PROVIDER_CATALOG: &str = include_str!("dashboard_assets/providers.json");
+
+/// Parsed provider catalog, once. Every catalog surface used to
+/// re-parse the embedded 255KB JSON into a Value tree per request;
+/// at 16 concurrent dashboard loads that alone was tens of MB of
+/// transient allocation. The catalog is embedded and immutable, so
+/// sharing the parse is exact.
+fn provider_catalog_value() -> &'static serde_json::Value {
+    static CATALOG: OnceLock<serde_json::Value> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(PROVIDER_CATALOG).unwrap_or_else(|_| serde_json::json!([]))
+    })
+}
 
 /// `GET /dashboard` (+ `/` redirect target).
 pub async fn index(headers: HeaderMap) -> impl IntoResponse {
@@ -927,10 +996,10 @@ fn merged_logs(state: &AppState, q: &Query, fetch: usize) -> MergedLogs {
         let mut boundary_filter = log_filter(q);
         boundary_filter.since_ms = Some(boundary_filter.since_ms.map_or(cutoff, |s| s.max(cutoff)));
         boundary_filter.until_ms = Some(boundary_filter.until_ms.map_or(cutoff, |u| u.min(cutoff)));
-        if let Some(boundary_page) =
-            state.history_logs_page(&boundary_filter, Some(cutoff), boundary)
+        if let Some(boundary_rows) =
+            state.history_logs_rows(&boundary_filter, Some(cutoff), boundary)
         {
-            for record in &boundary_page.rows {
+            for record in &boundary_rows {
                 let entry = record.to_entry();
                 let is_twin = serde_json::to_string(&entry)
                     .ok()
@@ -1107,24 +1176,37 @@ pub async fn stats_providers(
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
     let cache_key = format!("stats-providers:{}", range.label);
-    if let Some(body) = dashboard_cache_get(&state, &cache_key) {
-        return (StatusCode::OK, axum::Json(body)).into_response();
-    }
-    let (entries, _, _) =
-        analytics_entries(&state, &range, crate::server::security::now_ms());
+    let body = cached_dashboard_body(
+        state,
+        cache_key,
+        &STATS_PROVIDERS_COMPUTE_LOCK,
+        move |st| stats_providers_body(st, &range),
+    )
+    .await;
+    cached_json(body)
+}
+
+fn stats_providers_body(state: &AppState, range: &AnalyticsRange) -> serde_json::Value {
     // provider -> (requests, errors, latency sum, prompt tokens, completion tokens)
     let mut agg: std::collections::BTreeMap<String, (u64, u64, u64, u64, i64)> = std::collections::BTreeMap::new();
-    for e in &entries {
-        let key = e.provider.clone().unwrap_or_else(|| "(unrouted)".into());
-        let a = agg.entry(key).or_insert((0, 0, 0, 0, 0));
-        a.0 += 1;
-        if e.status >= 400 {
-            a.1 += 1;
-        }
-        a.2 += e.latency_ms;
-        a.3 += e.prompt_tokens;
-        a.4 += e.completion_tokens as i64;
-    }
+    let (durable, ring_only) = analytics_fold(
+        state,
+        range,
+        crate::server::security::now_ms(),
+        &mut |e| {
+            let a = agg
+                .entry(e.provider.unwrap_or("(unrouted)").to_string())
+                .or_insert((0, 0, 0, 0, 0));
+            a.0 += 1;
+            if e.status >= 400 {
+                a.1 += 1;
+            }
+            a.2 += e.latency_ms;
+            a.3 += e.prompt_tokens;
+            a.4 += e.completion_tokens as i64;
+        },
+    );
+    let sampled = durable + ring_only;
     let live: HashMap<String, _> = state
         .provider_runtime_snapshot()
         .into_iter()
@@ -1147,11 +1229,9 @@ pub async fn stats_providers(
             "format": rt.map(|p| p.format.clone()).unwrap_or_else(|| "unknown".into()),
         }));
     }
-    let body = serde_json::json!({
-        "providers": providers, "sampled": entries.len(), "range": range.label,
-    });
-    dashboard_cache_put(&state, cache_key, &body);
-    (StatusCode::OK, axum::Json(body)).into_response()
+    serde_json::json!({
+        "providers": providers, "sampled": sampled, "range": range.label,
+    })
 }
 
 /// `GET /v1/combo-health` — per-combo success/latency from the request log.
@@ -1163,6 +1243,25 @@ pub async fn combo_health(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    // Home + combos pages poll this; resolving every combo per poll
+    // is the expensive part, and 5s of staleness on a health board
+    // is invisible (same TTL as the aggregate cache). Single-flight
+    // via cached_dashboard_body.
+    let body = cached_dashboard_body(
+        state.clone(),
+        format!(
+            "combo-health:{}:{}",
+            state.combos.generation(),
+            state.provider_connections.generation()
+        ),
+        &COMBO_HEALTH_COMPUTE_LOCK,
+        |st| combo_health_body(st),
+    )
+    .await;
+    cached_json(body)
+}
+
+fn combo_health_body(state: &AppState) -> serde_json::Value {
     // Two sources: static `[[combos]]` in the config and dashboard-managed
     // entries (`combos.json`). The managed store is where every dashboard
     // combo lives — reading only the config list made this endpoint answer
@@ -1384,11 +1483,7 @@ pub async fn combo_health(
             })
         })
         .collect();
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({ "combos": out, "sampled": entries.len() })),
-    )
-        .into_response()
+    serde_json::json!({ "combos": out, "sampled": entries.len() })
 }
 
 /// Filter + page the audit ring: `(page, total_matched)`. `action` accepts
@@ -1513,10 +1608,31 @@ pub async fn provider_catalog(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let catalog: serde_json::Value = serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    // 255KB body built by cloning every catalog entry and joining
+    // live connection state; providers/home poll it. Same 5s
+    // single-flight cache as the other dashboard aggregates --
+    // The cache key carries connection/prefix generations, so an
+    // edit is visible on the next fetch, not after the TTL; only
+    // live circuit state can lag up to the TTL.
+    let body = cached_dashboard_body(
+        state.clone(),
+        format!(
+            "provider-catalog:{}:{}",
+            state.provider_connections.generation(),
+            state.provider_prefixes.generation()
+        ),
+        &PROVIDER_CATALOG_COMPUTE_LOCK,
+        |st| provider_catalog_body(st),
+    )
+    .await;
+    cached_json(body)
+}
+
+fn provider_catalog_body(state: &AppState) -> serde_json::Value {
+    let catalog = provider_catalog_value();
     let connections = state.provider_connections.all_unmasked();
     let runtime = state.provider_runtime_snapshot();
-    let known_ids = crate::server::provider_prefixes::known_provider_ids(&state);
+    let known_ids = crate::server::provider_prefixes::known_provider_ids(state);
     let listed: Vec<serde_json::Value> = catalog
         .as_array()
         .map(|a| {
@@ -1575,7 +1691,7 @@ pub async fn provider_catalog(
                     }
                     v["capabilityTags"] = serde_json::json!(
                         crate::server::capability_tags::capability_tags(
-                            &state,
+                            state,
                             id,
                             Some(p),
                             &models,
@@ -1648,19 +1764,15 @@ pub async fn provider_catalog(
             })
         })
         .collect();
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "providers": listed, "total": listed.len(),
-            "compatibleNodes": compatible_nodes,
-            // Honest stubs: the Rust build tracks no expirations, no blocked
-            // no-auth list and no OpenRouter popularity feed.
-            "expirations": {"summary": {"expired": 0, "expiringSoon": 0}, "list": []},
-            "blockedProviders": [],
-            "openRouterStats": [],
-        })),
-    )
-        .into_response()
+    serde_json::json!({
+        "providers": listed, "total": listed.len(),
+        "compatibleNodes": compatible_nodes,
+        // Honest stubs: the Rust build tracks no expirations, no blocked
+        // no-auth list and no OpenRouter popularity feed.
+        "expirations": {"summary": {"expired": 0, "expiringSoon": 0}, "list": []},
+        "blockedProviders": [],
+        "openRouterStats": [],
+    })
 }
 
 /// Category lookup for the batch-test mode filter (built from the catalog).
@@ -1706,8 +1818,7 @@ pub async fn providers_test_batch(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    let catalog: serde_json::Value =
-        serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    let catalog = provider_catalog_value();
     let all = state.provider_connections.all_unmasked();
     // mode=selected reaches explicit ids (even disabled); every other mode
     // tests enabled connections only (original semantics).
@@ -1843,8 +1954,7 @@ pub async fn free_tiers(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let catalog: serde_json::Value =
-        serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    let catalog = provider_catalog_value();
     let connections = state.provider_connections.all_unmasked();
     let mut tiers = Vec::new();
     let mut by_category: std::collections::BTreeMap<String, usize> =
@@ -2041,6 +2151,7 @@ pub async fn provider_connections_import(
 /// retention window, not by the request ring. `24h` / `7d` / `30d` (a bare
 /// number means days, matching the Usage page's 1/7/all selector) are rolling
 /// windows ending now, not calendar days: `range=1` is the last 24 hours.
+#[derive(Clone)]
 struct AnalyticsRange {
     /// Normalised label echoed back (`all`, `24h`, `7d`, …).
     label: String,
@@ -2088,95 +2199,238 @@ fn parse_analytics_range(raw: Option<&str>) -> Result<AnalyticsRange, String> {
     })
 }
 
-/// Entries for an analytics window, oldest first: the durable SQLite history
-/// plus any ring entries not yet flushed to it.
+/// One analytics row, borrowed: durable history records and ring
+/// entries share this shape so aggregation folds over both without
+/// cloning either into a Vec.
+pub struct AnalyticsRow<'a> {
+    pub ts_ms: u128,
+    pub model: &'a str,
+    pub combo: Option<&'a str>,
+    pub combo_known: bool,
+    pub routed_model: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub account: Option<&'a str>,
+    pub requester: Option<&'a str>,
+    pub endpoint: &'a str,
+    pub reasoning_effort: Option<&'a str>,
+    pub client_ip: Option<&'a str>,
+    pub status: u16,
+    pub latency_ms: u64,
+    pub tokens_saved: i64,
+    pub compressed: bool,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub neurons: f64,
+    pub stream: bool,
+    pub selection_reason: Option<&'a str>,
+}
+
+impl<'a> From<&'a crate::history::HistoryRecord> for AnalyticsRow<'a> {
+    fn from(r: &'a crate::history::HistoryRecord) -> Self {
+        Self {
+            ts_ms: r.ts_ms,
+            model: &r.model,
+            combo: r.combo.as_deref(),
+            combo_known: r.combo_known,
+            routed_model: r.routed_model.as_deref(),
+            provider: r.provider.as_deref(),
+            account: r.account.as_deref(),
+            requester: r.requester.as_deref(),
+            endpoint: &r.endpoint,
+            reasoning_effort: r.reasoning_effort.as_deref(),
+            client_ip: r.client_ip.as_deref(),
+            status: r.status,
+            latency_ms: r.latency_ms,
+            tokens_saved: r.tokens_saved,
+            compressed: r.compressed,
+            prompt_tokens: r.prompt_tokens,
+            completion_tokens: r.completion_tokens,
+            cache_read_tokens: r.cache_read_tokens,
+            cache_write_tokens: r.cache_write_tokens,
+            reasoning_tokens: r.reasoning_tokens,
+            neurons: r.neurons,
+            stream: r.stream,
+            selection_reason: r.selection_reason.as_deref(),
+        }
+    }
+}
+
+impl<'a> From<&'a crate::state::RequestLogEntry> for AnalyticsRow<'a> {
+    fn from(e: &'a crate::state::RequestLogEntry) -> Self {
+        Self {
+            ts_ms: e.ts_ms,
+            model: &e.model,
+            combo: e.combo.as_deref(),
+            combo_known: e.combo_known,
+            routed_model: e.routed_model.as_deref(),
+            provider: e.provider.as_deref(),
+            account: e.account.as_deref(),
+            requester: e.requester.as_deref(),
+            endpoint: &e.endpoint,
+            reasoning_effort: e.reasoning_effort.as_deref(),
+            client_ip: e.client_ip.as_deref(),
+            status: e.status,
+            latency_ms: e.latency_ms,
+            tokens_saved: e.tokens_saved,
+            compressed: e.compressed,
+            prompt_tokens: e.prompt_tokens,
+            completion_tokens: e.completion_tokens,
+            cache_read_tokens: e.cache_read_tokens,
+            cache_write_tokens: e.cache_write_tokens,
+            reasoning_tokens: e.reasoning_tokens,
+            neurons: e.neurons,
+            stream: e.stream,
+            selection_reason: e.selection_reason.as_deref(),
+        }
+    }
+}
+
+impl AnalyticsRow<'_> {
+    fn to_entry(&self) -> crate::state::RequestLogEntry {
+        crate::state::RequestLogEntry {
+            ts_ms: self.ts_ms,
+            model: self.model.to_string(),
+            combo: self.combo.map(str::to_string),
+            combo_known: self.combo_known,
+            routed_model: self.routed_model.map(str::to_string),
+            provider: self.provider.map(str::to_string),
+            account: self.account.map(str::to_string),
+            requester: self.requester.map(str::to_string),
+            api_key_id: None,
+            endpoint: self.endpoint.to_string(),
+            reasoning_effort: self.reasoning_effort.map(str::to_string),
+            client_ip: self.client_ip.map(str::to_string),
+            status: self.status,
+            latency_ms: self.latency_ms,
+            tokens_saved: self.tokens_saved,
+            compressed: self.compressed,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            neurons: self.neurons,
+            stream: self.stream,
+            selection_reason: self.selection_reason.map(str::to_string),
+        }
+    }
+
+    fn twin_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.ts_ms.hash(&mut h);
+        self.model.hash(&mut h);
+        self.combo.hash(&mut h);
+        self.combo_known.hash(&mut h);
+        self.routed_model.hash(&mut h);
+        self.provider.hash(&mut h);
+        self.account.hash(&mut h);
+        self.requester.hash(&mut h);
+        self.endpoint.hash(&mut h);
+        self.reasoning_effort.hash(&mut h);
+        self.client_ip.hash(&mut h);
+        self.status.hash(&mut h);
+        self.latency_ms.hash(&mut h);
+        self.tokens_saved.hash(&mut h);
+        self.compressed.hash(&mut h);
+        self.prompt_tokens.hash(&mut h);
+        self.completion_tokens.hash(&mut h);
+        self.cache_read_tokens.hash(&mut h);
+        self.cache_write_tokens.hash(&mut h);
+        self.reasoning_tokens.hash(&mut h);
+        self.neurons.to_bits().hash(&mut h);
+        self.stream.hash(&mut h);
+        self.selection_reason.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// Fold over an analytics window, oldest first: the durable SQLite
+/// history plus any ring entries not yet flushed to it.
 ///
-/// Neither source alone is complete. The ring forgets past its capacity and
-/// on restart; the history writer flushes on a ~1s cadence, so the newest
-/// requests exist only in the ring. Merging naively would double-count
-/// everything present in both, so ring rows are matched against durable
-/// rows as a multiset on their full serialised shape (`api_key_id` is never
-/// serialised, and history round-trips every other field): a ring row that
-/// consumes a durable twin is already counted, a leftover is genuinely
-/// ring-only (unflushed, dropped line, or history disabled). Identical
-/// duplicate requests still count correctly because matching is by count,
-/// not by presence. `noLog` keys are in neither source, as before.
+/// Neither source alone is complete. The ring forgets past its
+/// capacity and on restart; the history writer flushes on a ~250ms
+/// cadence, so the newest requests exist only in the ring. Merging
+/// naively would double-count everything present in both, so ring
+/// rows are matched against durable rows as a multiset on their
+/// field hash (history round-trips every hashed field): a ring row
+/// that consumes a durable twin is already counted, a leftover is
+/// genuinely ring-only (unflushed, dropped line, or history
+/// disabled). Identical duplicate requests still count correctly
+/// because matching is by count, not by presence. `noLog` keys are
+/// in neither source, as before.
 ///
-/// Returns `(entries, durable_count, ring_only_count)`.
-fn analytics_entries(
+/// Streaming: durable rows fold one at a time straight from SQLite
+/// (twin hashes collected only for the tail overlapping the ring),
+/// then ring-only rows fold. Nothing materialises the window --
+/// the previous Vec-of-400k-entries version was ~600MB RSS and the
+/// perf gate's stampede trigger. Aggregation must therefore be
+/// order-independent across the durable/ring-only seam (sums,
+/// counts, min/max all are; first-seen labels resolve durable-first).
+///
+/// Returns `(durable_count, ring_only_count)`.
+fn analytics_fold(
     state: &AppState,
     range: &AnalyticsRange,
     now_ms: u128,
-) -> (Vec<crate::state::RequestLogEntry>, usize, usize) {
+    fold: &mut dyn FnMut(&AnalyticsRow),
+) -> (usize, usize) {
     let cutoff = range.window_ms.map(|w| now_ms.saturating_sub(w));
     let in_window = |ts_ms: u128| cutoff.is_none_or(|c| ts_ms >= c);
 
-    let mut entries: Vec<crate::state::RequestLogEntry> = state
-        .recent_history(range.read_days)
-        .iter()
-        .map(|r| r.to_entry())
-        .filter(|e| in_window(e.ts_ms))
-        .collect();
-    let durable_count = entries.len();
-
-    // Twin matching by field hash over just the durable tail that
-    // overlaps the ring window: serialising every durable entry
-    // (283k JSON strings on an imported install) was the analytics
-    // hot spot; hashing the tail allocates nothing.
-    fn twin_key(e: &crate::state::RequestLogEntry) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        e.ts_ms.hash(&mut h);
-        e.model.hash(&mut h);
-        e.combo.hash(&mut h);
-        e.combo_known.hash(&mut h);
-        e.routed_model.hash(&mut h);
-        e.provider.hash(&mut h);
-        e.account.hash(&mut h);
-        e.requester.hash(&mut h);
-        e.endpoint.hash(&mut h);
-        e.reasoning_effort.hash(&mut h);
-        e.client_ip.hash(&mut h);
-        e.status.hash(&mut h);
-        e.latency_ms.hash(&mut h);
-        e.tokens_saved.hash(&mut h);
-        e.compressed.hash(&mut h);
-        e.prompt_tokens.hash(&mut h);
-        e.completion_tokens.hash(&mut h);
-        e.cache_read_tokens.hash(&mut h);
-        e.cache_write_tokens.hash(&mut h);
-        e.reasoning_tokens.hash(&mut h);
-        e.neurons.to_bits().hash(&mut h);
-        e.stream.hash(&mut h);
-        e.selection_reason.hash(&mut h);
-        h.finish()
-    }
     let ring = state.request_log_snapshot(usize::MAX);
     let ring_oldest = ring.iter().map(|e| e.ts_ms).min();
     let mut durable_twins: HashMap<u64, usize> = HashMap::new();
-    if let Some(oldest) = ring_oldest {
-        for e in entries.iter().filter(|e| e.ts_ms >= oldest) {
-            *durable_twins.entry(twin_key(e)).or_insert(0) += 1;
+    let mut durable_count = 0usize;
+    state.for_each_recent_history(range.read_days, &mut |record| {
+        let row = AnalyticsRow::from(record);
+        if !in_window(row.ts_ms) {
+            return;
         }
-    }
+        durable_count += 1;
+        if ring_oldest.is_some_and(|oldest| row.ts_ms >= oldest) {
+            *durable_twins.entry(row.twin_key()).or_insert(0) += 1;
+        }
+        fold(&row);
+    });
+
     let mut ring_only = 0usize;
-    for e in ring {
+    for e in &ring {
         if !in_window(e.ts_ms) {
             continue;
         }
+        let row = AnalyticsRow::from(e);
         let twin = durable_twins
-            .get_mut(&twin_key(&e))
+            .get_mut(&row.twin_key())
             .filter(|count| **count > 0);
         match twin {
             Some(count) => *count -= 1,
             None => {
                 ring_only += 1;
-                entries.push(e);
+                fold(&row);
             }
         }
     }
+    (durable_count, ring_only)
+}
+
+/// Collecting wrapper over [`analytics_fold`], for tests. Production
+/// callers fold directly and never materialise the window.
+#[cfg(test)]
+fn analytics_entries(
+    state: &AppState,
+    range: &AnalyticsRange,
+    now_ms: u128,
+) -> (Vec<crate::state::RequestLogEntry>, usize, usize) {
+    let mut entries = Vec::new();
+    let (durable, ring_only) = analytics_fold(state, range, now_ms, &mut |row| {
+        entries.push(row.to_entry());
+    });
     entries.sort_by_key(|e| e.ts_ms);
-    (entries, durable_count, ring_only)
+    (entries, durable, ring_only)
 }
 
 /// `GET /v1/usage/analytics[?range=all|24h|7d|30d|…]` — the Usage page
@@ -2207,11 +2461,22 @@ pub async fn usage_analytics(
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
     let cache_key = format!("usage-analytics:{}", range.label);
-    if let Some(body) = dashboard_cache_get(&state, &cache_key) {
-        return (StatusCode::OK, axum::Json(body)).into_response();
-    }
     let now_ms = crate::server::security::now_ms();
-    let (entries, durable_count, ring_only_count) = analytics_entries(&state, &range, now_ms);
+    let body = cached_dashboard_body(
+        state,
+        cache_key,
+        &ANALYTICS_COMPUTE_LOCK,
+        move |st| usage_analytics_body(st, &range, now_ms),
+    )
+    .await;
+    cached_json(body)
+}
+
+fn usage_analytics_body(
+    state: &AppState,
+    range: &AnalyticsRange,
+    now_ms: u128,
+) -> serde_json::Value {
 
     let mut prompt: u64 = 0;
     let mut completion: u64 = 0;
@@ -2235,7 +2500,8 @@ pub async fn usage_analytics(
     let mut first_ts: Option<u128> = None;
     let mut last_ts: Option<u128> = None;
 
-    for e in &entries {
+    let (durable_count, ring_only_count) =
+        analytics_fold(state, range, now_ms, &mut |e| {
         prompt += e.prompt_tokens;
         completion += e.completion_tokens;
         let total = e.prompt_tokens + e.completion_tokens;
@@ -2256,11 +2522,11 @@ pub async fn usage_analytics(
         // fixed for those views.
         // Borrow keys; clone only on first sight of a model/provider. At
         // 283k entries the per-row clones dominated this loop.
-        let served: &str = e.routed_model.as_deref().unwrap_or(&e.model);
+        let served: &str = e.routed_model.unwrap_or(e.model);
         if !models.contains(served) {
             models.insert(served.to_string());
         }
-        let provider: &str = e.provider.as_deref().unwrap_or("(unrouted)");
+        let provider: &str = e.provider.unwrap_or("(unrouted)");
         if !providers.contains(provider) {
             providers.insert(provider.to_string());
         }
@@ -2301,9 +2567,9 @@ pub async fn usage_analytics(
         weekly_counts[wd] += 1;
         first_ts = Some(first_ts.map_or(e.ts_ms, |v| v.min(e.ts_ms)));
         last_ts = Some(last_ts.map_or(e.ts_ms, |v| v.max(e.ts_ms)));
-    }
+        });
 
-    let total_requests = entries.len() as u64;
+    let total_requests = (durable_count + ring_only_count) as u64;
     let total_tokens = prompt + completion;
     let summary = serde_json::json!({
         "totalRequests": total_requests,
@@ -2403,8 +2669,7 @@ pub async fn usage_analytics(
             "source": { "durable": durable_count, "ringOnly": ring_only_count, "retentionDays": state.history_stats().retention_days },
             "byApiKeyScope": "lifetime",
     });
-    dashboard_cache_put(&state, cache_key, &body);
-    (StatusCode::OK, axum::Json(body)).into_response()
+    body
 }
 
 fn day_key(ts_ms: u128) -> String {
@@ -3269,30 +3534,48 @@ pub async fn history(
     // Same filters as /v1/logs, so a page can ask for one combo or one
     // provider instead of pulling the whole day and narrowing in the
     // browser. Predicates run in SQL; `total` is the pre-cap count.
-    let f_provider = params.get("provider").map(String::as_str).filter(|v| !v.is_empty());
-    let f_combo = params.get("combo").map(String::as_str).filter(|v| !v.is_empty());
+    let f_provider = params.get("provider").filter(|v| !v.is_empty()).cloned();
+    let f_combo = params.get("combo").filter(|v| !v.is_empty()).cloned();
     let f_model = params.get("model").map(|v| v.to_lowercase()).filter(|v| !v.is_empty());
     let f_errors = params.get("errors").map(|v| v == "true" || v == "1").unwrap_or(false);
-    let (entries, total) = state.history_query(
-        days,
-        f_provider,
-        f_combo,
-        f_model.as_deref(),
-        f_errors,
-        limit,
-    );
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "days": days,
-            "limit": limit,
-            "total": total,
-            "returned": entries.len(),
-            "writer": state.history_stats(),
-            "entries": entries,
-        })),
-    )
-        .into_response()
+    // SQL on a blocking thread: a 500-row page over 400k rows is
+    // milliseconds of sync work that must not occupy a tokio worker
+    // (home fires this beside chat dispatch).
+    let st = state.clone();
+    // Serialise the page directly in the blocking compute: routing
+    // 500 records through a serde_json::Value tree first doubled
+    // the allocation of the largest home response.
+    let body = tokio::task::spawn_blocking(move || {
+        let (entries, total) = st.history_query(
+            days,
+            f_provider.as_deref(),
+            f_combo.as_deref(),
+            f_model.as_deref(),
+            f_errors,
+            limit,
+        );
+        #[derive(serde::Serialize)]
+        struct HistoryPage<'a> {
+            days: u64,
+            limit: usize,
+            total: usize,
+            returned: usize,
+            writer: crate::history::HistoryStats,
+            entries: &'a [crate::history::HistoryRecord],
+        }
+        serde_json::to_vec(&HistoryPage {
+            days,
+            limit,
+            total,
+            returned: entries.len(),
+            writer: st.history_stats(),
+            entries: &entries,
+        })
+        .unwrap_or_else(|_| b"{}".to_vec())
+    })
+    .await
+    .unwrap_or_else(|_| b"{}".to_vec());
+    cached_json(bytes::Bytes::from(body))
 }
 
 pub async fn cache_health(
@@ -3306,38 +3589,47 @@ pub async fn cache_health(
     // Durable history, not the in-memory ring: the ring is empty after
     // a restart and never contains TS-imported rows, which made this
     // section read all zeros on a gateway with 283k imported requests.
-    let stats = state.compression_cache_stats();
-    let saved = stats.tokens_saved;
-    let prompt = stats.prompt_tokens.max(0) as u64;
-    let by_model: Vec<serde_json::Value> = stats
-        .by_model
-        .iter()
-        .map(|(model, requests, saved)| {
-            serde_json::json!({"model": model, "requests": requests, "tokensSaved": saved})
-        })
-        .collect();
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "semanticCache": {"enabled": false, "entries": 0, "hits": 0, "misses": 0,
-                              "reason": "semantic cache is not part of the Rust build"},
-            "promptCache": {"readTokens": stats.cache_read_tokens,
-                            "writeTokens": stats.cache_write_tokens,
-                            "readRequests": stats.cache_read_requests,
-                            "promptTokens": stats.prompt_tokens,
-                            "reuseRatioPct": if prompt > 0 { ((stats.cache_read_tokens.max(0) as f64 / prompt as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
-            "compression": {"requestsCompressed": stats.compressed_requests,
-                            "totalRequests": stats.total_requests,
-                            "tokensSaved": saved,
-                            "byModel": by_model},
-            "dedup": {"requestsCompressed": stats.compressed_requests,
-                      "tokensSaved": saved,
-                      "savedRatioPct": if prompt + saved.max(0) as u64 > 0 { ((saved.max(0) as f64 / (prompt + saved.max(0) as u64) as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
-            "sampled": stats.total_requests,
-            "source": "durable history (includes imported rows)",
-        })),
+    // Full-history aggregate, so it joins the single-flight dashboard
+    // cache: uncached, 16 concurrent home loads serialised 400k-row
+    // scans on the shared connection (perf gate: p50 over 1s, and
+    // every other surface queued behind it).
+    let body = cached_dashboard_body(
+        state,
+        "cache-health".to_string(),
+        &CACHE_HEALTH_COMPUTE_LOCK,
+        |state| {
+            let stats = state.compression_cache_stats();
+            let saved = stats.tokens_saved;
+            let prompt = stats.prompt_tokens.max(0) as u64;
+            let by_model: Vec<serde_json::Value> = stats
+                .by_model
+                .iter()
+                .map(|(model, requests, saved)| {
+                    serde_json::json!({"model": model, "requests": requests, "tokensSaved": saved})
+                })
+                .collect();
+            serde_json::json!({
+                "semanticCache": {"enabled": false, "entries": 0, "hits": 0, "misses": 0,
+                                  "reason": "semantic cache is not part of the Rust build"},
+                "promptCache": {"readTokens": stats.cache_read_tokens,
+                                "writeTokens": stats.cache_write_tokens,
+                                "readRequests": stats.cache_read_requests,
+                                "promptTokens": stats.prompt_tokens,
+                                "reuseRatioPct": if prompt > 0 { ((stats.cache_read_tokens.max(0) as f64 / prompt as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
+                "compression": {"requestsCompressed": stats.compressed_requests,
+                                "totalRequests": stats.total_requests,
+                                "tokensSaved": saved,
+                                "byModel": by_model},
+                "dedup": {"requestsCompressed": stats.compressed_requests,
+                          "tokensSaved": saved,
+                          "savedRatioPct": if prompt + saved.max(0) as u64 > 0 { ((saved.max(0) as f64 / (prompt + saved.max(0) as u64) as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
+                "sampled": stats.total_requests,
+                "source": "durable history (includes imported rows)",
+            })
+        },
     )
-        .into_response()
+    .await;
+    cached_json(body)
 }
 
 /// `GET /v1/endpoints` — the Endpoints page: active endpoints, local server
@@ -3351,8 +3643,7 @@ pub async fn endpoints_overview(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let catalog: serde_json::Value =
-        serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    let catalog = provider_catalog_value();
     let connected: Vec<String> = state
         .provider_runtime_snapshot()
         .into_iter()

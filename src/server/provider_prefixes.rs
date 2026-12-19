@@ -172,6 +172,9 @@ pub(crate) fn validate_provider_shape(provider: &str) -> Result<(), String> {
 pub struct ProviderPrefixStore {
     overrides: RwLock<BTreeMap<String, String>>,
     path: PathBuf,
+    /// Bumped on every mutation (in `persist`): dashboard caches
+    /// key on it so prefix edits show immediately, not after TTL.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl ProviderPrefixStore {
@@ -201,6 +204,7 @@ impl ProviderPrefixStore {
         Self {
             overrides: RwLock::new(overrides),
             path,
+            generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -397,7 +401,13 @@ impl ProviderPrefixStore {
         Ok(())
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn persist(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let payload = serde_json::to_string_pretty(map)
             .map_err(|e| format!("serialize provider prefixes failed: {e}"))?;
         crate::write_secret_file(&self.path, &payload)

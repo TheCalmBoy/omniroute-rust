@@ -796,40 +796,61 @@ pub async fn provider_connections_list(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let listed = state.provider_connections.list(true);
-    // The dashboard renders c.last_error (error badge, tile status, home
-    // attention) but nothing ever sent it, so a failing account looked
-    // healthy. Derive it from the request ring: the newest entry for the
-    // account decides — an error surfaces, a later success clears it.
-    let errors = last_errors_by_connection(&listed, &state.request_log_snapshot(500));
-    let conns: Vec<Value> = listed
-        .iter()
-        .map(|c| {
-            let mut v = conn_json(c);
-            if let Some((msg, at_ms)) = errors.get(&c.id) {
-                v["last_error"] = json!(msg);
-                v["last_error_at_ms"] = json!(at_ms);
+    // Borrow under the read lock and serialise one connection at a
+    // time on a blocking thread. The old path cloned every
+    // connection (synced model lists included, ~10k strings at
+    // Pedro scale) and built a whole-response Value tree per
+    // request; 16 concurrent polls were a visible slice of peak
+    // RSS. conn_json masks keys/proxy URLs and echoes OAuth status
+    // only, so borrowing unmasked rows leaks nothing.
+    let st = state.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        let ring = st.request_log_snapshot(500);
+        st.provider_connections.with_connections(|listed| {
+            // The dashboard renders c.last_error (error badge, tile
+            // status, home attention) but nothing ever sent it, so a
+            // failing account looked healthy. Derive it from the
+            // request ring: the newest entry for the account
+            // decides — an error surfaces, a later success clears it.
+            let errors = last_errors_by_connection(listed, &ring);
+            let mut out = Vec::with_capacity(64 * 1024);
+            out.extend_from_slice(b"{\"connections\":[");
+            for (i, c) in listed.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                let mut v = conn_json(c);
+                if let Some((msg, at_ms)) = errors.get(&c.id) {
+                    v["last_error"] = json!(msg);
+                    v["last_error_at_ms"] = json!(at_ms);
+                }
+                // Standing terminal verdict from real dispatch
+                // (cleared by a success or a credential edit).
+                // `auth_rejected` is the honest name for what the UI
+                // once wanted to call "banned": a 401/403 proves
+                // rejection, not a ban. `credits_exhausted` is only
+                // the literal 402 verdict, never a local quota window.
+                let verdict = st
+                    .circuits
+                    .account_verdict(&format!("{}#{}", c.provider, c.id));
+                v["auth_rejected"] = json!(
+                    verdict == Some(crate::router::circuit::AccountVerdict::AuthRejected)
+                );
+                v["credits_exhausted"] = json!(
+                    verdict == Some(crate::router::circuit::AccountVerdict::CreditsExhausted)
+                );
+                let _ = serde_json::to_writer(&mut out, &v);
             }
-            // Standing terminal verdict from real dispatch (cleared by a
-            // success or a credential edit). `auth_rejected` is the honest
-            // name for what the UI once wanted to call "banned": a 401/403
-            // proves rejection, not a ban. `credits_exhausted` is only the
-            // literal 402 verdict, never a local quota window.
-            let verdict = state
-                .circuits
-                .account_verdict(&format!("{}#{}", c.provider, c.id));
-            v["auth_rejected"] = json!(
-                verdict == Some(crate::router::circuit::AccountVerdict::AuthRejected)
-            );
-            v["credits_exhausted"] = json!(
-                verdict == Some(crate::router::circuit::AccountVerdict::CreditsExhausted)
-            );
-            v
+            out.extend_from_slice(b"]}");
+            out
         })
-        .collect();
+    })
+    .await
+    .unwrap_or_else(|_| b"{\"connections\":[]}".to_vec());
     (
         axum::http::StatusCode::OK,
-        axum::Json(json!({ "connections": conns })),
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
     )
         .into_response()
 }
