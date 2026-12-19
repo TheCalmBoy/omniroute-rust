@@ -46,8 +46,9 @@
 //! the entry lives. Fail-closed throughout: with no key, a wrong key, or
 //! a tampered vault file the vault is locked — masking still happens,
 //! nothing is written in plaintext, an undecryptable file is never
-//! overwritten, and a PUT selecting `encrypted` is refused with 422
-//! rather than silently downgraded. Losing or changing the key makes
+//! overwritten, and a PUT *switching into* `encrypted` while locked is
+//! refused with 422 rather than silently downgraded (edits that keep
+//! already-saved encrypted storage still save while locked). Losing or changing the key makes
 //! stored entries unrecoverable by design; delete the vault file to start
 //! fresh under a new key. The GET document carries a server-owned
 //! `vault` status object (`configured`, `key_source`, `locked`,
@@ -253,7 +254,12 @@ impl SecretRedactionStore {
     /// survive a PUT (a panel save must not zero the detection history).
     pub fn replace(&self, mut incoming: SecretRedactionConfig) -> Result<SecretRedactionConfig, ApiError> {
         validate(&incoming)?;
-        if incoming.storage == "encrypted" {
+        // Only *switching into* encrypted storage needs an unlocked
+        // vault. If encrypted is already the saved storage (e.g. a
+        // restart locked the vault), unrelated edits must still save:
+        // masking stays fail-closed while locked, so allowing the edit
+        // exposes nothing new.
+        if incoming.storage == "encrypted" && self.get().storage != "encrypted" {
             let vault = self.vault.lock().unwrap_or_else(|e| e.into_inner());
             if !vault.is_unlocked() {
                 return Err(ApiError::new(
@@ -404,6 +410,9 @@ struct PersistentVault {
     /// None no vault file yet.
     file_is_passphrase: Option<bool>,
     corrupt: bool,
+    /// Vault file exists but could not be read; a passphrase cannot
+    /// unlock it until the read problem is fixed.
+    unreadable: bool,
     failed_unlocks: u32,
     unlock_locked_until: u64,
 }
@@ -511,6 +520,7 @@ impl PersistentVault {
             vault_exists: file.is_some() || corrupt || read_error.is_some(),
             file_is_passphrase: file.as_ref().map(|f| f.kdf.is_some()),
             corrupt,
+            unreadable: read_error.is_some(),
             path,
             key_source: None,
             state: VaultState::Unconfigured,
@@ -638,7 +648,10 @@ impl PersistentVault {
     /// the vault right now (not for raw-key or corrupt vaults, and not
     /// while already unlocked).
     fn needs_passphrase(&self) -> bool {
-        !self.is_unlocked() && !self.corrupt && self.file_is_passphrase != Some(false)
+        !self.is_unlocked()
+            && !self.corrupt
+            && !self.unreadable
+            && self.file_is_passphrase != Some(false)
     }
 
     /// Create or unlock the vault with a settings-entered passphrase.
@@ -689,12 +702,13 @@ impl PersistentVault {
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
-                return Err(ApiError::new(
-                    500,
-                    format!("redaction vault file cannot be read: {e}"),
-                ))
+                self.unreadable = true;
+                self.vault_exists = true;
+                self.error = Some(format!("redaction vault file cannot be read: {e}"));
+                return Err(ApiError::new(500, self.error.clone().unwrap()));
             }
         };
+        self.unreadable = false;
         let Some(file) = file else {
             // First enable: this passphrase becomes the vault passphrase.
             if passphrase.chars().count() < 8 {
@@ -718,6 +732,10 @@ impl PersistentVault {
             if let Err(e) = self.persist() {
                 self.state = VaultState::Locked;
                 self.key_source = None;
+                // Roll the existence flags back too: no file was
+                // created, so status must not claim one exists.
+                self.vault_exists = false;
+                self.file_is_passphrase = None;
                 self.error = Some(format!("could not create the redaction vault file: {e}"));
                 return Err(ApiError::new(500, self.error.clone().unwrap()));
             }
@@ -2368,8 +2386,14 @@ mod tests {
             doc["vault"]["error"].as_str().unwrap().contains("unrecoverable"),
             "{doc}"
         );
-        // Selecting encrypted under the wrong key is refused, and the
-        // undecryptable file is byte-identical afterwards.
+        // Encrypted is already the saved storage, so keeping it while
+        // locked saves (unrelated edits must not be gated on unlock);
+        // switching away and back into encrypted under the wrong key
+        // is refused. Either way the undecryptable file is untouched.
+        wrong.replace(encrypted_cfg()).unwrap();
+        let mut ram = encrypted_cfg();
+        ram.storage = "ram".into();
+        wrong.replace(ram).unwrap();
         assert_eq!(wrong.replace(encrypted_cfg()).unwrap_err().status, 422);
         let (_, vault) = encrypted_request(&wrong, "", &format!("use {secret} again"));
         assert_eq!(std::fs::read(&vault_path).unwrap(), sealed_before);
@@ -2541,6 +2565,13 @@ mod tests {
         assert_eq!(doc["vault"]["locked"], true);
         assert_eq!(doc["vault"]["needs_passphrase"], true);
         assert_eq!(doc["vault"]["configured"], true);
+        // Already-encrypted storage + locked vault: an unrelated edit
+        // (TTL) still saves; only switching into encrypted is gated.
+        let mut edit = restarted.get();
+        assert_eq!(edit.storage, "encrypted");
+        edit.vault_ttl_hours = 48;
+        restarted.replace(edit).unwrap();
+        assert_eq!(restarted.get().vault_ttl_hours, 48);
         let sealed_before = std::fs::read(dir.path().join(VAULT_FILE_NAME)).unwrap();
         assert_eq!(
             restarted.unlock_vault("wrong passphrase".into()).unwrap_err().status,
@@ -2617,6 +2648,43 @@ mod tests {
             restarted.unlock_vault("any passphrase".into()).unwrap_err().status,
             422
         );
+    }
+
+    #[test]
+    fn unreadable_vault_does_not_ask_for_passphrase() {
+        // A directory where the vault file belongs reads as an I/O
+        // error, not "no vault": status must not offer a passphrase
+        // field that can only fail.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(VAULT_FILE_NAME)).unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        let doc = store.document();
+        assert_eq!(doc["vault"]["vault_exists"], true);
+        assert_eq!(doc["vault"]["needs_passphrase"], false);
+        assert!(doc["vault"]["error"].as_str().unwrap().contains("cannot be read"), "{doc}");
+        assert_eq!(
+            store.unlock_vault("any passphrase".into()).unwrap_err().status,
+            500
+        );
+        assert_eq!(store.document()["vault"]["needs_passphrase"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_vault_create_rolls_back_existence_flags() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = store.unlock_vault("settings passphrase".into());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if result.is_err() {
+            // Skipped when running as root, where 0o500 still writes.
+            let doc = store.document();
+            assert_eq!(doc["vault"]["vault_exists"], false, "{doc}");
+            assert_eq!(doc["vault"]["configured"], false, "{doc}");
+            assert_eq!(doc["vault"]["needs_passphrase"], true, "{doc}");
+        }
     }
 
     #[test]
