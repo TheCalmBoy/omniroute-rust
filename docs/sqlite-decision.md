@@ -1,5 +1,13 @@
 # SQLite vs JSON: decision
 
+> **Superseded 2026-12-19.** A benchmark spike (200k records: 7-day
+> aggregate 1466 ms JSONL vs 122 ms SQLite, recent-100 2254 ms vs 0.1 ms,
+> disk 113 MB vs 23 MB) fired this document's own query trigger, and
+> request history + audit moved to `history.db` (WAL, synchronous=NORMAL,
+> normalised columns). Configuration stays JSON, exactly as recommended
+> below. See `catchup/SQLITE-HISTORY.md`. The analysis below is kept as
+> the record of the earlier decision.
+
 **Recommendation: do not adopt SQLite now. Keep JSON for configuration, keep the
 JSONL day files for request history, and re-open this only if one of the
 triggers below fires.**

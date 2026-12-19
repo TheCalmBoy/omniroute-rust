@@ -780,7 +780,7 @@ pub async fn logs_export(
     let mut source = state.request_log_snapshot(1000);
     // Durable first when asked, and automatically when the ring is empty: after
     // a restart the ring holds nothing, so the export came out as a header row
-    // even though the JSONL day files were full. `durable=1`/`source=durable`
+    // even though durable history was full. `durable=1`/`source=durable`
     // makes the choice explicit for a caller that wants disk regardless.
     let wants_durable = q.has("durable") || q.get("source") == Some("durable") || source.is_empty();
     if wants_durable {
@@ -1168,12 +1168,13 @@ fn audit_page(
     (matched.into_iter().skip(offset).take(limit).cloned().collect(), total)
 }
 
-/// `GET /v1/audit` — management-action audit ring (parity: audit-log page).
+/// `GET /v1/audit` — management-action audit log (parity: audit-log page).
 /// Same pagination contract as `/v1/logs` (`limit`/`offset`/`total`/
-/// `has_more`/`next_offset`); the whole ring is scanned before filtering —
-/// the old `limit * 4` pre-truncation dropped matches older than that window
-/// while reporting nothing about it. `ring_entries`/`ring_capacity` name
-/// the retained window; older history lives in the durable daily JSONL.
+/// `has_more`/`next_offset`). In SQLite mode the page is a SQL query over
+/// the whole retained audit table (`source: "sqlite"`), so matches older
+/// than the 500-entry ring are found; in JSONL fallback the whole ring is
+/// scanned before filtering (`source: "ring"`). `ring_entries`/
+/// `ring_capacity` name the in-memory window either way.
 pub async fn audit(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1186,9 +1187,23 @@ pub async fn audit(
     let q = Query::from_uri(&uri);
     let limit: usize = q.parse("limit").unwrap_or(200).clamp(1, 1000);
     let offset: usize = q.parse("offset").unwrap_or(0);
-    let entries = state.audit_snapshot(crate::state::AUDIT_LOG_CAPACITY);
-    let ring_entries = entries.len();
-    let (page, total) = audit_page(&entries, &q, offset, limit);
+    let ring_entries = state.audit_snapshot(crate::state::AUDIT_LOG_CAPACITY).len();
+    let actions = q.list("action");
+    let ok = q.get("ok").map(|v| v == "true" || v == "1");
+    let (page, total, source) = match state.audit_page(
+        &actions,
+        ok,
+        q.get("q"),
+        offset,
+        limit,
+    ) {
+        Some((page, total)) => (page, total, "sqlite"),
+        None => {
+            let entries = state.audit_snapshot(crate::state::AUDIT_LOG_CAPACITY);
+            let (page, total) = audit_page(&entries, &q, offset, limit);
+            (page, total, "ring")
+        }
+    };
     let returned = page.len();
     let has_more = offset.saturating_add(returned) < total;
     (
@@ -1203,6 +1218,7 @@ pub async fn audit(
             "next_offset": if has_more { Some(offset + returned) } else { None },
             "ring_entries": ring_entries,
             "ring_capacity": crate::state::AUDIT_LOG_CAPACITY,
+            "source": source,
         })),
     )
         .into_response()
@@ -1823,7 +1839,7 @@ fn parse_analytics_range(raw: Option<&str>) -> Result<AnalyticsRange, String> {
     })
 }
 
-/// Entries for an analytics window, oldest first: the durable JSONL history
+/// Entries for an analytics window, oldest first: the durable SQLite history
 /// plus any ring entries not yet flushed to it.
 ///
 /// Neither source alone is complete. The ring forgets past its capacity and
@@ -2804,8 +2820,8 @@ pub async fn quota_share(
 /// `GET /v1/history?days=N&limit=M` — durable request history from disk.
 ///
 /// `/v1/logs` reads the 500-entry ring buffer: it forgets after 500 requests and
-/// loses everything on restart. This reads the append-only JSONL day files
-/// instead, so it survives restarts and covers whole UTC days.
+/// loses everything on restart. This queries `history.db` instead (legacy
+/// JSONL in fallback), so it survives restarts and covers whole UTC days.
 ///
 /// `days` counts back from today (default 1 = today only, max 365);
 /// `limit` caps returned rows, newest first (default 5000). `total` reports how
@@ -2830,26 +2846,21 @@ pub async fn history(
         .unwrap_or(5000)
         .clamp(1, 200_000);
 
-    let mut entries = state.recent_history(days);
-    // Same filters as /v1/logs, so a page can ask for one combo or one provider
-    // instead of pulling the whole day and narrowing in the browser. Applied
-    // before the limit, so filtering cannot truncate the caller's window.
+    // Same filters as /v1/logs, so a page can ask for one combo or one
+    // provider instead of pulling the whole day and narrowing in the
+    // browser. Predicates run in SQL; `total` is the pre-cap count.
     let f_provider = params.get("provider").map(String::as_str).filter(|v| !v.is_empty());
     let f_combo = params.get("combo").map(String::as_str).filter(|v| !v.is_empty());
     let f_model = params.get("model").map(|v| v.to_lowercase()).filter(|v| !v.is_empty());
     let f_errors = params.get("errors").map(|v| v == "true" || v == "1").unwrap_or(false);
-    if f_provider.is_some() || f_combo.is_some() || f_model.is_some() || f_errors {
-        entries.retain(|e| {
-            f_provider.map_or(true, |p| e.provider.as_deref() == Some(p))
-                && f_combo.map_or(true, |c| e.combo.as_deref() == Some(c))
-                && f_model.as_deref().map_or(true, |m| e.model.to_lowercase().contains(m))
-                && (!f_errors || e.status >= 400)
-        });
-    }
-    // Newest first, matching the ring-backed endpoints.
-    entries.reverse();
-    let total = entries.len();
-    entries.truncate(limit);
+    let (entries, total) = state.history_query(
+        days,
+        f_provider,
+        f_combo,
+        f_model.as_deref(),
+        f_errors,
+        limit,
+    );
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({

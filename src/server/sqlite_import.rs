@@ -1939,6 +1939,7 @@ pub fn import_sqlite(
         created_at_ms: crate::server::security::now_ms(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         files,
+        history_db: None,
     };
     let restore = backup::restore(data_dir, &backup, false).map_err(|e| ImportError {
         status: 400,

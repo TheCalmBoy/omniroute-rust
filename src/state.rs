@@ -287,8 +287,8 @@ pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
     TokenUsage::default()
 }
 
-/// Capacity of the in-memory audit ring. The durable copy is the daily
-/// JSONL under `<data_dir>/audit/`; the ring is only the recent window the
+/// Capacity of the in-memory audit ring. The durable copy is the audit
+/// table in `<data_dir>/history.db`; the ring is only the recent window the
 /// dashboard reads, so occupancy against this cap says how much of that
 /// window is currently retained in memory — not how much history exists.
 pub const AUDIT_LOG_CAPACITY: usize = 500;
@@ -334,8 +334,6 @@ pub struct AppState {
     /// Snapshot file + debounce state for `model_aggregates`.
     aggregates_file: std::path::PathBuf,
     aggregates_save: std::sync::Mutex<(bool, u64)>,
-    /// Append-only daily audit JSONL directory (`<data_dir>/audit/`).
-    audit_dir: std::path::PathBuf,
     pub request_log_total: std::sync::atomic::AtomicU64,
     pub request_log_failures: std::sync::atomic::AtomicU64,
     /// dashboard auth (session tokens + password hash + change handler)
@@ -433,7 +431,7 @@ pub fn effective_selection_config(
 
 const MAX_AGGREGATES: usize = 4096;
 const AGGREGATES_SAVE_THROTTLE_MS: u64 = 5_000;
-const AUDIT_RETENTION_DAYS: u64 = crate::history::DEFAULT_RETENTION_DAYS;
+const AUDIT_RETENTION_DAYS: u64 = crate::history::AUDIT_RETENTION_DAYS;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PersistedAggregate {
@@ -474,7 +472,7 @@ fn load_model_aggregates(
     }
     let mut map: std::collections::HashMap<(String, String), ModelAggregate> =
         std::collections::HashMap::new();
-    for record in crate::history::read_recent(&history.dir(), AUDIT_RETENTION_DAYS) {
+    for record in history.recent(AUDIT_RETENTION_DAYS) {
         if record.combo_known {
             if let (Some(combo), Some(model)) = (record.combo, record.routed_model) {
                 if map.len() < MAX_AGGREGATES || map.contains_key(&(combo.clone(), model.clone())) {
@@ -488,34 +486,16 @@ fn load_model_aggregates(
     map
 }
 
-/// Restore the newest 500 audit entries from daily JSONL and prune files
-/// past retention. Unparsable lines are skipped (crash-truncated tail).
-fn load_audit_log(dir: &std::path::Path) -> std::collections::VecDeque<AuditEntry> {
-    let _ = crate::history::prune(dir, AUDIT_RETENTION_DAYS);
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
-    let mut out: std::collections::VecDeque<AuditEntry> = std::collections::VecDeque::new();
-    for file in files {
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            for line in text.lines() {
-                if let Ok(entry) = serde_json::from_str::<AuditEntry>(line) {
-                    out.push_back(entry);
-                    while out.len() > AUDIT_LOG_CAPACITY {
-                        out.pop_front();
-                    }
-                }
-            }
-        }
-    }
-    out
+/// Restore the newest audit entries from the durable store (SQLite, or
+/// legacy JSONL in fallback) into the ring, oldest first.
+fn load_audit_log(
+    history: &crate::history::HistoryWriter,
+) -> std::collections::VecDeque<AuditEntry> {
+    history
+        .audit_recent(AUDIT_LOG_CAPACITY)
+        .into_iter()
+        .rev()
+        .collect()
 }
 
 impl AppState {
@@ -661,8 +641,7 @@ impl AppState {
         }
         let aggregates_file = data_dir_for_stores.join("model-aggregates.json");
         let model_aggregates = load_model_aggregates(&aggregates_file, &history);
-        let audit_dir = data_dir_for_stores.join("audit");
-        let audit_log = load_audit_log(&audit_dir);
+        let audit_log = load_audit_log(&history);
         Self {
             config,
             registry,
@@ -677,7 +656,6 @@ impl AppState {
             model_aggregates: std::sync::Mutex::new(model_aggregates),
             aggregates_file,
             aggregates_save: std::sync::Mutex::new((false, 0)),
-            audit_dir,
             request_log_total: std::sync::atomic::AtomicU64::new(0),
             request_log_failures: std::sync::atomic::AtomicU64::new(0),
             auth: auth_store,
@@ -1096,10 +1074,38 @@ impl AppState {
 
     /// Persisted history for the last `days` UTC days, oldest first.
     ///
-    /// This reads files, so it is for reporting endpoints rather than the hot
+    /// This queries the durable store, so it is for reporting endpoints rather than the hot
     /// path. Prefer [`Self::request_log_snapshot`] for "what is happening now".
     pub fn recent_history(&self, days: u64) -> Vec<crate::history::HistoryRecord> {
-        crate::history::read_recent(&self.history.dir(), days)
+        self.history.recent(days)
+    }
+
+    /// Filtered durable history, newest first with pre-cap total
+    /// (`/v1/history`); predicates run in SQL when SQLite is live.
+    pub fn history_query(
+        &self,
+        days: u64,
+        provider: Option<&str>,
+        combo: Option<&str>,
+        model_substr_lower: Option<&str>,
+        errors_only: bool,
+        limit: usize,
+    ) -> (Vec<crate::history::HistoryRecord>, usize) {
+        self.history
+            .query(days, provider, combo, model_substr_lower, errors_only, limit)
+    }
+
+    /// Filtered audit page from SQL when available; `None` means the
+    /// caller pages the in-memory ring (JSONL fallback / tests).
+    pub fn audit_page(
+        &self,
+        actions: &[&str],
+        ok: Option<bool>,
+        text: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Option<(Vec<AuditEntry>, usize)> {
+        self.history.audit_page(actions, ok, text, offset, limit)
     }
 
     /// Writer health: lines written, lines dropped, files pruned.
@@ -1120,24 +1126,10 @@ impl AppState {
             detail: detail.into().chars().take(512).collect(),
             ok,
         };
-        // Append-only daily JSONL, synchronous: management actions are
-        // rare (not the request hot path) and an audit record that can
-        // vanish in a crash window is worth little.
-        if std::fs::create_dir_all(&self.audit_dir).is_ok() {
-            use std::io::Write;
-            let file = self
-                .audit_dir
-                .join(format!("{}.jsonl", crate::history::day_key(entry.ts_ms)));
-            if let Ok(line) = serde_json::to_string(&entry) {
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&file)
-                {
-                    let _ = writeln!(f, "{line}");
-                }
-            }
-        }
+        // Durable copy first, synchronously (SQLite insert, or legacy
+        // JSONL append in fallback): management actions are rare and an
+        // audit record that can vanish in a crash window is worth little.
+        self.history.record_audit(&entry);
         if let Ok(mut q) = self.audit_log.lock() {
             q.push_back(entry);
             while q.len() > AUDIT_LOG_CAPACITY {
@@ -1198,6 +1190,7 @@ impl AppState {
 
     /// Force-persist aggregates + quota/ratelimit usage (shutdown hook).
     pub fn flush_persisted_state(&self) {
+        self.history.flush();
         self.maybe_save_aggregates(true);
         self.quota.flush_usage();
         self.ratelimit.flush(crate::router::quota::now_ms());
@@ -2143,7 +2136,7 @@ mod tests {
         );
         std::fs::write(
             audit_dir.join(format!("{today}.jsonl")),
-            "{truncated\n{\"ts_ms\":1,\"action\":\"x\",\"detail\":\"y\",\"ok\":true}\n",
+            &format!("{{truncated\n{{\"ts_ms\":{},\"action\":\"x\",\"detail\":\"y\",\"ok\":true}}\n", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()),
         )
         .unwrap();
         let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
