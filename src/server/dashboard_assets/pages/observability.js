@@ -736,7 +736,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           .filter(([k]) => !BUCKETS.includes(k));
         const shownQ = all.slice(0, cap);
         for (const v of filters[group]) {
-          if (!shownQ.some(([k]) => k === v)) shownQ.push([v, 0]);
+          if (!shownQ.some(([k]) => k === v)) {
+            shownQ.push(all.find(([k]) => k === v) || [v, 0]);
+          }
         }
         if (!shownQ.length) return null;
         const more = Math.max(0, facetDistinct(group) - shownQ.length,
