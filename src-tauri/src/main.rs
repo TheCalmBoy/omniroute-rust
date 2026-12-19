@@ -29,7 +29,7 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
-const DEFAULT_PORT: u16 = 20128;
+const DEFAULT_PORT: u16 = 20129;
 /// Gateway version this shell was packaged with; a mismatch is a tray
 /// warning, not a hard failure.
 const EXPECTED_VERSION: &str = env!("CARGO_PKG_VERSION");

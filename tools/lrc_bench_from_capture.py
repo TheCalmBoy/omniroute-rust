@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 
 CAPTURE = sys.argv[1] if len(sys.argv) > 1 else "/tmp/lrc-split/plain.jsonl"
-BASE = sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:20128"
+BASE = sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:20129"
 KEY = sys.argv[3] if len(sys.argv) > 3 else ""
 MODEL = sys.argv[4] if len(sys.argv) > 4 else "opencode-go/deepseek-v4.1-flash"
 PROFILES = (sys.argv[5] if len(sys.argv) > 5 else "conservative,balanced,aggressive,extreme").split(",")

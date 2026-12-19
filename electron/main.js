@@ -15,7 +15,7 @@ const path = require("path");
 const { spawn } = require("child_process");
 const http = require("http");
 
-const PORT = Number(process.env.OMNIROUTE_PORT || process.env.PORT || 20128);
+const PORT = Number(process.env.OMNIROUTE_PORT || process.env.PORT || 20129);
 const HOST = "127.0.0.1";
 const DASHBOARD_URL = `http://${HOST}:${PORT}/dashboard`;
 const HEALTH_URL = `http://${HOST}:${PORT}/healthz`;

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const DEFAULT_PORT: u16 = 20128;
+pub const DEFAULT_PORT: u16 = 20129;
 
 pub fn is_usable_api_key(value: &str) -> bool {
     let value = value.trim().to_ascii_lowercase();
@@ -924,7 +924,7 @@ impl Config {
                 .or_else(|| env.get(k).cloned().filter(|v| !v.trim().is_empty()))
         };
 
-        // port: CLI --port > PORT env > toml > 20128
+        // port: CLI --port > PORT env > toml > 20129
         let toml_path = data_dir.join("omniroute.toml");
         let toml_file: TomlFile = if toml_path.exists() {
             let text = std::fs::read_to_string(&toml_path)?;

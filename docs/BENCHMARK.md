@@ -21,7 +21,7 @@
 
 > Re-run **2026-10-29** on the current build — omniroute-rust **v1.1.7** (commit
 > `f9502e0`) vs the same original npm v3.8.50 — with dedicated bench instances;
-> the live service port (20128) is never used. Both sides were booted **fresh**
+> the live service port (20129) is never used. Both sides were booted **fresh**
 > (new data dir, no prior load) right before their own run, so RSS starts from
 > the real idle baseline. Raw artefacts: `/tmp/omni-bench-results6/`
 > (`*.rss` = per-scenario RSS samples, `*_f.json` = loadgen output).

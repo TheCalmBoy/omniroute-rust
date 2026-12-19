@@ -17,7 +17,7 @@ npm start            # add -- --no-sandbox on some Linux setups
 
 The shell:
 
-- reuses a gateway already listening on `:20128` (or `OMNIROUTE_PORT`)
+- reuses a gateway already listening on `:20129` (or `OMNIROUTE_PORT`)
 - spawns `../target/release/omniroute serve --no-open` otherwise
 - waits for `/healthz` readiness (up to 60s) before loading the window
 - restarts the gateway if it crashes (parity: ServerSupervisor)

@@ -20,8 +20,8 @@
 
 ## Run and configure
 
-- Safe local run: `OMNIROUTE_DATA_DIR=$(mktemp -d) ./target/release/omniroute serve --port 20129`.
-- Defaults: `127.0.0.1:20128`, data dir `~/.omniroute-rust`. Data dir override: `OMNIROUTE_DATA_DIR`, then `DATA_DIR` (first wins). Never point a local or benchmark run at the live data dir.
+- Safe local run: `OMNIROUTE_DATA_DIR=$(mktemp -d) ./target/release/omniroute serve --port 20130`.
+- Defaults: `127.0.0.1:20129`, data dir `~/.omniroute-rust`. Data dir override: `OMNIROUTE_DATA_DIR`, then `DATA_DIR` (first wins). Never point a local or benchmark run at the live data dir.
 - `omniroute stop` reads `$DATA_DIR/omniroute.pid`; set the same data dir as the process you intend to stop.
 - Config layering (first wins): `$DATA_DIR/provider-credentials.json`, `$DATA_DIR/omniroute.toml`, `.env` in `$DATA_DIR` -> `~/.omniroute-rust` -> cwd, then process environment. Do not create `.env` in the repo.
 - `/v1/*` requires a Bearer key when `OMNIROUTE_API_KEY` or a dashboard-issued key is configured; management endpoints use a dashboard `sess_*` session or an admin key. The first dashboard password is `CHANGEME` until changed (`OMNIROUTE_ADMIN_PASSWORD` can pin it). Change it; never commit or echo it.

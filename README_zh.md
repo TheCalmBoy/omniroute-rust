@@ -77,18 +77,18 @@ cargo build --release
 export OPENAI_API_KEY=sk-...
 export ANTHROPIC_API_KEY=sk-ant-...
 
-# 启动（默认端口 20128）
+# 启动（默认端口 20129）
 ./target/release/omniroute serve
 
 # 或自定义端口
 ./target/release/omniroute serve --port 3000
 
 # 使用（OpenAI 客户端）
-curl http://127.0.0.1:20128/v1/chat/completions \
+curl http://127.0.0.1:20129/v1/chat/completions \
   -d '{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}'
 
 # Anthropic 客户端
-curl http://127.0.0.1:20128/v1/messages \
+curl http://127.0.0.1:20129/v1/messages \
   -d '{"model":"anthropic/claude-sonnet-4-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
@@ -109,7 +109,7 @@ curl http://127.0.0.1:20128/v1/messages \
 
 ```toml
 [server]
-port = 20128
+port = 20129
 
 [[combos]]
 name = "coding"
@@ -132,7 +132,7 @@ models = ["claude-sonnet-4-5"] # 可选：命中这些模型时使用该 combo
 
 ```bash
 omniroute serve [--port N] [--host ADDR] [--no-open]  # 启动网关（默认子命令）
-omniroute status [--port N]                # pid + /healthz 探活（默认 20128）
+omniroute status [--port N]                # pid + /healthz 探活（默认 20129）
 omniroute stop                             # 通过 pidfile 停止
 omniroute models [--port N]                # GET /v1/models
 omniroute providers [--port N]             # GET /v1/providers（连接健康度）
@@ -148,7 +148,7 @@ omniroute reset-password [--password X | --password-stdin]  # 重置仪表盘管
 ```bash
 cargo build --release --example mock_upstream --example loadgen
 ./target/release/examples/mock_upstream 9900 &            # 高性能 mock upstream
-./target/release/examples/loadgen --url http://127.0.0.1:20128/v1/chat/completions \
+./target/release/examples/loadgen --url http://127.0.0.1:20129/v1/chat/completions \
   --mode json|sse|get --concurrency 64 --duration 6 --model "openai-compatible-bench/mock-model"
 # 输出：requests / rps / p50 / p95 / p99 / errors
 ```
@@ -165,7 +165,7 @@ cargo clippy --all-targets   # 退出码 0，仍有既有警告
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `PORT` | 20128 | 主端口（`--port` 可覆盖） |
+| `PORT` | 20129 | 主端口（`--port` 可覆盖） |
 | `OMNIROUTE_API_KEY` | 无 | 设置后 /v1/* 需要 Bearer 鉴权 |
 | `REQUEST_TIMEOUT_MS` | 600000 | 上游总超时 |
 | `FETCH_CONNECT_TIMEOUT_MS` | 30000 | 连接超时 |

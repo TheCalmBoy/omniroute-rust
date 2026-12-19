@@ -35,7 +35,7 @@ Methodology and full data: [docs/BENCHMARK.md](docs/BENCHMARK.md).
 - **Multimodal**: image input in chat across all three upstream formats (`image_url` verbatim for openai-format, claude base64/url blocks, gemini inlineData/fileData); generation surfaces via single-provider passthrough — `/v1/images/{generations,edits,upscale}`, `/v1/audio/{transcriptions,translations,speech}` (multipart raw passthrough), `/v1/videos`, `/v1/videos/generations`, `/v1/music/generations`, `/v1/speech-to-text`, `/v1/text-to-speech`, `/v1/ocr`, `/v1/files`, `/v1/batches` (+ `GET /v1/batches`, `GET /v1/batches/{id}`) (provider via `provider/model` prefix, multipart `model` field, or `x-omniroute-provider` header)
 - **Anthropic-native API**: `/v1/messages`, `/v1/messages/count_tokens` (claude wire format in/out, auto-translated to the target provider)
 - **Health endpoints**: `/healthz`, `/readyz`, `/livez`, `/api/health(/ping)`; unknown paths return an OpenAI-shaped JSON 404 (never HTML)
-- **MCP server (read-only)**: `POST /mcp` (streamable-HTTP style JSON-RPC 2.0, stateless) plus `omniroute mcp` over stdio, sharing one handler. Tools: `list_models`, `list_combos`, `usage_summary`, `health`, `selection_stats`, `quota_learned` — all read-only, no credential material in any output, every `tools/call` audit-logged. HTTP access is management-gated (dashboard session, `admin`-role API key, or the static master key as `Authorization: Bearer …`); an ordinary inference key is not enough. Point an MCP client at `http://<gateway-host>:20128/mcp` with that header, or spawn `omniroute mcp` locally (snapshot view of the local data dir; HTTP is the live one)
+- **MCP server (read-only)**: `POST /mcp` (streamable-HTTP style JSON-RPC 2.0, stateless) plus `omniroute mcp` over stdio, sharing one handler. Tools: `list_models`, `list_combos`, `usage_summary`, `health`, `selection_stats`, `quota_learned` — all read-only, no credential material in any output, every `tools/call` audit-logged. HTTP access is management-gated (dashboard session, `admin`-role API key, or the static master key as `Authorization: Bearer …`); an ordinary inference key is not enough. Point an MCP client at `http://<gateway-host>:20129/mcp` with that header, or spawn `omniroute mcp` locally (snapshot view of the local data dir; HTTP is the live one)
 - **Multi-provider**: 151 built-in providers by default (25 hand-written + 122 bulk-extracted plain-HTTP API-key entries in openai/openai-responses/claude/gemini formats + the `codex`/`antigravity` subscription OAuth executors + 4 search providers `tavily`/`exa`/`brave`/`serper`); `ollama`/`lmstudio` local lanes register only with `OMNIROUTE_ENABLE_LOCAL_AI=1` (153 total), plus dynamic `openai-compatible-*` / `anthropic-compatible-*` / `anthropic-compatible-cc-*` families (see [docs/PARITY.md §2](docs/PARITY.md))
 - **Combo routing strategies**: priority (failover)/round-robin/fill-first/weighted/random/least-used/p2c/cost-optimized/context-optimized/lkgp/auto/smart/decision (13 canonical; aliases incl. `cache-optimized`/`quota-weighted`/`reset-aware`/`reset-window` → `smart`, `context` → `context-optimized`). `smart` is the cache-aware account selection (session/prefix-hash cache affinity + quota headroom + load + latency, hard filters first); `decision` is a deterministic, no-extra-model-call scorer over request features (capabilities, context, cost, load, free/paid) that fails open to `smart` ordering, with an opt-in Artificial Analysis quality term (`OMNIROUTE_ARTIFICIAL_ANALYSIS_API_KEY`, unset = off; see [docs/aa-quality.md](docs/aa-quality.md)); `MAX_GLOBAL_ATTEMPTS=30`, `MAX_COMBO_DEPTH=3`, 10-minute combo loop safety timeout. A combo **step** may be a `provider`, a `provider/model` (both with an optional `=weight`), **another combo by name**, or an **`auto/*` virtual combo** (e.g. `coding-free → auto/free`): nested steps expand in place at request time, bounded by `MAX_COMBO_DEPTH` and cycle-checked; `POST /v1/combos/managed` echoes the expanded list as `resolved`, and the dashboard combo builder offers auto virtual combos and existing combos in the step picker
 - **Search + generic OAuth refresh**: normalized `POST /v1/search` (`search/auto` failover, combo targets, or `tavily/search`/`exa/search`/`brave/search`/`serper/search`; see [docs/search-oauth.md](docs/search-oauth.md)); OAuth provider connections auto-refresh expired access tokens from a stored refresh token (no login flows in the gateway)
@@ -89,18 +89,18 @@ cargo build --release
 export OPENAI_API_KEY=sk-...
 export ANTHROPIC_API_KEY=sk-ant-...
 
-# Start (default port 20128)
+# Start (default port 20129)
 ./target/release/omniroute serve
 
 # Or with a custom port
 ./target/release/omniroute serve --port 3000
 
 # Use (OpenAI clients)
-curl http://127.0.0.1:20128/v1/chat/completions \
+curl http://127.0.0.1:20129/v1/chat/completions \
   -d '{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}'
 
 # Anthropic clients
-curl http://127.0.0.1:20128/v1/messages \
+curl http://127.0.0.1:20129/v1/messages \
   -d '{"model":"anthropic/claude-sonnet-4-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
@@ -111,17 +111,17 @@ Model strings support three shapes: `provider/model` (e.g. `openai/gpt-4o`), bar
 A multi-stage `Containerfile` (Rust build → small Debian runtime, non-root,
 `/healthz` healthcheck) and a `compose.yaml` for Podman Compose are included.
 State lives in the `omniroute-data` named volume mounted at `/data`; the port
-is published on `127.0.0.1:20128` only, so the dashboard is not LAN-exposed.
+is published on `127.0.0.1:20129` only, so the dashboard is not LAN-exposed.
 
 ```bash
 # Build + start (from the repo root)
 podman compose up -d --build
 
-# Dashboard: http://127.0.0.1:20128/dashboard
+# Dashboard: http://127.0.0.1:20129/dashboard
 # First login password is CHANGEME — change it immediately, or set
 # OMNIROUTE_ADMIN_PASSWORD (and optionally OMNIROUTE_API_KEY) in your shell
 # or a .env file next to compose.yaml before the first start.
-curl -fsS http://127.0.0.1:20128/healthz
+curl -fsS http://127.0.0.1:20129/healthz
 
 podman compose logs -f     # follow logs
 podman compose ps          # status incl. health
@@ -137,7 +137,7 @@ Without Compose:
 ```bash
 podman build -t omniroute-rust .
 podman run -d --name omniroute --restart unless-stopped \
-  -p 127.0.0.1:20128:20128 -v omniroute-data:/data omniroute-rust
+  -p 127.0.0.1:20129:20129 -v omniroute-data:/data omniroute-rust
 # update: podman build -t omniroute-rust . && podman rm -f omniroute, then re-run
 ```
 
@@ -163,7 +163,7 @@ Example `omniroute.toml` (full example: [examples/omniroute.toml](examples/omnir
 
 ```toml
 [server]
-port = 20128
+port = 20129
 
 [[combos]]
 name = "coding"
@@ -186,7 +186,7 @@ models = ["claude-sonnet-4-5"] # optional: only route these models through the c
 
 ```bash
 omniroute serve [--port N] [--host ADDR] [--no-open]  # start the gateway (default subcommand; --no-open accepted for supervisors, gateway never auto-opens a browser)
-omniroute status [--port N]                # pid + /healthz probe (default port 20128)
+omniroute status [--port N]                # pid + /healthz probe (default port 20129)
 omniroute stop                             # stop via pidfile
 omniroute models [--port N]                # GET /v1/models
 omniroute providers [--port N]             # GET /v1/providers (connection health)
@@ -202,7 +202,7 @@ omniroute reset-password [--password X | --password-stdin]  # reset dashboard ad
 ```bash
 cargo build --release --example mock_upstream --example loadgen
 ./target/release/examples/mock_upstream 9900 &            # high-performance mock upstream
-./target/release/examples/loadgen --url http://127.0.0.1:20128/v1/chat/completions \
+./target/release/examples/loadgen --url http://127.0.0.1:20129/v1/chat/completions \
   --mode json|sse|get --concurrency 64 --duration 6 --model "openai-compatible-bench/mock-model"
 # Output: requests / rps / p50 / p95 / p99 / errors
 ```
@@ -219,7 +219,7 @@ cargo clippy --all-targets   # exits 0; pre-existing warnings remain (not -D war
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PORT` | 20128 | Main port (`--port` > `PORT` > `[server] port` in toml > 20128) |
+| `PORT` | 20129 | Main port (`--port` > `PORT` > `[server] port` in toml > 20129) |
 | `HOST` | 127.0.0.1 | Bind address (`--host` > `HOST` > `[server] host`) |
 | `OMNIROUTE_MAX_BODY_BYTES` | 33554432 (32 MiB) | Request body cap for the whole router (`[server] max_body_bytes` in toml is the fallback) |
 | `OMNIROUTE_ADMIN_PASSWORD` | unset | Pins the dashboard admin password on every boot (otherwise first-install default `CHANGEME` until changed) |

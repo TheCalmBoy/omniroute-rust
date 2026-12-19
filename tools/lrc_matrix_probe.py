@@ -12,7 +12,7 @@ import sys
 import urllib.error
 import urllib.request
 
-BASE = "http://127.0.0.1:20128"
+BASE = "http://127.0.0.1:20129"
 BODY = sys.argv[1] if len(sys.argv) > 1 else "/tmp/cmp.json"
 N = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 

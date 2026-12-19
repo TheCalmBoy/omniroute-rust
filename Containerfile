@@ -1,7 +1,7 @@
 # omniroute-rust — Podman image (also builds with Docker).
 #
 #   podman build -t omniroute-rust .
-#   podman run -d --name omniroute -p 127.0.0.1:20128:20128 \
+#   podman run -d --name omniroute -p 127.0.0.1:20129:20129 \
 #     -v omniroute-data:/data omniroute-rust
 #
 # Or just: podman compose up -d --build   (see compose.yaml)
@@ -46,18 +46,18 @@ COPY --from=build /usr/local/bin/omniroute /usr/local/bin/omniroute
 # publish the port on 127.0.0.1 on the host unless LAN access is wanted —
 # see compose.yaml. All state (credentials, config, usage) lives in /data.
 ENV HOST=0.0.0.0 \
-    PORT=20128 \
+    PORT=20129 \
     OMNIROUTE_DATA_DIR=/data \
     HOME=/data
 
 USER omniroute
 WORKDIR /data
 VOLUME ["/data"]
-EXPOSE 20128
+EXPOSE 20129
 
 # The gateway handles SIGTERM gracefully, so it can run as PID 1 directly.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-  CMD-SHELL curl -fsS "http://127.0.0.1:${PORT:-20128}/healthz" || exit 1
+  CMD-SHELL curl -fsS "http://127.0.0.1:${PORT:-20129}/healthz" || exit 1
 
 ENTRYPOINT ["omniroute"]
 CMD ["serve"]

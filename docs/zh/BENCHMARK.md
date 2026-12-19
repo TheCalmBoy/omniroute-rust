@@ -18,7 +18,7 @@
 ## 2. 结果总览
 
 > **2026-10-29 重跑**：Rust 版 **v1.1.7**（commit `f9502e0`）对同一原版 npm v3.8.50。
-> 基准实例使用独立端口，**绝不占用线上服务端口 20128**；两侧在各自压测前均**全新启动**
+> 基准实例使用独立端口，**绝不占用线上服务端口 20129**；两侧在各自压测前均**全新启动**
 > （新数据目录、无历史负载），RSS 自真实空闲基线起算。原始数据：`/tmp/omni-bench-results6/`
 > （`*.rss` 为逐场景 RSS 采样，`*_f.json` 为 loadgen 输出）。
 
@@ -91,7 +91,7 @@ cargo build --release
 # 2) 启动 mock upstream（:9900）
 ./target/release/examples/mock_upstream 9900 &
 
-# 3) Rust 网关使用「仅基准」端口（切勿占用线上 20128），把基准 provider 指向 mock，
+# 3) Rust 网关使用「仅基准」端口（切勿占用线上 20129），把基准 provider 指向 mock，
 #    并与原版使用同一个 API key 与同一组限流参数
 mkdir -p /tmp/omni-bench-rs6 && cat > /tmp/omni-bench-rs6/provider-credentials.json <<'JSON'
 {"providers":{"openai-compatible-bench":{"apiKey":"bench-upstream",

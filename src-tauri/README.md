@@ -3,7 +3,7 @@
 Desktop shell replacing `electron/`: window + tray + gateway supervisor +
 autostart, using the OS webview (WebKitGTK on Linux). The gateway stays a
 separate process — the shell spawns `omniroute serve --no-open`, waits for
-`/healthz`, and loads the embedded dashboard from `127.0.0.1:20128`. A
+`/healthz`, and loads the embedded dashboard from `127.0.0.1:20129`. A
 healthy gateway already running (e.g. the systemd user service) is reused
 and never killed by the shell.
 
@@ -16,7 +16,7 @@ cd src-tauri && cargo run --release
 
 Gateway binary lookup: `$OMNIROUTE_BINARY`, next to the shell executable,
 `/usr/bin/omniroute`, then `PATH`. Port: `$OMNIROUTE_PORT` / `$PORT`,
-default 20128. `--hidden` starts straight to tray (autostart uses it).
+default 20129. `--hidden` starts straight to tray (autostart uses it).
 
 ## Install (Arch)
 
