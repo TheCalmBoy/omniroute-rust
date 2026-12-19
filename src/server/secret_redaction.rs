@@ -32,12 +32,15 @@
 //! `lossy` keeps nothing restorable (vault mode then behaves as
 //! placeholder). `encrypted` persists label→secret entries in
 //! `$DATA_DIR/secret-redaction-vault.json`, sealed with ChaCha20-Poly1305
-//! under a key the operator supplies through the process environment —
-//! `OMNIROUTE_REDACTION_VAULT_PASSPHRASE` (PBKDF2-HMAC-SHA256, 600k
-//! iterations, random salt in the vault header) or
-//! `OMNIROUTE_REDACTION_VAULT_KEY` (base64/hex, exactly 32 bytes). The key
-//! is never stored beside the vault, never logged, and never accepted
-//! over the API. Entries are scoped to the requesting API key, expire
+//! under a passphrase the operator sets in the dashboard settings when
+//! enabling the vault (`POST …/vault/unlock`, operator session only;
+//! PBKDF2-HMAC-SHA256, 600k iterations, random salt in the vault header),
+//! or supplied through the process environment —
+//! `OMNIROUTE_REDACTION_VAULT_PASSPHRASE`, or
+//! `OMNIROUTE_REDACTION_VAULT_KEY` (base64/hex, exactly 32 bytes). The
+//! derived key lives in memory only: never stored beside the vault and
+//! never logged, so a restart leaves a settings-unlocked vault locked
+//! until the passphrase is entered again in settings. Entries are scoped to the requesting API key, expire
 //! after `vault_ttl_hours`, and are capped in count and size. A label
 //! minted in one request restores in a later request (same owner) while
 //! the entry lives. Fail-closed throughout: with no key, a wrong key, or
@@ -48,7 +51,8 @@
 //! stored entries unrecoverable by design; delete the vault file to start
 //! fresh under a new key. The GET document carries a server-owned
 //! `vault` status object (`configured`, `key_source`, `locked`,
-//! `entries`, `ttl_hours`, `max_entries`, `error`) for the dashboard.
+//! `vault_exists`, `needs_passphrase`, `entries`, `ttl_hours`,
+//! `max_entries`, `error`) for the dashboard.
 //!
 //! Masking runs at the server layer, before compression, translation,
 //! cache-affinity hashing and dispatch, so labels — never secrets — are
@@ -255,9 +259,7 @@ impl SecretRedactionStore {
                 return Err(ApiError::new(
                     422,
                     vault.error.clone().unwrap_or_else(|| {
-                        format!(
-                            "storage \"encrypted\" needs a vault key: set {VAULT_PASSPHRASE_ENV} (a passphrase) or {VAULT_KEY_ENV} (base64/hex 32-byte key) in the gateway process environment and restart; the key is never stored beside the vault"
-                        )
+                        "storage \"encrypted\" needs an unlocked vault: enter the vault passphrase in settings, or set a vault key in the gateway process environment and restart; the key is never stored beside the vault".into()
                     }),
                 ));
             }
@@ -267,6 +269,24 @@ impl SecretRedactionStore {
         *guard = incoming.clone();
         self.persist(&guard);
         Ok(incoming)
+    }
+
+    /// Unlock (or first-time create) the persistent vault with a
+    /// passphrase entered in settings. The derived key stays in memory
+    /// only; a restart locks the vault again.
+    pub fn unlock_vault(&self, passphrase: String) -> Result<(), ApiError> {
+        self.vault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unlock_with_passphrase(passphrase)
+    }
+
+    /// Lock a settings-unlocked vault, wiping the in-memory key.
+    pub fn lock_vault(&self) -> Result<(), ApiError> {
+        self.vault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lock()
     }
 
     fn record_detections(&self, types: &[String]) {
@@ -307,9 +327,10 @@ const VAULT_MAX_SECRET_BYTES: usize = 16 * 1024;
 const VAULT_PBKDF2_ITERATIONS: u32 = 600_000;
 const VAULT_AAD: &[u8] = b"omniroute-redaction-vault:v1";
 
-/// Operator-supplied vault key material. Read from the process
-/// environment only — never from the data dir, so the key cannot end up
-/// stored beside the vault it opens.
+/// Operator-supplied vault key material from the process environment.
+/// The settings passphrase path derives the same way but keeps the key
+/// in memory only; neither is ever read from the data dir, so the key
+/// cannot end up stored beside the vault it opens.
 enum KeyMaterial {
     Passphrase(String),
     RawKey(String),
@@ -373,9 +394,18 @@ enum VaultState {
 
 struct PersistentVault {
     path: PathBuf,
+    /// "passphrase" | "key" (environment) | "settings" (entered in the
+    /// dashboard, memory only) | None.
     key_source: Option<&'static str>,
     state: VaultState,
     error: Option<String>,
+    vault_exists: bool,
+    /// Some(true) passphrase vault, Some(false) raw-key vault,
+    /// None no vault file yet.
+    file_is_passphrase: Option<bool>,
+    corrupt: bool,
+    failed_unlocks: u32,
+    unlock_locked_until: u64,
 }
 
 fn now_secs() -> u64 {
@@ -468,59 +498,67 @@ impl PersistentVault {
         // Bounded by construction (512 entries × 16 KiB secrets, base64);
         // anything larger is not a vault this gateway wrote.
         let oversized = std::fs::metadata(&path).is_ok_and(|m| m.len() > 16 * 1024 * 1024);
-        let file: Option<VaultFile> = match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<VaultFile>(&text) {
-                Ok(f) if !oversized && f.version == 1 => Some(f),
-                _ => {
-                    return Self {
-                        path,
-                        key_source: None,
-                        state: VaultState::Locked,
-                        error: Some(
-                            "redaction vault file is corrupt; it will not be overwritten — delete it to start fresh"
-                                .into(),
-                        ),
-                    }
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Self {
-                    path,
-                    key_source: None,
-                    state: VaultState::Locked,
-                    error: Some(format!("redaction vault file cannot be read: {e}")),
-                }
-            }
-        };
-        let Some(material) = material else {
-            return Self {
-                path,
-                key_source: None,
-                state: VaultState::Unconfigured,
-                error: file.as_ref().map(|_| {
-                    format!(
-                        "a redaction vault file exists but no key is configured; set {VAULT_PASSPHRASE_ENV} or {VAULT_KEY_ENV} in the gateway environment"
-                    )
-                }),
+        let (file, corrupt, read_error): (Option<VaultFile>, bool, Option<String>) =
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match serde_json::from_str::<VaultFile>(&text) {
+                    Ok(f) if !oversized && f.version == 1 => (Some(f), false, None),
+                    _ => (None, true, None),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false, None),
+                Err(e) => (None, false, Some(format!("redaction vault file cannot be read: {e}"))),
             };
+        let mut vault = Self {
+            vault_exists: file.is_some() || corrupt || read_error.is_some(),
+            file_is_passphrase: file.as_ref().map(|f| f.kdf.is_some()),
+            corrupt,
+            path,
+            key_source: None,
+            state: VaultState::Unconfigured,
+            error: None,
+            failed_unlocks: 0,
+            unlock_locked_until: 0,
+        };
+        if corrupt {
+            vault.state = VaultState::Locked;
+            vault.error = Some(
+                "redaction vault file is corrupt; it will not be overwritten — delete it to start fresh"
+                    .into(),
+            );
+            vault.warn_locked();
+            return vault;
+        }
+        if let Some(error) = read_error {
+            vault.state = VaultState::Locked;
+            vault.error = Some(error);
+            vault.warn_locked();
+            return vault;
+        }
+        let Some(material) = material else {
+            vault.error = file.as_ref().map(|f| {
+                if f.kdf.is_some() {
+                    "a redaction vault file exists but no key is configured; enter its passphrase in settings to unlock it".into()
+                } else {
+                    format!(
+                        "a redaction vault file exists but no key is configured; it was created with a raw key, so set {VAULT_KEY_ENV} in the gateway environment"
+                    )
+                }
+            });
+            return vault;
         };
         let (key_source, key, kdf) = match &material {
             KeyMaterial::RawKey(text) => {
                 if file.as_ref().is_some_and(|f| f.kdf.is_some()) {
-                    return Self::locked(
-                        path,
+                    return vault.locked_with(
                         Some("key"),
                         format!(
-                            "this vault was created with a passphrase; {VAULT_KEY_ENV} cannot open it — set {VAULT_PASSPHRASE_ENV} instead"
+                            "this vault was created with a passphrase; {VAULT_KEY_ENV} cannot open it — enter the passphrase in settings or set {VAULT_PASSPHRASE_ENV} instead"
                         ),
                     );
                 }
                 match parse_raw_key(text) {
                     Some(key) => ("key", key, None),
                     None => {
-                        return Self::locked(
-                            path,
+                        return vault.locked_with(
                             Some("key"),
                             format!(
                                 "{VAULT_KEY_ENV} must be base64 or hex encoding of exactly 32 bytes"
@@ -531,8 +569,7 @@ impl PersistentVault {
             }
             KeyMaterial::Passphrase(pass) => {
                 if file.as_ref().is_some_and(|f| f.kdf.is_none()) {
-                    return Self::locked(
-                        path,
+                    return vault.locked_with(
                         Some("passphrase"),
                         format!(
                             "this vault was created with a raw key; {VAULT_PASSPHRASE_ENV} cannot open it — set {VAULT_KEY_ENV} instead"
@@ -548,8 +585,7 @@ impl PersistentVault {
                             (salt, kdf.iterations)
                         }
                         _ => {
-                            return Self::locked(
-                                path,
+                            return vault.locked_with(
                                 Some("passphrase"),
                                 "redaction vault KDF header is corrupt; it will not be overwritten — delete the vault file to start fresh".into(),
                             )
@@ -571,8 +607,7 @@ impl PersistentVault {
                 match opened {
                     Some(entries) => entries,
                     None => {
-                        return Self::locked(
-                            path,
+                        return vault.locked_with(
                             Some(key_source),
                             "redaction vault cannot be decrypted: wrong key/passphrase, or the file was tampered with. Stored entries are unrecoverable without the original key; delete the vault file to start fresh".into(),
                         )
@@ -580,25 +615,188 @@ impl PersistentVault {
                 }
             }
         };
-        Self {
-            path,
-            key_source: Some(key_source),
-            state: VaultState::Unlocked {
-                key,
-                kdf,
-                entries,
-            },
-            error: None,
+        vault.key_source = Some(key_source);
+        vault.state = VaultState::Unlocked { key, kdf, entries };
+        vault
+    }
+
+    fn warn_locked(&self) {
+        if let Some(error) = &self.error {
+            tracing::warn!(path = %self.path.display(), "secret-redaction vault locked: {error}");
         }
     }
 
-    fn locked(path: PathBuf, key_source: Option<&'static str>, error: String) -> Self {
-        tracing::warn!(path = %path.display(), "secret-redaction vault locked: {error}");
-        Self {
-            path,
-            key_source,
-            state: VaultState::Locked,
-            error: Some(error),
+    fn locked_with(mut self, key_source: Option<&'static str>, error: String) -> Self {
+        self.key_source = key_source;
+        self.state = VaultState::Locked;
+        self.error = Some(error);
+        self.warn_locked();
+        self
+    }
+
+    /// Whether entering a passphrase in settings can create or unlock
+    /// the vault right now (not for raw-key or corrupt vaults, and not
+    /// while already unlocked).
+    fn needs_passphrase(&self) -> bool {
+        !self.is_unlocked() && !self.corrupt && self.file_is_passphrase != Some(false)
+    }
+
+    /// Create or unlock the vault with a settings-entered passphrase.
+    /// The passphrase is consumed and wiped; only the derived key is
+    /// kept, in memory. Repeated wrong passphrases throttle.
+    fn unlock_with_passphrase(&mut self, mut passphrase: String) -> Result<(), ApiError> {
+        let result = self.unlock_inner(&passphrase);
+        // Best-effort wipe of our copy; the request body bytes are the
+        // caller's and are dropped with the handler.
+        unsafe { passphrase.as_bytes_mut().fill(0) };
+        result
+    }
+
+    fn unlock_inner(&mut self, passphrase: &str) -> Result<(), ApiError> {
+        if self.is_unlocked() {
+            return Err(ApiError::new(409, "the redaction vault is already unlocked"));
+        }
+        if self.corrupt {
+            return Err(ApiError::new(
+                422,
+                self.error.clone().unwrap_or_else(|| "redaction vault file is corrupt".into()),
+            ));
+        }
+        let now = now_secs();
+        if now < self.unlock_locked_until {
+            return Err(ApiError::new(
+                429,
+                "too many wrong vault passphrases; wait a minute and try again",
+            ));
+        }
+        if passphrase.is_empty() || passphrase.len() > 1024 {
+            return Err(ApiError::new(400, "vault passphrase must be 1 to 1024 characters"));
+        }
+        // Re-read the file: it is the truth about what kind of vault
+        // this is, whatever state we cached at startup.
+        let file: Option<VaultFile> = match std::fs::read_to_string(&self.path) {
+            Ok(text) => match serde_json::from_str::<VaultFile>(&text) {
+                Ok(f) if f.version == 1 => Some(f),
+                _ => {
+                    self.corrupt = true;
+                    self.vault_exists = true;
+                    self.state = VaultState::Locked;
+                    self.error = Some(
+                        "redaction vault file is corrupt; it will not be overwritten — delete it to start fresh".into(),
+                    );
+                    return Err(ApiError::new(422, self.error.clone().unwrap()));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(ApiError::new(
+                    500,
+                    format!("redaction vault file cannot be read: {e}"),
+                ))
+            }
+        };
+        let Some(file) = file else {
+            // First enable: this passphrase becomes the vault passphrase.
+            if passphrase.chars().count() < 8 {
+                return Err(ApiError::new(
+                    400,
+                    "vault passphrase must be at least 8 characters",
+                ));
+            }
+            let salt = random_bytes::<16>().to_vec();
+            let key = derive_key(passphrase, &salt, VAULT_PBKDF2_ITERATIONS);
+            self.state = VaultState::Unlocked {
+                key,
+                kdf: Some((salt, VAULT_PBKDF2_ITERATIONS)),
+                entries: Vec::new(),
+            };
+            self.key_source = Some("settings");
+            self.error = None;
+            self.vault_exists = true;
+            self.file_is_passphrase = Some(true);
+            self.failed_unlocks = 0;
+            if let Err(e) = self.persist() {
+                self.state = VaultState::Locked;
+                self.key_source = None;
+                self.error = Some(format!("could not create the redaction vault file: {e}"));
+                return Err(ApiError::new(500, self.error.clone().unwrap()));
+            }
+            return Ok(());
+        };
+        self.vault_exists = true;
+        self.file_is_passphrase = Some(file.kdf.is_some());
+        let Some(kdf) = &file.kdf else {
+            return Err(ApiError::new(
+                422,
+                format!(
+                    "this vault was created with a raw key; a passphrase cannot open it — set {VAULT_KEY_ENV} in the gateway environment instead"
+                ),
+            ));
+        };
+        let (salt, iterations) = match unb64(&kdf.salt) {
+            Some(salt)
+                if (8..=64).contains(&salt.len()) && (1..=5_000_000).contains(&kdf.iterations) =>
+            {
+                (salt, kdf.iterations)
+            }
+            _ => {
+                self.corrupt = true;
+                self.state = VaultState::Locked;
+                self.error = Some(
+                    "redaction vault KDF header is corrupt; it will not be overwritten — delete the vault file to start fresh".into(),
+                );
+                return Err(ApiError::new(422, self.error.clone().unwrap()));
+            }
+        };
+        let key = derive_key(passphrase, &salt, iterations);
+        let opened = unb64(&file.nonce)
+            .zip(unb64(&file.ciphertext))
+            .and_then(|(nonce, ct)| open_sealed(&key, &nonce, &ct))
+            .and_then(|plain| serde_json::from_slice::<Vec<VaultEntry>>(&plain).ok());
+        match opened {
+            Some(entries) => {
+                self.state = VaultState::Unlocked {
+                    key,
+                    kdf: Some((salt, iterations)),
+                    entries,
+                };
+                self.key_source = Some("settings");
+                self.error = None;
+                self.failed_unlocks = 0;
+                Ok(())
+            }
+            None => {
+                self.failed_unlocks += 1;
+                if self.failed_unlocks >= 5 {
+                    self.unlock_locked_until = now + 60;
+                    self.failed_unlocks = 0;
+                }
+                self.state = VaultState::Locked;
+                Err(ApiError::new(401, "wrong vault passphrase"))
+            }
+        }
+    }
+
+    /// Lock a settings-unlocked vault. Environment-unlocked vaults can
+    /// only be locked by restarting without the environment key.
+    fn lock(&mut self) -> Result<(), ApiError> {
+        match &mut self.state {
+            VaultState::Unlocked { key, .. } => {
+                if self.key_source != Some("settings") {
+                    return Err(ApiError::new(
+                        409,
+                        "this vault was unlocked from the gateway environment; restart without the environment key to lock it",
+                    ));
+                }
+                key.fill(0);
+                self.state = VaultState::Locked;
+                self.key_source = None;
+                self.error = Some(
+                    "vault locked; enter its passphrase in settings to unlock it".into(),
+                );
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -615,9 +813,11 @@ impl PersistentVault {
             _ => Value::Null,
         };
         json!({
-            "configured": self.key_source.is_some(),
+            "configured": self.key_source.is_some() || self.vault_exists,
             "key_source": self.key_source,
             "locked": !self.is_unlocked(),
+            "vault_exists": self.vault_exists,
+            "needs_passphrase": self.needs_passphrase(),
             "entries": entries,
             "ttl_hours": ttl_hours,
             "max_entries": VAULT_MAX_ENTRIES,
@@ -626,6 +826,8 @@ impl PersistentVault {
     }
 
     fn persist(&self) -> Result<(), String> {
+        // Callers that create the file set vault_exists themselves;
+        // this only seals.
         let VaultState::Unlocked { key, kdf, entries } = &self.state else {
             return Err("vault is locked".into());
         };
@@ -1712,6 +1914,13 @@ pub async fn put_config(
         Ok(c) => c,
         Err(e) => return ApiError::new(400, format!("invalid JSON body: {e}")).into(),
     };
+    if patch.contains_key("passphrase") || patch.contains_key("vault_passphrase") {
+        return ApiError::new(
+            400,
+            "the vault passphrase is not a config field; POST it to /v1/security/secret-redaction/vault/unlock",
+        )
+        .into();
+    }
     // Merge onto the current document: a panel sending only what changed
     // must not reset the rest to defaults.
     let incoming = match merge_put(&state.secret_redaction.get(), &patch) {
@@ -1729,6 +1938,61 @@ pub async fn put_config(
                 true,
             );
             (axum::http::StatusCode::OK, axum::Json(state.secret_redaction.document())).into_response()
+        }
+        Err(e) => e.into(),
+    }
+}
+
+/// `POST /v1/security/secret-redaction/vault/unlock` — create or
+/// unlock the encrypted vault with the passphrase entered in settings.
+/// Operator session only: an admin API key must not set or guess the
+/// vault passphrase. The passphrase is never stored or logged.
+pub async fn unlock_vault(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Response {
+    if let Err(e) = crate::server::auth::require_operator(&state, &headers, "vault passphrase") {
+        return e.into();
+    }
+    #[derive(Deserialize)]
+    struct UnlockBody {
+        passphrase: String,
+    }
+    let body: UnlockBody = match serde_json::from_slice(&bytes) {
+        Ok(b) => b,
+        Err(_) => {
+            return ApiError::new(400, "body must be {\"passphrase\": \"…\"}").into();
+        }
+    };
+    match state.secret_redaction.unlock_vault(body.passphrase) {
+        Ok(()) => {
+            state.audit("security.secret_redaction_vault_unlock", "unlocked", true);
+            (axum::http::StatusCode::OK, axum::Json(state.secret_redaction.document()))
+                .into_response()
+        }
+        Err(e) => {
+            state.audit(
+                "security.secret_redaction_vault_unlock",
+                format!("refused status={}", e.status),
+                false,
+            );
+            e.into()
+        }
+    }
+}
+
+/// `POST /v1/security/secret-redaction/vault/lock` — lock a
+/// settings-unlocked vault, wiping the in-memory key.
+pub async fn lock_vault(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = crate::server::auth::require_operator(&state, &headers, "vault passphrase") {
+        return e.into();
+    }
+    match state.secret_redaction.lock_vault() {
+        Ok(()) => {
+            state.audit("security.secret_redaction_vault_lock", "locked", true);
+            (axum::http::StatusCode::OK, axum::Json(state.secret_redaction.document()))
+                .into_response()
         }
         Err(e) => e.into(),
     }
@@ -2042,7 +2306,7 @@ mod tests {
         let no_key = SecretRedactionStore::with_key_material(dir.path(), None);
         let err = no_key.replace(encrypted_cfg()).unwrap_err();
         assert_eq!(err.status, 422);
-        assert!(err.message.contains(VAULT_PASSPHRASE_ENV), "{}", err.message);
+        assert!(err.message.contains("passphrase in settings"), "{}", err.message);
         assert_eq!(no_key.get().storage, "ram", "refused PUT changes nothing");
         let doc = no_key.document();
         assert_eq!(doc["vault"]["configured"], false);
@@ -2228,9 +2492,131 @@ mod tests {
         assert_eq!(no_key.get().storage, "encrypted");
         assert!(no_key.get().enabled);
         let doc = no_key.document();
-        assert_eq!(doc["vault"]["configured"], false);
+        assert_eq!(doc["vault"]["configured"], true, "vault file exists");
         assert_eq!(doc["vault"]["locked"], true);
+        assert_eq!(doc["vault"]["needs_passphrase"], true);
         assert!(doc["vault"]["error"].as_str().unwrap().contains("no key is configured"));
+    }
+
+    #[test]
+    fn settings_passphrase_creates_unlocks_and_relocks_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "sk-proj-settingsvaultsecret1234567890";
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        let doc = store.document();
+        assert_eq!(doc["vault"]["vault_exists"], false);
+        assert_eq!(doc["vault"]["needs_passphrase"], true);
+        assert_eq!(doc["vault"]["configured"], false);
+        // Encrypted storage is refused until the passphrase is set.
+        assert_eq!(store.replace(encrypted_cfg()).unwrap_err().status, 422);
+        // First enable sets the passphrase; too short is refused and
+        // creates nothing.
+        assert_eq!(store.unlock_vault("short".into()).unwrap_err().status, 400);
+        assert!(!dir.path().join(VAULT_FILE_NAME).exists());
+        store.unlock_vault("settings passphrase".into()).unwrap();
+        let doc = store.document();
+        assert_eq!(doc["vault"]["key_source"], "settings");
+        assert_eq!(doc["vault"]["locked"], false);
+        assert_eq!(doc["vault"]["vault_exists"], true);
+        assert_eq!(doc["vault"]["needs_passphrase"], false);
+        // Already unlocked is a conflict, not a silent re-key.
+        assert_eq!(
+            store.unlock_vault("settings passphrase".into()).unwrap_err().status,
+            409
+        );
+        store.replace(encrypted_cfg()).unwrap();
+        let (masked, _) = encrypted_request(&store, "key_1", &format!("use {secret} please"));
+        let label = masked
+            .split_whitespace()
+            .find(|w| w.starts_with("[SECRET:"))
+            .unwrap()
+            .to_string();
+        let on_disk = std::fs::read_to_string(dir.path().join(VAULT_FILE_NAME)).unwrap();
+        assert!(!on_disk.contains("settings passphrase"), "passphrase never on disk");
+        assert!(!on_disk.contains(secret));
+
+        // Restart: no environment key, vault locked, settings can unlock.
+        let restarted = SecretRedactionStore::with_key_material(dir.path(), None);
+        let doc = restarted.document();
+        assert_eq!(doc["vault"]["locked"], true);
+        assert_eq!(doc["vault"]["needs_passphrase"], true);
+        assert_eq!(doc["vault"]["configured"], true);
+        let sealed_before = std::fs::read(dir.path().join(VAULT_FILE_NAME)).unwrap();
+        assert_eq!(
+            restarted.unlock_vault("wrong passphrase".into()).unwrap_err().status,
+            401
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(VAULT_FILE_NAME)).unwrap(),
+            sealed_before,
+            "wrong passphrase never overwrites the vault"
+        );
+        restarted.unlock_vault("settings passphrase".into()).unwrap();
+        let (_, vault) = encrypted_request(&restarted, "key_1", "what was that key?");
+        assert_eq!(
+            vault.restore_text(&format!("it was {label}")),
+            format!("it was {secret}")
+        );
+
+        // Lock wipes the in-memory key; unlock restores access.
+        restarted.lock_vault().unwrap();
+        assert_eq!(restarted.document()["vault"]["locked"], true);
+        assert_eq!(restarted.document()["vault"]["key_source"], Value::Null);
+        restarted.unlock_vault("settings passphrase".into()).unwrap();
+        assert_eq!(restarted.document()["vault"]["locked"], false);
+    }
+
+    #[test]
+    fn settings_unlock_throttles_and_rejects_raw_key_vaults() {
+        // Low-iteration vault file so five wrong attempts stay fast.
+        let dir = tempfile::tempdir().unwrap();
+        let salt = random_bytes::<16>().to_vec();
+        let key = derive_key("right passphrase", &salt, 1);
+        let (nonce, ciphertext) = seal(&key, b"[]");
+        let file = VaultFile {
+            version: 1,
+            kdf: Some(VaultKdf {
+                algo: "pbkdf2-hmac-sha256".into(),
+                salt: b64(&salt),
+                iterations: 1,
+            }),
+            nonce: b64(&nonce),
+            ciphertext: b64(&ciphertext),
+        };
+        std::fs::write(
+            dir.path().join(VAULT_FILE_NAME),
+            serde_json::to_string(&file).unwrap(),
+        )
+        .unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        for _ in 0..5 {
+            assert_eq!(
+                store.unlock_vault("wrong passphrase".into()).unwrap_err().status,
+                401
+            );
+        }
+        // Even the right passphrase is throttled after repeated failures.
+        assert_eq!(
+            store.unlock_vault("right passphrase".into()).unwrap_err().status,
+            429
+        );
+
+        // A raw-key vault cannot be opened by a settings passphrase.
+        let dir = tempfile::tempdir().unwrap();
+        let raw = SecretRedactionStore::with_key_material(
+            dir.path(),
+            Some(KeyMaterial::RawKey(b64(&[9u8; 32]))),
+        );
+        raw.replace(encrypted_cfg()).unwrap();
+        encrypted_request(&raw, "", "sk-proj-rawkeyvaultsecret1234567890");
+        // Environment-unlocked vaults cannot be locked from settings.
+        assert_eq!(raw.lock_vault().unwrap_err().status, 409);
+        let restarted = SecretRedactionStore::with_key_material(dir.path(), None);
+        assert_eq!(restarted.document()["vault"]["needs_passphrase"], false);
+        assert_eq!(
+            restarted.unlock_vault("any passphrase".into()).unwrap_err().status,
+            422
+        );
     }
 
     #[test]

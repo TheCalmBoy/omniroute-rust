@@ -171,6 +171,36 @@ pub fn require(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), crate::
     }
 }
 
+/// Operator gate for surfaces that read or replace live state (backup,
+/// vault passphrase): a **valid session token** only, plus the local-dev
+/// default when the server is unconfigured. Deliberately excludes admin
+/// API keys and the master key — a scope-limited key holder must not
+/// reach these surfaces.
+pub fn require_operator(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    surface: &str,
+) -> Result<(), crate::errors::ApiError> {
+    if session_token(headers)
+        .map(|t| state.auth.session_valid(&t))
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let keys_empty = state.api_keys.list().iter().all(|k| !k.enabled);
+    if state.config.api_key.is_none() && keys_empty && !state.auth.login_enabled {
+        return Ok(()); // local-dev default, same policy as management
+    }
+    Err(crate::errors::ApiError::new(
+        if bearer(headers).is_some() { 403 } else { 401 },
+        if bearer(headers).is_some() {
+            format!("an API key is not accepted for {surface}: log in via /v1/auth/login")
+        } else {
+            format!("operator access required for {surface}: log in via /v1/auth/login")
+        },
+    ))
+}
+
 /// Management check (Err shape identical to `require`).
 pub fn require_management(
     state: &Arc<AppState>,

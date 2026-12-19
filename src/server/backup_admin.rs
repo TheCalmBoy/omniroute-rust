@@ -326,47 +326,14 @@ fn list_snapshots(data_dir: &Path) -> Vec<Snapshot> {
 
 // ── auth ──────────────────────────────────────────────────────────────────
 
-/// Operator gate for anything that reads or replaces live state.
-///
-/// Accepts a **valid session token** only, plus the local-dev default when the
-/// server is unconfigured. Deliberately excludes admin API keys and the master
-/// key: either one plus a full backup would let a scope-limited holder read
-/// every provider credential, and a restore would let that same holder wipe
-/// them. That is the boundary upstream draws with `requireOperatorCredential`.
+/// Operator gate: session token only (see `auth::require_operator`).
+/// Backup reads/replaces every provider credential, so admin API keys
+/// and the master key are deliberately excluded.
 fn require_operator(
     state: &Arc<AppState>,
     headers: &HeaderMap,
 ) -> Result<(), ApiError> {
-    if crate::server::auth::session_token(headers)
-        .map(|t| state.auth.session_valid(&t))
-        .unwrap_or(false)
-    {
-        return Ok(());
-    }
-    let keys_empty = state.api_keys.list().iter().all(|k| !k.enabled);
-    if state.config.api_key.is_none()
-        && keys_empty
-        && !state.auth.login_enabled
-    {
-        // Local-dev default, same policy as `management_allowed`'s fallback but
-        // without the API key branch: an admin key must not reach this surface.
-        return Ok(());
-    }
-    Err(ApiError::new(
-        if crate::server::auth::bearer_of(headers).is_some() {
-            // A credential was presented but is the wrong kind for this
-            // surface: a scope problem, so 403 rather than 401.
-            403
-        } else {
-            // Nothing was presented: the caller has not authenticated yet.
-            401
-        },
-        if crate::server::auth::bearer_of(headers).is_some() {
-            "an API key is not accepted for backup: log in via /v1/auth/login"
-        } else {
-            "operator access required for backup: log in via /v1/auth/login"
-        },
-    ))
+    crate::server::auth::require_operator(state, headers, "backup")
 }
 
 // ── handlers ──────────────────────────────────────────────────────────────
