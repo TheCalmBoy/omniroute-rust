@@ -26,7 +26,10 @@
 //!
 //! The encryption key arrives per-request (header, or extracted from an
 //! uploaded `server.env`/`.env`) and is never logged or stored. The uploaded
-//! database streams to a temp file and is opened read-only; only the config tables are read, call logs never load.
+//! database streams to a temp file and is opened read-only; config tables
+//! plus the usage tables are read (selected columns only — call-log bodies
+//! never load). Usage rows land in `history.db`, deduped on a content
+//! hash, so re-importing the same backup inserts nothing twice.
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -89,6 +92,9 @@ pub struct TableCounts {
     pub combos: usize,
     pub api_keys: usize,
     pub settings: usize,
+    /// Usage rows (`usage_history`, or `call_logs` when that is all the
+    /// database carries) mapped into `history.db`.
+    pub usage_history: usize,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -683,6 +689,8 @@ struct Mapped {
     api_keys: Vec<ApiKeyEntry>,
     settings_patch: Vec<(String, Value)>,
     system_prompt: Option<String>,
+    usage: Vec<crate::history::HistoryRecord>,
+    usage_source: Option<&'static str>,
     counts: TableCounts,
     imported: TableCounts,
     skipped: Vec<Skipped>,
@@ -1354,6 +1362,272 @@ fn map_api_keys(decryptor: &mut Decryptor, rows: &[Row], mapped: &mut Mapped) {
 
 /// Settings keys this gateway has an equivalent for. Everything else in the
 /// TS settings namespace is counted and reported once, not silently dropped.
+/// Usage rows are operator-scale-plus: a busy gateway writes one per
+/// request, so the config-table row cap does not apply. This bound only
+/// stops a pathological file from exhausting memory while mapping.
+const MAX_USAGE_ROWS: usize = 2_000_000;
+
+/// Columns worth reading from either usage table. Selecting named columns
+/// (never `*`) keeps call-log request/response bodies out of memory on
+/// multi-gigabyte backups.
+const USAGE_COLUMNS: &[&str] = &[
+    "id", "timestamp", "created_at", "provider", "model", "requested_model",
+    "connection_id", "account", "account_label", "api_key_name", "api_key_id",
+    "combo_name", "combo_id", "endpoint", "path", "status", "success",
+    "error_code", "latency_ms", "duration", "duration_ms", "tokens_input",
+    "tokens_in", "tokens_output", "tokens_out", "tokens_cache_read",
+    "tokens_cache_creation", "tokens_reasoning", "tokens_compressed",
+    "stream", "is_stream",
+];
+
+fn usage_status(row: &Row) -> u16 {
+    if let Some(n) = row_i64(row, &["status"]) {
+        if (100..=599).contains(&n) {
+            return n as u16;
+        }
+    }
+    match row_str(row, &["status"]).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("success" | "ok" | "completed") => 200,
+        Some("rate_limited" | "rate-limited") => 429,
+        Some("timeout") => 504,
+        Some("cancelled" | "canceled") => 499,
+        Some(_) => 500,
+        None => match row_bool(row, &["success"]) {
+            Some(false) => 500,
+            _ => 200,
+        },
+    }
+}
+
+fn usage_tokens(row: &Row, keys: &[&str]) -> u64 {
+    row_i64(row, keys).map(|n| n.max(0) as u64).unwrap_or(0)
+}
+
+/// Map TS usage rows onto durable history records.
+///
+/// Source choice: `usage_history` is the per-request usage roll-up the TS
+/// analytics read, so it wins when it has rows; `call_logs` (same requests,
+/// richer per-call detail, bodies excluded here) is the fallback when it
+/// is all the database carries. Importing both would double-count every
+/// request, so exactly one source is read and the report says which.
+///
+/// Dedupe identity is a content hash over the mapped fields plus the
+/// source table/id, stored as `source_key`: re-importing the same backup
+/// inserts nothing, while a different install's rows (autoincrement ids
+/// collide across installs) still land.
+fn map_usage(
+    conn: &rusqlite::Connection,
+    nodes: &HashMap<String, NodeInfo>,
+    mapped: &mut Mapped,
+) -> Result<(), ImportError> {
+    let count_of = |table: &str| -> usize {
+        if !table_exists(conn, table) {
+            return 0;
+        }
+        conn.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0)
+    };
+    let usage_rows = count_of("usage_history");
+    let call_rows = count_of("call_logs");
+    let (table, found) = if usage_rows > 0 {
+        ("usage_history", usage_rows)
+    } else if call_rows > 0 {
+        ("call_logs", call_rows)
+    } else {
+        return Ok(());
+    };
+    if found > MAX_USAGE_ROWS {
+        return Err(ImportError::bad(format!(
+            "table {table} has {found} usage rows (cap {MAX_USAGE_ROWS}); \
+             refusing to import a database this large"
+        )));
+    }
+    mapped.counts.usage_history = found;
+    mapped.usage_source = Some(table);
+    if usage_rows > 0 && call_rows > 0 {
+        mapped.warnings.push(format!(
+            "usage imported from usage_history ({usage_rows} rows); call_logs \
+             ({call_rows} rows) describes the same requests and was not \
+             imported separately, to avoid double-counting"
+        ));
+    }
+
+    let present: HashSet<String> = {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+            .map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?;
+        let mut set = HashSet::new();
+        for col in cols {
+            set.insert(
+                col.map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?,
+            );
+        }
+        set
+    };
+    let selected: Vec<&str> = USAGE_COLUMNS
+        .iter()
+        .copied()
+        .filter(|c| present.contains(*c))
+        .collect();
+    if selected.is_empty() {
+        mapped.warnings.push(format!(
+            "{table} has no recognisable usage columns; usage stats not imported"
+        ));
+        return Ok(());
+    }
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {} FROM \"{table}\" ORDER BY timestamp",
+            selected
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .or_else(|_| {
+            conn.prepare(&format!(
+                "SELECT {} FROM \"{table}\"",
+                selected
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })
+        .map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?;
+    let mut query = stmt
+        .query([])
+        .map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?;
+    while let Some(raw) = query
+        .next()
+        .map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?
+    {
+        let mut row = Map::new();
+        for (idx, column) in selected.iter().enumerate() {
+            let value = match raw.get_ref(idx) {
+                Ok(rusqlite::types::ValueRef::Null) => Value::Null,
+                Ok(rusqlite::types::ValueRef::Integer(n)) => json!(n),
+                Ok(rusqlite::types::ValueRef::Real(f)) => {
+                    serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
+                }
+                Ok(rusqlite::types::ValueRef::Text(t)) => {
+                    Value::String(String::from_utf8_lossy(t).into_owned())
+                }
+                Ok(rusqlite::types::ValueRef::Blob(b)) => {
+                    Value::String(String::from_utf8_lossy(b).into_owned())
+                }
+                Err(_) => Value::Null,
+            };
+            row.insert(column.to_string(), value);
+        }
+        let id_label = row_str(&row, &["id"])
+            .map(str::to_string)
+            .or_else(|| row_i64(&row, &["id"]).map(|n| n.to_string()))
+            .unwrap_or_else(|| "(no id)".to_string());
+        let ts_ms = timestamp_ms(row_str(&row, &["timestamp", "created_at"]))
+            .or_else(|| {
+                row_i64(&row, &["timestamp", "created_at"]).and_then(|n| {
+                    if n > 10_000_000_000 {
+                        Some(n as u128)
+                    } else if n > 0 {
+                        Some((n as u128) * 1000)
+                    } else {
+                        None
+                    }
+                })
+            });
+        let Some(ts_ms) = ts_ms else {
+            mapped.skip("usage_history", &id_label, "row has no readable timestamp");
+            continue;
+        };
+        let provider_raw = row_str(&row, &["provider"]).map(str::to_string);
+        let provider = provider_raw.as_ref().map(|p| {
+            nodes
+                .get(p)
+                .map(|n| n.provider_id.clone())
+                .unwrap_or_else(|| p.clone())
+        });
+        let routed_model = row_str(&row, &["model"]).map(str::to_string);
+        let model = row_str(&row, &["requested_model"])
+            .map(str::to_string)
+            .or_else(|| routed_model.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let combo = row_str(&row, &["combo_name", "combo_id"]).map(str::to_string);
+        let tokens_saved = row_i64(&row, &["tokens_compressed"]).unwrap_or(0).max(0);
+        let prompt_tokens = usage_tokens(&row, &["tokens_input", "tokens_in"]);
+        let completion_tokens = usage_tokens(&row, &["tokens_output", "tokens_out"]);
+        let cache_read_tokens = usage_tokens(&row, &["tokens_cache_read"]);
+        let cache_write_tokens = usage_tokens(&row, &["tokens_cache_creation"]);
+        let reasoning_tokens = usage_tokens(&row, &["tokens_reasoning"]);
+        let status = usage_status(&row);
+        let latency_ms = usage_tokens(&row, &["latency_ms", "duration_ms", "duration"]);
+        let account = row_str(&row, &["account_label", "account", "connection_id"])
+            .map(str::to_string);
+        let requester = row_str(&row, &["api_key_name", "api_key_id"]).map(str::to_string);
+        let endpoint = row_str(&row, &["endpoint", "path"])
+            .unwrap_or_default()
+            .to_string();
+
+        // Content-hash dedupe identity (see fn doc). `boot = 1` is the
+        // reserved import boot (native boots are epoch ms); `seq` derives
+        // from the same hash so the (boot, seq) index also dedupes.
+        let canonical = format!(
+            "{table}|{id_label}|{ts_ms}|{}|{model}|{}|{status}|{latency_ms}|\
+             {prompt_tokens}|{completion_tokens}|{cache_read_tokens}|\
+             {cache_write_tokens}|{reasoning_tokens}|{}|{}",
+            provider.as_deref().unwrap_or(""),
+            routed_model.as_deref().unwrap_or(""),
+            account.as_deref().unwrap_or(""),
+            combo.as_deref().unwrap_or(""),
+        );
+        let digest = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(canonical.as_bytes())
+        };
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let seq = u64::from_be_bytes(digest[..8].try_into().unwrap()) & (i64::MAX as u64);
+
+        mapped.usage.push(crate::history::HistoryRecord {
+            v: crate::history::SCHEMA_VERSION,
+            seq,
+            boot: 1,
+            ts_iso: String::new(),
+            ts_ms,
+            model,
+            combo_known: combo.is_some(),
+            combo,
+            routed_model,
+            provider,
+            account,
+            requester,
+            endpoint,
+            reasoning_effort: None,
+            client_ip: None,
+            status,
+            latency_ms,
+            tokens_saved,
+            compressed: tokens_saved > 0,
+            prompt_tokens,
+            completion_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+            neurons: 0.0,
+            stream: row_bool(&row, &["stream", "is_stream"]).unwrap_or(false),
+            selection_reason: None,
+            source_key: Some(format!("ts-import:{hex}")),
+        });
+    }
+    mapped.imported.usage_history = mapped.usage.len();
+    Ok(())
+}
+
 fn map_settings(rows: &[Row], mapped: &mut Mapped) {
     let mut unknown: Vec<String> = Vec::new();
     let mut other_namespaces: HashMap<String, usize> = HashMap::new();
@@ -1642,9 +1916,15 @@ fn import_from_conn(
     let combos = table_rows(conn, "combos")?;
     let api_keys = table_rows(conn, "api_keys")?;
     let key_value = table_rows(conn, "key_value")?;
-    if connections.is_none() && combos.is_none() && api_keys.is_none() && key_value.is_none() {
+    if connections.is_none()
+        && combos.is_none()
+        && api_keys.is_none()
+        && key_value.is_none()
+        && !table_exists(conn, "usage_history")
+        && !table_exists(conn, "call_logs")
+    {
         return Err(ImportError::bad(
-            "no OmniRoute tables found (provider_connections/combos/api_keys/key_value); \
+            "no OmniRoute tables found (provider_connections/combos/api_keys/key_value/usage_history); \
              is this the TypeScript gateway's storage.sqlite?",
         ));
     }
@@ -1658,12 +1938,15 @@ fn import_from_conn(
         api_keys: Vec::new(),
         settings_patch: Vec::new(),
         system_prompt: None,
+        usage: Vec::new(),
+        usage_source: None,
         counts: TableCounts {
             provider_connections: connections.as_ref().map_or(0, Vec::len),
             provider_nodes: nodes.as_ref().map_or(0, Vec::len),
             combos: combos.as_ref().map_or(0, Vec::len),
             api_keys: api_keys.as_ref().map_or(0, Vec::len),
             settings: 0,
+            usage_history: 0,
         },
         imported: TableCounts::default(),
         skipped: Vec::new(),
@@ -1711,6 +1994,7 @@ fn import_from_conn(
     if let Some(rows) = &key_value {
         map_settings(rows, &mut mapped);
     }
+    map_usage(conn, &node_map, &mut mapped)?;
 
     let credentials = decryptor.counts.clone();
     let blocked = credentials.undecryptable_fields > 0;
@@ -1753,6 +2037,31 @@ fn import_from_conn(
     let existing_keys: Vec<ApiKeyEntry> =
         read_doc(data_dir, "api-keys.json")?.unwrap_or_default();
     let settings_doc_exists = data_dir.join("settings.json").exists();
+    let usage_keys: Vec<String> = mapped
+        .usage
+        .iter()
+        .filter_map(|r| r.source_key.clone())
+        .collect();
+    let (existing_usage, usage_duplicates) =
+        crate::history::history_import_preview(data_dir, &usage_keys).map_err(|e| {
+            ImportError {
+                status: 500,
+                message: e,
+                code: Some("history_unavailable".to_string()),
+                report: None,
+            }
+        })?;
+    if mapped.usage_source.is_some() && !mapped.usage.is_empty() {
+        mapped.warnings.push(
+            "imported usage rows are exempt from history retention pruning,              so restored stats older than the retention window survive restarts"
+                .to_string(),
+        );
+        if mode == ImportMode::Merge && usage_duplicates > 0 {
+            mapped.warnings.push(format!(
+                "{usage_duplicates} usage row(s) already imported from this                  backup; merge skips them instead of double-counting"
+            ));
+        }
+    }
     let existing_counts = TableCounts {
         provider_connections: existing_connections.len(),
         provider_nodes: existing_connections
@@ -1763,6 +2072,7 @@ fn import_from_conn(
         combos: existing_combos.len(),
         api_keys: existing_keys.len(),
         settings: usize::from(settings_doc_exists),
+        usage_history: existing_usage,
     };
     let (will_delete, imported_created, imported_updated) = match mode {
         ImportMode::Replace => (
@@ -1787,6 +2097,11 @@ fn import_from_conn(
                     0
                 } else {
                     existing_counts.settings
+                },
+                usage_history: if mapped.usage_source.is_some() {
+                    existing_counts.usage_history
+                } else {
+                    0
                 },
             },
             mapped.imported.clone(),
@@ -1818,6 +2133,7 @@ fn import_from_conn(
                 } else {
                     0
                 },
+                usage_history: usage_duplicates,
             };
             let created = TableCounts {
                 provider_connections: mapped.imported.provider_connections - conn_updated,
@@ -1825,6 +2141,7 @@ fn import_from_conn(
                 combos: mapped.imported.combos - combo_updated,
                 api_keys: mapped.imported.api_keys - key_updated,
                 settings: mapped.imported.settings - updated.settings,
+                usage_history: mapped.imported.usage_history - usage_duplicates,
             };
             (TableCounts::default(), created, updated)
         }
@@ -1836,6 +2153,9 @@ fn import_from_conn(
         }
     }
 
+    if mode == ImportMode::Merge {
+        mapped.imported.usage_history -= usage_duplicates;
+    }
     let mut report = ImportReport {
         ok: true,
         dry_run,
@@ -1991,27 +2311,53 @@ fn import_from_conn(
         files.push(backup_file("custom-system-prompt.txt", prompt));
     }
 
-    if files.is_empty() {
+    if files.is_empty() && mapped.usage_source.is_none() {
         return Err(ImportError::bad(
             "nothing importable found in this database",
         ));
     }
 
-    let backup = Backup {
-        format_version: backup::FORMAT_VERSION,
-        mode: "full".to_string(),
-        created_at_ms: crate::server::security::now_ms(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
-        files,
-        history_db: None,
-    };
-    let restore = backup::restore(data_dir, &backup, false).map_err(|e| ImportError {
-        status: 400,
-        message: e,
-        code: None,
-        report: None,
-    })?;
-    report.written = restore.written;
+    if !files.is_empty() {
+        let backup = Backup {
+            format_version: backup::FORMAT_VERSION,
+            mode: "full".to_string(),
+            created_at_ms: crate::server::security::now_ms(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            files,
+            history_db: None,
+        };
+        let restore = backup::restore(data_dir, &backup, false).map_err(|e| ImportError {
+            status: 400,
+            message: e,
+            code: None,
+            report: None,
+        })?;
+        report.written = restore.written;
+    }
+
+    // Usage lands after the config documents: if this fails, the report
+    // says so and re-running the import retries only the usage rows
+    // (config merge is idempotent, usage dedupes on source_key).
+    if mapped.usage_source.is_some() {
+        let (inserted, duplicates, _deleted) = crate::history::import_history_rows(
+            data_dir,
+            &mapped.usage,
+            mode == ImportMode::Replace,
+        )
+        .map_err(|e| ImportError {
+            status: 500,
+            message: format!(
+                "config documents were written, but usage history import failed ({e}); \
+                 re-run the import to retry the usage rows"
+            ),
+            code: Some("usage_import_failed".to_string()),
+            report: None,
+        })?;
+        report.imported.usage_history = inserted;
+        report.imported_created.usage_history = inserted;
+        report.imported_updated.usage_history = duplicates;
+        report.written.push(crate::history::DB_FILE.to_string());
+    }
     Ok(report)
 }
 
@@ -2067,7 +2413,18 @@ mod sqlite_import_tests {
              CREATE TABLE api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE,
                key_hash TEXT, key_prefix TEXT, machine_id TEXT, created_at TEXT, expires_at TEXT, is_active INTEGER);
              CREATE TABLE key_value (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
-               PRIMARY KEY (namespace, key));",
+               PRIMARY KEY (namespace, key));
+             CREATE TABLE usage_history (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT,
+               model TEXT, connection_id TEXT, api_key_id TEXT, api_key_name TEXT,
+               tokens_input INTEGER DEFAULT 0, tokens_output INTEGER DEFAULT 0,
+               tokens_cache_read INTEGER DEFAULT 0, tokens_cache_creation INTEGER DEFAULT 0,
+               tokens_reasoning INTEGER DEFAULT 0, status TEXT, success INTEGER DEFAULT 1,
+               latency_ms INTEGER DEFAULT 0, endpoint TEXT, account_label TEXT,
+               timestamp TEXT NOT NULL);
+             CREATE TABLE call_logs (id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, path TEXT,
+               status INTEGER, model TEXT, requested_model TEXT, provider TEXT, account TEXT,
+               duration INTEGER DEFAULT 0, tokens_in INTEGER DEFAULT 0,
+               tokens_out INTEGER DEFAULT 0, combo_name TEXT, request_body TEXT);",
         )
         .unwrap();
         conn.execute(
@@ -2127,6 +2484,16 @@ mod sqlite_import_tests {
              INSERT INTO key_value VALUES ('modelAliases','fast','\"acme/acme-large\"');",
         )
         .unwrap();
+        conn.execute_batch(
+            "INSERT INTO usage_history (provider,model,connection_id,api_key_name,tokens_input,tokens_output,tokens_cache_read,status,success,latency_ms,endpoint,account_label,timestamp)
+               VALUES ('openai-compatible-acme','acme-large','conn-1','laptop',1000,200,300,'success',1,1500,'/v1/chat/completions','Acme main','2026-01-05T10:00:00Z');
+             INSERT INTO usage_history (provider,model,tokens_input,tokens_output,status,success,latency_ms,timestamp)
+               VALUES ('anthropic','claude-sonnet',500,50,'rate_limited',0,300,'2026-01-06T10:00:00Z');
+             INSERT INTO usage_history (provider,model,tokens_input,tokens_output,timestamp)
+               VALUES ('anthropic','claude-sonnet',1,1,'not-a-timestamp');
+             INSERT INTO call_logs VALUES ('call-1','2026-01-05T10:00:00Z','/v1/chat/completions',200,'acme-large','ac/acme-large','openai-compatible-acme','Acme main',1500,1000,200,'daily','secret body');",
+        )
+        .unwrap();
         drop(conn);
         std::fs::read(&path).unwrap()
     }
@@ -2140,6 +2507,12 @@ mod sqlite_import_tests {
         assert_eq!(report.counts.provider_nodes, 1);
         assert_eq!(report.counts.combos, 1);
         assert_eq!(report.counts.api_keys, 2);
+        // usage_history wins over call_logs (same requests, no double count);
+        // the unreadable-timestamp row is skipped, not silently dropped.
+        assert_eq!(report.counts.usage_history, 3);
+        assert_eq!(report.imported.usage_history, 2);
+        assert!(report.warnings.iter().any(|w| w.contains("call_logs")));
+        assert!(report.skipped.iter().any(|s| s.kind == "usage_history"));
         // enc: conn-1 api_key + psd consoleApiKey + conn-2 access + k1 key.
         assert_eq!(report.credentials.encrypted_fields, 4);
         assert_eq!(report.credentials.decrypted_fields, 0);
@@ -2188,6 +2561,25 @@ mod sqlite_import_tests {
         assert_eq!(report.imported.provider_connections, 2);
         assert_eq!(report.imported.combos, 1);
         assert_eq!(report.imported.api_keys, 1);
+        assert_eq!(report.imported.usage_history, 2);
+        assert!(report.written.iter().any(|w| w == "history.db"));
+        let hist = rusqlite::Connection::open(dir.path().join("history.db")).unwrap();
+        let rows: Vec<(String, Option<String>, i64, i64, i64)> = {
+            let mut stmt = hist
+                .prepare("SELECT model, provider, status, prompt_tokens, cache_read_tokens FROM history ORDER BY ts_ms")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "acme-large");
+        assert_eq!(rows[0].1.as_deref(), Some("acme")); // node provider remap
+        assert_eq!(rows[0].2, 200);
+        assert_eq!(rows[0].3, 1000);
+        assert_eq!(rows[0].4, 300);
+        assert_eq!(rows[1].2, 429);
         assert!(report.restart_required);
 
         let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap().unwrap();
@@ -2308,6 +2700,105 @@ mod sqlite_import_tests {
         assert!(report.blocked);
         assert_eq!(report.credentials.undecryptable_fields, 1);
         assert_eq!(report.credentials.plaintext_fields, 0);
+    }
+
+    #[test]
+    fn usage_reimport_dedupes_and_replace_deletes_existing_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = fixture_db();
+        let secrets = vec![SECRET.to_string()];
+        import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, false, false).unwrap();
+
+        // Preview of the same backup: everything already here.
+        let report = import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, true, false)
+            .unwrap();
+        assert_eq!(report.existing_counts.usage_history, 2);
+        assert_eq!(report.imported.usage_history, 0);
+        assert_eq!(report.imported_created.usage_history, 0);
+        assert_eq!(report.imported_updated.usage_history, 2);
+
+        // Re-apply merge: still two rows, nothing double-counted.
+        let report = import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, false, false)
+            .unwrap();
+        assert_eq!(report.imported.usage_history, 0);
+        let (existing, _) =
+            crate::history::history_import_preview(dir.path(), &[]).unwrap();
+        assert_eq!(existing, 2);
+
+        // A native row survives merge but not replace; audit untouched.
+        let native = crate::history::HistoryRecord {
+            v: crate::history::SCHEMA_VERSION,
+            seq: 1,
+            boot: 1_700_000_000_000,
+            ts_iso: String::new(),
+            ts_ms: 1_700_000_000_000,
+            model: "native".into(),
+            combo: None,
+            combo_known: false,
+            routed_model: None,
+            provider: None,
+            account: None,
+            requester: None,
+            endpoint: String::new(),
+            reasoning_effort: None,
+            client_ip: None,
+            status: 200,
+            latency_ms: 1,
+            tokens_saved: 0,
+            compressed: false,
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            neurons: 0.0,
+            stream: false,
+            selection_reason: None,
+            source_key: None,
+        };
+        crate::history::import_history_rows(dir.path(), &[native], false).unwrap();
+        let report = import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Replace, true, false)
+            .unwrap();
+        assert_eq!(report.will_delete.usage_history, 3);
+        import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Replace, false, false).unwrap();
+        let (existing, _) =
+            crate::history::history_import_preview(dir.path(), &[]).unwrap();
+        assert_eq!(existing, 2);
+    }
+
+    #[test]
+    fn call_logs_only_database_imports_usage_without_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE call_logs (id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, path TEXT,
+               status INTEGER, model TEXT, requested_model TEXT, provider TEXT, account TEXT,
+               duration INTEGER, tokens_in INTEGER, tokens_out INTEGER,
+               tokens_cache_read INTEGER, tokens_compressed INTEGER, combo_name TEXT,
+               api_key_name TEXT, request_body TEXT, response_body TEXT);
+             INSERT INTO call_logs VALUES ('c1','2026-02-01T00:00:00Z','/v1/messages',200,
+               'claude-sonnet','daily','anthropic','Claude sub',900,700,80,100,40,'daily',
+               'laptop','prompt secret','answer secret');",
+        )
+        .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&path).unwrap();
+        let report = import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, false, false)
+            .unwrap();
+        assert_eq!(report.counts.usage_history, 1);
+        assert_eq!(report.imported.usage_history, 1);
+        let hist = rusqlite::Connection::open(dir.path().join("history.db")).unwrap();
+        let (model, combo, saved): (String, Option<String>, i64) = hist
+            .query_row(
+                "SELECT model, combo, tokens_saved FROM history",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(model, "daily");
+        assert_eq!(combo.as_deref(), Some("daily"));
+        assert_eq!(saved, 40);
     }
 
     #[test]
