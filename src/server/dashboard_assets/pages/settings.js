@@ -1,19 +1,5 @@
-// pages/settings.js — Gateway settings page.
-//
-// Replaces the legacy compression-settings renderer. Same conventions as
-// pages/quota.js: IIFE, page stylesheet through uiStyle, api() for fetches,
-// esc() for interpolation, four states (loading / error+retry / populated).
-//
-// Backend:
-//   GET   /v1/settings/document   the persisted document, in the shape PATCH takes
-//   PATCH /v1/settings            merge; unknown keys ignored, bad values 400
-//   GET   /v1/settings            runtime rate/thinking config from state.config
-//
-// Two documents share the /v1/settings prefix: the GET answers the live
-// runtime (including derived API auth, which stays read-only), the PATCH
-// merges the persisted document. Since #157 the runtime_limits group is
-// patchable and hot-applied, seeded from boot config until first edit, so
-// it renders as a normal editable section below.
+// pages/settings.js — Settings, system and appearance pages.
+// Settings document: GET /v1/settings/document, PATCH /v1/settings.
 (function () {
   'use strict';
 
@@ -23,7 +9,6 @@
 .st-dirty { font-variant-numeric: tabular-nums; }
 .st-sec { margin-bottom: var(--sp-3); }
 .st-sec .ui-card-head { display: flex; align-items: baseline; gap: var(--sp-2); }
-.st-sec-blurb { font-size: 12px; color: var(--color-text-muted); font-weight: 400; }
 .st-rows { padding: 0; }
 .st-row { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(150px, 260px); gap: var(--sp-3); align-items: center; padding: 9px var(--sp-3); border-bottom: 1px solid var(--color-border); }
 .st-row:last-child { border-bottom: 0; }
@@ -44,107 +29,91 @@
 @media (max-width: 720px) { .st-row { grid-template-columns: 1fr; gap: 6px; } .st-row-ctl { justify-content: flex-start; } }
 `;
 
-  // Mirrors router::combo::STRATEGIES + the smart aliases; `decision`
-  // (and fill-first/auto) were missing, so a stored decision default
-  // rendered as a removed legacy mode.
+  // Mirrors router::combo::STRATEGIES plus the smart aliases.
   const STRATEGIES = ['priority', 'round-robin', 'fill-first', 'weighted', 'random', 'least-used', 'p2c', 'cost-optimized', 'context-optimized', 'lkgp', 'auto', 'smart', 'decision', 'cache-optimized', 'quota-weighted', 'reset-aware'];
   const SELECTION_MODES = ['smart', 'headroom', 'round-robin'];
-  const SELECTION_LABELS = { smart: 'smart — cache affinity + quota headroom + load (recommended)', headroom: 'headroom — most quota left first', 'round-robin': 'round-robin — rotate accounts in order' };
-  const THEMES = ['system', 'dark', 'light'];
+  const SELECTION_LABELS = { smart: 'smart (recommended)', headroom: 'headroom — most quota left', 'round-robin': 'round-robin — rotate accounts' };
   const THINKING_MODES = ['passthrough', 'auto', 'custom', 'adaptive'];
   const THINKING_LABELS = {
-    passthrough: 'passthrough — send the client\'s thinking settings unchanged',
-    auto: 'auto — gateway picks a thinking budget per request',
-    custom: 'custom — use the fixed budget below',
-    adaptive: 'adaptive — scale thinking with request difficulty',
+    passthrough: 'passthrough — client setting unchanged',
+    auto: 'auto — gateway picks a budget',
+    custom: 'custom — fixed budget below',
+    adaptive: 'adaptive — scales with difficulty',
   };
 
   const SECTIONS = [
     {
       id: 'cache', title: 'Prompt cache', path: 'prompt_cache',
-      blurb: 'What the gateway keeps stable across requests so upstream caches still hit.',
       fields: [
         { key: 'strip_historical_reasoning', label: 'Strip historical reasoning', type: 'bool', help: 'Drops old thinking blocks from the prompt.' },
-        { key: 'preserve_system_prompt', label: 'Preserve system prompt', type: 'bool', help: 'Keeps the system block byte-identical across turns.' },
-        { key: 'cache_tool_definitions', label: 'Cache tool definitions', type: 'bool', help: 'Sorts tool definitions so the tool block stays byte-stable for upstream caches. Off by default because it rewrites the request body.' },
-        { key: 'cache_system_prompts', label: 'Cache system prompts', type: 'bool', help: 'Adds an explicit cache marker to the system block.' },
+        { key: 'cache_tool_definitions', label: 'Cache tool definitions', type: 'bool', help: 'Sorts tool definitions. Rewrites the request body.' },
+        { key: 'cache_system_prompts', label: 'Cache system prompts', type: 'bool', help: 'Adds a cache marker to the system block.' },
       ],
     },
     {
       id: 'timeouts', title: 'Upstream timeouts', path: 'provider_defaults',
-      blurb: 'Gateway-wide upstream budgets; a connection timeout override wins over the request budget.',
       fields: [
-        { key: 'request_timeout_ms', label: 'Request timeout', type: 'int', unit: 'ms', help: 'Total budget for one upstream request.' },
-        { key: 'connect_timeout_ms', label: 'Connect timeout', type: 'int', unit: 'ms', help: 'Time allowed to establish the connection.' },
-        { key: 'stream_idle_timeout_ms', label: 'Stream idle timeout', type: 'int', unit: 'ms', help: 'Give up when a stream produces nothing for this long.' },
-        { key: 'heartbeat_ms', label: 'Heartbeat', type: 'int', unit: 'ms', help: 'Keep-alive interval on idle streams.' },
+        { key: 'request_timeout_ms', label: 'Request timeout', type: 'int', unit: 'ms', help: 'Total time for one upstream request.' },
+        { key: 'connect_timeout_ms', label: 'Connect timeout', type: 'int', unit: 'ms', help: 'Time allowed to connect.' },
+        { key: 'stream_idle_timeout_ms', label: 'Stream idle timeout', type: 'int', unit: 'ms', help: 'Stop a stream that sends nothing for this long.' },
+        { key: 'heartbeat_ms', label: 'Heartbeat', type: 'int', unit: 'ms', help: 'Keep-alive interval for idle streams.' },
       ],
     },
     {
       id: 'routing', title: 'Routing defaults', path: 'proxy_defaults',
-      blurb: 'Applied when a combo or provider has no strategy of its own.',
       fields: [
-        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'How a combo picks its next connection when the combo names no strategy.' },
-        { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', min: 0, max: 86400, help: 'Reuse the same account for this long; overrides the affinity pin lifetime below. 0 leaves the affinity lifetime in charge — set that to 0 to disable pinning.' },
-        { key: 'egress_proxy_url', label: 'Default egress proxy', type: 'text', nullable: true, placeholder: 'http://host:port or socks5h://host:1080', help: 'Fallback exit for traffic with no account or provider proxy of its own. http://, https://, socks5:// or socks5h://, optionally user:pass@host:port. Empty means no fallback (direct). A saved password is shown masked — leave the masked value untouched to keep it. Per-provider proxies and the global chain live on the Proxies page.' },
+        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'Used when a combo names no strategy.' },
       ],
     },
     {
       // cache_groups (connection -> org label) has no scalar control here;
       // it stays editable via the settings document/API.
       id: 'selection', title: 'Account selection', path: 'selection',
-      blurb: 'Which account serves a request. Enforced immediately on save.',
       fields: [
-        { key: 'mode', label: 'Selection mode', type: 'select', options: SELECTION_MODES, optionLabels: SELECTION_LABELS, help: 'Smart keeps a conversation on one account so its prompt cache stays warm; new conversations spread by quota headroom.' },
+        { key: 'mode', label: 'Selection mode', type: 'select', options: SELECTION_MODES, optionLabels: SELECTION_LABELS, help: 'Smart keeps a conversation on one account; new ones spread by quota left.' },
         { key: 'affinity_ttl_seconds', label: 'Affinity pin lifetime', type: 'int', unit: 's', zeroMeansOff: true, min: 0, max: 86400, help: 'How long a conversation stays pinned to its account. 0 disables affinity.' },
-        { key: 'break_headroom_threshold', label: 'Break pin below headroom', type: 'float', min: 0, max: 1, step: 0.01, help: 'Pinned account quota headroom (0-1) below which the conversation moves before the key rate-limits.' },
-        { key: 'hysteresis', label: 'Challenger margin', type: 'float', min: 0, max: 5, step: 0.05, help: 'Extra score a challenger needs over the pinned account to take over.' },
+        { key: 'break_headroom_threshold', label: 'Break pin below headroom', type: 'float', min: 0, max: 1, step: 0.01, help: 'Move off the pinned account below this quota left (0-1).' },
+        { key: 'hysteresis', label: 'Challenger margin', type: 'float', min: 0, max: 5, step: 0.05, help: 'Extra score another account needs to take over.' },
       ],
     },
     {
       id: 'logs', title: 'Log retention', path: 'log_retention',
-      blurb: 'How much request history the dashboard keeps on disk.',
       fields: [
-        { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', help: 'Older entries are pruned. Default 30 days.' },
-        { key: 'max_entries', label: 'Maximum entries', type: 'int', unit: 'rows', help: 'Oldest entries are dropped past this count; also sizes the in-memory ring. Default 500.' },
+        { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', help: 'Older entries are deleted.' },
+        { key: 'max_entries', label: 'Maximum entries', type: 'int', unit: 'rows', help: 'Oldest entries are deleted past this count.' },
       ],
     },
     {
       id: 'runtime', title: 'Runtime limits', path: 'runtime_limits',
-      blurb: 'Rate, thinking and stream budgets. Seeded from the config file until you edit them here; saving applies live, no restart.',
       fields: [
-        { key: 'rate_rpm', label: 'Requests per minute', type: 'int', unit: '/min', min: 1, max: 100000, help: 'Gateway-wide request rate cap. Extra requests queue up to the max queue wait below.' },
-        { key: 'rate_min_interval_ms', label: 'Minimum interval between requests', type: 'int', unit: 'ms', min: 0, max: 60000, help: 'Spacing between upstream starts. 0 means no forced spacing.' },
-        { key: 'rate_concurrent_requests', label: 'Concurrent requests', type: 'int', unit: 'req', min: 1, max: 10000, help: 'How many requests may run at the same time; the rest queue.' },
-        { key: 'rate_max_wait_ms', label: 'Max queue wait', type: 'int', unit: 'ms', min: 0, max: 600000, help: 'Longest a queued request waits for a slot before it is refused. 0 means refuse immediately when full.' },
-        { key: 'thinking_mode', label: 'Thinking mode', type: 'select', options: THINKING_MODES, optionLabels: THINKING_LABELS, help: 'How much reasoning ("thinking") budget requests get when the client does not say.' },
-        { key: 'thinking_budget', label: 'Thinking budget', type: 'int', unit: 'tok', min: 0, max: 1000000, placeholder: 'none', help: 'Fixed thinking token budget for custom mode. Leave empty for no fixed budget — empty clears a saved one.' },
-        { key: 'stream_readiness_timeout_ms', label: 'Stream readiness timeout', type: 'int', unit: 'ms', min: 0, max: 3600000, help: 'How long a stream may take to produce its first token before the gateway gives up on that account. Must not exceed the max below.' },
-        { key: 'stream_readiness_max_timeout_ms', label: 'Stream readiness max', type: 'int', unit: 'ms', min: 0, max: 3600000, help: 'Ceiling the readiness timeout can grow to on retries. 0 disables the ceiling check.' },
-        { key: 'disconnect_grace_ms', label: 'Disconnect grace', type: 'int', unit: 'ms', min: 0, max: 600000, help: 'How long the gateway keeps an upstream stream alive after the client disconnects, in case it reconnects.' },
+        { key: 'rate_rpm', label: 'Requests per minute', type: 'int', unit: '/min', min: 1, max: 100000, help: 'Extra requests queue.' },
+        { key: 'rate_min_interval_ms', label: 'Minimum interval between requests', type: 'int', unit: 'ms', min: 0, max: 60000, help: '0 means no forced spacing.' },
+        { key: 'rate_concurrent_requests', label: 'Concurrent requests', type: 'int', unit: 'req', min: 1, max: 10000, help: 'The rest queue.' },
+        { key: 'rate_max_wait_ms', label: 'Max queue wait', type: 'int', unit: 'ms', min: 0, max: 600000, help: '0 means refuse at once when full.' },
+        { key: 'thinking_mode', label: 'Thinking mode', type: 'select', options: THINKING_MODES, optionLabels: THINKING_LABELS, help: 'Used when the client does not set one.' },
+        { key: 'thinking_budget', label: 'Thinking budget', type: 'int', unit: 'tok', min: 0, max: 1000000, placeholder: 'none', help: 'Custom mode only. Empty means none.' },
+        { key: 'stream_readiness_timeout_ms', label: 'Stream readiness timeout', type: 'int', unit: 'ms', min: 0, max: 3600000, help: 'Time to first token. Must not exceed the max below.' },
+        { key: 'stream_readiness_max_timeout_ms', label: 'Stream readiness max', type: 'int', unit: 'ms', min: 0, max: 3600000, help: 'Highest readiness timeout on retries. 0 means no ceiling.' },
+        { key: 'disconnect_grace_ms', label: 'Disconnect grace', type: 'int', unit: 'ms', min: 0, max: 600000, help: 'Keep an upstream stream alive this long after the client disconnects.' },
       ],
     },
     {
       id: 'account-keys', title: 'Account keys', path: 'security',
-      blurb: 'How provider API keys appear on account cards.',
       fields: [
-        { key: 'show_full_api_keys', label: 'Show full API keys', type: 'bool', help: 'Shows the full, copyable key on each account card instead of the masked value. Only your logged-in dashboard session sees full keys; API keys still see masked values.' },
+        { key: 'show_full_api_keys', label: 'Show full API keys', type: 'bool', help: 'Full keys are shown only to your logged-in dashboard session.' },
       ],
     },
     {
-      id: 'ui', title: 'Dashboard preferences', path: 'ui', local: true,
-      blurb: 'Yours, not the gateway\'s: saved in this browser and applied immediately.',
+      id: 'ui', title: 'Dashboard', path: 'ui', local: true,
       fields: [
-        { key: 'theme', label: 'Theme', type: 'select', options: THEMES },
-        { key: 'locale', label: 'Locale', type: 'text', placeholder: 'en' },
         { key: 'log_page_size', label: 'Log page size', type: 'int', unit: 'rows' },
-        { key: 'show_token_breakdown', label: 'Show token breakdown', type: 'bool', help: 'Per-request input/output/cached counts in the log tables.' },
-        { key: 'default_combo', label: 'Default combo', type: 'text', nullable: true, placeholder: 'combo id', help: 'Combo that opens first when you visit the playground.' },
+        { key: 'show_token_breakdown', label: 'Show token breakdown', type: 'bool', help: 'Input, output and cached counts in log tables.' },
+        { key: 'default_combo', label: 'Default combo', type: 'text', nullable: true, placeholder: 'combo id', help: 'Opens first in the playground.' },
       ],
     },
   ];
 
-  const state = { loading: true, error: null, doc: null, draft: null, runtime: null, saving: false, catalog: null, catalogError: null, catalogBusy: false };
+  const state = { loading: true, error: null, doc: null, draft: null, saving: false, catalog: null, catalogError: null, catalogBusy: false };
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const icon = (name) => `<span class="material-symbols-outlined">${name}</span>`;
@@ -185,7 +154,7 @@
     }
     if (f.type === 'select') {
       const legacy = v != null && !f.options.includes(String(v))
-        ? `<option value="${esc(v)}" selected>${esc(v)} — removed, gateway maps it to the nearest surviving mode</option>` : '';
+        ? `<option value="${esc(v)}" selected>${esc(v)} — not available</option>` : '';
       return `<select class="ui-select" ${attrs}>${legacy}${f.options.map((o) => `<option value="${esc(o)}" ${String(v) === o ? 'selected' : ''}>${esc((f.optionLabels || {})[o] || o)}</option>`).join('')}</select>`;
     }
     if (f.type === 'int' || f.type === 'float') {
@@ -195,9 +164,6 @@
     return `<input class="ui-input" type="text" ${attrs} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.placeholder || '')}" spellcheck="false">`;
   }
 
-  // Each card states its own condition in the header: a page of zeros and
-  // 'off' reads as 'nothing is configured', when in fact those ARE the
-  // shipped defaults (compression is opt-in, 0 means disabled).
   function secState(sec, doc) {
     const g = (k) => at(doc, sec.path + '.' + k);
     if (sec.id === 'cache') {
@@ -206,11 +172,11 @@
     }
     if (sec.id === 'timeouts') return 'request ' + fmtMs(g('request_timeout_ms'));
     if (sec.id === 'selection') return g('mode') + ' · pin ' + g('affinity_ttl_seconds') + 's';
-    if (sec.id === 'routing') return g('default_strategy') + (g('sticky_session_window_seconds') ? ' · sticky ' + g('sticky_session_window_seconds') + 's' : ' · no sticky');
+    if (sec.id === 'routing') return String(g('default_strategy') || '');
     if (sec.id === 'logs') return g('max_age_days') + ' days · ' + Number(g('max_entries') || 0).toLocaleString() + ' rows';
     if (sec.id === 'runtime') return g('rate_rpm') + '/min · ' + g('rate_concurrent_requests') + ' concurrent · thinking ' + g('thinking_mode');
     if (sec.id === 'account-keys') return g('show_full_api_keys') ? 'full keys shown' : 'masked';
-    if (sec.id === 'ui') return String(g('theme') || 'system');
+    if (sec.id === 'ui') return g('log_page_size') + ' rows';
     return '';
   }
 
@@ -225,7 +191,7 @@
       </div>`;
     }).join('');
     return `<section class="ui-card st-sec${sec.inert ? ' st-inert' : ''}" data-sec="${esc(sec.id)}">
-      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="st-sec-blurb">${esc(sec.blurb)}</span><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span>${sec.inert ? '<span class="ui-chip warn">stored only · not enforced</span>' : ''}${!sec.local ? '<span class="ui-chip ok">enforced</span>' : ''}${sec.local ? '<span class="ui-chip">this browser · editable</span>' : ''}</div>
+      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span></div>
       <div class="st-rows">${rows}</div>
     </section>`;
   }
@@ -234,7 +200,7 @@
     const c = state.catalog;
     let inner;
     if (state.catalogError) inner = `<div class="ui-error" role="alert">${esc(state.catalogError)}</div>`;
-    else if (!c) inner = '<div class="ui-muted">Reading model catalog…</div>';
+    else if (!c) inner = '<div class="ui-muted">Loading…</div>';
     else {
       const cached = c.cachedAtMs ? new Date(Number(c.cachedAtMs)).toLocaleString() : 'never';
       inner = `<dl class="st-ro">
@@ -243,10 +209,10 @@
         <div><dt>TTL</dt><dd>${esc(c.ttlHours == null ? '—' : c.ttlHours + ' h')}</dd></div>
         <div><dt>Cached</dt><dd>${esc(cached)}</dd></div>
       </dl>
-      <div class="st-ro-note">Capability metadata (context, vision, reasoning) for combos and model pickers.${c.url ? ' Source: <code>' + esc(c.url) + '</code>.' : ''}</div>`;
+      ${c.url ? '<div class="st-ro-note">Source: <code>' + esc(c.url) + '</code></div>' : ''}`;
     }
     return `<section class="ui-card st-sec">
-      <div class="ui-card-head"><h2>Model catalog</h2><span class="st-sec-blurb">capability metadata freshness</span><span class="ui-spacer"></span>
+      <div class="ui-card-head"><h2>Model catalog</h2><span class="ui-spacer"></span>
       <button class="ui-btn ghost" data-act="catalog-refresh" ${state.catalogBusy ? 'disabled' : ''}>${icon('refresh')}${state.catalogBusy ? 'Refreshing…' : 'Refresh now'}</button></div>
       <div class="ui-card-body">${inner}</div></section>`;
   }
@@ -267,41 +233,22 @@
     await loadCatalog();
   }
 
-  function runtimeHtml() {
-    const r = state.runtime;
-    if (!r) return '';
-    // Only derived state stays read-only here: API auth comes from the
-    // configured keys, it is not a setting you toggle. Everything else
-    // that used to be in this card is editable above (#157).
-    const auth = r.api_auth === 'key-required' || r.api_auth === 'required' ? 'required' : 'open';
-    return `<section class="ui-card st-sec">
-      <div class="ui-card-head"><h2>API auth</h2><span class="st-sec-blurb">read-only — derived from the configured keys</span></div>
-      <dl class="st-ro"><div><dt>API auth</dt><dd>${esc(auth)}</dd></div></dl>
-      <div class="st-ro-note">${auth === 'required'
-        ? 'Callers must send a gateway API key. Manage keys on the API keys page.'
-        : 'No gateway API key is configured, so /v1/* is open to anyone who can reach this port. Add a key on the API keys page to require one.'}</div>
-    </section>`;
-  }
-
   function bodyHtml() {
-    if (state.loading) return `<div class="ui-card"><div class="ui-card-body ui-muted">Reading settings…</div></div>`;
+    if (state.loading) return `<div class="ui-card"><div class="ui-card-body ui-muted">Loading…</div></div>`;
     if (state.error) {
       return `<div class="ui-card"><div class="ui-card-body">
         <div class="ui-error">${esc(state.error)}</div>
         <button class="ui-btn ghost" data-act="retry">${icon('refresh')}Try again</button>
       </div></div>`;
     }
-    const updated = state.doc && state.doc.updated_at_ms ? new Date(Number(state.doc.updated_at_ms)).toLocaleString() : null;
-    return `<section class="ui-card st-sec"><div class="ui-card-body">
-      <div role="note">Gateway sections below are <b>enforced on save</b> — prompt cache, timeouts, routing, account selection, log retention and runtime limits all apply live. Dashboard preferences are editable and saved in this browser only. Runtime limits are seeded from the config file until you edit them here, then they apply live${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
-    </div></section>` + `<section class="ui-card st-sec"><div class="ui-card-head"><h2>Compression</h2><span class="st-sec-blurb">Presets, engines and thresholds live on the Compression page.</span><span class="ui-spacer"></span><a class="ui-btn ghost" href="/dashboard/context/settings">Open Compression</a></div></section>` + catalogHtml() + SECTIONS.map(sectionHtml).join('') + runtimeHtml();
+    return catalogHtml() + SECTIONS.map(sectionHtml).join('');
   }
 
   function barHtml() {
     const d = state.doc ? diff() : { count: 0 };
     return `<div class="ui-card ui-toolbar" id="st-toolbar">
       <span class="ui-eyebrow">Settings</span>
-      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'Gateway sections enforced on save · dashboard preferences stay in this browser'}</span>
+      <span class="st-dirty ui-muted">${d.count ? d.count + ' unsaved change' + (d.count === 1 ? '' : 's') : 'No unsaved changes'}</span>
       <span class="ui-spacer"></span>
       <button class="ui-btn ghost" data-act="revert" ${d.count && !state.saving ? '' : 'disabled'}>${icon('undo')}Revert</button>
       <button class="ui-btn primary" data-act="save" ${d.count && !state.saving ? '' : 'disabled'}>${icon(state.saving ? 'hourglass_empty' : 'save')}${state.saving ? 'Saving…' : 'Save changes'}</button>
@@ -314,7 +261,7 @@
       return `<div class="ui-page" id="st-page">
         <div class="ui-phead"><div class="ui-phead-main">
           <h1>Settings</h1>
-          <div class="ui-phead-sub" id="st-sub">Gateway defaults, applied to new requests</div>
+          <div class="ui-phead-sub" id="st-sub">Gateway defaults</div>
         </div></div>
         <div id="st-bar">${barHtml()}</div>
         <div id="st-body">${bodyHtml()}</div>
@@ -397,21 +344,14 @@
     state.error = null;
     paint();
     try {
-      const [doc, runtime] = await Promise.all([
-        api('/v1/settings/document'),
-        api('/v1/settings').catch(() => null),
-      ]);
-      // A 404 body deserialises to {error:{…}}, which is an object but not a
-      // document: rendering it produced a page of empty inputs with no defaults,
-      // which reads as 'nothing is configured' rather than 'this build predates
-      // the route'. Refuse to render a document that is missing its sections.
+      const doc = await api('/v1/settings/document');
+      // An error body is an object too; do not render it as settings.
       const missing = SECTIONS.filter((s) => {
         const v = doc && at(doc, s.path);
         return !v || typeof v !== 'object';
       });
       if (missing.length) {
-        const hint = (doc && doc.error && (doc.error.message || doc.error.code)) || 'no settings document';
-        throw new Error('This gateway has no settings document (' + hint + '). Rebuild the binary so /v1/settings/document exists.');
+        throw new Error('Could not read settings.');
       }
       state.doc = doc;
       state.draft = JSON.parse(JSON.stringify(state.doc));
@@ -422,7 +362,6 @@
           state.draft.ui = { ...(state.draft.ui || {}), ...local };
         }
       } catch (e) {}
-      state.runtime = runtime || null;
       state.loading = false;
     } catch (e) {
       state.loading = false;
@@ -435,17 +374,6 @@
   async function save() {
     const d = diff();
     if (!d.count) return;
-    // Catch a scheme typo here instead of a round-trip: the gateway
-    // accepts exactly these four proxy schemes (empty clears to none).
-    if (d.patch.proxy_defaults && 'egress_proxy_url' in d.patch.proxy_defaults) {
-      const raw = d.patch.proxy_defaults.egress_proxy_url;
-      const egress = raw == null ? null : String(raw).trim();
-      if (egress && !/^(https?|socks5h?):\/\//.test(egress)) {
-        toast('Default egress proxy must start with http://, https://, socks5:// or socks5h:// — or be empty for none', false);
-        return;
-      }
-      d.patch.proxy_defaults.egress_proxy_url = egress || null;
-    }
     state.saving = true;
     repaintBar();
     try {
@@ -463,15 +391,6 @@
       if (localPatch) {
         const prefs = { ...(state.draft.ui || {}) };
         localStorage.setItem('omniroute_ui_prefs', JSON.stringify(prefs));
-        if (prefs.theme === 'light' || prefs.theme === 'dark') {
-          document.documentElement.dataset.theme = prefs.theme;
-          localStorage.setItem('omniroute_theme', prefs.theme);
-        } else if (prefs.theme === 'system') {
-          const t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-          document.documentElement.dataset.theme = t;
-          localStorage.setItem('omniroute_theme', t);
-        }
-        if (prefs.locale) localStorage.setItem('omniroute_locale', prefs.locale);
       }
       const keepUi = state.draft.ui;
       state.doc = saved || state.doc;
@@ -479,7 +398,7 @@
       state.doc.ui = keepUi;
       state.draft.ui = JSON.parse(JSON.stringify(keepUi || {}));
       toast(localPatch && !Object.keys(gatewayPatch).length
-        ? 'Dashboard preferences saved in this browser' : 'Settings saved');
+        ? 'Preferences saved' : 'Settings saved');
     } catch (e) {
       toast((e && e.message) || 'Save failed', false);
     } finally {
@@ -493,12 +412,7 @@
   else if (typeof PAGES !== 'undefined') PAGES.settings = page;
 })();
 
-// ── Legacy batch 1: Health / Runtime / Resilience / Security ─────────────
-// Preact+htm on the shared kit (dynamic import, embedded files only — this
-// file is already in dashboard.rs, so no new-file embed trap). Replaces the
-// legacy app.js renderers: bare tables, h1s, unlabelled inputs, no states.
-// Endpoints preserved; extra returned fields now displayed (settings
-// timeouts/thinking, quotas lanes, stats failure rate, auth login_required).
+// ── Health / Runtime / Resilience / Security ────────────────────────────
 (function () {
   'use strict';
   const CSS = `
@@ -541,15 +455,13 @@
     return ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + ' s'; };
   const fmtKb = (kb) => { kb = N(kb); if (!kb) return '—';
     return kb >= 1048576 ? (kb / 1048576).toFixed(2) + ' GB' : Math.round(kb / 1024) + ' MB'; };
-  const until = (ms) => { ms = N(ms); if (!ms) return '—';
-    const d = ms - Date.now(); return d <= 0 ? 'now' : 'in ' + fmtDur(d / 1000); };
 
   async function mount(kind, host) {
     let kit, render;
     try { kit = await import('../ui/kit.js'); ({ render } = await import('preact')); }
     catch (e) { host.innerHTML = '<div class="ui-error" role="alert">Could not load the page module. Reload to retry.</div>'; return; }
     const { html, useState, useEffect, PageHeader, Card, Toolbar, Spacer, Search,
-      Button, Badge, Kpi, CompactStat, CompactStatSection, ShareBar, DataTable,
+      Button, Badge, Kpi, CompactStat, CompactStatSection, DataTable,
       Empty, ErrorBox, Skeleton, Field, SwitchField, Icon,
       fmtCompact, fmtExact, fmtPct } = kit;
 
@@ -573,9 +485,6 @@
       </div>`;
 
     const whenMs = (ms) => (N(ms) ? new Date(N(ms)).toLocaleString() : '—');
-    /* #138 /v1/stats detail: per-route latency over a labelled ring sample,
-       live circuits, and ring occupancy. Absent on older gateways — say so
-       instead of rendering zeroes. */
     function StatsDetail({ stats }) {
       const st = obj(stats);
       const routes = arr(st.routes).map(obj);
@@ -585,10 +494,7 @@
       const modelCooling = arr(circ.model_cooling).map(obj);
       const reqLog = obj(st.request_log);
       const auditRing = obj(st.audit);
-      if (!routes.length && !st.circuits && !st.request_log) {
-        return html`<p class="sys-note">Per-route latency, circuits and ring occupancy
-          need the newer /v1/stats — this gateway does not return them yet.</p>`;
-      }
+      if (!routes.length && !st.circuits && !st.request_log) return null;
       const occ = (o) => o.entries == null ? '—'
         : fmtExact(o.entries) + ' / ' + fmtExact(o.capacity) +
           (o.occupancy_pct != null ? ' (' + N(o.occupancy_pct).toFixed(1) + '%)' : '');
@@ -596,11 +502,9 @@
         <div class="sys-grid">
           <div style="grid-column:1/-1;min-width:0">
           <${Card} title="Latency by route"
-            sub=${'Newest ' + fmtExact(st.routes_sampled) + ' ring entries' +
-              (st.routes_sample_limit ? ' (sample cap ' + fmtExact(st.routes_sample_limit) + ')' : '') +
-              ' · overall avg ' + fmtMs(lat.avg_ms) + ' · p50 ' + fmtMs(lat.p50_ms) +
+            sub=${'avg ' + fmtMs(lat.avg_ms) + ' · p50 ' + fmtMs(lat.p50_ms) +
               ' · p95 ' + fmtMs(lat.p95_ms) + ' · p99 ' + fmtMs(lat.p99_ms) +
-              ' · max ' + fmtMs(lat.max_ms) + ' over ' + fmtExact(lat.sampled) + ' sampled'}>
+              ' · max ' + fmtMs(lat.max_ms)}>
             <${DataTable} caption="Latency by route" wrapLabel="Latency by route, scrollable"
               cols=${[{ key: 'route', label: 'Route' },
                 { key: 'requests', label: 'Requests', align: 'right' },
@@ -611,7 +515,7 @@
                 { key: 'max', label: 'Max', align: 'right' },
                 { key: 'last', label: 'Last', align: 'right' }]}
               rows=${routes} rowKey=${(r) => r.route}
-              empty=${html`<${Empty} text="No requests in the ring sample yet." />`}
+              empty=${html`<${Empty} text="No requests yet." />`}
               render=${(r, c) => c.key === 'route' ? html`<code>${r.route || '(unknown)'}</code>`
                 : c.key === 'requests' ? fmtExact(r.requests)
                 : c.key === 'errors' ? fmtExact(r.errors) + (r.error_rate != null ? ' (' + N(r.error_rate).toFixed(1) + '%)' : '')
@@ -622,20 +526,20 @@
                 : whenMs(r.last_ts_ms)} />
           <//>
           </div>
-          <${Card} title="Circuits" sub="Live connection cooldowns, breakers and model bans">
+          <${Card} title="Cooldowns">
             <${Facts} rows=${[
-              ['Tracked connections', fmtExact(circ.tracked_connections)],
+              ['Tracked accounts', fmtExact(circ.tracked_connections)],
               ['In flight', fmtExact(circ.in_flight)],
-              ['Cooling connections', fmtExact(circ.cooling_connections)],
+              ['Cooling accounts', fmtExact(circ.cooling_connections)],
               ['Open breakers', fmtExact(circ.open_breakers)],
               ['Model cooldowns', fmtExact(circ.model_cooldowns)],
               ['Account-model cooldowns', fmtExact(circ.account_model_cooldowns)],
               ['Model bans', fmtExact(circ.model_bans)],
             ]} />
             ${cooling.length ? html`
-              <${DataTable} caption="Cooling connections" wrapLabel="Cooling connections, scrollable"
+              <${DataTable} caption="Cooling accounts" wrapLabel="Cooling accounts, scrollable"
                 cols=${[{ key: 'provider', label: 'Provider' },
-                  { key: 'conn', label: 'Connection' },
+                  { key: 'conn', label: 'Account' },
                   { key: 'cool', label: 'Cooldown left', align: 'right' },
                   { key: 'breaker', label: 'Breaker left', align: 'right' },
                   { key: 'backoff', label: 'Backoff', align: 'right' },
@@ -647,7 +551,7 @@
                   : c.key === 'breaker' ? fmtMs(r.breaker_remaining_ms)
                   : c.key === 'backoff' ? fmtExact(r.backoff_level)
                   : fmtExact(r.in_flight)} />
-              ${cooling.length > 10 ? html`<p class="sys-note">+ ${fmtExact(cooling.length - 10)} more cooling connections</p>` : null}` : null}
+              ${cooling.length > 10 ? html`<p class="sys-note">+ ${fmtExact(cooling.length - 10)} more cooling accounts</p>` : null}` : null}
             ${modelCooling.length ? html`
               <${DataTable} caption="Model cooldowns and bans" wrapLabel="Model cooldowns and bans, scrollable"
                 cols=${[{ key: 'provider', label: 'Provider' },
@@ -661,12 +565,12 @@
                   : fmtMs(r.cooldown_remaining_ms)} />
               ${modelCooling.length > 10 ? html`<p class="sys-note">+ ${fmtExact(modelCooling.length - 10)} more model cooldowns/bans</p>` : null}` : null}
           <//>
-          <${Card} title="Ring occupancy" sub="What the in-memory rings still retain; older history is in durable files">
+          <${Card} title="History">
             <${Facts} rows=${[
               ['Request log', occ(reqLog)],
               ['Request log oldest', whenMs(reqLog.oldest_ts_ms)],
               ['Request log newest', whenMs(reqLog.newest_ts_ms)],
-              ['Audit ring', occ(auditRing)],
+              ['Audit log', occ(auditRing)],
               ['Audit oldest', whenMs(auditRing.oldest_ts_ms)],
               ['Audit newest', whenMs(auditRing.newest_ts_ms)],
             ]} />
@@ -683,20 +587,16 @@
             return { probe: '/' + p, ok: r.ok, status: r.status, ms: performance.now() - t0 }; }
           catch (e) { return { probe: '/' + p, ok: false, status: 0, ms: performance.now() - t0 }; }
         }));
-        const [stats, comp, settings] = await Promise.all([
-          api('/v1/stats').catch(() => null),
-          api('/v1/compression').catch(() => null),
-          api('/v1/settings').catch(() => null),
-        ]);
-        return { probes, stats: obj(stats), comp: obj(comp), settings: obj(settings) };
+        const stats = await api('/v1/stats').catch(() => null);
+        return { probes, stats: obj(stats) };
       });
       useEffect(() => { if (!auto) return;
         const id = setInterval(load.reload, 15000); return () => clearInterval(id);
       }, [auto]);
-      const d = load.data || { probes: [], stats: {}, comp: {}, settings: {} };
+      const d = load.data || { probes: [], stats: {} };
       const okCount = d.probes.filter((p) => p.ok).length;
       const failRate = N(d.stats.requests) ? (N(d.stats.failures) / N(d.stats.requests)) * 100 : null;
-      return html`<${Shell} title="System health" sub="Probes, gateway process and effective modes"
+      return html`<${Shell} title="System health"
         actions=${html`<${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//>`}>
         <${Toolbar} label="Health controls" standalone wrap>
           <${SwitchField} id="sys-health-auto" label="Auto-refresh every 15s"
@@ -714,13 +614,13 @@
             <${Kpi} icon="schedule" label="Uptime" value=${fmtDur(d.stats.uptime_s)}
               sub=${'pid ' + (d.stats.pid ?? '—')} />
             <${Kpi} icon="memory" label="Gateway RSS" value=${fmtKb(d.stats.memory_kb)}
-              sub="resident set size" />
+              sub="memory in use" />
             <${Kpi} icon="error" label="Failure rate" value=${failRate == null ? '—' : fmtPct(failRate, 2)}
               tone=${failRate > 5 ? 'err' : failRate > 1 ? 'warn' : null}
               sub=${fmtExact(d.stats.failures) + ' of ' + fmtExact(d.stats.requests) + ' requests'} />
           </div>
           <div class="sys-grid">
-            <${Card} title="Probes" sub="Unauthenticated liveness/readiness endpoints">
+            <${Card} title="Probes">
               <${DataTable} caption="Health probes" wrapLabel="Health probes, scrollable"
                 cols=${[{ key: 'probe', label: 'Probe' }, { key: 'state', label: 'State' },
                   { key: 'ms', label: 'Latency', align: 'right' }]}
@@ -731,20 +631,6 @@
                       ${r.ok ? 'ok' : r.status ? 'HTTP ' + r.status : 'unreachable'}<//>`
                   : fmtMs(r.ms)} />
             <//>
-            <${Card} title="Effective modes" sub="What the gateway is actually running">
-              <${Facts} rows=${[
-                ['Compression', d.comp.enabled == null ? '—'
-                  : (d.comp.enabled ? 'on' : 'off') + ' · ' + (d.comp.default_mode || '—')],
-                ['Compression auto-trigger', d.comp.auto_trigger_tokens
-                  ? fmtExact(d.comp.auto_trigger_tokens) + ' tokens' : '—'],
-                ['Thinking mode', d.settings.thinking_mode],
-                ['Thinking budget', d.settings.thinking_budget ? fmtExact(d.settings.thinking_budget) : '—'],
-                ['Inference auth', d.settings.api_auth === 'key-required' ? 'API key required'
-                  : d.settings.api_auth === 'open' ? 'open (no key)' : d.settings.api_auth],
-                ['Providers with keys', fmtExact(d.stats.providers_with_keys)],
-                ['Routable models', fmtExact(d.stats.models)],
-              ]} />
-            <//>
           </div>
           <${StatsDetail} stats=${d.stats} />`}
       <//>`;
@@ -752,16 +638,14 @@
 
     function Runtime() {
       const [every, setEvery] = useState('0');
-      const load = useLoad(() => Promise.all([
-        api('/v1/stats'), api('/v1/settings').catch(() => null),
-      ]).then(([stats, settings]) => ({ stats: obj(stats), settings: obj(settings) })));
+      const load = useLoad(() => api('/v1/stats')
+        .then((stats) => ({ stats: obj(stats) })));
       useEffect(() => { const s = N(every); if (!s) return;
         const id = setInterval(load.reload, s * 1000); return () => clearInterval(id);
       }, [every]);
-      const d = load.data || { stats: {}, settings: {} };
-      const t = obj(d.settings.timeouts_ms);
+      const d = load.data || { stats: {} };
       const failRate = N(d.stats.requests) ? (N(d.stats.failures) / N(d.stats.requests)) * 100 : null;
-      return html`<${Shell} title="Runtime" sub="Gateway process, counters and configured timeouts"
+      return html`<${Shell} title="Runtime"
         actions=${html`<${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//>`}>
         <${Toolbar} label="Runtime controls" standalone wrap>
           <${Field} id="sys-rt-every" label="Auto-refresh">
@@ -783,56 +667,34 @@
             <${Kpi} icon="error" label="Failures" value=${fmtCompact(d.stats.failures)}
               title=${fmtExact(d.stats.failures)} tone=${failRate > 5 ? 'err' : null}
               sub=${failRate == null ? 'no requests yet' : fmtPct(failRate, 2) + ' of requests'} />
-            <${Kpi} icon="memory" label="Gateway RSS" value=${fmtKb(d.stats.memory_kb)} sub="resident set size" />
-            <${Kpi} icon="dns" label="Providers" value=${fmtExact(d.stats.providers_with_keys)} sub="with usable keys" />
-            <${Kpi} icon="model_training" label="Models" value=${fmtExact(d.stats.models)} sub="routable across providers" />
-          </div>
-          <div class="sys-grid">
-            <${Card} title="Rate limits" sub="Read from config; not editable here">
-              <${Facts} rows=${[
-                ['Requests / minute', fmtExact(d.settings.rate_rpm)],
-                ['Min interval', fmtMs(d.settings.rate_min_interval_ms)],
-                ['Max concurrent / provider', fmtExact(d.settings.rate_concurrent_requests)],
-                ['Max queue wait', fmtMs(d.settings.rate_max_wait_ms)],
-              ]} />
-            <//>
-            <${Card} title="Timeouts" sub="Effective upstream budgets from /v1/settings">
-              <${Facts} rows=${[
-                ['Request', fmtMs(t.request)], ['Connect', fmtMs(t.connect)],
-                ['Stream idle', fmtMs(t.stream_idle)], ['Stream readiness', fmtMs(t.stream_readiness)],
-                ['Readiness max', fmtMs(t.stream_readiness_max)], ['SSE heartbeat', fmtMs(t.sse_heartbeat)],
-                ['Disconnect grace', fmtMs(t.disconnect_grace)],
-              ]} />
-            <//>
+            <${Kpi} icon="memory" label="Gateway RSS" value=${fmtKb(d.stats.memory_kb)} sub="memory in use" />
+            <${Kpi} icon="dns" label="Providers" value=${fmtExact(d.stats.providers_with_keys)} sub="with keys" />
+            <${Kpi} icon="model_training" label="Models" value=${fmtExact(d.stats.models)} sub="across providers" />
           </div>
           ${d.stats.routes || d.stats.circuits ? html`
             <div class="sys-grid">
-              <${Card} title="Latency & circuits" sub="From /v1/stats; full route table on System health">
+              <${Card} title="Latency & cooldowns">
                 <${Facts} rows=${[
                   ['Latency p50 / p95 / p99',
                     fmtMs(obj(d.stats.latency).p50_ms) + ' / ' + fmtMs(obj(d.stats.latency).p95_ms) +
                     ' / ' + fmtMs(obj(d.stats.latency).p99_ms) +
                     ' (' + fmtExact(obj(d.stats.latency).sampled) + ' sampled)'],
-                  ['Routes in sample', fmtExact(arr(d.stats.routes).length) +
-                    ' over ' + fmtExact(d.stats.routes_sampled) + ' entries'],
+                  ['Routes', fmtExact(arr(d.stats.routes).length)],
                   ['In flight', fmtExact(obj(d.stats.circuits).in_flight)],
-                  ['Cooling / open breakers',
+                  ['Cooling accounts / open breakers',
                     fmtExact(obj(d.stats.circuits).cooling_connections) + ' / ' +
                     fmtExact(obj(d.stats.circuits).open_breakers)],
                   ['Model cooldowns / bans',
                     fmtExact(obj(d.stats.circuits).model_cooldowns) + ' / ' +
                     fmtExact(obj(d.stats.circuits).model_bans)],
-                  ['Request ring', fmtExact(obj(d.stats.request_log).entries) + ' / ' +
+                  ['Request log', fmtExact(obj(d.stats.request_log).entries) + ' / ' +
                     fmtExact(obj(d.stats.request_log).capacity)],
-                  ['Audit ring', fmtExact(obj(d.stats.audit).entries) + ' / ' +
+                  ['Audit log', fmtExact(obj(d.stats.audit).entries) + ' / ' +
                     fmtExact(obj(d.stats.audit).capacity)],
                 ]} />
               <//>
-            </div>
-            <p class="sys-note">Still not in /v1/stats: CPU and heap breakdown, so those
-              cannot be shown honestly.</p>`
-          : html`<p class="sys-note">Per-route latency and circuits need the newer
-              /v1/stats — this gateway does not return them yet.</p>`}`}
+            </div>`
+          : null}`}
       <//>`;
     }
 
@@ -843,14 +705,14 @@
       const [busy, setBusy] = useState('');
       const [ov, setOv] = useState({ provider: '', model: '', contextWindow: '', maxOutputTokens: '', vision: '', pdf: '', reasoning: '' });
       const load = useLoad(() => Promise.all([
-        api('/v1/quotas'), api('/v1/settings').catch(() => null),
+        api('/v1/quotas'),
         api('/v1/resilience/cooldowns').catch(() => null),
         api('/v1/resilience/model-cooldowns').catch(() => null),
         api('/v1/model-capability-overrides').catch(() => null),
-      ]).then(([quotas, settings, cd, mcd, ovr]) => ({ quotas: obj(quotas), settings: obj(settings),
+      ]).then(([quotas, cd, mcd, ovr]) => ({ quotas: obj(quotas),
         cooldowns: arr(obj(cd).cooldowns).map(obj), modelCooldowns: arr(obj(mcd).modelCooldowns).map(obj),
         overrides: arr(obj(ovr).overrides).map(obj) })));
-      const d = load.data || { quotas: {}, settings: {}, cooldowns: [], modelCooldowns: [], overrides: [] };
+      const d = load.data || { quotas: {}, cooldowns: [], modelCooldowns: [], overrides: [] };
       const post = (path, body, method) => api(path, { method: method || 'POST',
         headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
       const reset = async (scope, label, btn) => {
@@ -895,10 +757,8 @@
           return (va < vb ? -1 : va > vb ? 1 : 0) * (sort.dir === 'asc' ? 1 : -1); });
       const cooling = all.filter((x) => N(x.cooldownMs) > 0);
       const inflight = all.reduce((s, x) => s + N(x.concurrent), 0);
-      const free = obj(d.quotas.opencodeFreeLane);
-      const sub = obj(d.quotas.opencodeSubscription);
       const onSort = (key) => setSort((s) => ({ key, dir: s.key === key && s.dir === 'desc' ? 'asc' : 'desc' }));
-      return html`<${Shell} title="Resilience" sub="Cooldowns, in-flight load and rate-limit windows"
+      return html`<${Shell} title="Resilience"
         actions=${html`<${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//>`}>
         <${Toolbar} label="Resilience controls" standalone wrap>
           <div class="sys-search"><${Search} id="sys-rs-q" label="Filter providers"
@@ -915,12 +775,8 @@
             <${Kpi} icon="ac_unit" label="Cooling down" value=${cooling.length}
               tone=${cooling.length ? 'warn' : null} sub=${'of ' + all.length + ' providers'} />
             <${Kpi} icon="hourglass_top" label="In-flight" value=${fmtExact(inflight)} sub="across providers" />
-            <${Kpi} icon="speed" label="Rate limit" value=${fmtExact(d.settings.rate_rpm) + ' rpm'}
-              sub=${'min interval ' + fmtMs(d.settings.rate_min_interval_ms)} />
-            <${Kpi} icon="queue" label="Queue wait cap" value=${fmtMs(d.settings.rate_max_wait_ms)}
-              sub=${'max concurrent ' + fmtExact(d.settings.rate_concurrent_requests) + ' / provider'} />
           </div>
-          <${Card} title="Provider cooldowns" sub="Circuit state per provider; rpm budget is the backend default, not per-provider config">
+          <${Card} title="Provider cooldowns">
             <${DataTable} caption="Provider cooldowns" wrapLabel="Provider cooldowns, scrollable"
               sort=${sort} onSort=${onSort}
               cols=${[{ key: 'provider', label: 'Provider', sortable: true },
@@ -939,34 +795,7 @@
                     ${fmtExact(r.rpmWindowHits)} / ${fmtExact(r.rpmBudget)}</span>`} />
           <//>
           <div class="sys-grid">
-            <${Card} title="Provider quota detail" sub="opencode · free lane (anonymous lane state)">
-              <${Facts} rows=${[
-                ['Status', free.status], ['Directory models', fmtExact(free.directoryIds)],
-                ['Successes', fmtExact(free.successes)], ['Failures', fmtExact(free.failures)],
-                ['Denied models', fmtExact(arr(free.denied).length)],
-                ['Verified models', fmtExact(arr(free.verified).length)],
-                ['Consent gate', free.consentGateUntilMs ? until(free.consentGateUntilMs) : 'open'],
-                ['Lane gate', free.laneGateUntilMs ? until(free.laneGateUntilMs) : 'open'],
-                ['Last refresh', free.lastRefreshMs ? new Date(N(free.lastRefreshMs)).toLocaleString() : '—'],
-              ]} />
-              ${free.lastError ? html`<p class="sys-note">Last error: ${String(free.lastError).slice(0, 200)}</p>` : null}
-            <//>
-            <${Card} title="Provider quota detail" sub="opencode · subscription (rolling / weekly / monthly)">
-              ${d.quotas.opencodeSubscription ? html`
-                ${[['Rolling', sub.rolling], ['Weekly', sub.weekly], ['Monthly', sub.monthly]].map(([k, v]) =>
-                  v && typeof v === 'object' ? html`<${ShareBar} key=${k} label=${k}
-                    pct=${N(v.usedPercent ?? v.percent ?? v.used_percent)}
-                    value=${fmtPct(N(v.usedPercent ?? v.percent ?? v.used_percent)) + ' used'} />` : null)}
-                <${Facts} rows=${[
-                  ['Fresh', sub.fresh == null ? '—' : sub.fresh ? 'yes' : 'stale'],
-                  ['Gated for', sub.gatedForMs ? fmtMs(sub.gatedForMs) : '—'],
-                  ['Fetched', sub.fetchedAtMs ? new Date(N(sub.fetchedAtMs)).toLocaleString() : '—'],
-                ]} />`
-              : html`<${Empty} icon="subscriptions" text="No subscription usage reported." />`}
-            <//>
-          </div>
-          <div class="sys-grid">
-            <${Card} title="Account cooldowns" sub="Per-account circuit state; reset makes parked accounts eligible now"
+            <${Card} title="Account cooldowns"
               actions=${html`<${Button} variant="ghost" sm disabled=${!!busy}
                 onClick=${(e) => reset({}, 'everything', e.currentTarget)}>Reset all<//>`}>
               <${DataTable} caption="Account cooldowns" wrapLabel="Account cooldowns, scrollable"
@@ -982,7 +811,7 @@
                   : html`<${Button} variant="ghost" sm disabled=${!!busy}
                       onClick=${(e) => reset({ provider: r.provider }, r.provider, e.currentTarget)}>Reset<//>`} />
             <//>
-            <${Card} title="Model cooldowns" sub="Per-model cooldowns and expiring bans">
+            <${Card} title="Model cooldowns">
               <${DataTable} caption="Model cooldowns" wrapLabel="Model cooldowns, scrollable"
                 cols=${[{ key: 'model', label: 'Model' }, { key: 'kind', label: 'Kind' },
                   { key: 'left', label: 'Left', align: 'right' }, { key: 'act', label: '' }]}
@@ -996,11 +825,11 @@
             <//>
           </div>
           <${Card} title="Model capability overrides"
-            sub="Correct inferred context/vision/pdf/reasoning; overrides beat catalog and discovery. Blank provider = every provider.">
+            sub="Blank provider means every provider.">
             <${DataTable} caption="Capability overrides" wrapLabel="Capability overrides, scrollable"
               cols=${[{ key: 'model', label: 'Model' }, { key: 'caps', label: 'Override' }, { key: 'act', label: '' }]}
               rows=${d.overrides} rowKey=${(r) => (r.provider || '*') + '/' + r.model}
-              empty=${html`<${Empty} icon="tune" text="No overrides — inferred capabilities apply." />`}
+              empty=${html`<${Empty} icon="tune" text="No overrides." />`}
               render=${(r, c) => c.key === 'model' ? ((r.provider && r.provider !== '*') ? r.provider + '/' : '') + r.model
                 : c.key === 'caps' ? (() => { const ctx = r.contextWindow ?? r.context_window;
                     const out = r.maxOutputTokens ?? r.max_output_tokens;
@@ -1019,20 +848,20 @@
               <${Field} id="sys-ov-model" label="Model id">
                 <input class="ui-input" id="sys-ov-model" value=${ov.model} placeholder="e.g. claude-sonnet-4-5"
                   onInput=${(e) => setOv({ ...ov, model: e.currentTarget.value })} /><//>
-              <${Field} id="sys-ov-provider" label="Provider (blank = all)">
+              <${Field} id="sys-ov-provider" label="Provider (blank = every provider)">
                 <input class="ui-input" id="sys-ov-provider" value=${ov.provider} placeholder="e.g. anthropic"
                   onInput=${(e) => setOv({ ...ov, provider: e.currentTarget.value })} /><//>
-              <${Field} id="sys-ov-ctx" label="Context window (tokens, blank = inferred)">
+              <${Field} id="sys-ov-ctx" label="Context window (tokens)">
                 <input class="ui-input" id="sys-ov-ctx" type="number" min="1" value=${ov.contextWindow}
                   onInput=${(e) => setOv({ ...ov, contextWindow: e.currentTarget.value })} /><//>
-              <${Field} id="sys-ov-out" label="Max output (tokens, blank = inferred)">
+              <${Field} id="sys-ov-out" label="Max output (tokens)">
                 <input class="ui-input" id="sys-ov-out" type="number" min="1" value=${ov.maxOutputTokens}
                   onInput=${(e) => setOv({ ...ov, maxOutputTokens: e.currentTarget.value })} /><//>
               ${[['vision', 'Vision (image input)'], ['pdf', 'PDF input'], ['reasoning', 'Reasoning / thinking']].map(([k, label]) => html`
                 <${Field} key=${k} id=${'sys-ov-' + k} label=${label}>
                   <select class="ui-select" id=${'sys-ov-' + k} value=${ov[k]}
                     onChange=${(e) => setOv({ ...ov, [k]: e.currentTarget.value })}>
-                    <option value="">Inferred</option><option value="yes">Yes</option><option value="no">No</option>
+                    <option value="">Automatic</option><option value="yes">Yes</option><option value="no">No</option>
                   </select><//>`)}
               <div><${Button} variant="primary" disabled=${busy === 'override' || !ov.model.trim() || !(ov.contextWindow || ov.maxOutputTokens || ov.vision || ov.pdf || ov.reasoning)}
                 onClick=${saveOverride}>Save override<//></div>
@@ -1060,14 +889,20 @@
       const [vaultBusy, setVaultBusy] = useState(false);
       const [vaultMsg, setVaultMsg] = useState(null);
       const [vaultLockArm, setVaultLockArm] = useState(false);
+      const [corsDraft, setCorsDraft] = useState(null);
+      const [corsPassLen, setCorsPassLen] = useState(0);
+      const [corsBusy, setCorsBusy] = useState(false);
+      const [corsMsg, setCorsMsg] = useState(null);
       const load = useLoad(() => Promise.all([
         api('/v1/auth/me'), api('/v1/settings').catch(() => null),
         api('/v1/security/secret-redaction').catch(() => null),
         api('/v1/api-keys').catch(() => null),
-      ]).then(([me, settings, redaction, keys]) => ({ me: obj(me), settings: obj(settings),
+        api('/v1/settings/document').catch(() => null),
+      ]).then(([me, settings, redaction, keys, doc]) => ({ me: obj(me), settings: obj(settings),
         redaction: redaction && typeof redaction === 'object' ? redaction : null,
+        corsOrigins: arr(obj(obj(doc).security).cors_allowed_origins),
         keys: arr(obj(keys).keys || obj(keys).api_keys || obj(keys).data) })));
-      const d = load.data || { me: {}, settings: {}, redaction: null };
+      const d = load.data || { me: {}, settings: {}, redaction: null, corsOrigins: [] };
       const redactReady = !!(d.redaction && typeof d.redaction.enabled === 'boolean'
         && typeof d.redaction.mode === 'string' && d.redaction.categories
         && typeof d.redaction.categories === 'object');
@@ -1096,7 +931,7 @@
         // harmless and keeps the draft a complete picture of the config.
         vault_ttl_hours: Number(d.redaction.vault_ttl_hours) || 24,
         categories: { provider_keys: true, generic: true, passwords: true, pii: false, ...obj(d.redaction.categories) },
-        restore_tool_args: !!d.redaction.restore_tool_args,
+        restore_tool_args: d.redaction.restore_tool_args !== false,
         overrides: obj(d.redaction.overrides),
       } : null);
       const setCfg = (patch) => { if (cfg) setDraft({ ...cfg, ...patch }); };
@@ -1168,7 +1003,7 @@
         try {
           await vaultPost('/v1/security/secret-redaction/vault/unlock',
             { passphrase: pass });
-          setVaultMsg({ ok: true, text: 'Vault unlocked. Stored labels can be restored again.' });
+          setVaultMsg({ ok: true, text: 'Vault unlocked.' });
           load.reload();
         } catch (e) {
           setVaultMsg({ ok: false, text: await vaultErrorText(e, 'unlock') });
@@ -1181,7 +1016,7 @@
         setVaultLockArm(false); setVaultBusy(true); setVaultMsg(null);
         try {
           await vaultPost('/v1/security/secret-redaction/vault/lock', {});
-          setVaultMsg({ ok: true, text: 'Vault locked. Enter its password here to unlock it again.' });
+          setVaultMsg({ ok: true, text: 'Vault locked.' });
           load.reload();
         } catch (e) {
           setVaultMsg({ ok: false, text: await vaultErrorText(e, 'lock') });
@@ -1227,6 +1062,42 @@
           }
         } finally { setRedactBusy(false); }
       }
+      const corsSaved = (d.corsOrigins || []).join('\n');
+      const corsText = corsDraft == null ? corsSaved : corsDraft;
+      const corsOrigins = corsText.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
+      const corsDirty = corsDraft != null
+        && corsOrigins.join('\n') !== (d.corsOrigins || []).join('\n');
+      async function saveCors() {
+        if (!corsDirty || corsBusy) return;
+        const el = document.getElementById('sys-cors-pass');
+        const pass = el ? el.value : '';
+        if (el) el.value = '';
+        setCorsPassLen(0);
+        if (!pass) { setCorsMsg({ ok: false, text: 'Enter your admin password to save.' }); return; }
+        setCorsBusy(true); setCorsMsg(null);
+        try {
+          // Direct fetch: a wrong password is a 401 here, not a dead
+          // session, so it must not trigger the login overlay.
+          const token = localStorage.getItem('omniroute_session');
+          const headers = { 'content-type': 'application/json' };
+          if (token) headers.authorization = 'Bearer ' + token;
+          const r = await fetch('/v1/settings', { method: 'PATCH', headers,
+            body: JSON.stringify({ security: { cors_allowed_origins: corsOrigins },
+              current_password: pass }) });
+          let j = null;
+          try { j = await r.json(); } catch (e) { /* empty/plain body */ }
+          if (!r.ok) {
+            const detail = j && typeof j.error === 'string' ? j.error : '';
+            throw new Error(r.status === 401 ? 'Wrong password. Nothing was changed.'
+              : detail || ('Save failed (HTTP ' + r.status + ').'));
+          }
+          setCorsDraft(null);
+          setCorsMsg({ ok: true, text: 'Allowed origins saved.' });
+          load.reload();
+        } catch (e) {
+          setCorsMsg({ ok: false, text: (e && e.message) || 'Save failed.' });
+        } finally { setCorsBusy(false); }
+      }
       const valid = cur.length > 0 && next.length >= 8 && next !== cur;
       async function change() {
         if (!valid || busy) return;
@@ -1243,7 +1114,7 @@
           setMsg({ ok: false, text: 'Failed — check the current password.' });
         } finally { setBusy(false); }
       }
-      return html`<${Shell} title="Security" sub="Admin password and authentication state"
+      return html`<${Shell} title="Security"
         actions=${html`<${Button} variant="ghost" icon="refresh" onClick=${load.reload}>Refresh<//>`}>
         ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
         : load.loading && !load.data ? html`<${Skeleton} rows=${5} label="Loading security" />`
@@ -1251,14 +1122,14 @@
           ${d.me.using_default_password ? html`<div class="ui-error" role="alert">
             <span>The default admin password is still active. Change it below.</span></div>` : null}
           <div class="sys-grid">
-            <${Card} title="Admin password" sub="Applies immediately, no restart">
+            <${Card} title="Admin password">
               <form class="sys-form" onSubmit=${(e) => { e.preventDefault(); change(); }}>
                 <${Field} id="sys-sec-cur" label="Current password">
                   <input class="ui-input" id="sys-sec-cur" type=${show ? 'text' : 'password'}
                     autocomplete="current-password" value=${cur}
                     onInput=${(e) => setCur(e.currentTarget.value)} /><//>
                 <${Field} id="sys-sec-new" label="New password"
-                  help="Minimum 8 characters; must differ from the current password."
+                  help="At least 8 characters."
                   error=${next && next.length < 8 ? 'Too short — minimum 8 characters.'
                     : next && next === cur ? 'Same as the current password.' : null}>
                   <input class="ui-input" id="sys-sec-new" type=${show ? 'text' : 'password'}
@@ -1272,11 +1143,10 @@
                 </div>
                 ${msg ? html`<p class="ui-small" role="status"
                   style=${msg.ok ? 'color:var(--ui-ok)' : 'color:var(--ui-err)'}>${msg.text}</p>` : null}
-                <p class="sys-note">Forgot it? Run
-                  <code>omniroute reset-password --password '&lt;new&gt;'</code> on the host.</p>
+                <p class="sys-note">Forgot it? Run <code>omniroute reset-password</code> on the host.</p>
               </form>
             <//>
-            <${Card} title="Authentication" sub="How this session and inference calls authenticate">
+            <${Card} title="Authentication">
               <${Facts} rows=${[
                 ['Authenticated', d.me.authenticated == null ? '—' : d.me.authenticated ? 'yes' : 'no'],
                 ['Session method', d.me.method],
@@ -1285,16 +1155,37 @@
                   : d.me.using_default_password ? 'still active' : 'changed'],
                 ['Inference auth', d.settings.api_auth === 'key-required' ? 'API key required'
                   : d.settings.api_auth === 'open' ? 'open (no key)' : d.settings.api_auth],
-                ['Sessions & keys', 'API Keys page'],
               ]} />
-              <p class="sys-note">Not available yet: no session list, last-login
-                or failed-attempt data is returned, so they cannot be shown here.</p>
             <//>
           </div>
-          <${Card} title="Secret redaction" sub="Hide API keys and other secrets from providers">
-            <p class="sys-note">${redactReady
-              ? 'Secrets are replaced with short labels before a request leaves this gateway. The real value is restored in the final answer to you, and in tool calls when that is enabled below.'
-              : 'Pending backend support, so these controls stay disabled rather than pretend to save. Secrets are replaced with short labels before a request leaves this gateway; the real value is restored in the final answer to you, and in tool calls when that is enabled below.'}</p>
+          <${Card} title="Allowed browser origins">
+            <p class="sys-note">Websites allowed to call this gateway from a browser, one origin per line
+              (for example <code>https://app.example.com</code>). This dashboard and local
+              development origins are always allowed.</p>
+            <div class="sys-form">
+              <${Field} id="sys-cors-origins" label="Origins">
+                <textarea class="ui-input" id="sys-cors-origins" rows="4" spellcheck="false"
+                  placeholder="https://app.example.com" value=${corsText}
+                  disabled=${corsBusy || null}
+                  onInput=${(e) => setCorsDraft(e.currentTarget.value)}></textarea><//>
+              <${Field} id="sys-cors-pass" label="Admin password"
+                help="Required to change allowed origins.">
+                <input class="ui-input" id="sys-cors-pass" type="password"
+                  autocomplete="current-password" disabled=${corsBusy || null}
+                  onInput=${(e) => setCorsPassLen(e.currentTarget.value.length)} /><//>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <button type="button" class="ui-btn primary"
+                  disabled=${!corsDirty || !corsPassLen || corsBusy || null}
+                  onClick=${saveCors}>${corsBusy ? 'Saving…' : 'Save origins'}</button>
+                ${corsDirty ? html`<button type="button" class="ui-btn ghost" disabled=${corsBusy || null}
+                  onClick=${() => { setCorsDraft(null); setCorsMsg(null); }}>Revert</button>` : null}
+                ${corsMsg ? html`<span class="ui-small" role="status"
+                  style=${corsMsg.ok ? 'color:var(--ui-ok)' : 'color:var(--ui-err)'}>${corsMsg.text}</span>` : null}
+              </div>
+            </div>
+          <//>
+          <${Card} title="Secret redaction">
+            <p class="sys-note">Secrets are replaced with labels before a request is sent to a provider.</p>
             <div class="sys-redact">
               <section class="sys-redact-card"><h3>Masking</h3><div class="sys-form">
                 <${SwitchField} id="sys-redact-on" label="Mask secrets in prompts"
@@ -1303,7 +1194,7 @@
                   onChange=${(v) => setCfg({ enabled: v })} />
                 <div class="sys-checks" aria-label="Secret types to mask">
                 ${[['provider_keys', 'Provider API keys (OpenAI, Anthropic, GitHub, AWS…)'],
-                   ['generic', 'Unknown keys and tokens — labelled generically, never guessed as a provider'],
+                   ['generic', 'Unknown keys and tokens'],
                    ['passwords', 'Passwords and connection strings'],
                    ['pii', 'Personal data (email, card, phone…)']].map(([k, label]) => html`
                   <label key=${k}><input type="checkbox" disabled=${!redactReady || redactBusy}
@@ -1312,18 +1203,18 @@
                 </div>
               </div></section>
               <section class="sys-redact-card"><h3>Storage & label</h3><div class="sys-form">
-                <${Field} id="sys-redact-storage" label="Where the real secret waits"
-                  help="Memory only is safest. The encrypted vault can still restore labels after a restart; lossy never can.">
+                <${Field} id="sys-redact-storage" label="Storage"
+                  help="Lossy labels can never be restored.">
                   <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.storage) || 'ram'} onChange=${(e) => { setCfg({ storage: e.currentTarget.value }); setVaultPassLen(0); setVaultConfirmOk(false); setVaultConfirmLen(0); setVaultMsg(null); }}>
-                    <option value="ram">Memory only — safest, lost on restart</option>
+                    <option value="ram">Memory only — lost on restart</option>
                     <option value="encrypted" disabled=${!vaultUsable && !vaultNeedsPass && (!cfg || cfg.storage !== 'encrypted') || null}>${vaultUsable
-                      ? 'Encrypted vault — restorable after restart, until expiry'
+                      ? 'Encrypted vault — restorable after restart'
                       : vaultNeedsPass ? (vaultExists
                           ? 'Encrypted vault — locked, unlock below'
                           : 'Encrypted vault — set a password below')
                       : vault.configured ? 'Encrypted vault — locked, see below'
-                      : 'Encrypted vault — needs a key in the gateway environment'}</option>
-                    <option value="lossy">Lossy fingerprint — never restorable</option>
+                      : 'Encrypted vault — not set up'}</option>
+                    <option value="lossy">Lossy — never restorable</option>
                   </select><//>
                 ${(vault.configured || vaultExists) ? html`<p class="sys-note" role=${vault.locked ? 'alert' : null}
                   style=${vault.locked ? 'color:var(--ui-err)' : null}>${vault.locked || vaultNeedsPass
@@ -1341,8 +1232,8 @@
                   <${Field} id="sys-vault-pass"
                     label=${vaultCreating ? 'Create a vault password' : 'Vault password'}
                     help=${vaultCreating
-                      ? 'At least 8 characters. This password encrypts the vault on disk; it is never stored, and after a gateway restart you type it here again to unlock. Lose it and stored labels can never be restored — there is no recovery.'
-                      : 'Unlocks the encrypted vault. The password is never stored; after a gateway restart you type it here again.'}
+                      ? 'At least 8 characters. It is never stored. Lose it and stored labels cannot be restored.'
+                      : 'Never stored. Enter it again after a restart.'}
                     error=${vaultCreating && vaultPassLen > 0 && vaultPassLen < 8
                       ? 'Too short — minimum 8 characters.' : null}>
                     <input class="ui-input" id="sys-vault-pass" type="password"
@@ -1359,21 +1250,19 @@
                   ${vaultExists ? html`<div>
                     <button type="button" class="ui-btn" disabled=${redactBusy || vaultBusy || !vaultPassReady || null}
                       onClick=${unlockVault}>${vaultBusy ? 'Unlocking…' : 'Unlock vault'}</button>
-                  </div>` : html`<p class="sys-note">Saving below creates the vault with this
-                    password, unlocks it, then switches storage to the encrypted vault.</p>`}
+                  </div>` : html`<p class="sys-note">Saving creates and unlocks the vault.</p>`}
                 ` : null}
                 ${vaultUsable && vault.key_source === 'settings' ? html`<div>
                   <button type="button" class="ui-btn ghost" disabled=${redactBusy || vaultBusy || null}
                     onClick=${lockVault}>${vaultBusy ? 'Locking…'
                       : vaultLockArm ? 'Click again to lock the vault' : 'Lock vault'}</button>
                   ${vaultLockArm ? html`<span class="ui-small" style="margin-left:8px">
-                    Stored labels stop being restorable until the password is entered again.</span>` : null}
+                    Stored labels cannot be restored until you unlock it again.</span>` : null}
                 </div>` : null}
                 ${vaultMsg ? html`<p class="ui-small" role=${vaultMsg.ok ? 'status' : 'alert'}
                   style=${vaultMsg.ok ? 'color:var(--ui-ok)' : 'color:var(--ui-err)'}>${vaultMsg.text}</p>` : null}
-                <${Field} id="sys-redact-label" label="What the provider sees"
-                  help="Masked keeps the start and end so you can tell which key it is, with no numbering unless two secrets look identical masked; generic hides even that and numbers by type.">
-                  <select class="ui-select" id="sys-redact-label" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.label_style) || 'masked'} onChange=${(e) => setCfg({ label_style: e.currentTarget.value })}>
+                <${Field} id="sys-redact-label" label="Label style">
+                  <select class="ui-select" id="sys-redact-label" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.label_style) || 'generic'} onChange=${(e) => setCfg({ label_style: e.currentTarget.value })}>
                     <option value="masked">Masked — [SECRET:sk-ran…ence]</option>
                     <option value="generic">Generic — [SECRET:unknown:1]</option>
                   </select><//>
@@ -1383,28 +1272,26 @@
               <summary>Advanced</summary>
               <div class="sys-advanced-body">
                 <div class="sys-form">
-                <${Field} id="sys-redact-mode" label="When a secret is found"
-                  help="Off sends the plain secret. Otherwise replace it with a label and restore in your answer, replace permanently, or block the request.">
+                <${Field} id="sys-redact-mode" label="When a secret is found">
                   <select class="ui-select" id="sys-redact-mode" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.mode) || 'vault'} onChange=${(e) => setCfg({ mode: e.currentTarget.value })}>
                     <option value="off">Off — send the plain secret</option>
                     <option value="vault">Label it, restore in my answer</option>
                     <option value="placeholder">Label it, never restore</option>
                     <option value="block">Block the request</option>
                   </select><//>
-                <${Field} id="sys-redact-vault-ttl" label="Encrypted vault: keep entries for (hours)"
-                  help="1 to 720 hours. After that a stored label can no longer be restored. Only used by the encrypted vault.">
+                <${Field} id="sys-redact-vault-ttl" label="Vault entry lifetime (hours)"
+                  help="1 to 720. Encrypted vault only.">
                   <input class="ui-input" id="sys-redact-vault-ttl" type="number" min="1" max="720" step="1"
                     disabled=${!redactReady || redactBusy || !(vault.configured || vaultExists || (cfg && cfg.storage === 'encrypted'))}
                     value=${(cfg && cfg.vault_ttl_hours) || 24}
                     onInput=${(e) => setCfg({ vault_ttl_hours: Math.min(720, Math.max(1, Math.round(Number(e.currentTarget.value) || 24))) })} /><//>
                 <${SwitchField} id="sys-redact-tools" label="Restore secrets into tool calls"
-                  help="On by default in vault mode with memory or encrypted storage, so an agent can set a secret locally. Turn it off if you do not want a model-chosen tool call to carry the real value — a poisoned reply could aim it at an attacker address through your own tools. Lossy and never-restore modes never restore anywhere."
+                  help="On by default. A tool call can then carry the real value, so turn this off if you do not trust where tool calls may send it."
                   checked=${!!(cfg && cfg.restore_tool_args)} disabled=${!redactReady || redactBusy}
                   onChange=${(v) => setCfg({ restore_tool_args: v })} />
                 </div>
                 <section class="sys-redact-card"><h3>Per-API-key overrides</h3>
-              <p class="sys-note">A key listed here uses its own on/off and mode instead
-                of the gateway-wide settings. Keys not listed inherit.</p>
+              <p class="sys-note">Listed keys use their own on/off and mode.</p>
               ${cfg && Object.keys(cfg.overrides).length ? html`<div class="sys-form">
                 ${Object.entries(cfg.overrides).map(([id, ov]) => html`
                   <div key=${id} style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -1413,7 +1300,7 @@
                     <button type="button" class="ui-btn ghost" disabled=${redactBusy}
                       onClick=${() => { const o = { ...cfg.overrides }; delete o[id]; setCfg({ overrides: o }); }}>Remove</button>
                   </div>`)}
-              </div>` : html`<p class="sys-note">No overrides — every API key inherits.</p>`}
+              </div>` : html`<p class="sys-note">No overrides.</p>`}
               <div class="sys-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">
                 <${Field} id="sys-redact-ov-key" label="Add override for API key">
                   <select class="ui-select" id="sys-redact-ov-key" disabled=${!redactReady || redactBusy}
@@ -1428,28 +1315,9 @@
               </div>
             </section>
                 <div class="sys-advanced-notes">
-                <p class="sys-note">Example: a key ending <code>…reference</code>
-                  becomes <code>[SECRET:sk-ran…ence]</code> in masked style, or
-                  <code>[SECRET:unknown:1]</code> in generic style. A masked label
-                  only gains a suffix (<code>:2</code>) when another secret masks
-                  to the identical shape.${cfg && cfg.storage === 'encrypted'
-                    ? html` Encrypted-vault labels carry a random tag after the masked shape or type, like <code>[SECRET:sk-ran…ence:9f3ac21b77e0]</code>, so they stay unique across requests.` : null} Passwords are
-                  always generic. In vault mode the real value is restored in
-                  your final answer and, unless turned off above, in tool calls.
-                  A known secret echoed back bare in a tool result is masked
-                  again before the next request leaves.</p>
-                <p class="sys-note">Unknown type? The label stays generic —
-                  <code>[SECRET:unknown:1]</code> — with nearby words used only as a hint
-                  (for example “backup service key” becomes <code>[SECRET:backup-service:1]</code>),
-                  never a guessed provider name.</p>
-                <p class="sys-note">A short note is added for the model only when a
-                  secret was actually found in that request. No secret, no note,
-                  no wasted tokens. Masking runs before compression and dispatch;
-                  error replies keep labels.</p>
                 ${Object.keys(counters).length ? html`<p class="sys-note">Masked so far:
                   ${Object.entries(counters).map(([k, v]) => k + ' ' + v).join(' · ')}</p>` : null}
-                <p class="sys-note">Detection is risk reduction, not a guarantee:
-                  split, encoded or novel-format secrets can slip through.</p>
+                <p class="sys-note">Split, encoded or new-format secrets can be missed.</p>
                 </div>
               </div>
             </details>
@@ -2052,7 +1920,13 @@
     };
 
     function Appearance() {
-      const [theme, setTheme] = useState(document.documentElement.dataset.theme || 'dark');
+      const [theme, setTheme] = useState(() => {
+        try {
+          const pref = localStorage.getItem('omniroute_theme_pref');
+          if (pref === 'system' || pref === 'dark' || pref === 'light') return pref;
+        } catch (e) {}
+        return document.documentElement.dataset.theme || 'dark';
+      });
       const [accent, setAccentState] = useState(() => {
         try { return localStorage.getItem('omniroute_accent') === 'red' ? 'red' : 'copper'; }
         catch (e) { return 'copper'; }
@@ -2069,9 +1943,7 @@
         return arr(await r.json()).map(obj);
       });
       const langs = arr(load.data);
-      // Only en/zh-CN packs are served now; a stored code from the old
-      // 66-locale catalogue would leave the select showing a language
-      // that is not rendered. Snap to the served equivalent.
+      // Snap a stored language code to a served pack.
       useEffect(() => {
         if (!langs.length || langs.some((l) => l.code === locale)) return;
         setLocale(/^zh/i.test(locale) && langs.some((l) => l.code === 'zh-CN') ? 'zh-CN' : 'en');
@@ -2080,13 +1952,26 @@
         || ((l.code || '') + ' ' + (l.native || '') + ' ' + (l.name || '') + ' ' + (l.english || ''))
           .toLowerCase().includes(q.trim().toLowerCase()));
       const current = langs.find((l) => l.code === locale) || {};
-      const changeTheme = (next) => {
-        if (next !== (document.documentElement.dataset.theme || 'dark')) {
-          const btn = document.getElementById('theme-toggle');
-          if (btn) btn.click();
-        }
-        setTheme(document.documentElement.dataset.theme || next);
+      const applyTheme = (pref) => {
+        const resolved = pref === 'system'
+          ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+          : pref;
+        document.documentElement.dataset.theme = resolved;
+        const icon = document.getElementById('theme-icon');
+        if (icon) icon.textContent = resolved === 'light' ? 'dark_mode' : 'light_mode';
+        try {
+          localStorage.setItem('omniroute_theme_pref', pref);
+          localStorage.setItem('omniroute_theme', resolved);
+        } catch (e) {}
       };
+      const changeTheme = (next) => { applyTheme(next); setTheme(next); };
+      useEffect(() => {
+        if (theme !== 'system') return;
+        const mq = matchMedia('(prefers-color-scheme: light)');
+        const onChange = () => applyTheme('system');
+        mq.addEventListener('change', onChange);
+        return () => mq.removeEventListener('change', onChange);
+      }, [theme]);
       const changeAccent = (next) => {
         if (typeof setAccent === 'function') setAccent(next);
         setAccentState(next);
@@ -2122,42 +2007,41 @@
           if (typeof setPage === 'function') setPage('appearance');
         } finally { setBusy(false); }
       }
-      return html`<${Shell} title="Settings · Appearance" sub="Theme, accent, density and language for this browser">
+      return html`<${Shell} title="Settings · Appearance">
         <div class="lb3-kpis">
-          <${Kpi} icon="dark_mode" label="Theme" value=${theme} sub="also on the topbar toggle" />
-          <${Kpi} icon="palette" label="Accent" value=${accent} sub="copper is the design-system accent" />
-          <${Kpi} icon="density_medium" label="Row density" value=${density} sub="table row height" />
-          <${Kpi} icon="language" label="Language" value=${(current.flag || '') + ' ' + (current.native || current.name || locale)}
-            sub=${langs.length ? langs.length + ' locales available' : 'loading locales'} />
+          <${Kpi} icon="dark_mode" label="Theme" value=${theme} />
+          <${Kpi} icon="palette" label="Accent" value=${accent} />
+          <${Kpi} icon="density_medium" label="Row density" value=${density} />
+          <${Kpi} icon="language" label="Language" value=${(current.flag || '') + ' ' + (current.native || current.name || locale)} />
         </div>
         <div class="lb3-grid">
-          <${Card} title="Display" sub="Saved per browser, applied immediately">
+          <${Card} title="Display">
             <div class="lb3-form">
-              <${Field} id="lb3-theme" label="Theme" help="Also available from the topbar sun/moon button.">
+              <${Field} id="lb3-theme" label="Theme">
                 <select class="ui-select" id="lb3-theme" value=${theme}
                   onChange=${(e) => changeTheme(e.currentTarget.value)}>
+                  <option value="system">System</option>
                   <option value="dark">Dark</option><option value="light">Light</option>
                 </select><//>
-              <${Field} id="lb3-accent" label="Accent" help="Copper is the current design; red is the legacy opt-out.">
+              <${Field} id="lb3-accent" label="Accent">
                 <select class="ui-select" id="lb3-accent" value=${accent}
                   onChange=${(e) => changeAccent(e.currentTarget.value)}>
-                  <option value="copper">Copper</option><option value="red">Legacy red</option>
+                  <option value="copper">Copper</option><option value="red">Red</option>
                 </select><//>
-              <${Field} id="lb3-density" label="Row density" help="Compact fits more table rows on screen.">
+              <${Field} id="lb3-density" label="Row density">
                 <select class="ui-select" id="lb3-density" value=${density}
                   onChange=${(e) => changeDensity(e.currentTarget.value)}>
                   <option value="comfortable">Comfortable</option><option value="compact">Compact</option>
                 </select><//>
             </div>
           <//>
-          <${Card} title="Language" sub="Message packs copied from the upstream catalog">
+          <${Card} title="Language">
             ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
             : load.loading && !load.data ? html`<${Skeleton} rows=${4} label="Loading languages" />`
             : html`<div class="lb3-form">
                 <div class="lb3-search"><${Search} id="lb3-lang-q" label="Search languages"
                   placeholder="Search languages…" value=${q} onInput=${setQ} /></div>
-                <${Field} id="lb3-locale" label="Locale"
-                  help=${shown.length + ' of ' + langs.length + ' locales shown'}>
+                <${Field} id="lb3-locale" label="Language">
                   <select class="ui-select" id="lb3-locale" value=${locale} disabled=${busy || null}
                     onChange=${(e) => changeLocale(e.currentTarget.value)}>
                     ${shown.length ? shown.map((l) => html`<option key=${l.code} value=${l.code}>
@@ -2165,14 +2049,13 @@
                     : html`<option value=${locale}>No languages match</option>`}
                   </select><//>
                 ${!shown.length ? html`<${Empty} icon="language" title="No languages match"
-                  text="Clear the search to see every locale."
+                  text="Clear the search."
                   action=${html`<${Button} variant="ghost" onClick=${() => setQ('')}>Clear search<//>`} />` : null}
-                <p class="lb3-note">Current: <code>${locale}</code>${current.english ? ' · ' + current.english : ''}
-                  · direction ${document.documentElement.dir || 'ltr'} · persisted in local storage and a cookie.</p>
+                <p class="lb3-note">Current: <code>${locale}</code>${current.english ? ' · ' + current.english : ''}</p>
               </div>`}
           <//>
         </div>
-        <${Card} title="About" sub="Attribution">
+        <${Card} title="About">
           <p class="lb3-note">OmniRoute (Rust) is MIT-licensed. It derives from the upstream
             <a href="https://github.com/diegosouzapw/OmniRoute" target="_blank" rel="noopener noreferrer">OmniRoute</a>
             project (MIT, © Cheaper Inference / Diego Souza); full notices ship in the repository's

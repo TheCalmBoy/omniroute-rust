@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0e14">
-<title>OmniRoute — AI Gateway for Multi-Provider LLMs</title>
+<title>OmniRoute</title>
 <link rel="manifest" href="/dashboard/manifest.webmanifest">
 <link rel="icon" href="/dashboard/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/dashboard/app.css">
@@ -58,7 +58,7 @@
       <button class="icon-btn" id="power-btn" title="service" aria-label="Restart service"><span class="material-symbols-outlined" aria-hidden="true">power_settings_new</span></button>
       <button id="logout" class="icon-btn hidden" title="log out" aria-label="Log out"><span class="material-symbols-outlined" aria-hidden="true">logout</span></button>
     </header>
-    <div id="default-pw-banner" role="region" aria-label="Default password warning"><span aria-hidden="true">⚠</span> Default admin password <b>CHANGEME</b> is active —
+    <div id="default-pw-banner" role="region" aria-label="Default password warning"><span aria-hidden="true">⚠</span> The default admin password is still active —
       <label class="sr-only" for="new-pw">New admin password (minimum 8 characters)</label>
       <input type="password" id="new-pw" placeholder="new password (min 8)" autocomplete="new-password" style="width:min(190px,calc(100vw - 32px));margin:0 8px">
       <button id="pw-change" class="mini">change now</button>
@@ -70,7 +70,7 @@
 <div id="login-screen" style="display:none">
   <div class="login-card">
     <h2>OmniRoute</h2>
-    <p class="muted small">dashboard login</p>
+    <p class="muted small">Log in</p>
     <label class="sr-only" for="login-password">Admin password</label>
     <input type="password" id="login-password" placeholder="admin password" autocomplete="current-password">
     <button class="save" id="login-btn">Log in</button>
@@ -88,13 +88,7 @@
 }}
 </script>
 <script src="/dashboard/app.js"></script>
-<!-- UI overhaul page lanes: each file assigns PAGES.<id>, so app.js needs no
-     edit per lane. ui/boot.js re-dispatches the boot page afterwards. -->
-<!-- ui/boot.js must come BEFORE the page modules: it defines uiStyle() and
-     registerPage(), which each pages/*.js calls at the bottom of its own
-     file. Loaded after them, every page module found window.uiStyle undefined,
-     silently skipped its stylesheet, and fell back to the legacy PAGES
-     binding — which is why the rebuilt pages rendered unstyled. -->
+<!-- ui/boot.js first: it defines uiStyle() and registerPage(). -->
 <script src="/dashboard/ui/boot.js"></script>
 <script src="/dashboard/pages/providers.js"></script>
 <script src="/dashboard/pages/proxies.js"></script>
@@ -104,7 +98,6 @@
 <script src="/dashboard/pages/keys.js"></script>
 <script src="/dashboard/pages/observability.js"></script>
 <script src="/dashboard/pages/shell.js"></script>
-<!-- Preact pages (ES modules, resolved by the import map above) -->
 <script type="module" src="/dashboard/pages/home.js"></script>
 </body>
 </html>
