@@ -53,7 +53,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         // health
         .route("/healthz", get(health::healthz).head(health::healthz_head))
-        .route("/readyz", get(health::healthz))
+        .route("/readyz", get(health::readyz))
         .route("/livez", get(health::livez))
         .route("/api/health", get(health::api_health))
         .route("/api/health/ping", get(health::api_health_ping))
@@ -186,6 +186,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/provider-quotas", get(dashboard::provider_quotas))
         .route("/v1/provider-quotas/{provider}", post(dashboard::provider_quotas_upsert))
         .route("/v1/audit", get(dashboard::audit))
+        .route("/v1/audit/export", get(dashboard::audit_export))
         .route("/v1/logs/export", get(dashboard::logs_export))
         // backup & restore. The module owns its own `Router` (already carrying
         // `Arc<AppState>`) so the auth split stays next to the handlers.

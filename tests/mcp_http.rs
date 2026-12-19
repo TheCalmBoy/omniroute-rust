@@ -32,6 +32,7 @@ fn test_state() -> Arc<AppState> {
     state.config.api_key = Some(MASTER.into());
     let state = Arc::new(state);
     state.log_request(RequestLogEntry {
+        id: String::new(),
         ts_ms: 1_700_000_000_000,
         model: "fast-lane".into(),
         combo: Some("fast-lane".into()),

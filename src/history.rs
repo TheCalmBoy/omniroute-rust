@@ -192,11 +192,22 @@ impl HistoryRecord {
         }
     }
 
+    /// Stable row identity shared with the ring copy: the import
+    /// source key when present (unique by construction), else
+    /// `<boot_ms>-<seq>` — `boot`/`seq` are unique together in the
+    /// table, so this never collides across restarts or imports.
+    pub fn row_id(&self) -> String {
+        match &self.source_key {
+            Some(key) => key.clone(),
+            None => format!("{}-{}", self.boot, self.seq),
+        }
+    }
+
     /// Round-trip back to the ring shape, so the CSV writer and its
-    /// filters do not fork between ring and durable rows. `seq`/`boot`/
-    /// `ts_iso`/`v` are dropped: they identify the row, not the request.
+    /// filters do not fork between ring and durable rows.
     pub fn to_entry(&self) -> RequestLogEntry {
         RequestLogEntry {
+            id: self.row_id(),
             ts_ms: self.ts_ms,
             model: self.model.clone(),
             combo: self.combo.clone(),
@@ -333,13 +344,22 @@ impl LogFilter {
 }
 
 /// One durable logs result: newest-first candidate rows (capped by the
-/// caller's fetch bound), the true matched total, and facet counts over
-/// the whole matched set as `(dimension, [(value, count)])`.
+/// caller's fetch bound), the true matched total, and facet counts as
+/// `(dimension, [(value, count)])` — exclude-own-dimension: each
+/// dimension counts over the set the other filters describe.
 #[derive(Clone)]
 pub struct LogPage {
     pub rows: Vec<HistoryRecord>,
     pub total: usize,
     pub facets: Vec<(&'static str, Vec<(String, u64)>)>,
+}
+
+/// Audit facet counts: `(value, count)` per dimension, busiest first
+/// is the caller's formatting concern; counts are exact.
+#[derive(Debug, Clone, Default)]
+pub struct AuditFacets {
+    pub action: Vec<(String, u64)>,
+    pub ok: Vec<(String, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -522,11 +542,22 @@ impl HistoryWriter {
     /// Persist one request. Never blocks, never panics, never propagates
     /// an error: this sits on the hot path of every completed request.
     pub fn record(&self, entry: &RequestLogEntry) {
+        let mut entry = entry.clone();
+        self.record_assigning_id(&mut entry);
+    }
+
+    /// [`Self::record`] plus the stable row id: stamps `entry.id` with
+    /// the `<boot_ms>-<seq>` the durable copy will carry, so the ring
+    /// row and its flushed twin are the same row to every reader.
+    /// The id is assigned even when persistence is disabled or the
+    /// channel drops the record — identity must not depend on disk.
+    pub fn record_assigning_id(&self, entry: &mut RequestLogEntry) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        entry.id = format!("{}-{seq}", self.boot_ms);
         let Some(tx) = self.tx.as_ref() else {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let record = HistoryRecord::from_entry(entry, seq, self.boot_ms);
         if tx.try_send(Msg::Record(Box::new(record))).is_err() {
             // Full channel or writer gone. Dropping is the correct
@@ -588,6 +619,81 @@ impl HistoryWriter {
         query_audit_page(&conn, actions, ok, text, offset, limit)
             .map_err(|e| tracing::warn!(error = %e, "audit page query failed"))
             .ok()
+    }
+
+    /// Audit facet counts from SQL, exclude-own-dimension: the action
+    /// facet ignores the action filter (respecting ok/text) and vice
+    /// versa, so a filtered view still shows what switching would
+    /// yield. `None` when not in SQLite mode.
+    pub fn audit_facets(
+        &self,
+        actions: &[&str],
+        ok: Option<bool>,
+        text: Option<&str>,
+    ) -> Option<AuditFacets> {
+        let store = self.store.as_ref()?;
+        let conn = store.conn.lock().ok()?;
+        query_audit_facets(&conn, actions, ok, text)
+            .map_err(|e| tracing::warn!(error = %e, "audit facet query failed"))
+            .ok()
+    }
+
+    /// Every audit row matching the filters, newest first — the
+    /// export-all path, deliberately not page-capped. `None` when
+    /// not in SQLite mode (caller exports the ring).
+    pub fn audit_export(
+        &self,
+        actions: &[&str],
+        ok: Option<bool>,
+        text: Option<&str>,
+    ) -> Option<Vec<AuditEntry>> {
+        let store = self.store.as_ref()?;
+        let conn = store.conn.lock().ok()?;
+        query_audit_page(&conn, actions, ok, text, 0, usize::MAX)
+            .map(|(rows, _)| rows)
+            .map_err(|e| tracing::warn!(error = %e, "audit export query failed"))
+            .ok()
+    }
+
+    /// Which of these stable row ids (`<boot_ms>-<seq>`) exist in the
+    /// durable history. Lets the logs merge recognise ring/durable
+    /// twins on the boundary millisecond exactly, instead of by
+    /// serialised shape. Empty when not in SQLite mode.
+    pub fn existing_log_ids(&self, ids: &[String]) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let Some(store) = self.store.as_ref() else { return out };
+        let pairs: Vec<(i64, i64)> = ids
+            .iter()
+            .filter_map(|id| id.rsplit_once('-'))
+            .filter_map(|(boot, seq)| Some((boot.parse().ok()?, seq.parse().ok()?)))
+            .collect();
+        if pairs.is_empty() {
+            return out;
+        }
+        let Ok(conn) = store.conn.lock() else { return out };
+        let marks: Vec<String> = pairs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("(?{}, ?{})", 2 * i + 1, 2 * i + 2))
+            .collect();
+        let sql = format!(
+            "SELECT boot, seq FROM history WHERE (boot, seq) IN ({})",
+            marks.join(",")
+        );
+        let params: Vec<rusqlite::types::Value> = pairs
+            .iter()
+            .flat_map(|(boot, seq)| [(*boot).into(), (*seq).into()])
+            .collect();
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    out.insert(format!("{}-{}", row.0, row.1));
+                }
+            }
+        }
+        out
     }
 
     /// A fresh read-only connection for one read query. WAL allows
@@ -1522,20 +1628,59 @@ fn query_filtered(
     Ok((rows.collect::<Result<_, _>>()?, total.max(0) as usize))
 }
 
+/// Facet dimensions in display order; index-aligned everywhere.
+pub const LOG_FACET_DIMS: [&str; 5] = ["provider", "combo", "endpoint", "status_class", "stream"];
+
+impl LogFilter {
+    /// Is this dimension's own filter active? Only then does its
+    /// exclude-own-dimension facet differ from the matched-set facet.
+    fn dim_active(&self, dim: &str) -> bool {
+        match dim {
+            "provider" => !self.providers.is_empty(),
+            "combo" => !self.combos.is_empty(),
+            "endpoint" => !self.endpoints.is_empty(),
+            "status_class" => {
+                !self.statuses.is_empty() || !self.classes.is_empty() || self.errors_only
+            }
+            "stream" => self.stream.is_some(),
+            _ => false,
+        }
+    }
+
+    /// This filter with one dimension's own predicates cleared — the
+    /// exclude-own-dimension facet set for that dimension.
+    fn excluding(&self, dim: &str) -> LogFilter {
+        let mut f = self.clone();
+        match dim {
+            "provider" => f.providers.clear(),
+            "combo" => f.combos.clear(),
+            "endpoint" => f.endpoints.clear(),
+            "status_class" => {
+                f.statuses.clear();
+                f.classes.clear();
+                f.errors_only = false;
+            }
+            "stream" => f.stream = None,
+            _ => {}
+        }
+        f
+    }
+}
+
 fn log_filter_clauses(
     f: &LogFilter,
     until_inclusive_ms: Option<u128>,
 ) -> (Vec<String>, Vec<rusqlite::types::Value>, bool) {
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
-    let mut bind = |params: &mut Vec<rusqlite::types::Value>,
+    let bind = |params: &mut Vec<rusqlite::types::Value>,
                     clauses: &mut Vec<String>,
                     clause: &str,
                     value: rusqlite::types::Value| {
         params.push(value);
         clauses.push(format!("{clause} ?{}", params.len()));
     };
-    let mut in_list = |params: &mut Vec<rusqlite::types::Value>,
+    let in_list = |params: &mut Vec<rusqlite::types::Value>,
                        clauses: &mut Vec<String>,
                        column: &str,
                        values: &[String]| {
@@ -1615,12 +1760,12 @@ fn log_filter_clauses(
     // non-empty ring fall back to grouping 400k rows -- the perf
     // gate's chat tasks fill the ring, so logs p50 was 360ms and
     // the scan starved every other surface.)
+    if let Some(min) = f.min_latency_ms {
+        bind(&mut params, &mut clauses, "latency_ms >=", (min as i64).into());
+    }
     let unfiltered = clauses.is_empty();
     if let Some(bound) = until_inclusive_ms {
         bind(&mut params, &mut clauses, "ts_ms <=", i64_of(bound).into());
-    }
-    if let Some(min) = f.min_latency_ms {
-        bind(&mut params, &mut clauses, "latency_ms >=", (min as i64).into());
     }
     (clauses, params, unfiltered)
 }
@@ -1646,22 +1791,20 @@ fn query_logs_rows(
     rows.collect()
 }
 
-fn query_logs_page(
+/// One grouped scan yields a total and every facet dimension over the
+/// set `f` describes; aggregating the (bounded) group rows in Rust
+/// beats five scans of a 283k-row imported history on every poll.
+fn log_facet_scan(
     conn: &Connection,
     f: &LogFilter,
     until_inclusive_ms: Option<u128>,
-    fetch: usize,
-) -> rusqlite::Result<LogPage> {
-    let (clauses, mut params, unfiltered) = log_filter_clauses(f, until_inclusive_ms);
+) -> rusqlite::Result<(i64, [std::collections::HashMap<String, i64>; 5])> {
+    let (clauses, params, unfiltered) = log_filter_clauses(f, until_inclusive_ms);
     let where_sql = if clauses.is_empty() {
         String::new()
     } else {
         format!(" WHERE {}", clauses.join(" AND "))
     };
-
-    // One grouped scan yields the total and every facet dimension;
-    // aggregating the (bounded) group rows in Rust beats five scans of a
-    // 283k-row imported history on every dashboard poll.
     let mut facet_maps: [std::collections::HashMap<String, i64>; 5] =
         Default::default();
     let mut total: i64 = 0;
@@ -1671,7 +1814,7 @@ fn query_logs_page(
         // The ring-partition bound is applied by subtracting the
         // grouped rows after it -- those are the ring's own flushed
         // copies, an indexed range of roughly ring size. Filtered:
-        // raw columns in covering-index order — expressions would
+        // raw columns in covering-index order -- expressions would
         // force a temp B-tree over the whole history. Labelling
         // happens in Rust over the bounded group rows either way.
         let mut scans: Vec<(String, Vec<rusqlite::types::Value>, i64)> = Vec::new();
@@ -1740,8 +1883,28 @@ fn query_logs_page(
             }
         }
     }
-    let dims = ["provider", "combo", "endpoint", "status_class", "stream"];
-    let facets = dims
+    Ok((total, facet_maps))
+}
+
+fn query_logs_page(
+    conn: &Connection,
+    f: &LogFilter,
+    until_inclusive_ms: Option<u128>,
+    fetch: usize,
+) -> rusqlite::Result<LogPage> {
+    let (total, mut facet_maps) = log_facet_scan(conn, f, until_inclusive_ms)?;
+    // Exclude-own-dimension facets: a dimension whose own filter is
+    // active is recounted over the set the *other* filters describe,
+    // so selecting provider=alpha does not collapse the provider
+    // facet to alpha alone. Inactive dimensions already describe
+    // that set, so the common one-filter poll pays one extra scan.
+    for (i, dim) in LOG_FACET_DIMS.iter().enumerate() {
+        if f.dim_active(dim) {
+            let (_, maps) = log_facet_scan(conn, &f.excluding(dim), until_inclusive_ms)?;
+            facet_maps[i] = maps.into_iter().nth(i).unwrap_or_default();
+        }
+    }
+    let facets = LOG_FACET_DIMS
         .into_iter()
         .zip(facet_maps)
         .map(|(dim, map)| {
@@ -1754,8 +1917,13 @@ fn query_logs_page(
             )
         })
         .collect();
-
-    params.push((fetch as i64).into());
+    let (clauses, mut params, _) = log_filter_clauses(f, until_inclusive_ms);
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    params.push((fetch.min(i64::MAX as usize) as i64).into());
     let mut stmt = conn.prepare(&format!(
         "{HISTORY_SELECT}{where_sql} ORDER BY ts_ms DESC, id DESC LIMIT ?{}",
         params.len()
@@ -1789,14 +1957,11 @@ fn query_audit_recent(
     rows.collect()
 }
 
-fn query_audit_page(
-    conn: &Connection,
+fn audit_where(
     actions: &[&str],
     ok: Option<bool>,
     text: Option<&str>,
-    offset: usize,
-    limit: usize,
-) -> rusqlite::Result<(Vec<AuditEntry>, usize)> {
+) -> (String, Vec<rusqlite::types::Value>) {
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
     if !actions.is_empty() {
@@ -1825,13 +1990,55 @@ fn query_audit_page(
     } else {
         format!(" WHERE {}", clauses.join(" AND "))
     };
+    (where_sql, params)
+}
+
+fn query_audit_facets(
+    conn: &Connection,
+    actions: &[&str],
+    ok: Option<bool>,
+    text: Option<&str>,
+) -> rusqlite::Result<AuditFacets> {
+    // Exclude-own-dimension: action counts ignore the action filter,
+    // ok counts ignore the ok filter; text applies to both.
+    let (where_sql, params) = audit_where(&[], ok, text);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT action, COUNT(*) FROM audit{where_sql} GROUP BY action"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+    })?;
+    let action: Vec<(String, u64)> = rows.collect::<Result<_, _>>()?;
+    let (where_sql, params) = audit_where(actions, None, text);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT ok, COUNT(*) FROM audit{where_sql} GROUP BY ok"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+        Ok((
+            if row.get::<_, i64>(0)? != 0 { "true".to_string() } else { "false".to_string() },
+            row.get::<_, i64>(1)?.max(0) as u64,
+        ))
+    })?;
+    let ok: Vec<(String, u64)> = rows.collect::<Result<_, _>>()?;
+    Ok(AuditFacets { action, ok })
+}
+
+fn query_audit_page(
+    conn: &Connection,
+    actions: &[&str],
+    ok: Option<bool>,
+    text: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> rusqlite::Result<(Vec<AuditEntry>, usize)> {
+    let (where_sql, mut params) = audit_where(actions, ok, text);
     let total: i64 = conn.query_row(
         &format!("SELECT COUNT(*) FROM audit{where_sql}"),
         rusqlite::params_from_iter(params.iter()),
         |r| r.get(0),
     )?;
-    params.push((limit as i64).into());
-    params.push((offset as i64).into());
+    params.push((limit.min(i64::MAX as usize) as i64).into());
+    params.push((offset.min(i64::MAX as usize) as i64).into());
     let mut stmt = conn.prepare(&format!(
         "SELECT ts_ms, action, detail, ok FROM audit{where_sql} \
          ORDER BY ts_ms DESC, id DESC LIMIT ?{} OFFSET ?{}",
@@ -2539,6 +2746,7 @@ mod tests {
 
     fn entry(ts_ms: u128, status: u16, prompt: u64, completion: u64) -> RequestLogEntry {
         RequestLogEntry {
+            id: String::new(),
             ts_ms,
             model: "combo-x".into(),
             combo: Some("combo-x".into()),
@@ -2826,6 +3034,83 @@ mod tests {
             .audit_page(&[], None, Some("COMBO"), 0, 10)
             .expect("sqlite page");
         assert_eq!(total, 3, "text match is case-insensitive");
+        // Facets exclude their own dimension.
+        let facets = w
+            .audit_facets(&["auth.login"], None, None)
+            .expect("sqlite facets");
+        let mut action = facets.action.clone();
+        action.sort();
+        assert_eq!(
+            action,
+            vec![("auth.login".to_string(), 3), ("combo.upsert".to_string(), 3)],
+            "action facet ignores the action filter"
+        );
+        // ok facet respects it: auth.login rows are i=0,2,4 -> ok,ok,ok
+        // (i % 3 != 0 fails only at i=0)... i=0 ok=false, i=2,4 ok=true.
+        let mut ok = facets.ok.clone();
+        ok.sort();
+        assert_eq!(ok, vec![("false".to_string(), 1), ("true".to_string(), 2)]);
+        // Export-all is not page-capped.
+        let exported = w.audit_export(&[], None, None).expect("sqlite export");
+        assert_eq!(exported.len(), 6);
+        let exported = w
+            .audit_export(&["combo.upsert"], Some(true), None)
+            .expect("sqlite export");
+        assert_eq!(exported.len(), 2);
+    }
+
+    #[test]
+    fn logs_page_facets_exclude_their_own_dimension() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        let now = now_ms();
+        for (i, (provider, status)) in [
+            ("alpha", 200),
+            ("alpha", 200),
+            ("beta", 200),
+            ("beta", 500),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut e = entry(now + i as u128, status, 1, 1);
+            e.provider = Some(provider.into());
+            w.record(&e);
+        }
+        w.flush();
+        let page = w
+            .logs_page(
+                &LogFilter { providers: vec!["alpha".into()], ..Default::default() },
+                None,
+                10,
+            )
+            .expect("sqlite logs page");
+        assert_eq!(page.total, 2);
+        let provider_facet = &page
+            .facets
+            .iter()
+            .find(|(dim, _)| *dim == "provider")
+            .unwrap()
+            .1;
+        let mut counts = provider_facet.clone();
+        counts.sort();
+        assert_eq!(
+            counts,
+            vec![("alpha".to_string(), 2), ("beta".to_string(), 2)],
+            "provider facet ignores the provider filter"
+        );
+        let class_facet = &page
+            .facets
+            .iter()
+            .find(|(dim, _)| *dim == "status_class")
+            .unwrap()
+            .1;
+        assert_eq!(class_facet, &vec![("2xx".to_string(), 2)]);
+        // Row ids are stable and unique.
+        let ids: std::collections::HashSet<String> =
+            page.rows.iter().map(|r| r.row_id()).collect();
+        assert_eq!(ids.len(), page.rows.len());
+        assert!(page.rows.iter().all(|r| r.to_entry().id == r.row_id()));
     }
 
     #[test]

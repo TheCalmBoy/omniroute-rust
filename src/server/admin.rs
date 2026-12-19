@@ -77,6 +77,7 @@ pub async fn login(
 pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     if let Some(t) = crate::server::auth::session_token(&headers) {
         state.auth.logout(&t);
+        state.audit("auth.logout", "session revoked", true);
     }
     (
         axum::http::StatusCode::OK,
@@ -3752,6 +3753,7 @@ mod tests {
             c
         };
         let entry = |account: &str, status: u16, ts_ms: u128| crate::state::RequestLogEntry {
+            id: String::new(),
             ts_ms,
             model: "gpt-x".into(),
             combo: None,

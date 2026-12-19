@@ -95,6 +95,7 @@ impl PassthroughCtx {
         // Spend attribution and `noLog` are handled inside `log_request`
         // from `api_key_id`; passthrough must not bypass either.
         state.log_request(crate::state::RequestLogEntry {
+            id: String::new(),
             ts_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())

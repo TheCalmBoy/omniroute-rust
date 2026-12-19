@@ -546,16 +546,22 @@ pub async fn model_catalog_refresh(State(state): State<Arc<AppState>>, headers: 
     }
     let client = crate::model_catalog::client_for(&state.config.model_catalog_url);
     match crate::model_catalog::refresh(&client, &state.config.model_catalog_url, &state.config.data_dir).await {
-        Ok((rows, fetched_at)) => (
-            axum::http::StatusCode::OK,
-            axum::Json(json!({"ok": true, "rows": rows, "models": crate::model_catalog::model_count(), "cachedAtMs": fetched_at})),
-        )
-            .into_response(),
-        Err(error) => (
-            axum::http::StatusCode::BAD_GATEWAY,
-            axum::Json(json!({"ok": false, "detail": error.to_string()})),
-        )
-            .into_response(),
+        Ok((rows, fetched_at)) => {
+            state.audit("model_catalog.refresh", format!("rows={rows}"), true);
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(json!({"ok": true, "rows": rows, "models": crate::model_catalog::model_count(), "cachedAtMs": fetched_at})),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            state.audit("model_catalog.refresh", "failed", false);
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                axum::Json(json!({"ok": false, "detail": error.to_string()})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1507,6 +1513,7 @@ pub async fn compression_config_update(
             if let Ok(mut c) = state.compression_config.write() {
                 *c = previous;
             }
+            state.audit("compression.update", "persist failed", false);
             return (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 axum::Json(serde_json::json!({ "error": { "message": format!("persist compression settings failed: {e}"), "type": "server_error", "code": "persist_failed" } })),
@@ -1535,6 +1542,16 @@ pub async fn compression_config_update(
                 "compression edit not mirrored into settings.json"),
         }
     }
+    state.audit(
+        "compression.update",
+        format!(
+            "enabled={} mode={} lrc_profile={}",
+            applied.enabled,
+            applied.default_mode.as_str(),
+            applied.lrc_profile
+        ),
+        true,
+    );
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({

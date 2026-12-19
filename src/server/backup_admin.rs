@@ -428,6 +428,11 @@ pub async fn create(
             tracing::info!(target: "backup", pruned = removed.len(), keep, "snapshot store pruned");
         }
     }
+    state.audit(
+        "backup.create",
+        format!("id={} mode={} full={full}", snap.id, snap.mode),
+        true,
+    );
     Ok((StatusCode::CREATED, Json(snap)))
 }
 
@@ -469,6 +474,9 @@ pub async fn export_current(
     let documents = q.documents()?;
     let backup = backup::export_filtered(&state.config.data_dir, !full, documents.as_deref())
         .map_err(bad_request)?;
+    // A full export carries every credential: the read itself is
+    // audited, like a key reveal.
+    state.audit("backup.export", format!("full={full}"), true);
     download_response(&backup)
 }
 
@@ -634,12 +642,26 @@ async fn sqlite_restore(
     .map_err(|e| internal(format_args!("sqlite restore task failed: {e}")))?;
     match result {
         Ok(report) => {
+            if !dry_run {
+                state.audit(
+                    "backup.restore_sqlite",
+                    format!("mode={mode:?}"),
+                    true,
+                );
+            }
             let mut value = serde_json::to_value(&report)
                 .map_err(|e| internal(format_args!("serialize import report: {e}")))?;
             value["format"] = serde_json::json!("sqlite");
             Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
         }
         Err(err) => {
+            if !dry_run {
+                state.audit(
+                    "backup.restore_sqlite",
+                    format!("mode={mode:?} failed status={}", err.status),
+                    false,
+                );
+            }
             if let Some(report) = &err.report {
                 let mut value = serde_json::to_value(report).unwrap_or_default();
                 if let Some(object) = value.as_object_mut() {
@@ -761,6 +783,11 @@ pub async fn restore_upload(
     }
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
         .map_err(bad_request)?;
+    state.audit(
+        "backup.restore",
+        format!("format=json mode={}", backup.mode),
+        true,
+    );
     Ok(no_store(axum::response::IntoResponse::into_response(Json(
         serde_json::json!({
             "format": "json",
@@ -798,6 +825,11 @@ pub async fn restore_saved(
     let _guard = ApplyGuard::acquire(&state.backup_apply)?;
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
     .map_err(bad_request)?;
+    state.audit(
+        "backup.restore",
+        format!("format=snapshot id={id} mode={}", backup.mode),
+        true,
+    );
     Ok(Json(serde_json::json!({
         "ok": true,
         "restart_required": true,
@@ -835,6 +867,7 @@ pub async fn get_snapshot(
         Some(documents) => backup.filtered(&documents).map_err(bad_request)?,
         None => backup,
     };
+    state.audit("backup.export", format!("snapshot id={id}"), true);
     download_response(&backup)
 }
 
@@ -855,6 +888,7 @@ pub async fn delete_snapshot(
             ApiError::new(500, format!("delete backup '{id}': {e}"))
         }
     })?;
+    state.audit("backup.delete", format!("id={id}"), true);
     Ok(StatusCode::NO_CONTENT)
 }
 

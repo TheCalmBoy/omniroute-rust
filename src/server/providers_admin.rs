@@ -1420,9 +1420,22 @@ pub async fn provider_connection_extras_put(
     if let Err(e) = reject_masked_header_values(&extras.headers) {
         return crate::errors::ApiError::new(400, e).into();
     }
+    let header_count = extras.headers.len();
+    let timeout_ms = extras.timeout_ms;
     if let Err(e) = state.provider_connections.set_extras(&id, extras) {
+        state.audit(
+            "provider_connection.extras",
+            format!("id={id} persist failed"),
+            false,
+        );
         return crate::errors::ApiError::new(500, e).into();
     }
+    // Header names/values can carry credentials: count only.
+    state.audit(
+        "provider_connection.extras",
+        format!("id={id} headers={header_count} timeout_ms={timeout_ms:?}"),
+        true,
+    );
     (
         axum::http::StatusCode::OK,
         Json(extras_json(&state.provider_connections.extras(&id))),

@@ -9,9 +9,12 @@
 //! * `GET  /v1/resilience/model-cooldowns` — model cooldowns, per-account
 //!   model cooldowns and expiring model bans.
 //! * `POST /v1/resilience/reset` — operator escape hatch. Optional JSON body
-//!   `{provider?, model?}` narrows the scope; an empty/absent body clears
-//!   everything. Also clears the smart-429 limiter's cooldowns for the same
-//!   provider scope (learned intervals stay — they are provider truth).
+//!   `{provider?, model?, connectionId?}` narrows the scope (a
+//!   connection id clears only that account); an empty/absent body
+//!   clears everything. Also clears the smart-429 limiter's cooldowns
+//!   for the same scope (learned intervals stay — provider truth).
+//!   Rows carry `accountLabel` (connection display name) beside the
+//!   connection id, so the operator sees whose account is parked.
 //!
 //! Every handler sits behind [`crate::server::auth::require_management`],
 //! the same gate as `/v1/quota/*` and `/v1/proxies`.
@@ -47,6 +50,7 @@ pub async fn cooldowns_get(State(state): State<Arc<AppState>>, headers: HeaderMa
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let labels = state.connection_labels();
     let rows: Vec<_> = state
         .circuits
         .cooldown_snapshot()
@@ -55,6 +59,8 @@ pub async fn cooldowns_get(State(state): State<Arc<AppState>>, headers: HeaderMa
             json!({
                 "provider": r.provider,
                 "connectionId": r.connection_id,
+                "accountLabel": r.connection_id.as_ref()
+                    .map(|id| labels.get(id).cloned().unwrap_or_else(|| id.clone())),
                 "cooldownRemainingMs": r.cooldown_remaining_ms,
                 "breakerRemainingMs": r.breaker_remaining_ms,
                 "backoffLevel": r.backoff_level,
@@ -73,6 +79,7 @@ pub async fn model_cooldowns_get(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let labels = state.connection_labels();
     let rows: Vec<_> = state
         .circuits
         .model_cooldown_snapshot()
@@ -83,6 +90,8 @@ pub async fn model_cooldowns_get(
                 "model": r.model,
                 "kind": r.kind,
                 "connectionId": r.connection_id,
+                "accountLabel": r.connection_id.as_ref()
+                    .map(|id| labels.get(id).cloned().unwrap_or_else(|| id.clone())),
                 "cooldownRemainingMs": r.cooldown_remaining_ms,
             })
         })
@@ -96,6 +105,10 @@ struct ResetRequest {
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    /// One account only. Both spellings accepted; the dashboard sends
+    /// `connectionId`, scripts tend to send `connection_id`.
+    #[serde(default, alias = "connectionId")]
+    connection_id: Option<String>,
 }
 
 /// `POST /v1/resilience/reset` — clear cooldown state in the given scope.
@@ -124,28 +137,66 @@ pub async fn reset_post(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let model = request.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let cleared = state.circuits.reset_cooldowns(provider, model);
+    let connection = request
+        .connection_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // A connection id names its provider; resolve it so the limiter
+    // reset and the audit row carry the full scope even when the
+    // caller sent only the id. Unknown ids still reset by id (the
+    // circuit may outlive the connection row).
+    let labels = state.connection_labels();
+    let account_label = connection.map(|id| {
+        labels.get(id).cloned().unwrap_or_else(|| id.to_string())
+    });
+    let resolved_provider: Option<String> = if provider.is_none() {
+        connection.and_then(|id| {
+            state
+                .provider_connections
+                .all_unmasked()
+                .into_iter()
+                .find(|c| c.id == id)
+                .map(|c| c.provider)
+        })
+    } else {
+        None
+    };
+    let provider = provider.or(resolved_provider.as_deref());
+    let cleared = state.circuits.reset_cooldowns(provider, model, connection);
     // The smart-429 limiter keeps its own per-key+model cooldowns; a reset
     // that left those in place would report success while dispatch still
-    // skips the account. Its reset is provider/account scoped, so a
-    // model-narrowed reset only touches the circuit store.
+    // skips the account. Its account key is the bare connection id, so
+    // a connection-scoped reset clears exactly that account there too.
+    // A model-narrowed reset only touches the circuit store.
     if model.is_none() {
-        state
-            .ratelimit
-            .reset(provider, None, crate::router::quota::now_ms());
+        state.ratelimit.reset(
+            provider,
+            connection,
+            crate::router::quota::now_ms(),
+        );
     }
     state.audit(
         "resilience.reset",
         format!(
-            "provider={} model={} cleared={cleared}",
+            "provider={} model={} connection={} account={} cleared={cleared}",
             provider.unwrap_or("*"),
-            model.unwrap_or("*")
+            model.unwrap_or("*"),
+            connection.unwrap_or("*"),
+            account_label.as_deref().unwrap_or("*")
         ),
         true,
     );
     (
         StatusCode::OK,
-        Json(json!({ "ok": true, "cleared": cleared })),
+        Json(json!({
+            "ok": true,
+            "cleared": cleared,
+            "provider": provider,
+            "model": model,
+            "connectionId": connection,
+            "accountLabel": account_label,
+        })),
     )
         .into_response()
 }

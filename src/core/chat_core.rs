@@ -1008,6 +1008,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // never dispatches must still show up as `<estimate>|0`, not
             // vanish from the recent-requests view.
             state.log_request(crate::state::RequestLogEntry {
+                id: String::new(),
                 ts_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -1645,6 +1646,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // writes that entry itself (usage == None).
                     if let Some(u) = usage {
                         state.log_request(crate::state::RequestLogEntry {
+                            id: String::new(),
                             ts_ms: std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_millis())
@@ -2022,6 +2024,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         "request failed: every candidate was unavailable or errored"
     );
     state.log_request(crate::state::RequestLogEntry {
+        id: String::new(),
         ts_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -6493,6 +6496,7 @@ fn stream_response_pump(
                 permit.release(usage.prompt, usage.completion);
             }
             state_for_log.log_request(crate::state::RequestLogEntry {
+                id: String::new(),
                 ts_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -6550,6 +6554,7 @@ fn stream_response_pump(
                 permit.release(usage.prompt, usage.completion);
             }
             state_for_log.log_request(crate::state::RequestLogEntry {
+                id: String::new(),
                 ts_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -6611,6 +6616,7 @@ fn stream_response_pump(
                 permit.release(usage.prompt, 0);
             }
             state_for_log.log_request(crate::state::RequestLogEntry {
+                id: String::new(),
                 ts_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -6695,6 +6701,7 @@ fn stream_response_pump(
         // Streams report usage only on their final chunk, so the entry is written
         // here — after completion — instead of in the dispatcher.
         state_for_log.log_request(crate::state::RequestLogEntry {
+            id: String::new(),
             ts_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
