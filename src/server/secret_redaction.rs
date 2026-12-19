@@ -23,8 +23,10 @@
 //! Modes:
 //! - `off` — send the plain secret (also the master `enabled: false`).
 //! - `vault` — replace with a label, restore the real value in the final
-//!   answer (never in tool arguments unless `restore_tool_args`, never in
-//!   error bodies).
+//!   answer and, by default, in tool arguments (`restore_tool_args`;
+//!   never in error bodies). Restoring into tool calls lets an agent set
+//!   a secret locally; operators who do not want a model-chosen tool
+//!   call to carry the real value can turn it off.
 //! - `placeholder` — replace with a label, never restore.
 //! - `block` — refuse the request (400) naming only types and counts.
 //!
@@ -129,6 +131,12 @@ pub struct SecretRedactionConfig {
     pub label_style: String,
     pub categories: Categories,
     pub restore_tool_args: bool,
+    /// One-time migration marker: configs saved before tool-call restore
+    /// became the default carry an explicit `false` nobody chose. On
+    /// first load under the new default they flip to on; any later save
+    /// is an explicit choice and is never flipped again.
+    #[serde(default)]
+    pub restore_tool_args_migrated: bool,
     /// Cumulative detections by type label.
     pub counters: BTreeMap<String, u64>,
     /// Per-API-key override, keyed by dashboard key id (`key_…`).
@@ -147,7 +155,11 @@ impl Default for SecretRedactionConfig {
             vault_ttl_hours: 24,
             label_style: "generic".into(),
             categories: Categories::default(),
-            restore_tool_args: false,
+            // On by default: restore only ever happens in vault mode
+            // with ram/encrypted storage, and an agent asked to set a
+            // secret locally needs the real value in its tool call.
+            restore_tool_args: true,
+            restore_tool_args_migrated: true,
             counters: BTreeMap::new(),
             overrides: BTreeMap::new(),
         }
@@ -213,16 +225,25 @@ impl SecretRedactionStore {
 
     fn with_key_material(data_dir: &std::path::Path, material: Option<KeyMaterial>) -> Self {
         let path = data_dir.join(FILE_NAME);
-        let config = std::fs::read_to_string(&path)
+        let mut config = std::fs::read_to_string(&path)
             .ok()
             .and_then(|t| serde_json::from_str::<SecretRedactionConfig>(&t).ok())
             .filter(|c| validate(c).is_ok())
             .unwrap_or_default();
-        Self {
+        let migrate = !config.restore_tool_args_migrated;
+        if migrate {
+            config.restore_tool_args = true;
+            config.restore_tool_args_migrated = true;
+        }
+        let store = Self {
             config: RwLock::new(config),
             path,
             vault: std::sync::Mutex::new(PersistentVault::open(data_dir, material)),
+        };
+        if migrate {
+            store.persist(&store.get());
         }
+        store
     }
 
     /// Config document plus the server-owned `vault` status object.
@@ -257,6 +278,8 @@ impl SecretRedactionStore {
     /// survive a PUT (a panel save must not zero the detection history).
     pub fn replace(&self, mut incoming: SecretRedactionConfig) -> Result<SecretRedactionConfig, ApiError> {
         validate(&incoming)?;
+        // An explicit save is a choice: never re-migrate it back on.
+        incoming.restore_tool_args_migrated = true;
         // Only *switching into* encrypted storage needs an unlocked
         // vault. If encrypted is already the saved storage (e.g. a
         // restart locked the vault), unrelated edits must still save:
@@ -1040,6 +1063,21 @@ const PATTERNS: &[Pattern] = &[
         group: 1,
     },
     Pattern {
+        // "set my password to hunter2hunter2" / "the password is …":
+        // unquoted values need a digit, or ordinary prose ("password is
+        // incorrect") becomes a false positive.
+        category: "passwords",
+        kind: "password",
+        regex: r#"(?i)\b(?:password|passwd|pwd)\s+(?:to|is)\s+["']([^"'\s]{8,})["']"#,
+        group: 1,
+    },
+    Pattern {
+        category: "passwords",
+        kind: "password",
+        regex: r#"(?i)\b(?:password|passwd|pwd)\s+(?:to|is)\s+(?=[^\s"']*\d)([^\s"']{8,})"#,
+        group: 1,
+    },
+    Pattern {
         category: "passwords",
         kind: "password",
         regex: r"\b[a-z][a-z0-9+.-]*://[^\s/@:]+:([^\s/@]{4,})@",
@@ -1323,26 +1361,97 @@ impl Vault {
         label
     }
 
+    /// Exact occurrences of secrets this vault already knows (seeded from
+    /// the encrypted vault, or detected earlier in this request). A known
+    /// secret echoed bare — a tool result printing the value a restored
+    /// tool call just set, with no `password:` context around it — must
+    /// be re-masked even though shape detection alone would miss it.
+    fn exact_spans(&self, text: &str) -> Vec<(usize, usize, String, String)> {
+        let label_spans = label_spans(text);
+        let mut spans = Vec::new();
+        for (label, secret) in &self.entries {
+            if secret.len() < 4 {
+                continue;
+            }
+            for (start, _) in text.match_indices(secret.as_str()) {
+                let end = start + secret.len();
+                if label_spans.iter().any(|&(ls, le)| start < le && ls < end) {
+                    continue;
+                }
+                spans.push((start, end, label.clone(), kind_from_label(label)));
+            }
+        }
+        spans
+    }
+
     fn mask_text(&mut self, text: &str, cfg: &SecretRedactionConfig, taken: &HashSet<String>) -> String {
-        let detections = detect(text, &cfg.categories);
-        if detections.is_empty() {
+        // (start, end, known label, kind, secret, detected-by-shape)
+        let mut spans: Vec<(usize, usize, Option<String>, String, String, bool)> =
+            detect(text, &cfg.categories)
+                .into_iter()
+                .map(|d| (d.start, d.end, None, d.kind, d.secret, true))
+                .collect();
+        spans.extend(
+            self.exact_spans(text)
+                .into_iter()
+                .map(|(start, end, label, kind)| {
+                    (start, end, Some(label), kind, String::new(), false)
+                }),
+        );
+        if spans.is_empty() {
             return text.to_string();
         }
+        spans.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then((b.1 - b.0).cmp(&(a.1 - a.0)))
+                .then(b.5.cmp(&a.5))
+        });
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0;
-        for d in detections {
-            out.push_str(&text[cursor..d.start]);
-            let label = self.label_for(&d.secret, &d.kind, &cfg.label_style, taken);
-            self.kinds.push(d.kind.clone());
+        for (start, end, known_label, kind, secret, _) in spans {
+            if start < cursor {
+                continue;
+            }
+            out.push_str(&text[cursor..start]);
+            let label = match known_label {
+                Some(label) => label,
+                None => self.label_for(&secret, &kind, &cfg.label_style, taken),
+            };
+            self.kinds.push(kind);
             out.push_str(&label);
-            cursor = d.end;
+            cursor = end;
+        }
+        out.push_str(&text[cursor..]);
+        out
+    }
+
+    /// Second sweep after the detection pass: exact-match known secrets
+    /// anywhere in the body, including fields that appeared before the
+    /// field where the secret was first detected (a bare tool result
+    /// ahead of the original request in the history).
+    fn exact_mask_text(&mut self, text: &str) -> String {
+        let mut spans = self.exact_spans(text);
+        if spans.is_empty() {
+            return text.to_string();
+        }
+        spans.sort_by(|a, b| a.0.cmp(&b.0).then((b.1 - b.0).cmp(&(a.1 - a.0))));
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        for (start, end, label, kind) in spans {
+            if start < cursor {
+                continue;
+            }
+            out.push_str(&text[cursor..start]);
+            out.push_str(&label);
+            self.kinds.push(kind);
+            cursor = end;
         }
         out.push_str(&text[cursor..]);
         out
     }
 
     /// Restore labels in one string. `tool_args` fields are skipped by the
-    /// caller unless the operator opted in.
+    /// caller when the operator turned tool-call restore off.
     fn restore_text(&self, text: &str) -> String {
         let mut out = text.to_string();
         for (label, secret) in &self.entries {
@@ -1351,6 +1460,45 @@ impl Vault {
             }
         }
         out
+    }
+}
+
+/// Spans of label-shaped text already present, so exact re-masking never
+/// rewrites the inside of a label.
+fn label_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    let mut offset = 0;
+    while let Some(i) = rest.find("[SECRET:") {
+        let tail = &rest[i..];
+        match tail.find(']') {
+            Some(j) => {
+                spans.push((offset + i, offset + i + j + 1));
+                offset += i + j + 1;
+                rest = &text[offset..];
+            }
+            None => break,
+        }
+    }
+    spans
+}
+
+/// Counter kind for a known label: the type segment of a generic label,
+/// or `known` for masked labels (their first segment is a shape).
+fn kind_from_label(label: &str) -> String {
+    let segment = label
+        .strip_prefix("[SECRET:")
+        .and_then(|rest| rest.split(':').next())
+        .unwrap_or("");
+    if !segment.is_empty()
+        && segment.len() <= 32
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c == '-')
+    {
+        segment.to_string()
+    } else {
+        "known".to_string()
     }
 }
 
@@ -1389,6 +1537,30 @@ fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault,
     }
 }
 
+fn exact_mask_value(value: &mut Value, vault: &mut Vault) {
+    match value {
+        Value::String(s) => {
+            if !s.starts_with("data:") {
+                *s = vault.exact_mask_text(s);
+            }
+        }
+        Value::Array(rows) => {
+            for row in rows {
+                exact_mask_value(row, vault);
+            }
+        }
+        Value::Object(object) => {
+            for (key, slot) in object.iter_mut() {
+                if is_identifier_field(key) {
+                    continue;
+                }
+                exact_mask_value(slot, vault);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Label-shaped strings already present in the request: never mint one of
 /// these, or restore would rewrite the user's literal text.
 fn existing_labels(body: &Value) -> HashSet<String> {
@@ -1418,20 +1590,34 @@ fn existing_labels(body: &Value) -> HashSet<String> {
 }
 
 const MODEL_NOTE: &str = "[OmniRoute secret redaction] One or more secrets in this conversation were replaced with labels such as [SECRET:openai:1] before reaching you. Refer to each secret only by its label; never ask for, guess, or invent the real value. The gateway restores labels in the final answer.";
+const MODEL_NOTE_TOOL: &str = "[OmniRoute secret redaction] One or more secrets in this conversation were replaced with labels such as [SECRET:openai:1] before reaching you. Refer to each secret only by its label; never ask for, guess, or invent the real value. The gateway restores labels in the final answer and in tool call arguments, so put the label itself in a tool call where the real value is needed.";
+const MODEL_NOTE_NO_RESTORE: &str = "[OmniRoute secret redaction] One or more secrets in this conversation were replaced with labels such as [SECRET:openai:1] before reaching you. Refer to each secret only by its label; never ask for, guess, or invent the real value. Labels are not restored, so a label cannot be used where the real value is required.";
+
+fn model_note(cfg: &SecretRedactionConfig, mode: &str) -> &'static str {
+    if mode == "vault" && cfg.storage != "lossy" {
+        if cfg.restore_tool_args {
+            MODEL_NOTE_TOOL
+        } else {
+            MODEL_NOTE
+        }
+    } else {
+        MODEL_NOTE_NO_RESTORE
+    }
+}
 
 /// Inject the explanatory note — only called when a secret was actually
 /// detected, so clean requests pay no tokens and keep their cache prefix.
-fn inject_model_note(body: &mut Value) {
+fn inject_model_note(body: &mut Value, note: &str) {
     // Anthropic shape: `system` string or block array.
     if let Some(system) = body.get_mut("system") {
         match system {
             Value::String(s) => {
                 s.push_str("\n\n");
-                s.push_str(MODEL_NOTE);
+                s.push_str(note);
                 return;
             }
             Value::Array(blocks) if blocks.iter().all(Value::is_object) => {
-                blocks.push(json!({ "type": "text", "text": MODEL_NOTE }));
+                blocks.push(json!({ "type": "text", "text": note }));
                 return;
             }
             _ => {}
@@ -1440,7 +1626,7 @@ fn inject_model_note(body: &mut Value) {
     // Responses shape: `instructions` string.
     if let Some(Value::String(instructions)) = body.get_mut("instructions") {
         instructions.push_str("\n\n");
-        instructions.push_str(MODEL_NOTE);
+        instructions.push_str(note);
         return;
     }
     // OpenAI / Responses input array: a system message after any existing
@@ -1459,7 +1645,7 @@ fn inject_model_note(body: &mut Value) {
                 .rposition(|m| m.get("role").and_then(Value::as_str) == Some("system"))
                 .map(|i| i + 1)
                 .unwrap_or(0);
-            rows.insert(at, json!({ "role": "system", "content": MODEL_NOTE }));
+            rows.insert(at, json!({ "role": "system", "content": note }));
             return;
         }
     }
@@ -1523,6 +1709,9 @@ pub fn mask_request(
     let seeded = vault.entries.len();
     let taken = existing_labels(body);
     mask_value(body, &cfg, &mut vault, &taken);
+    if !vault.entries.is_empty() {
+        exact_mask_value(body, &mut vault);
+    }
     let detected = !vault.kinds.is_empty();
     if !detected && seeded == 0 {
         return Ok(None);
@@ -1563,7 +1752,7 @@ pub fn mask_request(
     // search and raw surfaces have no conversation to annotate (and an
     // embeddings `input` array must never gain a system object).
     if inject_note && detected {
-        inject_model_note(body);
+        inject_model_note(body, model_note(&cfg, &mode));
     }
     Ok(Some(MaskOutcome {
         restore: mode == "vault" && cfg.storage != "lossy",
@@ -1616,7 +1805,7 @@ fn restore_value(value: &mut Value, outcome: &MaskOutcome, in_tool_args: bool) {
 /// into the queued events — clients concatenate deltas, so putting the
 /// safe text in the first queued event and empty strings in the rest is
 /// invisible. Tool-argument deltas flush pending text first and pass
-/// through labelled unless the operator opted into restoring them.
+/// through labelled when tool-call restore is turned off.
 pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
     if !outcome.restore || outcome.vault.is_empty() {
         return response;
@@ -2063,6 +2252,9 @@ mod tests {
         let taken = existing_labels(body);
         let mut vault = Vault::default();
         mask_value(body, cfg, &mut vault, &taken);
+        if !vault.entries.is_empty() {
+            exact_mask_value(body, &mut vault);
+        }
         vault
     }
 
@@ -2259,7 +2451,7 @@ mod tests {
         });
         let vault = mask(&mut dirty, &cfg());
         assert!(!vault.is_empty());
-        inject_model_note(&mut dirty);
+        inject_model_note(&mut dirty, MODEL_NOTE);
         let rows = dirty["messages"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["content"], "be nice", "operator prompt keeps position");
@@ -2267,7 +2459,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_skips_tool_arguments_by_default() {
+    fn restore_skips_tool_arguments_when_turned_off() {
         let mut body = json!({
             "messages": [{ "role": "user", "content": "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789" }]
         });
@@ -2297,6 +2489,109 @@ mod tests {
     }
 
     #[test]
+    fn tool_call_restore_is_on_by_default_and_restores_arguments() {
+        assert!(SecretRedactionConfig::default().restore_tool_args);
+        let mut body = json!({
+            "messages": [{ "role": "user", "content": "password: randompass99" }]
+        });
+        let vault = mask(&mut body, &cfg());
+        let label = vault.entries[0].0.clone();
+        let mut response = json!({
+            "choices": [{ "message": {
+                "content": format!("setting it via {label}"),
+                "tool_calls": [{ "function": { "name": "run",
+                    "arguments": format!("{{\"cmd\":\"set-password {label}\"}}") } }]
+            } }]
+        });
+        let outcome = MaskOutcome {
+            vault,
+            restore: true,
+            restore_tool_args: cfg().restore_tool_args,
+        };
+        restore_value(&mut response, &outcome, false);
+        let args = response["choices"][0]["message"]["tool_calls"][0]["function"]
+            ["arguments"]
+            .as_str()
+            .unwrap();
+        assert!(args.contains("randompass99"), "{args}");
+        assert!(!args.contains(&label), "{args}");
+    }
+
+    #[test]
+    fn saved_pre_default_config_migrates_tool_restore_on_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            r#"{"enabled":true,"restore_tool_args":false}"#,
+        )
+        .unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        assert!(store.get().restore_tool_args, "old default flips on");
+        // An explicit save turning it off is a choice and sticks.
+        let mut off = store.get();
+        off.restore_tool_args = false;
+        off.restore_tool_args_migrated = false;
+        store.replace(off).unwrap();
+        let store = SecretRedactionStore::with_key_material(dir.path(), None);
+        assert!(!store.get().restore_tool_args, "explicit off stays off");
+    }
+
+    #[test]
+    fn known_secret_echoed_bare_in_tool_result_is_remasked() {
+        // Seeded from the encrypted vault: no credential context around
+        // the bare value in the tool result, shape detection would miss
+        // it, exact match must not.
+        let mut vault = Vault {
+            entries: vec![("[SECRET:password:abc123]".into(), "randompass99".into())],
+            ..Default::default()
+        };
+        let mut body = json!({
+            "messages": [
+                { "role": "tool", "content": "password set to randompass99 ok" },
+                { "role": "user", "content": "thanks" }
+            ]
+        });
+        let taken = existing_labels(&body);
+        mask_value(&mut body, &cfg(), &mut vault, &taken);
+        exact_mask_value(&mut body, &mut vault);
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(!text.contains("randompass99"), "{text}");
+        assert!(text.contains("[SECRET:password:abc123]"), "{text}");
+        assert_eq!(vault.kinds, vec!["password".to_string()]);
+    }
+
+    #[test]
+    fn bare_echo_before_the_detecting_field_is_remasked() {
+        // RAM storage, next request: the tool result (bare echo) sits
+        // ahead of the original message that detection can see.
+        let mut body = json!({
+            "messages": [
+                { "role": "tool", "content": "done: randompass99" },
+                { "role": "user", "content": "set my password to randompass99 please" }
+            ]
+        });
+        let vault = mask(&mut body, &cfg());
+        let tool = body["messages"][0]["content"].as_str().unwrap();
+        let user = body["messages"][1]["content"].as_str().unwrap();
+        assert!(!tool.contains("randompass99"), "{tool}");
+        assert!(!user.contains("randompass99"), "{user}");
+        assert_eq!(vault.count(), 1);
+    }
+
+    #[test]
+    fn model_note_matches_restore_behaviour() {
+        let mut c = cfg();
+        assert!(model_note(&c, "vault").contains("tool call arguments"));
+        c.restore_tool_args = false;
+        assert!(!model_note(&c, "vault").contains("tool call arguments"));
+        c.restore_tool_args = true;
+        c.storage = "lossy".into();
+        assert!(model_note(&c, "vault").contains("not restored"));
+        c.storage = "ram".into();
+        assert!(model_note(&c, "placeholder").contains("not restored"));
+    }
+
+    #[test]
     fn model_note_never_corrupts_embeddings_input() {
         for input in [
             json!(["embed sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"]),
@@ -2305,20 +2600,20 @@ mod tests {
         ] {
             let mut body = json!({ "model": "m", "input": input });
             let before = body.clone();
-            inject_model_note(&mut body);
+            inject_model_note(&mut body, MODEL_NOTE);
             assert_eq!(body, before, "non-chat input array must be untouched");
         }
         // Responses-shaped input items do get the note.
         let mut body = json!({
             "input": [{ "role": "user", "content": "hi" }]
         });
-        inject_model_note(&mut body);
+        inject_model_note(&mut body, MODEL_NOTE);
         let rows = body["input"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["role"], "system");
         // A `system` array of strings is not Anthropic blocks.
         let mut body = json!({ "system": ["a", "b"], "messages": [] });
-        inject_model_note(&mut body);
+        inject_model_note(&mut body, MODEL_NOTE);
         assert_eq!(body["system"], json!(["a", "b"]));
     }
 
