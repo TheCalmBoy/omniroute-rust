@@ -3,6 +3,7 @@
 
 use dashmap::DashMap;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 struct Window {
@@ -11,8 +12,8 @@ struct Window {
 
 pub struct RateLimiter {
     windows: DashMap<String, Window>,
-    rpm: u64,
-    min_interval: Duration,
+    rpm: AtomicU64,
+    min_interval_ms: AtomicU64,
 }
 
 impl Default for RateLimiter {
@@ -29,15 +30,22 @@ impl RateLimiter {
     pub fn with_limits(rpm: u64, min_interval_ms: u64) -> Self {
         Self {
             windows: DashMap::new(),
-            rpm,
-            min_interval: Duration::from_millis(min_interval_ms),
+            rpm: AtomicU64::new(rpm),
+            min_interval_ms: AtomicU64::new(min_interval_ms),
         }
     }
 
+    pub fn set_limits(&self, rpm: u64, min_interval_ms: u64) {
+        self.rpm.store(rpm, Ordering::Relaxed);
+        self.min_interval_ms.store(min_interval_ms, Ordering::Relaxed);
+    }
+    fn rpm(&self) -> u64 { self.rpm.load(Ordering::Relaxed) }
+    fn min_interval(&self) -> Duration { Duration::from_millis(self.min_interval_ms.load(Ordering::Relaxed)) }
+
     /// True when the provider is below its requests-per-minute budget.
     pub fn allow(&self, provider: &str) -> bool {
-        let rpm = self.rpm;
-        let min_interval = self.min_interval;
+        let rpm = self.rpm();
+        let min_interval = self.min_interval();
         let now = Instant::now();
         let mut w = self.windows.entry(provider.to_string()).or_insert_with(|| Window { hits: VecDeque::new() });
         // drop hits older than 60s
@@ -76,7 +84,7 @@ impl RateLimiter {
             return 0;
         };
         let mut wait_ms: u64 = 0;
-        if w.hits.len() >= self.rpm as usize {
+        if w.hits.len() >= self.rpm() as usize {
             if let Some(oldest) = w.hits.front() {
                 let age = now.saturating_duration_since(*oldest);
                 let release = Duration::from_secs(60).saturating_sub(age);
@@ -85,8 +93,8 @@ impl RateLimiter {
         }
         if let Some(last) = w.hits.back() {
             let since = now.saturating_duration_since(*last);
-            if since < self.min_interval {
-                let release = self.min_interval - since;
+            if since < self.min_interval() {
+                let release = self.min_interval() - since;
                 wait_ms = wait_ms.max(release.as_millis() as u64);
             }
         }

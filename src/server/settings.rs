@@ -40,6 +40,7 @@ pub struct Settings {
     pub provider_defaults: ProviderDefaults,
     pub ui: UiPreferences,
     pub log_retention: LogRetention,
+    pub runtime_limits: RuntimeLimits,
     /// Smart account selection (cache affinity + scored spread).
     pub selection: crate::router::selection::SelectionConfig,
     /// epoch ms of the last persisted edit (0 = never edited / pristine)
@@ -60,12 +61,13 @@ pub struct Settings {
 }
 
 /// The formerly-inert groups gated by [`Settings::live_groups`].
-pub const LIVE_GROUPS: [&str; 5] = [
+pub const LIVE_GROUPS: [&str; 6] = [
     "compression_defaults",
     "prompt_cache",
     "proxy_defaults",
     "provider_defaults",
     "log_retention",
+    "runtime_limits",
 ];
 
 impl Settings {
@@ -289,6 +291,38 @@ impl Default for LogRetention {
     }
 }
 
+
+/// Group 7 — runtime limits formerly read-only from config/env. Seeded
+/// from boot config until first edit (live_groups), then hot-applied.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeLimits {
+    pub rate_rpm: u64,
+    pub rate_min_interval_ms: u64,
+    pub rate_concurrent_requests: i64,
+    pub rate_max_wait_ms: u64,
+    pub thinking_mode: String,
+    pub thinking_budget: Option<i64>,
+    pub stream_readiness_timeout_ms: u64,
+    pub stream_readiness_max_timeout_ms: u64,
+    pub disconnect_grace_ms: u64,
+}
+impl Default for RuntimeLimits {
+    fn default() -> Self {
+        Self {
+            rate_rpm: crate::config::DEFAULT_RATE_RPM,
+            rate_min_interval_ms: crate::config::DEFAULT_RATE_MIN_INTERVAL_MS,
+            rate_concurrent_requests: crate::config::DEFAULT_RATE_CONCURRENCY,
+            rate_max_wait_ms: crate::config::DEFAULT_RATE_MAX_WAIT_MS,
+            thinking_mode: "passthrough".into(),
+            thinking_budget: None,
+            stream_readiness_timeout_ms: crate::config::STREAM_READINESS_TIMEOUT_MS,
+            stream_readiness_max_timeout_ms: crate::config::STREAM_READINESS_MAX_TIMEOUT_MS,
+            disconnect_grace_ms: crate::config::DISCONNECT_GRACE_MS,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
@@ -356,6 +390,28 @@ pub fn validate(settings: &Settings) -> Vec<String> {
     check_range(&mut errors, "log_retention.max_age_days", r.max_age_days as u64, 1, 365);
     check_range(&mut errors, "log_retention.max_entries", r.max_entries as u64, 100, 1_000_000);
 
+    let rl = &settings.runtime_limits;
+    check_range(&mut errors, "runtime_limits.rate_rpm", rl.rate_rpm, 1, 100_000);
+    check_range(&mut errors, "runtime_limits.rate_min_interval_ms", rl.rate_min_interval_ms, 0, 60_000);
+    if !(1..=10_000).contains(&rl.rate_concurrent_requests) {
+        errors.push("runtime_limits.rate_concurrent_requests: must be between 1 and 10000".into());
+    }
+    check_range(&mut errors, "runtime_limits.rate_max_wait_ms", rl.rate_max_wait_ms, 0, 600_000);
+    if !["passthrough", "auto", "custom", "adaptive"].contains(&rl.thinking_mode.as_str()) {
+        errors.push(format!("runtime_limits.thinking_mode: unknown mode \"{}\" (expected passthrough|auto|custom|adaptive)", rl.thinking_mode));
+    }
+    if let Some(b) = rl.thinking_budget {
+        if !(0..=1_000_000).contains(&b) {
+            errors.push("runtime_limits.thinking_budget: must be between 0 and 1000000".into());
+        }
+    }
+    check_range(&mut errors, "runtime_limits.stream_readiness_timeout_ms", rl.stream_readiness_timeout_ms, 0, 3_600_000);
+    check_range(&mut errors, "runtime_limits.stream_readiness_max_timeout_ms", rl.stream_readiness_max_timeout_ms, 0, 3_600_000);
+    if rl.stream_readiness_max_timeout_ms > 0 && rl.stream_readiness_timeout_ms > rl.stream_readiness_max_timeout_ms {
+        errors.push("runtime_limits.stream_readiness_timeout_ms: must not exceed stream_readiness_max_timeout_ms".into());
+    }
+    check_range(&mut errors, "runtime_limits.disconnect_grace_ms", rl.disconnect_grace_ms, 0, 600_000);
+
     errors.extend(settings.selection.validate());
 
     errors
@@ -404,6 +460,22 @@ pub struct SettingsPatch {
     pub ui: Option<UiPreferencesPatch>,
     pub log_retention: Option<LogRetentionPatch>,
     pub selection: Option<SelectionPatch>,
+    pub runtime_limits: Option<RuntimeLimitsPatch>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RuntimeLimitsPatch {
+    pub rate_rpm: Option<u64>,
+    pub rate_min_interval_ms: Option<u64>,
+    pub rate_concurrent_requests: Option<i64>,
+    pub rate_max_wait_ms: Option<u64>,
+    pub thinking_mode: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub thinking_budget: Option<Option<i64>>,
+    pub stream_readiness_timeout_ms: Option<u64>,
+    pub stream_readiness_max_timeout_ms: Option<u64>,
+    pub disconnect_grace_ms: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -681,6 +753,18 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) -> Result<(), Str
         if let Some(v) = p.max_age_days { c.max_age_days = v; }
         if let Some(v) = p.max_entries { c.max_entries = v; }
     }
+    if let Some(p) = &patch.runtime_limits {
+        let c = &mut settings.runtime_limits;
+        if let Some(v) = p.rate_rpm { c.rate_rpm = v; }
+        if let Some(v) = p.rate_min_interval_ms { c.rate_min_interval_ms = v; }
+        if let Some(v) = p.rate_concurrent_requests { c.rate_concurrent_requests = v; }
+        if let Some(v) = p.rate_max_wait_ms { c.rate_max_wait_ms = v; }
+        if let Some(ref v) = p.thinking_mode { c.thinking_mode = v.clone(); }
+        if let Some(v) = p.thinking_budget { c.thinking_budget = v; }
+        if let Some(v) = p.stream_readiness_timeout_ms { c.stream_readiness_timeout_ms = v; }
+        if let Some(v) = p.stream_readiness_max_timeout_ms { c.stream_readiness_max_timeout_ms = v; }
+        if let Some(v) = p.disconnect_grace_ms { c.disconnect_grace_ms = v; }
+    }
     if let Some(p) = &patch.selection {
         let c = &mut settings.selection;
         if let Some(ref v) = p.mode {
@@ -751,6 +835,20 @@ pub fn seed_inert_groups(state: &AppState, doc: &mut Settings) {
             .unwrap_or(1_800);
         doc.proxy_defaults.egress_proxy_url = None;
     }
+    if !doc.group_live("runtime_limits") {
+        let c = &state.config;
+        doc.runtime_limits = RuntimeLimits {
+            rate_rpm: c.rate_rpm,
+            rate_min_interval_ms: c.rate_min_interval_ms,
+            rate_concurrent_requests: c.rate_concurrent_requests,
+            rate_max_wait_ms: c.rate_max_wait_ms,
+            thinking_mode: c.thinking_mode.clone(),
+            thinking_budget: c.thinking_budget,
+            stream_readiness_timeout_ms: c.readiness_timeout_ms,
+            stream_readiness_max_timeout_ms: c.readiness_max_timeout_ms,
+            disconnect_grace_ms: c.disconnect_grace_ms,
+        };
+    }
     if !doc.group_live("log_retention") {
         doc.log_retention.max_age_days =
             u32::try_from(state.history.stats().retention_days).unwrap_or(30);
@@ -777,6 +875,9 @@ fn mark_patched_groups(doc: &mut Settings, patch: &SettingsPatch) {
     }
     if patch.log_retention.is_some() {
         doc.mark_group_live("log_retention");
+    }
+    if patch.runtime_limits.is_some() {
+        doc.mark_group_live("runtime_limits");
     }
 }
 
@@ -837,6 +938,28 @@ mod settings_patch_tests {
         )
         .unwrap();
         assert_eq!(doc.proxy_defaults.egress_proxy_url, None);
+    }
+
+    #[test]
+    fn runtime_limits_patch_and_validation() {
+        let mut doc = Settings::default();
+        apply_patch(&mut doc, &patch(serde_json::json!({
+            "runtime_limits": {"rate_rpm": 120, "thinking_mode": "auto", "thinking_budget": 4096}
+        }))).unwrap();
+        assert_eq!(doc.runtime_limits.rate_rpm, 120);
+        assert!(validate(&doc).is_empty(), "{:?}", validate(&doc));
+        // null clears the budget
+        apply_patch(&mut doc, &patch(serde_json::json!({
+            "runtime_limits": {"thinking_budget": null}
+        }))).unwrap();
+        assert_eq!(doc.runtime_limits.thinking_budget, None);
+        doc.runtime_limits.rate_rpm = 0;
+        doc.runtime_limits.thinking_mode = "banana".into();
+        doc.runtime_limits.stream_readiness_timeout_ms = 200_000;
+        let errors = validate(&doc);
+        assert!(errors.iter().any(|e| e.contains("rate_rpm")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("thinking_mode")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("stream_readiness")), "{errors:?}");
     }
 
     #[test]

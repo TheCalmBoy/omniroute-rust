@@ -807,8 +807,8 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     }
     apply_thinking_policy(
         &mut req.body,
-        &state.config.thinking_mode,
-        state.config.thinking_budget,
+        &state.effective_runtime_limits().thinking_mode,
+        state.effective_runtime_limits().thinking_budget,
     );
     // Prompt-cache toggles from the settings document, once that group
     // is live; before that boot config stays in charge.
@@ -1266,7 +1266,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         .rate
                         .wait_permit(
                             &cand.provider,
-                            Duration::from_millis(state.config.rate_max_wait_ms),
+                            Duration::from_millis(state.effective_runtime_limits().rate_max_wait_ms),
                         )
                         .await;
                     if !granted {
@@ -2003,7 +2003,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         // next attempt can be admitted. Without the floor the 503 carries no
         // Retry-After and the client retries immediately into the same wall.
         let rate_floor = if skipped.iter().any(|s| s.contains("rate queue")) {
-            state.config.rate_min_interval_ms as i64
+            state.effective_runtime_limits().rate_min_interval_ms as i64
         } else {
             0
         };
@@ -6244,9 +6244,9 @@ fn stream_response_pump(
     let timeouts = state.effective_timeouts();
     let idle = Duration::from_millis(timeouts.stream_idle_ms);
     let heartbeat = Duration::from_millis(timeouts.heartbeat_ms);
-    let readiness = Duration::from_millis(state.config.readiness_timeout_ms);
-    let readiness_max = Duration::from_millis(state.config.readiness_max_timeout_ms);
-    let disconnect_grace = Duration::from_millis(state.config.disconnect_grace_ms);
+    let readiness = Duration::from_millis(state.effective_runtime_limits().stream_readiness_timeout_ms);
+    let readiness_max = Duration::from_millis(state.effective_runtime_limits().stream_readiness_max_timeout_ms);
+    let disconnect_grace = Duration::from_millis(state.effective_runtime_limits().disconnect_grace_ms);
 
     let state_for_log = state.clone();
     tokio::spawn(async move {
@@ -6751,8 +6751,8 @@ async fn accumulate_stream_json(
     let mut up = UpstreamSource::new(upstream_format, model.clone());
     let mut acc = CompletionAccumulator::default();
     let idle = Duration::from_millis(state.effective_timeouts().stream_idle_ms);
-    let readiness = Duration::from_millis(state.config.readiness_timeout_ms);
-    let readiness_max = Duration::from_millis(state.config.readiness_max_timeout_ms);
+    let readiness = Duration::from_millis(state.effective_runtime_limits().stream_readiness_timeout_ms);
+    let readiness_max = Duration::from_millis(state.effective_runtime_limits().stream_readiness_max_timeout_ms);
     let stream_started = std::time::Instant::now();
     let mut last_progress = stream_started;
     let mut saw_output = false;
