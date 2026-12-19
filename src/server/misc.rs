@@ -111,9 +111,17 @@ pub async fn combos_test(
             return ApiError::new(400, "missing required field: model (or combo)").into();
         }
     };
-    let candidates = match &unsaved {
-        Some(combo_def) => combo::resolve_unsaved_combo(&state, combo_def),
-        None => combo::resolve_candidates(&state, model),
+    // Test cascade is a preview for saved combos too: resolving must not
+    // advance round-robin cursors or roll random strategies, or merely
+    // looking at the chain changes where the next real request starts.
+    // The guard is thread-local, so it covers only this synchronous
+    // resolution and is dropped before any probe is awaited.
+    let candidates = {
+        let _preview = combo::PreviewGuard::enter();
+        match &unsaved {
+            Some(combo_def) => combo::resolve_unsaved_combo(&state, combo_def),
+            None => combo::resolve_candidates(&state, model),
+        }
     };
     // Effective runtime config + per-step skip reasons. For a saved model
     // that is not a combo there is no step list; candidates still carry
@@ -134,7 +142,7 @@ pub async fn combos_test(
         .map(|combo_def| {
             combo::combo_step_skip_reasons(&state, combo_def, &candidates)
                 .into_iter()
-                .map(|skip| json!({"target": skip.target, "reason": skip.reason}))
+                .map(|skip| json!({"step": skip.step, "target": skip.target, "reason": skip.reason}))
                 .collect()
         })
         .unwrap_or_default();
@@ -146,6 +154,14 @@ pub async fn combos_test(
                 "model": c.model,
                 "combo": c.combo,
                 "position": c.position,
+                // Positional step metadata: duplicate targets differ only
+                // here, so the chain must carry it to stay readable.
+                "label": c.label,
+                "weight": c.weight,
+                "hidden": c.hidden,
+                "quotaOnly": c.quota_only,
+                "pinnedConnectionId": c.pinned_connection_id,
+                "allowedConnectionIds": c.allowed_connection_ids,
                 "available": state.circuits.is_available(&c.provider),
                 "modelBanned": state.circuits.is_model_banned(&c.provider, &c.model),
                 "skipReason": combo::candidate_skip_reason(&state, c),
@@ -156,18 +172,52 @@ pub async fn combos_test(
         // A provider can hold several connections (one per account), and each
         // account carries its own upstream budget. Probing only the first one
         // reports an exhausted account as a broken provider while a sibling
-        // still serves, so every enabled connection is tried and the first
-        // success speaks for the provider.
+        // still serves, so every eligible connection is tried and the first
+        // success speaks for the provider. Eligible means dispatch-eligible:
+        // the step's pin/subset restriction applies exactly as at dispatch,
+        // so a probe never burns quota on an account the step forbids, and
+        // an account whose quota gate is closed is skipped, not probed.
         let connections = state.provider_connections.all_unmasked();
         for (candidate, result) in candidates.iter().zip(chain.iter_mut()) {
+            if candidate.quota_only {
+                // Held in reserve until an earlier candidate exhausts
+                // quota; probing it now would spend the reserve the
+                // operator parked.
+                result["tested"] = json!(false);
+                result["ok"] = json!(false);
+                result["skipped"] = json!(true);
+                result["detail"] =
+                    json!("quota-only fallback held until an earlier candidate exhausts quota");
+                result["attempts"] = json!([]);
+                continue;
+            }
             let mut siblings: Vec<_> = connections
                 .iter()
-                .filter(|c| c.enabled && c.provider == candidate.provider)
+                .filter(|c| {
+                    c.enabled
+                        && c.provider == candidate.provider
+                        && candidate.account_allowed(&c.id)
+                })
                 .cloned()
                 .collect();
-            // How many accounts the operator actually configured: the synthetic
+            // How many accounts may serve this step: the synthetic
             // fallback below is a single probe, not an account to rotate over.
             let accounts = siblings.len();
+            if siblings.is_empty() && candidate.account_restricted() {
+                // Restricted step with no eligible account: dispatch would
+                // skip it, so the probe reports the skip instead of
+                // substituting an account outside the pin/subset.
+                result["tested"] = json!(false);
+                result["ok"] = json!(false);
+                result["skipped"] = json!(true);
+                result["accountsAvailable"] = json!(0);
+                result["detail"] = json!(
+                    combo::candidate_skip_reason(&state, candidate)
+                        .unwrap_or_else(|| "no eligible connection for this step".to_string())
+                );
+                result["attempts"] = json!([]);
+                continue;
+            }
             if siblings.is_empty() {
                 // No managed account: the synthetic probe represents the
                 // provider's config/env credential explicitly, so probe
@@ -201,7 +251,53 @@ pub async fn combos_test(
             // else fails the same way on every account and stops the walk.
             let mut attempts: Vec<Value> = Vec::with_capacity(siblings.len());
             let mut winner: Option<(String, u64, String)> = None;
+            let mut probed = 0usize;
             for connection in &siblings {
+                // Quota gate first: an exhausted/busy account is skipped
+                // with the reason recorded, never probed. The synthetic
+                // unmanaged probe checks the provider key dispatch charges.
+                let quota_key = if accounts == 0 {
+                    candidate.provider.as_str()
+                } else {
+                    connection.id.as_str()
+                };
+                match state.quota.check(
+                    &candidate.provider,
+                    quota_key,
+                    crate::router::quota::now_ms(),
+                ) {
+                    crate::router::quota::Verdict::Allowed => {}
+                    crate::router::quota::Verdict::Exhausted {
+                        retry_after_ms,
+                        limit,
+                    } => {
+                        attempts.push(json!({
+                            "connectionId": connection.id,
+                            "connection": connection.name,
+                            "ok": false,
+                            "skipped": true,
+                            "latency_ms": 0,
+                            "detail": format!(
+                                "quota exhausted ({limit} limit, resets in {retry_after_ms}ms); not probed"
+                            ),
+                        }));
+                        continue;
+                    }
+                    crate::router::quota::Verdict::Busy { retry_after_ms } => {
+                        attempts.push(json!({
+                            "connectionId": connection.id,
+                            "connection": connection.name,
+                            "ok": false,
+                            "skipped": true,
+                            "latency_ms": 0,
+                            "detail": format!(
+                                "quota busy (in-flight cap, retry in {retry_after_ms}ms); not probed"
+                            ),
+                        }));
+                        continue;
+                    }
+                }
+                probed += 1;
                 let (ok, latency, detail) = crate::server::admin::probe_connection_with_model(
                     &state,
                     connection,
@@ -223,7 +319,8 @@ pub async fn combos_test(
                     break;
                 }
             }
-            result["tested"] = json!(true);
+            result["tested"] = json!(probed > 0);
+            result["skipped"] = json!(probed == 0);
             result["ok"] = json!(winner.is_some());
             result["accountsAvailable"] = json!(accounts);
             match winner {
@@ -240,7 +337,7 @@ pub async fn combos_test(
                     let last = attempts.last().cloned().unwrap_or(Value::Null);
                     result["latency_ms"] = last.get("latency_ms").cloned().unwrap_or(json!(0));
                     result["detail"] = last.get("detail").cloned().unwrap_or(json!("probe failed"));
-                    result["accountsTried"] = json!(attempts.len());
+                    result["accountsTried"] = json!(probed);
                 }
             }
             result["attempts"] = json!(attempts);
@@ -267,7 +364,7 @@ pub async fn combos_test(
             },
             "skipReasons": skip_reasons,
             "candidates": chain,
-            "summary": if execute { json!({"total": tested, "passed": passed, "failed": tested - passed}) } else { Value::Null },
+            "summary": if execute { json!({"total": tested, "passed": passed, "failed": tested - passed, "skipped": chain.iter().filter(|c| c["skipped"].as_bool().unwrap_or(false)).count()}) } else { Value::Null },
         })),
     )
         .into_response()

@@ -72,7 +72,11 @@ pub struct SnapshotList {
 /// dashboard and every hand-written `curl` sends, and serde's `bool` would
 /// reject both with a bare 400 that looks like the flag is unsupported. Only
 /// well-formed spellings pass; `full=maybe` is a 400, not a silent `false`.
+/// Unknown params are rejected, not ignored: a typo'd filter
+/// (`document=settings.json`) must fail closed with a 400 instead of
+/// silently exporting every document, secrets and history included.
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FullQuery {
     #[serde(default)]
     pub full: String,
@@ -811,9 +815,26 @@ pub async fn get_snapshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxPath(id): AxPath<String>,
+    Query(q): Query<FullQuery>,
 ) -> Result<Response, ApiError> {
     require_operator(&state, &headers)?;
     let backup = load_snapshot(&state.config.data_dir, &id)?;
+    // `documents=` narrows the download server-side exactly like export:
+    // unselected secret documents and an unselected history snapshot are
+    // dropped here, never transferred to be filtered by the client.
+    // `full=` is meaningless for a stored snapshot (its mode was fixed at
+    // creation); a mismatched request fails closed instead of implying
+    // redaction or elevation that did not happen.
+    if q.full()? && backup.is_redacted() {
+        return Err(ApiError::new(
+            400,
+            "this snapshot was stored redacted; full=1 cannot unmask it",
+        ));
+    }
+    let backup = match q.documents()? {
+        Some(documents) => backup.filtered(&documents).map_err(bad_request)?,
+        None => backup,
+    };
     download_response(&backup)
 }
 
