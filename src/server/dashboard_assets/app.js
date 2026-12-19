@@ -1387,7 +1387,7 @@ PAGES.limits = {
 // or section instead of every entry landing on an identical page top.
 // Per-engine switches were display-only in the legacy page (no handler, and
 // POST /v1/compression has no per-engine field), so they are disabled with
-// a note rather than pretending to persist — flagged for eris in the PR.
+// a note rather than pretending to persist.
 PAGES.compression = {
   title: 'Compression Settings',
   body: () => {
@@ -1406,7 +1406,7 @@ PAGES.compression = {
       audited free win, and only turns it up or down. Numbers below are measured on a
       <b>synthetic corpus, 57 exact-fact checks</b> (9 scenarios, ~108k estimated tokens) — not real
       traffic, so treat small fidelity gaps as noise (100% vs 98.2% is one check) until the realistic
-      re-audit in <code>catchup/COMPRESSION-FIDELITY-AUDIT.md</code> lands. Stacking more engines was
+      larger realistic evaluation lands. Stacking more engines was
       measured worse fidelity-adjusted than LRC alone, so presets don't stack for diversity. The one
       add-on below stacks tool-log trimming on top when your traffic is tool-heavy.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
@@ -1493,7 +1493,7 @@ PAGES.compression = {
     const prim = window.uiPrimitives;
     const notify = (msg, ok = true) => { if (prim) prim.toast(msg, ok); else toast(msg, ok); };
     let c = null;
-    // Removed in the #51 deep audit: lite/aggressive/ultra engines and caveman
+    // Removed after audit: lite/aggressive/ultra engines and caveman
     // full/ultra. The backend maps legacy names (lite->rtk,
     // aggressive->lrc:aggressive, ultra->lrc:extreme, caveman->lite); the UI
     // only offers surviving engines and normalises old saved values the same way.
@@ -1512,9 +1512,9 @@ PAGES.compression = {
 
     // Named presets over existing backend fields (review §6). Applying one
     // fills the form; Save persists. Mode picker is the preset's mode.
-    // Measured single-mode presets (eris deep audit, catchup/COMPRESSION-REVIEW.md):
+    // Measured single-mode presets:
     // Synthetic 9-scenario corpus (~108k est. tokens, 57 exact-fact canaries), chars/4 estimator.
-    // Interim label on-card until catchup/COMPRESSION-FIDELITY-AUDIT.md re-audit lands.
+    // Interim label on-card until a larger realistic evaluation lands.
     const PRESETS = [
       ['off', 'Off', 'none', '0% smaller · 100% fidelity',
         'Exact prompts, debugging', 'No savings', { enabled: false, autoTokens: 0, engines: [] }],
@@ -2579,7 +2579,7 @@ PAGES.storage = {
     // are off, secret-bearing documents are excluded entirely rather than
     // saved with masked placeholders; the masked endpoint is used only as a
     // transport that never sends real secrets to the browser in that case.
-    // Backend ask for eris: server-side `documents=` filtering so unselected
+    // Future backend work: server-side `documents=` filtering so unselected
     // secret documents are not transferred when selected secrets are exported.
     const exportDocs = [...document.querySelectorAll('[data-export-doc]')];
     const includeSecrets = $('st2-include-secrets');
@@ -2775,7 +2775,7 @@ PAGES.storage = {
 
 
     // ── TypeScript storage.sqlite import ──
-    // Contract (eris): POST /v1/backup/import-sqlite?dry_run&mode&
+    // Contract: POST /v1/backup/import-sqlite?dry_run&mode&
     // allow_without_credentials, raw sqlite bytes, key/env in headers.
     // Secrets live only in these inputs until apply, then are cleared;
     // nothing is written to localStorage. Preview is invalidated by any

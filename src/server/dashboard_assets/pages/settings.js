@@ -44,7 +44,7 @@
 @media (max-width: 720px) { .st-row { grid-template-columns: 1fr; gap: 6px; } .st-row-ctl { justify-content: flex-start; } }
 `;
 
-  // lite/aggressive/ultra were removed in the #51 compression deep audit
+  // lite/aggressive/ultra were removed after a compression audit
   // (inert/destructive); the backend maps legacy names to the nearest
   // surviving engine, so the UI only offers surviving modes.
   const MODES = ['off', 'standard', 'rtk', 'lrc'];
@@ -1296,14 +1296,14 @@
                   : d.settings.api_auth === 'open' ? 'open (no key)' : d.settings.api_auth],
                 ['Sessions & keys', 'API Keys page'],
               ]} />
-              <p class="sys-note">Backend gap flagged for eris: no session list, last-login
+              <p class="sys-note">Not available yet: no session list, last-login
                 or failed-attempt data is returned, so they cannot be shown here.</p>
             <//>
           </div>
           <${Card} title="Secret redaction" sub="Hide API keys and other secrets from providers">
             <p class="sys-note">${redactReady
               ? 'Secrets are replaced with short labels before a request leaves this gateway. The real value is restored only in the final answer to you.'
-              : 'Pending backend support — flagged for eris, so these controls stay disabled rather than pretend to save. Design: secrets are replaced with short labels before a request leaves this gateway; the real value is restored only in the final answer to you.'}</p>
+              : 'Pending backend support, so these controls stay disabled rather than pretend to save. Secrets are replaced with short labels before a request leaves this gateway; the real value is restored only in the final answer to you.'}</p>
             <div class="sys-redact">
               <section class="sys-redact-card"><h3>Masking</h3><div class="sys-form">
                 <${SwitchField} id="sys-redact-on" label="Mask secrets in prompts"
@@ -1447,8 +1447,8 @@
                   answer (vault mode), never in tool calls unless enabled above.</p>
                 <p class="sys-note">Unknown type? The label stays generic —
                   <code>[SECRET:unknown:1]</code> — with nearby words used only as a hint
-                  (for example “token router key” becomes <code>[SECRET:token-router:1]</code>),
-                  never a guessed provider name like openai.</p>
+                  (for example “backup service key” becomes <code>[SECRET:backup-service:1]</code>),
+                  never a guessed provider name.</p>
                 <p class="sys-note">A short note is added for the model only when a
                   secret was actually found in that request. No secret, no note,
                   no wasted tokens. Masking runs before compression and dispatch;
@@ -2957,7 +2957,7 @@
           <//>
           <p class="lb3-note">${fmtExact(traces.filter((t) => t.stream).length)} streamed ·
             ${fmtExact(traces.filter((t) => t.compressed).length)} compressed ·
-            backend gap flagged for eris: per-attempt account/egress/skip reasons are transient and not returned.</p>`}
+            per-attempt account/egress/skip reasons are transient and not returned.</p>`}
         <${Drawer} open=${!!detail} title=${detail ? 'Trace — ' + (detail.model || '') : 'Trace'}
           onClose=${() => setDetail(null)}
           footer=${html`<${Button} variant="ghost" onClick=${() => setDetail(null)}>Close<//>`}>
