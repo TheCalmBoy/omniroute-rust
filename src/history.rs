@@ -783,6 +783,8 @@ fn ensure_schema(conn: &Connection) -> DbResult<()> {
              ON history (status, ts_ms);
          CREATE INDEX IF NOT EXISTS history_endpoint_ts
              ON history (endpoint, ts_ms);
+         CREATE INDEX IF NOT EXISTS history_log_facets
+             ON history (provider, combo, endpoint, status, stream, ts_ms);
          CREATE UNIQUE INDEX IF NOT EXISTS history_source_key
              ON history (source_key) WHERE source_key IS NOT NULL;
          CREATE INDEX IF NOT EXISTS audit_ts ON audit (ts_ms);
