@@ -710,6 +710,7 @@ fn conn_json(c: &ProviderConnection) -> Value {
             None => Value::Null,
         },
         "baseUrl": c.base_url, "apiType": c.api_type,
+        "customKind": c.effective_custom_kind().map(|k| k.as_str()),
         // Optional custom chat path (`psd.chatPath` parity). Echoed as
         // configured; sanitization (leading `/`, no traversal/NUL) happens
         // when the compatible-family entry registers, so an invalid value
@@ -1232,7 +1233,35 @@ pub fn apply_connection(
             ));
         }
     }
-    if crate::registry::is_compatible_id(&conn.provider) {
+    // Custom-provider kind: normalize the declared protocol, and for a
+    // new short-slug id refuse slugs that would shadow a catalogue
+    // provider, a static alias, or a reserved router name — routing
+    // resolves those first, so the custom provider could never answer.
+    if let Some(raw_kind) = conn.custom_kind.take() {
+        let kind = crate::registry::CustomProviderKind::parse(&raw_kind).ok_or_else(|| {
+            format!(
+                "connection '{}' has an unknown customKind '{raw_kind}': expected openai, anthropic or cc",
+                conn.id
+            )
+        })?;
+        if !crate::registry::is_compatible_id(&conn.provider) {
+            crate::server::provider_prefixes::validate_prefix_shape(&conn.provider).map_err(
+                |e| format!("custom provider id is not a short slug: {e}"),
+            )?;
+            if crate::server::provider_prefixes::is_reserved(&conn.provider)
+                || crate::server::provider_prefixes::catalogue_collision(&conn.provider)
+                || crate::registry::resolve_provider_alias(&conn.provider).is_some()
+            {
+                return Err(format!(
+                    "custom provider id '{}' collides with a catalogue provider, alias or reserved name; pick another slug",
+                    conn.provider
+                ));
+            }
+        }
+        conn.custom_kind = Some(kind.as_str().to_string());
+    }
+    let custom_kind = conn.effective_custom_kind();
+    if custom_kind.is_some() {
         if let Some(base) = conn.base_url.as_deref() {
             if !crate::config::is_usable_base_url(base) {
                 return Err(format!(
@@ -1242,9 +1271,7 @@ pub fn apply_connection(
             }
         }
     }
-    if conn.provider.starts_with("openai-compatible")
-        || conn.provider.starts_with("anthropic-compatible")
-    {
+    if custom_kind.is_some() {
         let mut models = conn.model_list.clone();
         models.extend(conn.synced_models.clone());
         state.registry.register_dynamic_with(
@@ -1255,6 +1282,7 @@ pub fn apply_connection(
             models,
             crate::registry::DynamicFlags {
                 requires_plain_string_content: conn.requires_plain_string_content,
+                custom_kind,
             },
         );
     }
@@ -2753,6 +2781,7 @@ mod tests {
     #[test]
     fn a_connection_view_masks_the_proxy_credentials() {
         let mut conn = ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "c-proxy".into(),
             provider: "opencode-zen".into(),
@@ -2835,6 +2864,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         let mut conn = ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "c1".into(),
             provider: "openrouter".into(),
@@ -2879,6 +2909,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         let mut keyed = ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "c1".into(),
             provider: "openrouter".into(),
@@ -3032,6 +3063,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         let conn = ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "cards".into(),
             provider: "openrouter".into(),
@@ -3084,6 +3116,7 @@ mod tests {
         let entry = state.registry.get("openrouter").unwrap();
         // registry default (openrouter's `auto`: bare ids are a 404 upstream)
         let bare = ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "c1".into(),
             provider: "openrouter".into(),
@@ -3135,6 +3168,7 @@ mod tests {
             .get("openai-compatible-omniroute-server")
             .unwrap();
         let conn = ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "chain".into(),
             provider: "openai-compatible-omniroute-server".into(),
@@ -3175,6 +3209,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         state.provider_connections.upsert(ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "first".into(),
             provider: "opencode-go".into(),
@@ -3201,6 +3236,7 @@ mod tests {
         // No `hidden_models` in the request: this is a new account with no
         // opinion yet, so it inherits.
         let mut second = ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "second".into(),
             provider: "opencode-go".into(),
@@ -3240,6 +3276,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         state.provider_connections.upsert(ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "first".into(),
             provider: "opencode-go".into(),
@@ -3263,6 +3300,7 @@ mod tests {
             requires_plain_string_content: false,
         }).unwrap();
         let mut conn = ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "second".into(),
             provider: "opencode-go".into(),
@@ -3309,6 +3347,7 @@ mod tests {
         for n in 1..=4 {
             let id = format!("conn-{n}");
             state.provider_connections.upsert(ProviderConnection {
+            custom_kind: None,
                 oauth: Default::default(),
                 id: id.clone(),
                 provider: "openai-compatible-four".into(),
@@ -3368,6 +3407,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         state.provider_connections.upsert(ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "zen".into(),
             provider: "opencode-zen".into(),
@@ -3391,6 +3431,7 @@ mod tests {
             requires_plain_string_content: false,
         }).unwrap();
         let mut go = ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "go".into(),
             provider: "opencode-go".into(),
@@ -3455,6 +3496,7 @@ mod tests {
 
     fn probe_conn(proxy_url: Option<&str>) -> ProviderConnection {
         ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "c-probe".into(),
             provider: "opencode-zen".into(),
@@ -3504,6 +3546,7 @@ mod tests {
             "https://example.com/v1",
         ] {
             let mut conn = ProviderConnection {
+            custom_kind: None,
                 oauth: Default::default(),
                 id: "c-placeholder".into(),
                 provider: "openai-compatible-broken".into(),
@@ -3542,6 +3585,7 @@ mod tests {
 
         // A blank base still normalizes to "inherit the default" (no rejection).
         let mut blank = ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "c-blank".into(),
             provider: "openai-compatible-blank".into(),

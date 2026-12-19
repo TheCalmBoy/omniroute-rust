@@ -262,7 +262,7 @@ async fn preview_is_a_dry_run_and_add_is_idempotent() {
     assert!(!text.contains(PROVIDER_KEY), "key leaked into add response");
     assert_eq!(body["applied"], true);
     assert_eq!(body["connection"]["created"], true);
-    assert_eq!(body["connection"]["provider"], "openai-compatible-mockfree");
+    assert_eq!(body["connection"]["provider"], "mockfree");
     assert_eq!(body["catalogProvider"]["connected"], true);
     assert_eq!(body["combo"]["name"], "free-mockfree");
     assert_eq!(body["combo"]["created"], true);
@@ -276,7 +276,7 @@ async fn preview_is_a_dry_run_and_add_is_idempotent() {
     assert!(!conn.model_list.contains(&"bad-model".to_string()));
     assert!(conn.hidden_models.contains(&"bad-model".to_string()));
     assert!(conn.synced_models.contains(&"paid-extra-model".to_string()));
-    assert!(state.registry.contains("openai-compatible-mockfree"));
+    assert!(state.registry.contains("mockfree"));
 
     // Quota landed live and on disk; combo targets pin the connection.
     let limits = state.quota.limits();
@@ -447,7 +447,7 @@ async fn quota_write_failure_rolls_back_the_connection() {
         state.provider_connections.all_unmasked().is_empty(),
         "connection must be rolled back"
     );
-    assert!(!state.registry.contains("openai-compatible-mockfree"));
+    assert!(!state.registry.contains("mockfree"));
     assert!(state.combos.get("free-mockfree").is_none());
     let (status, body) = get(&client, &format!("{gw}/v1/free-catalog/providers/mockfree")).await;
     assert_eq!(status, 200);

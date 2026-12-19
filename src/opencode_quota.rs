@@ -966,6 +966,7 @@ mod tests {
         ] {
             let key = if id == "c3" { "key-second" } else { "key-shared" };
             state.provider_connections.upsert(ProviderConnection {
+            custom_kind: None,
                 oauth: Default::default(),
                 chat_path: None,
                 search_provider: None,
@@ -1003,6 +1004,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
         state.provider_connections.upsert(ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             chat_path: None,
             search_provider: None,
