@@ -1293,11 +1293,11 @@
         // so upstream windows/balance count once per credential.
         const providerQuota = () => { const totals = new Map(); const balances = new Map();
           const seenCred = new Set(); let reporting = 0;
-          g.conns.forEach((c) => { const a = d.acct[c.id];
+          g.conns.filter((c) => c.enabled).forEach((c) => { const a = d.acct[c.id];
             const cred = a && a.credential;
             const dupCred = cred && seenCred.has(cred);
             if (cred) seenCred.add(cred);
-            const wins = quotaWindows(c).filter((w) => !(dupCred && w.source === 'upstream'));
+            const wins = dupCred ? [] : quotaWindows(c);
             if (wins.length || (a && a.balance != null && !dupCred)) reporting++;
             wins.forEach((w) => { const key = [w.name, w.kind, w.unit].join('\u0000');
               if (!totals.has(key)) totals.set(key, { name:w.name, kind:w.kind, unit:w.unit,

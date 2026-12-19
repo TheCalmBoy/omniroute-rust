@@ -3513,15 +3513,15 @@ mod tests {
     #[test]
     fn bulk_extracted_catalog_stays_wired() {
         let reg = Registry::new(static_registry());
-        // 25 hand-written + 122 bulk-extracted plain-HTTP entries, plus the two
+        // 26 hand-written + 122 bulk-extracted plain-HTTP entries, plus the two
         // subscription OAuth executors (`codex`, `antigravity`) and the four
         // search providers (`tavily`, `exa`, `brave`, `serper`). The two local
         // lanes (`ollama`, `lmstudio`) are default-off, so they only contribute
         // to the total when the operator opted in.
         let expected = if crate::registry::local_ai_enabled() {
-            153
+            154
         } else {
-            151
+            152
         };
         assert_eq!(reg.ids().len(), expected);
         assert_eq!(reg.get("codex").unwrap().format, Format::OpenAIResponses);

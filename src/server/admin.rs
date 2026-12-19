@@ -3342,7 +3342,7 @@ mod tests {
         assert!(caps.get("output").is_some(), "{caps}");
         assert!(caps.get("supportsTools").is_some(), "{caps}");
         assert!(caps.get("supportsStructuredOutput").is_some(), "{caps}");
-        assert_eq!(cards.len(), 3);
+        assert_eq!(cards.len(), 4);
     }
 
     #[test]
