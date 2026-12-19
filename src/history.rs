@@ -570,6 +570,57 @@ impl HistoryWriter {
             .ok()
     }
 
+    /// A fresh read-only connection for one read query. WAL allows
+    /// concurrent readers, so analytics/history reads no longer queue
+    /// behind each other (or audit inserts) on the shared connection
+    /// mutex -- at Pedro scale one analytics scan held that mutex
+    /// while materialising 400k rows and every other read waited.
+    fn read_conn(&self) -> Option<Connection> {
+        self.store.as_ref()?;
+        let conn = Connection::open_with_flags(
+            self.dir.join(DB_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+        // Small page cache: reads are either indexed point pages
+        // (history) or a full sequential scan (analytics), neither
+        // benefits from 4MB per connection -- and with a fresh
+        // connection per read under concurrency, 4MB caches were
+        // tens of MB of retained RSS on the perf gate.
+        conn.execute_batch(
+            "PRAGMA cache_size = -256; PRAGMA temp_store = MEMORY;",
+        )
+        .ok()?;
+        Some(conn)
+    }
+
+    /// Stream persisted history for the last `days` UTC days, one
+    /// record at a time, order not guaranteed (`ts_iso` empty -- see
+    /// `row_to_record_iso`). Analytics aggregates over this
+    /// instead of materialising every row: 400k records as a Vec (plus
+    /// a second Vec of ring entries cloned from them) was ~600MB of
+    /// RSS on the perf gate. The callback must not retain the record.
+    pub fn for_each_recent(&self, days: u64, f: &mut dyn FnMut(&HistoryRecord)) {
+        if let Some(conn) = self.read_conn() {
+            match query_recent_each(&conn, days, f) {
+                Ok(()) => return,
+                Err(e) => tracing::warn!(error = %e, "history stream failed"),
+            }
+        } else if let Some(store) = &self.store {
+            if let Ok(conn) = store.conn.lock() {
+                match query_recent_each(&conn, days, f) {
+                    Ok(()) => return,
+                    Err(e) => tracing::warn!(error = %e, "history stream failed"),
+                }
+            }
+        }
+        for rec in read_recent(&self.dir(), days) {
+            f(&rec);
+        }
+    }
+
     /// Persisted history for the last `days` UTC days (today inclusive),
     /// oldest first. SQL in SQLite mode; legacy day files otherwise.
     pub fn recent(&self, days: u64) -> Vec<HistoryRecord> {
@@ -597,6 +648,20 @@ impl HistoryWriter {
         errors_only: bool,
         limit: usize,
     ) -> (Vec<HistoryRecord>, usize) {
+        if let Some(conn) = self.read_conn() {
+            match query_filtered(
+                &conn,
+                days,
+                provider,
+                combo,
+                model_substr_lower,
+                errors_only,
+                limit,
+            ) {
+                Ok(pair) => return pair,
+                Err(e) => tracing::warn!(error = %e, "history filtered query failed"),
+            }
+        }
         if let Some(store) = &self.store {
             if let Ok(conn) = store.conn.lock() {
                 match query_filtered(
@@ -1217,12 +1282,20 @@ const HISTORY_SELECT: &str = "SELECT v, seq, boot, ts_ms, model, combo, \
     selection_reason, source_key FROM history";
 
 fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<HistoryRecord> {
+    row_to_record_iso(row, true)
+}
+
+/// `with_iso=false` skips formatting `ts_iso` per row: the analytics
+/// stream folds 400k rows and never reads it, so formatting a
+/// timestamp string per row was pure waste. Streamed records carry
+/// an empty `ts_iso`; every other field is exact.
+fn row_to_record_iso(row: &rusqlite::Row, with_iso: bool) -> rusqlite::Result<HistoryRecord> {
     let ts_ms = u128_of(row.get(3)?);
     Ok(HistoryRecord {
         v: u64_of(row.get(0)?) as u32,
         seq: u64_of(row.get(1)?),
         boot: u128_of(row.get(2)?),
-        ts_iso: rfc3339_utc(ts_ms),
+        ts_iso: if with_iso { rfc3339_utc(ts_ms) } else { String::new() },
         ts_ms,
         model: row.get(4)?,
         combo: row.get(5)?,
@@ -1306,6 +1379,28 @@ fn query_recent(conn: &Connection, days: u64) -> rusqlite::Result<Vec<HistoryRec
     ))?;
     let rows = stmt.query_map([window_cutoff_ms(days)], row_to_record)?;
     rows.collect()
+}
+
+fn query_recent_each(
+    conn: &Connection,
+    days: u64,
+    f: &mut dyn FnMut(&HistoryRecord),
+) -> rusqlite::Result<()> {
+    // No ORDER BY: analytics aggregation is order-independent, and
+    // sorting 400k rows (or index-walking them in ts order with
+    // random table access) cost more than the scan itself. Table
+    // scan is insertion order, which for history is chronological
+    // in practice.
+    let mut stmt = conn.prepare(&format!(
+        "{HISTORY_SELECT} WHERE ts_ms >= ?1"
+    ))?;
+    let rows = stmt.query_map([window_cutoff_ms(days)], |row| {
+        row_to_record_iso(row, false)
+    })?;
+    for row in rows {
+        f(&row?);
+    }
+    Ok(())
 }
 
 fn query_filtered(
