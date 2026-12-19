@@ -38,7 +38,7 @@ package() {
   install -Dm644 "$root/src-tauri/omniroute-gui.desktop" \
     "$pkgdir/usr/share/applications/omniroute-gui.desktop"
   install -Dm644 "$root/src-tauri/icons/icon.png" \
-    "$pkgdir/usr/share/icons/hicolor/256x256/apps/omniroute-gui.png"
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/omniroute-gui.png"
   install -Dm644 "$root/LICENSE" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

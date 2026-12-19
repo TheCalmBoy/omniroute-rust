@@ -18,6 +18,54 @@
 </head>
 <body>
   <div class="card">
+    <svg width="76" height="76" viewBox="0 0 512 512" aria-hidden="true" style="margin-bottom:14px">
+<defs>
+<linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#1a2132"/><stop offset=".55" stop-color="#10141f"/><stop offset="1" stop-color="#090c12"/>
+</linearGradient>
+<radialGradient id="glow" cx=".5" cy=".5" r=".5">
+<stop offset="0" stop-color="#e5ac82" stop-opacity=".28"/><stop offset=".55" stop-color="#c47b4a" stop-opacity=".10"/><stop offset="1" stop-color="#c47b4a" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="ringDim" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#b98a64"/><stop offset=".5" stop-color="#8a6547"/><stop offset="1" stop-color="#65452e"/>
+</linearGradient>
+<linearGradient id="ringA" x1="0" y1="1" x2="1" y2="0">
+<stop offset="0" stop-color="#a96f45"/><stop offset=".45" stop-color="#dda075"/><stop offset="1" stop-color="#f7cdA4"/>
+</linearGradient>
+<linearGradient id="ringB" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#f9d3ab"/><stop offset=".5" stop-color="#eab086"/><stop offset="1" stop-color="#b97a4c"/>
+</linearGradient>
+<radialGradient id="core" cx=".36" cy=".32" r=".85">
+<stop offset="0" stop-color="#ffe3c2"/><stop offset=".38" stop-color="#f0bc8f"/><stop offset=".78" stop-color="#dd9a68"/><stop offset="1" stop-color="#b96f3e"/>
+</radialGradient>
+<radialGradient id="node" cx=".35" cy=".3" r=".9">
+<stop offset="0" stop-color="#ffe0ba"/><stop offset=".6" stop-color="#e5ac82"/><stop offset="1" stop-color="#a96f45"/>
+</radialGradient>
+<filter id="lift" x="-20%" y="-20%" width="140%" height="140%">
+<feDropShadow dx="0" dy="7" stdDeviation="7" flood-color="#000000" flood-opacity=".5"/>
+</filter>
+<filter id="coreLift" x="-40%" y="-40%" width="180%" height="180%">
+<feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#000000" flood-opacity=".55"/>
+</filter>
+</defs>
+<rect width="512" height="512" rx="112" fill="url(#tile)"/>
+<rect x="3" y="3" width="506" height="506" rx="109" fill="none" stroke="#eab086" stroke-opacity=".16" stroke-width="3"/>
+<circle cx="256" cy="256" r="238" fill="url(#glow)"/>
+<g fill="none" stroke-linecap="round" filter="url(#lift)">
+<path d="M248.8 73.5 A202 68 78 1 1 193.0 76.6" stroke="url(#ringDim)" stroke-width="30"/>
+<path d="M326.0 398.4 A212 82 42 1 1 415.4 395.6" stroke="url(#ringA)" stroke-width="38"/>
+<path d="M76.4 373.5 A216 86 -36 1 1 157.3 397.5" stroke="url(#ringB)" stroke-width="38"/>
+</g>
+<g fill="none" stroke-linecap="round" stroke="#ffffff">
+<path d="M326.0 398.4 A212 82 42 1 1 415.4 395.6" stroke-opacity=".07" stroke-width="13"/>
+<path d="M76.4 373.5 A216 86 -36 1 1 157.3 397.5" stroke-opacity=".08" stroke-width="13"/>
+</g>
+<circle cx="256" cy="256" r="60" fill="url(#core)" filter="url(#coreLift)"/>
+<ellipse cx="232" cy="230" rx="20" ry="12" fill="#ffffff" opacity=".18" transform="rotate(-32 232 230)"/>
+<circle cx="215.3" cy="46.2" r="16" fill="url(#node)" opacity=".85"/>
+<circle cx="389.1" cy="419.7" r="17" fill="url(#node)"/>
+<circle cx="94.9" cy="405.9" r="18" fill="url(#node)"/>
+    </svg>
     <h1>Omni<span>Route</span></h1>
     <p><span class="dot"></span>Starting gateway…</p>
     <p id="hint" style="margin-top:12px;font-size:13px"></p>
