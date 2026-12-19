@@ -1251,6 +1251,7 @@ pub async fn provider_catalog(
     let catalog: serde_json::Value = serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
     let connections = state.provider_connections.all_unmasked();
     let runtime = state.provider_runtime_snapshot();
+    let known_ids = crate::server::provider_prefixes::known_provider_ids(&state);
     let listed: Vec<serde_json::Value> = catalog
         .as_array()
         .map(|a| {
@@ -1294,10 +1295,28 @@ pub async fn provider_catalog(
                         v["category"] = serde_json::json!("oauth");
                         v["auth"] = serde_json::json!("oauth");
                     }
-                    v["prefix"] = serde_json::json!(state.provider_prefixes.prefix_for(id));
-                    v["defaultPrefix"] =
-                        serde_json::json!(state.provider_prefixes.default_prefix(id));
+                    v["prefix"] = serde_json::json!(
+                        state.provider_prefixes.prefix_for_known(id, &known_ids)
+                    );
+                    v["defaultPrefix"] = serde_json::json!(
+                        state.provider_prefixes.default_prefix_known(id, &known_ids)
+                    );
                     v["customPrefix"] = serde_json::json!(state.provider_prefixes.is_custom(id));
+                    // Capability tags replace serviceKinds: derived from
+                    // the catalogue row, known models, and the free
+                    // catalog (see capability_tags.rs).
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.remove("serviceKinds");
+                    }
+                    v["capabilityTags"] = serde_json::json!(
+                        crate::server::capability_tags::capability_tags(
+                            &state,
+                            id,
+                            Some(p),
+                            &models,
+                            None,
+                        )
+                    );
                     v["connected"] = serde_json::json!(connected > 0);
                     v["hasKey"] = serde_json::json!(has_key);
                     v["cooldownMs"] = serde_json::json!(cooldown_ms);
@@ -1325,30 +1344,32 @@ pub async fn provider_catalog(
                 .collect()
         })
         .unwrap_or_default();
-    // Dynamic compatible nodes (parity: providerNodes of type
-    // openai-compatible / anthropic-compatible / cc). These are user-created
-    // connections whose provider id carries the family prefix.
+    // Custom provider nodes: short-slug ids with a declared kind, plus
+    // legacy compatible-family ids. One node per connection.
     let compatible_nodes: Vec<serde_json::Value> = connections
         .iter()
-        .filter(|c| {
-            c.provider.starts_with("openai-compatible")
-                || c.provider.starts_with("anthropic-compatible")
-        })
+        .filter(|c| c.effective_custom_kind().is_some())
         .map(|c| {
-            let is_cc = c.provider.starts_with("anthropic-compatible-cc-");
-            let kind = if c.provider.starts_with("openai-compatible") {
-                "openai"
-            } else if is_cc {
-                "claudeCode"
-            } else {
-                "anthropic"
+            let custom_kind = c.effective_custom_kind();
+            let kind = match custom_kind {
+                Some(crate::registry::CustomProviderKind::ClaudeCode) => "claudeCode",
+                Some(crate::registry::CustomProviderKind::Anthropic) => "anthropic",
+                _ => "openai",
             };
+            let mut node_models = c.model_list.clone();
+            node_models.extend(c.synced_models.clone());
             serde_json::json!({
                 "id": c.provider,
                 "connectionId": c.id,
                 "name": if c.name.is_empty() { c.provider.clone() } else { c.name.clone() },
                 "kind": kind,
+                "customKind": custom_kind.map(|k| k.as_str()),
                 "apiType": c.api_type,
+                "prefix": state.provider_prefixes.prefix_for_known(&c.provider, &known_ids),
+                "defaultPrefix": state.provider_prefixes.default_prefix_known(&c.provider, &known_ids),
+                "customPrefix": state.provider_prefixes.is_custom(&c.provider),
+                "capabilityTags": crate::server::capability_tags::capability_tags(
+                    &state, &c.provider, None, &node_models, c.api_type.as_deref()),
                 "enabled": c.enabled,
                 "hasKey": c.api_key.is_some() || c.oauth.access_token.is_some() || c.oauth.refresh_token.is_some(),
                 "models": c.model_list,
@@ -1596,7 +1617,8 @@ pub async fn free_tiers(
                 "color": p.get("color"),
                 "website": p.get("website"),
                 "freeNote": p.get("freeNote"),
-                "serviceKinds": p.get("serviceKinds"),
+                "capabilityTags": crate::server::capability_tags::capability_tags(
+                    &state, id, Some(p), &models, None),
                 "connected": connected,
                 "enabledConnections": matching.iter().filter(|c| c.enabled).count(),
                 "totalConnections": matching.len(),
@@ -2866,7 +2888,7 @@ pub async fn endpoints_overview(
         .filter(|id| connected.contains(id))
         .flat_map(|id| state.registry.models_for(id))
         .count();
-    let media_models = |kind: &str| -> usize {
+    let media_models = |tag: &str| -> usize {
         catalog
             .as_array()
             .map(|a| {
@@ -2874,10 +2896,15 @@ pub async fn endpoints_overview(
                     .filter(|p| {
                         let id = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
                         connected.iter().any(|c| c == id)
-                            && p.get("serviceKinds")
-                                .and_then(|k| k.as_array())
-                                .map(|ks| ks.iter().any(|k| k.as_str() == Some(kind)))
-                                .unwrap_or(false)
+                            && crate::server::capability_tags::capability_tags(
+                                &state,
+                                id,
+                                Some(p),
+                                &state.registry.models_for(id),
+                                None,
+                            )
+                            .iter()
+                            .any(|t| t == tag)
                     })
                     .count()
             })
@@ -2891,20 +2918,20 @@ pub async fn endpoints_overview(
         ("embeddings", "/v1/embeddings", "embedding", media_models("embedding")),
         ("images-generations", "/v1/images/generations", "image", media_models("image")),
         ("images-edits", "/v1/images/edits", "image", media_models("image")),
-        ("audio-transcriptions", "/v1/audio/transcriptions", "audio", media_models("audio")),
-        ("audio-speech", "/v1/audio/speech", "audio", media_models("audio")),
+        ("audio-transcriptions", "/v1/audio/transcriptions", "audio", media_models("voice")),
+        ("audio-speech", "/v1/audio/speech", "audio", media_models("voice")),
         ("music-generations", "/v1/music/generations", "music", media_models("music")),
         ("videos", "/v1/videos", "video", media_models("video")),
         ("videos-generations", "/v1/videos/generations", "video", media_models("video")),
-        ("search", "/v1/search", "search", media_models("webSearch")),
+        ("search", "/v1/search", "search", media_models("search")),
         // Real routes the catalogue used to omit, forcing the dashboard to
         // patch the list client-side (and hide music/videos/search as
         // "phantom" long after those routes landed).
         ("count-tokens", "/v1/messages/count_tokens", "chat", models_total),
         ("images-upscale", "/v1/images/upscale", "image", media_models("image")),
-        ("audio-translations", "/v1/audio/translations", "audio", media_models("audio")),
-        ("speech-to-text", "/v1/speech-to-text", "audio", media_models("audio")),
-        ("text-to-speech", "/v1/text-to-speech", "audio", media_models("audio")),
+        ("audio-translations", "/v1/audio/translations", "audio", media_models("voice")),
+        ("speech-to-text", "/v1/speech-to-text", "audio", media_models("voice")),
+        ("text-to-speech", "/v1/text-to-speech", "audio", media_models("voice")),
         ("ocr", "/v1/ocr", "ocr", 0),
         ("rerank", "/v1/rerank", "rerank", 0),
         ("moderations", "/v1/moderations", "moderation", 0),

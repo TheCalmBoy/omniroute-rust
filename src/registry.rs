@@ -19,6 +19,61 @@ pub fn is_compatible_id(id: &str) -> bool {
     id.starts_with(OPENAI_COMPATIBLE_PREFIX) || id.starts_with("anthropic-compatible-")
 }
 
+/// Wire protocol of a custom (bring-your-own-endpoint) provider. New
+/// custom providers carry this explicitly on their connection and use a
+/// short slug id (`ew`); the legacy id families
+/// (`openai-compatible-ew`, `anthropic-compatible-ew`,
+/// `anthropic-compatible-cc-ew`) encode the same kind in the id and
+/// keep routing as migration aliases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomProviderKind {
+    OpenAi,
+    Anthropic,
+    ClaudeCode,
+}
+
+impl CustomProviderKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" => Some(Self::OpenAi),
+            "anthropic" => Some(Self::Anthropic),
+            "cc" | "claude-code" => Some(Self::ClaudeCode),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::ClaudeCode => "cc",
+        }
+    }
+}
+
+/// Kind encoded by a legacy compatible-family id, if any.
+pub fn legacy_custom_kind(id: &str) -> Option<CustomProviderKind> {
+    if id.starts_with("anthropic-compatible-cc-") {
+        Some(CustomProviderKind::ClaudeCode)
+    } else if id.starts_with("anthropic-compatible-") {
+        Some(CustomProviderKind::Anthropic)
+    } else if id.starts_with(OPENAI_COMPATIBLE_PREFIX) {
+        Some(CustomProviderKind::OpenAi)
+    } else {
+        None
+    }
+}
+
+/// Short slug of a provider id: the legacy family prefix stripped
+/// (`openai-compatible-ew` -> `ew`), otherwise the id itself. This is
+/// both the new custom-provider id shape and its default model prefix.
+pub fn short_provider_slug(id: &str) -> &str {
+    id.strip_prefix("anthropic-compatible-cc-")
+        .or_else(|| id.strip_prefix("anthropic-compatible-"))
+        .or_else(|| id.strip_prefix(OPENAI_COMPATIBLE_PREFIX))
+        .unwrap_or(id)
+}
+
 /// The full `apiType` matrix a compatible connection can speak, plus `None`
 /// meaning "nothing stored" (parity `getOpenAICompatibleType`, upstream
 /// `open-sse/services/provider.ts:52-82`).
@@ -114,11 +169,13 @@ pub fn get_openai_compatible_type(
     provider: &str,
     stored: StoredCompatApiType,
 ) -> StoredCompatApiType {
-    if !provider.starts_with(OPENAI_COMPATIBLE_PREFIX) {
-        return StoredCompatApiType::Chat;
-    }
+    // A configured apiType wins for short-slug custom ids too; only the
+    // legacy id-segment parse needs the old family prefix.
     if stored != StoredCompatApiType::None {
         return stored;
+    }
+    if !provider.starts_with(OPENAI_COMPATIBLE_PREFIX) {
+        return StoredCompatApiType::Chat;
     }
     let marker = &provider[OPENAI_COMPATIBLE_PREFIX.len()..];
     for candidate in StoredCompatApiType::LEGACY_ID_TYPES {
@@ -2762,6 +2819,9 @@ pub fn resolve_provider_alias(token: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DynamicFlags {
     pub requires_plain_string_content: bool,
+    /// Explicit custom-provider protocol for short-slug ids; `None`
+    /// falls back to the kind a legacy family id encodes.
+    pub custom_kind: Option<CustomProviderKind>,
 }
 
 /// The live registry: static entries + dynamic compatible families built from
@@ -2840,15 +2900,21 @@ impl Registry {
             return;
         }
 
-        let (format, _default_base, is_cc) = if id.starts_with("anthropic-compatible-cc-") {
-            (Format::Claude, "https://api.anthropic.com/v1", true)
-        } else if id.starts_with("anthropic-compatible-") {
-            (Format::Claude, "https://api.anthropic.com/v1", false)
-        } else if let Some(rest) = id.strip_prefix("openai-compatible-") {
-            let _ = rest;
-            (Format::OpenAI, "https://api.openai.com/v1", false)
-        } else {
-            return;
+        let kind = flags.custom_kind.or_else(|| legacy_custom_kind(id));
+        let (format, _default_base, is_cc) = match kind {
+            Some(CustomProviderKind::ClaudeCode) => {
+                (Format::Claude, "https://api.anthropic.com/v1", true)
+            }
+            Some(CustomProviderKind::Anthropic) => {
+                (Format::Claude, "https://api.anthropic.com/v1", false)
+            }
+            Some(CustomProviderKind::OpenAi) => {
+                (Format::OpenAI, "https://api.openai.com/v1", false)
+            }
+            // A plain slug with no declared kind is not a custom
+            // endpoint; refusing keeps a typo'd catalogue id from
+            // shadowing the real entry.
+            None => return,
         };
         let stored_api_type = api_type
             .as_deref()
@@ -2897,7 +2963,7 @@ impl Registry {
             is_cc,
             passthrough_models: false,
             compatible_api_type: resolved_api_type,
-            is_compatible: is_compatible_id(id),
+            is_compatible: true,
             requires_plain_string_content: flags.requires_plain_string_content,
         };
         if is_cc {

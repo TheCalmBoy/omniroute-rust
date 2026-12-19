@@ -160,7 +160,8 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             let model_format = state.format_for_model(id, &m);
             let free_lane = crate::opencode_free::is_free_lane_provider(id)
                 && crate::opencode_free::decide(&m, id).allowed;
-            let prefix = state.provider_prefixes.prefix_for(id);
+            let known = crate::server::provider_prefixes::known_provider_ids(&state);
+            let prefix = state.provider_prefixes.prefix_for_known(id, &known);
             let gateway_id = if m == prefix || m.starts_with(&format!("{prefix}/")) {
                 m.clone()
             } else {
@@ -1031,6 +1032,28 @@ pub async fn combos(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
     (axum::http::StatusCode::OK, axum::Json(json!({ "combos": combos }))).into_response()
 }
 
+/// Resolved LRC knob values as the dashboard field names spell them.
+/// Used for both preset defaults and the effective (override-or-preset)
+/// values, so the UI never has to hardcode backend defaults — a null
+/// override rendered as an empty input ("Keep last lines" blank) was
+/// the bug this exists to fix.
+fn lrc_knobs_json(cfg: &crate::compression::lrc::LrcConfig) -> Value {
+    json!({
+        "lrc_profile": cfg.profile.as_str(),
+        "lrc_schema": cfg.schema_mode.as_str(),
+        "lrc_reasoning": cfg.trim_reasoning.as_str(),
+        "lrc_filter": cfg.filter.mode.as_str(),
+        "lrc_recent_turns": cfg.recent_turns,
+        "lrc_head_lines": cfg.filter.head_lines,
+        "lrc_tail_lines": cfg.filter.tail_lines,
+        "lrc_args_min_tokens": cfg.args_min_tokens,
+        "lrc_text_min_tokens": cfg.text_min_tokens,
+        "lrc_retire_args": cfg.retire_args,
+        "lrc_dedupe_results": cfg.dedupe_results,
+        "lrc_trim_assistant_text": cfg.trim_assistant_text,
+    })
+}
+
 /// `GET /v1/compression` — effective compression configuration
 /// (runtime-mutable via POST; boot source = toml `[compression]` / env).
 pub async fn compression_config(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
@@ -1042,7 +1065,59 @@ pub async fn compression_config(State(state): State<Arc<AppState>>, headers: Hea
         .read()
         .map(|c| c.clone())
         .unwrap_or_else(|_| state.config.compression.clone());
-    let body = json!({
+    // Defaults the dashboard renders into empty/preset fields, from
+    // the backend presets themselves (never UI-hardcoded copies):
+    // `defaults` = factory values + current profile's preset knobs,
+    // `lrc_preset_defaults` = every profile (for preset-selector
+    // changes before save), `effective` = what actually runs now
+    // (stored override where set, preset value where null).
+    let factory = crate::compression::CompressionConfig::default();
+    let preset_defaults: serde_json::Map<String, Value> = [
+        crate::compression::lrc::Profile::Conservative,
+        crate::compression::lrc::Profile::Balanced,
+        crate::compression::lrc::Profile::Aggressive,
+        crate::compression::lrc::Profile::Extreme,
+    ]
+    .into_iter()
+    .map(|profile| {
+        (
+            profile.as_str().to_string(),
+            lrc_knobs_json(&crate::compression::lrc::LrcConfig::preset(profile)),
+        )
+    })
+    .collect();
+    let current_preset = crate::compression::lrc::Profile::parse(&c.lrc_profile)
+        .unwrap_or(crate::compression::lrc::Profile::Balanced);
+    let mut defaults = lrc_knobs_json(&crate::compression::lrc::LrcConfig::preset(
+        current_preset,
+    ));
+    if let Some(obj) = defaults.as_object_mut() {
+        obj.insert("rtk_max_lines".into(), json!(factory.rtk_max_lines));
+        obj.insert(
+            "min_message_length".into(),
+            json!(factory.min_message_length),
+        );
+        obj.insert(
+            "auto_trigger_tokens".into(),
+            json!(factory.auto_trigger_tokens),
+        );
+        obj.insert(
+            "preserve_system_prompt".into(),
+            json!(factory.preserve_system_prompt),
+        );
+        obj.insert(
+            "caveman_intensity".into(),
+            json!(factory.caveman_intensity),
+        );
+    }
+    let mut effective = lrc_knobs_json(&c.lrc_config());
+    if let Some(obj) = effective.as_object_mut() {
+        obj.insert("rtk_max_lines".into(), json!(c.rtk_max_lines));
+        obj.insert("min_message_length".into(), json!(c.min_message_length));
+        obj.insert("pipeline".into(), json!(c.pipeline));
+        obj.insert("default_mode".into(), json!(c.default_mode.as_str()));
+    }
+    let mut body = json!({
         "enabled": c.enabled,
         "default_mode": c.default_mode.as_str(),
         "auto_trigger_tokens": c.auto_trigger_tokens,
@@ -1084,6 +1159,22 @@ pub async fn compression_config(State(state): State<Arc<AppState>>, headers: Hea
         "persisted_path": state.config.data_dir.join("omniroute.toml").display().to_string(),
         "per_request_header": "x-omniroute-compression",
     });
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("defaults".into(), defaults);
+        obj.insert(
+            "lrc_preset_defaults".into(),
+            Value::Object(preset_defaults),
+        );
+        obj.insert("effective".into(), effective);
+        obj.insert(
+            "preview_sample".into(),
+            json!(crate::server::compression_preview::preview_sample()),
+        );
+        obj.insert(
+            "preview_sample_note".into(),
+            json!("backend fixture for POST /v1/compression/preview; long tool output so RTK/LRC stages actually fire. Omit sample (or use_sample:true) to preview against it"),
+        );
+    }
     (axum::http::StatusCode::OK, axum::Json(body)).into_response()
 }
 

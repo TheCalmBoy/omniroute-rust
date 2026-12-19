@@ -31,9 +31,16 @@ pub struct ProviderConnection {
     pub oauth: crate::oauth::OAuthCredentials,
     #[serde(default)]
     pub id: String,
-    /// provider: registry id (anthropic/openai/...) or compatible family id
-    /// (`openai-compatible-<name>` / `anthropic-compatible-<name>`)
+    /// provider: registry id (anthropic/openai/...), a short custom
+    /// slug (`ew`, with `custom_kind` declaring its protocol), or a
+    /// legacy compatible family id (`openai-compatible-<name>` /
+    /// `anthropic-compatible-<name>`, kept as a migration alias).
     pub provider: String,
+    /// Custom-provider protocol (`openai` | `anthropic` | `cc`) for
+    /// short-slug provider ids. `None` for catalogue providers and for
+    /// legacy family ids, whose kind the id itself encodes.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "customKind")]
+    pub custom_kind: Option<String>,
     #[serde(default)]
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "apiKey")]
@@ -725,6 +732,16 @@ fn is_stray_demo_connection(c: &ProviderConnection) -> bool {
         && c.hidden_models.is_empty()
 }
 
+impl ProviderConnection {
+    /// Declared custom kind, else the kind a legacy family id encodes.
+    pub fn effective_custom_kind(&self) -> Option<crate::registry::CustomProviderKind> {
+        self.custom_kind
+            .as_deref()
+            .and_then(crate::registry::CustomProviderKind::parse)
+            .or_else(|| crate::registry::legacy_custom_kind(&self.provider))
+    }
+}
+
 pub struct ProviderConnectionStore {
     connections: std::sync::RwLock<Vec<ProviderConnection>>,
     extras: std::sync::RwLock<std::collections::HashMap<String, ConnectionExtras>>,
@@ -1093,6 +1110,18 @@ impl ProviderConnectionStore {
             *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
         }
         Ok(true)
+    }
+
+    /// Distinct provider ids across connections, without cloning the
+    /// connections themselves (prefix resolution runs per request).
+    pub fn provider_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for conn in self.connections.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            if !ids.contains(&conn.provider) {
+                ids.push(conn.provider.clone());
+            }
+        }
+        ids
     }
 
     pub fn all_unmasked(&self) -> Vec<ProviderConnection> {
@@ -1588,6 +1617,7 @@ mod header_guard_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ProviderConnectionStore::new(dir.path());
         store.upsert(ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "conn-1".into(),
             provider: "openai-compatible-gw".into(),
@@ -1981,6 +2011,7 @@ mod base_url_validation_tests {
         // A validated proxy lands on the connection and resolves to the matching
         // tunnel (one proxy per account), without leaking its password.
         let mut conn = ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "p".into(),
             provider: "openai".into(),
@@ -2024,6 +2055,7 @@ mod secret_file_permission_tests {
 
         let store = super::ProviderConnectionStore::new(&dir);
         store.upsert(super::ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "c".into(),
             provider: "openai".into(),
@@ -2068,6 +2100,7 @@ mod connection_serialization_tests {
 
     fn sample(proxy_url: Option<String>) -> ProviderConnection {
         ProviderConnection {
+            custom_kind: None,
             oauth: Default::default(),
             id: "conn-1".into(),
             provider: "opencode-zen".into(),

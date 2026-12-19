@@ -130,19 +130,24 @@ fn anchored_suffix_never_flips_the_resolved_type() {
 }
 
 #[test]
-fn non_compatible_id_is_always_plain_chat() {
-    for id in ["openai", "anthropic", "openrouter", "opencode-go"] {
+fn short_slug_id_honors_stored_type_and_defaults_to_chat() {
+    // Short custom ids (`ew`) carry no type segment: a configured
+    // apiType is the only signal and must win; unset means chat.
+    // (Catalogue entries never reach this resolver as dynamic
+    // registrations, so honoring `stored` cannot flip a native
+    // provider's wire format.)
+    for id in ["ew", "openai", "anthropic", "openrouter", "opencode-go"] {
+        assert_eq!(
+            get_openai_compatible_type(id, StoredCompatApiType::None),
+            StoredCompatApiType::Chat,
+            "unset apiType for `{id}` resolves to chat"
+        );
         for stored in [
-            StoredCompatApiType::None,
             StoredCompatApiType::Responses,
             StoredCompatApiType::Embeddings,
             StoredCompatApiType::CustomJson,
         ] {
-            assert_eq!(
-                get_openai_compatible_type(id, stored),
-                StoredCompatApiType::Chat,
-                "non-compatible `{id}` must always resolve to chat"
-            );
+            assert_eq!(get_openai_compatible_type(id, stored), stored);
         }
     }
 }

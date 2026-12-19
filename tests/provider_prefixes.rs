@@ -136,3 +136,122 @@ async fn provider_prefix_registry_end_to_end() {
         Some("cloudflare-ai")
     );
 }
+
+#[tokio::test]
+async fn short_custom_provider_ids_and_legacy_migration_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    state.config.api_key = Some("test-key".into());
+    let state = Arc::new(state);
+    let gw = spawn(state.clone()).await;
+    let client = reqwest::Client::new();
+    let mgmt = |req: reqwest::RequestBuilder| req.bearer_auth("test-key");
+
+    // New custom provider: short slug id, protocol in custom_kind.
+    let r = mgmt(client.post(format!("{gw}/v1/provider-connections")))
+        .json(&json!({
+            "id": "conn-ew", "provider": "ew", "custom_kind": "openai",
+            "name": "ew account", "api_key": "sk-test",
+            "base_url": "http://127.0.0.1:9/v1", "models": ["m1"],
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(status, 201, "short custom create: {v}");
+    assert_eq!(v["connection"]["provider"], "ew");
+    assert_eq!(v["connection"]["customKind"], "openai");
+    assert!(state.registry.contains("ew"));
+    assert_eq!(state.parse_model("ew/m1").provider.as_deref(), Some("ew"));
+    // The pre-short-id spelling still routes as a migration alias.
+    assert_eq!(
+        state.parse_model("openai-compatible-ew/m1").provider.as_deref(),
+        Some("ew")
+    );
+    assert_eq!(state.resolve_provider_token("openai-compatible-ew"), "ew");
+
+    // A slug shadowing a catalogue provider is refused.
+    let r = mgmt(client.post(format!("{gw}/v1/provider-connections")))
+        .json(&json!({
+            "id": "conn-bad", "provider": "openai", "custom_kind": "openai",
+            "name": "bad", "base_url": "http://127.0.0.1:9/v1",
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "catalogue slug collision rejected");
+
+    // Legacy family id: default prefix is the short slug, both
+    // spellings route to the stored id.
+    let r = mgmt(client.post(format!("{gw}/v1/provider-connections")))
+        .json(&json!({
+            "id": "conn-legacy", "provider": "openai-compatible-legacy",
+            "name": "legacy account", "api_key": "sk-test",
+            "base_url": "http://127.0.0.1:9/v1", "models": ["m2"],
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "legacy custom create");
+    assert_eq!(
+        state.parse_model("legacy/m2").provider.as_deref(),
+        Some("openai-compatible-legacy")
+    );
+    assert_eq!(
+        state
+            .parse_model("openai-compatible-legacy/m2")
+            .provider
+            .as_deref(),
+        Some("openai-compatible-legacy")
+    );
+
+    // Prefix rows and the provider catalog show short prefixes and
+    // capability tags (no serviceKinds anywhere).
+    let v: Value = mgmt(client.get(format!("{gw}/v1/provider-prefixes")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(row(&v, "ew")["prefix"], "ew");
+    assert_eq!(row(&v, "openai-compatible-legacy")["prefix"], "legacy");
+    assert_eq!(row(&v, "openai-compatible-legacy")["defaultPrefix"], "legacy");
+
+    let v: Value = mgmt(client.get(format!("{gw}/v1/provider-catalog")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cf = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "cloudflare-ai")
+        .unwrap();
+    assert!(cf.get("serviceKinds").is_none(), "serviceKinds replaced");
+    let cf_tags: Vec<&str> = cf["capabilityTags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.as_str())
+        .collect();
+    for expected in ["llm", "voice", "embedding"] {
+        assert!(cf_tags.contains(&expected), "cf tags {cf_tags:?}");
+    }
+    let node = v["compatibleNodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "ew")
+        .unwrap();
+    assert_eq!(node["prefix"], "ew");
+    assert_eq!(node["customKind"], "openai");
+    assert!(node["capabilityTags"].is_array());
+}

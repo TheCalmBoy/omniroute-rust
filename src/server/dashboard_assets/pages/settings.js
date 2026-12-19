@@ -2652,7 +2652,7 @@
                 <p class="lb3-note">${t.freeNote || 'Free tier available — see the provider site for current quotas.'}</p>
                 <div class="lb3-chips">
                   <${Badge} tone="accent">${t.category || 'apikey'}<//>
-                  ${arr(t.serviceKinds).map((k) => html`<${Badge} key=${k}>${k}<//>`)}
+                  ${arr(t.capabilityTags).map((k) => html`<${Badge} key=${k}>${k}<//>`)}
                   <${Badge}>${fmtExact(t.enabledConnections)} of ${fmtExact(t.totalConnections)} accounts enabled<//>
                   <${Badge}>${models.length} models<//>
                 </div>

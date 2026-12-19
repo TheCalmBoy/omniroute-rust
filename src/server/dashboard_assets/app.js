@@ -1408,6 +1408,7 @@ PAGES.compression = {
       <div class="cp-actions">
         <button type="button" class="ui-btn primary" id="cp-preview-run">Run preview</button>
         <button type="button" class="ui-btn ghost" id="cp-preview-reset">Restore sample</button>
+        <button type="button" class="ui-btn ghost" id="cp-preview-fixture">Load gateway sample</button>
         <span class="muted small" id="cp-preview-out" role="status" aria-live="polite"></span>
       </div>
       <div id="cp-preview-result"></div>
@@ -1558,7 +1559,7 @@ PAGES.compression = {
         const stages = (pipelineOrder || []).map((m) => m === 'lrc' ? 'lrc:' + profile : m);
         stackNote.textContent = 'Preview only — nothing is saved or sent. Current stack: '
           + (stages.length ? stages.join(' → ') : 'no stages on')
-          + (($('c-enabled') || {}).checked ? '' : ' (compression is off — preview still dry-runs and says so)')
+          + (($('c-enabled') || {}).checked ? '' : ' (compression is off — no stage will run until you turn it on)')
           + ', exactly as set on this page; Save persists it.';
       }
     };
@@ -1827,11 +1828,11 @@ PAGES.compression = {
           const pct = bt ? Math.round((saved / bt) * 1000) / 10 : 0;
           out.textContent = `${ENGINE_LABEL[mode] || mode}: ~${bt.toLocaleString()} → ~${at.toLocaleString()} tokens (${saved >= 0 ? saved.toLocaleString() + ' saved, ' + pct + '% smaller' : Math.abs(saved).toLocaleString() + ' added, ' + Math.abs(pct) + '% larger'}) · dry-run, nothing saved`;
           const stages = arr(r.stages);
-          const notes = arr(r.notes).filter(Boolean);
+          const notes = [...arr(r.notes), ...arr(r.warnings)].filter(Boolean);
           host.innerHTML = `
             ${banner || ''}
-            ${r.configured_enabled === false ? '<div class="ui-error" role="note"><b>Compression is currently off.</b> This is a dry-run of the stack as configured; live traffic is not compressed until you enable and Save.</div>' : ''}
-            ${r.changed === false ? '<div class="muted small" role="note">No change on this sample — the stack left it exactly as-is.</div>' : ''}
+            ${r.configured_enabled === false ? '<div class="ui-error" role="note"><b>Compression is currently off.</b> Live traffic is not compressed until you enable and Save.</div>' : ''}
+            ${(r.changed === false || (r.changed == null && before === after)) ? '<div class="muted small" role="note">No change on this sample — the stack left it exactly as-is.</div>' : ''}
             ${stages.length ? `<table class="ui-tbl"><caption class="muted small" style="text-align:left">Per-stage breakdown${r.source ? ' · source: ' + esc(r.source) : ''}</caption>
               <thead><tr><th>Stage</th><th class="num">Before</th><th class="num">After</th><th class="num">Saved</th><th>Notes</th></tr></thead>
               <tbody>${stages.map((st) => { const sb = Number(st.before_tokens) || 0; const sa = Number(st.after_tokens) || 0;
@@ -1844,6 +1845,21 @@ PAGES.compression = {
               <div class="cp-field"><label>After — ${esc(ENGINE_LABEL[mode] || mode)}</label><textarea rows="12" readonly>${esc(after)}</textarea></div></div>
             ${arr(r.rules_fired).length ? `<p class="muted small">What changed: ${esc(arr(r.rules_fired).join(' · '))}</p>` : ''}`;
         };
+        const fixtureBtn = $('cp-preview-fixture');
+        if (fixtureBtn) fixtureBtn.addEventListener('click', async () => {
+          const out = $('cp-preview-out'); const host = $('cp-preview-result');
+          const mode = engSel.value || 'current';
+          out.textContent = 'Running on the gateway…'; host.innerHTML = '';
+          try {
+            const r = await api('/v1/compression/preview', { method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ engine: mode, config: previewConfig(), use_sample: true }) });
+            if (r && typeof r.sample === 'string') pv.value = r.sample;
+            renderPreview(r, mode, '<div class="muted small" role="note">Gateway sample loaded — its tool output is long enough to trigger tool-log trimming, unlike a short pasted sample.</div>');
+          } catch (e) {
+            out.textContent = '';
+            host.innerHTML = `<div class="ui-error" role="alert"><b>Gateway sample unavailable on this gateway.</b> <span class="muted small">(${esc(String((e && e.message) || e).slice(0, 200))})</span></div>`;
+          }
+        });
         $('cp-preview-run').addEventListener('click', async () => {
           const out = $('cp-preview-out'); const host = $('cp-preview-result');
           const mode = engSel.value || 'current';
