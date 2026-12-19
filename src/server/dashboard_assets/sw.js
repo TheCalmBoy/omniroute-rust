@@ -1,5 +1,5 @@
 /* omniroute-rust dashboard service worker — network-first with cached shell */
-const CACHE = "omniroute-dashboard-v91";
+const CACHE = "omniroute-dashboard-v93";
 // The whole shell index.html pulls in, not just app.js/app.css: precaching
 // four files left an offline reload with HTML that 404s its page modules,
 // vendor imports and icon font. Every path here is served by dashboard.rs.

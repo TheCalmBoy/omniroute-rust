@@ -490,7 +490,7 @@
       upstream.push({ accounts: [{ account: 'subscription' }], providers: ['opencode'],
         probe: 'opencode',
         source: gated0 > 0 ? 'gated ' + Math.ceil(gated0 / 60000) + ' min' : 'upstream',
-        fetchedAtMs: sub0.fetchedAt, windows: wins, error: sub0.error });
+        fetchedAtMs: sub0.fetchedAtMs || sub0.fetchedAt, windows: wins, error: sub0.error });
     }
     const free0 = d.opencodeFree || null;
     if (free0) {
@@ -726,7 +726,7 @@
     const meta = [g.rows.length + ' account' + (g.rows.length === 1 ? '' : 's'),
       g.flightKnown ? g.flight + ' in flight' : null,
       g.cooling ? g.cooling + ' cooling · max ' + Math.round(g.maxCooldown / 1000) + 's' : null,
-      g.cutoff ? 'local hits ' + fmtNum(g.hits) + ' of cutoff ' + fmtNum(g.cutoff) : null,
+      g.cutoff ? 'local requests last 60s (shared by the whole provider) ' + fmtNum(g.hits) + ' of cutoff ' + fmtNum(g.cutoff) : null,
       shownRows.length !== g.rows.length
         ? 'showing ' + shownRows.length + ' of ' + g.rows.length + ' accounts' : null,
     ].filter(Boolean).join(' · ');
