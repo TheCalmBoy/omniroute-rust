@@ -27,6 +27,14 @@
 .pv2-metrics dd{margin:2px 0 0;font-weight:650}
 .pv2-chips{display:flex;flex-wrap:wrap;gap:4px}
 .pv2-err{color:var(--ui-err);font-size:var(--fs-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-add-tile{grid-template-rows:auto 1fr auto auto;align-content:start;min-height:168px;overflow:hidden}
+.pv2-add-desc{margin:0;font-size:var(--fs-2);line-height:1.45;color:var(--color-text-muted);overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:2.9em}
+.pv2-add-chips{min-height:22px;align-content:flex-start}
+.pv2-tagrow{display:flex;flex-wrap:wrap;gap:6px;margin-top:var(--sp-3)}
+.pv2-tag{border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:999px;padding:4px 10px;font:inherit;font-size:var(--fs-2);font-weight:600;cursor:pointer;min-height:28px}
+.pv2-tag:hover{color:var(--color-text-main);border-color:var(--color-primary)}
+.pv2-tag[aria-pressed="true"]{color:var(--color-primary);border-color:var(--color-primary);background:var(--ci-color-accent-surface-subtle)}
+.pv2-showmore{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;margin-top:var(--sp-3)}
 .pv2-foot{display:flex;justify-content:space-between;align-items:center;gap:var(--sp-2)}
 .pv2-tip{border:1px dashed var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);font-size:var(--fs-2);color:var(--color-text-muted);margin:var(--sp-3) 0}
 .pv2-tip code{color:var(--color-primary)}
@@ -175,6 +183,7 @@
       const [filt, setFilt] = useState({ cat:'', media:'', model:'', free:false });
       const [pop, setPop] = useState(false); const [detail, setDetail] = useState(null);
       const [drawer, setDrawer] = useState(null); const [busy, setBusy] = useState('');
+      const [addShow, setAddShow] = useState(48); const [addTag, setAddTag] = useState('');
       const idx = new Map(data.catalog.map((p) => [p.id, p]));
       const meta = (id) => idx.get(id) || data.compat.find((n) => n.id === id)
         || { id, name:id, icon:'dns', serviceKinds:[], models:[] };
@@ -272,8 +281,22 @@
         return hay.some((x) => x && String(x).toLowerCase().indexOf(n) >= 0); };
       const vis = groups.filter((g) => matchP(g.p, g.conns) && (mode !== 'errors' || g.st.err > 0 || num(g.p.cooldownMs) > 0));
       const have = new Set(groups.map((g) => g.id));
-      const avail = mode === 'all' ? data.catalog.filter((p) => !have.has(p.id) && matchP(p, []))
+      const availAll = mode === 'all' ? data.catalog.filter((p) => !have.has(p.id) && matchP(p, []))
         .sort((a, b) => (!!a.deprecated - !!b.deprecated) || String(a.name).localeCompare(String(b.name))) : [];
+      // Quick tags for the Add grid, derived only from fields the
+      // catalogue actually sends (freeTier / auth / category /
+      // serviceKinds) — never an invented trial/region/quota tag.
+      const tagOf = (p) => { const t = [];
+        if (p.freeTier) t.push('free');
+        if (p.auth === 'none' || p.category === 'noauth') t.push('nokey');
+        if (p.auth === 'oauth' || p.category === 'oauth') t.push('oauth');
+        if (p.auth === 'cookie' || p.category === 'web-cookie') t.push('cookie');
+        if (p.aggregator || p.category === 'aggregator') t.push('aggregator');
+        if (p.category === 'search' || arr(p.serviceKinds).includes('webSearch')) t.push('search');
+        if (p.category === 'local') t.push('local');
+        if (arr(p.serviceKinds).includes('imageToText')) t.push('vision');
+        return t; };
+      const avail = addTag ? availAll.filter((p) => tagOf(p).includes(addTag)) : availAll;
       const fcount = [filt.cat, filt.media, filt.model.trim(), filt.free].filter(Boolean).length;
       const dg = detail ? (groups.find((g) => g.id === detail)
         || { id:detail, p:meta(detail), conns:[], st:{ ok:0, err:0, off:0 } }) : null;
@@ -373,7 +396,7 @@
       </div>`;
 
       function List({ gs, av }) {
-        if (!gs.length && !av.length)
+        if (!gs.length && !availAll.length)
           return html`<${Empty} icon="dns"
             text=${data.conns.length ? 'Nothing matches these filters.' : 'No provider is connected yet — add one to start routing.'}
             action=${html`<${Button} variant="ghost" onClick=${clearF}>Clear filters<//>`} />`;
@@ -435,22 +458,40 @@
             'Providers you reach with a key you paste in. Same request shape as OpenAI or Anthropic.', keyed.map(tile))}
           ${section('OAuth providers', oauth.length,
             'Providers that authorise through a browser sign-in instead of a key.', oauth.map(tile))}
-          ${section('Add a provider', av.length + ' available',
-            'Not configured yet. Pick one to add a key or start an OAuth flow.',
-            av.slice(0, 24).map((p) => html`<article class="pv2-tile" key=${p.id} tabindex="0" role="button"
-              aria-label=${'Add ' + (p.name || p.id)}
-              onClick=${() => setDrawer({ kind:'provider', provider:p.id })}
-              onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setDrawer({ kind:'provider', provider:p.id }); } }}>
+          ${av.length || availAll.length ? html`<section class="pv2-sec"><div class="pv2-sechead"><h2>Add a provider</h2>
+            <span class="ui-muted">${av.length} available${addTag ? ' with this tag' : ''}</span></div>
+            <p class="ui-small ui-muted">Not configured yet. Pick one and paste a key — no setup drawer, no prefix to choose first. OAuth, cookie and no-key providers open their own page instead.</p>
+            <div class="pv2-tagrow" role="group" aria-label="Filter available providers by tag">
+              ${[['','All'],['free','Free tier'],['nokey','No key needed'],['oauth','OAuth'],['cookie','Cookie'],['aggregator','Aggregator'],['search','Search'],['vision','Vision input'],['local','Local']]
+                .map(([id, label]) => { const n = id ? availAll.filter((p) => tagOf(p).includes(id)).length : availAll.length;
+                  return n || !id ? html`<button type="button" class="pv2-tag" key=${id || 'all'}
+                    aria-pressed=${addTag === id ? 'true' : 'false'}
+                    onClick=${() => { setAddTag(addTag === id ? '' : id); setAddShow(48); }}>${label} · ${n}</button>` : null; })}
+            </div>
+            ${av.length ? html`<div class="pv2-grid">${av.slice(0, addShow).map((p) => {
+              const direct = !p.auth || p.auth === 'apikey';
+              const open = () => direct ? setDrawer({ kind:'conn', provider:p.id }) : openDetail(p.id);
+              const authLabel = { apikey:'API key', oauth:'OAuth', cookie:'Cookie', none:'No key needed' }[p.auth] || '';
+              return html`<article class="pv2-tile pv2-add-tile" key=${p.id} tabindex="0" role="button"
+              aria-label=${(direct ? 'Add ' : 'Open ') + (p.name || p.id)}
+              onClick=${open}
+              onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } }}>
               <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIcon} p=${p} /></span>
                 <div class="pv2-grow"><h3 title=${p.id}>${p.name || p.id}</h3>
-                <span class="ui-small ui-muted">${arr(p.serviceKinds).slice(0, 2).map((k) => KIND[k] || k).join(' · ')}</span></div>
+                <span class="ui-small ui-muted">${arr(p.serviceKinds).slice(0, 2).map((k) => KIND[k] || k).join(' · ') || 'Chat'}</span></div>
                 <${Icon} name="add" /></div>
-              <div class="pv2-chips">${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
+              <p class="pv2-add-desc" title=${p.freeNote || ''}>${p.freeNote || 'No free-tier note in the catalogue for this provider.'}</p>
+              <div class="pv2-chips pv2-add-chips">${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
                 ${p.deprecated && html`<${Badge} tone="warn">deprecated<//>`}
-                ${p.freeNote && html`<${Badge}>${p.freeNote}<//>`}</div>
+                ${authLabel && html`<${Badge}>${authLabel}<//>`}
+                ${p.category && p.category !== 'apikey' && html`<${Badge}>${p.category}<//>`}</div>
               <div class="pv2-foot"><span class="ui-small ui-muted">${arr(p.models).length || '—'} models</span>
-                <span class="ui-small">Add</span></div></article>`))}
-          ${av.length > 24 && html`<p class="ui-small ui-muted">Showing 24 of ${av.length} available — refine the search to narrow it.</p>`}
+                <span class="ui-small">${direct ? 'Add key' : 'Open'}</span></div></article>`; })}</div>
+            ${av.length > addShow && html`<div class="pv2-showmore"><${Button} variant="ghost" sm
+              onClick=${() => setAddShow(addShow + 48)}>Show more<//>
+              <span class="ui-small ui-muted">Showing ${Math.min(addShow, av.length)} of ${av.length} — the rest are one click away, no search needed.</span></div>`}`
+            : html`<${Empty} icon="dns" text="No available provider carries this tag." />`}
+          </section>` : null}
         </div>`;
       }
 
@@ -762,7 +803,8 @@
                 <span class="ui-mono">${prefixOf(g.id)}/GLM/glm-4.7-flash</span>.</span></dd>
               <dt>Protocol</dt><dd>${protocolOf(g.id)}</dd>
               <dt>Service kind</dt><dd>${arr(p.serviceKinds).join(' · ') || '—'}</dd>
-              <dt>Base URL</dt><dd class="ui-mono">${p.baseUrl || '—'}</dd>
+              <dt>Base URL</dt><dd>${p.baseUrl ? html`<span class="ui-mono">${p.baseUrl}</span>`
+                : html`<span class="ui-small ui-muted">Not reported by the catalogue. If this provider has a built-in endpoint the gateway uses it; otherwise set a base URL override on the account. (Backend ask: provider-catalog should send the resolved endpoint, like free-catalog now does.)</span>`}</dd>
               <dt>Models</dt><dd>${models.length}</dd>
               ${p.auth && html`<dt>Auth</dt><dd>${p.auth}</dd>`}
               ${website && html`<dt>Website</dt><dd><a href=${website} target="_blank" rel="noreferrer">${website}</a></dd>`}
