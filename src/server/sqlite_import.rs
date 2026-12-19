@@ -2113,6 +2113,14 @@ fn map_settings(rows: &[Row], mapped: &mut Mapped) {
             }
             // Global proxy on/off: not a settings-document field here, but
             // it decides whether imported assignments activate at all.
+            // The CORS allowlist is never imported: browser access to this
+            // gateway is configured locally, with password confirmation.
+            "corsAllowedOrigins" | "allowedOrigins" | "cors_allowed_origins" => {
+                mapped.warnings.push(
+                    "CORS allowed origins are not imported; configure them locally in Settings"
+                        .to_string(),
+                );
+            }
             "proxyEnabled" => {
                 mapped.proxy_enabled_global = value.as_bool().unwrap_or(true);
                 mapped.imported.settings += 1;
