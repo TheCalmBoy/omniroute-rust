@@ -2764,8 +2764,40 @@ pub async fn provider_quotas(
             || (oauth && (connection.oauth.access_token.as_ref().is_some_and(|token| !token.is_empty())
                 || connection.oauth.refresh_token.as_ref().is_some_and(|token| !token.is_empty())))
             || state.registry.get(&connection.provider).is_some_and(|entry| entry.is_local);
-        let active = connection.enabled && has_credential && cooldown == 0;
         let ov = overrides.iter().find(|o| o.provider == p.id);
+        // Server availability verdict: the same gates admission applies
+        // (enabled, credential, circuit cooldown, quota tracker — whose
+        // rpm limiter carries the operator cutoff), so the page renders
+        // the server's answer instead of deriving colour client-side.
+        let (verdict, retry_after_ms) = if !connection.enabled {
+            ("disabled", 0)
+        } else if !has_credential {
+            ("no-credential", 0)
+        } else if cooldown > 0 {
+            ("cooldown", cooldown as u64)
+        } else {
+            match state.quota.check(
+                &connection.provider,
+                &connection.id,
+                crate::router::quota::now_ms(),
+            ) {
+                crate::router::quota::Verdict::Allowed => ("available", 0),
+                crate::router::quota::Verdict::Exhausted { retry_after_ms, limit } => {
+                    if limit == "rpm"
+                        && state.quota.provider_cutoff(&connection.provider).is_some()
+                    {
+                        ("quota-cutoff", retry_after_ms)
+                    } else {
+                        ("quota-exhausted", retry_after_ms)
+                    }
+                }
+                crate::router::quota::Verdict::Busy { retry_after_ms } => {
+                    ("busy", retry_after_ms)
+                }
+            }
+        };
+        let available = verdict == "available";
+        let active = available;
         let hits = state.rate.hit_count(&p.id);
         let severity = crate::server::combos_admin::QuotaStore::severity(
             hits as u64,
@@ -2786,6 +2818,9 @@ pub async fn provider_quotas(
             "format": p.format,
             "hasKey": has_credential,
             "active": active,
+            "available": available,
+            "verdict": verdict,
+            "retryAfterMs": retry_after_ms,
             "quotaAvailable": false,
             "usageScope": "provider",
             "quotaStatus": "Provider quota fetching is not implemented; counters below are local provider-wide request activity",
@@ -2813,6 +2848,9 @@ pub async fn provider_quotas(
                 "format": "configured",
                 "hasKey": true,
                 "active": false,
+                "available": false,
+                "verdict": "not-connected",
+                "retryAfterMs": 0,
                 "windowHits": 0,
                 "concurrent": 0,
                 "cooldownMs": 0,
@@ -2862,26 +2900,106 @@ pub async fn provider_quotas_upsert(
         .find(|x| x.provider == provider)
         .unwrap_or_default();
     o.provider = provider.clone();
-    if let Some(v) = body.get("cutoff") {
-        o.cutoff = v.as_f64();
+    // Absent = keep, explicit null = clear, value = replace — for every
+    // field the drawer sends (it sends null for emptied currency/note,
+    // which used to be silently ignored, so they could never clear).
+    // Wrong-typed values are a 400, not a silent keep.
+    fn patch_num(
+        body: &serde_json::Value,
+        name: &str,
+        slot: &mut Option<f64>,
+    ) -> Result<(), String> {
+        match body.get(name) {
+            None => Ok(()),
+            Some(v) if v.is_null() => {
+                *slot = None;
+                Ok(())
+            }
+            Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
+                Some(n) => {
+                    *slot = Some(n);
+                    Ok(())
+                }
+                None => Err(format!("{name} must be a number or null")),
+            },
+        }
     }
-    if let Some(v) = body.get("balance") {
-        o.balance = v.as_f64();
+    fn patch_text(
+        body: &serde_json::Value,
+        name: &str,
+        slot: &mut Option<String>,
+    ) -> Result<(), String> {
+        match body.get(name) {
+            None => Ok(()),
+            Some(v) if v.is_null() => {
+                *slot = None;
+                Ok(())
+            }
+            Some(v) => match v.as_str() {
+                Some(t) => {
+                    let t = t.trim();
+                    *slot = if t.is_empty() { None } else { Some(t.to_string()) };
+                    Ok(())
+                }
+                None => Err(format!("{name} must be a string or null")),
+            },
+        }
     }
-    if let Some(v) = body.get("currency").and_then(|v| v.as_str()) {
-        o.currency = Some(v.to_string());
+    fn patch_count(
+        body: &serde_json::Value,
+        name: &str,
+        slot: &mut Option<u64>,
+    ) -> Result<(), String> {
+        match body.get(name) {
+            None => Ok(()),
+            Some(v) if v.is_null() => {
+                *slot = None;
+                Ok(())
+            }
+            Some(v) => match v.as_u64() {
+                Some(n) => {
+                    *slot = Some(n);
+                    Ok(())
+                }
+                None => Err(format!("{name} must be a non-negative integer or null")),
+            },
+        }
     }
-    if let Some(v) = body.get("tier").and_then(|v| v.as_str()) {
-        o.tier = Some(v.to_string());
-    }
-    if let Some(v) = body.get("note").and_then(|v| v.as_str()) {
-        o.note = Some(v.to_string());
-    }
-    if let Some(v) = body.get("rpm").and_then(|v| v.as_u64()) {
-        o.rpm = Some(v);
-    }
-    if let Some(v) = body.get("concurrent").and_then(|v| v.as_u64()) {
-        o.concurrent = Some(v);
+    let patched = (|| -> Result<(), String> {
+        patch_num(&body, "cutoff", &mut o.cutoff)?;
+        if o.cutoff.is_some_and(|c| c < 0.0) {
+            return Err("cutoff must not be negative".to_string());
+        }
+        if o.cutoff == Some(0.0) {
+            o.cutoff = None; // 0 = no threshold, same as empty
+        }
+        patch_num(&body, "balance", &mut o.balance)?;
+        patch_text(&body, "currency", &mut o.currency)?;
+        patch_text(&body, "tier", &mut o.tier)?;
+        patch_text(&body, "note", &mut o.note)?;
+        // auth_kind is read and stored (the drawer has always sent it;
+        // it used to be dropped on the floor).
+        let mut auth_kind = o.auth_kind.clone();
+        patch_text(&body, "auth_kind", &mut auth_kind)?;
+        if body.get("authKind").is_some() {
+            patch_text(&body, "authKind", &mut auth_kind)?;
+        }
+        o.auth_kind = match auth_kind.as_deref() {
+            None => None,
+            Some("apikey") | Some("api_key") | Some("api-key") => Some("apikey".to_string()),
+            Some("oauth") => Some("oauth".to_string()),
+            Some(other) => {
+                return Err(format!(
+                    "auth_kind must be \"apikey\" or \"oauth\", got \"{other}\""
+                ))
+            }
+        };
+        patch_count(&body, "rpm", &mut o.rpm)?;
+        patch_count(&body, "concurrent", &mut o.concurrent)?;
+        Ok(())
+    })();
+    if let Err(message) = patched {
+        return crate::errors::ApiError::new(400, message).into();
     }
     let saved = match state.quota_overrides.try_upsert(o) {
         Ok(saved) => saved,
@@ -2890,6 +3008,8 @@ pub async fn provider_quotas_upsert(
             return crate::errors::ApiError::new(500, e).into();
         }
     };
+    // The cutoff gates admission from this moment, not next restart.
+    state.sync_quota_cutoffs();
     state.audit("quota.upsert", format!("provider={provider}"), true);
     (
         StatusCode::OK,

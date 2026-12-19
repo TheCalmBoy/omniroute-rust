@@ -734,6 +734,11 @@ impl PersistedWindow {
 
 struct TrackerInner {
     limits: RwLock<QuotaLimits>,
+    /// Operator per-provider quota cutoffs (dashboard quota page),
+    /// folded into each account's own set as an rpm cap. Not persisted
+    /// here: the source of truth is `quotas.json`, re-folded at boot
+    /// and on every override edit.
+    provider_cutoffs: RwLock<HashMap<String, u64>>,
     state: Mutex<HashMap<String, AccountState>>,
     persist: Mutex<PersistState>,
     /// Serializes whole saves (snapshot + write). Without it a forced
@@ -764,6 +769,7 @@ impl QuotaTracker {
         Self {
             inner: Arc::new(TrackerInner {
                 limits: RwLock::new(limits),
+                provider_cutoffs: RwLock::new(HashMap::new()),
                 state: Mutex::new(HashMap::new()),
                 persist: Mutex::new(PersistState::default()),
                 save_lock: Mutex::new(()),
@@ -941,6 +947,52 @@ impl QuotaTracker {
         *self.inner.limits.write().unwrap_or_else(|e| e.into_inner()) = limits;
     }
 
+    /// Replace the operator cutoff map (provider -> requests/minute
+    /// cap per account). A cutoff is the quota page's "window hits"
+    /// threshold made real: it folds into the account's existing rpm
+    /// limiter (the tighter of the configured rpm and the cutoff), so
+    /// admission, the usage verdict and minute-window pacing all read
+    /// one mechanism — no second margin. Per the per-window policy a
+    /// minute window paces smoothly; hour-and-longer windows are
+    /// untouched here and squeeze to their own limits/429s.
+    pub fn set_provider_cutoffs(&self, cutoffs: HashMap<String, u64>) {
+        *self
+            .inner
+            .provider_cutoffs
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = cutoffs
+            .into_iter()
+            .filter(|(_, cap)| *cap > 0)
+            .collect();
+    }
+
+    pub fn provider_cutoff(&self, provider: &str) -> Option<u64> {
+        self.inner
+            .provider_cutoffs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(provider)
+            .copied()
+    }
+
+    /// The account's resolved limit set with any operator cutoff
+    /// folded in as the rpm cap, or `None` when neither exists.
+    /// Pacing/headroom readers use this so they see the same cap
+    /// admission enforces.
+    pub fn effective_limit_set(
+        &self,
+        provider: &str,
+        account_key: &str,
+    ) -> Option<LimitSet> {
+        let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
+        let mut set = limits.resolve(provider, account_key).cloned();
+        if let Some(cap) = self.provider_cutoff(provider) {
+            let set = set.get_or_insert_with(LimitSet::default);
+            set.rpm = Some(set.rpm.map_or(cap, |rpm| rpm.min(cap)));
+        }
+        set
+    }
+
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
         self.inner
             .limits
@@ -955,12 +1007,21 @@ impl QuotaTracker {
     /// set — a pool is a shared ceiling its members cannot override
     /// away; remove the member or disable the pool instead.
     fn budget_sets(
+        &self,
         limits: &QuotaLimits,
         provider: &str,
         account_key: &str,
     ) -> Vec<(String, Vec<Limiter>)> {
         let mut sets = Vec::new();
-        if let Some(set) = limits.resolve(provider, account_key) {
+        // The operator cutoff folds into the account's own set (never a
+        // separate set: pruning to a lone rpm limiter would wipe the
+        // account's other counters).
+        let mut own = limits.resolve(provider, account_key).cloned();
+        if let Some(cap) = self.provider_cutoff(provider) {
+            let set = own.get_or_insert_with(LimitSet::default);
+            set.rpm = Some(set.rpm.map_or(cap, |rpm| rpm.min(cap)));
+        }
+        if let Some(set) = &own {
             let limiters = limiters_of(set);
             if !limiters.is_empty() {
                 sets.push((state_key(provider, account_key), limiters));
@@ -985,7 +1046,7 @@ impl QuotaTracker {
     /// Pool budgets verdict exactly like account budgets.
     pub fn check(&self, provider: &str, account_key: &str, now_ms: u64) -> Verdict {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
-        let sets = Self::budget_sets(&limits, provider, account_key);
+        let sets = self.budget_sets(&limits, provider, account_key);
         if sets.is_empty() {
             return Verdict::Allowed;
         }
@@ -1022,7 +1083,7 @@ impl QuotaTracker {
         reserved_tokens: u64,
     ) -> Arc<Permit> {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
-        let sets = Self::budget_sets(&limits, provider, account_key);
+        let sets = self.budget_sets(&limits, provider, account_key);
         if sets.is_empty() {
             return Permit::untracked(self.clone());
         }
@@ -1073,7 +1134,7 @@ impl QuotaTracker {
         reserved_tokens: u64,
     ) -> Result<Arc<Permit>, Verdict> {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
-        let sets = Self::budget_sets(&limits, provider, account_key);
+        let sets = self.budget_sets(&limits, provider, account_key);
         if sets.is_empty() {
             return Ok(Permit::untracked(self.clone()));
         }
@@ -1315,9 +1376,8 @@ impl QuotaTracker {
         limit_name: &'static str,
         now_ms: u64,
     ) -> Option<u64> {
-        let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
-        let set = limits.resolve(provider, account_key)?;
-        let limiters = limiters_of(set);
+        let set = self.effective_limit_set(provider, account_key)?;
+        let limiters = limiters_of(&set);
         let limiter = limiters.iter().find(|l| l.name == limit_name)?;
         let mut state = self.lock_state();
         let entry = state.entry(state_key(provider, account_key)).or_default();
@@ -3039,5 +3099,32 @@ mod tests {
                 "step {step} now {now}"
             );
         }
+    }
+    #[test]
+    fn operator_cutoff_is_a_real_per_account_rpm_cap() {
+        // No configured limits at all: the cutoff alone must gate.
+        let tracker = QuotaTracker::new(QuotaLimits::default());
+        tracker.set_provider_cutoffs(HashMap::from([(P.to_string(), 2)]));
+        let now = ts(2026, 12, 19, 12, 0, 0);
+        assert!(tracker.try_acquire(P, "conn-a", now).is_ok());
+        assert!(tracker.try_acquire(P, "conn-a", now + 1).is_ok());
+        assert!(matches!(
+            tracker.try_acquire(P, "conn-a", now + 2),
+            Err(Verdict::Exhausted { limit: "rpm", .. })
+        ));
+        assert!(matches!(
+            tracker.check(P, "conn-a", now + 2),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+        // Per-account: a sibling still has its own window.
+        assert!(tracker.try_acquire(P, "conn-b", now + 2).is_ok());
+        assert_eq!(tracker.used(P, "conn-a", "rpm", now + 2), Some(2));
+        // Clearing the cutoff re-opens admission immediately.
+        tracker.set_provider_cutoffs(HashMap::new());
+        assert!(tracker.try_acquire(P, "conn-a", now + 3).is_ok());
+        // A cutoff looser than a configured rpm never raises it.
+        let tracker = tracker_for(LimitSet { rpm: Some(1), ..Default::default() });
+        tracker.set_provider_cutoffs(HashMap::from([(P.to_string(), 100)]));
+        assert_eq!(tracker.effective_limit_set(P, "conn-a").unwrap().rpm, Some(1));
     }
 }
