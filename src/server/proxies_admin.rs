@@ -1046,8 +1046,14 @@ pub async fn proxies_enabled_put(
         return bad_request("enabled must be a boolean".to_string());
     };
     match state.proxies.set_proxies_enabled(enabled) {
-        Ok(enabled) => (axum::http::StatusCode::OK, Json(serde_json::json!({"proxies_enabled": enabled}))).into_response(),
-        Err(e) => bad_request(e),
+        Ok(enabled) => {
+            state.audit("proxy.enabled", format!("enabled={enabled}"), true);
+            (axum::http::StatusCode::OK, Json(serde_json::json!({"proxies_enabled": enabled}))).into_response()
+        }
+        Err(e) => {
+            state.audit("proxy.enabled", format!("enabled={enabled} failed"), false);
+            bad_request(e)
+        }
     }
 }
 
@@ -1066,8 +1072,14 @@ pub async fn proxies_create(
         Err(error) => return bad_request(format!("invalid proxy: {error}")),
     };
     match state.proxies.upsert(proxy) {
-        Ok(proxy) => (axum::http::StatusCode::CREATED, Json(proxy.masked())).into_response(),
-        Err(error) => bad_request(error),
+        Ok(proxy) => {
+            state.audit("proxy.upsert", format!("id={}", proxy.id), true);
+            (axum::http::StatusCode::CREATED, Json(proxy.masked())).into_response()
+        }
+        Err(error) => {
+            state.audit("proxy.upsert", "failed", false);
+            bad_request(error)
+        }
     }
 }
 
@@ -1090,8 +1102,14 @@ pub async fn proxies_patch(
         Err(error) => return bad_request(format!("invalid body: {error}")),
     };
     match state.proxies.patch(&id, &patch) {
-        Ok(proxy) => (axum::http::StatusCode::OK, Json(proxy.masked())).into_response(),
-        Err(error) => bad_request(error),
+        Ok(proxy) => {
+            state.audit("proxy.patch", format!("id={id}"), true);
+            (axum::http::StatusCode::OK, Json(proxy.masked())).into_response()
+        }
+        Err(error) => {
+            state.audit("proxy.patch", format!("id={id} failed"), false);
+            bad_request(error)
+        }
     }
 }
 
@@ -1112,6 +1130,14 @@ pub async fn proxies_delete(
     if !deleted {
         return not_found(format!("proxy '{id}' not found"));
     }
+    state.audit(
+        "proxy.remove",
+        format!(
+            "id={id} unassigned={} upstream_disabled={upstream_disabled}",
+            unassigned_providers.len()
+        ),
+        true,
+    );
     (
         axum::http::StatusCode::OK,
         Json(serde_json::json!({
@@ -1199,13 +1225,24 @@ pub async fn upstream_put(
         Ok(chain) => chain,
         Err(error) => return bad_request(format!("invalid upstream chain: {error}")),
     };
+    let detail = format!(
+        "enabled={} proxy_id={}",
+        chain.enabled,
+        chain.proxy_id.as_deref().unwrap_or("-")
+    );
     match state.proxies.set_upstream(chain) {
-        Ok(_) => (
-            axum::http::StatusCode::OK,
-            Json(upstream_json(&state.proxies)),
-        )
-            .into_response(),
-        Err(error) => bad_request(error),
+        Ok(_) => {
+            state.audit("proxy.upstream", detail, true);
+            (
+                axum::http::StatusCode::OK,
+                Json(upstream_json(&state.proxies)),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            state.audit("proxy.upstream", format!("{detail} failed"), false);
+            bad_request(error)
+        }
     }
 }
 
@@ -1260,8 +1297,25 @@ pub async fn provider_proxy_put(
         .proxies
         .set_provider_proxy(&provider, proxy_id.as_deref())
     {
-        Ok(()) => provider_proxy_get(State(state), headers, Path(provider)).await,
-        Err(error) => bad_request(error),
+        Ok(()) => {
+            state.audit(
+                "proxy.provider_assign",
+                format!(
+                    "provider={provider} proxy_id={}",
+                    proxy_id.as_deref().unwrap_or("-")
+                ),
+                true,
+            );
+            provider_proxy_get(State(state), headers, Path(provider)).await
+        }
+        Err(error) => {
+            state.audit(
+                "proxy.provider_assign",
+                format!("provider={provider} failed"),
+                false,
+            );
+            bad_request(error)
+        }
     }
 }
 

@@ -66,8 +66,14 @@ pub async fn sync_settings(
         return ApiError::new(400, "expected {\"enabled\": true|false}").into();
     };
     match free_catalog_sync::set_enabled(&state.config.data_dir, enabled) {
-        Ok(_) => Json(status_body(&state)).into_response(),
-        Err(error) => ApiError::new(500, error).into(),
+        Ok(_) => {
+            state.audit("catalog_sync.settings", format!("enabled={enabled}"), true);
+            Json(status_body(&state)).into_response()
+        }
+        Err(error) => {
+            state.audit("catalog_sync.settings", format!("enabled={enabled} failed"), false);
+            ApiError::new(500, error).into()
+        }
     }
 }
 
@@ -119,7 +125,13 @@ pub async fn sync_apply(
         return ApiError::new(400, "expected {\"previewId\": \"<id from preview>\"}").into();
     };
     match free_catalog_sync::apply(&state.config.data_dir, preview_id) {
-        Ok(pending) => Json(json!({
+        Ok(pending) => {
+            state.audit(
+                "catalog_sync.apply",
+                format!("preview={}", pending.preview_id),
+                true,
+            );
+            Json(json!({
             "ok": true,
             "applied": true,
             "previewId": pending.preview_id,
@@ -127,9 +139,11 @@ pub async fn sync_apply(
             "fetchedAt": pending.fetched_at,
             "diff": pending.diff,
             "sync": status_body(&state),
-        }))
-        .into_response(),
+            }))
+            .into_response()
+        }
         Err(error) => {
+            state.audit("catalog_sync.apply", "failed", false);
             let status = if error.contains("opt-in") || error.contains("mismatch") || error.contains("no pending") {
                 409
             } else {
@@ -152,12 +166,19 @@ pub async fn sync_discard(
         .as_ref()
         .and_then(|Json(value)| value.get("previewId").and_then(Value::as_str));
     match free_catalog_sync::discard(&state.config.data_dir, preview_id) {
-        Ok(discarded) => Json(json!({
-            "ok": true,
-            "discarded": discarded,
-            "sync": status_body(&state),
-        }))
-        .into_response(),
+        Ok(discarded) => {
+            state.audit(
+                "catalog_sync.discard",
+                format!("discarded={discarded}"),
+                true,
+            );
+            Json(json!({
+                "ok": true,
+                "discarded": discarded,
+                "sync": status_body(&state),
+            }))
+            .into_response()
+        }
         Err(error) => ApiError::new(409, error).into(),
     }
 }

@@ -99,6 +99,13 @@ impl AccountCredential {
 /// One request-log entry (dashboard/logs view).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RequestLogEntry {
+    /// Stable row identity (`<boot_ms>-<seq>`, or the import source key
+    /// for imported rows): the same value in the ring, the durable
+    /// history and every `/v1/logs` page, so a client can key rows and
+    /// dedupe across polls. Assigned by `log_request`; empty only on
+    /// rows constructed outside that funnel (tests, legacy shapes).
+    #[serde(default)]
+    pub id: String,
     pub ts_ms: u128,
     /// The model string the *client* asked for. When it named a combo this
     /// is the combo's name, not a model — the one that actually served is
@@ -1001,7 +1008,7 @@ impl AppState {
     /// logged exactly once, so pricing its usage here attributes cost to
     /// the admitting API key. A `noLog` key's entry is dropped after
     /// accounting — no ring row, no history line, no per-request metadata.
-    pub fn log_request(&self, entry: RequestLogEntry) {
+    pub fn log_request(&self, mut entry: RequestLogEntry) {
         let mut no_log = false;
         if let Some(key_id) = entry.api_key_id.as_deref() {
             if let Some(key) = self.api_keys.by_id(key_id) {
@@ -1084,7 +1091,7 @@ impl AppState {
         }
         // Durable copy first: the ring may evict this entry, and this call
         // is a non-blocking channel push (see `crate::history`).
-        self.history.record(&entry);
+        self.history.record_assigning_id(&mut entry);
         let capacity = self.request_log_capacity();
         if let Ok(mut q) = self.request_log.lock() {
             q.push_back(entry);
@@ -1146,6 +1153,49 @@ impl AppState {
         limit: usize,
     ) -> Option<(Vec<AuditEntry>, usize)> {
         self.history.audit_page(actions, ok, text, offset, limit)
+    }
+
+    /// Exclude-own-dimension audit facets from SQL; `None` in ring mode.
+    pub fn audit_facets(
+        &self,
+        actions: &[&str],
+        ok: Option<bool>,
+        text: Option<&str>,
+    ) -> Option<crate::history::AuditFacets> {
+        self.history.audit_facets(actions, ok, text)
+    }
+
+    /// Every matching audit row from SQL (export-all); `None` in ring mode.
+    pub fn audit_export(
+        &self,
+        actions: &[&str],
+        ok: Option<bool>,
+        text: Option<&str>,
+    ) -> Option<Vec<AuditEntry>> {
+        self.history.audit_export(actions, ok, text)
+    }
+
+    /// Connection id -> account label (the connection's display name,
+    /// falling back to the id): cooldown/resilience rows carry ids,
+    /// and an id alone does not tell the operator whose account is
+    /// parked.
+    pub fn connection_labels(&self) -> std::collections::HashMap<String, String> {
+        self.provider_connections
+            .all_unmasked()
+            .into_iter()
+            .map(|c| {
+                let label = if c.name.trim().is_empty() { c.id.clone() } else { c.name.clone() };
+                (c.id, label)
+            })
+            .collect()
+    }
+
+    /// Which stable log row ids already exist in durable history.
+    pub fn existing_log_ids(
+        &self,
+        ids: &[String],
+    ) -> std::collections::HashSet<String> {
+        self.history.existing_log_ids(ids)
     }
 
     /// Compression + prompt-cache totals over retained durable history
@@ -1254,6 +1304,17 @@ impl AppState {
     /// `request_log_total`, which keeps counting after eviction).
     pub fn request_log_len(&self) -> usize {
         self.request_log.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    /// Request-log ring occupancy without cloning it: `(entries,
+    /// oldest_ts_ms, newest_ts_ms)` from the true ring ends — not from
+    /// a capped sample, whose oldest row is younger than the ring's
+    /// whenever the ring outgrows the sample.
+    pub fn request_log_occupancy(&self) -> (usize, Option<u128>, Option<u128>) {
+        self.request_log
+            .lock()
+            .map(|q| (q.len(), q.front().map(|e| e.ts_ms), q.back().map(|e| e.ts_ms)))
+            .unwrap_or((0, None, None))
     }
 
     /// Audit-ring occupancy without cloning it: `(entries, oldest_ts_ms,
@@ -2071,6 +2132,7 @@ mod tests {
         let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
         for i in 0..1_000 {
             state.log_request(RequestLogEntry {
+                id: String::new(),
                 ts_ms: i as u128,
                 model: "m".into(),
                 combo: Some("c".into()),
@@ -2119,6 +2181,7 @@ mod tests {
 
     fn combo_entry(status: u16) -> RequestLogEntry {
         RequestLogEntry {
+            id: String::new(),
             ts_ms: 1,
             model: "m".into(),
             combo: Some("c".into()),
@@ -2555,6 +2618,7 @@ mod tests {
     fn a_log_entry_can_name_the_serving_account() {
         let (_dir, state) = two_accounts();
         state.log_request(RequestLogEntry {
+            id: String::new(),
             ts_ms: 1,
             model: "combo-x".into(),
             combo: Some("combo-x".into()),
@@ -2598,6 +2662,7 @@ mod tests {
     #[test]
     fn an_accountless_log_entry_omits_the_field() {
         let row = RequestLogEntry {
+            id: String::new(),
             ts_ms: 1,
             model: "m".into(),
             combo: None,
@@ -2910,6 +2975,7 @@ mod tests {
             true, false, false, None, None, false, None,
         );
         let entry = |api_key_id: Option<String>| RequestLogEntry {
+            id: String::new(),
             ts_ms: 1,
             model: "m".into(),
             combo: None,

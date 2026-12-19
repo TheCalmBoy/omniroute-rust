@@ -82,13 +82,56 @@ fn identity_json(status: &str) -> serde_json::Value {
     })
 }
 
-/// `GET /healthz` and `GET /readyz` → `ok\n` (200), or the JSON identity
-/// payload when `Accept: application/json`. Identity headers always.
+/// `GET /healthz` → `ok\n` (200), or the JSON identity payload when
+/// `Accept: application/json`. Identity headers always. Liveness
+/// only: the process is up and answering; readiness is `/readyz`.
 pub async fn healthz(headers: HeaderMap) -> Response {
     if wants_json(&headers) {
         (StatusCode::OK, identity_headers(), axum::Json(identity_json("ok"))).into_response()
     } else {
         (StatusCode::OK, identity_headers(), "ok\n").into_response()
+    }
+}
+
+/// Readiness verdict from writer health: a disabled history writer
+/// means durable history/audit cannot persist, so the gateway is not
+/// ready to take traffic whose record would vanish. The JSONL
+/// fallback and dropped records are degraded, not unready — serving
+/// continues and the payload says so. Provider count never gates:
+/// a fresh install with no keys is ready to be configured.
+fn readiness(backend: &str, dropped: u64) -> (bool, bool) {
+    let ready = backend != "disabled";
+    let degraded = backend == "jsonl" || dropped > 0;
+    (ready, degraded)
+}
+
+/// `GET /readyz` → readiness, distinct from `/healthz` liveness:
+/// 200 `ok\n` when ready (JSON checks payload on request), 503 when
+/// a dependency the gateway needs is down (history writer disabled).
+pub async fn readyz(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let writer = state.history_stats();
+    let (ready, degraded) = readiness(writer.backend, writer.dropped);
+    let status = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    if wants_json(&headers) {
+        let mut body = identity_json(if ready { "ready" } else { "not_ready" });
+        body["ok"] = json!(ready);
+        body["ready"] = json!(ready);
+        body["degraded"] = json!(degraded);
+        body["checks"] = json!({
+            "history_writer": {
+                "backend": writer.backend,
+                "written": writer.written,
+                "dropped": writer.dropped,
+                "healthy": ready,
+                "degraded": degraded,
+            },
+            "providers_with_keys": state.providers_with_keys().len(),
+        });
+        (status, identity_headers(), axum::Json(body)).into_response()
+    } else if ready {
+        (status, identity_headers(), "ok\n").into_response()
+    } else {
+        (status, identity_headers(), "not ready\n").into_response()
     }
 }
 
@@ -113,9 +156,21 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
-/// `GET /api/health/ping` → DB-readiness probe; gateway has no DB, so 200.
-pub async fn api_health_ping() -> impl IntoResponse {
-    (StatusCode::OK, axum::Json(json!({"ok": true, "pong": true})))
+/// `GET /api/health/ping` → store-readiness probe: pong only when the
+/// history store is persisting (same verdict as `/readyz`).
+pub async fn api_health_ping(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let writer = state.history_stats();
+    let (ready, degraded) = readiness(writer.backend, writer.dropped);
+    let status = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    (
+        status,
+        axum::Json(json!({
+            "ok": ready,
+            "pong": ready,
+            "degraded": degraded,
+            "history_backend": writer.backend,
+        })),
+    )
 }
 
 #[cfg(test)]
@@ -137,6 +192,14 @@ mod tests {
         assert!(!wants_json(&accept("*/*")));
         assert!(!wants_json(&accept("text/html,application/xhtml+xml")));
         assert!(!wants_json(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn readiness_gates_on_writer_not_providers() {
+        assert_eq!(readiness("sqlite", 0), (true, false));
+        assert_eq!(readiness("sqlite", 3), (true, true), "drops degrade, not unready");
+        assert_eq!(readiness("jsonl", 0), (true, true), "fallback serves, degraded");
+        assert_eq!(readiness("disabled", 0), (false, false));
     }
 
     #[test]

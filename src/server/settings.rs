@@ -642,13 +642,17 @@ pub async fn patch_settings(
     match store(&state).replace(next) {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
+            state.audit("settings.patch", "settings document patched", true);
             (StatusCode::OK, axum::Json(view(&saved))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) => {
+            state.audit("settings.patch", "persist failed", false);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -691,13 +695,17 @@ pub async fn replace_settings(
     match store(&state).replace(incoming) {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
+            state.audit("settings.replace", "settings document replaced", true);
             (StatusCode::OK, axum::Json(view(&saved))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) => {
+            state.audit("settings.replace", "persist failed", false);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
     }
 }
 
