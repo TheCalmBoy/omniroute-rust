@@ -10,7 +10,7 @@
 //   GET  /v1/quota/usage                  {accounts:[{provider,connection_id,name,windows:[…]}]}
 //   GET  /v1/account-quotas               upstream per-credential windows (often percent-only)
 // All three merge into ONE section per provider: combined bars once per
-// kind+unit+source, then compact per-account rows. Nothing repeats.
+// name+kind+unit+source, then compact per-account rows. Nothing repeats.
 //   POST /v1/provider-quotas/{provider}   {cutoff?, balance?, currency?, tier?, auth_kind?, note?}
 //
 // One row is one connected provider (or one override whose provider has no live
@@ -125,6 +125,7 @@
     listShown: 50,
     openGroups: {},
     groupShown: {},
+    openWindows: {},
     selection: null,
     learned: null,
     pools: null,
@@ -365,7 +366,8 @@
   // Three sources merge into one row per account, one section per provider:
   // provider-quotas (health/cutoff/balance override), account-quotas
   // (upstream windows, often percent-only), quota/usage (local windows with
-  // real numbers). Matched by connection id, then name+provider.
+  // real numbers). Matched by provider-scoped connection id, then
+  // name+provider only when that cannot merge distinct connections.
   const KIND_ORDER = { 'per second': 0, 'per minute': 1, rolling: 2, 'per hour': 3,
     daily: 4, weekly: 5, monthly: 6 };
   const fmtNum = (n) => {
@@ -390,18 +392,25 @@
       status: w.status || '', source: w.source || source };
   }
 
+  function windowSource(a) {
+    let base = String(a.source || a.groupSource || 'upstream').split(' · ')[0].trim() || 'upstream';
+    if (base.indexOf('gated') === 0) base = 'upstream';
+    return a.probe && base.indexOf(a.probe) !== 0 ? a.probe + ' · ' + base : base;
+  }
+
   function addWindows(row, wins, source) {
+    const keyOf = (w) => [w.source, w.name || '', w.kind, w.unit].join('\u0000');
     for (const raw of wins || []) {
       const w = normWindow(raw, source);
-      const key = w.source + '|' + (w.name || w.kind) + '|' + w.unit;
-      const at = row.windows.findIndex((x) =>
-        x.source + '|' + (x.name || x.kind) + '|' + x.unit === key);
+      const key = keyOf(w);
+      const at = row.windows.findIndex((x) => keyOf(x) === key);
       if (at < 0) { row.windows.push(w); continue; }
       const old = row.windows[at];
       if ((old.limit == null && w.limit != null)
         || (w.pct != null && (old.pct == null || w.pct < old.pct))) row.windows[at] = w;
     }
     row.windows.sort((a, b) => (KIND_ORDER[a.kind] ?? 7) - (KIND_ORDER[b.kind] ?? 7)
+      || (a.name || '').localeCompare(b.name || '')
       || a.unit.localeCompare(b.unit) || a.source.localeCompare(b.source));
   }
 
@@ -427,13 +436,20 @@
       }
       return groups.get(provider);
     };
-    const register = (row, connId, name) => {
-      if (connId) byConn.set(String(connId), row);
-      if (name) byName.set(row.provider + '\u0000' + String(name).toLowerCase(), row);
+    const register = (row, connId, name, provider) => {
+      const scope = provider || row.provider;
+      if (connId) byConn.set(scope + '\u0000' + String(connId), row);
+      if (name) {
+        const key = scope + '\u0000' + String(name).toLowerCase();
+        if (!byName.has(key)) byName.set(key, row);
+      }
     };
     const rowFor = (provider, connId, name) => {
-      let row = (connId && byConn.get(String(connId)))
-        || (name && byName.get(provider + '\u0000' + String(name).toLowerCase())) || null;
+      let row = connId ? byConn.get(provider + '\u0000' + String(connId)) || null : null;
+      if (!row && name) {
+        const named = byName.get(provider + '\u0000' + String(name).toLowerCase());
+        if (named && (!connId || !named.connectionId)) row = named;
+      }
       if (!row) {
         row = { provider, name: name || provider, connectionId: connId || null,
           aliases: [], otherProviders: [], sources: [], windows: [] };
@@ -460,7 +476,8 @@
     const d = state.detail || {};
     const upstream = [];
     ((d.accountQuotas && d.accountQuotas.groups) || []).forEach((g) =>
-      ((g && g.accounts) || []).forEach((a) => upstream.push(a)));
+      ((g && g.accounts) || []).forEach((a) => upstream.push(
+        Object.assign({}, a, { probe: g.probe, groupSource: g.source }))));
     const sub0 = (d.opencodeUsage && d.opencodeUsage.usage) || null;
     if (sub0) {
       const wins = ['rolling', 'weekly', 'monthly'].filter((k) => sub0[k]).map((k) => {
@@ -471,6 +488,7 @@
       });
       const gated0 = Number(d.opencodeUsage && d.opencodeUsage.gatedForMs) || 0;
       upstream.push({ accounts: [{ account: 'subscription' }], providers: ['opencode'],
+        probe: 'opencode',
         source: gated0 > 0 ? 'gated ' + Math.ceil(gated0 / 60000) + ' min' : 'upstream',
         fetchedAtMs: sub0.fetchedAt, windows: wins, error: sub0.error });
     }
@@ -480,7 +498,7 @@
         const limit = Number(c.effectiveLimit != null ? c.effectiveLimit : c.limit) || 0;
         const used = Number(c.used) || 0;
         upstream.push({ accounts: [{ account: c.label || c.id || 'free lane' }],
-          providers: ['opencode'],
+          providers: ['opencode'], probe: 'opencode',
           source: 'free lane' + (c.exhausted ? ' · exhausted' : '')
             + (c.cooldownMs ? ' · cooldown ' + Math.ceil(c.cooldownMs / 1000) + 's' : ''),
           windows: [{ kind: 'daily', unit: 'requests', used, limit: limit || null,
@@ -507,9 +525,13 @@
       const accts = a.accounts || [];
       let row = null;
       for (const x of accts) {
-        if (x.connectionId && byConn.has(String(x.connectionId))) {
-          row = byConn.get(String(x.connectionId)); break;
+        if (!x.connectionId) continue;
+        const scopes = [x.provider, ...(a.providers || [])].filter(Boolean);
+        for (const scope of scopes) {
+          row = byConn.get(scope + '\u0000' + String(x.connectionId)) || null;
+          if (row) break;
         }
+        if (row) break;
       }
       if (!row) {
         const label = accts.map((x) => x.account).filter(Boolean).join(', ')
@@ -519,7 +541,8 @@
         if (!row.name || row.name === provider) row.name = label;
       }
       for (const x of accts) {
-        register(row, x.connectionId, x.account);
+        register(row, x.connectionId, x.account, x.provider || provider);
+        if (!row.connectionId && x.connectionId) row.connectionId = x.connectionId;
         if (x.account && x.account !== row.name && !row.aliases.includes(x.account)) {
           row.aliases.push(x.account);
         }
@@ -533,8 +556,7 @@
       if (a.balance != null) row.balance = a.balance;
       if (a.manualBalance != null) row.manualBalance = a.manualBalance;
       if (a.currency) row.currency = a.currency;
-      addWindows(row, a.windows,
-        a.source && a.source.indexOf('free lane') === 0 ? 'free lane' : 'upstream');
+      addWindows(row, a.windows, windowSource(a));
     }
 
     for (const a of ((d.usage && d.usage.accounts) || [])) {
@@ -558,14 +580,17 @@
           g.maxCooldown = Math.max(g.maxCooldown, Number(row.cooldownMs));
         }
         for (const w of row.windows) {
-          const key = w.kind + '|' + w.unit + '|' + w.source;
+          const key = [w.name || '', w.kind, w.unit, w.source].join('\u0000');
           if (!combined.has(key)) {
-            combined.set(key, { kind: w.kind, unit: w.unit, source: w.source,
-              used: 0, limit: 0, remaining: 0, numeric: 0, pcts: [], accounts: 0,
-              earliestReset: null });
+            combined.set(key, { name: w.name || '', kind: w.kind, unit: w.unit,
+              source: w.source, used: 0, limit: 0, remaining: 0, numeric: 0,
+              pcts: [], accounts: 0, lowest: null, earliestReset: null });
           }
           const c = combined.get(key);
           c.accounts++;
+          if (w.pct != null) {
+            c.lowest = c.lowest == null ? w.pct : Math.min(c.lowest, w.pct);
+          }
           if (w.limit != null) {
             c.numeric++;
             c.used += Number(w.used) || 0;
@@ -580,6 +605,7 @@
       }
       g.combined = [...combined.values()].sort((a, b) =>
         (KIND_ORDER[a.kind] ?? 7) - (KIND_ORDER[b.kind] ?? 7)
+        || a.name.localeCompare(b.name)
         || a.unit.localeCompare(b.unit) || a.source.localeCompare(b.source));
       g.worst = Math.min(...g.rows.map((r) => r.worst).filter((v) => v != null), 101);
       g.sev = ['critical', 'warning', 'unknown', 'healthy'].find((k) => g.counts[k]) || 'unknown';
@@ -623,19 +649,22 @@
           nums = fmtNum(c.used) + ' used · ' + fmtNum(c.remaining) + ' left of '
             + fmtNum(c.limit) + (c.unit ? ' ' + c.unit : '')
             + (pct == null ? '' : ' · ' + Math.round(pct) + '% left')
+            + (c.accounts > 1 && c.lowest != null
+              ? ' · lowest ' + Math.round(c.lowest) + '%' : '')
             + (c.pcts.length ? ' · +' + c.pcts.length + ' percent-only' : '');
         } else {
           nums = (pct == null ? 'no reading'
             : Math.round(pct) + '% left' + (c.pcts.length > 1 ? ' avg' : ''))
-            + (c.pcts.length > 1 ? ' · lowest ' + Math.round(Math.min(...c.pcts)) + '%' : '')
+            + (c.pcts.length > 1 && c.lowest != null
+              ? ' · lowest ' + Math.round(c.lowest) + '%' : '')
             + ' · percent-only';
         }
         nums += ' · ' + c.accounts + ' account' + (c.accounts === 1 ? '' : 's')
           + (reset ? ' · earliest ' + reset : '');
         return `<div class="pq-comb">
-          <div><b>${esc(c.kind)}</b>${c.unit ? ' <span class="ui-muted">' + esc(c.unit) + '</span>' : ''}
+          <div><b>${esc(c.kind)}</b>${c.name && c.name !== c.kind ? ' <span class="ui-muted">' + esc(c.name) + '</span>' : ''}${c.unit ? ' <span class="ui-muted">' + esc(c.unit) + '</span>' : ''}
             <span class="ui-muted ui-small">${esc(c.source)}</span></div>
-          <span class="pq-bar ${toneOf(pct)}"><span style="width:${Math.max(0, Math.min(100, pct || 0))}%"></span></span>
+          <span class="pq-bar ${toneOf(c.lowest != null ? c.lowest : pct)}"><span style="width:${Math.max(0, Math.min(100, pct || 0))}%"></span></span>
           <div class="pq-comb-nums">${esc(nums)}</div></div>`;
       }).join('') + '</div>';
   }
@@ -658,23 +687,39 @@
     const manualVal = r.manualBalance != null ? r.manualBalance : r.overrideBalance;
     const manual = manualVal != null && manualVal !== r.balance
       ? `<span class="ui-chip">manual ${esc(fmtNum(manualVal))}${r.currency ? ' ' + esc(r.currency) : ''}</span>` : '';
-    const wins = r.windows.map((w) => `<div class="pq-win-line">
-        <div>${esc(w.kind)}${w.unit ? ' <span class="ui-muted">' + esc(w.unit) + '</span>' : ''}
+    const tightest = [...r.windows].sort((a, b) =>
+      ((a.pct ?? 101) - (b.pct ?? 101))
+      || (KIND_ORDER[a.kind] ?? 7) - (KIND_ORDER[b.kind] ?? 7)
+      || (a.name || '').localeCompare(b.name || '')
+      || a.unit.localeCompare(b.unit) || a.source.localeCompare(b.source));
+    const winKey = encodeURIComponent(r.provider + '\u0000' + (r.connectionId || r.name));
+    const winsOpen = !!state.openWindows[winKey];
+    const shownWins = winsOpen ? tightest : tightest.slice(0, 4);
+    const hiddenWins = tightest.length - shownWins.length;
+    const wins = shownWins.map((w) => `<div class="pq-win-line">
+        <div>${esc(w.kind)}${w.name && w.name !== w.kind ? ' <span class="ui-muted">' + esc(w.name) + '</span>' : ''}${w.unit ? ' <span class="ui-muted">' + esc(w.unit) + '</span>' : ''}
           <span class="ui-muted">${esc(w.source)}</span></div>
         <span class="pq-bar ${toneOf(w.pct)}"><span style="width:${Math.max(0, Math.min(100, w.pct || 0))}%"></span></span>
         <div class="pq-win-nums">${esc(windowNums(w))}</div></div>`).join('');
+    const winsToggle = tightest.length > 4
+      ? `<div><button class="ui-btn ghost sm" data-act="acct-windows-toggle"
+          data-acct="${esc(winKey)}" aria-expanded="${winsOpen}">${winsOpen
+            ? 'Show fewer windows'
+            : '+' + hiddenWins + ' more window' + (hiddenWins === 1 ? '' : 's')}</button></div>`
+      : '';
     return `<div class="pq-acct-row">
       <div class="pq-acct-head"><b>${esc(r.name)}</b>${sevChip(r.health)}${bal}${manual}</div>
       ${meta ? `<div class="ui-small ui-muted">${esc(meta)}</div>` : ''}
       ${r.error ? `<div class="ui-error ui-small">${esc(r.error)}</div>` : ''}
       ${wins || '<div class="ui-muted ui-small">No quota windows reported.</div>'}
+      ${winsToggle}
     </div>`;
   }
 
-  function providerHtml(g, shownRows, totalGroups) {
+  function providerHtml(g, shownRows) {
     const open = state.openGroups[g.provider] !== undefined
       ? state.openGroups[g.provider]
-      : (g.counts.critical > 0 || totalGroups <= 3);
+      : g.counts.critical > 0;
     const shownN = state.groupShown[g.provider] || 25;
     const chips = ['critical', 'warning', 'healthy', 'unknown'].filter((k) => g.counts[k])
       .map((k) => `<span class="ui-chip ${SEV_CLS[k] || ''}">${g.counts[k]} ${k}</span>`).join('');
@@ -757,7 +802,7 @@
     const shown = visibleGroups.slice(0, state.listShown);
     const totalRows = groups.reduce((x, g) => x + g.rows.length, 0);
     const shownRows = visibleGroups.reduce((x, v) => x + v.rows.length, 0);
-    return shell(shown.map(({ g, rows }) => providerHtml(g, rows, visibleGroups.length)).join('')
+    return shell(shown.map(({ g, rows }) => providerHtml(g, rows)).join('')
       + `<div class="ui-small ui-muted">${visibleGroups.length} of ${groups.length} providers · `
       + `${shownRows} of ${totalRows} accounts · combined bars count every account, filters only narrow the account rows</div>`
       + (visibleGroups.length > shown.length
@@ -990,6 +1035,8 @@
       paint(); },
     'group-more': (el) => { const g = el.dataset.group;
       state.groupShown[g] = (state.groupShown[g] || 25) + 50; paint(); },
+    'acct-windows-toggle': (el) => { const k = el.dataset.acct;
+      state.openWindows[k] = !state.openWindows[k]; paint(); },
     'list-more': () => { state.listShown += 50; paint(); },
     'refresh-free': () => refreshDetail('free'),
     'pool-toggle': async (el) => {
