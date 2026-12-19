@@ -84,9 +84,11 @@ pub struct ComboTarget {
 /// spelling).
 pub const MAX_ALLOWED_CONNECTION_IDS: usize = 64;
 
-/// Step cap for one combo. The dashboard editor grows a row per step, and a
-/// stored chain longer than this is a config mistake, not a routing plan.
-pub const MAX_COMBO_TARGETS: usize = 64;
+/// Step cap for one combo. Sanity bound only: real aggregator combos
+/// imported from upstream carry hundreds of model steps, and dispatch is
+/// already bounded by the global attempt budget, so a long chain costs
+/// candidate-list building, not upstream fan-out.
+pub const MAX_COMBO_TARGETS: usize = 1024;
 
 /// Combo names the built-in router owns: a stored combo may not shadow
 /// `auto` / `auto/*` (`isReservedComboName`, `autoComboNames` @v3.8.55).
@@ -814,6 +816,11 @@ mod validation_tests {
         }
         assert!(validate_combo(&combo("coding", too_many)).is_err());
         assert!(validate_combo(&combo("coding", vec![step("alpha/m")])).is_ok());
+        // Imported aggregator combos carry hundreds of model steps; the
+        // old 64 cap skipped them on sqlite import.
+        let imported: Vec<ComboTarget> =
+            (0..500).map(|i| step(&format!("agg/model-{i}"))).collect();
+        assert!(validate_combo(&combo("groupdemo", imported)).is_ok());
     }
 
     #[test]
