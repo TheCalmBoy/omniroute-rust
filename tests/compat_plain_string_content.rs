@@ -135,7 +135,7 @@ fn dynamic_registration_carries_the_plain_string_flag() {
         Some("responses".into()),
         None,
         vec![],
-        DynamicFlags { requires_plain_string_content: true },
+        DynamicFlags { requires_plain_string_content: true, ..Default::default() },
     );
     assert!(reg.requires_plain_string_content("openai-compatible-horde"));
 

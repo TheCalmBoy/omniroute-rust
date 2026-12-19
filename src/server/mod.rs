@@ -12,6 +12,7 @@ pub mod proxies_admin;
 pub mod combos_admin;
 pub mod compression_preview;
 pub mod capability_overrides;
+pub mod capability_tags;
 pub mod discovery_admin;
 pub mod free_catalog_admin;
 pub mod free_catalog_onboarding;

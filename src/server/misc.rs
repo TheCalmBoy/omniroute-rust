@@ -173,6 +173,7 @@ pub async fn combos_test(
                 // provider's config/env credential explicitly, so probe
                 // resolution never has to fall back across accounts.
                 siblings.push(crate::server::providers_admin::ProviderConnection {
+            custom_kind: None,
                     oauth: Default::default(),
                     id: format!("probe-{}", candidate.provider),
                     provider: candidate.provider.clone(),

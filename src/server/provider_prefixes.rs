@@ -3,8 +3,11 @@
 //! Every provider owns a short prefix so callers can name one provider's
 //! copy of a model unambiguously: `cf/glm-4.7-flash` vs `glm/glm-4.7-flash`.
 //! The default prefix is the provider catalogue alias (`providers.json`,
-//! the same `meta(id).alias` the dashboard shows), falling back to the
-//! provider id itself. An operator may override any provider's prefix;
+//! the same `meta(id).alias` the dashboard shows); a custom provider's
+//! default is its short slug — new custom ids are the slug itself (`ew`),
+//! and a legacy `openai-compatible-ew` id defaults to `ew` too, with the
+//! long spelling kept as a migration alias that still routes. An
+//! operator may override any provider's prefix;
 //! overrides persist to `$DATA_DIR/provider-prefixes.json` (same JSON
 //! document pattern as capability overrides) and apply immediately to
 //! every model-string parse entry point (chat funnel, combos, passthrough,
@@ -103,6 +106,22 @@ pub fn is_reserved(prefix: &str) -> bool {
     RESERVED_PREFIXES.contains(&prefix)
 }
 
+/// Whether a token already names a catalogue provider (id or default
+/// alias). Such a token can never be a custom provider's slug or
+/// derived prefix: catalogue resolution wins, so it would misroute.
+pub fn catalogue_collision(token: &str) -> bool {
+    catalogue_defaults().contains_key(token) || catalogue_by_prefix().contains_key(token)
+}
+
+/// Short default prefix derived from a provider id alone, before
+/// collision checks against the live provider set.
+fn derived_default(provider: &str) -> String {
+    if let Some(alias) = catalogue_defaults().get(provider) {
+        return alias.clone();
+    }
+    crate::registry::short_provider_slug(provider).to_string()
+}
+
 /// A prefix is one model-string token: lowercase alphanumerics plus
 /// `.`/`_`/`-` inside, never a slash (that is the separator), never
 /// whitespace or circuit-store punctuation.
@@ -191,12 +210,39 @@ impl ProviderPrefixStore {
             .clone()
     }
 
-    /// The catalogue default for a provider (alias, else the id itself).
+    /// The default for a provider: catalogue alias, else its short
+    /// slug. A derived slug that collides with a catalogue id/alias, a
+    /// static alias, or a reserved name cannot route to this provider,
+    /// so the honest default is the full id (customisable as usual).
     pub fn default_prefix(&self, provider: &str) -> String {
-        catalogue_defaults()
-            .get(provider)
-            .cloned()
-            .unwrap_or_else(|| provider.to_string())
+        let derived = derived_default(provider);
+        let collides = is_reserved(&derived)
+            || (catalogue_defaults().contains_key(&derived) && derived != provider)
+            || catalogue_by_prefix()
+                .get(&derived)
+                .is_some_and(|owner| owner != provider)
+            || crate::registry::resolve_provider_alias(&derived)
+                .is_some_and(|canonical| canonical != provider);
+        if derived != provider && collides {
+            return provider.to_string();
+        }
+        derived
+    }
+
+    /// Default prefix taking the live provider set into account: when
+    /// two known providers derive the same slug (legacy
+    /// `openai-compatible-ew` beside `anthropic-compatible-ew`), the
+    /// slug is ambiguous and each falls back to its full id.
+    pub fn default_prefix_known(&self, provider: &str, known: &[String]) -> String {
+        let derived = self.default_prefix(provider);
+        if derived != provider
+            && known
+                .iter()
+                .any(|other| other != provider && self.default_prefix(other) == derived)
+        {
+            return provider.to_string();
+        }
+        derived
     }
 
     /// The prefix callers should use for this provider right now.
@@ -207,6 +253,55 @@ impl ProviderPrefixStore {
             .get(provider)
             .cloned()
             .unwrap_or_else(|| self.default_prefix(provider))
+    }
+
+    /// [`Self::prefix_for`] with the live set, so an ambiguous derived
+    /// slug displays as the full id that actually routes.
+    pub fn prefix_for_known(&self, provider: &str, known: &[String]) -> String {
+        self.overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(provider)
+            .cloned()
+            .unwrap_or_else(|| self.default_prefix_known(provider, known))
+    }
+
+    /// Resolve a token against the live custom-provider set: the short
+    /// slug of a legacy family id (`ew` -> `openai-compatible-ew`) and
+    /// the legacy spelling of a short id (`openai-compatible-ew` ->
+    /// `ew`, the migration alias for ids minted before short slugs).
+    /// Only an unambiguous match routes; a custom prefix replaces the
+    /// short default but never the legacy migration spelling.
+    pub fn resolve_dynamic(&self, token: &str, known: &[String]) -> Option<String> {
+        if token.is_empty() || is_reserved(token) {
+            return None;
+        }
+        let migration = crate::registry::legacy_custom_kind(token).is_some();
+        let slug = crate::registry::short_provider_slug(token);
+        let mut found: Option<String> = None;
+        for provider in known {
+            if provider == token {
+                continue;
+            }
+            let matches = if migration {
+                provider == slug
+            } else {
+                crate::registry::legacy_custom_kind(provider).is_some()
+                    && crate::registry::short_provider_slug(provider) == token
+                    && self.default_prefix(provider) == token
+            };
+            if matches {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(provider.clone());
+            }
+        }
+        let provider = found?;
+        if !migration && self.is_custom(&provider) {
+            return None;
+        }
+        Some(provider)
     }
 
     pub fn is_custom(&self, provider: &str) -> bool {
@@ -262,7 +357,7 @@ impl ProviderPrefixStore {
         for provider in extra_known {
             effective
                 .entry(provider.clone())
-                .or_insert_with(|| self.default_prefix(provider));
+                .or_insert_with(|| self.default_prefix_known(provider, extra_known));
         }
         for (provider, prefix) in proposed {
             effective.insert(provider.clone(), prefix.clone());
@@ -350,8 +445,8 @@ impl ProviderPrefixStore {
             .map(|provider| {
                 json!({
                     "provider": provider,
-                    "prefix": self.prefix_for(&provider),
-                    "defaultPrefix": self.default_prefix(&provider),
+                    "prefix": self.prefix_for_known(&provider, extra_known),
+                    "defaultPrefix": self.default_prefix_known(&provider, extra_known),
                     "custom": self.is_custom(&provider),
                 })
             })
@@ -359,11 +454,11 @@ impl ProviderPrefixStore {
     }
 }
 
-fn known_provider_ids(state: &AppState) -> Vec<String> {
+pub(crate) fn known_provider_ids(state: &AppState) -> Vec<String> {
     let mut ids = state.registry.ids();
-    for conn in state.provider_connections.all_unmasked() {
-        if !ids.contains(&conn.provider) {
-            ids.push(conn.provider);
+    for provider in state.provider_connections.provider_ids() {
+        if !ids.contains(&provider) {
+            ids.push(provider);
         }
     }
     ids
@@ -609,26 +704,66 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_provider_gets_its_id_and_can_be_customised() {
+    fn dynamic_provider_defaults_to_short_slug_and_can_be_customised() {
         let (_dir, store) = store();
-        let known = vec!["openai-compatible-mine".to_string()];
+        let known = vec!["openai-compatible-ew".to_string()];
+        // Legacy family id: default prefix is the short slug, and the
+        // slug routes back to the legacy id.
+        assert_eq!(store.prefix_for("openai-compatible-ew"), "ew");
         assert_eq!(
-            store.prefix_for("openai-compatible-mine"),
-            "openai-compatible-mine"
+            store.resolve_dynamic("ew", &known).as_deref(),
+            Some("openai-compatible-ew")
         );
+        // New short id: the legacy spelling is a migration alias.
+        let short_known = vec!["ew".to_string()];
+        assert_eq!(store.prefix_for("ew"), "ew");
+        assert_eq!(
+            store.resolve_dynamic("openai-compatible-ew", &short_known).as_deref(),
+            Some("ew")
+        );
+        assert_eq!(
+            store.resolve_dynamic("anthropic-compatible-ew", &short_known).as_deref(),
+            Some("ew")
+        );
+        // Another provider cannot claim the derived slug.
+        assert!(store.apply(&[("glm".into(), Some("ew".into()))], &known).is_err());
+        // A custom prefix replaces the short default for a legacy id,
+        // but the migration spelling of a short id keeps routing.
         store
             .apply(
-                &[("openai-compatible-mine".into(), Some("mine".into()))],
+                &[("openai-compatible-ew".into(), Some("ewx".into()))],
                 &known,
             )
             .unwrap();
+        assert_eq!(store.resolve_dynamic("ew", &known), None);
         assert_eq!(
-            store.resolve("mine").as_deref(),
-            Some("openai-compatible-mine")
+            store.resolve("ewx").as_deref(),
+            Some("openai-compatible-ew")
         );
         // Colliding with a live dynamic id is rejected too.
         assert!(store
-            .apply(&[("glm".into(), Some("openai-compatible-mine".into()))], &known)
+            .apply(&[("glm".into(), Some("openai-compatible-ew".into()))], &known)
             .is_err());
+    }
+
+    #[test]
+    fn ambiguous_or_colliding_derived_slugs_fall_back_to_full_id() {
+        let (_dir, store) = store();
+        // Two legacy families deriving one slug: neither claims it.
+        let known = vec![
+            "openai-compatible-ew".to_string(),
+            "anthropic-compatible-ew".to_string(),
+        ];
+        assert_eq!(store.resolve_dynamic("ew", &known), None);
+        assert_eq!(
+            store.prefix_for_known("openai-compatible-ew", &known),
+            "openai-compatible-ew"
+        );
+        // A slug that is already a catalogue alias/id never derives.
+        assert_eq!(store.prefix_for("openai-compatible-cf"), "openai-compatible-cf");
+        assert_eq!(
+            store.prefix_for("openai-compatible-openai"),
+            "openai-compatible-openai"
+        );
     }
 }

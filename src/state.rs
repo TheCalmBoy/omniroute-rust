@@ -529,9 +529,7 @@ impl AppState {
         // this, a connection works until the first live PATCH/POST registers
         // it, then becomes an unknown provider after a service restart.
         for c in &managed_connections {
-            if c.provider.starts_with("openai-compatible")
-                || c.provider.starts_with("anthropic-compatible")
-            {
+            if c.effective_custom_kind().is_some() {
                 // A connection saved with a placeholder base is refused at
                 // save time; if one slipped through (e.g. hand-edited store),
                 // still do not register it so it can never serve the public
@@ -558,6 +556,7 @@ impl AppState {
                     models,
                     crate::registry::DynamicFlags {
                         requires_plain_string_content: c.requires_plain_string_content,
+                        custom_kind: c.effective_custom_kind(),
                     },
                 );
             }
@@ -725,14 +724,26 @@ impl AppState {
             self.provider_prefixes
                 .resolve(token)
                 .or_else(|| self.registry.contains(token).then(|| token.to_string()))
+                .or_else(|| {
+                    let known =
+                        crate::server::provider_prefixes::known_provider_ids(self);
+                    self.provider_prefixes.resolve_dynamic(token, &known)
+                })
         })
     }
 
     /// Resolve a bare provider token (header form, no `/model`) through
     /// the same registry; unknown tokens pass through unchanged.
     pub fn resolve_provider_token(&self, token: &str) -> String {
+        if let Some(provider) = self.provider_prefixes.resolve(token) {
+            return provider;
+        }
+        if self.registry.contains(token) {
+            return token.to_string();
+        }
+        let known = crate::server::provider_prefixes::known_provider_ids(self);
         self.provider_prefixes
-            .resolve(token)
+            .resolve_dynamic(token, &known)
             .unwrap_or_else(|| token.to_string())
     }
 
