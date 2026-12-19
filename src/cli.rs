@@ -181,7 +181,7 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     // should exec.
     let exe_path = std::env::current_exe().ok().map(|p| {
         let s = p.to_string_lossy();
-        PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s).to_owned())
+        PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s[..]).to_owned())
     });
     let requested_action = std::sync::Arc::new(std::sync::Mutex::new(
         None::<crate::service_control::ServiceAction>,
