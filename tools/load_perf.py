@@ -220,6 +220,13 @@ class MockUpstream(http.server.ThreadingHTTPServer):
     the gate budgets gateway overhead, and any p95 breach is ours."""
 
     daemon_threads = True
+    # socketserver's default listen backlog is 5: at 16 concurrent
+    # chat dispatches the excess SYNs waited for the 1s TCP
+    # retransmit, which looked exactly like a gateway stall
+    # (chat p95 1023ms, p50 6ms). Backlog + HTTP/1.1 keep-alive
+    # (Content-Length is always set) make the mock invisible.
+    request_queue_size = 128
+    allow_reuse_address = True
 
     def __init__(self):
         self.hits = 0
@@ -230,6 +237,8 @@ class MockUpstream(http.server.ThreadingHTTPServer):
         mock = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, *args):
                 pass
 
@@ -414,6 +423,7 @@ def main():
         # Pedro's lags were warm-state, so gate warm-state). A warm-up
         # error means the seed/harness is broken, not a perf breach:
         # fail loudly with the body instead of counting it as load.
+        rss_before_warm = rss_mb(proc.pid)
         for label, method, path, body, _ in tasks:
             status, _, data, _ = request(port, path, cookie, method, body)
             if status >= 400:
@@ -421,10 +431,16 @@ def main():
                       f"{data[:500].decode(errors='replace')}",
                       file=sys.stderr)
                 return 2
+            rss_now = rss_mb(proc.pid)
+            if rss_now and rss_before_warm:
+                print(f"  warm {label:42} {len(data):>9} B  "
+                      f"RSS {rss_now:.0f} MB (+{rss_now - rss_before_warm:.0f})")
+                rss_before_warm = rss_now
         rss_warm = rss_mb(proc.pid)
 
         results = {label: [] for label, *_ in tasks}
         errors = {label: 0 for label, *_ in tasks}
+        sizes = {label: 0 for label, *_ in tasks}
 
         def worker(_):
             for _ in range(args.rounds):
@@ -437,6 +453,7 @@ def main():
                         elif label.startswith("POST") and \
                                 b"LOAD" not in data:
                             errors[label] += 1
+                        sizes[label] = max(sizes[label], len(data))
                         results[label].append(ms)
                     except OSError:
                         errors[label] += 1
@@ -465,6 +482,10 @@ def main():
         rss_after = rss_mb(proc.pid)
         if rss_after and rss_after > rss_peak[0]:
             rss_peak[0] = rss_after
+        # Allocator arenas purge on a delay; settled RSS distinguishes
+        # retained working set from transient hammer allocations.
+        time.sleep(3)
+        rss_settled = rss_mb(proc.pid)
 
         failures = []
         report = {}
@@ -478,7 +499,8 @@ def main():
             mx = max(vals) if vals else float("inf")
             report[label] = {"p50_ms": med, "p95_ms": hi, "max_ms": mx,
                              "budget_ms": budget, "errors": errors[label],
-                             "samples": len(vals)}
+                             "samples": len(vals),
+                             "max_response_bytes": sizes[label]}
             flag = ""
             if hi > budget or errors[label]:
                 flag = "  FAIL"
@@ -498,7 +520,7 @@ def main():
             failures.append("mock-upstream-hits")
 
         rss_report = {"warm_mb": rss_warm, "peak_mb": rss_peak[0] or None,
-                      "after_mb": rss_after,
+                      "after_mb": rss_after, "settled_mb": rss_settled,
                       "budget_mb": args.rss_budget_mb}
         report["_rss"] = rss_report
         report["_mock_hits"] = mock.hits
@@ -509,7 +531,8 @@ def main():
                 failures.append("rss")
             fmt = lambda v: f"{v:.0f}" if v else "?"
             print(f"RSS warm {fmt(rss_warm)} MB, "
-                  f"peak {rss_peak[0]:.0f} MB, after {fmt(rss_after)} MB "
+                  f"peak {rss_peak[0]:.0f} MB, after {fmt(rss_after)} MB, "
+                  f"settled {fmt(rss_settled)} MB "
                   f"(budget {args.rss_budget_mb:.0f} MB){flag}")
         else:
             # /proc unavailable (non-Linux): say so, never fake a pass
