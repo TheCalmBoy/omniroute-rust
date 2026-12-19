@@ -85,6 +85,28 @@
 .pq-density-compact .pq-prov { padding: 8px; gap: 6px; }
 .pq-density-compact .pq-acct-row { padding: 6px 8px; gap: 3px; }
 .pq-density-compact .pq-win-line { font-size: 11px; }
+.pq-kpi.unknown dd { color: var(--color-text-muted); }
+.pq-kpi small { display:block; font-size:11px; color:var(--color-text-muted); margin-top:2px; font-weight:500; }
+.pq-tiles { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(360px,100%),1fr)); gap:var(--sp-3); align-items:start; }
+.pq-tile { border:1px solid var(--color-border); border-radius:10px; background:var(--color-surface); padding:14px; display:grid; gap:10px; min-width:0; }
+.pq-tile.open { grid-column:1/-1; }
+.pq-tile.critical { border-color:color-mix(in srgb,var(--ui-err) 55%,var(--color-border)); }
+.pq-tile.warning { border-color:color-mix(in srgb,var(--ui-warn) 50%,var(--color-border)); }
+.pq-tile-head { display:flex; gap:10px; align-items:center; min-width:0; }
+.pq-tile-head .pq-acts { margin-left:auto; }
+.pq-big { display:flex; align-items:baseline; gap:8px; }
+.pq-big b { font-size:34px; line-height:1; font-variant-numeric:tabular-nums; }
+.pq-big.critical b { color:var(--ui-err); } .pq-big.warning b { color:var(--ui-warn); } .pq-big.healthy b { color:var(--ui-ok); }
+.pq-big span { color:var(--color-text-muted); font-size:var(--fs-2); }
+.pq-tile .pq-comb { grid-template-columns:minmax(92px,130px) minmax(60px,1fr); }
+.pq-tile .pq-comb-nums { grid-column:1/-1; text-align:left; color:var(--color-text-muted); }
+.pq-unknown { border:1px dashed var(--color-border); border-radius:10px; padding:12px 14px; display:grid; gap:10px; }
+.pq-unknown-head { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+.pq-unknown-head .ui-btn { margin-left:auto; }
+.pq-unknown-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(210px,100%),1fr)); gap:8px; }
+.pq-unknown-tile { border:1px solid var(--color-border); border-radius:8px; padding:9px 10px; display:grid; gap:5px; min-width:0; background:var(--color-surface); }
+.pq-unknown-tile.open { grid-column:1/-1; }
+.pq-unknown-tile .pq-acts { justify-content:flex-start; flex-wrap:wrap; }
 @media (max-width: 700px) {
   .pq-comb, .pq-win-line { grid-template-columns: 1fr; gap: 3px; }
   .pq-comb-nums, .pq-win-nums { text-align: left; }
@@ -126,6 +148,8 @@
     openGroups: {},
     groupShown: {},
     openWindows: {},
+    unknownOpen: false,
+    openCombined: {},
     selection: null,
     learned: null,
     pools: null,
@@ -156,12 +180,16 @@
 
   function kpiHtml() {
     const t = state.totals || {};
-    const cell = (label, val, cls) => `<dl class="pq-kpi ${cls || ''}"><dt>${esc(label)}</dt><dd class="num">${Number(val) || 0}</dd></dl>`;
+    const total = Number(t.total) || state.accounts.length;
+    const known = (Number(t.critical)||0)+(Number(t.warning)||0)+(Number(t.healthy)||0);
+    const unknown = t.unknown != null ? Number(t.unknown)||0 : Math.max(0, total-known);
+    const cell = (label, val, cls, sub) => `<dl class="pq-kpi ${cls || ''}"><dt>${esc(label)}</dt><dd class="num">${Number(val) || 0}${sub ? `<small>${esc(sub)}</small>` : ''}</dd></dl>`;
     return `<div class="pq-kpis">
-      ${cell('Accounts', t.total)}
-      ${cell('Critical', t.critical, 'critical')}
-      ${cell('Warning', t.warning, 'warning')}
-      ${cell('Healthy', t.healthy, 'healthy')}
+      ${cell('Accounts', total, '', known + ' reporting quota · ' + unknown + ' unknown')}
+      ${cell('Critical', t.critical, 'critical', 'under 10% left somewhere')}
+      ${cell('Warning', t.warning, 'warning', 'under 25% left somewhere')}
+      ${cell('Healthy', t.healthy, 'healthy', 'quota reported, headroom ok')}
+      ${cell('Unknown', unknown, 'unknown', 'no quota window reported')}
     </div>`;
   }
 
@@ -204,8 +232,8 @@
     if (!n) return '';
     const d = n - Date.now();
     if (d <= 0) return 'reset due';
-    const h = Math.floor(d / 3600e3), m = Math.floor((d % 3600e3) / 60e3);
-    return 'resets in ' + (h ? h + 'h ' : '') + m + 'm';
+    const days = Math.floor(d / 86400e3), h = Math.floor((d % 86400e3) / 3600e3), m = Math.floor((d % 3600e3) / 60e3);
+    return 'resets in ' + (days ? days + 'd ' + h + 'h' : (h ? h + 'h ' : '') + m + 'm');
   }
 
 
@@ -608,16 +636,17 @@
         || a.name.localeCompare(b.name)
         || a.unit.localeCompare(b.unit) || a.source.localeCompare(b.source));
       g.worst = Math.min(...g.rows.map((r) => r.worst).filter((v) => v != null), 101);
-      g.sev = ['critical', 'warning', 'unknown', 'healthy'].find((k) => g.counts[k]) || 'unknown';
+      g.sev = ['critical', 'warning', 'healthy', 'unknown'].find((k) => g.counts[k]) || 'unknown';
       g.rows.sort((a, b) => state.acctSort === 'name'
         ? a.name.localeCompare(b.name)
         : (SEV_ORDER[a.health] - SEV_ORDER[b.health])
           || ((a.worst ?? 101) - (b.worst ?? 101)) || a.name.localeCompare(b.name));
     }
+    const TILE_ORDER = { critical: 0, warning: 1, healthy: 2, unknown: 3 };
     list.sort((a, b) => state.acctSort === 'name'
       ? a.provider.localeCompare(b.provider)
-      : (SEV_ORDER[a.sev] - SEV_ORDER[b.sev]) || (a.worst - b.worst)
-        || a.provider.localeCompare(b.provider));
+      : (TILE_ORDER[a.sev] - TILE_ORDER[b.sev]) || (a.worst - b.worst)
+        || b.rows.length - a.rows.length || a.provider.localeCompare(b.provider));
     return list;
   }
 
@@ -633,12 +662,13 @@
       + ' · percent-only' + tail;
   }
 
-  function combinedHtml(g) {
-    if (!g.combined.length) {
-      return '<div class="ui-muted ui-small">No quota windows reported yet for this provider.</div>';
-    }
+  function combinedHtml(g, cap) {
+    if (!g.combined.length) return '';
+    const openAll = !!state.openCombined[g.provider];
+    const list = cap && !openAll ? g.combined.slice(0, cap) : g.combined;
+    const hidden = g.combined.length - list.length;
     return '<div class="pq-combined" aria-label="Combined quota for ' + esc(g.provider) + '">'
-      + g.combined.map((c) => {
+      + list.map((c) => {
         const numeric = c.numeric > 0;
         const pct = numeric
           ? (c.limit ? c.remaining / c.limit * 100 : null)
@@ -666,7 +696,11 @@
             <span class="ui-muted ui-small">${esc(c.source)}</span></div>
           <span class="pq-bar ${toneOf(c.lowest != null ? c.lowest : pct)}"><span style="width:${Math.max(0, Math.min(100, pct || 0))}%"></span></span>
           <div class="pq-comb-nums">${esc(nums)}</div></div>`;
-      }).join('') + '</div>';
+      }).join('')
+      + (cap && g.combined.length > cap
+        ? `<div><button class="ui-btn ghost sm" data-act="combined-toggle" data-group="${esc(g.provider)}" aria-expanded="${openAll}">${openAll ? 'Show fewer windows' : '+' + hidden + ' more window' + (hidden === 1 ? '' : 's')}</button></div>`
+        : '')
+      + '</div>';
   }
 
   function acctRowHtml(r) {
@@ -718,42 +752,54 @@
 
   function providerHtml(g, shownRows) {
     const open = state.openGroups[g.provider] !== undefined
-      ? state.openGroups[g.provider]
-      : g.counts.critical > 0;
+      ? state.openGroups[g.provider] : false;
     const shownN = state.groupShown[g.provider] || 25;
     const chips = ['critical', 'warning', 'healthy', 'unknown'].filter((k) => g.counts[k])
       .map((k) => `<span class="ui-chip ${SEV_CLS[k] || ''}">${g.counts[k]} ${k}</span>`).join('');
     const meta = [g.rows.length + ' account' + (g.rows.length === 1 ? '' : 's'),
-      g.flightKnown ? g.flight + ' in flight' : null,
+      g.flightKnown && g.flight ? g.flight + ' in flight' : null,
       g.cooling ? g.cooling + ' cooling · max ' + Math.round(g.maxCooldown / 1000) + 's' : null,
-      g.cutoff ? 'local requests last 60s (shared by the whole provider) ' + fmtNum(g.hits) + ' of cutoff ' + fmtNum(g.cutoff) : null,
+      g.cutoff ? 'local ' + fmtNum(g.hits) + '/' + fmtNum(g.cutoff) + ' req last 60s (whole provider)' : null,
       shownRows.length !== g.rows.length
         ? 'showing ' + shownRows.length + ' of ' + g.rows.length + ' accounts' : null,
     ].filter(Boolean).join(' · ');
-    return `<section class="pq-prov" aria-label="${esc(g.provider)} quota">
-      <div class="pq-prov-head">
+    const acts = `<span class="pq-acts">
+          <button class="ui-btn ghost sm" data-act="group-toggle" data-group="${esc(g.provider)}"
+            aria-expanded="${open}">${open ? 'Hide accounts' : 'Accounts'}</button>
+          ${g.editable ? `<button class="ui-btn ghost sm" data-act="edit" data-p="${esc(g.provider)}"
+            title="Edit provider cutoff / balance override">${icon('edit')}Cutoffs</button>` : ''}
+        </span>`;
+    const accounts = open ? `<div class="pq-acct-grid">${shownRows.slice(0, shownN).map(acctRowHtml).join('')}</div>
+        ${shownRows.length > shownN ? `<div><button class="ui-btn ghost" data-act="group-more"
+          data-group="${esc(g.provider)}">Show ${Math.min(50, shownRows.length - shownN)} more of ${shownRows.length} accounts</button></div>` : ''}` : '';
+    if (!g.combined.length) {
+      return `<section class="pq-unknown-tile${open ? ' open' : ''}" aria-label="${esc(g.provider)} quota">
+        <div class="pq-tile-head"><span class="pq-provider-mark" aria-hidden="true">${esc(g.provider.slice(0, 2))}</span>
+          <span style="min-width:0"><span class="pq-name"><b>${esc(g.provider)}</b></span>
+          <span class="ui-small ui-muted">${esc(meta)}</span></span></div>
+        <div style="display:flex;gap:4px;flex-wrap:wrap">${chips}</div>
+        ${acts}${accounts}</section>`;
+    }
+    const worst = g.worst <= 100 ? Math.round(g.worst) : null;
+    const resets = g.combined.map((c) => c.earliestReset).filter(Boolean);
+    const reset = resets.length ? resetText(Math.min(...resets)) : '';
+    return `<section class="pq-tile ${esc(g.sev)}${open ? ' open' : ''}" aria-label="${esc(g.provider)} quota">
+      <div class="pq-tile-head">
         <span class="pq-provider-mark" aria-hidden="true">${esc(g.provider.slice(0, 2))}</span>
         <span style="min-width:0"><span class="pq-name"><b>${esc(g.provider)}</b></span>
           <span class="ui-small ui-muted">${esc(meta)}</span></span>
-        <span class="pq-health" style="display:flex;gap:4px;flex-wrap:wrap">${chips}</span>
-        <span class="pq-acts">
-          <button class="ui-btn ghost sm" data-act="group-toggle" data-group="${esc(g.provider)}"
-            aria-expanded="${open}">${open ? 'Hide accounts' : 'Show accounts'}</button>
-          ${g.editable ? `<button class="ui-btn ghost sm" data-act="edit" data-p="${esc(g.provider)}"
-            title="Edit provider cutoff / balance override">${icon('edit')}Edit cutoffs</button>` : ''}
-        </span>
+        ${acts}
       </div>
-      ${combinedHtml(g)}
-      ${open ? `<div class="pq-acct-grid">${shownRows.slice(0, shownN).map(acctRowHtml).join('')}</div>
-        ${shownRows.length > shownN ? `<div><button class="ui-btn ghost" data-act="group-more"
-          data-group="${esc(g.provider)}">Show ${Math.min(50, shownRows.length - shownN)} more of ${shownRows.length} accounts</button></div>` : ''}` : ''}
+      <div class="pq-big ${esc(g.sev)}"><b>${worst == null ? '—' : worst + '%'}</b>
+        <span>tightest window left${reset ? ' · earliest ' + esc(reset) : ''}</span>
+        <span style="margin-left:auto;display:flex;gap:4px;flex-wrap:wrap">${chips}</span></div>
+      ${combinedHtml(g, open ? 0 : 3)}
+      ${accounts}
     </section>`;
   }
 
   function providersHtml() {
     const tools = `<div class="pq-acct-tools">
-        <label class="ui-search" for="pq-acct-q"><span class="material-symbols-outlined">search</span>
-          <input id="pq-acct-q" type="search" placeholder="Search accounts" value="${esc(state.acctQ)}" autocomplete="off" spellcheck="false"></label>
         <div class="ui-seg" role="group" aria-label="Account sort">
           <button data-act="acct-sort" data-sort="critical" aria-pressed="${state.acctSort === 'critical'}">Critical first</button>
           <button data-act="acct-sort" data-sort="name" aria-pressed="${state.acctSort === 'name'}">Name</button>
@@ -766,7 +812,7 @@
       </div>`;
     const shell = (inner) => `<section class="pq-section" aria-labelledby="pq-providers-title">
       <div class="pq-section-head"><h2 id="pq-providers-title">Providers</h2>
-        <span class="ui-muted">combined quota per provider, accounts underneath · local + upstream merged, each window once</span>
+        <span class="ui-muted">tightest window first · real used / left / total per window · accounts on expand</span>
         <span class="ui-spacer"></span>
         <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button>
         <button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button>
@@ -799,14 +845,27 @@
         <div class="pq-empty-actions"><button class="ui-btn" data-act="clear-filters">Clear filters</button></div>
         </div></div>`);
     }
-    const shown = visibleGroups.slice(0, state.listShown);
     const totalRows = groups.reduce((x, g) => x + g.rows.length, 0);
     const shownRows = visibleGroups.reduce((x, v) => x + v.rows.length, 0);
-    return shell(shown.map(({ g, rows }) => providerHtml(g, rows)).join('')
+    const known = visibleGroups.filter(({ g }) => g.combined.length);
+    const unknown = visibleGroups.filter(({ g }) => !g.combined.length);
+    const shownKnown = known.slice(0, state.listShown);
+    const unknownAccts = unknown.reduce((x, v) => x + v.rows.length, 0);
+    const forceUnknown = state.severity === 'unknown' || !!(q || aq) || !known.length;
+    const unknownOpen = state.unknownOpen || forceUnknown;
+    const unknownHtml = unknown.length ? `<section class="pq-unknown" aria-label="Providers with no quota reported">
+        <div class="pq-unknown-head"><b>No quota reported</b>
+          <span class="ui-muted ui-small">${unknown.length} provider${unknown.length === 1 ? '' : 's'} · ${unknownAccts} account${unknownAccts === 1 ? '' : 's'} — upstream sends no quota window, so there is nothing honest to chart. Accounts and cutoffs still work.</span>
+          <button class="ui-btn ghost sm" data-act="unknown-toggle" aria-expanded="${unknownOpen}">${unknownOpen ? 'Collapse' : 'Show providers'}</button></div>
+        ${unknownOpen ? `<div class="pq-unknown-grid">${unknown.map(({ g, rows }) => providerHtml(g, rows)).join('')}</div>` : ''}
+      </section>` : '';
+    return shell(
+      (shownKnown.length ? `<div class="pq-tiles">${shownKnown.map(({ g, rows }) => providerHtml(g, rows)).join('')}</div>` : '')
+      + unknownHtml
       + `<div class="ui-small ui-muted">${visibleGroups.length} of ${groups.length} providers · `
       + `${shownRows} of ${totalRows} accounts · combined bars count every account, filters only narrow the account rows</div>`
-      + (visibleGroups.length > shown.length
-        ? `<div><button class="ui-btn ghost" data-act="list-more">Show ${Math.min(50, visibleGroups.length - shown.length)} more providers</button></div>`
+      + (known.length > shownKnown.length
+        ? `<div><button class="ui-btn ghost" data-act="list-more">Show ${Math.min(50, known.length - shownKnown.length)} more providers</button></div>`
         : ''));
   }
 
@@ -1038,6 +1097,9 @@
     'acct-windows-toggle': (el) => { const k = el.dataset.acct;
       state.openWindows[k] = !state.openWindows[k]; paint(); },
     'list-more': () => { state.listShown += 50; paint(); },
+    'unknown-toggle': () => { state.unknownOpen = !state.unknownOpen; paint(); },
+    'combined-toggle': (el) => { const g = el.dataset.group;
+      state.openCombined[g] = !state.openCombined[g]; paint(); },
     'refresh-free': () => refreshDetail('free'),
     'pool-toggle': async (el) => {
       const pool = (state.pools || []).find((x) => x.id === el.dataset.pool);
@@ -1161,7 +1223,7 @@
         <div class="ui-card ui-toolbar" id="pq-toolbar">
           <label class="ui-search pq-search" for="pq-q">
             <span class="material-symbols-outlined">search</span>
-            <input id="pq-q" type="search" placeholder="Search provider or note" value="${esc(state.q)}" autocomplete="off" spellcheck="false">
+            <input id="pq-q" type="search" placeholder="Search provider, account or note" value="${esc(state.q)}" autocomplete="off" spellcheck="false">
           </label>
           <div class="ui-seg" role="group" aria-label="Severity">
             ${SEVERITIES.map(([id, label]) => sevBtn(id, label)).join('')}
