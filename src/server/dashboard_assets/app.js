@@ -1355,10 +1355,12 @@ PAGES.compression = {
     <p class="muted small cp-intro">Shrink prompts before they reach the provider. <b>This affects all
       traffic through the gateway</b> — every client, combo and provider — not one chat or one model.
       Presets are broad strength levels, not use-case picks: each keeps the history engine (LRC), the
-      audited free win, and only turns it up or down. Numbers are measured on eris's 9-scenario /
-      108k-token audit corpus (reduction · exact-fact fidelity); stacking more engines was measured
-      worse fidelity-adjusted than LRC alone, so presets don't stack for diversity. The one add-on
-      below stacks tool-log trimming on top when your traffic is tool-heavy.</p>
+      audited free win, and only turns it up or down. Numbers below are measured on a
+      <b>synthetic corpus, 57 exact-fact checks</b> (9 scenarios, ~108k estimated tokens) — not real
+      traffic, so treat small fidelity gaps as noise (100% vs 98.2% is one check) until the realistic
+      re-audit in <code>catchup/COMPRESSION-FIDELITY-AUDIT.md</code> lands. Stacking more engines was
+      measured worse fidelity-adjusted than LRC alone, so presets don't stack for diversity. The one
+      add-on below stacks tool-log trimming on top when your traffic is tool-heavy.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1463,7 +1465,8 @@ PAGES.compression = {
     // Named presets over existing backend fields (review §6). Applying one
     // fills the form; Save persists. Mode picker is the preset's mode.
     // Measured single-mode presets (eris deep audit, catchup/COMPRESSION-REVIEW.md):
-    // 9-scenario corpus, chars/4 estimator, canary = exact-substring fidelity.
+    // Synthetic 9-scenario corpus (~108k est. tokens, 57 exact-fact canaries), chars/4 estimator.
+    // Interim label on-card until catchup/COMPRESSION-FIDELITY-AUDIT.md re-audit lands.
     const PRESETS = [
       ['off', 'Off', 'none', '0% smaller · 100% fidelity',
         'Exact prompts, debugging', 'No savings', { enabled: false, autoTokens: 0, engines: [] }],
@@ -1472,8 +1475,8 @@ PAGES.compression = {
       ['balanced', 'Balanced', 'low', 'History · 32.0% smaller · 98.2% fidelity · recommended',
         'Best general savings/fidelity for all traffic — the default', 'Does nothing for plain prose history', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
       ['strong', 'Strong', 'low', 'History · 31.0% smaller · 100% fidelity',
-        'Harder history trim than Balanced, but measured slightly less reduction (31.0% vs 32.0%) because exact facts are preserved — pick it for fidelity, not for size',
-        'Slightly less reduction than Balanced, on purpose', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
+        'Stronger protection, not stronger squeezing: stricter gates skip risky chunks (code, exact numbers) instead of trimming them, so it shrinks slightly less than Balanced while losing no measured facts — pick it when exact details matter more than size',
+        'Shrinks a little less than Balanced, on purpose', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
       ['max', 'Max', 'high', 'History · 37.7% smaller · 94.7% fidelity · lossy',
         'Maximum measured reduction for all traffic', 'Destructive warning: lossy, can prune MCP tool namespaces so tools become uncallable — review outputs', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
     ];
