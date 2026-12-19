@@ -30,10 +30,25 @@
 //!
 //! Storage: `ram` keeps the label→secret vault for the one request only;
 //! `lossy` keeps nothing restorable (vault mode then behaves as
-//! placeholder). `encrypted` (a persistent vault) is **not implemented**
-//! and a PUT asking for it is refused with 422 rather than silently
-//! downgraded — a stored-secret vault needs a key-management decision
-//! first, and a fake save would be worse than an honest refusal.
+//! placeholder). `encrypted` persists label→secret entries in
+//! `$DATA_DIR/secret-redaction-vault.json`, sealed with ChaCha20-Poly1305
+//! under a key the operator supplies through the process environment —
+//! `OMNIROUTE_REDACTION_VAULT_PASSPHRASE` (PBKDF2-HMAC-SHA256, 600k
+//! iterations, random salt in the vault header) or
+//! `OMNIROUTE_REDACTION_VAULT_KEY` (base64/hex, exactly 32 bytes). The key
+//! is never stored beside the vault, never logged, and never accepted
+//! over the API. Entries are scoped to the requesting API key, expire
+//! after `vault_ttl_hours`, and are capped in count and size. A label
+//! minted in one request restores in a later request (same owner) while
+//! the entry lives. Fail-closed throughout: with no key, a wrong key, or
+//! a tampered vault file the vault is locked — masking still happens,
+//! nothing is written in plaintext, an undecryptable file is never
+//! overwritten, and a PUT selecting `encrypted` is refused with 422
+//! rather than silently downgraded. Losing or changing the key makes
+//! stored entries unrecoverable by design; delete the vault file to start
+//! fresh under a new key. The GET document carries a server-owned
+//! `vault` status object (`configured`, `key_source`, `locked`,
+//! `entries`, `ttl_hours`, `max_entries`, `error`) for the dashboard.
 //!
 //! Masking runs at the server layer, before compression, translation,
 //! cache-affinity hashing and dispatch, so labels — never secrets — are
@@ -98,8 +113,10 @@ pub struct SecretRedactionConfig {
     pub enabled: bool,
     /// off | vault | placeholder | block
     pub mode: String,
-    /// ram | lossy (encrypted is refused at PUT, see module docs)
+    /// ram | encrypted | lossy (encrypted needs a configured vault key)
     pub storage: String,
+    /// How long an encrypted-vault entry stays restorable.
+    pub vault_ttl_hours: u64,
     /// masked | generic
     pub label_style: String,
     pub categories: Categories,
@@ -119,6 +136,7 @@ impl Default for SecretRedactionConfig {
             enabled: false,
             mode: "vault".into(),
             storage: "ram".into(),
+            vault_ttl_hours: 24,
             label_style: "generic".into(),
             categories: Categories::default(),
             restore_tool_args: false,
@@ -138,19 +156,19 @@ fn validate(cfg: &SecretRedactionConfig) -> Result<(), ApiError> {
         ));
     }
     match cfg.storage.as_str() {
-        "ram" | "lossy" => {}
-        "encrypted" => {
-            return Err(ApiError::new(
-                422,
-                "storage \"encrypted\" is not implemented yet: a persistent secret vault needs a key-management decision first; use \"ram\" (per-request) or \"lossy\" (never restorable)",
-            ));
-        }
+        "ram" | "encrypted" | "lossy" => {}
         other => {
             return Err(ApiError::new(
                 400,
-                format!("storage must be ram|lossy, got {other:?}"),
+                format!("storage must be ram|encrypted|lossy, got {other:?}"),
             ));
         }
+    }
+    if !(1..=720).contains(&cfg.vault_ttl_hours) {
+        return Err(ApiError::new(
+            400,
+            "vault_ttl_hours must be between 1 and 720",
+        ));
     }
     if cfg.label_style != "masked" && cfg.label_style != "generic" {
         return Err(ApiError::new(400, "label_style must be masked|generic"));
@@ -177,10 +195,15 @@ fn validate(cfg: &SecretRedactionConfig) -> Result<(), ApiError> {
 pub struct SecretRedactionStore {
     config: RwLock<SecretRedactionConfig>,
     path: PathBuf,
+    vault: std::sync::Mutex<PersistentVault>,
 }
 
 impl SecretRedactionStore {
     pub fn new(data_dir: &std::path::Path) -> Self {
+        Self::with_key_material(data_dir, key_material_from_env())
+    }
+
+    fn with_key_material(data_dir: &std::path::Path, material: Option<KeyMaterial>) -> Self {
         let path = data_dir.join(FILE_NAME);
         let config = std::fs::read_to_string(&path)
             .ok()
@@ -190,7 +213,19 @@ impl SecretRedactionStore {
         Self {
             config: RwLock::new(config),
             path,
+            vault: std::sync::Mutex::new(PersistentVault::open(data_dir, material)),
         }
+    }
+
+    /// Config document plus the server-owned `vault` status object.
+    pub fn document(&self) -> Value {
+        let cfg = self.get();
+        let mut doc = serde_json::to_value(&cfg).unwrap_or_else(|_| json!({}));
+        if let Value::Object(object) = &mut doc {
+            let vault = self.vault.lock().unwrap_or_else(|e| e.into_inner());
+            object.insert("vault".into(), vault.status(cfg.vault_ttl_hours));
+        }
+        doc
     }
 
     pub fn get(&self) -> SecretRedactionConfig {
@@ -214,6 +249,19 @@ impl SecretRedactionStore {
     /// survive a PUT (a panel save must not zero the detection history).
     pub fn replace(&self, mut incoming: SecretRedactionConfig) -> Result<SecretRedactionConfig, ApiError> {
         validate(&incoming)?;
+        if incoming.storage == "encrypted" {
+            let vault = self.vault.lock().unwrap_or_else(|e| e.into_inner());
+            if !vault.is_unlocked() {
+                return Err(ApiError::new(
+                    422,
+                    vault.error.clone().unwrap_or_else(|| {
+                        format!(
+                            "storage \"encrypted\" needs a vault key: set {VAULT_PASSPHRASE_ENV} (a passphrase) or {VAULT_KEY_ENV} (base64/hex 32-byte key) in the gateway process environment and restart; the key is never stored beside the vault"
+                        )
+                    }),
+                ));
+            }
+        }
         let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
         incoming.counters = guard.counters.clone();
         *guard = incoming.clone();
@@ -246,6 +294,414 @@ impl SecretRedactionStore {
             }
         }
         (cfg, enabled, mode)
+    }
+}
+
+// ── persistent encrypted vault ──────────────────────────────────────────────
+
+pub const VAULT_FILE_NAME: &str = "secret-redaction-vault.json";
+pub const VAULT_PASSPHRASE_ENV: &str = "OMNIROUTE_REDACTION_VAULT_PASSPHRASE";
+pub const VAULT_KEY_ENV: &str = "OMNIROUTE_REDACTION_VAULT_KEY";
+const VAULT_MAX_ENTRIES: usize = 512;
+const VAULT_MAX_SECRET_BYTES: usize = 16 * 1024;
+const VAULT_PBKDF2_ITERATIONS: u32 = 600_000;
+const VAULT_AAD: &[u8] = b"omniroute-redaction-vault:v1";
+
+/// Operator-supplied vault key material. Read from the process
+/// environment only — never from the data dir, so the key cannot end up
+/// stored beside the vault it opens.
+enum KeyMaterial {
+    Passphrase(String),
+    RawKey(String),
+}
+
+fn key_material_from_env() -> Option<KeyMaterial> {
+    let key = std::env::var(VAULT_KEY_ENV).ok().filter(|v| !v.is_empty());
+    let pass = std::env::var(VAULT_PASSPHRASE_ENV)
+        .ok()
+        .filter(|v| !v.is_empty());
+    match (key, pass) {
+        (Some(k), Some(_)) => {
+            tracing::warn!(
+                "{VAULT_KEY_ENV} and {VAULT_PASSPHRASE_ENV} are both set; using {VAULT_KEY_ENV}"
+            );
+            Some(KeyMaterial::RawKey(k))
+        }
+        (Some(k), None) => Some(KeyMaterial::RawKey(k)),
+        (None, Some(p)) => Some(KeyMaterial::Passphrase(p)),
+        (None, None) => None,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VaultEntry {
+    label: String,
+    secret: String,
+    kind: String,
+    /// Dashboard API-key id that minted the entry; "" when the request
+    /// carried no identified key (single-operator gateway).
+    owner: String,
+    expires_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VaultFile {
+    version: u32,
+    /// Present only for passphrase-derived keys; the salt is not secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kdf: Option<VaultKdf>,
+    nonce: String,
+    ciphertext: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VaultKdf {
+    algo: String,
+    salt: String,
+    iterations: u32,
+}
+
+enum VaultState {
+    Unconfigured,
+    Locked,
+    Unlocked {
+        key: [u8; 32],
+        kdf: Option<(Vec<u8>, u32)>,
+        entries: Vec<VaultEntry>,
+    },
+}
+
+struct PersistentVault {
+    path: PathBuf,
+    key_source: Option<&'static str>,
+    state: VaultState,
+    error: Option<String>,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    use ring::rand::SecureRandom;
+    let mut buf = [0u8; N];
+    ring::rand::SystemRandom::new()
+        .fill(&mut buf)
+        .expect("system RNG available");
+    buf
+}
+
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn unb64(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text))
+        .ok()
+}
+
+fn parse_raw_key(text: &str) -> Option<[u8; 32]> {
+    let text = text.trim();
+    let bytes = if text.len() == 64 && text.chars().all(|c| c.is_ascii_hexdigit()) {
+        (0..32)
+            .map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok())
+            .collect::<Option<Vec<u8>>>()?
+    } else {
+        unb64(text)?
+    };
+    bytes.try_into().ok()
+}
+
+fn derive_key(passphrase: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        std::num::NonZeroU32::new(iterations).expect("iterations non-zero"),
+        salt,
+        passphrase.as_bytes(),
+        &mut key,
+    );
+    key
+}
+
+fn seal(key: &[u8; 32], plaintext: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let nonce = random_bytes::<12>();
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, key)
+        .expect("32-byte key");
+    let sealing = ring::aead::LessSafeKey::new(unbound);
+    let mut buf = plaintext.to_vec();
+    sealing
+        .seal_in_place_append_tag(
+            ring::aead::Nonce::assume_unique_for_key(nonce),
+            ring::aead::Aad::from(VAULT_AAD),
+            &mut buf,
+        )
+        .expect("sealing cannot fail with a valid key");
+    (nonce.to_vec(), buf)
+}
+
+fn open_sealed(key: &[u8; 32], nonce: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
+    let nonce: [u8; 12] = nonce.try_into().ok()?;
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, key).ok()?;
+    let opening = ring::aead::LessSafeKey::new(unbound);
+    let mut buf = ciphertext.to_vec();
+    let plain = opening
+        .open_in_place(
+            ring::aead::Nonce::assume_unique_for_key(nonce),
+            ring::aead::Aad::from(VAULT_AAD),
+            &mut buf,
+        )
+        .ok()?;
+    Some(plain.to_vec())
+}
+
+impl PersistentVault {
+    fn open(data_dir: &std::path::Path, material: Option<KeyMaterial>) -> Self {
+        let path = data_dir.join(VAULT_FILE_NAME);
+        // Bounded by construction (512 entries × 16 KiB secrets, base64);
+        // anything larger is not a vault this gateway wrote.
+        let oversized = std::fs::metadata(&path).is_ok_and(|m| m.len() > 16 * 1024 * 1024);
+        let file: Option<VaultFile> = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<VaultFile>(&text) {
+                Ok(f) if !oversized && f.version == 1 => Some(f),
+                _ => {
+                    return Self {
+                        path,
+                        key_source: None,
+                        state: VaultState::Locked,
+                        error: Some(
+                            "redaction vault file is corrupt; it will not be overwritten — delete it to start fresh"
+                                .into(),
+                        ),
+                    }
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Self {
+                    path,
+                    key_source: None,
+                    state: VaultState::Locked,
+                    error: Some(format!("redaction vault file cannot be read: {e}")),
+                }
+            }
+        };
+        let Some(material) = material else {
+            return Self {
+                path,
+                key_source: None,
+                state: VaultState::Unconfigured,
+                error: file.as_ref().map(|_| {
+                    format!(
+                        "a redaction vault file exists but no key is configured; set {VAULT_PASSPHRASE_ENV} or {VAULT_KEY_ENV} in the gateway environment"
+                    )
+                }),
+            };
+        };
+        let (key_source, key, kdf) = match &material {
+            KeyMaterial::RawKey(text) => {
+                if file.as_ref().is_some_and(|f| f.kdf.is_some()) {
+                    return Self::locked(
+                        path,
+                        Some("key"),
+                        format!(
+                            "this vault was created with a passphrase; {VAULT_KEY_ENV} cannot open it — set {VAULT_PASSPHRASE_ENV} instead"
+                        ),
+                    );
+                }
+                match parse_raw_key(text) {
+                    Some(key) => ("key", key, None),
+                    None => {
+                        return Self::locked(
+                            path,
+                            Some("key"),
+                            format!(
+                                "{VAULT_KEY_ENV} must be base64 or hex encoding of exactly 32 bytes"
+                            ),
+                        )
+                    }
+                }
+            }
+            KeyMaterial::Passphrase(pass) => {
+                if file.as_ref().is_some_and(|f| f.kdf.is_none()) {
+                    return Self::locked(
+                        path,
+                        Some("passphrase"),
+                        format!(
+                            "this vault was created with a raw key; {VAULT_PASSPHRASE_ENV} cannot open it — set {VAULT_KEY_ENV} instead"
+                        ),
+                    );
+                }
+                let (salt, iterations) = match file.as_ref().and_then(|f| f.kdf.as_ref()) {
+                    Some(kdf) => match unb64(&kdf.salt) {
+                        Some(salt)
+                            if (8..=64).contains(&salt.len())
+                                && (1..=5_000_000).contains(&kdf.iterations) =>
+                        {
+                            (salt, kdf.iterations)
+                        }
+                        _ => {
+                            return Self::locked(
+                                path,
+                                Some("passphrase"),
+                                "redaction vault KDF header is corrupt; it will not be overwritten — delete the vault file to start fresh".into(),
+                            )
+                        }
+                    },
+                    None => (random_bytes::<16>().to_vec(), VAULT_PBKDF2_ITERATIONS),
+                };
+                let key = derive_key(pass, &salt, iterations);
+                ("passphrase", key, Some((salt, iterations)))
+            }
+        };
+        let entries = match &file {
+            None => Vec::new(),
+            Some(f) => {
+                let opened = unb64(&f.nonce)
+                    .zip(unb64(&f.ciphertext))
+                    .and_then(|(nonce, ct)| open_sealed(&key, &nonce, &ct))
+                    .and_then(|plain| serde_json::from_slice::<Vec<VaultEntry>>(&plain).ok());
+                match opened {
+                    Some(entries) => entries,
+                    None => {
+                        return Self::locked(
+                            path,
+                            Some(key_source),
+                            "redaction vault cannot be decrypted: wrong key/passphrase, or the file was tampered with. Stored entries are unrecoverable without the original key; delete the vault file to start fresh".into(),
+                        )
+                    }
+                }
+            }
+        };
+        Self {
+            path,
+            key_source: Some(key_source),
+            state: VaultState::Unlocked {
+                key,
+                kdf,
+                entries,
+            },
+            error: None,
+        }
+    }
+
+    fn locked(path: PathBuf, key_source: Option<&'static str>, error: String) -> Self {
+        tracing::warn!(path = %path.display(), "secret-redaction vault locked: {error}");
+        Self {
+            path,
+            key_source,
+            state: VaultState::Locked,
+            error: Some(error),
+        }
+    }
+
+    fn is_unlocked(&self) -> bool {
+        matches!(self.state, VaultState::Unlocked { .. })
+    }
+
+    fn status(&self, ttl_hours: u64) -> Value {
+        let entries = match &self.state {
+            VaultState::Unlocked { entries, .. } => {
+                let now = now_secs();
+                json!(entries.iter().filter(|e| e.expires_at > now).count())
+            }
+            _ => Value::Null,
+        };
+        json!({
+            "configured": self.key_source.is_some(),
+            "key_source": self.key_source,
+            "locked": !self.is_unlocked(),
+            "entries": entries,
+            "ttl_hours": ttl_hours,
+            "max_entries": VAULT_MAX_ENTRIES,
+            "error": self.error,
+        })
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        let VaultState::Unlocked { key, kdf, entries } = &self.state else {
+            return Err("vault is locked".into());
+        };
+        let plain = serde_json::to_vec(entries).map_err(|e| e.to_string())?;
+        let (nonce, ciphertext) = seal(key, &plain);
+        let file = VaultFile {
+            version: 1,
+            kdf: kdf.as_ref().map(|(salt, iterations)| VaultKdf {
+                algo: "pbkdf2-hmac-sha256".into(),
+                salt: b64(salt),
+                iterations: *iterations,
+            }),
+            nonce: b64(&nonce),
+            ciphertext: b64(&ciphertext),
+        };
+        let text = serde_json::to_string(&file).map_err(|e| e.to_string())?;
+        crate::write_secret_file(&self.path, &text).map_err(|e| e.to_string())
+    }
+
+    /// Unexpired entries for one owner, for seeding a request's restore
+    /// set. `None` when locked/unconfigured — masking still proceeds,
+    /// cross-request restore simply has nothing to restore from.
+    fn snapshot(&mut self, owner: &str, now: u64) -> Option<Vec<(String, String)>> {
+        let VaultState::Unlocked { entries, .. } = &mut self.state else {
+            return None;
+        };
+        let before = entries.len();
+        entries.retain(|e| e.expires_at > now);
+        let pruned = entries.len() != before;
+        let out: Vec<(String, String)> = entries
+            .iter()
+            .filter(|e| e.owner == owner)
+            .map(|e| (e.label.clone(), e.secret.clone()))
+            .collect();
+        if pruned {
+            // Expired secrets should leave the disk, not just memory.
+            if let Err(e) = self.persist() {
+                tracing::warn!(error = %e, "failed to persist pruned redaction vault");
+            }
+        }
+        Some(out)
+    }
+
+    /// Insert/refresh entries minted by one request and seal the vault.
+    fn upsert(
+        &mut self,
+        owner: &str,
+        minted: &[(String, String, String)],
+        ttl_hours: u64,
+        now: u64,
+    ) -> Result<(), String> {
+        let VaultState::Unlocked { entries, .. } = &mut self.state else {
+            return Err("vault is locked".into());
+        };
+        entries.retain(|e| e.expires_at > now);
+        for (label, secret, kind) in minted {
+            if secret.len() > VAULT_MAX_SECRET_BYTES {
+                tracing::warn!(
+                    kind = %kind,
+                    "secret too large for the persistent vault; it stays restorable for this request only"
+                );
+                continue;
+            }
+            entries.retain(|e| !(e.owner == owner && e.label == *label));
+            entries.push(VaultEntry {
+                label: label.clone(),
+                secret: secret.clone(),
+                kind: kind.clone(),
+                owner: owner.to_string(),
+                expires_at: now + ttl_hours * 3600,
+            });
+        }
+        while entries.len() > VAULT_MAX_ENTRIES {
+            entries.remove(0);
+        }
+        self.persist()
     }
 }
 
@@ -560,10 +1016,18 @@ fn detect(text: &str, cats: &Categories) -> Vec<Detection> {
 /// One request's label vault.
 #[derive(Default)]
 pub struct Vault {
-    /// label → secret, in minting order.
+    /// label → secret, in minting order. In encrypted mode this is seeded
+    /// with the owner's unexpired persistent entries so a label from an
+    /// earlier request restores, and the same secret reuses its label.
     entries: Vec<(String, String)>,
     /// Detection kinds, for counters and the block-mode error.
     kinds: Vec<String>,
+    /// Encrypted mode: labels carry a random suffix, because per-request
+    /// numbering would collide across requests (and be guessable).
+    random_labels: bool,
+    /// (label, secret, kind) minted or reused by this request, to seal
+    /// into the persistent vault afterwards.
+    minted: Vec<(String, String, String)>,
 }
 
 impl Vault {
@@ -583,13 +1047,28 @@ impl Vault {
         taken: &HashSet<String>,
     ) -> String {
         if let Some((label, _)) = self.entries.iter().find(|(_, s)| s == secret) {
-            return label.clone();
+            let label = label.clone();
+            if self.random_labels && !self.minted.iter().any(|(l, _, _)| l == &label) {
+                self.minted
+                    .push((label.clone(), secret.to_string(), kind.to_string()));
+            }
+            return label;
         }
         // Numbering is per kind for generic labels; masked labels carry a
         // global sequence so collisions stay distinct (`SECRET:n` ids).
         let mut n = self.entries.len() + 1;
         let label = loop {
-            let candidate = if style == "masked" && kind != "password" {
+            let candidate = if self.random_labels {
+                let suffix: String = random_bytes::<6>()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                if style == "masked" && kind != "password" {
+                    format!("[SECRET:{suffix}:{}]", masked_shape(secret))
+                } else {
+                    format!("[SECRET:{kind}:{suffix}]")
+                }
+            } else if style == "masked" && kind != "password" {
                 format!("[SECRET:{n}:{}]", masked_shape(secret))
             } else {
                 format!("[SECRET:{kind}:{n}]")
@@ -602,6 +1081,10 @@ impl Vault {
             n += 1;
         };
         self.entries.push((label.clone(), secret.to_string()));
+        if self.random_labels {
+            self.minted
+                .push((label.clone(), secret.to_string(), kind.to_string()));
+        }
         label
     }
 
@@ -750,7 +1233,7 @@ fn inject_model_note(body: &mut Value) {
 /// What masking decided for one request.
 pub struct MaskOutcome {
     pub vault: Vault,
-    /// Restore labels in the response (vault mode + ram storage).
+    /// Restore labels in the response (vault mode, ram or encrypted).
     pub restore: bool,
     pub restore_tool_args: bool,
 }
@@ -770,13 +1253,48 @@ pub fn mask_request(
     if !enabled || mode == "off" {
         return Ok(None);
     }
+    let owner = key_id.as_deref().unwrap_or("");
+    // Persistent entries only ever exist for vault mode: placeholder and
+    // block must not leave a restorable copy behind.
+    let persistent = cfg.storage == "encrypted" && mode == "vault";
+    let mut vault = Vault {
+        random_labels: cfg.storage == "encrypted",
+        ..Default::default()
+    };
+    let mut vault_unlocked = false;
+    if persistent {
+        let mut store = state
+            .secret_redaction
+            .vault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match store.snapshot(owner, now_secs()) {
+            Some(entries) => {
+                vault.entries = entries;
+                vault_unlocked = true;
+            }
+            None => {
+                // Fail closed: masking below still happens and this
+                // request restores from RAM, but nothing is persisted
+                // and earlier labels cannot restore. Never a plaintext
+                // fallback, never an unmasked secret.
+                tracing::warn!(
+                    error = store.error.as_deref().unwrap_or("no vault key configured"),
+                    "secret-redaction vault unavailable; masking without persistence"
+                );
+            }
+        }
+    }
+    let seeded = vault.entries.len();
     let taken = existing_labels(body);
-    let mut vault = Vault::default();
     mask_value(body, &cfg, &mut vault, &taken);
-    if vault.is_empty() {
+    let detected = !vault.kinds.is_empty();
+    if !detected && seeded == 0 {
         return Ok(None);
     }
-    state.secret_redaction.record_detections(&vault.kinds);
+    if detected {
+        state.secret_redaction.record_detections(&vault.kinds);
+    }
     if mode == "block" {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         for kind in &vault.kinds {
@@ -795,14 +1313,25 @@ pub fn mask_request(
             ),
         ));
     }
+    if persistent && vault_unlocked && !vault.minted.is_empty() {
+        let mut store = state
+            .secret_redaction
+            .vault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = store.upsert(owner, &vault.minted, cfg.vault_ttl_hours, now_secs()) {
+            tracing::error!(error = %e,
+                "failed to seal secret-redaction vault; labels restore for this request only");
+        }
+    }
     // The note is for a model reading a conversation; passthrough,
     // search and raw surfaces have no conversation to annotate (and an
     // embeddings `input` array must never gain a system object).
-    if inject_note {
+    if inject_note && detected {
         inject_model_note(body);
     }
     Ok(Some(MaskOutcome {
-        restore: mode == "vault" && cfg.storage == "ram",
+        restore: mode == "vault" && cfg.storage != "lossy",
         restore_tool_args: cfg.restore_tool_args,
         vault,
     }))
@@ -1166,7 +1695,7 @@ pub async fn get_config(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    (axum::http::StatusCode::OK, axum::Json(json!(state.secret_redaction.get()))).into_response()
+    (axum::http::StatusCode::OK, axum::Json(state.secret_redaction.document())).into_response()
 }
 
 /// `PUT /v1/security/secret-redaction` — full replace of the editable
@@ -1199,7 +1728,7 @@ pub async fn put_config(
                 ),
                 true,
             );
-            (axum::http::StatusCode::OK, axum::Json(json!(saved))).into_response()
+            (axum::http::StatusCode::OK, axum::Json(state.secret_redaction.document())).into_response()
         }
         Err(e) => e.into(),
     }
@@ -1457,12 +1986,251 @@ mod tests {
         assert_eq!(merged.mode, "placeholder");
     }
 
-    #[test]
-    fn encrypted_storage_is_refused_honestly() {
+    fn encrypted_cfg() -> SecretRedactionConfig {
         let mut c = cfg();
         c.storage = "encrypted".into();
-        let err = validate(&c).unwrap_err();
+        c
+    }
+
+    fn passphrase_store(dir: &std::path::Path, pass: &str) -> SecretRedactionStore {
+        SecretRedactionStore::with_key_material(
+            dir,
+            Some(KeyMaterial::Passphrase(pass.into())),
+        )
+    }
+
+    /// One encrypted-mode request against a store, mirroring mask_request:
+    /// seed from the persistent snapshot, mask, seal minted entries.
+    fn encrypted_request(
+        store: &SecretRedactionStore,
+        owner: &str,
+        text: &str,
+    ) -> (String, Vault) {
+        let cfg = encrypted_cfg();
+        let mut vault = Vault {
+            random_labels: true,
+            ..Default::default()
+        };
+        let unlocked = {
+            let mut persistent = store.vault.lock().unwrap();
+            match persistent.snapshot(owner, now_secs()) {
+                Some(entries) => {
+                    vault.entries = entries;
+                    true
+                }
+                None => false,
+            }
+        };
+        let mut body = json!({ "messages": [{ "role": "user", "content": text }] });
+        let taken = existing_labels(&body);
+        mask_value(&mut body, &cfg, &mut vault, &taken);
+        if unlocked && !vault.minted.is_empty() {
+            let mut persistent = store.vault.lock().unwrap();
+            persistent
+                .upsert(owner, &vault.minted, cfg.vault_ttl_hours, now_secs())
+                .unwrap();
+        }
+        (
+            body["messages"][0]["content"].as_str().unwrap().to_string(),
+            vault,
+        )
+    }
+
+    #[test]
+    fn encrypted_storage_requires_a_configured_unlocked_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_key = SecretRedactionStore::with_key_material(dir.path(), None);
+        let err = no_key.replace(encrypted_cfg()).unwrap_err();
         assert_eq!(err.status, 422);
+        assert!(err.message.contains(VAULT_PASSPHRASE_ENV), "{}", err.message);
+        assert_eq!(no_key.get().storage, "ram", "refused PUT changes nothing");
+        let doc = no_key.document();
+        assert_eq!(doc["vault"]["configured"], false);
+        assert_eq!(doc["vault"]["locked"], true);
+        assert_eq!(doc["vault"]["entries"], Value::Null);
+
+        let with_key = passphrase_store(dir.path(), "correct horse battery staple");
+        with_key.replace(encrypted_cfg()).unwrap();
+        let doc = with_key.document();
+        assert_eq!(doc["vault"]["configured"], true);
+        assert_eq!(doc["vault"]["key_source"], "passphrase");
+        assert_eq!(doc["vault"]["locked"], false);
+        assert_eq!(doc["vault"]["entries"], 0);
+    }
+
+    #[test]
+    fn encrypted_vault_restores_across_requests_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+        let store = passphrase_store(dir.path(), "hunter2-but-longer");
+        store.replace(encrypted_cfg()).unwrap();
+        let (masked, _) = encrypted_request(&store, "key_1", &format!("use {secret} please"));
+        assert!(!masked.contains(secret), "{masked}");
+        let label = masked
+            .split_whitespace()
+            .find(|w| w.starts_with("[SECRET:"))
+            .unwrap()
+            .to_string();
+        assert!(label.starts_with("[SECRET:openai:"), "{label}");
+
+        // A later request (fresh store = gateway restart) that only
+        // carries the label restores it in the answer.
+        let restarted = passphrase_store(dir.path(), "hunter2-but-longer");
+        let (_, vault) = encrypted_request(&restarted, "key_1", "what was that key?");
+        assert_eq!(vault.restore_text(&format!("it was {label}")), format!("it was {secret}"));
+        // The same secret re-masked reuses its label instead of minting.
+        let (remasked, _) = encrypted_request(&restarted, "key_1", &format!("again {secret}"));
+        assert!(remasked.contains(&label), "{remasked}");
+        // Another API-key owner sees nothing of key_1's entries.
+        let (_, other) = encrypted_request(&restarted, "key_2", "what was that key?");
+        assert_eq!(other.restore_text(&label), label);
+    }
+
+    #[test]
+    fn wrong_key_locks_vault_and_never_overwrites_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+        let store = passphrase_store(dir.path(), "right passphrase");
+        store.replace(encrypted_cfg()).unwrap();
+        let (masked, _) = encrypted_request(&store, "", &format!("use {secret}"));
+        let vault_path = dir.path().join(VAULT_FILE_NAME);
+        let sealed_before = std::fs::read(&vault_path).unwrap();
+
+        let wrong = passphrase_store(dir.path(), "wrong passphrase");
+        let doc = wrong.document();
+        assert_eq!(doc["vault"]["locked"], true);
+        assert_eq!(doc["vault"]["entries"], Value::Null);
+        assert!(
+            doc["vault"]["error"].as_str().unwrap().contains("unrecoverable"),
+            "{doc}"
+        );
+        // Selecting encrypted under the wrong key is refused, and the
+        // undecryptable file is byte-identical afterwards.
+        assert_eq!(wrong.replace(encrypted_cfg()).unwrap_err().status, 422);
+        let (_, vault) = encrypted_request(&wrong, "", &format!("use {secret} again"));
+        assert_eq!(std::fs::read(&vault_path).unwrap(), sealed_before);
+        // Masking still happened (fail closed outbound); the label from
+        // the locked request is not the stored one and cannot restore
+        // the earlier entry cross-request.
+        assert!(!vault.entries.is_empty());
+        assert_ne!(vault.entries[0].0, masked.split_whitespace().nth(1).unwrap());
+    }
+
+    #[test]
+    fn tampered_vault_file_is_detected_and_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = passphrase_store(dir.path(), "passphrase");
+        store.replace(encrypted_cfg()).unwrap();
+        encrypted_request(&store, "", "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789");
+        let vault_path = dir.path().join(VAULT_FILE_NAME);
+        let mut file: VaultFile =
+            serde_json::from_str(&std::fs::read_to_string(&vault_path).unwrap()).unwrap();
+        let mut ct = unb64(&file.ciphertext).unwrap();
+        ct[0] ^= 0xff;
+        file.ciphertext = b64(&ct);
+        std::fs::write(&vault_path, serde_json::to_string(&file).unwrap()).unwrap();
+        let reopened = passphrase_store(dir.path(), "passphrase");
+        assert_eq!(reopened.document()["vault"]["locked"], true);
+    }
+
+    #[test]
+    fn vault_file_holds_no_plaintext_and_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+        let store = passphrase_store(dir.path(), "passphrase");
+        store.replace(encrypted_cfg()).unwrap();
+        let (masked, _) = encrypted_request(&store, "", &format!("use {secret}"));
+        let label = masked.split_whitespace().nth(1).unwrap();
+        let on_disk = std::fs::read_to_string(dir.path().join(VAULT_FILE_NAME)).unwrap();
+        assert!(!on_disk.contains(secret), "secret must not be on disk");
+        assert!(!on_disk.contains(label), "label must not be on disk");
+        assert!(!on_disk.contains("passphrase"), "key must not be on disk");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(VAULT_FILE_NAME))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn vault_entries_expire_and_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = PersistentVault::open(
+            dir.path(),
+            Some(KeyMaterial::Passphrase("passphrase".into())),
+        );
+        let now = 1_700_000_000;
+        vault
+            .upsert(
+                "",
+                &[("[SECRET:openai:aa]".into(), "s3cr3t".into(), "openai".into())],
+                1,
+                now,
+            )
+            .unwrap();
+        assert_eq!(vault.snapshot("", now + 3599).unwrap().len(), 1);
+        assert!(vault.snapshot("", now + 3601).unwrap().is_empty(), "TTL expiry");
+
+        let minted: Vec<(String, String, String)> = (0..VAULT_MAX_ENTRIES + 10)
+            .map(|i| (format!("[SECRET:openai:{i}]"), format!("secret-{i}"), "openai".into()))
+            .collect();
+        vault.upsert("", &minted, 24, now).unwrap();
+        assert_eq!(vault.snapshot("", now).unwrap().len(), VAULT_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn raw_key_env_forms_and_mismatch_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_b64 = b64(&[7u8; 32]);
+        let store = SecretRedactionStore::with_key_material(
+            dir.path(),
+            Some(KeyMaterial::RawKey(key_b64)),
+        );
+        store.replace(encrypted_cfg()).unwrap();
+        encrypted_request(&store, "", "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789");
+        assert_eq!(store.document()["vault"]["key_source"], "key");
+
+        // Same key as hex opens it; a passphrase cannot.
+        let hex: String = [7u8; 32].iter().map(|b| format!("{b:02x}")).collect();
+        let reopened = SecretRedactionStore::with_key_material(
+            dir.path(),
+            Some(KeyMaterial::RawKey(hex)),
+        );
+        assert_eq!(reopened.document()["vault"]["entries"], 1);
+        let wrong_kind = passphrase_store(dir.path(), "passphrase");
+        let doc = wrong_kind.document();
+        assert_eq!(doc["vault"]["locked"], true);
+        assert!(doc["vault"]["error"].as_str().unwrap().contains("raw key"), "{doc}");
+
+        let invalid = SecretRedactionStore::with_key_material(
+            dir.path(),
+            Some(KeyMaterial::RawKey("too-short".into())),
+        );
+        let doc = invalid.document();
+        assert_eq!(doc["vault"]["locked"], true);
+        assert!(doc["vault"]["error"].as_str().unwrap().contains("32 bytes"), "{doc}");
+    }
+
+    #[test]
+    fn encrypted_config_without_key_still_loads_and_masks() {
+        // Operator removed the env key after enabling encrypted storage:
+        // config must survive (not reset to defaults), vault reports
+        // locked, and masking remains available fail-closed.
+        let dir = tempfile::tempdir().unwrap();
+        let store = passphrase_store(dir.path(), "passphrase");
+        store.replace(encrypted_cfg()).unwrap();
+        encrypted_request(&store, "", "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789");
+        let no_key = SecretRedactionStore::with_key_material(dir.path(), None);
+        assert_eq!(no_key.get().storage, "encrypted");
+        assert!(no_key.get().enabled);
+        let doc = no_key.document();
+        assert_eq!(doc["vault"]["configured"], false);
+        assert_eq!(doc["vault"]["locked"], true);
+        assert!(doc["vault"]["error"].as_str().unwrap().contains("no key is configured"));
     }
 
     #[test]

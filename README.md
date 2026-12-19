@@ -227,6 +227,8 @@ cargo clippy --all-targets   # exits 0; pre-existing warnings remain (not -D war
 | `OMNIROUTE_BACKUP_KEEP` | 10 | Backup snapshots kept under `/v1/backup` (0 disables pruning) |
 | `RUST_LOG` / `OMNIROUTE_LOG` | info | Log filter (tracing env-filter syntax) for `serve`; `RUST_LOG` wins, `OMNIROUTE_LOG` also reads from the `.env` layers |
 | `OMNIROUTE_API_KEY` | unset | When set, /v1/* requires a Bearer key |
+| `OMNIROUTE_REDACTION_VAULT_PASSPHRASE` | unset | Passphrase for the persistent encrypted secret-redaction vault (storage `encrypted` in the security panel). Process environment only, never stored; entries are unrecoverable if it is lost or changed |
+| `OMNIROUTE_REDACTION_VAULT_KEY` | unset | Alternative to the passphrase: base64/hex 32-byte vault key. Set only one of the two |
 | `REQUEST_TIMEOUT_MS` | 600000 | Upstream total timeout |
 | `FETCH_CONNECT_TIMEOUT_MS` | 30000 | Connect timeout |
 | `STREAM_IDLE_TIMEOUT_MS` | 600000 | Stream idle timeout |
