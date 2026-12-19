@@ -929,7 +929,16 @@
           const tickCls = (k) => k === 'ok' ? 'ok' : k === 'off' ? 'off' : k === 'cooldown' ? 'warn' : 'err';
           const ticks = g.conns.length <= 28
             ? g.conns.map((c) => tickCls(rowStatus(c, p).k))
-            : [...Array(g.st.ok).fill('ok'), ...Array(g.st.err).fill('err'), ...Array(g.st.off).fill('off')];
+            : (() => { const classes = [['ok', g.st.ok], ['err', g.st.err], ['off', g.st.off]]
+                  .filter(([, n]) => n > 0);
+                const alloc = classes.map(([k, n]) => { const exact = 28 * n / g.conns.length;
+                  return { k, n: Math.floor(exact), frac: exact - Math.floor(exact) }; });
+                let left = 28 - alloc.reduce((s, a) => s + a.n, 0);
+                alloc.slice().sort((a, b) => b.frac - a.frac)
+                  .forEach((a) => { if (left > 0) { a.n++; left--; } });
+                alloc.forEach((a) => { if (!a.n) { a.n = 1;
+                  alloc.slice().sort((x, y) => y.n - x.n)[0].n--; } });
+                return alloc.flatMap((a) => Array(a.n).fill(a.k)); })();
           const hasFacts = kinds.auth || kinds.credits || kinds.nokey || g.st.off || p.inFlight
             || egress || hiddenN || (synced.length && synced.length < g.conns.length)
             || quota.balance != null || tight;
