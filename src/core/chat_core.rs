@@ -9923,6 +9923,7 @@ mod quota_dispatch_tests {
             tuning: HashMap::new(),
             combos,
             log_level: "warn".into(),
+            cors_allowed_origins: Vec::new(),
             opencode_free_credential_mode: Default::default(),
             opencode_free_auto_update: false,
             opencode_free_ttl_seconds: 0,
