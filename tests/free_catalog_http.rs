@@ -397,8 +397,9 @@ async fn catalog_detail_quota_card_and_base_url_are_honest_unknowns() {
     let client = reqwest::Client::new();
 
     // Agnes: retired in the TS source, description claims no card, no
-    // quota numbers anywhere, catalog base URL absent but the gateway
-    // registry knows the endpoint. Every unknown is null + reason.
+    // quota numbers anywhere. Base-URL discovery filled its endpoint
+    // from a named source, with provenance. Quota unknowns stay
+    // null + reason.
     let (status, body) = get(
         &client,
         &format!("{gw}/v1/free-catalog/providers/agnes"),
@@ -410,13 +411,32 @@ async fn catalog_detail_quota_card_and_base_url_are_honest_unknowns() {
     assert_eq!(agnes["status"], "discontinued");
     assert_eq!(agnes["cardRequired"], false);
     assert_eq!(agnes["keyRequired"], true);
-    assert!(agnes["baseUrl"].is_null());
-    assert_eq!(agnes["resolvedBaseUrlSource"], "registry");
-    assert!(agnes["resolvedBaseUrl"]
-        .as_str()
-        .unwrap()
-        .contains("agnes-ai.com"));
+    assert!(agnes["baseUrl"].as_str().unwrap().contains("agnes-ai.com"));
+    assert_eq!(agnes["resolvedBaseUrlSource"], "catalog");
+    assert!(agnes["baseUrlProvenance"]["source"].is_string());
+    assert!(agnes["baseUrlProvenance"]["confidence"].is_string());
+    assert_eq!(agnes["requiresExecutor"], false);
     assert!(agnes["baseUrlUnknownReason"].is_null());
+
+    // DuckDuckGo: executor-only + ToS avoid with a stated reason and
+    // source, and no inherited volcengine evidence (carry-over bug).
+    let (status, body) = get(
+        &client,
+        &format!("{gw}/v1/free-catalog/providers/duckduckgo-web"),
+        Some(MASTER),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let ddg = &body["provider"];
+    assert_eq!(ddg["requiresExecutor"], true);
+    assert_eq!(ddg["baseUrlProvenance"]["kind"], "executor");
+    assert_eq!(ddg["tos"], "avoid");
+    assert!(ddg["tosReason"].as_str().unwrap().contains("Duck.ai"));
+    assert!(ddg["tosEvidenceUrl"].as_str().unwrap().contains("duckduckgo.com"));
+    assert!(!ddg["evidenceUrls"]
+        .as_array()
+        .map(|urls| urls.iter().any(|u| u.as_str().is_some_and(|u| u.contains("volcengine"))))
+        .unwrap_or(false));
     let quota = &agnes["quota"];
     assert!(quota["tokensPerDay"].is_null());
     assert!(quota["requestsPerDay"].is_null());
@@ -448,10 +468,16 @@ async fn catalog_detail_quota_card_and_base_url_are_honest_unknowns() {
         .iter()
         .filter(|p| p["resolvedBaseUrl"].is_null())
         .collect();
-    assert!(!unplaced.is_empty(), "some active providers have no verifiable base URL");
+    // Discovery fills every endpoint except agy's (executor-only, no
+    // literal URL); the unplaced remainder must name the reason.
+    assert_eq!(
+        unplaced.iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["agy"]
+    );
     assert!(unplaced
         .iter()
         .all(|p| p["baseUrlUnknownReason"].as_str().is_some_and(|r| !r.is_empty())));
+    assert_eq!(unplaced[0]["requiresExecutor"], true);
 }
 
 #[tokio::test]

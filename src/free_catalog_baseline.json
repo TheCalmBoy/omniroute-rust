@@ -1,6 +1,6 @@
 {
  "schemaVersion": 1,
- "generatedAt": "2026-12-18",
+ "generatedAt": "2026-12-19",
  "sources": [
   {
    "id": "ts-omniroute",
@@ -19,10 +19,26 @@
    "models": 85
   },
   {
+   "id": "ts-registry",
+   "name": "OmniRoute (TypeScript) provider registry (base URLs)",
+   "url": "https://github.com/cheaper-inference/OmniRoute/tree/main/open-sse/config/providers/registry",
+   "license": "MIT",
+   "curatedAt": "2026-12-16",
+   "models": 0
+  },
+  {
+   "id": "models.dev",
+   "name": "models.dev provider directory (base URLs)",
+   "url": "https://models.dev/api.json",
+   "license": "MIT",
+   "curatedAt": "2026-12-19",
+   "models": 0
+  },
+  {
    "id": "manual",
    "name": "Hand-curated entries (tools/free-catalog/manual.json)",
    "license": "MIT (this repository)",
-   "curatedAt": "2026-12-18",
+   "curatedAt": "2026-12-19",
    "models": 5
   }
  ],
@@ -35,7 +51,20 @@
     "keyless"
    ],
    "websiteUrl": "https://aihorde.net",
-   "authType": "api-key",
+   "baseUrl": "https://oai.aihorde.net/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/aihorde/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
+   "anonymousApiKey": "0000000000",
+   "authType": "none",
    "description": "Crowdsourced inference from volunteer GPUs. Throughput is a shared queue, not a quota: there is no RPM/RPD cap, but waits grow when the network is busy.",
    "tos": "ok",
    "poolKeys": [
@@ -206,14 +235,23 @@
     "keyless"
    ],
    "websiteUrl": "https://duckduckgo.com/duckchat",
+   "baseUrl": "https://duck.ai/duckchat/v1/chat",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "kind": "executor",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/duckduckgo-web/index.ts",
+    "probe": {
+     "outcome": "skipped"
+    }
+   },
    "authType": "none",
    "description": "Free — anonymous access to multiple AI models via DuckDuckGo.",
    "tos": "avoid",
+   "tosReason": "Duck.ai terms prohibit automated querying, developing or offering AI services, and circumventing rate limits/safeguards, and there is no public API; routing duckchat through this gateway is exactly the prohibited use.",
+   "tosEvidenceUrl": "https://duckduckgo.com/duckai/privacy-terms",
    "poolKeys": [
     "duckduckgo-web"
-   ],
-   "evidenceUrls": [
-    "https://docs.volcengine.com/docs/ark/free-inference-quota?lang=zh"
    ],
    "source": "ts-omniroute",
    "sources": [
@@ -235,9 +273,6 @@
      },
      "poolKey": "duckduckgo-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://docs.volcengine.com/docs/ark/free-inference-quota?lang=zh"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -256,9 +291,6 @@
      },
      "poolKey": "duckduckgo-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://docs.volcengine.com/docs/ark/free-inference-quota?lang=zh"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -277,9 +309,6 @@
      },
      "poolKey": "duckduckgo-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://docs.volcengine.com/docs/ark/free-inference-quota?lang=zh"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -298,9 +327,6 @@
      },
      "poolKey": "duckduckgo-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://docs.volcengine.com/docs/ark/free-inference-quota?lang=zh"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -319,9 +345,6 @@
      },
      "poolKey": "duckduckgo-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://docs.volcengine.com/docs/ark/free-inference-quota?lang=zh"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -340,9 +363,6 @@
      },
      "poolKey": "duckduckgo-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://docs.volcengine.com/docs/ark/free-inference-quota?lang=zh"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -362,7 +382,26 @@
    ],
    "signupUrl": "https://app.kilo.ai/profile",
    "websiteUrl": "https://cline.bot/cline-pass",
-   "baseUrl": "https://api.kilo.ai/api/gateway",
+   "baseUrl": "https://api.kilo.ai/api/openrouter",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/kilocode/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    },
+    "alternates": [
+     {
+      "source": "mnfst",
+      "root": "https://api.kilo.ai/api/gateway",
+      "kind": "api-root"
+     }
+    ]
+   },
+   "anonymousApiKey": "anonymous",
    "authType": "none",
    "description": "Free models with no credit card and no API key required. `kilo-auto/free` auto-router dynamically routes to models in the free pool.",
    "tos": "caution",
@@ -726,6 +765,17 @@
    "signupUrl": "https://token.llm7.io",
    "websiteUrl": "https://llm7.io",
    "baseUrl": "https://api.llm7.io/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "none",
    "description": "API gateway whose `turbo` models answer with no key and no account. LLM7 no longer documents this free access or its limits, so it can end without notice.",
    "poolKeys": [
@@ -888,14 +938,23 @@
     "keyless"
    ],
    "websiteUrl": "https://www.meta.ai",
+   "baseUrl": "https://www.meta.ai/api/graphql",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "kind": "executor",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/muse-spark-web/index.ts",
+    "probe": {
+     "outcome": "skipped"
+    }
+   },
    "authType": "cookie",
    "description": "Free with login — Meta AI platform with Llama models.",
    "tos": "avoid",
+   "tosReason": "Web-session integration (meta.ai), not a public API. TS OmniRoute FREE_TIER_TOS classifies it avoid: providers whose terms prohibit routing through a self-hosted proxy or forbid non-personal use.",
+   "tosEvidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/freeTierCatalog.ts",
    "poolKeys": [
     "muse-spark-web"
-   ],
-   "evidenceUrls": [
-    "https://morphllm.com/pricing"
    ],
    "source": "ts-omniroute",
    "sources": [
@@ -917,9 +976,6 @@
      },
      "poolKey": "muse-spark-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://morphllm.com/pricing"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -938,9 +994,6 @@
      },
      "poolKey": "muse-spark-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://morphllm.com/pricing"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -959,9 +1012,6 @@
      },
      "poolKey": "muse-spark-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://morphllm.com/pricing"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -981,6 +1031,17 @@
    "signupUrl": "https://www.ovhcloud.com/en/public-cloud/ai-endpoints/catalog/",
    "websiteUrl": "https://www.ovhcloud.com",
    "baseUrl": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "none",
    "description": "Free anonymous tier (no API key, no signup): 2 RPM per IP per model. 20+ open-weight models hosted in EU. OpenAI SDK-compatible.",
    "poolKeys": [
@@ -1291,6 +1352,25 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://aihubmix.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/aihubmix/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    },
+    "alternates": [
+     {
+      "source": "catalog-evidence",
+      "root": "https://aihubmix.com",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -1343,6 +1423,17 @@
    "signupUrl": "https://www.aionlabs.ai/app/api-keys/",
    "websiteUrl": "https://www.aionlabs.ai",
    "baseUrl": "https://api.aionlabs.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/aion/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Permanent free tier. API access requires verifying a payment card, which is never charged. 15 RPM, 20K tokens/day. Specialized for roleplay and storytelling.",
    "tos": "ok",
@@ -1615,8 +1706,19 @@
     "permanent"
    ],
    "websiteUrl": "https://antigravity.google",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "kind": "executor",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/agy/index.ts",
+    "probe": {
+     "outcome": "skipped"
+    }
+   },
    "authType": "api-key",
    "tos": "avoid",
+   "tosReason": "Antigravity CLI OAuth session integration, not a public API. TS OmniRoute FREE_TIER_TOS classifies it avoid: providers whose terms prohibit routing through a self-hosted proxy or forbid non-personal use.",
+   "tosEvidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/freeTierCatalog.ts",
    "poolKeys": [
     "agy"
    ],
@@ -1924,6 +2026,18 @@
     "permanent"
    ],
    "websiteUrl": "https://anyapi.ai",
+   "baseUrl": "https://api.anyapi.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/anyapi/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Free plan: 100,000 ANY Tokens/day and 100 RPM for eligible Free/Basic models; no credit card required.",
    "tos": "caution",
@@ -2016,6 +2130,17 @@
    ],
    "signupUrl": "https://console.axforge.ai/",
    "baseUrl": "https://api.axforge.ai/v1",
+   "baseUrlProvenance": {
+    "source": "mnfst",
+    "confidence": "high",
+    "verifiedAt": 1797686497,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/mnfst/awesome-free-llm-apis",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Permanent free tier: 3M tokens every 30 days, shared across models, after a card check (nothing charged). Open models hosted in the EU (Stockholm, Sweden). OpenAI SDK-compatible.",
    "gates": [
@@ -2159,6 +2284,18 @@
     "permanent"
    ],
    "websiteUrl": "https://bazaarlink.ai",
+   "baseUrl": "https://bazaarlink.ai/api/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free tier: 4M tokens/day per account with auto:free routing — zero-cost inference, no credit card required.",
    "tos": "caution",
@@ -2983,6 +3120,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.bee.heossi.com/bee/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/bee-heossi/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -3034,6 +3183,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/bigmodel/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "gates": [
@@ -3217,6 +3378,22 @@
    "signupUrl": "https://dash.cloudflare.com/profile/api-tokens",
    "websiteUrl": "https://developers.cloudflare.com/workers-ai",
    "baseUrl": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run",
+   "baseUrlProvenance": {
+    "source": "mnfst",
+    "confidence": "low",
+    "kind": "executor",
+    "evidenceUrl": "https://github.com/mnfst/awesome-free-llm-apis",
+    "probe": {
+     "outcome": "skipped"
+    },
+    "alternates": [
+     {
+      "source": "ts-registry",
+      "root": "https://api.cloudflare.com/client/v4/accounts",
+      "kind": "executor"
+     }
+    ]
+   },
    "authType": "api-key",
    "description": "10,000 Neurons/day free, no credit card required. 60+ models available on the free tier.",
    "tos": "caution",
@@ -3581,6 +3758,17 @@
    ],
    "signupUrl": "https://app.clod.io",
    "baseUrl": "https://api.clod.io/v1",
+   "baseUrlProvenance": {
+    "source": "mnfst",
+    "confidence": "high",
+    "verifiedAt": 1797686497,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/mnfst/awesome-free-llm-apis",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Permanent free tier, no credit card: 50 requests and 200K tokens per day, shared across the free text models. Open models hosted on CLōD's own infrastructure. OpenAI SDK-compatible.",
    "poolKeys": [
@@ -3686,7 +3874,25 @@
    ],
    "signupUrl": "https://dashboard.cohere.com/api-keys",
    "websiteUrl": "https://cohere.com",
-   "baseUrl": "https://api.cohere.com/v2",
+   "baseUrl": "https://api.cohere.com/compatibility/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    },
+    "alternates": [
+     {
+      "source": "mnfst",
+      "root": "https://api.cohere.com/v2",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "api-key",
    "description": "Free \"Trial\" API key, no credit card. 1,000 API calls/month. Non-commercial use only.",
    "tos": "caution",
@@ -4037,6 +4243,18 @@
     "permanent"
    ],
    "websiteUrl": "https://dgrid.ai",
+   "baseUrl": "https://api.dgrid.ai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "DGrid Free Models Router: 10 requests/minute and 100 requests/day. ",
    "tos": "caution",
@@ -4086,6 +4304,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://dreamprompting.com/api/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/dreamprompting/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -4134,6 +4364,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.empiriolabs.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/empiriolabs/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -4228,6 +4470,25 @@
     "permanent"
    ],
    "websiteUrl": "https://free.ai",
+   "baseUrl": "https://api.free.ai/v1/chat",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/free-ai/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    },
+    "alternates": [
+     {
+      "source": "catalog-evidence",
+      "root": "https://api.free.ai/v1",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "api-key",
    "description": "30,000 tokens/day cover self-hosted models after email verification. Usage beyond the pool can bill at raw cost, and premium external models are paid.",
    "tos": "ok",
@@ -4510,6 +4771,24 @@
    "signupUrl": "https://aistudio.google.com/app/apikey",
    "websiteUrl": "https://aistudio.google.com",
    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 403
+    },
+    "alternates": [
+     {
+      "source": "ts-registry",
+      "root": "https://generativelanguage.googleapis.com/v1beta/models",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "api-key",
    "description": "Free tier, no credit card. Free-tier prompts may be used by Google to improve products.",
    "tos": "caution",
@@ -4776,6 +5055,17 @@
     "permanent"
    ],
    "websiteUrl": "https://developers.sber.ru",
+   "baseUrl": "https://gigachat.devices.sberbank.ru/api/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "medium",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "unreachable"
+    }
+   },
    "authType": "api-key",
    "tos": "caution",
    "gates": [
@@ -4860,6 +5150,18 @@
     "permanent"
    ],
    "websiteUrl": "https://opengateway.gitlawb.com",
+   "baseUrl": "https://opengateway.gitlawb.com/v1/xiaomi-mimo",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "medium",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "http-404",
+     "status": 404
+    }
+   },
    "authType": "api-key",
    "description": "Free MiMo (xiaomi/mimo-v2.5) revoked 2026-05 — Opengateway is now a pay-as-you-go credit gateway; no recurring free model.",
    "tos": "ok",
@@ -4909,6 +5211,25 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.gizmoplatforms.com/api/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/gizmo/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    },
+    "alternates": [
+     {
+      "source": "catalog-evidence",
+      "root": "https://gizmoplatforms.com",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "unknown",
    "tos": "caution",
    "gates": [
@@ -5091,6 +5412,17 @@
    ],
    "signupUrl": "https://app.gonkabroker.com/signup",
    "baseUrl": "https://proxy.gonkabroker.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686497,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/gonka-broker/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Permanent free tier, no credit card required; phone verification required. ~1M tokens/month (shared, varies by model), resets monthly. Model lineup rotates with network governance — live list at /v1/models.",
    "tos": "ok",
@@ -5266,6 +5598,17 @@
    "signupUrl": "https://console.groq.com/keys",
    "websiteUrl": "https://groq.com",
    "baseUrl": "https://api.groq.com/openai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Free tier, no credit card. Ultra-fast LPU inference.",
    "tos": "caution",
@@ -5451,6 +5794,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.hanzo.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/hanzo/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -5500,9 +5855,21 @@
     "permanent"
    ],
    "websiteUrl": "https://xinghuo.xfyun.cn",
+   "baseUrl": "https://spark-api-open.xf-yun.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "skipped"
+    }
+   },
    "authType": "api-key",
    "description": "Spark Lite is free (2 QPS rate-limited), but iFlytek ToS §2.4(3) prohibits programmatic extraction and requires Chinese real-name auth — use with caution.",
    "tos": "avoid",
+   "tosReason": "TS OmniRoute FREE_TIER_TOS classifies it avoid (terms prohibit routing through a self-hosted proxy or forbid non-personal use); the source cites no provider terms URL, so this verdict is catalog-sourced, not independently verified.",
+   "tosEvidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/freeTierCatalog.ts",
    "poolKeys": [
     "iflytek"
    ],
@@ -5573,6 +5940,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.inferbase.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/inferbase/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -5623,6 +6002,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://llm.onerouter.pro/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/infron/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -5674,6 +6065,17 @@
    ],
    "signupUrl": "https://inpherio.co.uk/register",
    "baseUrl": "https://inpherio.co.uk/v1",
+   "baseUrlProvenance": {
+    "source": "mnfst",
+    "confidence": "high",
+    "verifiedAt": 1797686497,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/mnfst/awesome-free-llm-apis",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Permanent free tier, no credit card: an account with a verified email and two-factor sign-in (2FA) can call the models marked Free*, up to 25 free calls a day across them. A UK marketplace where independent hosts serve open models on their own GPUs and Macs. OpenAI SDK-compatible.",
    "gates": [
@@ -5818,6 +6220,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.jamaibase.com/api/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/jamaibase/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "unknown",
    "tos": "ambiguous",
    "poolKeys": [
@@ -5867,6 +6281,18 @@
     "permanent"
    ],
    "websiteUrl": "https://kenari.id",
+   "baseUrl": "https://kenari.id/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "tos": "caution",
    "poolKeys": [
@@ -6287,6 +6713,18 @@
     "permanent"
    ],
    "websiteUrl": "https://kilo.ai",
+   "baseUrl": "https://api.kilo.ai/api/gateway",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "tos": "caution",
    "poolKeys": [
@@ -6609,6 +7047,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.kiosapi.id/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/kiosapi/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -6709,9 +7159,21 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://codewhisperer.us-east-1.amazonaws.com/generateAssistantResponse",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "kind": "executor",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/kiro/index.ts",
+    "probe": {
+     "outcome": "skipped"
+    }
+   },
    "authType": "api-key",
    "description": "Free tier: 50 credits/month (~25K–100K tokens). ⚠️ Kiro ToS prohibits third-party proxy/harness use.",
    "tos": "avoid",
+   "tosReason": "Kiro/CodeWhisperer IDE session endpoint, not a public API. TS OmniRoute FREE_TIER_TOS classifies it avoid: providers whose terms prohibit routing through a self-hosted proxy or forbid non-personal use.",
+   "tosEvidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/freeTierCatalog.ts",
    "poolKeys": [
     "kiro"
    ],
@@ -6891,6 +7353,18 @@
     "permanent"
    ],
    "websiteUrl": "https://llm.kiwi",
+   "baseUrl": "https://api.llm.kiwi/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/llm-kiwi/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free plan exposes auto and hrLLM; the published 40 requests/hour limit applies to hrLLM.",
    "tos": "caution",
@@ -6941,6 +7415,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://composite.lucidity.sh/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/lucidity/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -7165,6 +7651,18 @@
     "permanent"
    ],
    "websiteUrl": "https://meganova.ai",
+   "baseUrl": "https://api.meganova.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/meganova-ai/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free signup without a card. Published Tier 1 per-model quotas total 550 requests/day; they are not a shared global pool, and paid overage can apply if enabled.",
    "tos": "caution",
@@ -7395,6 +7893,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.meldport.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/meldport/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -7559,6 +8069,17 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://chat.merkium.nl/api/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "verifiedAt": 1797686497,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/merkium/index.ts",
+    "probe": {
+     "outcome": "unreachable"
+    }
+   },
    "authType": "unknown",
    "tos": "ok",
    "poolKeys": [
@@ -7740,6 +8261,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.miapi.uk/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/miapi/index.ts",
+    "probe": {
+     "outcome": "http-404",
+     "status": 404
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -7789,6 +8322,18 @@
     "permanent"
    ],
    "websiteUrl": "https://www.mixlayer.com",
+   "baseUrl": "https://models.mixlayer.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/mixlayer/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "The qwen/qwen3.5-4b-free model is free for prototyping and rate-limited; no fixed public RPM or daily quota is confirmed.",
    "tos": "ok",
@@ -7842,6 +8387,17 @@
    "signupUrl": "https://modelscope.cn/my/myaccesstoken",
    "websiteUrl": "https://modelscope.cn",
    "baseUrl": "https://api-inference.modelscope.cn/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free API-Inference for registered users. Requires Alibaba Cloud account binding + real-name verification.",
    "tos": "caution",
@@ -7985,6 +8541,18 @@
     "permanent"
    ],
    "websiteUrl": "https://morphllm.com",
+   "baseUrl": "https://api.morphllm.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Free tier: 250K credits/month, $0",
    "tos": "ok",
@@ -8056,6 +8624,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.nabh.cloud/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/nabh-cloud/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -8106,6 +8686,18 @@
     "permanent"
    ],
    "websiteUrl": "https://naga.ac",
+   "baseUrl": "https://api.naga.ac/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free models include Nemotron 3 Ultra (free) and Llama 3.3 70B Instruct (Free). Paid models require credits. Google/GitHub/Discord signup.",
    "tos": "caution",
@@ -8448,6 +9040,18 @@
     "permanent"
    ],
    "websiteUrl": "https://bynara.id",
+   "baseUrl": "https://router.bynara.id/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/nara/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free plan: one 7M tokens/day bucket per account (15 req/min) across the plan's 8 models; others need credit.",
    "tos": "caution",
@@ -8688,6 +9292,18 @@
     "permanent"
    ],
    "websiteUrl": "https://api.navy",
+   "baseUrl": "https://api.navy/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/navy/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free plan is one shared 150K tokens/day pool at 20 RPM. Each model carries a ",
    "tos": "caution",
@@ -8852,9 +9468,28 @@
     "permanent"
    ],
    "websiteUrl": "https://docs.nlpcloud.com",
+   "baseUrl": "https://api.nlpcloud.io/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "medium",
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "skipped"
+    },
+    "alternates": [
+     {
+      "source": "ts-registry",
+      "root": "https://api.nlpcloud.io/v1/gpu",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "api-key",
    "description": "Trial credits for new accounts",
    "tos": "avoid",
+   "tosReason": "TS OmniRoute FREE_TIER_TOS classifies it avoid (terms prohibit routing through a self-hosted proxy or forbid non-personal use); the source cites no provider terms URL, so this verdict is catalog-sourced, not independently verified.",
+   "tosEvidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/freeTierCatalog.ts",
    "poolKeys": [
     "nlpcloud"
    ],
@@ -8905,6 +9540,17 @@
    "signupUrl": "https://build.nvidia.com/explore/discover",
    "websiteUrl": "https://build.nvidia.com",
    "baseUrl": "https://integrate.api.nvidia.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free with NVIDIA Developer Program membership. 100+ models. Rate-limited per model.",
    "tos": "caution",
@@ -9165,6 +9811,25 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://onomeo.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/onomeo/index.ts",
+    "probe": {
+     "outcome": "http-404",
+     "status": 404
+    },
+    "alternates": [
+     {
+      "source": "catalog-evidence",
+      "root": "https://onomeo.com",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -9645,6 +10310,17 @@
    "signupUrl": "https://openrouter.ai/keys",
    "websiteUrl": "https://openrouter.ai",
    "baseUrl": "https://openrouter.ai/api/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "17 free models (marked with `:free` suffix). OpenAI SDK-compatible.",
    "tos": "caution",
@@ -10070,6 +10746,25 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.opper.ai/v3/compat",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/opper/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    },
+    "alternates": [
+     {
+      "source": "catalog-evidence",
+      "root": "https://api.opper.ai/v3",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "unknown",
    "tos": "ok",
    "poolKeys": [
@@ -10185,6 +10880,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.plugsky.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/plugsky/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -10264,6 +10971,18 @@
     "permanent"
    ],
    "websiteUrl": "https://requesty.ai",
+   "baseUrl": "https://router.requesty.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/requesty/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free tier ~200 requests/day - multi-model routing gateway (300+ models)",
    "tos": "caution",
@@ -10490,6 +11209,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.rewind.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/rewind/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 403
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -10539,6 +11270,18 @@
     "permanent"
    ],
    "websiteUrl": "https://routeway.ai",
+   "baseUrl": "https://api.routeway.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/routeway/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free models (:free suffix) at ~5 RPM / 200 RPD across Llama, Nemotron, Step and Laguna.",
    "tos": "caution",
@@ -10938,6 +11681,17 @@
    ],
    "signupUrl": "https://www.runcrate.ai/dashboard/api-keys",
    "baseUrl": "https://api.runcrate.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686497,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/runcrate/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free usage on five open models with a GitHub sign-in, no credit card required (the no-card free usage applies to GitHub sign-ins only; a Google sign-up needs a card on file). One allowance per GitHub account at least 30 days old, limited per week (resets every Monday).",
    "poolKeys": [
@@ -11083,6 +11837,18 @@
     "permanent"
    ],
    "websiteUrl": "https://sambanova.ai",
+   "baseUrl": "https://api.sambanova.ai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "$5 free credits on signup (30-day validity), no credit card required",
    "tos": "caution",
@@ -11242,6 +12008,18 @@
     "permanent"
    ],
    "websiteUrl": "https://sea-lion.ai",
+   "baseUrl": "https://api.sea-lion.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/sealion/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Permanently free at 10 RPM — AI Singapore's Southeast-Asian models (Llama/Qwen/Gemma SEA-LION).",
    "tos": "ok",
@@ -11374,6 +12152,25 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.septorlabs.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/septor/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    },
+    "alternates": [
+     {
+      "source": "catalog-evidence",
+      "root": "https://septorlabs.com",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -12532,7 +13329,30 @@
     "trial"
    ],
    "signupUrl": "https://cloud.siliconflow.cn/account/ak",
-   "baseUrl": "https://api.siliconflow.cn/v1",
+   "baseUrl": "https://api.siliconflow.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/siliconflow/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    },
+    "alternates": [
+     {
+      "source": "mnfst",
+      "root": "https://api.siliconflow.cn/v1",
+      "kind": "api-root"
+     },
+     {
+      "source": "models.dev",
+      "root": "https://api.siliconflow.cn/v1",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "api-key",
    "description": "Permanently free models, no credit card required. Identity verification required. 100+ models in the catalog, most of them paid.",
    "tos": "caution",
@@ -12645,6 +13465,18 @@
     "permanent"
    ],
    "websiteUrl": "https://xinghuo.xfyun.cn",
+   "baseUrl": "https://spark-api-open.xf-yun.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Spark Lite free (alias for iflytek), but ToS restricts to personal/non-commercial use and prohibits relaying access to third parties — use with caution.",
    "tos": "caution",
@@ -12693,6 +13525,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://synap402.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/synap/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -12742,14 +13586,23 @@
     "permanent"
    ],
    "websiteUrl": "https://t3.chat",
+   "baseUrl": "https://t3.chat/api/chat",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "kind": "executor",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/t3-web/index.ts",
+    "probe": {
+     "outcome": "skipped"
+    }
+   },
    "authType": "cookie",
    "description": "Free tier gives limited model access. Pro ($8/month) unlocks 50+ models.",
    "tos": "avoid",
+   "tosReason": "Web-session integration (t3.chat), not a public API. TS OmniRoute FREE_TIER_TOS classifies it avoid: providers whose terms prohibit routing through a self-hosted proxy or forbid non-personal use.",
+   "tosEvidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/freeTierCatalog.ts",
    "poolKeys": [
     "t3-web"
-   ],
-   "evidenceUrls": [
-    "https://platform.stepfun.com/docs/zh/guides/pricing/details"
    ],
    "source": "ts-omniroute",
    "sources": [
@@ -12771,9 +13624,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -12792,9 +13642,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -12813,9 +13660,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -12834,9 +13678,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -12855,9 +13696,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -12876,9 +13714,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -12897,9 +13732,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -12918,9 +13750,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -12939,9 +13768,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -12960,9 +13786,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -12981,9 +13804,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13002,9 +13822,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13023,9 +13840,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13044,9 +13858,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13065,9 +13876,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13086,9 +13894,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13107,9 +13912,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13128,9 +13930,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13149,9 +13948,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13170,9 +13966,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13191,9 +13984,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13212,9 +14002,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13233,9 +14020,6 @@
      },
      "poolKey": "t3-web",
      "tos": "avoid",
-     "evidenceUrls": [
-      "https://platform.stepfun.com/docs/zh/guides/pricing/details"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -13252,6 +14036,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://tokenharbor.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/tokenharbor/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -13312,6 +14108,18 @@
     "permanent"
    ],
    "websiteUrl": "https://docs.opentyphoon.ai",
+   "baseUrl": "https://api.opentyphoon.ai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free API key with a 5 req/s and 200 req/m rate limit.",
    "tos": "caution",
@@ -13367,6 +14175,17 @@
    ],
    "signupUrl": "https://vaaya.ai/free-llm-api/key",
    "baseUrl": "https://vaaya.ai/api/llm/v1",
+   "baseUrlProvenance": {
+    "source": "mnfst",
+    "confidence": "high",
+    "verifiedAt": 1797686497,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/mnfst/awesome-free-llm-apis",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Permanent free tier, no credit card. 200,000 tokens/day and 30 RPM per account on open-weight models. Sign-up needs a GitHub account at least 90 days old.",
    "gates": [
@@ -13499,6 +14318,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://api.xkiro.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/xkiro/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "poolKeys": [
@@ -15187,7 +16018,30 @@
    ],
    "signupUrl": "https://open.bigmodel.cn/usercenter/apikeys",
    "websiteUrl": "https://open.bigmodel.cn",
-   "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+   "baseUrl": "https://api.z.ai/api/anthropic/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    },
+    "alternates": [
+     {
+      "source": "mnfst",
+      "root": "https://open.bigmodel.cn/api/paas/v4",
+      "kind": "api-root"
+     },
+     {
+      "source": "models.dev",
+      "root": "https://api.z.ai/api/paas/v4",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "api-key",
    "description": "Permanent free models, no credit card required.",
    "tos": "caution",
@@ -15313,6 +16167,18 @@
    "categories": [
     "permanent"
    ],
+   "baseUrl": "https://zro.moonmath.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/zro/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "unknown",
    "tos": "ok",
    "poolKeys": [
@@ -15363,6 +16229,18 @@
     "permanent"
    ],
    "websiteUrl": "https://zyloai.net",
+   "baseUrl": "https://api.zyloai.net/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/zylo-api/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Basic plan: 10 RPM, 7,200 requests/day and 200,000 tokens/day; limited to Basic text models.",
    "tos": "caution",
@@ -15635,6 +16513,17 @@
    "signupUrl": "https://100milionseek.top/",
    "websiteUrl": "https://100milionseek.top/",
    "baseUrl": "https://100milionseek.top/v1",
+   "baseUrlProvenance": {
+    "source": "manual",
+    "confidence": "high",
+    "verifiedAt": 1797686497,
+    "kind": "api-root",
+    "evidenceUrl": "tools/free-catalog/manual.json",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "OpenAI-compatible relay for one model (DeepSeek V4.1 Flash). Free account, no card, one account per person; automated sign-ups are blocked. Official docs currently say the 100M-token allowance is granted once at sign-up and does not refill (paid passes get a daily allowance instead); older pages and third-party listings describe 100M tokens per day. Treat the quota as a one-time credit until probing with your own key proves otherwise. Not affiliated with DeepSeek or OpenAI; the upstream inference source is not named (mvalentsev lists it on its watchlist for exactly that), so do not send sensitive prompts.",
    "tos": "caution",
@@ -15695,6 +16584,18 @@
     "credits"
    ],
    "websiteUrl": "https://dashscope.console.aliyun.com/",
+   "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "tos": "caution",
    "gates": [
@@ -15803,6 +16704,18 @@
     "credits"
    ],
    "websiteUrl": "https://bailian.console.alibabacloud.com/",
+   "baseUrl": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "tos": "caution",
    "gates": [
@@ -15888,6 +16801,18 @@
     "credits"
    ],
    "websiteUrl": "https://console.byteplus.com/ark",
+   "baseUrl": "https://ark.ap-southeast.bytepluses.com/api/v3",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "tos": "caution",
    "gates": [
@@ -16267,6 +17192,18 @@
     "credits"
    ],
    "websiteUrl": "https://bytez.com",
+   "baseUrl": "https://api.bytez.com/models/v2/openai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "$1 free credits, refreshes every 4 weeks",
    "tos": "ambiguous",
@@ -16316,6 +17253,18 @@
     "credits"
    ],
    "websiteUrl": "https://inference.dahl.global",
+   "baseUrl": "https://inference.dahl.global/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free — MiniMax M2.7, Kimi K2.6. Click 'Add Account' to auto-generate a token, or add your own API key.",
    "tos": "caution",
@@ -16421,6 +17370,25 @@
    "categories": [
     "credits"
    ],
+   "baseUrl": "https://api.gonkarouter.io/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/gonkarouter/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    },
+    "alternates": [
+     {
+      "source": "catalog-evidence",
+      "root": "https://gonkarouter.io",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "unknown",
    "tos": "caution",
    "gates": [
@@ -16530,6 +17498,25 @@
     "credits"
    ],
    "websiteUrl": "https://regolo.ai",
+   "baseUrl": "https://api.regolo.ai",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    },
+    "alternates": [
+     {
+      "source": "ts-registry",
+      "root": "https://api.regolo.ai/v1",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "api-key",
    "tos": "ok",
    "gates": [
@@ -16585,6 +17572,18 @@
     "credits"
    ],
    "websiteUrl": "https://www.scaleway.com/en/docs/ai-data/generative-apis/",
+   "baseUrl": "https://api.scaleway.ai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "1M free tokens for new accounts — EU/GDPR compliant (Paris), Qwen3 235B & Llama 70B",
    "tos": "ok",
@@ -16695,15 +17694,23 @@
     "trial"
    ],
    "websiteUrl": "https://agentrouter.org",
+   "baseUrl": "https://agentrouter.org/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686480,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "$200 free credits on signup - multi-model routing gateway",
    "tos": "caution",
    "poolKeys": [
     "agentrouter"
-   ],
-   "evidenceUrls": [
-    "https://agentrouter.org/api/status",
-    "https://agentrouter.org/api/pricing"
    ],
    "source": "ts-omniroute",
    "sources": [
@@ -16725,10 +17732,6 @@
      },
      "poolKey": "agentrouter",
      "tos": "caution",
-     "evidenceUrls": [
-      "https://agentrouter.org/api/status",
-      "https://agentrouter.org/api/pricing"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -16746,10 +17749,6 @@
      },
      "poolKey": "agentrouter",
      "tos": "caution",
-     "evidenceUrls": [
-      "https://agentrouter.org/api/status",
-      "https://agentrouter.org/api/pricing"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -16772,10 +17771,6 @@
      },
      "poolKey": "agentrouter",
      "tos": "caution",
-     "evidenceUrls": [
-      "https://agentrouter.org/api/status",
-      "https://agentrouter.org/api/pricing"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -16798,9 +17793,21 @@
     "trial"
    ],
    "websiteUrl": "https://www.ai21.com",
+   "baseUrl": "https://api.ai21.com/studio/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "skipped"
+    }
+   },
    "authType": "api-key",
    "description": "$10 trial credits on signup (valid 3 months), no credit card required",
    "tos": "avoid",
+   "tosReason": "TS OmniRoute FREE_TIER_TOS classifies it avoid (terms prohibit routing through a self-hosted proxy or forbid non-personal use); the source cites no provider terms URL, so this verdict is catalog-sourced, not independently verified.",
+   "tosEvidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/freeTierCatalog.ts",
    "gates": [
     "new-accounts-only"
    ],
@@ -16877,6 +17884,18 @@
     "trial"
    ],
    "websiteUrl": "https://inference.cerebras.ai",
+   "baseUrl": "https://api.cerebras.ai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 403
+    }
+   },
    "authType": "api-key",
    "description": "One-time $5 signup credit (30-day validity); a payment method is required. Not a recurring free tier.",
    "tos": "caution",
@@ -16960,6 +17979,18 @@
    "categories": [
     "trial"
    ],
+   "baseUrl": "https://api.crazyrouter.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/crazyrouter/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "unknown",
    "tos": "caution",
    "gates": [
@@ -17014,6 +18045,18 @@
     "trial"
    ],
    "websiteUrl": "https://doubao.com",
+   "baseUrl": "https://ark.cn-beijing.volces.com/api/v3",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Free Doubao models. ByteDance's chatbot.",
    "tos": "ambiguous",
@@ -17117,14 +18160,23 @@
     "trial"
    ],
    "websiteUrl": "https://freemodel.dev",
+   "baseUrl": "https://api.freemodel.dev/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "$300 free credits on signup — no credit card required. Access GPT-5.4 and GPT-5.5 (OpenAI's latest flagship models) through an OpenAI-compatible API.",
    "tos": "unknown",
    "poolKeys": [
     "freemodel-dev"
-   ],
-   "evidenceUrls": [
-    "https://docs.fireworks.ai/faq-new/billing-pricing/how-does-billing-and-credit-usage-work"
    ],
    "source": "ts-omniroute",
    "sources": [
@@ -17146,9 +18198,6 @@
      },
      "poolKey": "freemodel-dev",
      "tos": "unknown",
-     "evidenceUrls": [
-      "https://docs.fireworks.ai/faq-new/billing-pricing/how-does-billing-and-credit-usage-work"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -17167,9 +18216,6 @@
      },
      "poolKey": "freemodel-dev",
      "tos": "unknown",
-     "evidenceUrls": [
-      "https://docs.fireworks.ai/faq-new/billing-pricing/how-does-billing-and-credit-usage-work"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -17188,9 +18234,6 @@
      },
      "poolKey": "freemodel-dev",
      "tos": "unknown",
-     "evidenceUrls": [
-      "https://docs.fireworks.ai/faq-new/billing-pricing/how-does-billing-and-credit-usage-work"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -17209,9 +18252,6 @@
      },
      "poolKey": "freemodel-dev",
      "tos": "unknown",
-     "evidenceUrls": [
-      "https://docs.fireworks.ai/faq-new/billing-pricing/how-does-billing-and-credit-usage-work"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -17229,15 +18269,22 @@
     "trial"
    ],
    "websiteUrl": "https://monsterapi.ai",
+   "baseUrl": "https://api.monsterapi.ai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "unreachable"
+    }
+   },
    "authType": "api-key",
    "description": "One-time signup trial credits for decentralized GPU inference (no recurring free plan). No credit card required.",
    "tos": "ambiguous",
    "poolKeys": [
     "monsterapi"
-   ],
-   "evidenceUrls": [
-    "https://www.modelscope.cn/docs/model-service/API-Inference/limits.md",
-    "https://www.modelscope.cn/docs/magicube/intro.md"
    ],
    "source": "ts-omniroute",
    "sources": [
@@ -17259,10 +18306,6 @@
      },
      "poolKey": "monsterapi",
      "tos": "ambiguous",
-     "evidenceUrls": [
-      "https://www.modelscope.cn/docs/model-service/API-Inference/limits.md",
-      "https://www.modelscope.cn/docs/magicube/intro.md"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -17280,6 +18323,25 @@
     "trial"
    ],
    "websiteUrl": "https://publicai.co",
+   "baseUrl": "https://api.publicai.co/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    },
+    "alternates": [
+     {
+      "source": "catalog-evidence",
+      "root": "https://platform.publicai.co",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "api-key",
    "description": "Requires an API key — one-time signup credit, then paid",
    "tos": "caution",
@@ -17378,6 +18440,18 @@
    "categories": [
     "trial"
    ],
+   "baseUrl": "https://api.qoder.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/qoder/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "tos": "caution",
    "gates": [
@@ -17434,15 +18508,23 @@
     "trial"
    ],
    "websiteUrl": "https://platform.sensenova.cn",
+   "baseUrl": "https://token.sensenova.cn/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Free SenseTime models. Computer vision leader.",
    "tos": "caution",
    "poolKeys": [
     "sensenova"
-   ],
-   "evidenceUrls": [
-    "https://www.scaleway.com/en/generative-apis-signup/",
-    "https://www.scaleway.com/en/docs/billing/how-to/add-payment-method/"
    ],
    "source": "ts-omniroute",
    "sources": [
@@ -17464,10 +18546,6 @@
      },
      "poolKey": "sensenova",
      "tos": "caution",
-     "evidenceUrls": [
-      "https://www.scaleway.com/en/generative-apis-signup/",
-      "https://www.scaleway.com/en/docs/billing/how-to/add-payment-method/"
-     ],
      "source": "ts-omniroute",
      "sources": [
       "ts-omniroute"
@@ -17485,6 +18563,16 @@
     "trial"
    ],
    "websiteUrl": "https://cloud.google.com/vertex-ai",
+   "baseUrl": "https://us-central1-aiplatform.googleapis.com/v1/projects",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "kind": "executor",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/vertex/index.ts",
+    "probe": {
+     "outcome": "skipped"
+    }
+   },
    "authType": "api-key",
    "tos": "caution",
    "gates": [
@@ -17929,6 +19017,17 @@
    "signupUrl": "https://www.tokenrouter.com/console/token",
    "websiteUrl": "https://www.tokenrouter.com/",
    "baseUrl": "https://api.tokenrouter.com/v1",
+   "baseUrlProvenance": {
+    "source": "manual",
+    "confidence": "high",
+    "verifiedAt": 1797686497,
+    "kind": "api-root",
+    "evidenceUrl": "tools/free-catalog/manual.json",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "OpenAI-compatible aggregator (PaleBlueDot AI) with a rotating set of zero-priced free models beside metered ones; only the listed free model ids are free, the rest of the catalog is paid. No numerical free request/token budget is published, and free models rotate, so re-check the model list after signup. Not offered in Russia, Iran, Belarus, Syria, Cuba and North Korea. Similarly named gateways on other TLDs are separate services.",
    "tos": "caution",
@@ -18075,6 +19174,18 @@
    "id": "agnes",
    "name": "Agnes AI",
    "websiteUrl": "https://agnes-ai.com",
+   "baseUrl": "https://apihub.agnes-ai.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Permanently free API - no credit card required.",
    "poolKeys": [
@@ -18184,6 +19295,18 @@
   {
    "id": "agnes-cn",
    "name": "Agnes Cn",
+   "baseUrl": "https://api.agnes-ai.cn/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/agnes/cn/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "unknown",
    "poolKeys": [
     "agnes-cn-free"
@@ -18293,6 +19416,18 @@
    "id": "ainative",
    "name": "AINative Studio",
    "websiteUrl": "https://ainative.studio",
+   "baseUrl": "https://api.ainative.studio/api/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/ainative/index.ts",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free tier ~10M tokens/month (claimed) across Qwen3, Llama 4, DeepSeek R1 and more.",
    "poolKeys": [
@@ -18493,6 +19628,25 @@
    "id": "api-airforce",
    "name": "Api.airforce",
    "websiteUrl": "https://api.airforce",
+   "baseUrl": "https://api.airforce/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686480,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    },
+    "alternates": [
+     {
+      "source": "catalog-evidence",
+      "root": "https://api.airforce",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "api-key",
    "description": "55 free tier models including Grok-3, Claude 3.7, Qwen3, Kimi-K2, Gemini 2.5 Flash, DeepSeek-V3",
    "poolKeys": [
@@ -18696,6 +19850,18 @@
    "id": "arcee-ai",
    "name": "Arcee AI",
    "websiteUrl": "https://arcee.ai",
+   "baseUrl": "https://api.arcee.ai/api/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686480,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/arcee-ai/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Free Trinity Large Thinking model (262K context). No credit card required.",
    "poolKeys": [
@@ -18749,6 +19915,18 @@
    "id": "baichuan",
    "name": "Baichuan",
    "websiteUrl": "https://www.baichuan-ai.com/",
+   "baseUrl": "https://api.baichuan-ai.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686480,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Free Baichuan models. Popular Chinese LLM startup.",
    "poolKeys": [
@@ -18802,6 +19980,17 @@
    "id": "baidu",
    "name": "Baidu (ERNIE)",
    "websiteUrl": "https://ernie.baidu.com/",
+   "baseUrl": "https://qianfan.baidubce.com/v2",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "unreachable"
+    }
+   },
    "authType": "api-key",
    "description": "Free ERNIE Speed/Lite models. China's #2 LLM.",
    "poolKeys": [
@@ -18855,6 +20044,18 @@
    "id": "blackbox",
    "name": "Blackbox AI",
    "websiteUrl": "https://blackbox.ai",
+   "baseUrl": "https://api.blackbox.ai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "http-404",
+     "status": 404
+    }
+   },
    "authType": "api-key",
    "description": "Limited free access is available through Blackbox; model availability and account limits apply",
    "poolKeys": [
@@ -19033,6 +20234,18 @@
    "id": "bluesminds",
    "name": "BluesMinds",
    "websiteUrl": "https://www.bluesminds.com",
+   "baseUrl": "https://api.bluesminds.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Free daily pi credits — supports 200+ models including GPT-4o, GPT-4.1, Claude Sonnet 4.5, Gemini 2.0 Flash, DeepSeek V4, Qwen, Kimi K2",
    "poolKeys": [
@@ -19634,6 +20847,18 @@
    "id": "deepinfra",
    "name": "DeepInfra",
    "websiteUrl": "https://deepinfra.com",
+   "baseUrl": "https://api.deepinfra.com/v1/openai",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free signup credits for API testing and model exploration",
    "poolKeys": [
@@ -20235,6 +21460,30 @@
    "id": "deepseek",
    "name": "DeepSeek",
    "websiteUrl": "https://platform.deepseek.com",
+   "baseUrl": "https://api.deepseek.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    },
+    "alternates": [
+     {
+      "source": "ts-registry",
+      "root": "https://api.deepseek.com",
+      "kind": "api-root"
+     },
+     {
+      "source": "models.dev",
+      "root": "https://api.deepseek.com",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "api-key",
    "description": "5M free tokens on signup - no credit card required",
    "poolKeys": [
@@ -20313,6 +21562,18 @@
    "id": "fireworks",
    "name": "Fireworks AI",
    "websiteUrl": "https://fireworks.ai",
+   "baseUrl": "https://api.fireworks.ai/inference/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "$1 free starter credits on signup for API testing",
    "poolKeys": [
@@ -20591,6 +21852,18 @@
    "id": "friendliai",
    "name": "FriendliAI",
    "websiteUrl": "https://friendli.ai",
+   "baseUrl": "https://api.friendli.ai/serverless/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free tier for serverless inference — no credit card required",
    "poolKeys": [
@@ -20669,6 +21942,18 @@
    "id": "glm",
    "name": "GLM Coding",
    "websiteUrl": "https://z.ai/subscribe",
+   "baseUrl": "https://api.z.ai/api/coding/paas/v4",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "poolKeys": [
     "zhipu-flash-free"
@@ -20737,6 +22022,18 @@
    "id": "glm-cn",
    "name": "GLM Coding (China)",
    "websiteUrl": "https://open.bigmodel.cn",
+   "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/glm/cn/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "poolKeys": [
     "glm-cn"
@@ -20814,6 +22111,16 @@
    "id": "huggingchat",
    "name": "HuggingChat (Free)",
    "websiteUrl": "https://huggingface.co/chat",
+   "baseUrl": "https://huggingface.co/chat/conversation",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "kind": "executor",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/huggingchat/index.ts",
+    "probe": {
+     "outcome": "skipped"
+    }
+   },
    "authType": "api-key",
    "description": "Free LLM chat — no subscription required. Rate limits apply.",
    "poolKeys": [
@@ -21442,6 +22749,18 @@
    "id": "huggingface",
    "name": "HuggingFace",
    "websiteUrl": "https://huggingface.co",
+   "baseUrl": "https://router.huggingface.co/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free Inference API for thousands of models (Whisper, VITS, SDXL…)",
    "poolKeys": [
@@ -21599,6 +22918,18 @@
    "id": "hyperbolic",
    "name": "Hyperbolic",
    "websiteUrl": "https://hyperbolic.xyz",
+   "baseUrl": "https://api.hyperbolic.xyz/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "$1-5 trial credits on signup for serverless inference",
    "poolKeys": [
@@ -21827,6 +23158,18 @@
    "id": "inference-net",
    "name": "Inference.net",
    "websiteUrl": "https://inference.net",
+   "baseUrl": "https://api.inference.net/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "verified-models",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "$25 free credits on signup plus research grants available",
    "poolKeys": [
@@ -21930,6 +23273,25 @@
    "id": "longcat",
    "name": "LongCat AI",
    "websiteUrl": "https://longcat.chat/platform/docs",
+   "baseUrl": "https://api.longcat.chat/openai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    },
+    "alternates": [
+     {
+      "source": "models.dev",
+      "root": "https://api.longcat.chat/openai",
+      "kind": "api-root"
+     }
+    ]
+   },
    "authType": "api-key",
    "description": "Free: one-time 10M-token grant after account signup + KYC verification (LongCat-2.0). One-time only — not a recurring daily/monthly allowance.",
    "poolKeys": [
@@ -21983,6 +23345,18 @@
    "id": "mistral",
    "name": "Mistral",
    "websiteUrl": "https://mistral.ai",
+   "baseUrl": "https://api.mistral.ai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Free Experiment tier: rate-limited access to all models, no credit card required",
    "poolKeys": [
@@ -22136,6 +23510,18 @@
    "id": "nebius",
    "name": "Nebius AI",
    "websiteUrl": "https://nebius.com",
+   "baseUrl": "https://api.tokenfactory.nebius.com/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/nebius/index.ts",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "~$1 trial credits on signup for API testing",
    "poolKeys": [
@@ -22189,6 +23575,18 @@
    "id": "nscale",
    "name": "nScale",
    "websiteUrl": "https://nscale.com",
+   "baseUrl": "https://inference.api.nscale.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "$5 free credits on signup for inference testing",
    "poolKeys": [
@@ -22381,6 +23779,18 @@
    "id": "pollinations",
    "name": "Pollinations AI",
    "websiteUrl": "https://pollinations.ai",
+   "baseUrl": "https://gen.pollinations.ai/v1",
+   "baseUrlProvenance": {
+    "source": "ts-registry",
+    "confidence": "medium",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/providers/registry/pollinations/index.ts",
+    "probe": {
+     "outcome": "responds-200",
+     "status": 200
+    }
+   },
    "authType": "api-key",
    "description": "Free keyless tier: openai, openai-fast, openai-large, qwen-coder, mistral, deepseek, grok, gemini-flash-lite-3.1, perplexity-fast, perplexity-reasoning. Premium models (claude, gemini, midijourney) re",
    "poolKeys": [
@@ -23156,6 +24566,17 @@
    "id": "predibase",
    "name": "Predibase",
    "websiteUrl": "https://predibase.com",
+   "baseUrl": "https://serving.app.predibase.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "unreachable"
+    }
+   },
    "authType": "api-key",
    "description": "$25 free trial credits (30-day validity)",
    "poolKeys": [
@@ -23209,6 +24630,18 @@
    "id": "reka",
    "name": "Reka",
    "websiteUrl": "https://docs.reka.ai/chat/overview",
+   "baseUrl": "https://api.reka.ai/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "$10/month recurring free API credits",
    "poolKeys": [
@@ -23287,6 +24720,18 @@
    "id": "stepfun",
    "name": "StepFun",
    "websiteUrl": "https://stepfun.com",
+   "baseUrl": "https://api.stepfun.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Free Step-2 models. Chinese AI company.",
    "poolKeys": [
@@ -23340,6 +24785,18 @@
    "id": "uncloseai",
    "name": "UncloseAI",
    "websiteUrl": "https://uncloseai.com",
+   "baseUrl": "https://hermes.ai.unturf.com/v1",
+   "baseUrlProvenance": {
+    "source": "own-registry",
+    "confidence": "high",
+    "verifiedAt": 1797686491,
+    "kind": "api-root",
+    "evidenceUrl": "src/registry.rs",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    }
+   },
    "authType": "api-key",
    "description": "Free forever — no signup, no credit card. OpenAI-compatible endpoints.",
    "source": "ts-omniroute",

@@ -144,9 +144,13 @@ pub(crate) fn render_provider(
     };
     obj.insert("resolvedBaseUrl".into(), json!(resolved));
     obj.insert("resolvedBaseUrlSource".into(), json!(resolved_source));
+    let requires_executor = crate::free_catalog_discovery::requires_executor(provider);
+    obj.insert("requiresExecutor".into(), json!(requires_executor));
     obj.insert(
         "baseUrlUnknownReason".into(),
-        if resolved.is_none() {
+        if requires_executor {
+            json!("executor-only provider: its endpoint is a web/CLI session integration, not an OpenAI-compatible API root; onboarding needs a dedicated executor, not an operator-supplied base URL")
+        } else if resolved.is_none() {
             json!("no base URL in the catalog sources and the provider is not in the gateway registry; the operator must supply one at onboarding")
         } else {
             Value::Null

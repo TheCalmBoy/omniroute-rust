@@ -216,6 +216,66 @@ fn default_status() -> String {
     "unknown".to_string()
 }
 
+/// How a catalogued `baseUrl` was found and how much to trust it
+/// (base-URL discovery pipeline, `src/free_catalog_discovery.rs`).
+/// `source`: `own-registry` | `ts-registry` | `mnfst` | `models.dev` |
+/// `catalog-evidence` | `manual`. `confidence`: `high` (>=2 sources
+/// agree, or an unauthenticated probe verified/auth-required) |
+/// `medium` (single registry source) | `low` (single third-party
+/// listing). `kind`: `api-root` (onboardable OpenAI-compatible root) |
+/// `executor` (nonstandard endpoint; a base URL alone cannot onboard
+/// it). Losing candidates from a source conflict stay in `alternates`
+/// instead of being silently dropped.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BaseUrlProvenance {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub confidence: String,
+    /// Unix seconds of the last unauthenticated verification probe;
+    /// `None` when never probed (executor / ToS-avoid / offline seed).
+    #[serde(default)]
+    pub verified_at: Option<i64>,
+    #[serde(default = "default_base_url_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub evidence_url: Option<String>,
+    #[serde(default)]
+    pub probe: Option<BaseUrlProbe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternates: Vec<BaseUrlAlternate>,
+}
+
+fn default_base_url_kind() -> String {
+    "api-root".to_string()
+}
+
+/// One unauthenticated `GET {root}/models` verification outcome:
+/// `verified-models` | `responds-200` | `auth-required` | `http-<code>`
+/// | `unreachable` | `skipped`. A failed probe lowers confidence; it
+/// never silently drops a sourced candidate.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BaseUrlProbe {
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub status: Option<u16>,
+}
+
+/// A candidate that lost a source-trust conflict, kept for audit.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BaseUrlAlternate {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default = "default_base_url_kind")]
+    pub kind: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogProvider {
@@ -239,6 +299,15 @@ pub struct CatalogProvider {
     /// (phase 2) resolves it from the registry/connection instead.
     #[serde(default)]
     pub base_url: Option<String>,
+    /// Provenance/confidence for `base_url` (discovery pipeline);
+    /// `None` for entries no source has vouched for yet.
+    #[serde(default)]
+    pub base_url_provenance: Option<BaseUrlProvenance>,
+    /// Documented anonymous credential for keyless providers that
+    /// still expect a literal key (AI Horde `0000000000`). Public by
+    /// design — never an operator secret.
+    #[serde(default)]
+    pub anonymous_api_key: Option<String>,
     /// `api-key` | `oauth` | `none` | `cookie` | `unknown`.
     #[serde(default = "default_auth_type")]
     pub auth_type: String,
@@ -246,6 +315,13 @@ pub struct CatalogProvider {
     pub description: Option<String>,
     #[serde(default)]
     pub tos: Option<String>,
+    /// Why the ToS posture is what it is (seeded for `avoid`
+    /// providers), so the UI never shows a bare unexplained tag.
+    #[serde(default)]
+    pub tos_reason: Option<String>,
+    /// Source for `tos_reason` (terms page or classifying catalog).
+    #[serde(default)]
+    pub tos_evidence_url: Option<String>,
     #[serde(default)]
     pub gates: Vec<String>,
     #[serde(default)]
@@ -550,6 +626,14 @@ fn merge_provider(base: &mut CatalogProvider, over: &CatalogProvider, provenance
     }
     if over.base_url.is_some() {
         base.base_url = over.base_url.clone();
+        // Provenance describes a specific URL: a restated URL without
+        // fresh provenance must not inherit the old URL's vouching.
+        base.base_url_provenance = over.base_url_provenance.clone();
+    } else if over.base_url_provenance.is_some() {
+        base.base_url_provenance = over.base_url_provenance.clone();
+    }
+    if over.anonymous_api_key.is_some() {
+        base.anonymous_api_key = over.anonymous_api_key.clone();
     }
     if over.auth_type != "unknown" {
         base.auth_type = over.auth_type.clone();
@@ -559,6 +643,12 @@ fn merge_provider(base: &mut CatalogProvider, over: &CatalogProvider, provenance
     }
     if over.tos.is_some() {
         base.tos = over.tos.clone();
+    }
+    if over.tos_reason.is_some() {
+        base.tos_reason = over.tos_reason.clone();
+    }
+    if over.tos_evidence_url.is_some() {
+        base.tos_evidence_url = over.tos_evidence_url.clone();
     }
     if !over.gates.is_empty() {
         base.gates = over.gates.clone();
@@ -1497,11 +1587,14 @@ mod tests {
         let merged = merge(baseline(), None, None);
         let find = |id: &str| merged.providers.iter().find(|p| p.id == id).unwrap();
 
-        // Keyless category is not the same fact as authType none.
+        // AI Horde: keyless category and a documented anonymous key,
+        // so no operator key is required (discovery corrected the
+        // seed's api-key authType).
         let horde = find("aihorde");
         assert!(horde.categories.iter().any(|c| c == "keyless"));
-        assert_eq!(key_required(horde), Some(true));
-        assert!(provider_tags(horde).contains(&"key-required".to_string()));
+        assert_eq!(horde.anonymous_api_key.as_deref(), Some("0000000000"));
+        assert_eq!(key_required(horde), Some(false));
+        assert!(provider_tags(horde).contains(&"no-key".to_string()));
         let llm7 = find("llm7");
         assert_eq!(key_required(llm7), Some(false));
         assert!(provider_tags(llm7).contains(&"no-key".to_string()));
@@ -1579,7 +1672,10 @@ mod tests {
             quota.unknown_reason.as_deref().unwrap().contains("retired"),
             "{quota:?}"
         );
-        assert!(agnes.base_url.is_none(), "catalog states no Agnes base URL");
+        // Base-URL discovery filled Agnes from a named source with
+        // provenance, even though every model is retired.
+        assert!(agnes.base_url.is_some(), "discovery fills Agnes base URL");
+        assert!(agnes.base_url_provenance.is_some());
 
         // A stated card gate wins over no-card prose; silence is null.
         let file = file(
@@ -1678,6 +1774,49 @@ mod tests {
         sort_providers(&mut by_name, "name");
         let names: Vec<String> = by_name.iter().map(|p| p.name.to_lowercase()).collect();
         assert!(names.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn baseline_base_url_discovery_coverage_and_tos_reasons() {
+        let merged = merge(baseline(), None, None);
+        let with_url = merged.providers.iter().filter(|p| p.base_url.is_some()).count();
+        assert!(
+            with_url >= 120,
+            "discovery fills nearly every provider, got {with_url}/{}",
+            merged.providers.len()
+        );
+        for p in &merged.providers {
+            if p.base_url.is_some() {
+                let prov = p
+                    .base_url_provenance
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{} has baseUrl without provenance", p.id));
+                assert!(!prov.source.is_empty() && !prov.confidence.is_empty(), "{}", p.id);
+            }
+            if p.tos.as_deref() == Some("avoid") {
+                assert!(p.tos_reason.is_some(), "{} avoid without reason", p.id);
+                assert!(p.tos_evidence_url.is_some(), "{} avoid without evidence", p.id);
+            }
+        }
+        // The evidence carry-over bug: DuckDuckGo must not carry
+        // doubao's volcengine evidence URL.
+        let ddg = merged.providers.iter().find(|p| p.id == "duckduckgo-web").unwrap();
+        assert!(
+            !ddg.evidence_urls.iter().any(|u| u.contains("volcengine")),
+            "ddg evidence: {:?}",
+            ddg.evidence_urls
+        );
+        assert_eq!(
+            ddg.base_url_provenance.as_ref().map(|p| p.kind.as_str()),
+            Some("executor")
+        );
+        // agy is the one provider with no literal endpoint.
+        let agy = merged.providers.iter().find(|p| p.id == "agy").unwrap();
+        assert!(agy.base_url.is_none());
+        assert_eq!(
+            agy.base_url_provenance.as_ref().map(|p| p.kind.as_str()),
+            Some("executor")
+        );
     }
 
 }

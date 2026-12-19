@@ -25,6 +25,27 @@ Sources (all fetched by hand, never scraped at runtime):
                        note for provider ids we already know.
   --manual FILE        tools/free-catalog/manual.json: hand-curated entries
                        neither seed carries (100milionseek, TokenRouter).
+  --ts-tos FILE        cheaper-inference/OmniRoute
+                       open-sse/config/freeTierCatalog.ts (MIT): FREE_TIER_TOS
+                       verdicts with cited reasons, harvested as
+                       tosReason/tosEvidenceUrl for avoid providers.
+  --ts-registry-dir D  directory of TS provider registry files
+                       (<id>/index.ts, nested ids under alibaba/cn etc.),
+                       the endpoint half of the TS catalog (MIT).
+  --own-registry FILE  this repo's src/registry.rs (entry() base URLs).
+  --models-dev FILE    models.dev api.json (MIT data), provider.api.
+  --probe              verify each filled api-root with one
+                       unauthenticated GET {root}/models (no key, no
+                       chat request; skipped for ToS-avoid/executor).
+
+Base-URL discovery (mirrors src/free_catalog_discovery.rs; keep the
+tables in sync): candidates in trust order own-registry > ts-registry
+> mnfst > catalog-evidence (/models evidence URL implies its root) >
+models.dev. Only known chat suffixes are stripped; nonstandard
+endpoints classify as executor, never a fake OpenAI root. Manual
+baseUrls win outright. Every filled URL carries baseUrlProvenance
+{source, confidence, verifiedAt, kind, evidenceUrl, probe,
+alternates}; conflicts keep the losing candidate as an alternate.
 
 Merge rules at generation time (the runtime merge in src/free_catalog.rs is
 a separate, later layer: baseline <- sync overlay <- local overrides):
@@ -53,9 +74,14 @@ Usage:
 """
 
 import argparse
+import concurrent.futures
 import json
+import os
 import re
 import sys
+import time
+import urllib.error
+import urllib.request
 from collections import Counter, OrderedDict
 
 # mnfst display name -> catalog provider id. Most match the TS baseline ids;
@@ -118,6 +144,179 @@ def ts_category(free_type, credit_tokens):
 CATEGORY_RANK = {"keyless": 0, "permanent": 1, "credits": 2, "trial": 3, "unknown": 4}
 TOS_RANK = {"avoid": 0, "caution": 1, "ambiguous": 2, "unknown": 3, "ok": 4}
 
+# --- base-URL discovery tables (mirror src/free_catalog_discovery.rs) ---
+TS_NESTED_PATHS = {"alibaba-cn": "alibaba/cn", "agnes-cn": "agnes/cn",
+                   "glm-cn": "glm/cn", "siliconflow-cn": "siliconflow"}
+EXECUTOR_HINTS = ("duckchat", "generateAssistantResponse",
+                  "aiplatform.googleapis.com/v1/projects")
+CHAT_SUFFIXES = ("/chat/completions", "/messages", "/responses")
+EXECUTOR_ONLY_IDS = {"agy", "duckduckgo-web", "huggingchat", "kiro",
+                     "muse-spark-web", "t3-web", "vertex"}
+TS_TOS_EVIDENCE_URL = ("https://github.com/cheaper-inference/OmniRoute/blob/main/"
+                       "open-sse/config/freeTierCatalog.ts")
+# Bare avoid verdicts in TS FREE_TIER_TOS (no provider terms URL cited
+# there): the reason says so instead of inventing terms text.
+# DuckDuckGo cites its own terms. Mirrored in free_catalog_discovery.rs.
+TOS_AVOID_REASONS = {
+    "duckduckgo-web": (
+        "Duck.ai terms prohibit automated querying, developing or offering AI "
+        "services, and circumventing rate limits/safeguards, and there is no "
+        "public API; routing duckchat through this gateway is exactly the "
+        "prohibited use.",
+        "https://duckduckgo.com/duckai/privacy-terms"),
+    "muse-spark-web": (
+        "Web-session integration (meta.ai), not a public API. TS OmniRoute "
+        "FREE_TIER_TOS classifies it avoid: providers whose terms prohibit "
+        "routing through a self-hosted proxy or forbid non-personal use.",
+        TS_TOS_EVIDENCE_URL),
+    "t3-web": (
+        "Web-session integration (t3.chat), not a public API. TS OmniRoute "
+        "FREE_TIER_TOS classifies it avoid: providers whose terms prohibit "
+        "routing through a self-hosted proxy or forbid non-personal use.",
+        TS_TOS_EVIDENCE_URL),
+    "agy": (
+        "Antigravity CLI OAuth session integration, not a public API. TS "
+        "OmniRoute FREE_TIER_TOS classifies it avoid: providers whose terms "
+        "prohibit routing through a self-hosted proxy or forbid non-personal use.",
+        TS_TOS_EVIDENCE_URL),
+    "kiro": (
+        "Kiro/CodeWhisperer IDE session endpoint, not a public API. TS "
+        "OmniRoute FREE_TIER_TOS classifies it avoid: providers whose terms "
+        "prohibit routing through a self-hosted proxy or forbid non-personal use.",
+        TS_TOS_EVIDENCE_URL),
+}
+for _pid in ("iflytek", "nlpcloud", "ai21"):
+    TOS_AVOID_REASONS[_pid] = (
+        "TS OmniRoute FREE_TIER_TOS classifies it avoid (terms prohibit "
+        "routing through a self-hosted proxy or forbid non-personal use); "
+        "the source cites no provider terms URL, so this verdict is "
+        "catalog-sourced, not independently verified.",
+        TS_TOS_EVIDENCE_URL)
+
+
+def normalise_url(url):
+    """(root, kind) or None. Only known chat suffixes are stripped;
+    executor hints / templated URLs classify as executor untouched."""
+    if not url:
+        return None
+    url = url.strip().rstrip("/")
+    if not url.startswith(("https://", "http://")):
+        return None
+    if "{" in url or any(h in url for h in EXECUTOR_HINTS):
+        return url, "executor"
+    for suf in CHAT_SUFFIXES:
+        if url.endswith(suf):
+            return url[: -len(suf)], "api-root"
+    return url, "api-root"
+
+
+def make_candidate(source, raw, evidence_url, models_url=None):
+    norm = normalise_url(raw)
+    if not norm:
+        return None
+    root, kind = norm
+    return {"source": source, "raw": raw.strip().rstrip("/"), "root": root,
+            "kind": kind, "evidenceUrl": evidence_url, "modelsUrl": models_url}
+
+
+def parse_ts_tos(path):
+    """FREE_TIER_TOS entries -> {id: (verdict, reason, evidence_url)}.
+
+    The comment block above an entry carries the cited reason/terms
+    URL (e.g. '// https://cheapllm.shop/terms (2026-11-27): free
+    inference cannot be shared through a router.'). Bare entries get
+    (verdict, None, None) and fall back to TOS_AVOID_REASONS.
+    """
+    text = open(path, encoding="utf-8").read()
+    m = re.search(r"FREE_TIER_TOS[^=]*=\s*\{(.*?)\n\};", text, re.S)
+    if not m:
+        return {}
+    out = {}
+    comments = []
+    for line in m.group(1).splitlines():
+        stripped = line.strip()
+        if stripped.startswith("//"):
+            comments.append(stripped[2:].strip())
+            continue
+        entry = re.match(r'^(?:"([^"]+)"|(\w[\w-]*))\s*:\s*"(\w+)"', stripped)
+        if entry:
+            pid = entry.group(1) or entry.group(2)
+            verdict = entry.group(3)
+            reason = None
+            evidence = None
+            for comment in comments:
+                url = re.search(r'https?://[^\s\)\]]+', comment)
+                if url and evidence is None:
+                    evidence = url.group(0).rstrip(".,;")
+                text_part = re.sub(r'https?://[^\s\)\]]+', "", comment)
+                text_part = re.sub(r"\(\d{4}-\d{2}-\d{2}\)\s*:?", "", text_part)
+                text_part = text_part.strip(" :")
+                if text_part:
+                    reason = text_part if reason is None else reason + " " + text_part
+            out[pid] = (verdict, reason, evidence)
+            comments = []
+        elif stripped:
+            comments = []
+    return out
+
+
+def parse_own_registry(path):
+    text = open(path, encoding="utf-8").read()
+    return dict(re.findall(r'entry\(\s*"([^"]+)",\s*Format::\w+,\s*"([^"]+)"', text))
+
+
+def parse_ts_registry_file(path, evidence_url):
+    """One TS registry index.ts -> candidate/executor/anonymous key."""
+    text = open(path, encoding="utf-8").read()
+
+    def field(name):
+        m = re.search(name + r':\s*"([^"]+)"', text)
+        return m.group(1) if m else None
+
+    consts = dict(re.findall(r'const\s+(\w+)\s*=\s*"([^"]+)"', text))
+
+    def expand(u):
+        return re.sub(r"\$\{(\w+)\}", lambda m: consts.get(m.group(1), m.group(0)), u)
+
+    urls = []
+    for arr, single, tmpl in re.findall(
+            r'baseUrls?:\s*(?:\[([^\]]*)\]|"([^"]+)"|`([^`]+)`)', text):
+        urls += re.findall(r'"([^"]+)"', arr) if arr else [expand(single or tmpl)]
+    urls = [u for u in urls if u.startswith("http")]
+    executor = field("executor")
+    candidate = None
+    if urls:
+        candidate = make_candidate("ts-registry", urls[0], evidence_url,
+                                   models_url=field("modelsUrl"))
+        if candidate and candidate["kind"] == "api-root":
+            plain_chat = urls[0].rstrip("/").endswith(("/chat/completions", "/messages"))
+            if not plain_chat and executor not in (None, "default", "openai"):
+                candidate["kind"] = "executor"
+    return {"candidate": candidate, "executor": executor,
+            "authType": field("authType"),
+            "anonymousApiKey": field("anonymousApiKey")}
+
+
+def probe_root(root, models_url=None):
+    """One unauthenticated GET. Returns (outcome, status)."""
+    url = models_url or (root.rstrip("/") + "/models")
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "omniroute-catalog-discovery/0.1",
+                      "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            body = resp.read(65536)
+            try:
+                doc = json.loads(body)
+                n = len(doc.get("data", [])) if isinstance(doc, dict) else 0
+            except Exception:
+                n = 0
+            return ("verified-models" if n else "responds-200"), resp.status
+    except urllib.error.HTTPError as e:
+        return ("auth-required" if e.code in (401, 403) else f"http-{e.code}"), e.code
+    except Exception:
+        return "unreachable", None
+
 
 def parse_ts(path):
     """Parse FREE_MODEL_BUDGETS rows + curated date + evidence comments."""
@@ -128,6 +327,8 @@ def parse_ts(path):
     rows = []
     evidence_urls = []  # URLs from the comment block above the next row(s)
     previous_was_row = False
+    previous_provider = None
+    fresh_comment_block = False
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("//"):
@@ -136,14 +337,23 @@ def parse_ts(path):
                 # provider block; the previous block's evidence ends here.
                 evidence_urls = []
                 previous_was_row = False
+                fresh_comment_block = True
             for url in re.findall(r"https?://[^\s\"'\)\]]+", stripped):
                 evidence_urls.append(url.rstrip(".,;"))
             continue
         if stripped.startswith("{ provider:"):
             row = parse_ts_row(stripped)
+            if row["provider"] != previous_provider and not fresh_comment_block:
+                # Evidence resets when the provider id changes: a block
+                # with no comment of its own must not inherit the
+                # previous provider's evidence (the DuckDuckGo bug:
+                # doubao's volcengine URL attached to duckduckgo-web).
+                evidence_urls = []
             row["evidenceUrls"] = list(OrderedDict.fromkeys(evidence_urls))[:6]
             rows.append(row)
             previous_was_row = True
+            previous_provider = row["provider"]
+            fresh_comment_block = False
             continue
         if stripped:
             # A non-comment, non-row line (imports, the array header, …)
@@ -151,6 +361,8 @@ def parse_ts(path):
             # not evidence for the first provider.
             evidence_urls = []
             previous_was_row = False
+            previous_provider = None
+            fresh_comment_block = False
     return curated_at, rows
 
 
@@ -276,9 +488,13 @@ def empty_provider(pid):
         "signupUrl": None,
         "websiteUrl": None,
         "baseUrl": None,
+        "baseUrlProvenance": None,
+        "anonymousApiKey": None,
         "authType": "unknown",
         "description": None,
         "tos": None,
+        "tosReason": None,
+        "tosEvidenceUrl": None,
         "gates": [],
         "poolKeys": [],
         "evidenceUrls": [],
@@ -313,6 +529,12 @@ def main():
     ap.add_argument("--mnfst-sources")
     ap.add_argument("--providers")
     ap.add_argument("--manual")
+    ap.add_argument("--ts-tos", help="TS freeTierCatalog.ts (FREE_TIER_TOS reasons)")
+    ap.add_argument("--ts-registry-dir", help="dir of TS registry <id>/index.ts files")
+    ap.add_argument("--own-registry", help="this repo's src/registry.rs")
+    ap.add_argument("--models-dev", help="models.dev api.json")
+    ap.add_argument("--probe", action="store_true",
+                    help="unauthenticated GET {root}/models per filled api-root")
     ap.add_argument("--generated-at", required=True,
                     help="ISO date this baseline was generated (kept explicit for reproducibility)")
     ap.add_argument("--out", required=True)
@@ -496,10 +718,12 @@ def main():
 
     # ---- manual entries ----------------------------------------------------
     manual_count = 0
+    manual_ids = set()
     if args.manual:
         manual = json.load(open(args.manual, encoding="utf-8"))
         for entry in manual.get("providers", []):
             pid = entry["id"]
+            manual_ids.add(pid)
             p = get_provider(pid)
             # Manual curation is the freshest word on these providers.
             p["name"] = entry.get("name") or p["name"]
@@ -547,6 +771,161 @@ def main():
                 else:
                     p["models"].append(model)
                 manual_count += 1
+
+
+    # ---- base-URL discovery + ToS-avoid reasons ---------------------------
+    # Mirrors src/free_catalog_discovery.rs. Manual baseUrls win outright;
+    # otherwise trust order own > ts-registry > mnfst > evidence >
+    # models.dev, conflicts keep the loser as an alternate.
+    own_registry = parse_own_registry(args.own_registry) if args.own_registry else {}
+    models_dev = {}
+    if args.models_dev:
+        doc = json.load(open(args.models_dev, encoding="utf-8"))
+        models_dev = {pid: entry.get("api") for pid, entry in doc.items()
+                      if isinstance(entry, dict)}
+    ts_tos = parse_ts_tos(args.ts_tos) if args.ts_tos else {}
+    mnfst_base = {}
+    for entry in mnfst.get("providers", []):
+        pid = MNFST_IDS.get(entry["name"])
+        if pid and entry.get("baseUrl"):
+            mnfst_base[pid] = entry["baseUrl"]
+
+    def provider_tos(p):
+        if p["tos"]:
+            return p["tos"]
+        values = [m["tos"] for m in p["models"]
+                  if m["status"] == "active" and m.get("tos")]
+        return min(values, key=lambda t: TOS_RANK.get(t, 99)) if values else None
+
+    pending_probe = []  # (provider, chosen, candidates)
+    for p in providers.values():
+        pid = p["id"]
+        if provider_tos(p) == "avoid":
+            harvested = ts_tos.get(pid)
+            if harvested and harvested[1]:
+                p["tosReason"] = harvested[1]
+                p["tosEvidenceUrl"] = harvested[2] or TS_TOS_EVIDENCE_URL
+            elif pid in TOS_AVOID_REASONS:
+                p["tosReason"], p["tosEvidenceUrl"] = TOS_AVOID_REASONS[pid]
+
+        candidates = []
+        if pid in own_registry:
+            cand = make_candidate("own-registry", own_registry[pid], "src/registry.rs")
+            if cand:
+                candidates.append(cand)
+        executor_hint = None
+        if args.ts_registry_dir:
+            rel = TS_NESTED_PATHS.get(pid, pid)
+            ts_path = os.path.join(args.ts_registry_dir, rel, "index.ts")
+            if os.path.exists(ts_path):
+                evidence = ("https://github.com/cheaper-inference/OmniRoute/blob/main/"
+                            f"open-sse/config/providers/registry/{rel}/index.ts")
+                ts_entry = parse_ts_registry_file(ts_path, evidence)
+                executor_hint = ts_entry["executor"]
+                if ts_entry["candidate"]:
+                    candidates.append(ts_entry["candidate"])
+                if ts_entry["anonymousApiKey"]:
+                    # Documented anonymous credential (AI Horde): no
+                    # operator key required, whatever the seed auth says.
+                    p["anonymousApiKey"] = ts_entry["anonymousApiKey"]
+                    p["authType"] = "none"
+        if pid in mnfst_base:
+            cand = make_candidate(
+                "mnfst", mnfst_base[pid],
+                "https://github.com/mnfst/awesome-free-llm-apis")
+            if cand:
+                candidates.append(cand)
+        for url in p["evidenceUrls"]:
+            trimmed = url.rstrip("/")
+            if trimmed.endswith("/models") and trimmed.startswith("http"):
+                candidates.append({
+                    "source": "catalog-evidence", "raw": trimmed,
+                    "root": trimmed[: -len("/models")], "kind": "api-root",
+                    "evidenceUrl": trimmed, "modelsUrl": trimmed})
+                break
+        if models_dev.get(pid):
+            cand = make_candidate("models.dev", models_dev[pid],
+                                  "https://models.dev/api.json")
+            if cand:
+                candidates.append(cand)
+
+        if pid in manual_ids and p["baseUrl"]:
+            norm = normalise_url(p["baseUrl"])
+            p["baseUrlProvenance"] = {
+                "source": "manual", "confidence": "high", "verifiedAt": None,
+                "kind": norm[1] if norm else "api-root",
+                "evidenceUrl": "tools/free-catalog/manual.json",
+                "probe": None, "alternates": []}
+            chosen = {"root": p["baseUrl"], "kind": p["baseUrlProvenance"]["kind"],
+                      "modelsUrl": None}
+            pending_probe.append((p, chosen, candidates))
+            continue
+
+        chosen = next((c for c in candidates if c["kind"] == "api-root"),
+                      candidates[0] if candidates else None)
+        if chosen and "{" not in chosen["raw"]:
+            # Templated candidate extending the chosen root (Cloudflare
+            # {account_id}) is the honest endpoint; the dynamic prefix
+            # alone would onboard a broken root.
+            templated = next(
+                (c for c in candidates
+                 if c["kind"] == "executor" and "{" in c["raw"]
+                 and c["raw"].startswith(chosen["root"] + "/")), None)
+            if templated:
+                chosen = templated
+        if chosen is None:
+            if executor_hint or pid in EXECUTOR_ONLY_IDS:
+                rel = TS_NESTED_PATHS.get(pid, pid)
+                p["baseUrlProvenance"] = {
+                    "source": "ts-registry", "confidence": "medium",
+                    "verifiedAt": None, "kind": "executor",
+                    "evidenceUrl": ("https://github.com/cheaper-inference/OmniRoute/"
+                                    f"blob/main/open-sse/config/providers/registry/{rel}/index.ts"),
+                    "probe": {"outcome": "skipped", "status": None},
+                    "alternates": []}
+            continue
+        p["baseUrl"] = chosen["root"]
+        alternates = []
+        for cand in candidates:
+            if cand["root"] != chosen["root"] and not any(
+                    a["source"] == cand["source"] and a["root"] == cand["root"]
+                    for a in alternates):
+                alternates.append({"source": cand["source"], "root": cand["root"],
+                                   "kind": cand["kind"]})
+        p["baseUrlProvenance"] = {
+            "source": chosen["source"], "confidence": None, "verifiedAt": None,
+            "kind": chosen["kind"], "evidenceUrl": chosen["evidenceUrl"],
+            "probe": None, "alternates": alternates}
+        pending_probe.append((p, chosen, candidates))
+
+    if args.probe:
+        def do_probe(item):
+            p, chosen, _ = item
+            if chosen["kind"] != "api-root" or provider_tos(p) == "avoid":
+                return item, ("skipped", None)
+            return item, probe_root(chosen["root"], chosen.get("modelsUrl"))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+            for (p, chosen, candidates), (outcome, status) in ex.map(do_probe, pending_probe):
+                prov = p["baseUrlProvenance"]
+                prov["probe"] = {"outcome": outcome, "status": status}
+                if outcome != "skipped":
+                    prov["verifiedAt"] = int(time.time())
+    for p, chosen, candidates in pending_probe:
+        prov = p["baseUrlProvenance"]
+        if prov["source"] == "manual":
+            continue
+        agree = len({c["source"] for c in candidates
+                     if c["root"] == chosen["root"] and c["kind"] == chosen["kind"]}) >= 2
+        outcome = (prov.get("probe") or {}).get("outcome")
+        if agree or outcome in ("verified-models", "auth-required"):
+            prov["confidence"] = "high"
+        elif prov["source"] in ("own-registry", "ts-registry"):
+            prov["confidence"] = "medium"
+        else:
+            prov["confidence"] = "low"
+        if not prov["alternates"]:
+            del prov["alternates"]
 
     # ---- derive provider-level fields --------------------------------------
     for p in providers.values():
@@ -628,6 +1007,22 @@ def main():
                 "models": count_models(source="mnfst"),
             },
             {
+                "id": "ts-registry",
+                "name": "OmniRoute (TypeScript) provider registry (base URLs)",
+                "url": "https://github.com/cheaper-inference/OmniRoute/tree/main/open-sse/config/providers/registry",
+                "license": "MIT",
+                "curatedAt": curated_at,
+                "models": 0,
+            },
+            {
+                "id": "models.dev",
+                "name": "models.dev provider directory (base URLs)",
+                "url": "https://models.dev/api.json",
+                "license": "MIT",
+                "curatedAt": args.generated_at,
+                "models": 0,
+            },
+            {
                 "id": "manual",
                 "name": "Hand-curated entries (tools/free-catalog/manual.json)",
                 "url": None,
@@ -662,6 +1057,18 @@ def main():
     print(f"active providers by category: "
           f"{dict(Counter(p['category'] for p in ordered if p['status'] == 'active'))}")
     print(f"manual models: {manual_count}")
+    with_url = [p for p in ordered if p.get("baseUrl")]
+    kinds = Counter((p.get("baseUrlProvenance") or {}).get("kind") for p in ordered)
+    confidences = Counter((p.get("baseUrlProvenance") or {}).get("confidence")
+                          for p in with_url)
+    probes = Counter(((p.get("baseUrlProvenance") or {}).get("probe") or {}).get("outcome")
+                     for p in ordered)
+    print(f"baseUrl coverage: {len(with_url)}/{len(ordered)} kinds={dict(kinds)} "
+          f"confidence={dict(confidences)} probes={dict(probes)}")
+    print("executor-kind:", sorted(
+        p["id"] for p in ordered
+        if (p.get("baseUrlProvenance") or {}).get("kind") == "executor"))
+    print("no endpoint:", sorted(p["id"] for p in ordered if not p.get("baseUrl")))
     print(f"wrote {args.out}")
 
 

@@ -142,6 +142,19 @@ fn write_local_catalog(dir: &std::path::Path, upstream_base: &str) {
                 ]
             },
             {
+                "id": "anonfree",
+                "name": "Anonymous Free",
+                "category": "keyless",
+                "categories": ["keyless"],
+                "baseUrl": upstream_base,
+                "authType": "api-key",
+                "anonymousApiKey": "0000000000",
+                "status": "active",
+                "models": [
+                    {"id": "ok-model", "category": "keyless", "status": "active"}
+                ]
+            },
+            {
                 "id": "keylessfree",
                 "name": "Keyless Free",
                 "category": "keyless",
@@ -532,4 +545,50 @@ async fn colliding_catalog_slug_falls_back_instead_of_400() {
         assert_eq!(status, 200, "{asked}: {detail}");
         assert_eq!(detail["provider"]["id"], "cf", "{asked}");
     }
+}
+
+#[tokio::test]
+async fn executor_only_and_anonymous_key_states_are_distinct() {
+    let (upstream, _calls) = spawn_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_local_catalog(dir.path(), &upstream);
+    let state = test_state(dir.path().to_path_buf());
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+
+    // Executor-only (t3-web, cookie auth in the baseline): preview
+    // renders the requiresExecutor state instead of demanding a base
+    // URL, and add refuses with the executor reason.
+    let preview_url = format!("{gw}/v1/free-catalog/providers/t3-web/onboarding/preview");
+    let add_url = format!("{gw}/v1/free-catalog/providers/t3-web/onboarding/add");
+    let (status, body, _) = post(&client, &preview_url, Some(MASTER), json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["requiresExecutor"], true);
+    assert_eq!(body["requiresBaseUrl"], false);
+    assert_eq!(body["baseUrl"], Value::Null);
+    let (status, body, _) = post(&client, &add_url, Some(MASTER), json!({})).await;
+    assert_eq!(status, 422, "{body}");
+    assert!(
+        body["error"]["message"].as_str().unwrap().contains("executor-only"),
+        "{body}"
+    );
+    assert!(state.provider_connections.all_unmasked().is_empty());
+
+    // Documented anonymous key: no operator key needed even though
+    // the catalog authType still says api-key; the stored connection
+    // carries the anonymous credential.
+    let preview_url = format!("{gw}/v1/free-catalog/providers/anonfree/onboarding/preview");
+    let add_url = format!("{gw}/v1/free-catalog/providers/anonfree/onboarding/add");
+    // probe:false — the mock upstream only accepts PROVIDER_KEY; this
+    // test is about key wiring, not probe verdicts.
+    let body = json!({"allowInternal": true, "probe": false, "discover": false});
+    let (status, preview, _) = post(&client, &preview_url, Some(MASTER), body.clone()).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["requiresApiKey"], false);
+    assert_eq!(preview["requiresExecutor"], false);
+    let (status, added, _) = post(&client, &add_url, Some(MASTER), body).await;
+    assert_eq!(status, 201, "{added}");
+    let conns = state.provider_connections.all_unmasked();
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].api_key.as_deref(), Some("0000000000"));
 }

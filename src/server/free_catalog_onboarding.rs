@@ -15,10 +15,17 @@
 //!   not in the catalog are reported, never auto-added — nothing here
 //!   proves an unlisted model is free.
 //! * A base URL is never guessed: operator-supplied, else the existing
-//!   connection's, else the catalog's, else the registry default for a
-//!   provider the gateway already knows. 74 of 95 active baseline
-//!   providers have no catalogued base URL; those need the operator to
-//!   supply one (`requiresBaseUrl` in the preview, 422 on add).
+//!   connection's, else the catalog's (filled by base-URL discovery
+//!   with provenance), else the registry default for a provider the
+//!   gateway already knows. The rare provider with no sourced endpoint
+//!   needs the operator to supply one (`requiresBaseUrl` in the
+//!   preview, 422 on add). Executor-only providers (web/CLI session
+//!   endpoints) are a distinct state — `requiresExecutor` in the
+//!   preview, 422 on add — because no base URL + key pair can onboard
+//!   them; an operator-supplied endpoint (their own proxy) still can.
+//! * Keyless providers with a documented anonymous credential (AI
+//!   Horde) onboard with that literal key when the operator supplies
+//!   none; a real account key still wins.
 //! * The operator's key is never logged, audited, or returned (masked
 //!   only), and upstream error snippets are scrubbed of it before they
 //!   reach a response. Discovery/probe traffic leaves through the same
@@ -899,7 +906,8 @@ async fn run(
             ),
         );
     }
-    if matches!(provider.auth_type.as_str(), "oauth" | "cookie") {
+    let executor_only = crate::free_catalog_discovery::requires_executor(provider);
+    if matches!(provider.auth_type.as_str(), "oauth" | "cookie") && !executor_only {
         return err(
             422,
             format!(
@@ -976,8 +984,11 @@ async fn run(
             "existing-connection",
             target.as_ref().and_then(|c| c.base_url.clone()),
         ),
-        ("catalog", provider.base_url.clone()),
-        ("registry", registry_base),
+        (
+            "catalog",
+            if executor_only { None } else { provider.base_url.clone() },
+        ),
+        ("registry", if executor_only { None } else { registry_base }),
     ];
     let mut base_url: Option<String> = None;
     let mut base_url_source: Option<&str> = None;
@@ -1006,7 +1017,10 @@ async fn run(
             }
         }
     }
-    let requires_base_url = base_url.is_none();
+    // Executor-only with no operator/existing endpoint: the honest
+    // state is "executor required", never "supply a base URL".
+    let requires_executor = executor_only && base_url.is_none();
+    let requires_base_url = base_url.is_none() && !requires_executor;
     if let (Some(chosen), Some(catalog_base)) = (&base_url, &provider.base_url) {
         if host_of(chosen) != host_of(catalog_base) {
             warnings.push(
@@ -1023,12 +1037,25 @@ async fn run(
             return err(400, "apiKey looks like a placeholder; paste the provider key");
         }
     }
-    let effective_key: Option<String> = req.api_key.clone().or_else(|| {
-        target
-            .as_ref()
-            .and_then(|c| c.api_key.clone())
-            .filter(|k| crate::config::is_usable_api_key(k))
-    });
+    let effective_key: Option<String> = req
+        .api_key
+        .clone()
+        .or_else(|| {
+            target
+                .as_ref()
+                .and_then(|c| c.api_key.clone())
+                .filter(|k| crate::config::is_usable_api_key(k))
+        })
+        .or_else(|| provider.anonymous_api_key.clone());
+    if req.api_key.is_none()
+        && provider.anonymous_api_key.is_some()
+        && effective_key == provider.anonymous_api_key
+    {
+        warnings.push(
+            "using the provider's documented anonymous key; a real account key buys higher priority"
+                .to_string(),
+        );
+    }
     let requires_api_key = provider.auth_type != "none" && effective_key.is_none();
 
     let proxy_url = match &req.proxy_url {
@@ -1149,6 +1176,8 @@ async fn run(
             ProbeOutcome::skipped()
         } else if !req.probe {
             ProbeOutcome::unprobed("probing disabled for this call")
+        } else if requires_executor {
+            ProbeOutcome::unprobed("executor required; no OpenAI-compatible endpoint to probe")
         } else if requires_base_url {
             ProbeOutcome::unprobed("no base URL resolved yet")
         } else if requires_api_key {
@@ -1315,6 +1344,7 @@ async fn run(
             "baseUrl": base_url,
             "baseUrlSource": base_url_source,
             "requiresBaseUrl": requires_base_url,
+            "requiresExecutor": requires_executor,
             "requiresApiKey": requires_api_key,
             "authType": provider.auth_type,
             "signupUrl": provider.signup_url,
@@ -1338,6 +1368,14 @@ async fn run(
 
     if dry_run {
         return Json(base_response(false, false, Value::Null)).into_response();
+    }
+    if requires_executor {
+        return err(
+            422,
+            format!(
+                "free-catalog provider '{catalog_id}' is executor-only: its endpoint is a web/CLI session integration, not an OpenAI-compatible API, so a base URL + key cannot onboard it; it needs a dedicated executor (or pass baseUrl pointing at your own OpenAI-compatible proxy for it)"
+            ),
+        );
     }
     if requires_base_url {
         return err(
