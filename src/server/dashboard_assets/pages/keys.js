@@ -191,7 +191,16 @@
   border-bottom: 1px solid var(--table-cell-border);
   flex-wrap: wrap;
 }
-.keys-modal-bar .ui-search { flex: 1 1 200px; }
+.keys-modal-bar .ui-search { flex: 1 1 200px; min-width: 0; }
+.keys-modal-bar .ui-search input { min-width: 0; width: 100%; }
+/* app.css gives focused inputs their own border/bg, which doubles the
+   ui-search shell border; keep the ring on the shell instead. */
+#keys-page .ui-search input, #keys-dlg-root .ui-search input {
+  border: 0; background: none; outline: none; box-shadow: none;
+}
+#keys-page .ui-search:focus-within, #keys-dlg-root .ui-search:focus-within {
+  border-color: var(--color-primary);
+}
 .keys-count { font-size: var(--fs-2); color: var(--color-text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .keys-cols {
@@ -223,8 +232,8 @@
   color: var(--color-text-muted);
 }
 .keys-grouphead .ui-chip { margin-left: auto; letter-spacing: 0; text-transform: none; }
-.keys-opt {
-  display: flex; align-items: center; gap: var(--sp-2);
+label.keys-opt {
+  display: flex; width: 100%; box-sizing: border-box; align-items: center; gap: var(--sp-2);
   padding: 3px var(--sp-3);
   font-size: var(--fs-3);
   cursor: pointer;
@@ -242,7 +251,7 @@
 .keys-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--sp-2); }
 .keys-chip {
   display: inline-flex; align-items: center; gap: 2px;
-  height: 22px; padding: 0 3px 0 8px;
+  height: 26px; padding: 0 2px 0 8px;
   border: 1px solid var(--color-border);
   border-radius: 999px;
   background: var(--color-bg-alt);
@@ -251,7 +260,7 @@
 }
 .keys-chip button {
   display: inline-flex; align-items: center; justify-content: center;
-  width: 18px; height: 18px;
+  width: 24px; height: 24px;
   border: 0; border-radius: 999px;
   background: none; color: var(--color-text-muted);
   cursor: pointer;
@@ -266,7 +275,8 @@
 .keys-form .ui-seg { align-self: flex-start; }
 .keys-secret { display: flex; flex-direction: column; gap: var(--sp-3); }
 .keys-secret p { margin: 0; font-size: var(--fs-3); }
-.keys-secret .keys-key code { max-width: 100%; font-size: var(--fs-2); color: var(--color-text-main); }
+.keys-secret .keys-key code { max-width: 100%; min-width: 0; flex: 1; font-size: var(--fs-2); color: var(--color-text-main); }
+.keys-secret .keys-key .ui-btn { flex: none; }
 
 /* ── endpoints ────────────────────────────────────────────────────────── */
 .keys-epgroups { display: flex; flex-direction: column; gap: var(--sp-5); }
@@ -329,7 +339,9 @@
 
 /* ── responsive ───────────────────────────────────────────────────────── */
 @media (max-width: 860px) {
-  .keys-cols { grid-template-columns: minmax(0, 1fr); }
+  .keys-cols { grid-template-columns: minmax(0, 1fr); flex: none; overflow: visible; }
+  .keys-col { min-height: 0; }
+  .keys-scroll { flex: none; max-height: 240px; }
   .keys-col + .keys-col { border-left: 0; border-top: 1px solid var(--table-cell-border); }
   .keys-modal { max-height: 92vh; }
 }
@@ -356,7 +368,7 @@
   .keys-tbl td.keys-a { text-align: left; padding-top: var(--sp-2); }
   .keys-tbl td.keys-name-c { max-width: none; }
   .keys-tbl td.keys-created, .keys-tbl td.keys-used, .keys-tbl td.keys-expires { display: inline-flex; margin-right: var(--sp-3); }
-  .keys-tbl td.keys-created { align-items: center; gap: 4px; }
+  .keys-tbl td.keys-created, .keys-tbl td.keys-used, .keys-tbl td.keys-expires { align-items: center; gap: 4px; }
   .keys-cell-lbl { display: inline; color: var(--color-text-muted); font-size: var(--fs-1); }
   .keys-actions { opacity: 1; justify-content: flex-start; }
   .keys-key code { max-width: 100%; }
@@ -367,13 +379,14 @@
 }
 @media (max-width: 560px) {
   /* counts live in the footer on phones; labels collapse to icons */
-  .keys-seg button { padding: 0 var(--sp-2); }
+  .keys-seg button { padding: 0 4px; font-size: 11.5px; }
   .keys-seg-n { display: none; }
   .keys-new-lbl, .keys-fbtn-lbl { display: none; }
   .keys-toolbar .ui-btn { padding: 0 10px; }
   .keys-toolbar .ui-btn .material-symbols-outlined { font-size: 20px; }
   /* the status strip scrolls inside itself instead of pushing a third line;
      flex-basis 0 matters: with wrap on, a content-sized basis wraps first */
+  .keys-toolbar .ui-spacer { display: none; }
   .keys-seg { flex: 1 1 0; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .keys-seg::-webkit-scrollbar { display: none; }
 }
@@ -481,7 +494,7 @@
     return `<div class="keys-expiry-row">
         <input class="ui-input" type="datetime-local" id="${prefix}-expiry"
                value="${ms ? esc(toLocalInput(ms)) : ''}"${none ? ' disabled' : ''}
-               aria-label="${esc(aw('expiry', 'Expiry date and time'))}">
+               aria-label="${esc(aw('expiry', 'Expiry date and time'))}" aria-describedby="${prefix}-expiry-help">
         <label class="ui-check" for="${prefix}-noexpiry">
           <input type="checkbox" id="${prefix}-noexpiry"${none ? ' checked' : ''}>
           ${esc(aw('noExpiry', 'No expiry'))}
@@ -498,7 +511,7 @@
     const input = qs(root, '#' + prefix + '-expiry');
     const none = qs(root, '#' + prefix + '-noexpiry');
     const clear = qs(root, '#' + prefix + '-expiry-clear');
-    const sync = () => { if (input && none) input.disabled = none.checked; };
+    const sync = () => { if (input && none) input.disabled = none.checked; if (clear && none) clear.disabled = none.checked; };
     if (none) none.addEventListener('change', () => {
       sync();
       if (!none.checked && input && !input.value) {
@@ -576,6 +589,20 @@
     if (e.key === 'Escape') {
       e.stopPropagation();
       closeDialog();
+      return;
+    }
+    if (e.key !== 'Tab' || !dlg || !dlg.modal) return;
+    const focusable = qsa(dlg.modal,
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]),'
+      + ' textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')
+      .filter((el) => el.offsetParent !== null || el === document.activeElement);
+    if (!focusable.length) { e.preventDefault(); return; }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !dlg.modal.contains(document.activeElement))) {
+      e.preventDefault(); last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !dlg.modal.contains(document.activeElement))) {
+      e.preventDefault(); first.focus();
     }
   }
 
@@ -720,12 +747,23 @@
 
       const bareIds = () => Array.from(selModels).filter((v) => v.indexOf('/') < 0).sort();
 
+      function syncModeControls() {
+        const off = mode === 'all';
+        cols.classList.toggle('is-off', off);
+        // Dimmed-but-tabbable controls are a trap: in All mode the picker
+        // must be genuinely inert, including rows drawn after this runs.
+        qsa(cols, 'input, button').forEach((el) => { el.disabled = off; });
+        const clearBtn = qs(m, '#ks-clear');
+        if (clearBtn) clearBtn.disabled = off;
+        qEl.disabled = off;
+      }
+
       function setMode(next) {
         mode = next === 'restricted' ? 'restricted' : 'all';
         qsa(m, '#ks-mode button').forEach((b) => {
           b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
         });
-        cols.classList.toggle('is-off', mode === 'all');
+        syncModeControls();
         refresh();
       }
 
@@ -758,7 +796,7 @@
       function drawChips() {
         chipsEl.innerHTML = bareIds()
           .map((id) =>
-            `<span class="keys-chip">${esc(id)}<button type="button" data-bare="${esc(id)}"
+            `<span class="keys-chip">${esc(id)}<button type="button" data-bare="${esc(id)}"${mode === 'all' ? ' disabled' : ''}
                title="${esc(aw('remove', 'remove'))}" aria-label="${esc(aw('remove', 'remove'))} ${esc(id)}">${ICON('close')}</button></span>`)
           .join('');
       }
@@ -780,7 +818,14 @@
           return;
         }
         if (catalog.__error) {
-          modelsEl.innerHTML = `<div class="keys-addnote">${esc(aw('catalogError', 'The model catalogue could not be loaded — only saved entries are shown.'))}</div>`;
+          const saved = Array.from(selModels).filter((v) => v.indexOf('/') > 0).sort();
+          modelsEl.innerHTML =
+            `<div class="keys-addnote">${esc(aw('catalogError', 'The model catalogue could not be loaded — only saved entries are shown.'))}</div>`
+            + saved.map((id) =>
+              `<label class="keys-opt" data-search="${esc(id.toLowerCase())}">
+                 <input type="checkbox" data-kind="model" value="${esc(id)}" checked>
+                 <span class="m" title="${esc(id)}">${esc(id)}</span>
+               </label>`).join('');
           return;
         }
         const known = knownIds();
@@ -857,6 +902,7 @@
         drawModels();
         drawCombos();
         applyFilter();
+        syncModeControls();
         refresh();
       }
 
@@ -939,11 +985,11 @@
         Promise.resolve()
           .then(() => opts.loadCatalog())
           .then((c) => { catalog = c || { providers: [], combos: [] }; draw(); })
-          .catch(() => { catalog = { providers: [], combos: [], __error: true }; draw(); })
-          .then(() => { try { qEl.focus(); } catch (e) {} });
-      } else {
-        try { qEl.focus(); } catch (e) {}
+          .catch(() => { catalog = { providers: [], combos: [], __error: true }; draw(); });
       }
+      // Focus now, not when the catalogue lands: a late focus() would yank
+      // the keyboard away from wherever the operator already tabbed to.
+      try { qEl.focus(); } catch (e) {}
     }
 
     return modal;
@@ -1008,7 +1054,7 @@
                   aria-label="${esc(aw('reveal', 'Reveal the secret (audited)'))}">${ICON('lock')}</button>
         </div>
       </td>
-      <td>${scopeChip(k)}</td>
+      <td><span class="keys-cell-lbl">${esc(aw('permissions', 'Access'))} </span>${scopeChip(k)}</td>
       <td class="keys-created ui-muted ui-small"><span class="keys-cell-lbl">${esc(cw('created', 'created'))}</span> <span class="ui-num">${esc(fmtDate(k.created_at_ms))}</span></td>
       <td class="keys-expires ui-small"><span class="keys-cell-lbl">${esc(aw('expires', 'expires'))}</span> ${expiryCell(k)}</td>
       <td class="keys-used">
@@ -1101,7 +1147,7 @@
             </div>
           </span>
           <span class="ui-spacer"></span>
-          <button type="button" class="ui-btn primary" id="keys-new">${ICON('add')}<span class="keys-new-lbl">${esc(aw('newKey', 'New key'))}</span></button>
+          <button type="button" class="ui-btn primary" id="keys-new" title="${esc(aw('newKey', 'New key'))}" aria-label="${esc(aw('newKey', 'New key'))}">${ICON('add')}<span class="keys-new-lbl">${esc(aw('newKey', 'New key'))}</span></button>
         </div>
 
         <div class="keys-tblwrap">
@@ -1225,6 +1271,7 @@
            </td></tr>`;
         const b = qs(tbody, '[data-empty-new]');
         if (b) b.addEventListener('click', openCreate);
+        pagerEl.innerHTML = '';
         foot.textContent = '0 of 0 ' + cw('keys', 'keys');
         return;
       }
@@ -1238,10 +1285,16 @@
                <button type="button" class="ui-btn ghost" data-clear-filter>${esc(aw('clearFilters', 'Clear filters'))}</button>
              </div>
            </td></tr>`;
+        pagerEl.innerHTML = '';
         const b = qs(tbody, '[data-clear-filter]');
         if (b) b.addEventListener('click', () => {
           q = '';
           searchEl.value = '';
+          fRole = 'any';
+          fAccess = 'any';
+          pageNo = 0;
+          qsa(page, '#keys-f-role button').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.r === 'any')));
+          qsa(page, '#keys-f-access button').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.a === 'any')));
           setFilter('all');
         });
         foot.textContent = rows.length + ' of ' + all.length + ' ' + cw('keys', 'keys');
@@ -1292,6 +1345,7 @@
       qs(page, '#keys-f-clear').addEventListener('click', () => {
         fRole = 'any';
         fAccess = 'any';
+        pageNo = 0;
         qsa(roleEl, 'button').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.r === 'any')));
         qsa(accessEl, 'button').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.a === 'any')));
         draw();
@@ -1351,15 +1405,16 @@
         code.textContent = code.dataset.mask || code.textContent;
         code.classList.remove('is-shown');
         code.removeAttribute('title');
+        code.removeAttribute('role');
+        code.removeAttribute('tabindex');
+        code.removeAttribute('aria-label');
         code.onclick = null;
+        code.onkeydown = null;
         code.style.cursor = '';
         btn.setAttribute('aria-pressed', 'false');
         btn.querySelector('.material-symbols-outlined').textContent = 'lock';
         btn.title = aw('reveal', 'Reveal the secret (audited)');
-        return;
-      }
-      if (btn.dataset.dead === 'true') {
-        toast(btn.title, false);
+        btn.setAttribute('aria-label', btn.title);
         return;
       }
       btn.disabled = true;
@@ -1371,17 +1426,23 @@
         code.classList.add('is-shown');
         code.title = aw('copyHint', 'click to copy');
         code.style.cursor = 'pointer';
+        code.setAttribute('role', 'button');
+        code.setAttribute('tabindex', '0');
+        code.setAttribute('aria-label', cw('copy', 'Copy') + ' — ' + (tr.dataset.name || ''));
         code.onclick = () => { copyText(v.key, cw('copied', 'copied')); };
+        code.onkeydown = (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); copyText(v.key, cw('copied', 'copied')); }
+        };
         btn.setAttribute('aria-pressed', 'true');
         btn.querySelector('.material-symbols-outlined').textContent = 'lock_open';
         btn.title = aw('hide', 'Hide the secret');
+        btn.setAttribute('aria-label', btn.title);
       } catch (e) {
-        // Graceful degradation: the row keeps its masked value and says why.
+        // Keep the masked value and say why, but stay retryable: a transient
+        // failure must not brick reveal for this row until a page reload.
         const status = httpStatus(e);
-        btn.dataset.dead = 'true';
-        btn.classList.add('is-dead');
-        btn.title = aw('revealUnavailable', 'Reveal is unavailable here') + (status ? ` (HTTP ${status})` : '');
-        toast(btn.title + ' — ' + errText(e), false);
+        toast(aw('revealUnavailable', 'Reveal is unavailable here')
+          + (status ? ` (HTTP ${status})` : '') + ' — ' + errText(e), false);
       } finally {
         btn.disabled = false;
         btn.classList.remove('is-busy');
@@ -1626,7 +1687,7 @@
           const fresh = (v && v.api_key) || null;
           if (!fresh || !fresh.key) throw new Error('the new secret was not returned');
           await load();
-          showSecret({ title: aw('rotatedTitle', 'New secret for ' + entry.name), secret: fresh.key, id, canScope: false });
+          showSecret({ title: aw('rotatedTitle', 'New secret for ' + (entry.name || aw('untitled', 'untitled'))), secret: fresh.key, id, canScope: false });
         } catch (err) {
           btn.disabled = false;
           toast(errText(err), false);

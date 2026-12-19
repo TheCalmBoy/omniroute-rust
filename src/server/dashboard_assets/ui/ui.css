@@ -954,3 +954,87 @@ input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate
    input's ::after, so that span must not take layout space. */
 .ui-toggle > span { display: none; }
 .ui-toolbar .ui-field { min-width: min(180px,100%); }
+
+/* ── global a11y fixes (bug hunt) ──────────────────────────────────────────
+   Focus: the form redesign set outline:none on :focus, leaving only a 14%
+   accent halo (~1.3:1 against the surface) for keyboard users. Restore a
+   real ring for :focus-visible; mouse focus keeps the soft halo. */
+input[type="text"]:focus-visible, input[type="number"]:focus-visible,
+input[type="password"]:focus-visible, input[type="search"]:focus-visible,
+input[type="email"]:focus-visible, input[type="url"]:focus-visible,
+input[type="tel"]:focus-visible, input[type="date"]:focus-visible,
+input[type="time"]:focus-visible, input[type="datetime-local"]:focus-visible,
+select:focus-visible, textarea:focus-visible,
+.ui-input:focus-visible, .ui-select:focus-visible, .ui-textarea:focus-visible,
+.ui-cselect-btn:focus-visible {
+  outline: var(--ui-focus-ring); outline-offset: 1px;
+}
+/* listbox item: bg tint alone is too faint to track by keyboard */
+.ui-cselect-item:focus-visible { outline: var(--ui-focus-ring); outline-offset: -2px; }
+/* rings that their clipping parents would cut: seg has 2px padding,
+   a flush table wrap sits inside an overflow:hidden card */
+.ui-seg button:focus-visible { outline-offset: 0; }
+.ui-table-wrap:focus-visible { outline-offset: -2px; }
+/* control boundaries: --color-border (8% white) is ~1.2:1 against the card,
+   so unchecked boxes/fields are hard to locate; strengthen form controls */
+input[type="text"], input[type="number"], input[type="password"],
+input[type="search"], input[type="email"], input[type="url"], input[type="tel"],
+input[type="date"], input[type="time"], input[type="datetime-local"],
+select, textarea, .ui-input, .ui-select, .ui-textarea, .ui-cselect-btn,
+.ui-search, .ui-seg,
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input),
+input[type="radio"], .ui-switch input, .ui-toggle input {
+  border-color: color-mix(in srgb, var(--color-text-muted) 50%, transparent);
+}
+.ui-switch input:checked, .ui-toggle input:checked,
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):checked,
+input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate,
+input[type="radio"]:checked { border-color: var(--color-primary); }
+/* checked glyph is a hard-coded dark SVG stroke: on the light theme's dark
+   copper (#8f5d33, 3.33:1) and light red (#b42334, 2.85:1) it nearly
+   vanishes; light themes take a white glyph (5.55:1 / 6.5:1) */
+html[data-theme="light"] input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 6.5 4.8 9 10 3'/%3E%3C/svg%3E");
+}
+/* select chevron is hard-coded copper: 2.73:1 on the light field */
+html[data-theme="light"] select, html[data-theme="light"] .ui-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238f5d33' stroke-width='2.5' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+html[data-theme="light"][data-accent="red"] select,
+html[data-theme="light"][data-accent="red"] .ui-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23b42334' stroke-width='2.5' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+/* narrow: a nowrap toolbar clips its last controls off-card (settings Save
+   at 390px); wrap instead of squeeze, like combos/logs already do locally */
+@media (max-width: 720px) {
+  /* !important: page styles pin some toolbars nowrap by id (#st-toolbar) */
+  .ui-toolbar { flex-wrap: wrap !important; overflow: visible; row-gap: var(--sp-2); }
+  .ui-toolbar .ui-search { min-width: 0; }
+}
+/* a popover inside a toolbar must not be clipped by the toolbar's
+   overflow:hidden (the logs page already overrides this locally) */
+.ui-toolbar:has(.ui-popover) { overflow: visible; }
+.ui-popover { max-width: calc(100vw - 32px); }
+/* forced colours: custom boxes/switches keep a visible boundary and state */
+@media (forced-colors: active) {
+  input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input),
+  input[type="radio"], .ui-switch input, .ui-toggle input {
+    border: 1px solid ButtonText;
+  }
+  input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):checked,
+  .ui-switch input:checked, .ui-toggle input:checked {
+    background: Highlight; border-color: Highlight;
+  }
+  .ui-switch input::after, .ui-toggle input::after { background: ButtonText; }
+  .ui-switch input:checked::after, .ui-toggle input:checked::after { background: HighlightText; }
+  a:focus-visible, button:focus-visible, summary:focus-visible,
+  [tabindex]:focus-visible, input:focus-visible, select:focus-visible,
+  textarea:focus-visible { outline: 2px solid Highlight; }
+}
+/* search inner input: the global field rules (same specificity, later in
+   file) gave it its own border/background/min-height inside .ui-search */
+.ui-search input[type="search"], .ui-search input[type="text"] {
+  border: 0; background: transparent; box-shadow: none; min-height: 0; padding: 0;
+}
+.ui-search:focus-within { border-color: var(--color-primary); outline: var(--ui-focus-ring); outline-offset: 1px; }
+.ui-search input:focus-visible { outline: none; }

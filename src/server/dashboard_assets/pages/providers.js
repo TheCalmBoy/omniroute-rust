@@ -1587,65 +1587,65 @@
       }
 
       function Distribute({ g, reload }) {
-        const [usePool, setUsePool] = useState(true); const [rotate, setRotate] = useState(true);
+        // Pool mode is disabled fail-closed: GET /v1/proxies only ever
+        // returns masked URLs (host and credentials hidden), so writing
+        // one onto an account would store an undialable address while
+        // reporting success. It stays off until the gateway can
+        // distribute by pool id server-side. Manual URLs are the
+        // operator's own text, so they still work.
+        const [rotate, setRotate] = useState(true);
         const [list, setList] = useState(''); const [out, setOut] = useState(''); const [busy2, setBusy2] = useState(false);
-        const [poolInfo, setPoolInfo] = useState('Reading the pool…'); const [poolCount, setPoolCount] = useState(null);
-        const pool = async () => { try { const r = await api('/v1/proxies');
-          return arr(r && r.proxies).filter((x) => x && x.url && x.enabled !== false
-            && String(x.kind || '').toLowerCase() !== 'cf_relay'); } catch (e) { return []; } };
-        useEffect(() => { pool().then((pl) => { setPoolCount(pl.length); setPoolInfo(pl.length
-          ? pl.length + ' usable proxies in the pool. The pool is shared and reusable — '
-            + 'distributing here does not consume proxies or stop other providers using them.'
-          : 'Pool is empty — add proxies on the Proxies page, or untick "Use the proxy pool".'); }); }, []);
+        const targets = g.conns.filter((c) => c.enabled);
         const manualCount = list.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean).length;
-        const proxyCount = usePool ? poolCount : manualCount;
-        const preview = proxyCount && g.conns.length
+        const preview = manualCount && targets.length
           ? (rotate
-            ? g.conns.length + ' account(s) ÷ ' + proxyCount + ' prox' + (proxyCount === 1 ? 'y' : 'ies')
-              + ' — round-robin: each proxy carries '
-              + (Math.floor(g.conns.length / proxyCount) === Math.ceil(g.conns.length / proxyCount)
-                ? Math.ceil(g.conns.length / proxyCount)
-                : Math.floor(g.conns.length / proxyCount) + '–' + Math.ceil(g.conns.length / proxyCount))
-              + ' account(s)' + (g.conns.length > proxyCount
-                ? ' (more accounts than proxies is fine — proxies repeat)' : '')
-            : 'All ' + g.conns.length + ' account(s) share the first of ' + proxyCount + ' prox'
-              + (proxyCount === 1 ? 'y' : 'ies'))
+            ? targets.length + ' enabled account(s) \u00f7 ' + manualCount + ' prox' + (manualCount === 1 ? 'y' : 'ies')
+              + ' \u2014 round-robin: each proxy carries '
+              + (Math.floor(targets.length / manualCount) === Math.ceil(targets.length / manualCount)
+                ? Math.ceil(targets.length / manualCount)
+                : Math.floor(targets.length / manualCount) + '\u2013' + Math.ceil(targets.length / manualCount))
+              + ' account(s)' + (targets.length > manualCount
+                ? ' (more accounts than proxies is fine \u2014 proxies repeat)' : '')
+            : 'All ' + targets.length + ' enabled account(s) share the first of ' + manualCount + ' prox'
+              + (manualCount === 1 ? 'y' : 'ies'))
           : null;
         const go = async () => {
-          if (!g.conns.length) { setOut('No accounts on this provider.'); return; }
-          let urls = [];
-          if (usePool) { const pl = await pool();
-            if (!pl.length) { setOut('Proxy pool is empty.'); return; }
-            urls = pl.map((x) => x.url).sort(() => Math.random() - 0.5);
-          } else { urls = list.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
-            if (!urls.length) { setOut('Paste at least one proxy URL.'); return; } }
+          if (!targets.length) { setOut('No enabled accounts on this provider.'); return; }
+          const urls = list.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+          if (!urls.length) { setOut('Paste at least one proxy URL.'); return; }
+          if (urls.some((u) => u.includes('***') || u.includes('<unparsable-proxy>'))) {
+            setOut('One of those URLs is masked (it contains ***), so it cannot be dialled. '
+              + 'Paste the full proxy URL instead \u2014 nothing was changed.'); return; }
           setBusy2(true); let ok = 0, fail = 0;
-          for (let i = 0; i < g.conns.length; i++) {
-            try { await patchConn(g.conns[i].id, { proxy_url: rotate ? urls[i % urls.length] : urls[0] }); ok++; }
+          for (let i = 0; i < targets.length; i++) {
+            try { await patchConn(targets[i].id, { proxy_url: rotate ? urls[i % urls.length] : urls[0] }); ok++; }
             catch (e) { fail++; }
-            setOut('Applying… ' + (i + 1) + '/' + g.conns.length); }
-          setOut(ok + ' accounts updated' + (fail ? ' · ' + fail + ' failed' : '')
-            + ' · sticky per account until redistributed — not per-request rotation');
+            setOut('Applying\u2026 ' + (i + 1) + '/' + targets.length); }
+          setOut(ok + ' accounts updated' + (fail ? ' \u00b7 ' + fail + ' failed' : '')
+            + ' \u00b7 sticky per account until redistributed \u2014 not per-request rotation');
           setBusy2(false); reload(); };
         return html`<div class="pv2-stack">
-          <label class="pv2-check"><input type="checkbox" checked=${usePool}
-            onChange=${(e) => setUsePool(e.currentTarget.checked)} />Use the proxy pool</label>
-          <span class="ui-small ui-muted">${usePool ? poolInfo : 'Manual list — paste one URL per line.'}</span>
-          ${!usePool && html`<textarea class="ui-textarea" rows="3" spellcheck="false"
+          <label class="pv2-check"><input type="checkbox" checked=${false} disabled
+            aria-describedby="pv2-pool-off" />Use the proxy pool</label>
+          <span class="ui-small ui-muted" id="pv2-pool-off">Pool distribute is off for now: the gateway
+            only shows masked pool addresses here, and writing a masked address onto an account would
+            break its requests. Paste full proxy URLs below instead \u2014 one per line. Pool entries
+            themselves are unchanged and still work where a pool proxy is picked by name.</span>
+          <textarea class="ui-textarea" rows="3" spellcheck="false"
             aria-label="Proxy URLs" placeholder=${'socks5://host:1080\nhttp://user:pass@host:8080'}
-            value=${list} onInput=${(e) => setList(e.currentTarget.value)} />`}
+            value=${list} onInput=${(e) => setList(e.currentTarget.value)} />
           <div class="pv2-bulk">
             <label class="pv2-check"><input type="checkbox" checked=${rotate}
               onChange=${(e) => setRotate(e.currentTarget.checked)} />
               Round-robin across proxies (otherwise the same proxy for all)</label>
-            <${Button} variant="ghost" sm disabled=${busy2} onClick=${go}>Distribute<//></div>
+            <${Button} variant="ghost" sm disabled=${busy2 || !manualCount || !targets.length} onClick=${go}>Distribute<//></div>
           ${preview && html`<span class="ui-small" role="status">${preview}</span>`}
-          <span class="ui-small ui-muted">Each account keeps its assigned proxy for every request
-            until you redistribute or edit it — assignment is sticky, not rotated per request.</span>
+          <span class="ui-small ui-muted">Each enabled account keeps its assigned proxy for every request
+            until you redistribute or edit it \u2014 assignment is sticky, not rotated per request.
+            Disabled accounts are left untouched.</span>
           ${out && html`<span class="ui-small" role="status">${out}</span>`}
         </div>`;
       }
-
 
       function ProviderDrawer({ drawer: dr }) {
         const isEdit = !!dr.edit;
