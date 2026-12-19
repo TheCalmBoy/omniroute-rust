@@ -17,7 +17,7 @@
 // the /v1/history sample and is labelled as a sample. Nothing is invented:
 // a missing field renders "—" with the reason in the sub-label.
 //
-// NOTE for eris: this file must be added to the dashboard.rs embed list or
+// NOTE: this file must be added to the dashboard.rs embed list or
 // production 404s it and falls back to legacy home (preview harness masks
 // this by serving from disk).
 

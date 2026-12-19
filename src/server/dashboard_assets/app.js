@@ -119,7 +119,28 @@ async function readLogs({ limit = 200, days = 1, qs = '' } = {}) {
   return { logs: rows, source: 'ring', total: rows.length };
 }
 
+// Shared GET cache (also used by ui/kit.js useApi): in-flight dedupe plus
+// a short TTL, so home/quota/providers navigating between each other do
+// not refetch identical payloads. Any write clears it.
+window.__apiCache = window.__apiCache || new Map();
+const API_CACHE_TTL_MS = 10000;
+
 async function api(path, opts = {}) {
+  const isGet = !opts.method || opts.method === 'GET';
+  if (!isGet) window.__apiCache.clear();
+  if (isGet && opts.cache !== false) {
+    const hit = window.__apiCache.get(path);
+    if (hit && Date.now() - hit.at < API_CACHE_TTL_MS) return hit.promise;
+  }
+  const promise = apiUncached(path, opts);
+  if (isGet && opts.cache !== false) {
+    window.__apiCache.set(path, { at: Date.now(), promise });
+    promise.catch(() => window.__apiCache.delete(path));
+  }
+  return promise;
+}
+
+async function apiUncached(path, opts = {}) {
   const token = localStorage.getItem('omniroute_session');
   const headers = Object.assign({}, opts.headers || {});
   if (token) headers.authorization = 'Bearer ' + token;
@@ -471,6 +492,12 @@ function itemFromPath(pathname) {
 // route this fork's nav exposes for it, so alias rather than duplicate ~290 lines.
 const PAGES = {};
 let CURRENT_PAGE = 'home';
+// Boot renders exactly once. registerPage (module load), boot.js
+// re-dispatch, setLang and post-auth each used to call setPage, mounting
+// the landing page 3-4x and refetching every endpoint each time — home
+// alone fired ~48 API calls. Until BOOT_READY, setPage only records the
+// target; the boot sequence flips it and renders once.
+let BOOT_READY = false;
 // The specific sidebar entry the user landed on, when one is known. Needed
 // because several entries share one page (three '#logs' items); highlighting by
 // page id alone lights up all of them.
@@ -658,6 +685,7 @@ function setPage(id, { sync = true, itemId = null, push = false } = {}) {
     embeddedservices: ['providers', 'local', 'providers'] };
   if (MERGED[id]) { const [host, tab, item] = MERGED[id];
     window.__hostTab = { ...(window.__hostTab || {}), [host]: tab }; id = host; itemId = item; }
+  if (!BOOT_READY) { CURRENT_PAGE = id; if (itemId) CURRENT_ITEM = itemId; return; }
   wrapHostTabs(id);
   const p = PAGES[id];
   if (!p) return;
@@ -1359,7 +1387,7 @@ PAGES.limits = {
 // or section instead of every entry landing on an identical page top.
 // Per-engine switches were display-only in the legacy page (no handler, and
 // POST /v1/compression has no per-engine field), so they are disabled with
-// a note rather than pretending to persist — flagged for eris in the PR.
+// a note rather than pretending to persist.
 PAGES.compression = {
   title: 'Compression Settings',
   body: () => {
@@ -1378,7 +1406,7 @@ PAGES.compression = {
       audited free win, and only turns it up or down. Numbers below are measured on a
       <b>synthetic corpus, 57 exact-fact checks</b> (9 scenarios, ~108k estimated tokens) — not real
       traffic, so treat small fidelity gaps as noise (100% vs 98.2% is one check) until the realistic
-      re-audit in <code>catchup/COMPRESSION-FIDELITY-AUDIT.md</code> lands. Stacking more engines was
+      larger realistic evaluation lands. Stacking more engines was
       measured worse fidelity-adjusted than LRC alone, so presets don't stack for diversity. The one
       add-on below stacks tool-log trimming on top when your traffic is tool-heavy.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
@@ -1465,7 +1493,7 @@ PAGES.compression = {
     const prim = window.uiPrimitives;
     const notify = (msg, ok = true) => { if (prim) prim.toast(msg, ok); else toast(msg, ok); };
     let c = null;
-    // Removed in the #51 deep audit: lite/aggressive/ultra engines and caveman
+    // Removed after audit: lite/aggressive/ultra engines and caveman
     // full/ultra. The backend maps legacy names (lite->rtk,
     // aggressive->lrc:aggressive, ultra->lrc:extreme, caveman->lite); the UI
     // only offers surviving engines and normalises old saved values the same way.
@@ -1484,9 +1512,9 @@ PAGES.compression = {
 
     // Named presets over existing backend fields (review §6). Applying one
     // fills the form; Save persists. Mode picker is the preset's mode.
-    // Measured single-mode presets (eris deep audit, catchup/COMPRESSION-REVIEW.md):
+    // Measured single-mode presets:
     // Synthetic 9-scenario corpus (~108k est. tokens, 57 exact-fact canaries), chars/4 estimator.
-    // Interim label on-card until catchup/COMPRESSION-FIDELITY-AUDIT.md re-audit lands.
+    // Interim label on-card until a larger realistic evaluation lands.
     const PRESETS = [
       ['off', 'Off', 'none', '0% smaller · 100% fidelity',
         'Exact prompts, debugging', 'No savings', { enabled: false, autoTokens: 0, engines: [] }],
@@ -2551,7 +2579,7 @@ PAGES.storage = {
     // are off, secret-bearing documents are excluded entirely rather than
     // saved with masked placeholders; the masked endpoint is used only as a
     // transport that never sends real secrets to the browser in that case.
-    // Backend ask for eris: server-side `documents=` filtering so unselected
+    // Future backend work: server-side `documents=` filtering so unselected
     // secret documents are not transferred when selected secrets are exported.
     const exportDocs = [...document.querySelectorAll('[data-export-doc]')];
     const includeSecrets = $('st2-include-secrets');
@@ -2747,7 +2775,7 @@ PAGES.storage = {
 
 
     // ── TypeScript storage.sqlite import ──
-    // Contract (eris): POST /v1/backup/import-sqlite?dry_run&mode&
+    // Contract: POST /v1/backup/import-sqlite?dry_run&mode&
     // allow_without_credentials, raw sqlite bytes, key/env in headers.
     // Secrets live only in these inputs until apply, then are cleared;
     // nothing is written to localStorage. Preview is invalidated by any
@@ -2817,8 +2845,8 @@ PAGES.storage = {
         ${warnings.length ? `<ul class="small st-doc-list">${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
         ${skipped.length ? `<div class="small"><b>Skipped (${skippedTotal})</b>
           <ul class="small st-doc-list">${skipped.slice(0, 50).map((x) =>
-            `<li>${esc([x.kind, x.name].filter(Boolean).join(' · '))}${x.reason ? ' — ' + esc(x.reason) : ''}</li>`).join('')}</ul>
-          ${skippedTotal > 50 ? `<p class="muted small st-note">…and ${skippedTotal - 50} more skipped.</p>` : ''}</div>` : ''}`;
+            `<li>${esc([x.kind, x.name].filter(Boolean).join(' · '))}${Number(x.count) > 1 ? ` ×${esc(x.count)}` : ''}${x.reason ? ' — ' + esc(x.reason) : ''}</li>`).join('')}</ul>
+          ${skipped.length > 50 ? `<p class="muted small st-note">…and ${skipped.length - 50} more skipped groups.</p>` : ''}</div>` : ''}`;
     };
 
     const sqlSend = async (dry) => {
@@ -4139,6 +4167,7 @@ async function bootAuth() {
   const authed = await bootAuth();
   pollHealth();
   setInterval(pollHealth, 5000);
+  BOOT_READY = true;
   if (authed) setPage(CURRENT_PAGE);
   // Back/forward re-resolves the page from the path. `/dashboard` itself is a
   // client route now, so refresh and deep links land exactly where intended.
