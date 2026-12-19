@@ -145,6 +145,7 @@
   const cKey = (c) => c.api_key || c.apiKey || '';
   const cBase = (c) => c.baseUrl || c.base_url || '';
   const cProxy = (c) => c.proxyUrl || c.proxy_url || '';
+  const shortId = (id) => { const v = String(id || ''); return v.length > 13 ? v.slice(0, 8) + '…' : v; };
   const cModels = (c) => arr(c.models && c.models.length ? c.models : c.model_list);
   const cSynced = (c) => num(c.syncedAtMs || c.synced_at_ms);
   function rowStatus(c, p) {
@@ -1141,14 +1142,14 @@
             <div class="pv2-row-main">
               <div class="pv2-row-name">${c.name || c.id}
                 <button class="pv2-idchip" title="Copy connection ID"
-                  onClick=${() => copyText(c.id, 'connection ID')}>${c.id}</button>
+                  onClick=${() => copyText(c.id, 'connection ID')}>id ${shortId(c.id)}</button>
                 ${cKey(c) && html`<span class="ui-mono ui-small ui-muted">${cKey(c)}</span>`}
               </div>
               <div class="pv2-chips">
                 <${Badge} tone=${st.tone} dot>${st.label}<//>
                 ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
                 ${quotaChip(c)}
-                ${cProxy(c) ? html`<${Badge} title="Sticky per-account egress">via proxy<//>`
+                ${cProxy(c) ? html`<${Badge} title="Sticky per-account egress">per-key proxy: ${cProxy(c)}<//>`
                   : html`<${Badge}>per-key proxy: none<//>`}
                 <${Badge}>${models + synced} models<//>
                 <${Badge} tone=${cSynced(c) ? '' : 'warn'}>synced ${rel(cSynced(c))}<//>
@@ -1189,19 +1190,22 @@
               <div class="pv2-grow pv2-row-main">
                 <div class="pv2-row-name">${c.name || c.id}
                   <button class="pv2-idchip" title="Copy connection ID"
-                    onClick=${() => copyText(c.id, 'connection ID')}>${c.id}</button></div>
+                    onClick=${() => copyText(c.id, 'connection ID')}>id ${shortId(c.id)}</button></div>
                 ${cKey(c) && html`<span class="ui-mono ui-small ui-muted">${cKey(c)}</span>`}
               </div>
               <${Badge} tone=${st.tone} dot>${st.label}<//>
             </div>
             <div class="pv2-chips">${quotaChip(c)}
-              ${cProxy(c) ? html`<${Badge}>via proxy<//>` : html`<${Badge}>direct<//>`}
+              <${Badge} title="Priority within provider">#${g.conns.indexOf(c) + 1}<//>
+              <${Badge} tone=${st.k === 'ok' ? 'ok' : st.tone}>health: ${st.k === 'ok' ? 'passing' : st.label.toLowerCase()}<//>
+              ${cProxy(c) ? html`<${Badge} title="Sticky per-account egress">per-key proxy: ${cProxy(c)}<//>` : html`<${Badge}>per-key proxy: none<//>`}
               <${Badge}>${models2} models<//>
               <${Badge} tone=${cSynced(c) ? '' : 'warn'}>synced ${rel(cSynced(c))}<//>
               ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}</div>
             ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 120)}</div>`}
             <div class="pv2-acts" style="justify-content:flex-start">
-              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, true)}>Test<//>
+              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, true)}>Test message<//>
+              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, false)}>Retest<//>
               <label class="pv2-check"><input type="checkbox" role="switch" checked=${!!c.enabled}
                 aria-label=${(c.enabled ? 'Disable ' : 'Enable ') + (c.name || c.id)}
                 onChange=${(e) => doAct('toggle', async () => {
@@ -1211,6 +1215,7 @@
                 say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); reload(); })} />
               <${IconButton} icon="list" title="Models" onClick=${() => od({ kind:'models', conn:c })} />
               <${IconButton} icon="edit" title="Edit connection" onClick=${() => od({ kind:'conn', conn:c })} />
+              <${IconButton} icon="lan" title="Egress proxy" onClick=${() => od({ kind:'conn', conn:c, focusProxy:true })} />
               <${IconButton} icon="delete" title="Delete connection" onClick=${(e) => {
                 if (!window.uiArmConfirm(e.currentTarget)) return;
                 doAct('del', async () => { await api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' });
@@ -1801,6 +1806,8 @@
           models: c ? cModels(c).join(', ') : '', proxy:'', proxyClear:false });
         const set = (k, v) => setF((s) => ({ ...s, [k]:v }));
         const [tab, setTab] = useState('single');
+        useEffect(() => { if (dr.focusProxy) { const el = document.getElementById('pv2-proxy');
+          if (el) { el.scrollIntoView({ block:'center' }); el.focus(); } } }, []);
         const save = () => act('save', async () => {
           const models = f.models.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
           if (isEdit) {
