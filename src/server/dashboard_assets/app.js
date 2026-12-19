@@ -1405,9 +1405,6 @@ PAGES.compression = {
       <h2 style="margin:0">${esc(pw('contextSettings', 'Prompt compression'))}</h2>
       <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small cp-intro">Make prompts smaller before they are sent, so they use fewer tokens.
-      Pick a preset below, then Save. <b>Balanced is the normal choice.</b> The switches under
-      Engine are the individual tools a preset uses — you only need them if you want a custom mix.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
       <label class="ui-switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
@@ -1417,45 +1414,34 @@ PAGES.compression = {
     <div id="cp-content" hidden>
     <section class="section-card cp-card" id="cp-pipeline-card" aria-labelledby="cp-pipeline-h">
       <h3 id="cp-pipeline-h">Compression preset</h3>
-      <p class="muted small cp-note"><b>Click a preset, then Save.</b>
-        Cache warning: rewriting cached history can cost more than it saves.</p>
+      <p class="muted small cp-note">Rewriting cached history can cost more than it saves.</p>
       <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Compression preset"></div>
-      <label class="ui-switch cp-switch" style="margin-top:10px"><input type="checkbox" id="cp-addon-rtk">
-        <span><b>Also trim long tool output</b> <span class="tag" id="cp-addon-state">Off</span><br>
-        <span class="muted small">Tool results (command output, file reads, logs) can be huge. This cuts each one
-        down to a maximum number of lines, on top of the preset above. Turn it on if your chats use
-        lots of tools; leave it off for plain chat. You set the line limit under Engine → Tool output (RTK).</span></span></label>
       <div class="cp-custom-preset">
         <label for="cp-custom-name">Save current settings as a preset</label>
         <input type="text" id="cp-custom-name" maxlength="60" placeholder="My preset" autocomplete="off">
         <button type="button" class="ui-btn ghost" id="cp-custom-save">Save preset</button>
-        <span class="muted small">Custom presets are stored in this browser only (localStorage) until the gateway supports them — they do not sync or apply on other devices.</span>
+        <span class="muted small">Stored in this browser only.</span>
       </div>
       <p class="muted small" id="c-preset-state" role="status" aria-live="polite"></p>
-      <div class="info-strip" id="c-autobudget">—</div>
     </section>
     <section class="section-card cp-card" id="cp-engines-card" aria-labelledby="cp-engines-h">
       <h3 id="cp-engines-h">Engine</h3>
-      <p class="muted small cp-note">These are the individual tools. A preset turns the right ones on for you. Changing them here makes a custom mix. When more than one is on, they run in the order shown.</p>
+      <p class="muted small cp-note">Presets set these for you. Changing them makes a custom mix.</p>
       <div id="c-engines"></div>
     </section>
     <section class="section-card cp-card" id="cp-preview-card" aria-labelledby="cp-preview-h">
       <h3 id="cp-preview-h">Try it on a sample</h3>
-      <p class="muted small cp-note">See exactly what your compression does to a realistic conversation — prose, code,
-        tool output, old reasoning and history — using the settings currently on this page.
-        The transform runs on the gateway, never approximated in your browser.</p>
       <div class="cp-field"><label for="cp-preview-engine">What to preview</label>
         <select id="cp-preview-engine">
-          <option value="current" selected>Current stack — the preset/pipeline as set on this page</option>
+          <option value="current" selected>Current stack</option>
           <option value="lrc">Old history (LRC) alone</option>
           <option value="standard">Filler words (Caveman) alone</option>
           <option value="rtk">Tool output (RTK) alone</option>
-          <option value="off">Off — no compression (baseline)</option>
+          <option value="off">Off</option>
         </select>
-        <span class="muted small" id="cp-preview-stack-note">Preview only — nothing is saved or sent. Current stack runs every stage you have on, in order, exactly as Save would persist it.</span></div>
+        <span class="muted small" id="cp-preview-stack-note">Preview only — nothing is saved or sent.</span></div>
       <div class="cp-field"><label for="cp-preview-text">Sample conversation (edit freely)</label>
-        <textarea id="cp-preview-text" rows="12" spellcheck="false"></textarea>
-        <span class="muted small">Sections are labelled [system], [user], [assistant reasoning], [tool result] and [assistant] so every engine has something to work on. Your text stays on this gateway.</span></div>
+        <textarea id="cp-preview-text" rows="12" spellcheck="false"></textarea></div>
       <div class="cp-actions">
         <button type="button" class="ui-btn primary" id="cp-preview-run">Run preview</button>
         <button type="button" class="ui-btn ghost" id="cp-preview-reset">Restore sample</button>
@@ -1467,20 +1453,14 @@ PAGES.compression = {
     <section class="section-card cp-card" id="cp-runtime-card" aria-labelledby="cp-runtime-h">
       <details>
       <summary><h3 id="cp-runtime-h" style="display:inline">Advanced</h3></summary>
-      <p class="muted small cp-note">Optional settings that apply whichever preset you picked. Saved with the Save button above.
-        Each engine's own settings live under its toggle above.</p>
       <div class="metric-grid cp-grid">
         <div class="cp-field"><label for="cp-auto-tokens">Use stronger compression for prompts over (tokens, 0 = never)</label>
-          <input type="number" id="cp-auto-tokens" min="0" step="1000" inputmode="numeric">
-          <span class="muted small">Very large prompts switch to the engine on the right instead of your preset.</span></div>
+          <input type="number" id="cp-auto-tokens" min="0" step="1000" inputmode="numeric"></div>
         <div class="cp-field"><label for="cp-auto-mode">Engine for very large prompts</label>
-          <select id="cp-auto-mode">${[['off','Off — no stronger engine'],['standard','Caveman — strip filler words'],['rtk','RTK — cut command output'],['lrc','LRC — shrink old history']].map(([m,label]) => `<option value="${m}">${label}</option>`).join('')}</select>
-          <span class="muted small">Name of the engine very large prompts switch to.</span></div>
+          <select id="cp-auto-mode">${[['off','Off — no stronger engine'],['standard','Caveman — strip filler words'],['rtk','RTK — cut command output'],['lrc','LRC — shrink old history']].map(([m,label]) => `<option value="${m}">${label}</option>`).join('')}</select></div>
         <div class="cp-field"><label for="cp-minlen">Leave messages shorter than (characters)</label>
-          <input type="number" id="cp-minlen" min="0" inputmode="numeric">
-          <span class="muted small">Shorter messages are left alone.</span></div>
-        <div class="cp-field"><label class="ui-switch cp-switch"><input type="checkbox" id="cp-preserve"> <span>Never compress the system prompt</span></label>
-          <span class="muted small">Never compress system-role messages.</span></div>
+          <input type="number" id="cp-minlen" min="0" inputmode="numeric"></div>
+        <div class="cp-field"><label class="ui-switch cp-switch"><input type="checkbox" id="cp-preserve"> <span>Never compress the system prompt</span></label></div>
       </div>
       <details style="margin-top:12px"><summary class="muted small">Gateway-only values (not editable here)</summary>
       <dl class="metric-grid cp-grid" id="c-values" style="margin-top:12px"></dl></details>
@@ -1511,23 +1491,19 @@ PAGES.compression = {
       $('cp-summary').textContent = `${c.enabled ? cw('enabled', 'enabled') : cw('disabled', 'disabled')}`;
     };
 
-    // Named presets over existing backend fields (review §6). Applying one
-    // fills the form; Save persists. Mode picker is the preset's mode.
-    // Measured single-mode presets:
-    // Synthetic 9-scenario corpus (~108k est. tokens, 57 exact-fact canaries), chars/4 estimator.
-    // Interim label on-card until a larger realistic evaluation lands.
+    // Named presets over existing backend fields. Applying one fills
+    // the form; Save persists.
     const PRESETS = [
-      ['off', 'Off', 'none', '0% smaller · 100% fidelity',
-        'Send prompts exactly as written', 'Uses the most tokens', { enabled: false, autoTokens: 0, engines: [] }],
-      ['safe', 'Safe', 'low', 'History · 10.6% smaller · 98.2% fidelity',
-        'Lightly shrinks old conversation history', 'Saves the least', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
-      ['balanced', 'Balanced', 'low', 'History · 32.0% smaller · 98.2% fidelity · recommended',
-        'Shrinks old conversation history. Best mix of savings and safety — start here', 'Plain chat with no tool output shrinks less', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
-      ['strong', 'Strong', 'low', 'History · 31.0% smaller · 100% fidelity',
-        'Like Balanced, but leaves risky parts (code, exact numbers) untouched instead of trimming them. Pick it when exact details matter more than size',
-        'Saves slightly less than Balanced', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
-      ['max', 'Max', 'high', 'History · 37.7% smaller · 94.7% fidelity · lossy',
-        'Shrinks history as much as possible', 'Can remove details the model needed, including tool definitions — check answers carefully', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
+      ['off', 'Off', 'Send prompts unchanged.',
+        { enabled: false, autoTokens: 0, engines: [] }],
+      ['safe', 'Safe', 'Lightly shrinks old history.',
+        { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
+      ['balanced', 'Balanced', 'Shrinks old history. Recommended.',
+        { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
+      ['strong', 'Strong', 'Shrinks old history, including old assistant messages.',
+        { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
+      ['max', 'Max', 'Shrinks old history the most. Can remove needed details.',
+        { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
     ];
     // Preset is chosen by clicking its card — no separate Default mode select. Held in closure state,
     // persisted as default_mode on Save.
@@ -1567,8 +1543,8 @@ PAGES.compression = {
       if (set.preserve !== undefined && $('cp-preserve')) $('cp-preserve').checked = !!set.preserve;
     };
     const allPresets = () => [...PRESETS,
-      ...customPresets().map((x) => ['custom:' + x.name, x.name, 'custom',
-        'Your saved settings (browser-local preset).', 'Exactly your tuning', 'Only in this browser', x.settings])];
+      ...customPresets().map((x) => ['custom:' + x.name, x.name,
+        'Your saved settings.', x.settings])];
     // Preset diff / Custom detection: compare the live form against each
     // preset's fields; exact match highlights it, otherwise "Custom" with
     // the closest preset and what differs.
@@ -1587,8 +1563,8 @@ PAGES.compression = {
       const box = $('c-presets'); const out = $('c-preset-state');
       if (!box || !out) return;
       let best = null;
-      for (const p of allPresets()) { const d = presetDiff(p[6]);
-        const score = d.length - ((p[6].mode && activeMode === p[6].mode) ? 0.5 : 0);
+      for (const p of allPresets()) { const d = presetDiff(p[3]);
+        const score = d.length - ((p[3].mode && activeMode === p[3].mode) ? 0.5 : 0);
         if (!best || score < best.score) best = { p, d, score }; }
       box.querySelectorAll('[data-preset]').forEach((el) => {
         const on = best && best.d.length === 0 && el.dataset.preset === best.p[0];
@@ -1598,22 +1574,16 @@ PAGES.compression = {
         if (wrap) wrap.classList.toggle('is-on', !!on);
       });
       if (best && best.d.length === 0) basePreset = best.p[1];
-      const addonBox = $('cp-addon-rtk');
-      if (addonBox && engineSet) { addonBox.checked = engineSet.has('rtk');
-        const st = $('cp-addon-state'); if (st) st.textContent = addonBox.checked ? 'On' : 'Off'; }
       out.textContent = !best ? '' : best.d.length === 0
-        ? `Current form matches the ${best.p[1]} preset.`
-        : basePreset
-          ? `Custom set based on ${basePreset} — unsaved. Editing forked it; the ${basePreset} preset itself is unchanged. Save current settings as a named preset to keep this set. Differs in ${best.d.join('; ')}.`
-          : `Custom set — unsaved; closest preset is ${best.p[1]}; differs in ${best.d.join('; ')}. Save current settings as a named preset to keep it.`;
+        ? `Matches the ${best.p[1]} preset.`
+        : `Custom — differs in ${best.d.join('; ')}.`;
       const stackNote = $('cp-preview-stack-note');
       if (stackNote) {
         const profile = ($('cp-lrc-profile') || {}).value || (c && c.lrc_profile) || 'balanced';
         const stages = (pipelineOrder || []).map((m) => m === 'lrc' ? 'lrc:' + profile : m);
         stackNote.textContent = 'Preview only — nothing is saved or sent. Current stack: '
           + (stages.length ? stages.join(' → ') : 'no stages on')
-          + (($('c-enabled') || {}).checked ? '' : ' (compression is off — no stage will run until you turn it on)')
-          + ', exactly as set on this page; Save persists it.';
+          + (($('c-enabled') || {}).checked ? '' : ' (compression is off)') + '.';
       }
     };
     const render = () => {
@@ -1629,14 +1599,12 @@ PAGES.compression = {
         engineSet = new Set(pipelineOrder); expandedEngines = new Set(engineSet);
         if (pipelineOrder.length) activeMode = pipelineOrder[0];
       }
-      $('c-presets').innerHTML = allPresets().map(([id, label, risk, desc, pro, con]) => {
+      $('c-presets').innerHTML = allPresets().map(([id, label, desc]) => {
         const custom = id.startsWith('custom:');
         const card = `
         <span class="cp-preset-main">
           <b>${esc(label)}</b>${custom ? ' <span class="tag">custom</span>' : ''}
           <span class="muted small">${esc(desc)}</span>
-          ${pro ? `<span class="muted small">Good for: ${esc(pro)}.</span>` : ''}
-          ${con ? `<span class="muted small">Trade-off: ${esc(con)}.</span>` : ''}
         </span>`;
         return custom
           ? `<div class="cp-preset cp-preset-custom" data-preset-wrap="${esc(id)}">
@@ -1651,8 +1619,8 @@ PAGES.compression = {
         const preset = allPresets().find(([id]) => id === b.dataset.preset);
         if (!preset) return;
         basePreset = preset[1];
-        applySettings(preset[6]);
-        if (typeof renderEngines === 'function') { renderEngines(); applySettings(preset[6]); renderEngines(); }
+        applySettings(preset[3]);
+        if (typeof renderEngines === 'function') { renderEngines(); applySettings(preset[3]); renderEngines(); }
         notify(`${preset[1]} preset applied to the form — Save to persist`);
         refreshPresetState();
       }));
@@ -1663,30 +1631,6 @@ PAGES.compression = {
         notify(`Custom preset ${name} deleted`);
         render();
       }));
-      const addon = $('cp-addon-rtk');
-      if (addon) {
-        addon.checked = engineSet.has('rtk');
-        const st = $('cp-addon-state'); if (st) st.textContent = addon.checked ? 'On' : 'Off';
-        if (!addon.dataset.wired) { addon.dataset.wired = '1';
-          addon.addEventListener('change', () => {
-            if (addon.checked) {
-              if (!pipelineOrder.includes('rtk')) pipelineOrder.push('rtk');
-              engineSet.add('rtk'); expandedEngines.add('rtk');
-              $('c-enabled').checked = true;
-              if (!activeMode || activeMode === 'off') activeMode = pipelineOrder[0];
-              const lines = $('cp-rtk-lines'); if (lines && !lines.value) lines.value = 40;
-              notify('Tool-log trimming added as stage ' + pipelineOrder.length
-                + ' (' + pipelineOrder.join(' → ') + ') — Save to persist.');
-            } else {
-              engineSet.delete('rtk'); expandedEngines.delete('rtk');
-              pipelineOrder = pipelineOrder.filter((m) => m !== 'rtk');
-              activeMode = pipelineOrder[0] || 'off';
-              if (!engineSet.size) $('c-enabled').checked = false;
-              notify('Tool-log trimming removed — Save to persist.');
-            }
-            renderEngines(); refreshPresetState();
-          }); }
-      }
       const customSave = $('cp-custom-save');
       if (customSave && !customSave.dataset.wired) {
         customSave.dataset.wired = '1';
@@ -1704,18 +1648,17 @@ PAGES.compression = {
           render();
         });
       }
-      $('c-autobudget').innerHTML = `<b>Very large prompts</b>: ${Number(c.auto_trigger_tokens) > 0 ? `over ${esc(String(c.auto_trigger_tokens))} tokens switch to <code>${esc((Array.isArray(c.auto_trigger_pipeline) && c.auto_trigger_pipeline.length ? c.auto_trigger_pipeline.join(' + ') : c.auto_trigger_mode) || '—')}</code> (change under Advanced)` : 'no special handling (set under Advanced)'}`;
       const ENGINES = [
-        ['Filler words (Caveman)', 'standard', 'Removes filler words from normal text. Tiny saving (~1%), very safe.',
-          '<span class="muted small">Example: polite padding and repeated phrases get dropped. It does not touch code or tool output. Most people can leave this off.</span>'],
-        ['Tool output (RTK)', 'rtk', 'Cuts long tool results (command output, logs, file reads) down to a line limit.',
+        ['Filler words (Caveman)', 'standard', 'Removes filler words from normal text.',
+          ''],
+        ['Tool output (RTK)', 'rtk', 'Cuts long tool results down to a line limit.',
           `<div class="cp-field"><label for="cp-rtk-lines">Keep at most this many lines per tool result</label>
-             <input type="number" id="cp-rtk-lines" min="1" inputmode="numeric">
-             <span class="muted small">Long command output is cut to this many lines. Lower saves more but can hide the line you needed. Default: 120.</span></div>`],
-        ['Old history (LRC)', 'lrc', 'Shrinks older parts of the conversation. This is the main saver and what the presets use.',
+             <input type="number" id="cp-rtk-lines" min="10" max="5000" inputmode="numeric">
+             <span class="muted small">Lower saves more but can hide the line you needed. Default: 120.</span></div>`],
+        ['Old history (LRC)', 'lrc', 'Shrinks older parts of the conversation.',
           `<div class="cp-field"><label for="cp-lrc-profile">How hard LRC works</label>
              <select id="cp-lrc-profile" data-lrc="lrc_profile">${['conservative','balanced','aggressive','extreme'].map((x) => `<option value="${x}">${x}</option>`).join('')}</select>
-             <span class="muted small">Sets the starting point for every setting below. Balanced suits most people; extreme saves the most but removes the most detail.</span></div>
+             <span class="muted small">Balanced suits most people.</span></div>
            <div class="metric-grid cp-grid" id="c-lrc-values"></div>`],
       ];
       // Unsaved LRC field edits, kept across engine re-renders: renderEngines
@@ -1756,9 +1699,9 @@ PAGES.compression = {
             <div class="engine-controls">
               <label class="ui-switch cp-switch"><input type="checkbox" data-engine="${esc(mode)}" ${on ? 'checked' : ''}
                 aria-label="Toggle ${esc(label)} engine in this preset"> <span>${on ? 'On' : 'Off'}</span></label>
-              ${on && pipelineOrder.length > 1 ? `<button type="button" class="cp-detail" data-move="${esc(mode)}:-1" ${stageIdx === 0 ? 'disabled' : ''}
-                aria-label="Move ${esc(label)} earlier in the pipeline">Earlier</button>
-              <button type="button" class="cp-detail" data-move="${esc(mode)}:1" ${stageIdx === pipelineOrder.length - 1 ? 'disabled' : ''}
+              ${on && stageIdx > 0 ? `<button type="button" class="cp-detail" data-move="${esc(mode)}:-1"
+                aria-label="Move ${esc(label)} earlier in the pipeline">Earlier</button>` : ''}
+              ${on && stageIdx >= 0 && stageIdx < pipelineOrder.length - 1 ? `<button type="button" class="cp-detail" data-move="${esc(mode)}:1"
                 aria-label="Move ${esc(label)} later in the pipeline">Later</button>` : ''}
             </div>
           </div>`;
@@ -1820,15 +1763,14 @@ PAGES.compression = {
           el.addEventListener('change', () => { autoDirty = true; }); } });
       refreshPresetState();
       const SAMPLE = [
-        '[system] You are a careful coding assistant. Always explain your reasoning briefly, cite file paths, and never invent APIs that do not exist in the codebase.',
-        '[user] The dashboard feels slow and the providers page only covers half my screen. Can you look into it please? It would be really great if you could also check the compression settings while you are there, because I honestly do not understand half of the options.',
-        '[assistant reasoning] The user is asking about two separate things. First, the providers page width: probably a max-width container somewhere in the CSS. Second, compression settings clarity. I should check the content max token, then look at how presets map to engines, then decide what to change. Let me start by reading the stylesheet and the providers page component.',
-        '[tool result] $ grep -rn max-width src/dashboard/ui.css\nsrc/dashboard/ui.css:67:  --ui-content-max: 1120px;\nsrc/dashboard/ui.css:92:  max-width: var(--ui-content-max);\n$ npm test\nPASS src/providers.test.js (14 tests)\nPASS src/compression.test.js (22 tests)\nTest Suites: 2 passed, 2 total\nTests: 36 passed, 36 total\nSnapshots: 0 total\nTime: 4.213 s',
-        '[assistant] Found it: every page is capped at 1120px, so on a wide monitor the providers grid stops halfway. I will raise the cap and let the grid fill the available width.',
-        '[user] Great, and what does the compression preset actually choose for tool descriptions?',
-        '[assistant reasoning] Need to check what the balanced profile sets for schema mode, reasoning trim and filter mode in the Rust preset function, then explain it in plain language without jargon.',
-        '[tool result] fn preset(profile) { conservative: schema=spec, reasoning=off, filter=light; balanced: schema=spec, reasoning=auto, filter=full; aggressive: schema=stub, reasoning=auto, filter=full; extreme: schema=prune, reasoning=on, filter=full }',
-        '[user] Thanks. Now fix both and show me a before/after example.',
+        '[system] You are a helpful assistant. Answer clearly and briefly.',
+        '[user] We are planning a three-day trip to the coast next month. Could you help us work out what to pack, where to eat, and how to get around without a car? We would really appreciate a simple plan for each day.',
+        '[assistant reasoning] The user wants a three-day coastal trip plan covering packing, food and transport without a car. I should ask about the season, then suggest layers, waterproofs, local buses and a few restaurants near the harbour.',
+        '[tool result] $ ls packing-list\nraincoat.txt\nwalking-shoes.txt\nswimsuit.txt\nsunscreen.txt\n$ cat weather.txt\nFriday: sunny, 21C\nSaturday: light rain, 17C\nSunday: sunny, 20C',
+        '[assistant] Pack layers and a raincoat for Saturday. Buses run from the station to the harbour every twenty minutes, and the seafood places on the front are a short walk from the stop.',
+        '[user] Thanks. What should we do on the rainy day?',
+        '[assistant] Visit the maritime museum in the morning, then the covered market for lunch. Both are near the bus station.',
+        '[user] Perfect, please put that into a day-by-day plan.',
       ].join('\n\n');
       const pv = $('cp-preview-text');
       if (pv && !pv.dataset.wired) {
@@ -1922,7 +1864,7 @@ PAGES.compression = {
                 : { engine: mode, config: previewConfig(), use_sample: true }) });
             if (gatewaySample) pv.value = gatewaySample;
             else if (r && typeof r.sample === 'string') pv.value = r.sample;
-            renderPreview(r, mode, '<div class="muted small" role="note">Gateway sample loaded — its tool output is long enough to trigger tool-log trimming, unlike a short pasted sample.</div>');
+            renderPreview(r, mode, '');
           } catch (e) {
             out.textContent = '';
             host.innerHTML = `<div class="ui-error" role="alert"><b>Gateway sample unavailable on this gateway.</b> <span class="muted small">(${esc(String((e && e.message) || e).slice(0, 200))})</span></div>`;
@@ -2041,36 +1983,36 @@ PAGES.compression = {
           <span class="muted small">${brief}</span></div>`;
         host.innerHTML = [
           sel('lrc_schema', 'Tool descriptions', ['preset', 'off', 'spec', 'stub', 'prune'],
-            'Tool descriptions repeat on every request. Shortening them saves a lot; pruning risks the model forgetting a tool exists.'),
+            'Shortening saves tokens; pruning risks the model forgetting a tool exists.'),
           sel('lrc_reasoning', 'Old reasoning', ['preset', 'off', 'auto', 'on'],
-            'Thinking from earlier turns. Trimming saves tokens; signed reasoning must stay untouched or some providers reject the request — Auto handles that.'),
+            'Signed reasoning must stay untouched or some providers reject the request — Auto handles that.'),
           sel('lrc_filter', 'Old tool output', ['preset', 'off', 'light', 'full'],
-            'Results from earlier tool calls. Trimming saves tokens but can remove a detail the model later needs.'),
+            'Trimming can remove a detail the model later needs.'),
           numF('lrc_recent_turns', 'Keep last turns untouched', 0, 50,
-            'The newest assistant turns are never compressed. Higher is safer, saves less. Empty uses the ' + profile + ' default (' + numDefault('lrc_recent_turns') + '); range 0–50.',
+            'Higher is safer, saves less. Empty uses the ' + profile + ' default (' + numDefault('lrc_recent_turns') + '); range 0–50.',
             numDefault('lrc_recent_turns')),
           numF('lrc_args_min_tokens', 'Only shrink tool calls over (tokens)', 0, 4096,
-            'Small tool-call arguments are left alone; only bigger ones are shortened. Empty uses the ' + profile + ' default (' + numDefault('lrc_args_min_tokens') + ').',
+            'Empty uses the ' + profile + ' default (' + numDefault('lrc_args_min_tokens') + ').',
             numDefault('lrc_args_min_tokens')),
           numF('lrc_text_min_tokens', 'Only shrink messages over (tokens)', 0, 8192,
-            'Short older messages are left alone; only longer ones are trimmed. Empty uses the ' + profile + ' default (' + numDefault('lrc_text_min_tokens') + ').',
+            'Empty uses the ' + profile + ' default (' + numDefault('lrc_text_min_tokens') + ').',
             numDefault('lrc_text_min_tokens')),
           numF('lrc_head_lines', 'Keep first lines of tool output', 0, 500,
-            'When old tool output is trimmed, this many opening lines survive. Empty uses the ' + profile + ' default (' + numDefault('lrc_head_lines') + '); range 0–500. 0 keeps none of the opening.',
+            'Empty uses the ' + profile + ' default (' + numDefault('lrc_head_lines') + '); range 0–500. 0 keeps none of the opening.',
             numDefault('lrc_head_lines')),
           numF('lrc_tail_lines', 'Keep last lines of tool output', 0, 500,
-            'When old tool output is trimmed, this many closing lines survive — errors and final results usually live here, so this is the safety net. Empty uses the ' + profile + ' default (' + numDefault('lrc_tail_lines') + ' lines); range 0–500. Raise it if the model keeps missing how a command ended; lower it to save more.',
+            'Errors and final results usually live here. Empty uses the ' + profile + ' default (' + numDefault('lrc_tail_lines') + ' lines); range 0–500.',
             numDefault('lrc_tail_lines')),
           boolF('lrc_retire_args', 'Shorten old tool-call arguments',
-            'Replaces bulky arguments of finished tool calls with a short note. Saves tokens; the model cannot re-read the original.'),
+            'The model cannot re-read the original.'),
           boolF('lrc_dedupe_results', 'Remove duplicate tool results',
-            'If the same result appears twice, keep one copy. Safe saving.'),
+            'Keep one copy of a repeated result.'),
           boolF('lrc_trim_assistant_text', 'Trim old assistant messages',
-            'Shortens what the assistant said earlier. Saves more; can lose nuance.'),
+            'Can lose nuance.'),
           boolF('lrc_dump', 'Save removed content to disk',
-            'Keeps a local copy of everything removed, so it can be inspected or restored. Uses disk space.'),
+            'Uses disk space.'),
           textF('lrc_dump_dir', 'Removed-content folder',
-            'Where removed content is saved. Empty uses the gateway data folder (lrc-dumps).', 'lrc-dumps'),
+            'Empty uses the gateway data folder.', 'lrc-dumps'),
         ].join('');
       }
       renderLrcFields();
@@ -2215,7 +2157,7 @@ PAGES.storage = {
       <h2 style="margin:0">${esc(T('sidebar.settingsStorage') || sw('storageTitle', 'Settings · Storage'))}</h2>
       <span class="muted small" id="st2-summary-line" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small st-intro">${esc(sw('storageIntro', 'Back up the documents you choose, or restore one. Secrets are left out unless you explicitly include them.'))}</p>
+    <p class="muted small st-intro">${esc(sw('storageIntro', 'Back up or restore. Secrets are left out unless you include them.'))}</p>
     <div class="st-toolbar" role="toolbar" aria-label="${esc(sw('backupActions', 'Backup actions'))}">
       <button type="button" class="ui-btn ghost" id="st2-snap-refresh" aria-label="${esc(sw('refreshSnapshots', 'Refresh snapshots'))}"><span class="material-symbols-outlined" aria-hidden="true">refresh</span> ${esc(sw('refresh', 'Refresh'))}</button>
       <button type="button" class="ui-btn primary" id="st2-snap-create"><span class="material-symbols-outlined" aria-hidden="true">backup</span> ${esc(sw('snapshotNow', 'Snapshot now'))}</button>
@@ -2227,12 +2169,12 @@ PAGES.storage = {
     <section class="ui-card st-card" aria-labelledby="st2-export-h">
       <div class="ui-card-head"><h2 id="st2-export-h">${esc(sw('exportBackup', 'Export'))}</h2></div>
       <div class="ui-card-body">
-        <p class="muted small st-note">Choose the documents to put in the file. Restoring it only rewrites those documents; everything else stays as it is. The model catalog is not included because it is regenerated on boot.</p>
+        <p class="muted small st-note">Choose what to include. Restoring only rewrites the selected items.</p>
         <div class="st-export-groups">
           <fieldset class="st-export-group"><legend>Configuration</legend>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="settings.json" data-secret="1" checked><span><b>Gateway settings</b><small>settings.json · contains secrets</small></span></label>
-            <label class="st-export-doc"><input type="checkbox" data-export-doc="secret-redaction.json" checked><span><b>Secret redaction</b><small>secret-redaction.json · config and counters only, no vault</small></span></label>
-            <label class="st-export-doc"><input type="checkbox" data-export-doc="custom-system-prompt.txt" checked><span><b>Custom system prompt</b><small>custom-system-prompt.txt · exactly as written</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="secret-redaction.json" checked><span><b>Secret redaction</b><small>secret-redaction.json</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="custom-system-prompt.txt" checked><span><b>Custom system prompt</b><small>custom-system-prompt.txt</small></span></label>
           </fieldset>
           <fieldset class="st-export-group"><legend>Routing &amp; quota</legend>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="combos.json" checked><span><b>Combos</b><small>combos.json</small></span></label>
@@ -2251,7 +2193,7 @@ PAGES.storage = {
         </div>
         <label class="st-check st-include-secrets" for="st2-include-secrets">
           <input type="checkbox" id="st2-include-secrets">
-          <span><b>Include secrets</b><small>Off leaves secret-bearing documents out entirely — no masked placeholders. On includes the selected ones exactly as stored.</small></span>
+          <span><b>Include secrets</b><small>Off leaves secret items out. On includes them as stored.</small></span>
         </label>
         <div class="st-actions">
           <button type="button" class="ui-btn ghost" id="st2-export-all">Select all</button>
@@ -2268,7 +2210,7 @@ PAGES.storage = {
         <div class="ui-field">
           <label for="st2-file">${esc(sw('backupFile', 'Backup file'))}</label>
           <input type="file" id="st2-file" class="st-file" accept=".json,.sqlite,.db,application/json,application/octet-stream" aria-describedby="st2-import-note">
-          <span class="ui-help" id="st2-import-note">${esc(sw('importNote', 'Pick a JSON backup or a TypeScript storage.sqlite — format is detected automatically. Nothing is written until you confirm.'))}</span>
+          <span class="ui-help" id="st2-import-note">${esc(sw('importNote', 'JSON backup or TypeScript storage.sqlite. Nothing is written until you confirm.'))}</span>
         </div>
         <div id="st2-summary" class="small st-summary" aria-live="polite"></div>
         <div id="st2-actions" class="st-actions" hidden>
@@ -2277,7 +2219,7 @@ PAGES.storage = {
           <button type="button" class="ui-btn ghost" id="st2-cancel">${esc(cw('cancel', 'Cancel'))}</button>
         </div>
         <div id="st2-sqlite-options" hidden>
-          <p class="muted small st-note">Detected a TypeScript OmniRoute database. Provider accounts, combos, API keys, settings, model aliases, custom models, proxies (including relay account pins) and usage import from it — preview lets you untick any part. Credentials import too — if encrypted, add the key rather than having them silently skipped.</p>
+          <p class="muted small st-note">TypeScript database detected. Preview lets you untick any part.</p>
           <div class="st-sqlite-grid">
           <div class="ui-field">
             <label for="st2-sqlite-key">Storage encryption key <span class="muted">(if credentials are encrypted)</span></label>
@@ -2292,8 +2234,8 @@ PAGES.storage = {
         </div>
         <fieldset class="st-export-group st-sqlite-mode">
           <legend>How to combine with what is already here</legend>
-          <label class="st-export-doc"><input type="radio" name="st2-sqlite-mode" value="merge" checked><span><b>Merge</b><small>Imported accounts, combos, keys and settings are added or updated by id/name. Anything already here that is not in the file stays.</small></span></label>
-          <label class="st-export-doc"><input type="radio" name="st2-sqlite-mode" value="replace"><span><b>Replace</b><small>The imported accounts, combos, API keys and settings replace the current ones. Extras already here are removed.</small></span></label>
+          <label class="st-export-doc"><input type="radio" name="st2-sqlite-mode" value="merge" checked><span><b>Merge</b><small>Imported items are added or updated. Anything not in the file stays.</small></span></label>
+          <label class="st-export-doc"><input type="radio" name="st2-sqlite-mode" value="replace"><span><b>Replace</b><small>Imported items replace the current ones. Extras are removed.</small></span></label>
         </fieldset>
         <div id="st2-sqlite-result" aria-live="polite"></div>
         <label class="st-check st-include-secrets" id="st2-sqlite-without-wrap" for="st2-sqlite-without" hidden>
@@ -2316,9 +2258,9 @@ PAGES.storage = {
     <section class="ui-card st-card" aria-labelledby="st2-snapshots-h">
       <div class="ui-card-head"><h2 id="st2-snapshots-h">${esc(sw('snapshots', 'Saved snapshots'))}</h2></div>
       <div class="ui-card-body">
-        <p class="muted small st-note">${esc(sw('snapshotsNote', 'Snapshots are full backups kept on disk alongside the documents. They are the safe way to test a restore before touching live state.'))}</p>
+        <p class="muted small st-note">${esc(sw('snapshotsNote', 'Snapshots are redacted by default, with secrets masked. Restoring one rewrites live state.'))}</p>
         <div id="st2-snap-list"></div>
-        <p class="muted small st-note st-keep">${esc(sw('snapshotKeepNote', 'Older snapshots age out once the store is past its keep limit.'))}</p>
+        <p class="muted small st-note st-keep">${esc(sw('snapshotKeepNote', 'Older snapshots are deleted past the keep limit.'))}</p>
       </div>
     </section>
 
@@ -2326,7 +2268,7 @@ PAGES.storage = {
       <div class="ui-card-head"><h2 id="st2-maintenance-h">${esc(sw('maintenance', 'Maintenance'))}</h2></div>
       <div class="ui-card-body">
         <label class="st-check" for="st2-allow-redacted"><input type="checkbox" id="st2-allow-redacted" aria-describedby="st2-maintenance-note"> ${esc(sw('allowRedacted', 'Allow restoring redacted backups'))}</label>
-        <p class="muted small st-note" id="st2-maintenance-note">${esc(sw('maintenanceNote', 'Do not enable this unless the file you are restoring is a full backup. Redacted values are placeholders, not secrets.'))}</p>
+        <p class="muted small st-note" id="st2-maintenance-note">${esc(sw('maintenanceNote', 'Only enable this to restore a redacted backup. Its masked placeholders will replace live secrets.'))}</p>
         <div class="st-actions"><button type="button" class="ui-btn danger" id="st2-quit">${esc(sw('stop', 'Stop service'))}</button></div>
       </div>
     </section>
@@ -2432,7 +2374,7 @@ PAGES.storage = {
           mode ? `${sw('importSummaryMode', 'mode')}: ${mode}` : '',
           o.format_version != null ? `format v${o.format_version}` : '',
           o.created_at_ms ? `${sw('when', 'when')}: ${fmtWhen(o.created_at_ms)}` : '',
-          o.documents != null ? `${o.documents} ${cw('documents', 'documents')}` : '',
+          o.documents != null ? `${o.documents} ${cw('items', 'items')}` : '',
         ].filter(Boolean);
         rows = `<p class="muted small st-note">${esc(sw('dryRunNote', 'Preview only — nothing was written.'))}</p>`
           + (facts.length ? `<p class="small">${esc(facts.join(' · '))}</p>` : '');
@@ -2470,7 +2412,7 @@ PAGES.storage = {
           <tr data-snap="${esc(s.id)}" data-mode="${esc(s.mode)}" data-redacted="${s.redacted ? '1' : '0'}">
             <th scope="row"><b>${esc(when)}</b></th>
             <td>${window.ui && window.ui.badge ? window.ui.badge(s.mode, s.mode === 'redacted' ? 'warn' : '') : `<span class="ui-chip${s.mode === 'redacted' ? ' warn' : ''}">${esc(s.mode)}</span>`}</td>
-            <td class="num">${esc(s.documents)} docs</td>
+            <td class="num">${esc(s.documents)} items</td>
             <td class="num">${esc(fmtBytes(s.bytes))}</td>
             <td><span class="muted small">${esc(s.app_version)}</span></td>
             <td><div class="st-row-actions">
@@ -2484,7 +2426,7 @@ PAGES.storage = {
         box.innerHTML = `<div class="ui-table-wrap" tabindex="0" role="region" aria-label="${esc(sw('snapshotsTable', 'Saved snapshots table, scrollable'))}">
           <table class="ui-tbl st-table"><caption class="sr-only">${esc(sw('snapshots', 'Saved snapshots'))}</caption>
           <thead><tr><th scope="col">${esc(sw('when', 'when'))}</th><th scope="col">${esc(sw('mode', 'mode'))}</th>
-          <th scope="col" class="num">${esc(sw('docs', 'docs'))}</th><th scope="col" class="num">${esc(sw('size', 'size'))}</th><th scope="col">${esc(sw('version', 'version'))}</th><th scope="col"><span class="sr-only">${esc(sw('actions', 'actions'))}</span></th></tr></thead>
+          <th scope="col" class="num">${esc(sw('items', 'items'))}</th><th scope="col" class="num">${esc(sw('size', 'size'))}</th><th scope="col">${esc(sw('version', 'version'))}</th><th scope="col"><span class="sr-only">${esc(sw('actions', 'actions'))}</span></th></tr></thead>
           <tbody>${rows.join('')}</tbody></table></div>`;
         box.querySelectorAll('tr[data-snap]').forEach((tr) => {
           const id = tr.dataset.snap;
@@ -2508,7 +2450,7 @@ PAGES.storage = {
                   msg('err', sw('allowRedactedNeeded', 'tick "allow restoring redacted backups" to restore a redacted file'));
                   return;
                 }
-                if (act === 'restore' && !(await confirmAction(sw('restore', 'Restore'), sw('confirmRestoreSnapshot', 'Restore this snapshot over the live documents? This rewrites current state.'), sw('restore', 'Restore')))) return;
+                if (act === 'restore' && !(await confirmAction(sw('restore', 'Restore'), sw('confirmRestoreSnapshot', 'Restore this snapshot? This rewrites current state.'), sw('restore', 'Restore')))) return;
                 b.disabled = true;
                 if (act === 'download') {
                   const r = await fetchChecked('/v1/backup/' + encodeURIComponent(id), { headers: authHeader() });
@@ -2530,7 +2472,7 @@ PAGES.storage = {
                 if (obj(j).restart_required) $('st2-restart').hidden = false;
                 showBackupResult(dry ? sw('dryRunResult', 'Restore preview') : sw('restoreResult', 'Restore report'), j, dry);
                 msg('ok', dry
-                  ? `${sw('dryRunOk', 'preview — nothing was written')}${obj(j).documents != null ? ` · ${obj(j).documents} ${cw('documents', 'documents')}` : ''}${obj(j).mode ? ` · ${obj(j).mode}` : ''}`
+                  ? `${sw('dryRunOk', 'preview — nothing was written')}${obj(j).documents != null ? ` · ${obj(j).documents} ${cw('items', 'items')}` : ''}${obj(j).mode ? ` · ${obj(j).mode}` : ''}`
                   : `${sw('restored', 'restored')} — ${reportSummary(j)}`);
                 if (!dry) await loadSnapshots();
               } catch (err) {
@@ -2594,9 +2536,9 @@ PAGES.storage = {
       const excludedSecrets = exportDocs.filter((box) =>
         box.checked && box.dataset.secret === '1' && !includeSecrets.checked).length;
       $('st2-export-summary').textContent = effective.length
-        ? `${effective.length} document${effective.length === 1 ? '' : 's'} will be downloaded`
+        ? `${effective.length} item${effective.length === 1 ? '' : 's'} will be downloaded`
           + (excludedSecrets ? ` · ${excludedSecrets} secret-bearing left out` : '')
-        : 'Choose at least one document that can be included.';
+        : 'Choose at least one item that can be included.';
       exportButton.disabled = !effective.length;
       exportButton.classList.toggle('danger', includeSecrets.checked
         && effective.some((box) => box.dataset.secret === '1'));
@@ -2621,7 +2563,7 @@ PAGES.storage = {
       const secretDocs = effective.filter((box) => box.dataset.secret === '1');
       if (secretDocs.length && !(await confirmAction(
         'Download with secrets',
-        `This file will contain real secrets from ${secretDocs.length} selected document${secretDocs.length === 1 ? '' : 's'}. Store it accordingly?`,
+        `This file will contain real secrets from ${secretDocs.length} selected item${secretDocs.length === 1 ? '' : 's'}. Store it accordingly?`,
         sw('download', 'Download')))) return;
       exportButton.disabled = true;
       try {
@@ -2631,7 +2573,7 @@ PAGES.storage = {
         if (!backup || !Array.isArray(backup.files)) throw new Error('Export returned an unexpected shape.');
         const wanted = new Set(effective.map((box) => box.dataset.exportDoc));
         backup.files = backup.files.filter((file) => wanted.has(file.name));
-        if (backup.files.length !== wanted.size) throw new Error('Export did not contain every selected document.');
+        if (backup.files.length !== wanted.size) throw new Error('Export did not contain every selected item.');
         backup.mode = 'full';
         backup.filtered = true;
         backup.included_documents = [...wanted];
@@ -2689,7 +2631,7 @@ PAGES.storage = {
           fmtWhen(j.created_at_ms || 0),
           j.format_version ? 'format v' + j.format_version : '',
           j.app_version ? 'app ' + j.app_version : '',
-          `${present.length} ${cw('documents', 'documents')}${absent ? ` (${absent} absent)` : ''}`,
+          `${present.length} ${cw('items', 'items')}${absent ? ` (${absent} absent)` : ''}`,
           j.total_bytes != null ? fmtBytes(j.total_bytes) : '',
         ].filter(Boolean);
         $('st2-summary').innerHTML = `
@@ -2749,7 +2691,7 @@ PAGES.storage = {
         const j = await r.json().catch(() => ({}));
         showBackupResult(dry ? sw('dryRunResult', 'Restore preview') : sw('restoreResult', 'Restore report'), j, dry);
         if (dry) {
-          msg('ok', `${sw('dryRunOk', 'preview — nothing was written')}${obj(j).documents != null ? ` · ${obj(j).documents} ${cw('documents', 'documents')}` : ''}${obj(j).would_restore ? ` · ${obj(j).would_restore}` : ''}`);
+          msg('ok', `${sw('dryRunOk', 'preview — nothing was written')}${obj(j).documents != null ? ` · ${obj(j).documents} ${cw('items', 'items')}` : ''}${obj(j).would_restore ? ` · ${obj(j).would_restore}` : ''}`);
           return;
         }
         $('st2-restart').hidden = false;
@@ -2770,7 +2712,7 @@ PAGES.storage = {
       const redacted = !allowRedacted && /redacted/i.test(pending.text || '');
       const text = redacted
         ? sw('confirmRedactedRestore', 'This backup is redacted. Restoring it will write placeholders over live credentials. Continue?')
-        : sw('confirmRestore', 'Restore this backup over the live documents? This rewrites current state.');
+        : sw('confirmRestore', 'Restore this backup? This rewrites current state.');
       if (!(await confirmAction(sw('importConfirm', 'Restore now'), text, sw('importConfirm', 'Restore now')))) return;
       doRestore(false, e.currentTarget);
     });
@@ -3091,7 +3033,7 @@ PAGES.storage = {
         const snap = obj(await apiDetailed('/v1/backup', { method: 'PUT' }));
         const facts = [
           snap.mode || '',
-          snap.documents != null ? `${snap.documents} ${cw('documents', 'documents')}` : '',
+          snap.documents != null ? `${snap.documents} ${cw('items', 'items')}` : '',
           snap.bytes != null ? fmtBytes(snap.bytes) : '',
           snap.app_version ? 'app ' + snap.app_version : '',
           snap.created_at_ms ? fmtWhen(snap.created_at_ms) : '',
@@ -3884,10 +3826,8 @@ PAGES.sidebarsettings = {
 PAGES.cachehealth = {
   title: 'Cache Health',
   body: () => {
-    const cw2 = (k, fb) => T('cache.' + k) || fb;
     return `
     <h2>${esc(T('sidebar.cache') || 'Cache health')}</h2>
-    <p class="muted small">${esc(cw2('description', 'Provider prompt-cache reuse and compression savings over retained request history, imported rows included'))}</p>
     <div class="cards" id="ch2-cards"></div>
     <div id="ch2-note" class="na-note" style="margin-top:12px"></div>`;
   },
@@ -3908,13 +3848,8 @@ PAGES.cachehealth = {
       [compactNum(pc.readTokens), 'cache-read tokens'],
       [pc.promptTokens ? (Number(pc.reuseRatioPct) || 0) + '%' : '—', T('cache.hitRate') || 'cache reuse of prompt tokens'],
       [compactNum(pc.writeTokens), 'cache-write tokens'],
-      [compactNum(v.dedup?.requestsCompressed ?? 0), T('cache.requestsCompressed') || 'requests compressed'],
-      [compactNum(v.dedup?.tokensSaved ?? 0), T('cache.tokensSaved') || 'tokens saved by compression'],
-      ['off', T('cache.entries') || 'semantic cache entries'],
     ].map(([n, l]) => `<div class="card"><div class="n">${esc(String(n))}</div><div class="l">${esc(l)}</div></div>`).join('');
-    note.textContent = total
-      ? `Semantic cache is not part of the Rust build — the numbers above are provider prompt-cache and compression totals over ${compactNum(total)} retained requests.`
-      : 'No request history yet — prompt-cache and compression stats appear after traffic or a backup import. Semantic cache is not part of the Rust build.';
+    note.textContent = total ? '' : 'No request history yet.';
   },
 };
 

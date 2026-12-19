@@ -10726,7 +10726,7 @@
   },
   "cache": {
     "title": "Cache Management",
-    "description": "Monitor provider prompt cache efficiency and local semantic response reuse.",
+    "description": "Provider prompt-cache reuse.",
     "refresh": "Refresh",
     "clearAll": "Clear Semantic Cache",
     "memoryEntries": "Memory Entries",
