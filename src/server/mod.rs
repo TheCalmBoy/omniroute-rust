@@ -5,6 +5,7 @@ pub mod admin;
 pub mod auth;
 pub mod backup;
 pub mod backup_admin;
+pub mod sqlite_import;
 pub mod body;
 pub mod provider_prefixes;
 pub mod providers_admin;

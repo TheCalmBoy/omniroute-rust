@@ -1,0 +1,2229 @@
+//! Import a TypeScript OmniRoute `storage.sqlite` into this gateway.
+//!
+//! The TS gateway keeps provider connections (with credentials), provider
+//! nodes, combos, gateway API keys and settings in SQLite. This importer
+//! reads an uploaded copy of that file and maps what it finds onto the JSON
+//! documents this fork persists, then writes through the same all-or-nothing
+//! restore path as a JSON backup (`backup::restore`), so a failed apply
+//! rolls every document back instead of leaving a mixture.
+//!
+//! Credentials are the point of the exercise and are never silently dropped:
+//!
+//! * `enc:v1:<iv_hex>:<ciphertext_hex>:<authTag_hex>` fields are decrypted
+//!   with AES-256-GCM. The key is `scrypt(STORAGE_ENCRYPTION_KEY, salt)`
+//!   with Node's default scrypt parameters (N=16384, r=8, p=1); both the
+//!   current static salt (`omniroute-field-encryption-v1`) and the pre-v3.7.9
+//!   legacy dynamic salt (`sha256(secret)[..16]`) are tried, because the
+//!   GCM tag makes a wrong candidate fail closed rather than return garbage.
+//! * Plaintext fields (passthrough mode, older installs) import as-is.
+//! * If any credential field cannot be decrypted — no key supplied, wrong
+//!   key, or an unrecognised legacy envelope — the import is *blocked* by
+//!   default. The preview says so and counts the fields; applying requires
+//!   the operator to explicitly pass `allow_without_credentials=1`.
+//! * Gateway API keys import when the raw secret is present (plaintext or
+//!   decryptable envelope). Rows that only carry a SHA-256 hash cannot be
+//!   turned back into a usable key and are skipped with a report entry.
+//!
+//! The encryption key arrives per-request (header, or extracted from an
+//! uploaded `server.env`/`.env`) and is never logged or stored. The uploaded
+//! database is deserialised read-only in memory; no temp file touches disk.
+
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+use crate::server::backup::{self, Backup, BackupFile};
+use crate::server::combos_admin::{validate_combo, ComboTarget, ManagedCombo};
+use crate::server::providers_admin::{
+    validate_base_url, validate_proxy_url_of, ConnectionExtras, ConnectionHeader,
+    ProviderConnection, SsrfPolicy,
+};
+use crate::server::security::ApiKeyEntry;
+use crate::server::settings::Settings;
+
+/// Upload cap. A TS database carries call logs, so it is legitimately much
+/// larger than a JSON backup; 256 MiB still bounds memory (the bytes are
+/// held once, then copied once by SQLite's deserialize).
+pub const MAX_SQLITE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Row cap per imported table. Connections/combos/keys are operator-scale;
+/// a table past this is not a config database we should try to map.
+const MAX_ROWS: usize = 200_000;
+
+/// Skipped-entry list cap in the report; the counts stay exact.
+const MAX_SKIPS_LISTED: usize = 200;
+
+const ENC_PREFIX: &str = "enc:v1:";
+const STATIC_SALT: &[u8] = b"omniroute-field-encryption-v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportMode {
+    Merge,
+    Replace,
+}
+
+impl ImportMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "merge" => Ok(Self::Merge),
+            "replace" => Ok(Self::Replace),
+            other => Err(format!(
+                "unknown import mode \"{other}\" (expected merge or replace)"
+            )),
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Replace => "replace",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct TableCounts {
+    pub provider_connections: usize,
+    pub provider_nodes: usize,
+    pub combos: usize,
+    pub api_keys: usize,
+    pub settings: usize,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct CredentialCounts {
+    /// Fields carrying an `enc:v1:` envelope.
+    pub encrypted_fields: usize,
+    /// Envelope fields successfully decrypted with the supplied key.
+    pub decrypted_fields: usize,
+    /// Credential fields stored in plaintext (passthrough/older installs).
+    pub plaintext_fields: usize,
+    /// Credential fields present but not recoverable with what was supplied
+    /// (no key, wrong key, malformed or legacy envelope).
+    pub undecryptable_fields: usize,
+    /// Subset of undecryptable: unrecognised legacy envelopes (e.g. XOR-era).
+    pub legacy_fields: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Skipped {
+    pub kind: String,
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub mode: String,
+    pub restart_required: bool,
+    /// Rows found in the uploaded database.
+    pub counts: TableCounts,
+    /// Rows mapped into this gateway's documents (preview: would import).
+    pub imported: TableCounts,
+    pub credentials: CredentialCounts,
+    pub skipped: Vec<Skipped>,
+    /// Exact skipped-row total (`skipped` itself is capped for display).
+    pub skipped_total: usize,
+    pub warnings: Vec<String>,
+    /// Machine-readable blocked reason: `missing_key` | `wrong_key` |
+    /// `undecryptable_legacy`. Null when not blocked.
+    pub block_code: Option<String>,
+    pub max_upload_bytes: usize,
+    /// Rows currently in this gateway, per kind.
+    pub existing_counts: TableCounts,
+    /// Replace mode only: existing rows the apply would delete, per kind
+    /// (only kinds this import actually replaces). Zero in merge mode.
+    pub will_delete: TableCounts,
+    /// Imported rows that would be new vs overwrite an existing row.
+    pub imported_created: TableCounts,
+    pub imported_updated: TableCounts,
+    /// Credential tallies split by table kind, alongside the totals.
+    pub credentials_by_kind: std::collections::BTreeMap<String, CredentialCounts>,
+    /// Setting keys the settings patch will set.
+    pub settings_keys: Vec<String>,
+    /// True when credential fields exist that could not be decrypted.
+    /// Applying is refused unless the operator explicitly proceeds without.
+    pub blocked: bool,
+    pub block_reason: Option<String>,
+    /// Documents written (apply only; empty on dry-run).
+    pub written: Vec<String>,
+}
+
+/// Failure carrying an HTTP status. `report` is set for the blocked-apply
+/// refusal so the UI can render the same preview it would have shown.
+#[derive(Debug)]
+pub struct ImportError {
+    pub status: u16,
+    pub message: String,
+    /// Machine-readable code (`corrupt_or_unsupported`, `too_large`, …).
+    pub code: Option<String>,
+    pub report: Option<ImportReport>,
+}
+
+impl ImportError {
+    fn bad(message: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            message: message.into(),
+            code: Some("corrupt_or_unsupported".to_string()),
+            report: None,
+        }
+    }
+}
+
+/// Extract `STORAGE_ENCRYPTION_KEY` candidates from an uploaded
+/// `server.env`/`.env` text. Returns the value the current TS parser reads,
+/// plus — when it differs — the value the pre-first-`=`-fix parser read
+/// (it cut the value at a second `=`), because data encrypted under either
+/// reading must stay recoverable. Never logged by callers.
+pub fn secrets_from_env_text(text: &str) -> Vec<String> {
+    let mut current: Option<String> = None;
+    let mut before_fix: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+        let Some(eq) = trimmed.find('=') else { continue };
+        if trimmed[..eq].trim() != "STORAGE_ENCRYPTION_KEY" {
+            continue;
+        }
+        if before_fix.is_none() {
+            // Old reader: split("=", 2) in JS keeps only the piece before a
+            // second "=", then strips one pair of surrounding quotes.
+            let old = trimmed.split('=').nth(1).unwrap_or("").trim();
+            let old = old
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| old.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(old);
+            if !old.is_empty() {
+                before_fix = Some(old.to_string());
+            }
+        }
+        if current.is_none() {
+            let value = parse_env_value(&trimmed[eq + 1..]);
+            if !value.is_empty() {
+                current = Some(value);
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for candidate in [current, before_fix].into_iter().flatten() {
+        if candidate.trim().is_empty() {
+            continue;
+        }
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// TS `.env` value parsing: quoted values are verbatim; an unquoted `#`
+/// preceded by whitespace starts a comment.
+fn parse_env_value(raw: &str) -> String {
+    let value = raw.trim();
+    if value.len() >= 2 {
+        let quote = value.as_bytes()[0];
+        if quote == b'"' || quote == b'\'' {
+            if let Some(end) = value[1..].find(quote as char) {
+                return value[1..1 + end].to_string();
+            }
+        }
+    }
+    match value.find(" #").or_else(|| value.find("\t#")) {
+        Some(idx) => value[..idx].trim().to_string(),
+        None => value.to_string(),
+    }
+}
+
+/// Derived-key candidates + running credential tallies. Derivation is
+/// lazy: the static-salt keys are derived on the first envelope, the
+/// legacy dynamic-salt keys only if a static key fails — a plaintext-only
+/// database never pays for scrypt at all.
+struct Decryptor {
+    secrets: Vec<String>,
+    static_keys: Option<Vec<[u8; 32]>>,
+    dynamic_keys: Option<Vec<[u8; 32]>>,
+    counts: CredentialCounts,
+    by_kind: std::collections::BTreeMap<String, CredentialCounts>,
+    current_kind: &'static str,
+}
+
+impl Decryptor {
+    fn new(secrets: &[String]) -> Self {
+        Self {
+            secrets: secrets
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .collect(),
+            static_keys: None,
+            dynamic_keys: None,
+            counts: CredentialCounts::default(),
+            by_kind: std::collections::BTreeMap::new(),
+            current_kind: "provider_connections",
+        }
+    }
+
+    fn has_key(&self) -> bool {
+        !self.secrets.is_empty()
+    }
+
+    fn keys(&mut self, dynamic: bool) -> &[[u8; 32]] {
+        let slot = if dynamic {
+            &mut self.dynamic_keys
+        } else {
+            &mut self.static_keys
+        };
+        if slot.is_none() {
+            let mut keys: Vec<[u8; 32]> = Vec::new();
+            for secret in &self.secrets {
+                let salt: Vec<u8> = if dynamic {
+                    use sha2::{Digest, Sha256};
+                    Sha256::digest(secret.as_bytes())[..16].to_vec()
+                } else {
+                    STATIC_SALT.to_vec()
+                };
+                if let Some(key) = derive_key(secret, &salt) {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+            *slot = Some(keys);
+        }
+        slot.as_deref().unwrap_or(&[])
+    }
+
+    fn bump(&mut self, f: impl Fn(&mut CredentialCounts)) {
+        f(&mut self.counts);
+        f(self.by_kind.entry(self.current_kind.to_string()).or_default());
+    }
+
+    /// Resolve one credential field to plaintext, tallying what it was.
+    /// `None` in (or empty) is `None` out with no tally; an undecryptable
+    /// envelope is `None` out with the undecryptable tally bumped, which is
+    /// what blocks the import by default.
+    fn credential(&mut self, raw: Option<&str>) -> Option<String> {
+        let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+        if let Some(body) = raw.strip_prefix(ENC_PREFIX) {
+            self.bump(|c| c.encrypted_fields += 1);
+            match self.decrypt_envelope(body) {
+                Some(plain) => {
+                    self.bump(|c| c.decrypted_fields += 1);
+                    Some(plain)
+                }
+                None => {
+                    self.bump(|c| c.undecryptable_fields += 1);
+                    None
+                }
+            }
+        } else if is_legacy_envelope(raw) {
+            self.bump(|c| {
+                c.legacy_fields += 1;
+                c.undecryptable_fields += 1;
+            });
+            None
+        } else {
+            self.bump(|c| c.plaintext_fields += 1);
+            Some(raw.to_string())
+        }
+    }
+
+    fn decrypt_envelope(&mut self, body: &str) -> Option<String> {
+        use aes_gcm::aead::{Aead, KeyInit};
+        use aes_gcm::AesGcm;
+        type Aes256Gcm16 = AesGcm<aes_gcm::aes::Aes256, aes_gcm::aead::consts::U16>;
+        let mut parts = body.split(':');
+        let iv = hex_decode(parts.next()?)?;
+        let ciphertext = hex_decode(parts.next()?)?;
+        let tag = hex_decode(parts.next()?)?;
+        if parts.next().is_some() || iv.len() != 16 || tag.len() != 16 {
+            return None;
+        }
+        let mut sealed = ciphertext;
+        sealed.extend_from_slice(&tag);
+        for dynamic in [false, true] {
+            // Copy the (tiny) key list so the borrow ends before the
+            // next lazy derivation.
+            let keys: Vec<[u8; 32]> = self.keys(dynamic).to_vec();
+            for key in &keys {
+                let cipher = Aes256Gcm16::new_from_slice(key).ok()?;
+                let nonce = aes_gcm::Nonce::from_slice(&iv);
+                if let Ok(plain) = cipher.decrypt(nonce, sealed.as_slice()) {
+                    if let Ok(text) = String::from_utf8(plain) {
+                        return Some(text);
+                    }
+                }
+            }
+            if self.secrets.is_empty() {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Walk a JSON value (providerSpecificData, custom headers) decrypting
+    /// every envelope string in place. Undecryptable envelopes become null
+    /// so ciphertext is never forwarded upstream as if it were a key.
+    fn decrypt_json(&mut self, value: &mut Value) {
+        match value {
+            Value::String(s) => {
+                if s.starts_with(ENC_PREFIX) || is_legacy_envelope(s) {
+                    let resolved = self.credential(Some(s));
+                    *value = match resolved {
+                        Some(plain) => Value::String(plain),
+                        None => Value::Null,
+                    };
+                }
+            }
+            Value::Array(rows) => {
+                for row in rows {
+                    self.decrypt_json(row);
+                }
+            }
+            Value::Object(map) => {
+                for slot in map.values_mut() {
+                    self.decrypt_json(slot);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Envelopes from schemes this importer cannot read (pre-AES XOR-era and
+/// friends). Recognised so they block + report instead of importing as a
+/// literal "key" that would fail upstream.
+fn is_legacy_envelope(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("xor:")
+        || lower.starts_with("enc:xor:")
+        || lower.starts_with("enc:v0:")
+        || lower.starts_with("legacy:")
+}
+
+fn derive_key(secret: &str, salt: &[u8]) -> Option<[u8; 32]> {
+    // Node scryptSync defaults: N=16384 (log_n=14), r=8, p=1.
+    let params = scrypt::Params::new(14, 8, 1, 32).ok()?;
+    let mut key = [0u8; 32];
+    scrypt::scrypt(secret.as_bytes(), salt, &params, &mut key).ok()?;
+    Some(key)
+}
+
+fn hex_decode(raw: &str) -> Option<Vec<u8>> {
+    if raw.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+        i += 2;
+    }
+    Some(out)
+}
+
+// ── row access ──────────────────────────────────────────────────────────────
+
+type Row = Map<String, Value>;
+
+fn open_database(bytes: &[u8]) -> Result<rusqlite::Connection, ImportError> {
+    if bytes.len() > MAX_SQLITE_BYTES {
+        return Err(ImportError {
+            status: 413,
+            message: format!(
+                "sqlite upload is {} bytes, over the {MAX_SQLITE_BYTES}-byte limit",
+                bytes.len()
+            ),
+            code: Some("too_large".to_string()),
+            report: None,
+        });
+    }
+    if bytes.len() < 100 || &bytes[..16] != b"SQLite format 3\0" {
+        return Err(ImportError::bad(
+            "upload is not a SQLite database (expected the TypeScript gateway's storage.sqlite)",
+        ));
+    }
+    let mut conn = rusqlite::Connection::open_in_memory()
+        .map_err(|e| ImportError::bad(format!("could not open sqlite upload: {e}")))?;
+    conn.deserialize_read_exact(
+        rusqlite::MAIN_DB,
+        std::io::Cursor::new(bytes),
+        bytes.len(),
+        true,
+    )
+    .map_err(|e| ImportError::bad(format!("could not read sqlite upload: {e}")))?;
+    // Belt and braces on top of the read-only deserialize: this connection
+    // must never write, and a hostile schema must not run triggers/views
+    // we did not ask for. We only ever SELECT from named tables.
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    Ok(conn)
+}
+
+fn table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+/// All rows of `table` as JSON objects keyed by column name, or `None` when
+/// the table is absent (older/newer TS schema). Column sets vary across TS
+/// versions, so mapping below reads by alias lists rather than fixed DDL.
+fn table_rows(conn: &rusqlite::Connection, table: &str) -> Result<Option<Vec<Row>>, ImportError> {
+    if !table_exists(conn, table) {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare(&format!("SELECT * FROM \"{table}\" LIMIT {}", MAX_ROWS + 1))
+        .map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?;
+    let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let mut rows = Vec::new();
+    let mut query = stmt
+        .query([])
+        .map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?;
+    while let Some(row) = query
+        .next()
+        .map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?
+    {
+        if rows.len() > MAX_ROWS {
+            return Err(ImportError::bad(format!(
+                "table {table} has more than {MAX_ROWS} rows; refusing to import a database this large"
+            )));
+        }
+        let mut map = Map::new();
+        for (idx, column) in columns.iter().enumerate() {
+            let value = match row.get_ref(idx) {
+                Ok(rusqlite::types::ValueRef::Null) => Value::Null,
+                Ok(rusqlite::types::ValueRef::Integer(n)) => json!(n),
+                Ok(rusqlite::types::ValueRef::Real(f)) => {
+                    serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
+                }
+                Ok(rusqlite::types::ValueRef::Text(t)) => {
+                    Value::String(String::from_utf8_lossy(t).into_owned())
+                }
+                Ok(rusqlite::types::ValueRef::Blob(b)) => {
+                    Value::String(String::from_utf8_lossy(b).into_owned())
+                }
+                Err(_) => Value::Null,
+            };
+            map.insert(column.clone(), value);
+        }
+        rows.push(map);
+    }
+    Ok(Some(rows))
+}
+
+fn row_str<'a>(row: &'a Row, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| row.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn row_i64(row: &Row, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|k| match row.get(*k) {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    })
+}
+
+fn row_bool(row: &Row, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|k| match row.get(*k) {
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::Number(n)) => n.as_i64().map(|n| n != 0),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn json_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| value.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Parse a stored JSON text column; `None` for absent/blank/broken.
+fn parse_json_text(raw: Option<&str>) -> Option<Value> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    serde_json::from_str(raw).ok()
+}
+
+/// ISO-8601 / epoch timestamps TS writes, as epoch milliseconds.
+fn timestamp_ms(raw: Option<&str>) -> Option<u128> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Ok(n) = raw.parse::<i64>() {
+        // Seconds vs milliseconds by magnitude.
+        return Some(if n > 10_000_000_000 {
+            n as u128
+        } else if n > 0 {
+            (n as u128) * 1000
+        } else {
+            return None;
+        });
+    }
+    parse_iso_ms(raw)
+}
+
+fn parse_iso_ms(raw: &str) -> Option<u128> {
+    // YYYY-MM-DD[T ]HH:MM:SS(.fff)?(Z|±HH:MM)?
+    let bytes = raw.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let num = |from: usize, len: usize| -> Option<i64> {
+        raw.get(from..from + len)?.parse::<i64>().ok()
+    };
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hour, minute, second) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut millis: i64 = 0;
+    let mut rest = &raw[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let padded = format!("{digits:0<3}");
+            millis = padded[..3].parse::<i64>().ok()?;
+            rest = &frac[digits.len()..];
+        }
+    }
+    let offset_secs: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let sign = match rest.as_bytes()[0] {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let body = &rest[1..];
+        let (oh, om) = match body.split_once(':') {
+            Some((h, m)) => (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?),
+            None if body.len() == 4 => (
+                body[..2].parse::<i64>().ok()?,
+                body[2..].parse::<i64>().ok()?,
+            ),
+            None => (body.parse::<i64>().ok()?, 0),
+        };
+        sign * (oh * 3600 + om * 60)
+    };
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs;
+    if secs < 0 {
+        return None;
+    }
+    Some((secs as u128) * 1000 + millis as u128)
+}
+
+/// Howard Hinnant's `days_from_civil` (inverse of backup's civil_from_days).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+// ── mapping ─────────────────────────────────────────────────────────────────
+
+struct NodeInfo {
+    /// Provider id connections/combos should use in this gateway.
+    provider_id: String,
+    custom_kind: Option<String>,
+    base_url: Option<String>,
+    api_type: Option<String>,
+    chat_path: Option<String>,
+    prefix: Option<String>,
+    headers: Vec<ConnectionHeader>,
+}
+
+struct Mapped {
+    connections: Vec<ProviderConnection>,
+    extras: HashMap<String, ConnectionExtras>,
+    prefixes: BTreeMap<String, String>,
+    combos: Vec<ManagedCombo>,
+    api_keys: Vec<ApiKeyEntry>,
+    settings_patch: Vec<(String, Value)>,
+    system_prompt: Option<String>,
+    counts: TableCounts,
+    imported: TableCounts,
+    skipped: Vec<Skipped>,
+    skipped_total: usize,
+    warnings: Vec<String>,
+}
+
+impl Mapped {
+    fn skip(&mut self, kind: &str, name: &str, reason: impl Into<String>) {
+        self.skipped_total += 1;
+        if self.skipped.len() < MAX_SKIPS_LISTED {
+            self.skipped.push(Skipped {
+                kind: kind.to_string(),
+                name: name.to_string(),
+                reason: reason.into(),
+            });
+        }
+    }
+}
+
+fn slug_ok(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 80
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn slugify(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').chars().take(60).collect()
+}
+
+/// Headers from a TS custom-headers value: array of {name,value} /
+/// {key,value}, or an object map. Values may be envelopes.
+fn parse_headers(decryptor: &mut Decryptor, raw: Option<&Value>) -> Vec<ConnectionHeader> {
+    let mut value = match raw {
+        Some(Value::String(s)) => match parse_json_text(Some(s)) {
+            Some(v) => v,
+            None => return Vec::new(),
+        },
+        Some(v) => v.clone(),
+        None => return Vec::new(),
+    };
+    decryptor.decrypt_json(&mut value);
+    let mut headers = Vec::new();
+    match &value {
+        Value::Array(rows) => {
+            for row in rows {
+                if let (Some(name), Some(val)) = (
+                    json_str(row, &["name", "key", "header"]),
+                    row.get("value").and_then(Value::as_str),
+                ) {
+                    headers.push(ConnectionHeader {
+                        name: name.to_string(),
+                        value: val.to_string(),
+                    });
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (name, val) in map {
+                if let Some(val) = val.as_str() {
+                    headers.push(ConnectionHeader {
+                        name: name.clone(),
+                        value: val.to_string(),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    crate::server::providers_admin::sanitize_headers(&headers).unwrap_or_default()
+}
+
+fn map_nodes(
+    decryptor: &mut Decryptor,
+    rows: &[Row],
+    mapped: &mut Mapped,
+) -> HashMap<String, NodeInfo> {
+    let mut nodes: HashMap<String, NodeInfo> = HashMap::new();
+    for row in rows {
+        let Some(id) = row_str(row, &["id"]) else {
+            mapped.skip("provider_node", "(no id)", "node row has no id");
+            continue;
+        };
+        let node_type = row_str(row, &["type", "api_type", "apiType"])
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let custom_kind = match node_type.as_str() {
+            "openai" | "openai-compatible" | "chat" | "responses" | "openai-responses" => {
+                Some("openai".to_string())
+            }
+            "anthropic" | "anthropic-compatible" => Some("anthropic".to_string()),
+            "cc" | "claude-code" => Some("cc".to_string()),
+            _ => None,
+        };
+        let base_url = row_str(row, &["base_url", "baseUrl", "url"]).map(str::to_string);
+        // A node with an endpoint is a custom provider: keep its id when it
+        // is slug-shaped (stripping the legacy family prefix, which the
+        // custom_kind now declares), otherwise slugify the name/id.
+        let short = crate::registry::short_provider_slug(id);
+        let provider_id = if slug_ok(short) {
+            short.to_string()
+        } else {
+            let from_name = row_str(row, &["name"]).map(slugify).unwrap_or_default();
+            if from_name.is_empty() {
+                slugify(id)
+            } else {
+                from_name
+            }
+        };
+        if provider_id.is_empty() {
+            mapped.skip("provider_node", id, "could not derive a provider id");
+            continue;
+        }
+        let headers = parse_headers(
+            decryptor,
+            row.get("custom_headers")
+                .or_else(|| row.get("customHeaders"))
+                .or_else(|| row.get("headers")),
+        );
+        nodes.insert(
+            id.to_string(),
+            NodeInfo {
+                provider_id,
+                custom_kind: if base_url.is_some() { custom_kind } else { None },
+                base_url,
+                api_type: row_str(row, &["api_type", "apiType"]).map(str::to_string),
+                chat_path: row_str(row, &["chat_path", "chatPath"]).map(str::to_string),
+                prefix: row_str(row, &["prefix"]).map(str::to_string),
+                headers,
+            },
+        );
+        mapped.imported.provider_nodes += 1;
+    }
+    nodes
+}
+
+fn map_connections(
+    decryptor: &mut Decryptor,
+    rows: &[Row],
+    nodes: &HashMap<String, NodeInfo>,
+    mapped: &mut Mapped,
+) {
+    // TS order is priority-then-age; preserve it so equal-priority pools
+    // fail over in the order the operator arranged.
+    let mut ordered: Vec<&Row> = rows.iter().collect();
+    ordered.sort_by(|a, b| {
+        let pa = row_i64(a, &["priority", "global_priority"]).unwrap_or(0);
+        let pb = row_i64(b, &["priority", "global_priority"]).unwrap_or(0);
+        pa.cmp(&pb).then_with(|| {
+            row_str(a, &["created_at"])
+                .unwrap_or("")
+                .cmp(row_str(b, &["created_at"]).unwrap_or(""))
+        })
+    });
+
+    for row in ordered {
+        let provider_raw = row_str(row, &["provider", "provider_id", "provider_node_id"]);
+        let Some(provider_raw) = provider_raw else {
+            mapped.skip("provider_connection", "(no provider)", "row has no provider");
+            continue;
+        };
+        let id = row_str(row, &["id"])
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ts-{}", crate::server::security::random_id(12)));
+        let node = nodes.get(provider_raw);
+        let provider = node
+            .map(|n| n.provider_id.clone())
+            .unwrap_or_else(|| provider_raw.to_string());
+
+        // providerSpecificData: decrypt every envelope inside, then lift
+        // the fields this gateway models natively; the rest rides along as
+        // oauth.provider_specific_data exactly as a hand-written row would.
+        let mut psd = parse_json_text(row_str(row, &["provider_specific_data", "providerSpecificData"]))
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        decryptor.decrypt_json(&mut psd);
+        let psd_get = |keys: &[&str]| json_str(&psd, keys).map(str::to_string);
+
+        let api_key = decryptor.credential(row_str(row, &["api_key", "apiKey"]));
+        let access_token = decryptor.credential(row_str(row, &["access_token", "accessToken"]));
+        let refresh_token = decryptor.credential(row_str(row, &["refresh_token", "refreshToken"]));
+        let id_token = decryptor.credential(row_str(row, &["id_token", "idToken"]));
+
+        let mut base_url = row_str(row, &["base_url", "baseUrl"])
+            .map(str::to_string)
+            .or_else(|| psd_get(&["baseUrl", "base_url"]))
+            .or_else(|| node.and_then(|n| n.base_url.clone()));
+        if let Some(url) = base_url.take() {
+            match validate_base_url(&url, SsrfPolicy::AllowInternal) {
+                Ok(valid) => base_url = Some(valid),
+                Err(e) => mapped.warnings.push(format!(
+                    "connection {id}: dropped invalid base_url ({e}); credential kept"
+                )),
+            }
+        }
+        let proxy_raw = row_str(row, &["proxy_url", "proxyUrl"])
+            .map(str::to_string)
+            .or_else(|| psd_get(&["proxyUrl", "proxy_url"]));
+        let proxy_url = match proxy_raw {
+            Some(raw) => {
+                let resolved = decryptor.credential(Some(&raw));
+                match resolved {
+                    Some(url) => validate_proxy_url_of(Some(&url)).ok().flatten(),
+                    None => None,
+                }
+            }
+            None => None,
+        };
+
+        let mut model_list: Vec<String> = Vec::new();
+        for key in ["models", "model_list", "modelList"] {
+            if let Some(list) = psd.get(key).and_then(Value::as_array) {
+                for entry in list {
+                    if let Some(model) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        model_list.push(model.to_string());
+                    } else if let Some(model) = json_str(entry, &["id", "name", "model"]) {
+                        model_list.push(model.to_string());
+                    }
+                }
+            }
+        }
+        if model_list.is_empty() {
+            if let Some(models) = parse_json_text(row_str(row, &["models"])) {
+                if let Some(list) = models.as_array() {
+                    for entry in list {
+                        if let Some(model) = entry.as_str() {
+                            model_list.push(model.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if model_list.is_empty() {
+            if let Some(default_model) = row_str(row, &["default_model", "defaultModel"]) {
+                model_list.push(default_model.to_string());
+            }
+        }
+
+        let expires_at = timestamp_ms(row_str(
+            row,
+            &["token_expires_at", "expires_at", "expiresAt"],
+        ))
+        .map(|ms| ms as u64);
+        let name = row_str(row, &["name", "display_name", "displayName", "email"])
+            .unwrap_or(provider_raw)
+            .to_string();
+        let priority = row_i64(row, &["priority", "global_priority"])
+            .filter(|p| *p > 0)
+            .map(|p| p as u32);
+
+        let mut oauth = Map::new();
+        if let Some(v) = access_token {
+            oauth.insert("access_token".into(), json!(v));
+        }
+        if let Some(v) = refresh_token {
+            oauth.insert("refresh_token".into(), json!(v));
+        }
+        if let Some(v) = id_token {
+            oauth.insert("id_token".into(), json!(v));
+        }
+        if let Some(v) = expires_at {
+            oauth.insert("expires_at".into(), json!(v));
+        }
+        if let Some(project) = row_str(row, &["project_id", "projectId"]) {
+            oauth.insert("project_id".into(), json!(project));
+        }
+        if psd.as_object().is_some_and(|o| !o.is_empty()) {
+            oauth.insert("provider_specific_data".into(), psd.clone());
+        }
+
+        let mut conn = Map::new();
+        conn.insert("id".into(), json!(id));
+        conn.insert("provider".into(), json!(provider));
+        if let Some(kind) = node.and_then(|n| n.custom_kind.clone()) {
+            conn.insert("custom_kind".into(), json!(kind));
+        }
+        conn.insert("name".into(), json!(name));
+        if let Some(v) = api_key {
+            conn.insert("api_key".into(), json!(v));
+        }
+        if let Some(v) = base_url {
+            conn.insert("base_url".into(), json!(v));
+        }
+        let api_type = row_str(row, &["api_type", "apiType"])
+            .map(str::to_string)
+            .or_else(|| psd_get(&["apiType", "api_type"]))
+            .or_else(|| node.and_then(|n| n.api_type.clone()));
+        if let Some(v) = api_type {
+            conn.insert("api_type".into(), json!(v));
+        }
+        let chat_path = psd_get(&["chatPath", "chat_path"])
+            .or_else(|| node.and_then(|n| n.chat_path.clone()));
+        if let Some(v) = chat_path {
+            conn.insert("chat_path".into(), json!(v));
+        }
+        if let Some(v) = psd_get(&["accountId", "account_id"]) {
+            conn.insert("account_id".into(), json!(v));
+        }
+        if let Some(v) = proxy_url {
+            conn.insert("proxy_url".into(), json!(v));
+        }
+        if !model_list.is_empty() {
+            conn.insert("model_list".into(), json!(model_list));
+        }
+        conn.insert(
+            "enabled".into(),
+            json!(row_bool(row, &["is_active", "isActive", "enabled"]).unwrap_or(true)),
+        );
+        if let Some(p) = priority {
+            conn.insert("priority".into(), json!(p));
+        }
+        if let Some(created) = timestamp_ms(row_str(row, &["created_at", "createdAt"])) {
+            conn.insert("created_at_ms".into(), json!(created));
+        }
+        conn.insert("oauth".into(), Value::Object(oauth));
+
+        match serde_json::from_value::<ProviderConnection>(Value::Object(conn)) {
+            Ok(connection) => {
+                // Headers: node-level first, connection-level overrides.
+                let mut headers = node.map(|n| n.headers.clone()).unwrap_or_default();
+                let own = parse_headers(
+                    decryptor,
+                    psd.get("customHeaders")
+                        .or_else(|| psd.get("custom_headers"))
+                        .or_else(|| psd.get("headers")),
+                );
+                for header in own {
+                    headers.retain(|h| !h.name.eq_ignore_ascii_case(&header.name));
+                    headers.push(header);
+                }
+                if !headers.is_empty() {
+                    mapped.extras.insert(
+                        connection.id.clone(),
+                        ConnectionExtras {
+                            headers,
+                            timeout_ms: None,
+                        },
+                    );
+                }
+                mapped.connections.push(connection);
+                mapped.imported.provider_connections += 1;
+            }
+            Err(e) => mapped.skip("provider_connection", &id, format!("mapping failed: {e}")),
+        }
+    }
+
+    // Provider prefixes from nodes (model prefix -> provider id).
+    for node in nodes.values() {
+        if let Some(prefix) = &node.prefix {
+            let prefix = prefix.trim().trim_end_matches('/');
+            if prefix.is_empty() || prefix == node.provider_id {
+                continue;
+            }
+            if crate::server::provider_prefixes::validate_prefix_shape(prefix).is_ok()
+                && !crate::server::provider_prefixes::is_reserved(prefix)
+                && !mapped.prefixes.values().any(|p| p == prefix)
+            {
+                mapped
+                    .prefixes
+                    .insert(node.provider_id.clone(), prefix.to_string());
+            } else {
+                mapped.warnings.push(format!(
+                    "provider {}: prefix \"{prefix}\" not imported (invalid, reserved, or claimed twice)",
+                    node.provider_id
+                ));
+            }
+        }
+    }
+}
+
+/// Rewrite a combo step's provider segment through the node/prefix map.
+fn remap_target(target: &str, remap: &HashMap<String, String>) -> String {
+    let trimmed = target.trim();
+    match trimmed.split_once('/') {
+        Some((head, rest)) => match remap.get(head) {
+            Some(provider) if provider != head => format!("{provider}/{rest}"),
+            _ => trimmed.to_string(),
+        },
+        None => remap
+            .get(trimmed)
+            .cloned()
+            .unwrap_or_else(|| trimmed.to_string()),
+    }
+}
+
+fn map_combo_step(
+    entry: &Value,
+    remap: &HashMap<String, String>,
+) -> Option<ComboTarget> {
+    if let Some(spec) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ComboTarget {
+            target: remap_target(spec, remap),
+            ..ComboTarget::default()
+        });
+    }
+    if !entry.is_object() {
+        return None;
+    }
+    let target = if let Some(spec) = json_str(entry, &["target", "spec", "id"]) {
+        spec.to_string()
+    } else {
+        let provider = json_str(entry, &["provider", "providerId", "provider_id"]);
+        let model = json_str(entry, &["model", "modelId", "model_id", "name"]);
+        match (provider, model) {
+            (Some(p), Some(m)) if m.starts_with(&format!("{p}/")) => m.to_string(),
+            (Some(p), Some(m)) => format!("{p}/{m}"),
+            (Some(p), None) => p.to_string(),
+            (None, Some(m)) => m.to_string(),
+            (None, None) => return None,
+        }
+    };
+    let weight = entry
+        .get("weight")
+        .and_then(Value::as_f64)
+        .filter(|w| w.is_finite() && (0.0..=100.0).contains(w))
+        .unwrap_or(0.0);
+    let connection_id = json_str(
+        entry,
+        &["connectionId", "connection_id", "accountId", "account_id"],
+    )
+    .map(str::to_string);
+    let allowed: Vec<String> = ["allowedConnectionIds", "allowed_connection_ids"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_array))
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ComboTarget {
+        target: remap_target(&target, remap),
+        weight,
+        label: json_str(entry, &["label"]).map(str::to_string),
+        hidden: entry.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+        fallback_only_on_quota_exhaustion: entry
+            .get("fallbackOnlyOnQuotaExhaustion")
+            .or_else(|| entry.get("fallback_only_on_quota_exhaustion"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        schedule: None,
+        enabled: entry
+            .get("enabled")
+            .or_else(|| entry.get("isActive"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        // Pin and subset are mutually exclusive here; the pin wins.
+        connection_id: connection_id.clone(),
+        allowed_connection_ids: if connection_id.is_some() {
+            Vec::new()
+        } else {
+            allowed
+        },
+    })
+}
+
+fn map_combos(rows: &[Row], remap: &HashMap<String, String>, mapped: &mut Mapped) {
+    for row in rows {
+        let data = parse_json_text(row_str(row, &["data", "config", "definition"]))
+            .unwrap_or_else(|| json!({}));
+        let name = row_str(row, &["name"])
+            .or_else(|| json_str(&data, &["name"]))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            mapped.skip("combo", "(no name)", "combo row has no name");
+            continue;
+        }
+        let mut targets: Vec<ComboTarget> = Vec::new();
+        for key in ["targets", "steps", "models", "providers", "entries", "chain"] {
+            if let Some(list) = data.get(key).and_then(Value::as_array) {
+                if !list.is_empty() {
+                    targets = list.iter().filter_map(|e| map_combo_step(e, remap)).collect();
+                    break;
+                }
+            }
+        }
+        if targets.is_empty() {
+            mapped.skip("combo", &name, "combo has no mappable steps");
+            continue;
+        }
+        let strategy_raw = json_str(&data, &["strategy", "routingStrategy"])
+            .or_else(|| row_str(row, &["strategy"]))
+            .unwrap_or("priority")
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        let strategy = if crate::router::combo::is_known_strategy(&strategy_raw) {
+            strategy_raw
+        } else {
+            mapped.warnings.push(format!(
+                "combo {name}: unknown strategy \"{strategy_raw}\" imported as priority"
+            ));
+            "priority".to_string()
+        };
+        let combo = ManagedCombo {
+            id: row_str(row, &["id"])
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("combo_{}", crate::server::security::random_id(8))),
+            name: name.clone(),
+            description: json_str(&data, &["description"])
+                .or_else(|| row_str(row, &["description"]))
+                .map(str::to_string),
+            strategy: Some(strategy),
+            providers: targets.iter().map(|t| t.target.clone()).collect(),
+            models: Vec::new(),
+            targets,
+            enabled: row_bool(row, &["is_active", "enabled"])
+                .or_else(|| data.get("enabled").and_then(Value::as_bool))
+                .or_else(|| data.get("isActive").and_then(Value::as_bool))
+                .unwrap_or(true),
+            default_model: None,
+            tags: data
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            max_retries: data
+                .get("maxRetries")
+                .or_else(|| data.get("max_retries"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(5) as u32,
+            retry_delay_ms: data
+                .get("retryDelayMs")
+                .or_else(|| data.get("retry_delay_ms"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(30_000),
+            failover_on_429: data
+                .get("failoverOn429")
+                .or_else(|| data.get("failover_on_429"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            created_at_ms: timestamp_ms(row_str(row, &["created_at", "createdAt"])).unwrap_or(0),
+        };
+        match validate_combo(&combo) {
+            Ok(()) => {
+                mapped.combos.push(combo);
+                mapped.imported.combos += 1;
+            }
+            Err(e) => mapped.skip("combo", &name, e),
+        }
+    }
+}
+
+fn is_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn map_api_keys(decryptor: &mut Decryptor, rows: &[Row], mapped: &mut Mapped) {
+    for row in rows {
+        let name = row_str(row, &["name"]).unwrap_or("imported key").to_string();
+        let stored = row_str(row, &["key", "api_key", "secret"]);
+        let Some(stored) = stored else {
+            mapped.skip("api_key", &name, "row carries no key material");
+            continue;
+        };
+        // Hash-only rows: the stored value IS the SHA-256 fingerprint (it
+        // equals key_hash, or is a bare 64-hex digest with no raw secret).
+        // There is nothing to recover; report instead of importing a key
+        // that can never authenticate.
+        let key_hash = row_str(row, &["key_hash", "keyHash"]);
+        let hash_only = !stored.starts_with(ENC_PREFIX)
+            && (key_hash.is_some_and(|h| h.eq_ignore_ascii_case(stored))
+                || stored.to_ascii_lowercase().starts_with("sha256:")
+                || (key_hash.is_none() && is_sha256_hex(stored)));
+        if hash_only {
+            mapped.skip(
+                "api_key",
+                &name,
+                "hash-only row: raw key is not stored in the database and cannot be recovered",
+            );
+            continue;
+        }
+        let Some(raw_key) = decryptor.credential(Some(stored)) else {
+            // Undecryptable envelope: tally already bumped, import blocks.
+            mapped.skip(
+                "api_key",
+                &name,
+                "key is encrypted and could not be decrypted with the supplied STORAGE_ENCRYPTION_KEY",
+            );
+            continue;
+        };
+        let id = row_str(row, &["id"])
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("key_{}", crate::server::security::random_id(8)));
+        let string_list = |keys: &[&str]| -> Vec<String> {
+            for key in keys {
+                if let Some(list) = row.get(*key).and_then(Value::as_array) {
+                    return list
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                }
+                if let Some(parsed) = parse_json_text(row_str(row, &[key])) {
+                    if let Some(list) = parsed.as_array() {
+                        return list
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect();
+                    }
+                }
+            }
+            Vec::new()
+        };
+        let entry = ApiKeyEntry {
+            id,
+            name,
+            key: raw_key,
+            model_access_mode: row_str(row, &["model_access_mode", "modelAccessMode"])
+                .unwrap_or("")
+                .to_string(),
+            allowed_models: string_list(&["allowed_models", "allowedModels"]),
+            allowed_combos: string_list(&["allowed_combos", "allowedCombos"]),
+            role: row_str(row, &["role"]).unwrap_or("").to_string(),
+            enabled: row_bool(row, &["is_active", "isActive", "enabled"]).unwrap_or(true),
+            no_log: row_bool(row, &["no_log", "noLog"]).unwrap_or(false),
+            allow_usage_command: row_bool(row, &["allow_usage_command", "allowUsageCommand"])
+                .unwrap_or(false),
+            usage_limit_enabled: row_bool(row, &["usage_limit_enabled", "usageLimitEnabled"])
+                .unwrap_or(false),
+            daily_usage_limit_usd: row
+                .get("daily_usage_limit_usd")
+                .or_else(|| row.get("dailyLimitUsd"))
+                .and_then(Value::as_f64),
+            weekly_usage_limit_usd: row
+                .get("weekly_usage_limit_usd")
+                .or_else(|| row.get("weeklyLimitUsd"))
+                .and_then(Value::as_f64),
+            chaos_mode_enabled: row_bool(row, &["chaos_mode_enabled", "chaosModeEnabled"])
+                .unwrap_or(false),
+            key_type: row_str(row, &["key_type", "keyType", "type"])
+                .unwrap_or("")
+                .to_string(),
+            expires_at_ms: timestamp_ms(row_str(row, &["expires_at", "expiresAt"])),
+            cost_usd: 0.0,
+            daily_spent_usd: 0.0,
+            weekly_spent_usd: 0.0,
+            spend_day: 0,
+            spend_week: 0,
+            unpriced_requests: 0,
+            created_at_ms: timestamp_ms(row_str(row, &["created_at", "createdAt"])).unwrap_or(0),
+            last_used_at_ms: timestamp_ms(row_str(row, &["last_used_at", "lastUsedAt"])),
+            total_requests: 0,
+        };
+        mapped.api_keys.push(entry);
+        mapped.imported.api_keys += 1;
+    }
+}
+
+/// Settings keys this gateway has an equivalent for. Everything else in the
+/// TS settings namespace is counted and reported once, not silently dropped.
+fn map_settings(rows: &[Row], mapped: &mut Mapped) {
+    let mut unknown: Vec<String> = Vec::new();
+    let mut other_namespaces: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        let namespace = row_str(row, &["namespace"]).unwrap_or("");
+        let key = row_str(row, &["key"]).unwrap_or("");
+        let raw_value = row_str(row, &["value"]).unwrap_or("");
+        match namespace {
+            "settings" | "databaseSettings" => {}
+            "systemPrompt" | "system_prompt" => {
+                if !raw_value.trim().is_empty() {
+                    mapped.system_prompt = Some(raw_value.to_string());
+                }
+                continue;
+            }
+            other => {
+                *other_namespaces.entry(other.to_string()).or_default() += 1;
+                continue;
+            }
+        }
+        mapped.counts.settings += 1;
+        let value: Value = serde_json::from_str(raw_value)
+            .unwrap_or_else(|_| Value::String(raw_value.to_string()));
+        match key {
+            "defaultStrategy" | "comboStrategy" | "defaultComboStrategy" | "theme" | "locale"
+            | "language" | "defaultCombo" | "compressionDefaultMode"
+            | "defaultCompressionMode" | "egressProxyUrl" | "customSystemPrompt"
+            | "systemPrompt" => {
+                if key == "customSystemPrompt" || key == "systemPrompt" {
+                    if let Some(text) = value.as_str().filter(|s| !s.trim().is_empty()) {
+                        mapped.system_prompt = Some(text.to_string());
+                    }
+                } else {
+                    mapped.settings_patch.push((key.to_string(), value));
+                    mapped.imported.settings += 1;
+                }
+            }
+            "compressionEnabled" | "requestTimeoutMs" | "connectTimeoutMs"
+            | "streamIdleTimeoutMs" | "heartbeatMs" | "sseHeartbeatIntervalMs"
+            | "stickySessionWindowSeconds" | "sessionAffinityTtlMs" | "logRetentionDays"
+            | "maxLogAgeDays" | "maxLogEntries" | "logPageSize" => {
+                mapped.settings_patch.push((key.to_string(), value));
+                mapped.imported.settings += 1;
+            }
+            _ => unknown.push(key.to_string()),
+        }
+    }
+    if !unknown.is_empty() {
+        mapped.skip(
+            "settings",
+            &format!("{} keys", unknown.len()),
+            format!(
+                "no equivalent in this gateway: {}",
+                unknown
+                    .iter()
+                    .take(12)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
+    if !other_namespaces.is_empty() {
+        let mut parts: Vec<String> = other_namespaces
+            .iter()
+            .map(|(ns, n)| format!("{ns} ({n})"))
+            .collect();
+        parts.sort();
+        mapped.warnings.push(format!(
+            "key_value namespaces not imported: {}",
+            parts.join(", ")
+        ));
+    }
+}
+
+fn apply_settings_patch(settings: &mut Settings, patch: &[(String, Value)], warnings: &mut Vec<String>) {
+    let as_u64 = |v: &Value| -> Option<u64> {
+        v.as_u64()
+            .or_else(|| v.as_f64().map(|f| f as u64))
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    };
+    let as_bool = |v: &Value| -> Option<bool> {
+        v.as_bool().or_else(|| match v.as_str() {
+            Some("true") | Some("1") => Some(true),
+            Some("false") | Some("0") => Some(false),
+            _ => None,
+        })
+    };
+    for (key, value) in patch {
+        match key.as_str() {
+            "defaultStrategy" | "comboStrategy" | "defaultComboStrategy" => {
+                if let Some(strategy) = value.as_str() {
+                    let strategy = strategy.to_ascii_lowercase().replace('_', "-");
+                    if crate::router::combo::is_known_strategy(&strategy) {
+                        settings.proxy_defaults.default_strategy = strategy;
+                        settings.mark_group_live("proxy_defaults");
+                    } else {
+                        warnings.push(format!(
+                            "settings {key}: unknown strategy \"{strategy}\" not imported"
+                        ));
+                    }
+                }
+            }
+            "stickySessionWindowSeconds" => {
+                if let Some(secs) = as_u64(value).filter(|s| *s <= 86_400) {
+                    settings.proxy_defaults.sticky_session_window_seconds = secs;
+                    settings.mark_group_live("proxy_defaults");
+                }
+            }
+            "sessionAffinityTtlMs" => {
+                if let Some(ms) = as_u64(value) {
+                    settings.selection.affinity_ttl_seconds = ms / 1000;
+                }
+            }
+            "egressProxyUrl" => {
+                if let Some(url) = value.as_str().filter(|s| !s.trim().is_empty()) {
+                    if ["http://", "https://", "socks5://", "socks5h://"]
+                        .iter()
+                        .any(|scheme| url.starts_with(scheme))
+                    {
+                        settings.proxy_defaults.egress_proxy_url = Some(url.to_string());
+                        settings.mark_group_live("proxy_defaults");
+                    }
+                }
+            }
+            "theme" => {
+                if let Some(theme) = value.as_str().filter(|t| ["light", "dark", "system"].contains(t)) {
+                    settings.ui.theme = theme.to_string();
+                }
+            }
+            "locale" | "language" => {
+                if let Some(locale) = value.as_str() {
+                    let locale = locale.split(['-', '_']).next().unwrap_or("");
+                    if ["en", "zh"].contains(&locale) {
+                        settings.ui.locale = locale.to_string();
+                    }
+                }
+            }
+            "defaultCombo" => {
+                settings.ui.default_combo = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            "logPageSize" => {
+                if let Some(n) = as_u64(value).filter(|n| (10..=500).contains(n)) {
+                    settings.ui.log_page_size = n as u32;
+                }
+            }
+            "compressionEnabled" => {
+                if let Some(enabled) = as_bool(value) {
+                    settings.compression_defaults.enabled = enabled;
+                    settings.mark_group_live("compression_defaults");
+                }
+            }
+            "compressionDefaultMode" | "defaultCompressionMode" => {
+                if let Some(mode) = value.as_str() {
+                    if crate::compression::CompressionMode::parse(mode).is_some() {
+                        settings.compression_defaults.default_mode = mode.to_string();
+                        settings.mark_group_live("compression_defaults");
+                    }
+                }
+            }
+            "requestTimeoutMs" => {
+                if let Some(ms) = as_u64(value).filter(|m| (1_000..=3_600_000).contains(m)) {
+                    settings.provider_defaults.request_timeout_ms = ms;
+                    settings.mark_group_live("provider_defaults");
+                }
+            }
+            "connectTimeoutMs" => {
+                if let Some(ms) = as_u64(value).filter(|m| (1_000..=600_000).contains(m)) {
+                    settings.provider_defaults.connect_timeout_ms = ms;
+                    settings.mark_group_live("provider_defaults");
+                }
+            }
+            "streamIdleTimeoutMs" => {
+                if let Some(ms) = as_u64(value).filter(|m| (1_000..=3_600_000).contains(m)) {
+                    settings.provider_defaults.stream_idle_timeout_ms = ms;
+                    settings.mark_group_live("provider_defaults");
+                }
+            }
+            "heartbeatMs" | "sseHeartbeatIntervalMs" => {
+                if let Some(ms) = as_u64(value).filter(|m| (1_000..=300_000).contains(m)) {
+                    settings.provider_defaults.heartbeat_ms = ms;
+                    settings.mark_group_live("provider_defaults");
+                }
+            }
+            "logRetentionDays" | "maxLogAgeDays" => {
+                if let Some(days) = as_u64(value).filter(|d| (1..=365).contains(d)) {
+                    settings.log_retention.max_age_days = days as u32;
+                    settings.mark_group_live("log_retention");
+                }
+            }
+            "maxLogEntries" => {
+                if let Some(n) = as_u64(value).filter(|n| (100..=1_000_000).contains(n)) {
+                    settings.log_retention.max_entries = n as u32;
+                    settings.mark_group_live("log_retention");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ── import ──────────────────────────────────────────────────────────────────
+
+fn read_doc<T: serde::de::DeserializeOwned>(data_dir: &Path, name: &str) -> Option<T> {
+    let text = std::fs::read_to_string(data_dir.join(name)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn backup_file(name: &str, text: String) -> BackupFile {
+    BackupFile {
+        name: name.to_string(),
+        json: Some(text),
+        present: true,
+    }
+}
+
+fn to_json<T: Serialize>(value: &T) -> Result<String, ImportError> {
+    serde_json::to_string_pretty(value)
+        .map_err(|e| ImportError::bad(format!("could not serialise import: {e}")))
+}
+
+/// Preview (`dry_run`) or apply a TS `storage.sqlite` import.
+///
+/// `secrets` are candidate `STORAGE_ENCRYPTION_KEY` values (direct key
+/// and/or extracted from an uploaded env file); they are used in memory
+/// only. Apply writes through `backup::restore`, so validation happens
+/// before any write and a mid-write failure rolls back every document.
+pub fn import_sqlite(
+    data_dir: &Path,
+    bytes: &[u8],
+    secrets: &[String],
+    mode: ImportMode,
+    dry_run: bool,
+    allow_without_credentials: bool,
+) -> Result<ImportReport, ImportError> {
+    let conn = open_database(bytes)?;
+    let connections = table_rows(&conn, "provider_connections")?;
+    let nodes = table_rows(&conn, "provider_nodes")?;
+    let combos = table_rows(&conn, "combos")?;
+    let api_keys = table_rows(&conn, "api_keys")?;
+    let key_value = table_rows(&conn, "key_value")?;
+    if connections.is_none() && combos.is_none() && api_keys.is_none() && key_value.is_none() {
+        return Err(ImportError::bad(
+            "no OmniRoute tables found (provider_connections/combos/api_keys/key_value); \
+             is this the TypeScript gateway's storage.sqlite?",
+        ));
+    }
+
+    let mut decryptor = Decryptor::new(secrets);
+    let mut mapped = Mapped {
+        connections: Vec::new(),
+        extras: HashMap::new(),
+        prefixes: BTreeMap::new(),
+        combos: Vec::new(),
+        api_keys: Vec::new(),
+        settings_patch: Vec::new(),
+        system_prompt: None,
+        counts: TableCounts {
+            provider_connections: connections.as_ref().map_or(0, Vec::len),
+            provider_nodes: nodes.as_ref().map_or(0, Vec::len),
+            combos: combos.as_ref().map_or(0, Vec::len),
+            api_keys: api_keys.as_ref().map_or(0, Vec::len),
+            settings: 0,
+        },
+        imported: TableCounts::default(),
+        skipped: Vec::new(),
+        skipped_total: 0,
+        warnings: Vec::new(),
+    };
+    // Header bytes 18/19 = file format write/read version; 2 means WAL.
+    // An uploaded main file without its -wal sidecar can be missing the
+    // newest rows, which is worth saying out loud.
+    if bytes.get(18) == Some(&2) || bytes.get(19) == Some(&2) {
+        mapped.warnings.push(
+            "database is in WAL mode: if the TypeScript gateway was running when this file \
+             was copied, the newest rows may live in storage.sqlite-wal and not be in this upload"
+                .to_string(),
+        );
+    }
+
+    decryptor.current_kind = "provider_nodes";
+    let node_map = match &nodes {
+        Some(rows) => map_nodes(&mut decryptor, rows, &mut mapped),
+        None => HashMap::new(),
+    };
+    decryptor.current_kind = "provider_connections";
+    if let Some(rows) = &connections {
+        map_connections(&mut decryptor, rows, &node_map, &mut mapped);
+    }
+    // Combo steps may name the node id or its model prefix.
+    let mut remap: HashMap<String, String> = HashMap::new();
+    for (node_id, node) in &node_map {
+        remap.insert(node_id.clone(), node.provider_id.clone());
+        if let Some(prefix) = &node.prefix {
+            remap.insert(
+                prefix.trim().trim_end_matches('/').to_string(),
+                node.provider_id.clone(),
+            );
+        }
+    }
+    if let Some(rows) = &combos {
+        map_combos(rows, &remap, &mut mapped);
+    }
+    decryptor.current_kind = "api_keys";
+    if let Some(rows) = &api_keys {
+        map_api_keys(&mut decryptor, rows, &mut mapped);
+    }
+    if let Some(rows) = &key_value {
+        map_settings(rows, &mut mapped);
+    }
+
+    let credentials = decryptor.counts.clone();
+    let blocked = credentials.undecryptable_fields > 0;
+    let block_reason = blocked.then(|| {
+        if decryptor.has_key() {
+            format!(
+                "{} credential field(s) could not be decrypted with the supplied \
+                 STORAGE_ENCRYPTION_KEY. Check it matches the TypeScript install \
+                 (server.env/.env next to storage.sqlite), or explicitly import without credentials.",
+                credentials.undecryptable_fields
+            )
+        } else {
+            format!(
+                "{} credential field(s) are encrypted (enc:v1) and no STORAGE_ENCRYPTION_KEY \
+                 was supplied. Upload server.env/.env or paste the key, or explicitly \
+                 import without credentials.",
+                credentials.undecryptable_fields
+            )
+        }
+    });
+
+    let block_code = blocked.then(|| {
+        if credentials.legacy_fields > 0
+            && credentials.legacy_fields == credentials.undecryptable_fields
+        {
+            "undecryptable_legacy".to_string()
+        } else if decryptor.has_key() {
+            "wrong_key".to_string()
+        } else {
+            "missing_key".to_string()
+        }
+    });
+
+    // Existing state, for an honest preview: what is here now, what a
+    // replace would delete, and the created/updated split of a merge.
+    let existing_connections: Vec<ProviderConnection> =
+        read_doc(data_dir, "provider-connections.json").unwrap_or_default();
+    let existing_combos: Vec<ManagedCombo> =
+        read_doc(data_dir, "combos.json").unwrap_or_default();
+    let existing_keys: Vec<ApiKeyEntry> =
+        read_doc(data_dir, "api-keys.json").unwrap_or_default();
+    let settings_doc_exists = data_dir.join("settings.json").exists();
+    let existing_counts = TableCounts {
+        provider_connections: existing_connections.len(),
+        provider_nodes: existing_connections
+            .iter()
+            .map(|c| c.provider.as_str())
+            .collect::<HashSet<_>>()
+            .len(),
+        combos: existing_combos.len(),
+        api_keys: existing_keys.len(),
+        settings: usize::from(settings_doc_exists),
+    };
+    let (will_delete, imported_created, imported_updated) = match mode {
+        ImportMode::Replace => (
+            TableCounts {
+                provider_connections: if connections.is_some() {
+                    existing_counts.provider_connections
+                } else {
+                    0
+                },
+                provider_nodes: 0,
+                combos: if combos.is_some() {
+                    existing_counts.combos
+                } else {
+                    0
+                },
+                api_keys: if api_keys.is_some() {
+                    existing_counts.api_keys
+                } else {
+                    0
+                },
+                settings: if mapped.settings_patch.is_empty() {
+                    0
+                } else {
+                    existing_counts.settings
+                },
+            },
+            mapped.imported.clone(),
+            TableCounts::default(),
+        ),
+        ImportMode::Merge => {
+            let conn_updated = mapped
+                .connections
+                .iter()
+                .filter(|c| existing_connections.iter().any(|e| e.id == c.id))
+                .count();
+            let combo_updated = mapped
+                .combos
+                .iter()
+                .filter(|c| existing_combos.iter().any(|e| e.name == c.name))
+                .count();
+            let key_updated = mapped
+                .api_keys
+                .iter()
+                .filter(|k| existing_keys.iter().any(|e| e.id == k.id || e.key == k.key))
+                .count();
+            let updated = TableCounts {
+                provider_connections: conn_updated,
+                provider_nodes: 0,
+                combos: combo_updated,
+                api_keys: key_updated,
+                settings: if settings_doc_exists {
+                    mapped.imported.settings
+                } else {
+                    0
+                },
+            };
+            let created = TableCounts {
+                provider_connections: mapped.imported.provider_connections - conn_updated,
+                provider_nodes: mapped.imported.provider_nodes,
+                combos: mapped.imported.combos - combo_updated,
+                api_keys: mapped.imported.api_keys - key_updated,
+                settings: mapped.imported.settings - updated.settings,
+            };
+            (TableCounts::default(), created, updated)
+        }
+    };
+    let mut settings_keys: Vec<String> = Vec::new();
+    for (key, _) in &mapped.settings_patch {
+        if !settings_keys.contains(key) {
+            settings_keys.push(key.clone());
+        }
+    }
+
+    let mut report = ImportReport {
+        ok: true,
+        dry_run,
+        mode: mode.as_str().to_string(),
+        restart_required: !dry_run,
+        counts: mapped.counts.clone(),
+        imported: mapped.imported.clone(),
+        credentials,
+        skipped: mapped.skipped.clone(),
+        skipped_total: mapped.skipped_total,
+        warnings: mapped.warnings.clone(),
+        blocked,
+        block_reason: block_reason.clone(),
+        block_code,
+        max_upload_bytes: MAX_SQLITE_BYTES,
+        existing_counts,
+        will_delete,
+        imported_created,
+        imported_updated,
+        credentials_by_kind: decryptor.by_kind.clone(),
+        settings_keys,
+        written: Vec::new(),
+    };
+
+    if dry_run {
+        return Ok(report);
+    }
+    if blocked && !allow_without_credentials {
+        return Err(ImportError {
+            status: 409,
+            message: block_reason.unwrap_or_else(|| "credentials could not be decrypted".into()),
+            code: report.block_code.clone(),
+            report: Some(report),
+        });
+    }
+    if blocked {
+        report.warnings.push(
+            "imported WITHOUT undecryptable credentials at the operator's explicit request; \
+             affected connections/keys need their credentials re-entered"
+                .to_string(),
+        );
+    }
+
+    // ── merge / replace against the current documents ────────────────────
+    let mut files: Vec<BackupFile> = Vec::new();
+
+    if connections.is_some() {
+        let mut merged: Vec<ProviderConnection> = match mode {
+            ImportMode::Merge => {
+                read_doc(data_dir, "provider-connections.json").unwrap_or_default()
+            }
+            ImportMode::Replace => Vec::new(),
+        };
+        for connection in mapped.connections {
+            if let Some(existing) = merged.iter_mut().find(|c| c.id == connection.id) {
+                *existing = connection;
+            } else {
+                merged.push(connection);
+            }
+        }
+        files.push(backup_file("provider-connections.json", to_json(&merged)?));
+
+        let mut extras: HashMap<String, ConnectionExtras> = match mode {
+            ImportMode::Merge => {
+                read_doc(data_dir, "provider-connection-extras.json").unwrap_or_default()
+            }
+            ImportMode::Replace => HashMap::new(),
+        };
+        for (id, extra) in mapped.extras {
+            extras.insert(id, extra);
+        }
+        // Drop extras for connections that no longer exist (replace mode,
+        // or a merge that overwrote ids) so stale header secrets do not
+        // linger for deleted accounts.
+        let live: HashSet<&str> = merged.iter().map(|c| c.id.as_str()).collect();
+        extras.retain(|id, _| live.contains(id.as_str()));
+        files.push(backup_file(
+            "provider-connection-extras.json",
+            to_json(&extras)?,
+        ));
+    }
+
+    if nodes.is_some() && !mapped.prefixes.is_empty() {
+        let mut prefixes: BTreeMap<String, String> = match mode {
+            ImportMode::Merge => read_doc(data_dir, "provider-prefixes.json").unwrap_or_default(),
+            ImportMode::Replace => BTreeMap::new(),
+        };
+        for (provider, prefix) in mapped.prefixes {
+            // A prefix claimed by another provider loses to the incumbent
+            // in merge mode; the import must not fail whole-sale over it.
+            if prefixes
+                .iter()
+                .any(|(p, claimed)| claimed == &prefix && p != &provider)
+            {
+                report.warnings.push(format!(
+                    "provider {provider}: prefix \"{prefix}\" already claimed here; kept the existing claim"
+                ));
+                continue;
+            }
+            prefixes.insert(provider, prefix);
+        }
+        files.push(backup_file("provider-prefixes.json", to_json(&prefixes)?));
+    }
+
+    if combos.is_some() {
+        let mut merged: Vec<ManagedCombo> = match mode {
+            ImportMode::Merge => read_doc(data_dir, "combos.json").unwrap_or_default(),
+            ImportMode::Replace => Vec::new(),
+        };
+        for mut combo in mapped.combos {
+            if let Some(existing) = merged.iter_mut().find(|c| c.name == combo.name) {
+                combo.id = existing.id.clone();
+                *existing = combo;
+            } else if merged.iter().any(|c| c.id == combo.id) {
+                combo.id = format!("combo_{}", crate::server::security::random_id(8));
+                merged.push(combo);
+            } else {
+                merged.push(combo);
+            }
+        }
+        files.push(backup_file("combos.json", to_json(&merged)?));
+    }
+
+    if api_keys.is_some() {
+        let mut merged: Vec<ApiKeyEntry> = match mode {
+            ImportMode::Merge => read_doc(data_dir, "api-keys.json").unwrap_or_default(),
+            ImportMode::Replace => Vec::new(),
+        };
+        for entry in mapped.api_keys {
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|k| k.id == entry.id || k.key == entry.key)
+            {
+                *existing = entry;
+            } else {
+                merged.push(entry);
+            }
+        }
+        files.push(backup_file("api-keys.json", to_json(&merged)?));
+    }
+
+    if !mapped.settings_patch.is_empty() {
+        let mut settings: Settings = match mode {
+            ImportMode::Merge => read_doc(data_dir, "settings.json").unwrap_or_default(),
+            ImportMode::Replace => Settings::default(),
+        };
+        apply_settings_patch(&mut settings, &mapped.settings_patch, &mut report.warnings);
+        settings.updated_at_ms = crate::server::security::now_ms();
+        files.push(backup_file("settings.json", to_json(&settings)?));
+    }
+
+    if let Some(prompt) = mapped.system_prompt {
+        files.push(backup_file("custom-system-prompt.txt", prompt));
+    }
+
+    if files.is_empty() {
+        return Err(ImportError::bad(
+            "nothing importable found in this database",
+        ));
+    }
+
+    let backup = Backup {
+        format_version: backup::FORMAT_VERSION,
+        mode: "full".to_string(),
+        created_at_ms: crate::server::security::now_ms(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        files,
+    };
+    let restore = backup::restore(data_dir, &backup, false).map_err(|e| ImportError {
+        status: 400,
+        message: e,
+        code: None,
+        report: None,
+    })?;
+    report.written = restore.written;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod sqlite_import_tests {
+    use super::*;
+    use aes_gcm::aead::{Aead, KeyInit};
+
+    const SECRET: &str = "test-storage-secret-0123456789";
+
+    /// Encrypt exactly like the TS gateway: scrypt(static salt) +
+    /// AES-256-GCM with a 16-byte IV, `enc:v1:iv:ct:tag` hex.
+    fn enc_v1(secret: &str, plaintext: &str) -> String {
+        enc_v1_salt(secret, STATIC_SALT, plaintext)
+    }
+
+    fn enc_v1_salt(secret: &str, salt: &[u8], plaintext: &str) -> String {
+        type Aes256Gcm16 =
+            aes_gcm::AesGcm<aes_gcm::aes::Aes256, aes_gcm::aead::consts::U16>;
+        // scrypt in a debug build is slow; the fixture reuses two keys.
+        static CACHE: std::sync::Mutex<Option<std::collections::HashMap<Vec<u8>, [u8; 32]>>> =
+            std::sync::Mutex::new(None);
+        let key = {
+            let mut cache = CACHE.lock().unwrap();
+            let map = cache.get_or_insert_with(Default::default);
+            *map.entry(salt.to_vec())
+                .or_insert_with(|| derive_key(secret, salt).unwrap())
+        };
+        let cipher = Aes256Gcm16::new_from_slice(&key).unwrap();
+        let iv = [7u8; 16];
+        let sealed = cipher
+            .encrypt(aes_gcm::Nonce::from_slice(&iv), plaintext.as_bytes())
+            .unwrap();
+        let (ct, tag) = sealed.split_at(sealed.len() - 16);
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        format!("enc:v1:{}:{}:{}", hex(&iv), hex(ct), hex(tag))
+    }
+
+    fn fixture_db() -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE provider_nodes (id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL,
+               prefix TEXT, api_type TEXT, base_url TEXT, chat_path TEXT, created_at TEXT, updated_at TEXT);
+             CREATE TABLE provider_connections (id TEXT PRIMARY KEY, provider TEXT NOT NULL, auth_type TEXT,
+               name TEXT, email TEXT, priority INTEGER DEFAULT 0, is_active INTEGER DEFAULT 1,
+               access_token TEXT, refresh_token TEXT, expires_at TEXT, project_id TEXT,
+               api_key TEXT, id_token TEXT, provider_specific_data TEXT, default_model TEXT,
+               created_at TEXT, updated_at TEXT);
+             CREATE TABLE combos (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, data TEXT NOT NULL,
+               created_at TEXT, updated_at TEXT);
+             CREATE TABLE api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE,
+               key_hash TEXT, key_prefix TEXT, machine_id TEXT, created_at TEXT, expires_at TEXT, is_active INTEGER);
+             CREATE TABLE key_value (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+               PRIMARY KEY (namespace, key));",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_nodes VALUES ('openai-compatible-acme','openai','Acme','ac','chat','https://acme.example/v1',NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let enc_key = enc_v1(SECRET, "sk-acme-live-key");
+        let psd = json!({"baseUrl": "https://acme.example/v1", "consoleApiKey": enc_v1(SECRET, "console-secret")}).to_string();
+        conn.execute(
+            "INSERT INTO provider_connections (id,provider,auth_type,name,priority,is_active,api_key,provider_specific_data,default_model,created_at,updated_at)
+             VALUES ('conn-1','openai-compatible-acme','apikey','Acme main',1,1,?1,?2,'acme-large','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z')",
+            rusqlite::params![enc_key, psd],
+        )
+        .unwrap();
+        // Plaintext passthrough + OAuth tokens, legacy dynamic-salt envelope.
+        let dynamic_salt = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(SECRET.as_bytes())[..16].to_vec()
+        };
+        conn.execute(
+            "INSERT INTO provider_connections (id,provider,auth_type,name,priority,is_active,access_token,refresh_token,api_key,created_at,updated_at)
+             VALUES ('conn-2','anthropic','oauth','Claude sub',0,1,?1,'plain-refresh','sk-plain-key','2026-01-03T00:00:00Z','2026-01-03T00:00:00Z')",
+            rusqlite::params![enc_v1_salt(SECRET, &dynamic_salt, "oauth-access-token")],
+        )
+        .unwrap();
+        let combo = json!({
+            "name": "daily",
+            "strategy": "round_robin",
+            "models": [
+                {"provider": "ac", "model": "acme-large", "weight": 2, "connectionId": "conn-1"},
+                "anthropic/claude-sonnet"
+            ]
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO combos VALUES ('combo-1','daily',?1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            rusqlite::params![combo],
+        )
+        .unwrap();
+        // Decryptable raw gateway key + a hash-only row.
+        conn.execute(
+            "INSERT INTO api_keys (id,name,key,key_hash,key_prefix,created_at,is_active) VALUES ('k1','laptop',?1,'deadbeef','sk-live','2026-01-01T00:00:00Z',1)",
+            rusqlite::params![enc_v1(SECRET, "sk-live-gateway-key")],
+        )
+        .unwrap();
+        let hash = "a".repeat(64);
+        conn.execute(
+            "INSERT INTO api_keys (id,name,key,key_hash,created_at,is_active) VALUES ('k2','old',?1,?1,'2026-01-01T00:00:00Z',1)",
+            rusqlite::params![hash],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO key_value VALUES ('settings','defaultStrategy','\"least-used\"');
+             INSERT INTO key_value VALUES ('settings','theme','\"dark\"');
+             INSERT INTO key_value VALUES ('settings','someTsOnlyKnob','true');
+             INSERT INTO key_value VALUES ('modelAliases','fast','\"acme/acme-large\"');",
+        )
+        .unwrap();
+        drop(conn);
+        std::fs::read(&path).unwrap()
+    }
+
+    #[test]
+    fn preview_counts_credentials_and_blocks_without_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = fixture_db();
+        let report = import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, true, false).unwrap();
+        assert_eq!(report.counts.provider_connections, 2);
+        assert_eq!(report.counts.provider_nodes, 1);
+        assert_eq!(report.counts.combos, 1);
+        assert_eq!(report.counts.api_keys, 2);
+        // enc: conn-1 api_key + psd consoleApiKey + conn-2 access + k1 key.
+        assert_eq!(report.credentials.encrypted_fields, 4);
+        assert_eq!(report.credentials.decrypted_fields, 0);
+        assert_eq!(report.credentials.plaintext_fields, 2);
+        assert_eq!(report.credentials.undecryptable_fields, 4);
+        assert!(report.blocked);
+        assert!(report.block_reason.as_deref().unwrap().contains("STORAGE_ENCRYPTION_KEY"));
+        // Hash-only key reported, decryptable one counted as would-import
+        // only when it can actually decrypt: here it is skipped too.
+        assert!(report.skipped.iter().any(|s| s.kind == "api_key" && s.reason.contains("hash-only")));
+        assert_eq!(report.imported.api_keys, 0);
+        // Dry run wrote nothing.
+        assert!(!dir.path().join("provider-connections.json").exists());
+    }
+
+    #[test]
+    fn apply_without_key_is_refused_unless_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = fixture_db();
+        let err = import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, false, false)
+            .unwrap_err();
+        assert_eq!(err.status, 409);
+        assert!(err.report.is_some_and(|r| r.blocked));
+        assert!(!dir.path().join("provider-connections.json").exists());
+
+        let report =
+            import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, false, true).unwrap();
+        assert!(report.blocked);
+        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap();
+        assert_eq!(conns.len(), 2);
+        assert!(conns.iter().all(|c| c.api_key.as_deref() != Some("sk-acme-live-key")));
+    }
+
+    #[test]
+    fn apply_with_key_imports_credentials_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = fixture_db();
+        let secrets = secrets_from_env_text(&format!(
+            "# ts install\nSTORAGE_ENCRYPTION_KEY=\"{SECRET}\"\nJWT_SECRET=whatever\n"
+        ));
+        assert_eq!(secrets, vec![SECRET.to_string()]);
+        let report = import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, false, false)
+            .unwrap();
+        assert!(!report.blocked);
+        assert_eq!(report.credentials.decrypted_fields, 4);
+        assert_eq!(report.imported.provider_connections, 2);
+        assert_eq!(report.imported.combos, 1);
+        assert_eq!(report.imported.api_keys, 1);
+        assert!(report.restart_required);
+
+        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap();
+        let acme = conns.iter().find(|c| c.id == "conn-1").unwrap();
+        assert_eq!(acme.provider, "acme");
+        assert_eq!(acme.custom_kind.as_deref(), Some("openai"));
+        assert_eq!(acme.api_key.as_deref(), Some("sk-acme-live-key"));
+        assert_eq!(acme.base_url.as_deref(), Some("https://acme.example/v1"));
+        assert_eq!(acme.model_list, vec!["acme-large".to_string()]);
+        let psd = acme.oauth.provider_specific_data.as_ref().unwrap();
+        assert_eq!(psd["consoleApiKey"], json!("console-secret"));
+
+        let anthropic = conns.iter().find(|c| c.id == "conn-2").unwrap();
+        assert_eq!(anthropic.api_key.as_deref(), Some("sk-plain-key"));
+        assert_eq!(
+            anthropic.oauth.access_token.as_deref(),
+            Some("oauth-access-token")
+        );
+        assert_eq!(
+            anthropic.oauth.refresh_token.as_deref(),
+            Some("plain-refresh")
+        );
+
+        let combos: Vec<ManagedCombo> = read_doc(dir.path(), "combos.json").unwrap();
+        assert_eq!(combos[0].strategy.as_deref(), Some("round-robin"));
+        assert_eq!(combos[0].targets[0].target, "acme/acme-large");
+        assert_eq!(combos[0].targets[0].connection_id.as_deref(), Some("conn-1"));
+
+        let keys: Vec<ApiKeyEntry> = read_doc(dir.path(), "api-keys.json").unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key, "sk-live-gateway-key");
+
+        let settings: Settings = read_doc(dir.path(), "settings.json").unwrap();
+        assert_eq!(settings.proxy_defaults.default_strategy, "least-used");
+        assert_eq!(settings.ui.theme, "dark");
+
+        let prefixes: BTreeMap<String, String> =
+            read_doc(dir.path(), "provider-prefixes.json").unwrap();
+        assert_eq!(prefixes.get("acme").map(String::as_str), Some("ac"));
+    }
+
+    #[test]
+    fn wrong_key_blocks_and_merge_keeps_existing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = fixture_db();
+        let report = import_sqlite(
+            dir.path(),
+            &bytes,
+            &["not-the-key".to_string()],
+            ImportMode::Merge,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(report.blocked);
+        assert_eq!(report.credentials.decrypted_fields, 0);
+
+        // Pre-existing connection survives a merge; replace drops it.
+        std::fs::write(
+            dir.path().join("provider-connections.json"),
+            json!([{"id": "keep-me", "provider": "openai", "name": "Keep", "api_key": "sk-keep"}])
+                .to_string(),
+        )
+        .unwrap();
+        let secrets = vec![SECRET.to_string()];
+        import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, false, false).unwrap();
+        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap();
+        assert!(conns.iter().any(|c| c.id == "keep-me"));
+        import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Replace, false, false).unwrap();
+        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap();
+        assert!(!conns.iter().any(|c| c.id == "keep-me"));
+        assert_eq!(conns.len(), 2);
+    }
+
+    #[test]
+    fn rejects_non_sqlite_and_foreign_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = import_sqlite(dir.path(), b"{\"not\": \"sqlite\"}", &[], ImportMode::Merge, true, false)
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+
+        let other = tempfile::tempdir().unwrap();
+        let path = other.path().join("x.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE unrelated (id TEXT)").unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&path).unwrap();
+        let err = import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, true, false).unwrap_err();
+        assert!(err.message.contains("no OmniRoute tables"));
+    }
+
+    #[test]
+    fn env_secret_extraction_handles_quotes_comments_and_old_reading() {
+        assert_eq!(
+            secrets_from_env_text("STORAGE_ENCRYPTION_KEY=abc=def= # note\n"),
+            vec!["abc=def=".to_string(), "abc".to_string()]
+        );
+        assert_eq!(
+            secrets_from_env_text("export STORAGE_ENCRYPTION_KEY='quoted key'\n"),
+            vec!["quoted key".to_string()]
+        );
+        assert!(secrets_from_env_text("JWT_SECRET=x\n").is_empty());
+    }
+}
