@@ -83,6 +83,23 @@ body {
   transition: top .12s ease;
 }
 .skip-link:focus-visible { top: 12px; outline: 2px solid var(--color-primary); outline-offset: 2px; }
+/* one keyboard ring everywhere; without it legacy controls fall back to the
+   UA outline (1px auto black, invisible on the dark surfaces) */
+a:focus-visible, button:focus-visible, summary:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+/* segmented clips its children (overflow:hidden), so ring inside */
+.segmented button:focus-visible { outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
 /* graph-paper wallpaper (globals.css body::before) */
 body::before {
   content: "";
@@ -230,7 +247,8 @@ h2 {
   padding: 14px 16px;
 }
 .card .n { font-size: 21px; font-weight: 600; letter-spacing: -0.02em; }
-.card .n.err { color: var(--bad); }
+.card .n.err { color: #f87171; }
+html[data-theme="light"] .card .n.err { color: var(--bad); }
 .card .n.ok { color: var(--ok); }
 .card .l { color: var(--color-text-muted); font-size: 12px; margin-top: 3px; }
 .combo {
@@ -311,7 +329,8 @@ button.mini:hover { background: var(--color-surface); border-color: rgba(255, 25
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); display: inline-block; }
 .dot.ok { background: var(--ok); }
 .s-ok { color: var(--ok); }
-.s-err { color: var(--bad); }
+.s-err { color: #f87171; }
+html[data-theme="light"] .s-err { color: var(--bad); }
 .na-note {
   color: var(--color-text-muted);
   font-size: 12px;
@@ -454,7 +473,8 @@ html[data-accent="red"] {
   --color-primary: #e54d5e;
   --color-primary-hover: #f06a7a;
   --color-primary-active: #c93a4b;
-  --color-primary-ink: #ffffff;
+  /* white ink on this red is 3.78:1; dark ink is 4.90:1 (6.22:1 on hover) */
+  --color-primary-ink: #1a1208;
   --ci-color-accent-surface-subtle: rgba(229, 77, 94, 0.14);
   --color-accent: #e54d5e;
   --color-accent-hover: #f06a7a;
@@ -661,7 +681,8 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
   border: 1px solid var(--color-border); border-radius: var(--radius-control);
   padding: 9px 10px; background: var(--color-bg-alt); min-width: 0; cursor: pointer; transition: border-color .15s, background .15s, transform .15s;
 }
-.topology-node:hover, .topology-node:focus-visible { border-color: var(--color-primary); background: rgba(var(--accent-rgb), 0.06); transform: translateY(-1px); outline: none; }
+.topology-node:hover { border-color: var(--color-primary); background: rgba(var(--accent-rgb), 0.06); transform: translateY(-1px); }
+.topology-node:focus-visible { border-color: var(--color-primary); background: rgba(var(--accent-rgb), 0.06); outline: 2px solid var(--color-primary); outline-offset: 2px; }
 .topology-node .material-symbols-outlined { font-size: 16px; }
 .topology-node b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .topology-node small { grid-column: 2; color: var(--color-text-muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -792,7 +813,8 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
 .combo-step-actions .icon-btn.danger { color: var(--bad); border-color: rgba(239, 68, 68, 0.35); }
 .combo-step-actions .icon-btn.danger:hover { background: rgba(239, 68, 68, 0.12); }
 /* ── quota page ── */
-.kpi.crit .kpi-value { color: var(--bad); }
+.kpi.crit .kpi-value { color: #f87171; }
+html[data-theme="light"] .kpi.crit .kpi-value { color: var(--bad); }
 .kpi.warn .kpi-value { color: var(--warn); }
 .kpi.ok .kpi-value { color: var(--ok); }
 .quota-head .tag { align-self: center; }

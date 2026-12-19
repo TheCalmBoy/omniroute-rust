@@ -19,7 +19,7 @@
   // a migration warning. New strategies are Rust-core work — flagged for
   // the backend, never faked as frontend-only names the backend ignores.
   const STRATEGIES = [
-    ['priority', 'Priority', 'Declared order: first reachable target serves, the rest are fallbacks. Best when you have a clear favourite.'],
+    ['priority', 'Priority', 'Declared order: first reachable target serves, the rest are fallbacks. Best when you have a clear favorite.'],
     ['round-robin', 'Round robin', 'Rotates the head of the chain each request, spreading load evenly. Note: the cursor is shared across combos.'],
     ['weighted', 'Weighted', 'Picks the head by weight (90/10 = canary); remaining targets keep declared order as fallbacks.'],
     ['random', 'Random', 'Shuffles the chain each request. Even spread, no memory.'],
@@ -30,7 +30,7 @@
     ['context-optimized', 'Largest context', 'Prefer the target with the largest context window.'],
     ['smart', 'Smart', 'Scores cache affinity, quota headroom, load and latency.'],
     ['decision', 'Decision', 'Reads each request locally (code, tools, vision/PDF, reasoning, length) and prefers targets that fit it; no extra model call. No signal falls back to Smart.'],
-    ['cache-optimized', 'Cache optimised (Smart)', 'Alias of Smart: cache affinity, quota headroom, load and latency scored together.'],
+    ['cache-optimized', 'Cache optimized (Smart)', 'Alias of Smart: cache affinity, quota headroom, load and latency scored together.'],
     ['quota-weighted', 'Quota weighted (Smart)', 'Alias of Smart: cache affinity, quota headroom, load and latency scored together.'],
     ['reset-aware', 'Reset aware (Smart)', 'Alias of Smart: quota headroom stands in for reset-window order.'],
   ];
@@ -182,11 +182,17 @@
   // substituted, e.g. ['a','b','a']; null when acyclic. Self-reference is
   // the length-2 case. Backend silently skips cyclic steps at dispatch,
   // so blocking at save is the honest UX (backend validation still owed).
+  let cycleGraphFor = null;
+  let cycleGraphBase = null;
   function cyclePath(editedName, editedTargets) {
-    const graph = new Map();
-    for (const c of C.combos) {
-      graph.set(c.name, targetsOf(c).filter((t) => t.enabled !== false).map((t) => nestedNameOf(t.target)).filter(Boolean));
+    if (cycleGraphFor !== C.combos) {
+      cycleGraphFor = C.combos;
+      cycleGraphBase = new Map();
+      for (const c of C.combos) {
+        cycleGraphBase.set(c.name, targetsOf(c).filter((t) => t.enabled !== false).map((t) => nestedNameOf(t.target)).filter(Boolean));
+      }
     }
+    const graph = new Map(cycleGraphBase);
     if (editedName) graph.set(editedName, editedTargets.filter((t) => t.enabled !== false).map((t) => nestedNameOf(t.target)).filter(Boolean));
     const stack = []; const seen = new Set();
     const dfs = (node) => {
@@ -278,36 +284,21 @@
         #cb-page .ui-toolbar .ui-search, #cs-page .ui-toolbar .ui-search { flex: 1 1 100%; min-width: 0; }
       }
 
-      /* editor rows */
-      .cb-sect { display: flex; flex-direction: column; gap: var(--sp-2); border-top: 1px solid var(--table-cell-border); padding-top: var(--sp-3); }
-      .cb-sect-head { display: flex; align-items: center; gap: var(--sp-2); }
-      .cb-sect-head .ui-small { margin-left: auto; }
-      .cb-thead { display: grid; grid-template-columns: 32px minmax(0, 1fr) 64px 84px; gap: var(--sp-2); padding: 0 var(--sp-2); font-size: var(--fs-1); color: var(--color-text-muted); }
-      .cb-thead span:nth-child(3) { text-align: right; }
-      .cb-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; max-height: 340px; overflow-y: auto; }
-      .cb-trow { display: grid; grid-template-columns: 32px minmax(0, 1fr) 64px 84px; grid-template-areas: "ord main weight acts"; align-items: center; gap: var(--sp-2); height: 40px; padding: 0 var(--sp-2); border-bottom: 1px solid var(--table-cell-border); }
-      .cb-trow:hover { background: var(--table-row-hover); }
-      .cb-trow.is-drag { opacity: .4; }
-      .cb-trow.is-over-above { box-shadow: inset 0 2px 0 var(--color-primary); }
-      .cb-trow.is-over-below { box-shadow: inset 0 -2px 0 var(--color-primary); }
-      .cb-grip { grid-area: ord; display: flex; align-items: center; gap: 1px; cursor: grab; }
+      /* editor rows (shared bits the Preact editor still uses) */
+      .cb-grip { display: flex; align-items: center; gap: 1px; cursor: grab; }
       .cb-grip .material-symbols-outlined { font-size: 14px; opacity: .4; }
       .cb-ord { font-variant-numeric: tabular-nums; font-weight: 650; font-size: var(--fs-2); width: 13px; text-align: right; }
-      .cb-tmain { grid-area: main; display: flex; align-items: center; gap: 6px; min-width: 0; }
       .cb-target { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-2); color: var(--color-text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .cb-badge { height: 18px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--color-border); background: none; color: var(--color-text-muted); font: inherit; font-size: 10px; line-height: 16px; cursor: pointer; white-space: nowrap; }
-      .cb-badge[aria-pressed="true"] { color: var(--ui-warn); background: var(--ui-warn-bg); border-color: transparent; }
-      .cb-badge.cb-badge-quiet[aria-pressed="true"] { color: var(--color-text-main); background: var(--color-bg-alt); }
-      .cb-weight { grid-area: weight; display: flex; justify-content: flex-end; }
-      .cb-weight input { width: 100%; height: 26px; text-align: right; font: inherit; font-size: var(--fs-2); font-variant-numeric: tabular-nums; background: var(--color-bg-alt); border: 1px solid var(--color-border); border-radius: var(--r-1); color: var(--color-text-main); padding: 0 6px; }
-      .cb-tacts { grid-area: acts; display: flex; gap: 2px; justify-content: flex-end; }
+      .cb-weight { display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
+      .cb-weight input { width: 64px; height: 26px; text-align: right; font: inherit; font-size: var(--fs-2); font-variant-numeric: tabular-nums; background: var(--color-bg-alt); border: 1px solid var(--color-border); border-radius: var(--r-1); color: var(--color-text-main); padding: 0 6px; }
+      .cb-tacts { display: flex; gap: 2px; justify-content: flex-end; }
       .cb-add { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--sp-2); align-items: center; }
-      @media (max-width: 560px) {
-        .cb-thead { display: none; }
-        .cb-trow { grid-template-columns: 26px minmax(0, 1fr) auto; grid-template-areas: "ord main acts" "ord weight acts"; height: auto; min-height: 44px; padding: var(--sp-2); row-gap: 2px; }
-        .cb-weight { justify-content: flex-start; }
-        .cb-weight input { width: 64px; }
-      }
+      .cb-scroll { overflow-x: auto; }
+      .cb-scroll .ui-tbl { min-width: 560px; }
+      .cb-steps-preview .ui-chip { max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+      .cb-steps-bar { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; margin: var(--sp-2) 0; }
+      .cb-steps-bar .ui-input { flex: 1 1 200px; min-width: 0; }
+      .cb-more-row { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; padding: var(--sp-2); font-size: var(--fs-2); color: var(--color-text-muted); }
 
       /* combos editor (Preact) */
       .cb-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--sp-3); }
@@ -319,7 +310,6 @@
       .cb-strategy.is-on { border-color: var(--color-primary); box-shadow: 0 0 0 1px var(--color-primary); }
       .cb-strategy input { margin-top: 2px; flex: 0 0 18px; width: 18px; height: 18px; }
       .cb-strategy .ui-help { display: block; }
-      .cb-presets { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
       .cb-picklist { display: grid; gap: 4px; max-height: 220px; overflow: auto; margin: var(--sp-2) 0; }
       .cb-bulk textarea { width: 100%; margin: var(--sp-2) 0; }
       .cb-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
@@ -352,7 +342,6 @@
       .cb-nested-warn { color: var(--ui-warn); font-size: var(--fs-2); line-height: 1.5; }
       .cb-pick-group { font-size: var(--fs-1); font-weight: 650; letter-spacing: .04em; text-transform: uppercase;
         color: var(--color-text-muted); margin-top: var(--sp-2); }
-      .cb-list-switch { display: inline-flex; align-items: center; }
 
       /* combos: preset catalog */
       .cb-tpl-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-2); }
@@ -411,7 +400,7 @@
       if (C.sort === 'name') d = String(a.name).localeCompare(String(b.name));
       else if (C.sort === 'targets') d = targetsOf(a).length - targetsOf(b).length;
       else if (C.sort === 'strategy') d = stratLabel(a.strategy).localeCompare(stratLabel(b.strategy));
-      else if (C.sort === 'status') d = healthOf(a).kind.localeCompare(healthOf(b).kind);
+      else if (C.sort === 'status') { const rank = { err: 0, warn: 1, unknown: 2, off: 3, ok: 4 }; d = rank[healthOf(a).kind] - rank[healthOf(b).kind]; }
       else d = (C.lastUsed.get(a.name) || 0) - (C.lastUsed.get(b.name) || 0);
       return d * C.dir || String(a.name).localeCompare(String(b.name));
     });
@@ -613,10 +602,13 @@
 
   // ── drawer shell (shared by the editor and the test cascade) ─────────
   let drawerAbort = null;
+  let drawerOpener = null;
   function closeDrawer() {
     const node = document.getElementById('cb-drawer');
     if (node) node.remove();
     if (drawerAbort) { drawerAbort.abort(); drawerAbort = null; }
+    if (drawerOpener && document.contains(drawerOpener)) drawerOpener.focus();
+    drawerOpener = null;
   }
 
   function openDrawer(title, bodyHtml, footHtml) {
@@ -633,6 +625,9 @@
       <div class="ui-drawer-foot">${footHtml}</div>
     </div>`;
     host.appendChild(wrap);
+    drawerOpener = document.activeElement;
+    const closeBtn = wrap.querySelector('[data-close="1"]');
+    if (closeBtn) closeBtn.focus();
     drawerAbort = new AbortController();
     const ac = drawerAbort.signal;
     wrap.addEventListener('click', (e) => { if (e.target === wrap) closeDrawer(); }, { signal: ac });
@@ -705,10 +700,14 @@
     })();
     const localZone = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (_) { return 'UTC'; } })();
 
+    const tzFormatters = new Map();
     function scheduleActiveNow(s) {
       if (!s) return true;
       try {
-        const parts = new Intl.DateTimeFormat('en-US', { timeZone: s.timezone, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date());
+        if (!tzFormatters.has(s.timezone)) {
+          tzFormatters.set(s.timezone, new Intl.DateTimeFormat('en-US', { timeZone: s.timezone, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
+        }
+        const parts = tzFormatters.get(s.timezone).formatToParts(new Date());
         const get = (t) => (parts.find((p) => p.type === t) || {}).value || '';
         const today = get('weekday');
         const time = `${get('hour').padStart(2, '0')}:${get('minute').padStart(2, '0')}`;
@@ -719,6 +718,7 @@
       } catch (_) { return false; }
     }
 
+    const initialJson = JSON.stringify(initial);
     function Editor() {
       const [st, setSt] = useState(initial);
       const [err, setErr] = useState('');
@@ -733,7 +733,9 @@
       const [bulk, setBulk] = useState('');
       const [bulkErr, setBulkErr] = useState('');
       const [openNested, setOpenNested] = useState([]);
-      const dirty = JSON.stringify(st) !== JSON.stringify(initial);
+      const [stepShow, setStepShow] = useState(50);
+      const [stepQ, setStepQ] = useState('');
+      const dirty = JSON.stringify(st) !== initialJson;
       const dragUid = useRef(null);
       const patch = (p) => { setSaveWarn(null); setSt((s) => ({ ...s, ...p })); };
       const patchTarget = (uid, p) => { setSaveWarn(null); setSt((s) => ({ ...s, targets: s.targets.map((t) => (t.uid === uid ? { ...t, ...p } : t)) })); };
@@ -743,6 +745,13 @@
         const prov = String(t.target || '').split('/')[0];
         const same = C.connections.filter((c) => c.provider === prov);
         return same.length ? same : C.connections;
+      };
+      // Target prefixes can differ from the provider id accounts carry, so
+      // the all-accounts fallback stays — but say so instead of silently
+      // offering other providers' accounts as if they belonged here.
+      const pinFallback = (t) => {
+        const prov = String(t.target || '').split('/')[0];
+        return !!prov && C.connections.length > 0 && !C.connections.some((c) => c.provider === prov);
       };
       const unsupported = !STRATEGIES.some(([id]) => id === st.strategy);
       const weightTotal = st.targets.reduce((a, t) => a + (Number(t.weight) || 0), 0);
@@ -913,19 +922,23 @@
         const id = addQ.trim();
         if (!id) return;
         if (nestedNameOf(id) && nestedNameOf(id) === st.name.trim()) { setErr('A combo cannot contain itself as a step.'); return; }
+        if (st.targets.length >= 1024) { setErr('A combo accepts at most 1024 steps.'); return; }
         setErr('');
         const uid = ++editorSeq;
         patch({ targets: [...st.targets, { uid, target: id, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null, connectionId: '', allowedConnectionIds: [] }] });
-        setAddQ(''); setOpenUid(uid);
+        setAddQ(''); setOpenUid(uid); setStepQ(''); setStepShow((n) => Math.max(n, st.targets.length + 1));
       };
 
       const addMany = (items) => {
         const norm = items.map((it) => (typeof it === 'string' ? { id: it, weight: 0 } : it));
-        const fresh = norm.filter((it) => it.id && !st.targets.some((t) => t.target === it.id));
+        const seenIds = new Set(st.targets.map((t) => t.target));
+        const fresh = norm.filter((it) => it.id && !seenIds.has(it.id) && seenIds.add(it.id));
         if (!fresh.length) { setErr('Nothing new to add — those targets are already steps.'); return 0; }
         if (st.targets.length + fresh.length > 1024) { setErr('A combo accepts at most 1024 steps.'); return 0; }
         setErr('');
         patch({ targets: [...st.targets, ...fresh.map((it) => ({ uid: ++editorSeq, target: it.id, weight: Number(it.weight) || 0, quota: false, hidden: false, label: '', enabled: true, schedule: null, connectionId: '', allowedConnectionIds: [] }))] });
+        setStepQ(''); setStepShow((n) => Math.max(n, st.targets.length + fresh.length));
+        if (fresh.length < norm.filter((it) => it.id).length) setErr(`Added ${fresh.length}; duplicates were skipped.`);
         return fresh.length;
       };
       const addBulk = () => {
@@ -951,7 +964,8 @@
         ...(st.strategy === 'round-robin' && st.targets.some((t) => t.quota)
           ? ['Round robin with quota-only steps: the cursor still lands on them; they only serve after quota exhaustion.'] : []),
         ...(dirty && !isNew ? ['Unsaved changes — Test cascade and Probe dry-run these edits; nothing is saved until you press Save.'] : []),
-        ...st.targets.map((t) => nestedOf(t.target)).filter((n) => n && !n.virtual && n.strategy !== 'priority')
+        ...[...new Map(st.targets.map((t) => nestedOf(t.target)).filter((n) => n && !n.virtual && n.strategy !== 'priority')
+          .map((n) => [n.name, n])).values()]
           .map((n) => `Nested combo “${n.name}” uses ${stratLabel(n.strategy)}, and applies its own strategy to its members when this combo reaches it.`),
         ...(() => { const c = cyclePath(st.name.trim(), st.targets);
           return c ? [`Nested combo cycle: ${c.join(' → ')} — saving is blocked.`] : []; })(),
@@ -993,6 +1007,15 @@
         ...(st.strategy === 'weighted' ? [[`Weights total ${weightTotal}${weightTotal === 100 ? '' : ' (not 100 — shares still normalise)'}`, weightTotal > 0]] : []),
       ];
 
+      // Window the step list: a combo may hold 1024 steps, and rendering
+      // every row (badges, capability chips, nested lookups) on each
+      // keystroke makes the editor unusable long before that.
+      const stepFilter = stepQ.trim().toLowerCase();
+      const stepRows = st.targets.map((t, i) => ({ t, i }))
+        .filter(({ t }) => !stepFilter || t.target.toLowerCase().includes(stepFilter)
+          || (t.label || '').toLowerCase().includes(stepFilter));
+      const shownSteps = stepRows.slice(0, stepShow);
+
       return html`
       <div class="ui-page" id="cb-editor">
         <${PageHeader} crumbs=${[{ label: 'Combos', href: '/dashboard/combos' }, { label: isNew ? 'New combo' : `Edit ${initial.name}` }]}
@@ -1023,17 +1046,18 @@
 
         ${warnings.length ? html`<div class="ui-error" role="status"><ul>${warnings.map((w) => html`<li>${w}</li>`)}</ul></div>` : null}
         ${ctxDistinct.length > 1 ? html`<div class="ui-error" role="status">
-          Mixed context windows: ${ctxSteps.map((x) => `step ${x.i + 1} (${x.target}) assumed ${fmtCtx(x.ctx)} ctx`).join(' · ')}.
+          Mixed context windows across ${ctxSteps.length} step${ctxSteps.length === 1 ? '' : 's'}: ${ctxDistinct.map((v) => `${fmtCtx(v)} ctx ×${ctxSteps.filter((x) => x.ctx === v).length}`).join(' · ')}
+          (smallest first: ${ctxSteps.slice().sort((a, b) => a.ctx - b.ctx).slice(0, 3).map((x) => `step ${x.i + 1} (${x.target}) ${fmtCtx(x.ctx)}`).join(' · ')}${ctxSteps.length > 3 ? ` · +${ctxSteps.length - 3} more` : ''}).
           Requests larger than the smaller window (${fmtCtx(ctxDistinct[0])}) skip that step; if a request also exceeds the larger window (${fmtCtx(ctxDistinct[ctxDistinct.length - 1])}) it fails — there is no truncation or compression escalation to make it fit.
         </div>` : ctxSteps.length ? html`<div class="ui-small ui-muted" role="status">
-          Assumed context window: ${ctxSteps.map((x) => `step ${x.i + 1} (${x.target}) ${fmtCtx(x.ctx)} ctx`).join(' · ')}.
+          Assumed context window ${fmtCtx(ctxDistinct[0])} ctx on ${ctxSteps.length} step${ctxSteps.length === 1 ? '' : 's'}.
           Requests larger than a step's window skip that step; beyond every step's window the request fails — no truncation or compression escalation.
         </div>` : null}
         <${Card} title="Basics">
           <div class="cb-form-grid">
             <div class="ui-field">
               <label for="cb-f-name">Combo name</label>
-              <input class="ui-input" id="cb-f-name" value=${st.name} placeholder="prod-coding" autocomplete="off" spellcheck="false"
+              <input class="ui-input" id="cb-f-name" value=${st.name} placeholder="my-combo" autocomplete="off" spellcheck="false"
                 onInput=${(e) => patch({ name: e.currentTarget.value })} />
               <span class="ui-help">Letters, numbers and <code>- _ . /</code>. Callers send this as the model id.</span>
             </div>
@@ -1052,7 +1076,7 @@
             </div>
             <div class="ui-field">
               <label for="cb-f-tags">Tags (labels for grouping)</label>
-              <input class="ui-input" id="cb-f-tags" value=${st.tagsText} placeholder="prod, coding" autocomplete="off" spellcheck="false"
+              <input class="ui-input" id="cb-f-tags" value=${st.tagsText} placeholder="team, coding" autocomplete="off" spellcheck="false"
                 onInput=${(e) => patch({ tagsText: e.currentTarget.value })} />
               <span class="ui-help">Comma separated, for grouping related chains.</span>
             </div>
@@ -1091,8 +1115,15 @@
 
 
         <${Card} title=${`Steps (${st.targets.length})`} sub="Each step is a provider, provider/model, or another combo. Drag to reorder, or use the arrows. Expand a step for its display name, on/off, and active hours.">
+          ${st.targets.length > 50 || stepQ ? html`<div class="cb-steps-bar">
+            <label class="sr-only" for="cb-step-q">Filter steps</label>
+            <input class="ui-input" id="cb-step-q" type="search" value=${stepQ} placeholder="Filter steps by target or display name…"
+              autocomplete="off" spellcheck="false"
+              onInput=${(e) => { setStepQ(e.currentTarget.value); setStepShow(50); }} />
+            <span class="ui-small ui-muted" role="status">Showing ${shownSteps.length} of ${stepRows.length}${stepFilter ? ` matching (of ${st.targets.length} steps)` : ' steps'}</span>
+          </div>` : null}
           ${st.targets.length ? html`<ol class="cb-steps">
-            ${st.targets.map((t, i) => html`
+            ${shownSteps.map(({ t, i }) => html`
             <li class=${'cb-step' + (t.enabled === false ? ' is-off' : '')} key=${t.uid}
               draggable="true"
               onDragStart=${() => { dragUid.current = t.uid; }}
@@ -1117,7 +1148,8 @@
                       : html`<${Badge}>virtual roster<//>`}
                   </span>`; })()}
                 ${t.enabled === false ? html`<${Badge}>disabled<//>` : null}
-                ${t.schedule ? html`<${Badge} tone=${scheduleActiveNow(t.schedule) ? 'ok' : 'warn'}>schedule ${scheduleActiveNow(t.schedule) ? 'active' : 'inactive'}<//>` : null}
+                ${t.schedule ? (() => { const on = scheduleActiveNow(t.schedule);
+                  return html`<${Badge} tone=${on ? 'ok' : 'warn'}>schedule ${on ? 'active' : 'inactive'}<//>`; })() : null}
                 ${t.hidden ? html`<${Badge}>hidden<//>` : null}
                 ${t.quota ? html`<${Badge} tone="warn">quota-only<//>` : null}
                 ${t.connectionId ? html`<${Badge} tone=${connById(t.connectionId) ? 'ok' : 'err'}>pinned: ${connById(t.connectionId) ? (connById(t.connectionId).name || t.connectionId) : t.connectionId + ' (missing)'}<//>` : null}
@@ -1136,7 +1168,7 @@
                       const copy = { ...t, uid, label: ((t.label || t.target) + ' copy').slice(0, 120),
                         schedule: t.schedule ? JSON.parse(JSON.stringify(t.schedule)) : null };
                       patch({ targets: [...st.targets.slice(0, i + 1), copy, ...st.targets.slice(i + 1)] });
-                      setOpenUid(uid); setErr('Duplicated step — change its target before saving (duplicate targets are blocked).'); }}>
+                      setOpenUid(uid); setStepQ(''); setStepShow((n) => Math.max(n, i + 2)); setErr('Duplicated step — change its target before saving (duplicate targets are blocked).'); }}>
                     <${Icon} name="content_copy" /></button>
                   <button type="button" class="ui-iconbtn" aria-label=${`Remove step ${i + 1}`} onClick=${() => patch({ targets: st.targets.filter((x) => x.uid !== t.uid) })}><${Icon} name="close" /></button>
                 </span>
@@ -1146,7 +1178,8 @@
                 return html`<div class="cb-nested-members">
                   <div class="ui-small"><b>${n.name}</b> · ${stratLabel(n.strategy)} · ${n.combo.enabled === false ? 'disabled (does not resolve as a step)' : 'enabled'}</div>
                   ${n.strategy !== 'priority' ? html`<div class="cb-nested-warn" role="status">“${n.name}” routes its own members by ${stratLabel(n.strategy)} when this combo reaches it.</div>` : null}
-                  ${n.members.length ? html`<ol>${n.members.map((m) => html`<li><code>${m.target}</code>${m.enabled === false ? ' (disabled)' : ''}${nestedOf(m.target) ? ` — nested combo, ${stratLabel(nestedOf(m.target).strategy)}` : ''}</li>`)}</ol>`
+                  ${n.members.length ? html`<ol>${n.members.slice(0, 50).map((m) => html`<li><code>${m.target}</code>${m.enabled === false ? ' (disabled)' : ''}${nestedOf(m.target) ? ` — nested combo, ${stratLabel(nestedOf(m.target).strategy)}` : ''}</li>`)}</ol>
+                    ${n.members.length > 50 ? html`<div class="ui-small ui-muted">+${n.members.length - 50} more members — open that combo to see them all.</div>` : null}`
                     : html`<div class="ui-small ui-muted">No members saved on this combo.</div>`}
                 </div>`; })()}
               ${openUid === t.uid ? html`
@@ -1172,6 +1205,7 @@
                     ${t.connectionId && !connById(t.connectionId) ? html`<option value=${t.connectionId}>${t.connectionId} (missing — step will be skipped)</option>` : null}
                     ${pinOptions(t).map((c) => html`<option value=${c.id} key=${c.id}>${connLabel(c)}</option>`)}
                   </select>
+                  ${pinFallback(t) ? html`<span class="ui-help">No accounts are registered under “${String(t.target).split('/')[0]}”, so every account is listed — only pin one if its provider really serves this target, otherwise the step is skipped.</span>` : null}
                   <span class="ui-help">Only this account may serve the step; if it is disabled, cooling down or out of quota the step is skipped and the chain falls over — a sibling account is never substituted. Same model pinned to different accounts makes separate steps.</span>
                 </div>
                 <div class="ui-field">
@@ -1229,7 +1263,14 @@
                 </div>` : null}
               </div>` : null}
             </li>`)}
-          </ol>` : html`<${Empty} icon="account_tree" text="No targets yet — add one below." />`}
+          </ol>
+          ${stepRows.length > shownSteps.length ? html`<div class="cb-more-row">
+            <span>${stepRows.length - shownSteps.length} more step${stepRows.length - shownSteps.length === 1 ? '' : 's'} not shown — rendering hundreds of rows at once slows every edit.</span>
+            <button type="button" class="ui-btn ghost sm" onClick=${() => setStepShow(stepShow + 50)}>Show 50 more</button>
+            <button type="button" class="ui-btn ghost sm" onClick=${() => setStepShow(stepRows.length)}>Show all ${stepRows.length}</button>
+          </div>` : null}
+          ${stepFilter && !stepRows.length ? html`<div class="ui-small ui-muted">No step matches “${stepQ.trim()}”.</div>` : null}`
+            : html`<${Empty} icon="account_tree" text="No targets yet — add one below." />`}
           ${st.strategy === 'weighted' && st.targets.length ? html`
             <div class="cb-weightbar"><${ShareBar} label=${`Weight total ${weightTotal}`} value=${weightTotal} pct=${Math.min(100, weightTotal)} /></div>` : null}
           <div class="cb-add">
@@ -1238,7 +1279,9 @@
               autocomplete="off" spellcheck="false"
               onInput=${(e) => setAddQ(e.currentTarget.value)}
               onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); addTarget(); } }} />
-            <datalist id="cb-models">${C.models.map((id) => {
+            <datalist id="cb-models">${C.models
+              .filter((id) => !addQ.trim() || id.toLowerCase().includes(addQ.trim().toLowerCase()))
+              .slice(0, 50).map((id) => {
               const caps = capLabel(modelMetaOf(id));
               return html`<option value=${id} label=${caps}></option>`;
             })}</datalist>
@@ -1302,15 +1345,16 @@
           ${test ? (test.error
             ? html`<${ErrorBox} message=${`Resolve failed — ${test.error}`} />`
             : html`<div class="ui-small ui-muted">These edits resolve to ${test.candidates.length} candidate${test.candidates.length === 1 ? '' : 's'} (dry-run — nothing saved):</div>
-              <ol class="cs-chain">${test.candidates.map((c, i) => html`<li class="cs-node"><span class="cs-ord">${i + 1}</span>
+              <ol class="cs-chain">${test.candidates.slice(0, 50).map((c, i) => html`<li class="cs-node"><span class="cs-ord">${i + 1}</span>
                 <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code>${c.skipReason ? ` · ${c.skipReason}` : ''}</span>
                 <span class="cs-chips"><${Badge} tone=${c.skipReason ? 'warn' : 'ok'}>${c.skipReason ? 'would skip' : 'reachable'}<//></span></li>`)}</ol>
-              ${test.skipReasons && test.skipReasons.length ? html`<div class="ui-small ui-muted">Skipped steps: ${test.skipReasons.map((r) => `${r.target} — ${r.reason}`).join(' · ')}</div>` : null}`)
+              ${test.candidates.length > 50 ? html`<div class="ui-small ui-muted">+${test.candidates.length - 50} more candidates not shown.</div>` : null}
+              ${test.skipReasons && test.skipReasons.length ? html`<div class="ui-small ui-muted">Skipped steps: ${test.skipReasons.slice(0, 20).map((r) => `${r.target} — ${r.reason}`).join(' · ')}${test.skipReasons.length > 20 ? ` · +${test.skipReasons.length - 20} more` : ''}</div>` : null}`)
             : html`<div class="ui-small ui-muted">Test cascade dry-runs the edits above against live circuit state, with a reason for every skipped step. Nothing is saved.</div>`}
           ${probe ? (probe.error
             ? html`<${ErrorBox} message=${`Probe failed — ${probe.error}`} />`
             : html`<div class="ui-small ui-muted">Probe results (1-token request per candidate):</div>
-              <ol class="cs-chain">${probe.candidates.map((c, i) => html`<li class="cs-node"><span class="cs-ord">${i + 1}</span>
+              <ol class="cs-chain">${probe.candidates.slice(0, 50).map((c, i) => html`<li class="cs-node"><span class="cs-ord">${i + 1}</span>
                 <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code>
                 ${c.latency_ms != null ? ` · ${c.latency_ms} ms` : ''}${c.detail ? ` · ${c.detail}` : ''}</span>
                 <span class="cs-chips"><${Badge} tone=${c.ok === false || c.available === false ? 'err' : 'ok'}>${c.ok === false || c.available === false ? 'failed' : 'ok'}<//></span></li>`)}</ol>`) : null}
@@ -1345,7 +1389,7 @@
     const chain = (res && res.candidates) || [];
     bodyEl.innerHTML = chain.length ? `
       <div class="ui-small ui-muted">Strategy <b>${esc(stratLabel(combo.strategy))}</b> · this is the chain a request would walk, in order.</div>
-      <ol class="cs-chain">${chain.map((c, i) => {
+      <ol class="cs-chain">${chain.slice(0, 50).map((c, i) => {
         const ok = c.available !== false && !c.modelBanned;
         return `<li class="cs-node${i === 0 && ok ? ' is-sel' : ''}">
           <span class="cs-ord">${i + 1}</span>
@@ -1353,7 +1397,7 @@
             <span class="ui-small ui-muted">${i === 0 && ok ? 'first reachable' : 'fallback'}</span></span>
           <span class="cs-chips"><span class="ui-chip ${ok ? 'ok' : 'err'}"><span class="ui-dot"></span>${esc(c.modelBanned ? 'model banned' : ok ? 'reachable' : 'unavailable')}</span></span>
         </li>`;
-      }).join('')}</ol>`
+      }).join('')}</ol>${chain.length > 50 ? `<div class="ui-small ui-muted">+${chain.length - 50} more candidates not shown.</div>` : ''}`
       : `<div class="ui-empty">${ICON('block')}<div>No resolved candidates — every member is unknown, hidden or cooling down.</div></div>`;
   }
 
@@ -1387,15 +1431,23 @@
       return head + `<div class="ui-empty">${ICON('block')}<div>No resolved candidates — every member is unknown, hidden or cooling down.</div></div>`;
     }
     const chosen = cands.find(isChosen);
-    return head + `<ol class="cs-chain">${cands.map((c, i) => `<li class="cs-node${c === chosen ? ' is-sel' : ''}">
+    const shown = cands.slice(0, 50);
+    if (chosen && !shown.includes(chosen)) shown.push(chosen);
+    const meta = [
+      sel.contextLength ? `Context ${nf(sel.contextLength)} tokens` : '',
+      Array.isArray(sel.modalities) && sel.modalities.length ? sel.modalities.join(' + ') : '',
+      h && h.resolved ? `resolves to ${h.resolved.length} target${h.resolved.length === 1 ? '' : 's'}` : '',
+    ].filter(Boolean).join(' · ');
+    return head + `<ol class="cs-chain">${shown.map((c) => { const i = cands.indexOf(c); return `<li class="cs-node${c === chosen ? ' is-sel' : ''}">
         <span class="cs-ord">${i + 1}</span>
         <span class="cs-tmain">
-          <code title="${esc(c.provider)}/${esc(c.model)}">${esc(c.provider)}/${esc(c.model)}</code>
+          <code title="${esc(c.model ? `${c.provider}/${c.model}` : c.provider)}">${esc(c.model ? `${c.provider}/${c.model}` : c.provider)}</code>
           <span class="ui-small ui-muted">${c === chosen ? 'serving now' : 'fallback'}</span>
         </span>
         <span class="cs-chips">${candidateChip(c)}${c.supportsVision ? ICON('image', 'font-size:14px;opacity:.45') : ''}</span>
-      </li>`).join('')}</ol>
-      <div class="ui-small ui-muted">Context ${nf(sel.contextLength)} tokens · ${esc((sel.modalities || ['text']).join(' + '))}${h && h.resolved ? ` · resolves to ${h.resolved.length} target${h.resolved.length === 1 ? '' : 's'}` : ''}</div>`;
+      </li>`; }).join('')}</ol>
+      ${cands.length > shown.length ? `<div class="ui-small ui-muted">Showing ${shown.length} of ${cands.length} candidates${chosen && cands.indexOf(chosen) >= 50 ? ' (including the one serving now)' : ''}.</div>` : ''}
+      ${meta ? `<div class="ui-small ui-muted">${esc(meta)}</div>` : ''}`;
   }
 
   function studioSide(sel) {
@@ -1403,8 +1455,8 @@
     const h = healthRow(sel.combo);
     const rows = h ? [
       ['Requests', nf(h.requests)],
-      ['Success', pct(h.success_rate)],
-      ['Latency', `${nf(h.avg_latency_ms)} ms`],
+      ['Success', h.requests ? pct(h.success_rate) : '—'],
+      ['Latency', h.requests ? `${nf(h.avg_latency_ms)} ms` : '—'],
       ['Members ready', `${h.members_available || 0} / ${(h.model_status || []).length || (h.members || []).length}`],
       ['Errors', nf(h.errors)],
       ['Last used', ago(C.lastUsed.get(sel.combo))],
@@ -1414,11 +1466,11 @@
     return `<h3>Requests</h3>
       ${rows.map(([k, v]) => `<div class="cs-stat"><span class="ui-small ui-muted">${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}
       ${byModel.length ? `<div class="ui-eyebrow" style="margin-top:var(--sp-2)">By model</div>
-        <div class="cs-bymodel">${byModel.map((m) => `<div>
+        <div class="cs-bymodel">${byModel.slice(0, 12).map((m) => `<div>
           <code title="${esc(m.model)}">${esc(m.model)}</code>
           <span class="ui-num">${nf(m.requests)}</span>
           <span class="ui-num ui-muted">${nf(m.avg_latency_ms)}ms</span>
-        </div>`).join('')}</div>` : ''}
+        </div>`).join('')}</div>${byModel.length > 12 ? `<div class="ui-small ui-muted">+${byModel.length - 12} more models not shown.</div>` : ''}` : ''}
       ${dry ? `<div class="cs-dry">
         <div class="ui-eyebrow">Dry run</div>
         <div class="ui-small ui-muted">${dry.candidates.length} candidate${dry.candidates.length === 1 ? '' : 's'} resolved just now.</div>
@@ -1427,6 +1479,7 @@
           <span class="cs-tmain"><code>${esc(c.provider)}${c.model ? '/' + esc(c.model) : ''}</code></span>
           <span class="cs-chips"><span class="ui-chip ${c.available === false || c.modelBanned ? 'err' : 'ok'}"><span class="ui-dot"></span>${esc(c.available === false || c.modelBanned ? 'unavailable' : 'reachable')}</span></span>
         </li>`).join('')}</ol>
+        ${dry.candidates.length > 6 ? `<div class="ui-small ui-muted">+${dry.candidates.length - 6} more candidates not shown.</div>` : ''}
       </div>` : ''}`;
   }
 
@@ -1462,11 +1515,11 @@
     host.innerHTML = `
       <div class="cs-col">
         <h3>Combos <span class="ui-chip">${S.combos.length}</span></h3>
-        <div class="cs-picks">${picks.length ? picks.map((c) => `<button type="button" class="cs-pick" data-pick="${esc(c.combo)}" aria-pressed="${c.combo === S.sel}">
+        <div class="cs-picks">${picks.length ? picks.slice(0, 100).map((c) => `<button type="button" class="cs-pick" data-pick="${esc(c.combo)}" aria-pressed="${c.combo === S.sel}">
           <span class="cs-dot${c.healthy ? ' ok' : ''}" aria-hidden="true"></span>
           <span class="cs-pickname">${esc(c.combo)}</span>
           <span class="ui-small ui-muted ui-num">${nCand(c).length}</span>
-        </button>`).join('') : `<div class="ui-small ui-muted" style="padding:var(--sp-2)">No combo matches that search.</div>`}</div>
+        </button>`).join('') + (picks.length > 100 ? `<div class="ui-small ui-muted" style="padding:var(--sp-2)">+${picks.length - 100} more — search to narrow.</div>` : '') : `<div class="ui-small ui-muted" style="padding:var(--sp-2)">No combo matches that search.</div>`}</div>
       </div>
       <div class="cs-col">${studioMid(sel)}</div>
       <div class="cs-col">${studioSide(sel)}</div>`;
@@ -1633,16 +1686,30 @@
         }
 
         const q = $('cb-q');
-        if (q) q.addEventListener('input', () => { C.q = q.value; C.page = 0; renderCombosBody(); });
+        if (q) { q.value = C.q; q.addEventListener('input', () => { C.q = q.value; C.page = 0; renderCombosBody(); }); }
         const sortSel = $('cb-sort');
+        if (sortSel) sortSel.value = C.sort;
         if (sortSel) sortSel.addEventListener('change', () => {
           C.sort = sortSel.value;
           C.dir = C.sort === 'last' || C.sort === 'targets' ? -1 : 1;
           C.page = 0;
+          const dirBtn = $('cb-sort-dir');
+          if (dirBtn) {
+            dirBtn.innerHTML = ICON(C.dir < 0 ? 'arrow_downward' : 'arrow_upward');
+            dirBtn.title = C.dir < 0 ? 'Sorted descending — reverse' : 'Sorted ascending — reverse';
+            dirBtn.setAttribute('aria-label', dirBtn.title);
+          }
           renderCombosBody();
         });
         const sortDir = $('cb-sort-dir');
-        if (sortDir) sortDir.addEventListener('click', () => { C.dir = -C.dir; C.page = 0; renderCombosBody(); });
+        const syncSortDir = () => {
+          if (!sortDir) return;
+          sortDir.innerHTML = ICON(C.dir < 0 ? 'arrow_downward' : 'arrow_upward');
+          sortDir.title = C.dir < 0 ? 'Sorted descending — reverse' : 'Sorted ascending — reverse';
+          sortDir.setAttribute('aria-label', sortDir.title);
+        };
+        syncSortDir();
+        if (sortDir) sortDir.addEventListener('click', () => { C.dir = -C.dir; C.page = 0; syncSortDir(); renderCombosBody(); });
 
         const tplToggle = $('cb-tpl-toggle');
         const tplBody = $('cb-tpl-body');
@@ -1667,7 +1734,9 @@
               const chain = (probe && probe.candidates) || [];
               if (!chain.length) { toast(`Nothing connected resolves ${id}`, false); b.disabled = false; return; }
               const providers = [...new Set(chain.map((c) => (c.model ? `${c.provider}/${c.model}` : c.provider)))];
-              const name = `${id.replace(/^auto\//, '')}-snapshot`;
+              const baseName = `${id.replace(/^auto\//, '')}-snapshot`;
+              let name = baseName;
+              for (let n = 2; C.combos.some((c) => c.name.toLowerCase() === name.toLowerCase()); n++) name = `${baseName}-${n}`;
               const res = await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, strategy: b.dataset.strategy || 'priority', providers, models: [], enabled: true }) });
               const outcome = saveOutcome(name, 'created', res);
               toast(outcome.dead ? outcome.msg : `${outcome.msg} (from ${id})`, !outcome.dead);
@@ -1706,13 +1775,15 @@
             try {
               const parsed = JSON.parse(await file.text());
               const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.combos) ? parsed.combos : [parsed]);
-              const existingNames = new Set(C.combos.map((c) => c.name));
+              const existingNames = new Set(C.combos.map((c) => c.name.toLowerCase()));
+              let downgraded = 0;
               let ok = 0; const failures = []; const dead = [];
               for (const raw of list) {
                 if (!raw || typeof raw !== 'object' || !raw.name) { failures.push('entry without a name'); continue; }
                 let name = String(raw.name);
-                if (existingNames.has(name)) { let n = 1; while (existingNames.has(`${name}-import${n > 1 ? '-' + n : ''}`)) n++; name = `${name}-import${n > 1 ? '-' + n : ''}`; }
-                existingNames.add(name);
+                if (existingNames.has(name.toLowerCase())) { let n = 1; while (existingNames.has(`${name}-import${n > 1 ? '-' + n : ''}`.toLowerCase())) n++; name = `${name}-import${n > 1 ? '-' + n : ''}`; }
+                existingNames.add(name.toLowerCase());
+                if (raw.strategy && !STRATEGIES.some(([id]) => id === raw.strategy)) downgraded++;
                 const targets = targetsOf(raw);
                 const payload = {
                   id: '', name,
@@ -1737,7 +1808,7 @@
                 }
                 catch (e) { failures.push(`${name}: ${(e && e.message) || 'failed'}`); }
               }
-              toast(`Imported ${ok} combo${ok === 1 ? '' : 's'}${failures.length ? `, ${failures.length} failed` : ''}${dead.length ? ` — warning: ${dead.join(', ')} resolve${dead.length === 1 ? 's' : ''} to nothing right now` : ''}`, !failures.length && !dead.length);
+              toast(`Imported ${ok} combo${ok === 1 ? '' : 's'}${failures.length ? `, ${failures.length} failed` : ''}${downgraded ? ` — ${downgraded} had an unsupported strategy and were imported as Priority` : ''}${dead.length ? ` — warning: ${dead.join(', ')} resolve${dead.length === 1 ? 's' : ''} to nothing right now` : ''}`, !failures.length && !dead.length && !downgraded);
               if (failures.length) console.warn('combo import failures', failures);
               if (dead.length) console.warn('combo import: saved but resolves to nothing', dead);
               loadCombos();
@@ -1794,7 +1865,7 @@
           });
         }
         const q = $('cs-q');
-        if (q) q.addEventListener('input', () => { S.q = q.value; renderStudio(); });
+        if (q) { q.value = S.q; q.addEventListener('input', () => { S.q = q.value; renderStudio(); }); }
         const refresh = $('cs-refresh');
         if (refresh) refresh.addEventListener('click', () => loadStudio());
         const resolveBtn = $('cs-resolve');
