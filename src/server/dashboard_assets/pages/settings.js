@@ -9,11 +9,11 @@
 //   PATCH /v1/settings            merge; unknown keys ignored, bad values 400
 //   GET   /v1/settings            runtime rate/thinking config from state.config
 //
-// Two documents share the /v1/settings prefix: the GET answers runtime limits
-// read from the config file, the PATCH merges the persisted document. The rate
-// fields are NOT patchable, so they are rendered read-only with a pointer to
-// where they actually live. Getting this wrong would produce a form that saves
-// 200 OK and changes nothing.
+// Two documents share the /v1/settings prefix: the GET answers the live
+// runtime (including derived API auth, which stays read-only), the PATCH
+// merges the persisted document. Since #157 the runtime_limits group is
+// patchable and hot-applied, seeded from boot config until first edit, so
+// it renders as a normal editable section below.
 (function () {
   'use strict';
 
@@ -57,6 +57,13 @@
   const SELECTION_MODES = ['smart', 'headroom', 'round-robin'];
   const SELECTION_LABELS = { smart: 'smart — cache affinity + quota headroom + load (recommended)', headroom: 'headroom — most quota left first', 'round-robin': 'round-robin — rotate accounts in order' };
   const THEMES = ['system', 'dark', 'light'];
+  const THINKING_MODES = ['passthrough', 'auto', 'custom', 'adaptive'];
+  const THINKING_LABELS = {
+    passthrough: 'passthrough — send the client\'s thinking settings unchanged',
+    auto: 'auto — gateway picks a thinking budget per request',
+    custom: 'custom — use the fixed budget below',
+    adaptive: 'adaptive — scale thinking with request difficulty',
+  };
 
   const SECTIONS = [
     {
@@ -119,6 +126,21 @@
       ],
     },
     {
+      id: 'runtime', title: 'Runtime limits', path: 'runtime_limits',
+      blurb: 'Rate, thinking and stream budgets. Seeded from the config file until you edit them here; saving applies live, no restart.',
+      fields: [
+        { key: 'rate_rpm', label: 'Requests per minute', type: 'int', unit: '/min', min: 1, max: 100000, help: 'Gateway-wide request rate cap. Extra requests queue up to the max queue wait below.' },
+        { key: 'rate_min_interval_ms', label: 'Minimum interval between requests', type: 'int', unit: 'ms', min: 0, max: 60000, help: 'Spacing between upstream starts. 0 means no forced spacing.' },
+        { key: 'rate_concurrent_requests', label: 'Concurrent requests', type: 'int', unit: 'req', min: 1, max: 10000, help: 'How many requests may run at the same time; the rest queue.' },
+        { key: 'rate_max_wait_ms', label: 'Max queue wait', type: 'int', unit: 'ms', min: 0, max: 600000, help: 'Longest a queued request waits for a slot before it is refused. 0 means refuse immediately when full.' },
+        { key: 'thinking_mode', label: 'Thinking mode', type: 'select', options: THINKING_MODES, optionLabels: THINKING_LABELS, help: 'How much reasoning ("thinking") budget requests get when the client does not say.' },
+        { key: 'thinking_budget', label: 'Thinking budget', type: 'int', unit: 'tok', min: 0, max: 1000000, placeholder: 'none', help: 'Fixed thinking token budget for custom mode. Leave empty for no fixed budget — empty clears a saved one.' },
+        { key: 'stream_readiness_timeout_ms', label: 'Stream readiness timeout', type: 'int', unit: 'ms', min: 0, max: 3600000, help: 'How long a stream may take to produce its first token before the gateway gives up on that account. Must not exceed the max below.' },
+        { key: 'stream_readiness_max_timeout_ms', label: 'Stream readiness max', type: 'int', unit: 'ms', min: 0, max: 3600000, help: 'Ceiling the readiness timeout can grow to on retries. 0 disables the ceiling check.' },
+        { key: 'disconnect_grace_ms', label: 'Disconnect grace', type: 'int', unit: 'ms', min: 0, max: 600000, help: 'How long the gateway keeps an upstream stream alive after the client disconnects, in case it reconnects.' },
+      ],
+    },
+    {
       id: 'ui', title: 'Dashboard preferences', path: 'ui', local: true,
       blurb: 'Yours, not the gateway\'s: saved in this browser and applied immediately.',
       fields: [
@@ -177,7 +199,7 @@
     }
     if (f.type === 'int' || f.type === 'float') {
       const extra = [f.min != null ? `min="${f.min}"` : '', f.max != null ? `max="${f.max}"` : '', f.step ? `step="${f.step}"` : ''].filter(Boolean).join(' ');
-      return `<input class="ui-input st-num" type="number" inputmode="numeric" ${extra} ${attrs} value="${v == null ? '' : esc(v)}"><span class="st-unit">${esc(f.unit || '')}</span>`;
+      return `<input class="ui-input st-num" type="number" inputmode="numeric" ${extra} ${attrs} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.placeholder || '')}"><span class="st-unit">${esc(f.unit || '')}</span>`;
     }
     return `<input class="ui-input" type="text" ${attrs} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.placeholder || '')}" spellcheck="false">`;
   }
@@ -196,6 +218,7 @@
     if (sec.id === 'selection') return g('mode') + ' · pin ' + g('affinity_ttl_seconds') + 's';
     if (sec.id === 'routing') return g('default_strategy') + (g('sticky_session_window_seconds') ? ' · sticky ' + g('sticky_session_window_seconds') + 's' : ' · no sticky');
     if (sec.id === 'logs') return g('max_age_days') + ' days · ' + Number(g('max_entries') || 0).toLocaleString() + ' rows';
+    if (sec.id === 'runtime') return g('rate_rpm') + '/min · ' + g('rate_concurrent_requests') + ' concurrent · thinking ' + g('thinking_mode');
     if (sec.id === 'ui') return String(g('theme') || 'system');
     return '';
   }
@@ -256,35 +279,16 @@
   function runtimeHtml() {
     const r = state.runtime;
     if (!r) return '';
-    const budget = r.thinking_budget;
-    const budgetText = budget == null ? '—'
-      : typeof budget === 'object'
-        ? (budget.default != null ? String(budget.default) : Object.keys(budget).length + ' per-model')
-        : String(budget);
-    const t = r.timeouts_ms || {};
-    const cells = [
-      ['Requests / min', r.rate_rpm],
-      ['Min interval', r.rate_min_interval_ms + ' ms'],
-      ['Concurrency', r.rate_concurrent_requests],
-      ['Max queue wait', fmtMs(r.rate_max_wait_ms)],
-      ['Thinking mode', r.thinking_mode],
-      ['Thinking budget', budgetText],
-      ['Compression mode', r.compression_default_mode],
-      ['API auth', r.api_auth === 'key-required' || r.api_auth === 'required' ? 'required' : 'open'],
-      // timeouts_ms is nested: these four were prepared by the backend and shown
-      // nowhere, so a slow first token looked like a hang instead of a 80 s
-      // stream-readiness budget.
-      ['Request timeout', fmtMs(t.request)],
-      ['Connect timeout', fmtMs(t.connect)],
-      ['Stream idle', fmtMs(t.stream_idle)],
-      ['Stream readiness', t.stream_readiness == null ? null : fmtMs(t.stream_readiness) + (t.stream_readiness_max != null ? ' → ' + fmtMs(t.stream_readiness_max) : '')],
-      ['SSE heartbeat', fmtMs(t.sse_heartbeat)],
-      ['Disconnect grace', fmtMs(t.disconnect_grace)],
-    ].filter(([, v]) => v != null && v !== '—');
+    // Only derived state stays read-only here: API auth comes from the
+    // configured keys, it is not a setting you toggle. Everything else
+    // that used to be in this card is editable above (#157).
+    const auth = r.api_auth === 'key-required' || r.api_auth === 'required' ? 'required' : 'open';
     return `<section class="ui-card st-sec">
-      <div class="ui-card-head"><h2>Runtime limits</h2><span class="st-sec-blurb">read-only — comes from the config file and environment</span></div>
-      <dl class="st-ro">${cells.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v == null ? '—' : v)}</dd></div>`).join('')}</dl>
-      <div class="st-ro-note">Change these in <code>omniroute.toml</code> or the matching <code>OMNIROUTE_*</code> variable, then restart. Saving this page never touches them.</div>
+      <div class="ui-card-head"><h2>API auth</h2><span class="st-sec-blurb">read-only — derived from the configured keys</span></div>
+      <dl class="st-ro"><div><dt>API auth</dt><dd>${esc(auth)}</dd></div></dl>
+      <div class="st-ro-note">${auth === 'required'
+        ? 'Callers must send a gateway API key. Manage keys on the API keys page.'
+        : 'No gateway API key is configured, so /v1/* is open to anyone who can reach this port. Add a key on the API keys page to require one.'}</div>
     </section>`;
   }
 
@@ -298,7 +302,7 @@
     }
     const updated = state.doc && state.doc.updated_at_ms ? new Date(Number(state.doc.updated_at_ms)).toLocaleString() : null;
     return `<section class="ui-card st-sec"><div class="ui-card-body">
-      <div role="note">Gateway sections below are <b>enforced on save</b> — compression defaults, prompt cache, timeouts, routing, account selection and log retention all apply live. Dashboard preferences are editable and saved in this browser only. Runtime limits at the bottom still come from the config file${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
+      <div role="note">Gateway sections below are <b>enforced on save</b> — compression defaults, prompt cache, timeouts, routing, account selection, log retention and runtime limits all apply live. Dashboard preferences are editable and saved in this browser only. Runtime limits are seeded from the config file until you edit them here, then they apply live${updated ? ' · document last saved ' + esc(updated) : ''}.</div>
     </div></section>` + catalogHtml() + SECTIONS.map(sectionHtml).join('') + runtimeHtml();
   }
 
