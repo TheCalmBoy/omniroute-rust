@@ -130,8 +130,9 @@ const TRACKED: &[TrackedFile] = &[
     },
     TrackedFile {
         name: "secret-redaction.json",
-        // Config + counters + per-key overrides only; the vault itself is
-        // per-request RAM and is never persisted, so nothing secret here.
+        // Config + counters + per-key overrides only. The encrypted
+        // vault file (secret-redaction-vault.json) is deliberately not
+        // tracked: backups must not carry stored secrets, even sealed.
         secret: false,
         text: false,
     },

@@ -31,6 +31,9 @@ async-trait = "0.1"
 futures = "0.3"
 bytes = "1"
 base64 = "0.22"
+# AEAD + PBKDF2 for the encrypted redaction vault; already in the tree via
+# rustls, so this adds no new crate to the build.
+ring = "0.17"
 once_cell = "1"
 fancy-regex = "0.15"
 # Dashboard asset precompression; already in the tree via reqwest gzip.
