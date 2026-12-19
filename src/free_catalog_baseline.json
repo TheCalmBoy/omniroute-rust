@@ -10322,7 +10322,7 @@
     }
    },
    "authType": "api-key",
-   "description": "17 free models (marked with `:free` suffix). OpenAI SDK-compatible.",
+   "description": "Free models (marked with `:free` suffix) are request-limited, not token-limited: 20 RPM and 50 RPD, rising to 1,000 RPD after $10 of lifetime credit purchases. OpenAI SDK-compatible.",
    "tos": "caution",
    "poolKeys": [
     "openrouter-free"
@@ -10350,8 +10350,10 @@
      "freeType": "recurring-daily",
      "status": "active",
      "quotaHint": {
-      "monthlyTokens": 1200000,
-      "sharedPool": true
+      "sharedPool": true,
+      "rpm": 20,
+      "rpd": 50,
+      "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"
      },
      "poolKey": "openrouter-free",
      "tos": "caution",
@@ -10382,11 +10384,10 @@
      ],
      "vision": true,
      "quotaHint": {
-      "monthlyTokens": 1200000,
       "sharedPool": true,
       "rpm": 20,
       "rpd": 50,
-      "raw": "20 RPM, 50 RPD"
+      "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"
      },
      "poolKey": "openrouter-free",
      "tos": "caution",
@@ -10419,11 +10420,10 @@
      ],
      "vision": true,
      "quotaHint": {
-      "monthlyTokens": 1200000,
       "sharedPool": true,
       "rpm": 20,
       "rpd": 50,
-      "raw": "20 RPM, 50 RPD"
+      "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"
      },
      "poolKey": "openrouter-free",
      "tos": "caution",
@@ -10448,8 +10448,10 @@
      "freeType": "recurring-daily",
      "status": "active",
      "quotaHint": {
-      "monthlyTokens": 1200000,
-      "sharedPool": true
+      "sharedPool": true,
+      "rpm": 20,
+      "rpd": 50,
+      "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"
      },
      "poolKey": "openrouter-free",
      "tos": "caution",
@@ -10481,11 +10483,10 @@
      ],
      "vision": true,
      "quotaHint": {
-      "monthlyTokens": 1200000,
       "sharedPool": true,
       "rpm": 20,
       "rpd": 50,
-      "raw": "20 RPM, 50 RPD"
+      "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"
      },
      "poolKey": "openrouter-free",
      "tos": "caution",
@@ -10515,11 +10516,10 @@
       "text"
      ],
      "quotaHint": {
-      "monthlyTokens": 1200000,
       "sharedPool": true,
       "rpm": 20,
       "rpd": 50,
-      "raw": "20 RPM, 50 RPD"
+      "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"
      },
      "poolKey": "openrouter-free",
      "tos": "caution",
@@ -10549,11 +10549,10 @@
       "text"
      ],
      "quotaHint": {
-      "monthlyTokens": 1200000,
       "sharedPool": true,
       "rpm": 20,
       "rpd": 50,
-      "raw": "20 RPM, 50 RPD"
+      "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"
      },
      "poolKey": "openrouter-free",
      "tos": "caution",
@@ -10586,11 +10585,10 @@
      ],
      "vision": true,
      "quotaHint": {
-      "monthlyTokens": 1200000,
       "sharedPool": true,
       "rpm": 20,
       "rpd": 50,
-      "raw": "20 RPM, 50 RPD"
+      "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"
      },
      "poolKey": "openrouter-free",
      "tos": "caution",
@@ -10615,8 +10613,10 @@
      "freeType": "recurring-daily",
      "status": "active",
      "quotaHint": {
-      "monthlyTokens": 1200000,
-      "sharedPool": true
+      "sharedPool": true,
+      "rpm": 20,
+      "rpd": 50,
+      "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"
      },
      "poolKey": "openrouter-free",
      "tos": "caution",
@@ -10639,8 +10639,10 @@
      "freeType": "recurring-daily",
      "status": "active",
      "quotaHint": {
-      "monthlyTokens": 1200000,
-      "sharedPool": true
+      "sharedPool": true,
+      "rpm": 20,
+      "rpd": 50,
+      "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"
      },
      "poolKey": "openrouter-free",
      "tos": "caution",
@@ -10689,7 +10691,10 @@
      "freeType": "discontinued",
      "status": "discontinued",
      "quotaHint": {
-      "sharedPool": true
+      "sharedPool": true,
+      "rpm": 20,
+      "rpd": 50,
+      "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"
      },
      "poolKey": "openrouter-free",
      "tos": "caution",
