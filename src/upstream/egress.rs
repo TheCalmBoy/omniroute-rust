@@ -217,8 +217,40 @@ pub fn classify_kind(url: &str) -> Option<ProxyKind> {
     }
 }
 
+/// Does this string look like a *masked* proxy URL — the display form a
+/// `GET` returns (`http://192.0.*.*:3128`, `http://p***.example:3128`,
+/// `http://user:****@host`, `<unparsable-proxy>`) — rather than a dialable
+/// one? A masked value written back into a stored `proxy_url` silently
+/// destroys the real credentials/host, so every write path refuses it
+/// fail-closed instead of storing an exit that can never dial.
+pub fn proxy_url_looks_masked(url: &str) -> bool {
+    let raw = url.trim();
+    if raw.starts_with('<') {
+        return true;
+    }
+    let authority = raw
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(raw)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    authority.contains("**")
+        || authority.contains(".*")
+        || authority.contains("*.")
+        || authority.contains('•')
+        || authority.contains('…')
+}
+
 /// Validate a proxy URL before it is accepted into a connection's config.
 pub fn validate_proxy_url(url: &str) -> Result<(), String> {
+    if proxy_url_looks_masked(url) {
+        return Err(
+            "proxy URL looks masked (a display value such as http://user:****@host); \
+             send the real URL, or distribute a stored proxy by id"
+                .to_string(),
+        );
+    }
     ProxyUrl::parse(url).map(|_| ())
 }
 
@@ -2573,6 +2605,19 @@ mod tests {
         assert!(validate_proxy_url("socks5://127.0.0.1").is_err(), "no default SOCKS port");
         assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
         assert!(validate_proxy_url("not a url").is_err());
+        // Masked display values must never be written back as real exits.
+        for masked in [
+            "http://192.0.*.*:3128",
+            "http://p***.example.com:3128",
+            "http://user:****@proxy.example:3128",
+            "socks5://••••@127.0.0.1:1080",
+            "<unparsable-proxy>",
+        ] {
+            assert!(proxy_url_looks_masked(masked), "{masked}");
+            let err = validate_proxy_url(masked).unwrap_err();
+            assert!(err.contains("masked"), "{masked}: {err}");
+        }
+        assert!(!proxy_url_looks_masked("socks5://user:pass@127.0.0.1:1080"));
 
         let ipv6 = Egress::from_proxy_url(Some("socks5h://[::1]:1080"));
         assert_eq!(ipv6.label().as_deref(), Some("socks5h://[::1]:1080"));

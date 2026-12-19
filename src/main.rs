@@ -78,8 +78,50 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() {
+// mimalloc option tuning, via the C API directly (the Rust
+// wrapper does not expose option setters). Indices are the
+// mi_option_e enum values, identical in mimalloc v2 and v3 for
+// these three. set_default respects an operator's MIMALLOC_*
+// environment override.
+extern "C" {
+    fn mi_option_set_default(option: i32, value: i64);
+}
+const MI_OPTION_ARENA_EAGER_COMMIT: i32 = 4;
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+const MI_OPTION_ARENA_PURGE_MULT: i32 = 24;
+
+fn main() {
+    // Idle RSS is a product budget (<=150MB). mimalloc defaults
+    // optimise for throughput: arenas are eagerly committed on
+    // overcommit systems and freed memory lingers before purging,
+    // so a dashboard burst left the gateway sitting ~100MB over
+    // its warm footprint indefinitely (perf gate evidence).
+    // Commit on demand and purge immediately instead; the
+    // gateway is I/O-bound, so the extra page faults are noise.
+    // (Setting MIMALLOC_* env vars here would be too late: the
+    // allocator reads them on first allocation, before main.)
+    unsafe {
+        mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 0);
+        mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
+    }
+    // Cap runtime threads: the gateway is I/O-bound (async chat
+    // dispatch) with a few blocking dashboard computes. Default
+    // worker-per-core + 512 blocking threads multiplies allocator
+    // arenas and stacks on many-core hosts for no throughput gain.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(4);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
     let cli = Cli::parse();
     omniroute_rust::set_json_output(cli.output == "json");
 

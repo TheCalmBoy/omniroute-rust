@@ -77,6 +77,7 @@ pub async fn login(
 pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     if let Some(t) = crate::server::auth::session_token(&headers) {
         state.auth.logout(&t);
+        state.audit("auth.logout", "session revoked", true);
     }
     (
         axum::http::StatusCode::OK,
@@ -796,40 +797,61 @@ pub async fn provider_connections_list(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let listed = state.provider_connections.list(true);
-    // The dashboard renders c.last_error (error badge, tile status, home
-    // attention) but nothing ever sent it, so a failing account looked
-    // healthy. Derive it from the request ring: the newest entry for the
-    // account decides — an error surfaces, a later success clears it.
-    let errors = last_errors_by_connection(&listed, &state.request_log_snapshot(500));
-    let conns: Vec<Value> = listed
-        .iter()
-        .map(|c| {
-            let mut v = conn_json(c);
-            if let Some((msg, at_ms)) = errors.get(&c.id) {
-                v["last_error"] = json!(msg);
-                v["last_error_at_ms"] = json!(at_ms);
+    // Borrow under the read lock and serialise one connection at a
+    // time on a blocking thread. The old path cloned every
+    // connection (synced model lists included, ~10k strings at
+    // Pedro scale) and built a whole-response Value tree per
+    // request; 16 concurrent polls were a visible slice of peak
+    // RSS. conn_json masks keys/proxy URLs and echoes OAuth status
+    // only, so borrowing unmasked rows leaks nothing.
+    let st = state.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        let ring = st.request_log_snapshot(500);
+        st.provider_connections.with_connections(|listed| {
+            // The dashboard renders c.last_error (error badge, tile
+            // status, home attention) but nothing ever sent it, so a
+            // failing account looked healthy. Derive it from the
+            // request ring: the newest entry for the account
+            // decides — an error surfaces, a later success clears it.
+            let errors = last_errors_by_connection(listed, &ring);
+            let mut out = Vec::with_capacity(64 * 1024);
+            out.extend_from_slice(b"{\"connections\":[");
+            for (i, c) in listed.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                let mut v = conn_json(c);
+                if let Some((msg, at_ms)) = errors.get(&c.id) {
+                    v["last_error"] = json!(msg);
+                    v["last_error_at_ms"] = json!(at_ms);
+                }
+                // Standing terminal verdict from real dispatch
+                // (cleared by a success or a credential edit).
+                // `auth_rejected` is the honest name for what the UI
+                // once wanted to call "banned": a 401/403 proves
+                // rejection, not a ban. `credits_exhausted` is only
+                // the literal 402 verdict, never a local quota window.
+                let verdict = st
+                    .circuits
+                    .account_verdict(&format!("{}#{}", c.provider, c.id));
+                v["auth_rejected"] = json!(
+                    verdict == Some(crate::router::circuit::AccountVerdict::AuthRejected)
+                );
+                v["credits_exhausted"] = json!(
+                    verdict == Some(crate::router::circuit::AccountVerdict::CreditsExhausted)
+                );
+                let _ = serde_json::to_writer(&mut out, &v);
             }
-            // Standing terminal verdict from real dispatch (cleared by a
-            // success or a credential edit). `auth_rejected` is the honest
-            // name for what the UI once wanted to call "banned": a 401/403
-            // proves rejection, not a ban. `credits_exhausted` is only the
-            // literal 402 verdict, never a local quota window.
-            let verdict = state
-                .circuits
-                .account_verdict(&format!("{}#{}", c.provider, c.id));
-            v["auth_rejected"] = json!(
-                verdict == Some(crate::router::circuit::AccountVerdict::AuthRejected)
-            );
-            v["credits_exhausted"] = json!(
-                verdict == Some(crate::router::circuit::AccountVerdict::CreditsExhausted)
-            );
-            v
+            out.extend_from_slice(b"]}");
+            out
         })
-        .collect();
+    })
+    .await
+    .unwrap_or_else(|_| b"{\"connections\":[]}".to_vec());
     (
         axum::http::StatusCode::OK,
-        axum::Json(json!({ "connections": conns })),
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
     )
         .into_response()
 }
@@ -1254,6 +1276,15 @@ pub fn apply_connection(
         )
         .map_err(|e| format!("connection '{}' has an invalid baseUrl: {e}", conn.id))?;
     }
+    // Per-account egress: validate on every write (create and PATCH share
+    // this path). A masked display value (`http://user:****@host`, the
+    // shape a GET returns) is refused fail-closed: storing it would
+    // silently replace the real exit with one that can never dial.
+    // Clearing (`proxy_url: null`) always passes, so an account already
+    // carrying a masked value can be repaired in the same PATCH.
+    conn.proxy_url =
+        crate::server::providers_admin::validate_proxy_url_of(conn.proxy_url.as_deref())
+            .map_err(|e| format!("connection '{}' has an invalid proxy_url: {e}", conn.id))?;
     // Search tag: normalize to the canonical kind id, reject unknown
     // tags at write time instead of silently never matching.
     if let Some(tag) = conn.search_provider.take() {
@@ -3722,6 +3753,7 @@ mod tests {
             c
         };
         let entry = |account: &str, status: u16, ts_ms: u128| crate::state::RequestLogEntry {
+            id: String::new(),
             ts_ms,
             model: "gpt-x".into(),
             combo: None,

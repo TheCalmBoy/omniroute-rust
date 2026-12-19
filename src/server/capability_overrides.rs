@@ -10,11 +10,15 @@
 //! so it beats inference and discovery alike.
 //!
 //! * `GET    /v1/model-capability-overrides` — list.
-//! * `POST   /v1/model-capability-overrides` — upsert one
+//! * `POST|PATCH /v1/model-capability-overrides` — merge one
 //!   `{provider?, model, contextWindow?, maxOutputTokens?, input?,
 //!   supportsVision?, supportsPdf?, supportsReasoning?, reasoningEfforts?,
 //!   output?, supportsTools?, supportsStructuredOutput?}` (snake_case
-//!   spellings accepted too).
+//!   spellings accepted too) into any existing row for that
+//!   provider/model: an absent field keeps its stored value, an explicit
+//!   `null` clears it, a value replaces it. Both dashboard forms send
+//!   only the fields they edited, so a whole-row replace wiped every
+//!   capability the form did not show.
 //!   An absent/`"*"` provider matches the model on every provider; an exact
 //!   provider row wins over the wildcard.
 //! * `DELETE /v1/model-capability-overrides` — body `{provider?, model}`.
@@ -205,6 +209,114 @@ impl CapabilityOverrideStore {
         Ok(entry)
     }
 
+    /// Merge a partial JSON body into the row for its provider/model
+    /// (creating it when absent). Absent = keep, `null` = clear, value =
+    /// replace. Clearing every capability is refused by validation —
+    /// removing the row is `DELETE`'s job, so a stray all-null body
+    /// cannot silently drop an override. Returns the saved row and
+    /// whether it was newly created.
+    pub fn merge_patch(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<(CapabilityOverride, bool), String> {
+        let object = body
+            .as_object()
+            .ok_or_else(|| "override body must be a JSON object".to_string())?;
+        let text_field = |name: &str| -> Result<Option<String>, String> {
+            match object.get(name) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_str()
+                    .map(|t| Some(t.to_string()))
+                    .ok_or_else(|| format!("{name} must be a string")),
+            }
+        };
+        let provider = text_field("provider")?.unwrap_or_else(wildcard);
+        let model = text_field("model")?.unwrap_or_default();
+        let probe = CapabilityOverride {
+            provider,
+            model,
+            capabilities: ModelMetadata::default(),
+            updated_at_ms: 0,
+        }
+        .normalized();
+        let mut list = self.list();
+        let (mut entry, created) = match list
+            .iter()
+            .find(|o| o.provider == probe.provider && o.model == probe.model)
+        {
+            Some(existing) => (existing.clone(), false),
+            None => (probe, true),
+        };
+        fn apply<T: serde::de::DeserializeOwned>(
+            object: &serde_json::Map<String, serde_json::Value>,
+            names: &[&str],
+            slot: &mut Option<T>,
+        ) -> Result<(), String> {
+            for name in names {
+                if let Some(value) = object.get(*name) {
+                    *slot = if value.is_null() {
+                        None
+                    } else {
+                        Some(
+                            serde_json::from_value(value.clone())
+                                .map_err(|e| format!("{name}: {e}"))?,
+                        )
+                    };
+                }
+            }
+            Ok(())
+        }
+        let caps = &mut entry.capabilities;
+        apply(object, &["format", "api", "wireFormat"], &mut caps.format)?;
+        apply(
+            object,
+            &["context_window", "context_length", "contextWindow"],
+            &mut caps.context_window,
+        )?;
+        apply(
+            object,
+            &["max_output_tokens", "max_tokens", "maxTokens", "maxOutputTokens"],
+            &mut caps.max_output_tokens,
+        )?;
+        apply(object, &["input"], &mut caps.input)?;
+        apply(object, &["supports_vision", "supportsVision"], &mut caps.supports_vision)?;
+        apply(object, &["supports_pdf", "supportsPdf"], &mut caps.supports_pdf)?;
+        apply(
+            object,
+            &["supports_reasoning", "supportsReasoning"],
+            &mut caps.supports_reasoning,
+        )?;
+        apply(
+            object,
+            &["reasoning_efforts", "thinkingLevels", "reasoningEfforts"],
+            &mut caps.reasoning_efforts,
+        )?;
+        apply(object, &["output_modalities", "outputModalities", "output"], &mut caps.output)?;
+        apply(
+            object,
+            &["supports_tools", "tool_call", "toolCall", "supportsTools"],
+            &mut caps.supports_tools,
+        )?;
+        apply(
+            object,
+            &["supports_structured_output", "structured_output", "structuredOutput", "supportsStructuredOutput"],
+            &mut caps.supports_structured_output,
+        )?;
+        entry.validate()?;
+        entry.updated_at_ms = crate::server::security::now_ms();
+        match list
+            .iter_mut()
+            .find(|o| o.provider == entry.provider && o.model == entry.model)
+        {
+            Some(slot) => *slot = entry.clone(),
+            None => list.push(entry.clone()),
+        }
+        self.persist(&list)?;
+        *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = list;
+        Ok((entry, created))
+    }
+
     pub fn remove(&self, provider: &str, model: &str) -> Result<bool, String> {
         let provider = if provider.trim().is_empty() {
             "*"
@@ -226,11 +338,11 @@ impl CapabilityOverrideStore {
 
 /// Routes this module owns; merged in [`crate::server::build_router`].
 pub fn router() -> axum::Router<Arc<AppState>> {
-    use axum::routing::{delete, get, post};
+    use axum::routing::{delete, get};
     axum::Router::new()
         .route(
             "/v1/model-capability-overrides",
-            get(list_get).post(upsert_post),
+            get(list_get).post(upsert_post).patch(patch_post),
         )
         .route("/v1/model-capability-overrides", delete(remove_delete))
 }
@@ -254,29 +366,54 @@ pub async fn list_get(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         .into_response()
 }
 
-/// `POST /v1/model-capability-overrides` — create/update one override.
+/// `POST /v1/model-capability-overrides` — merge one partial override
+/// into any existing row (absent keeps, `null` clears). The dashboard
+/// forms send only edited fields; whole-row replace wiped the rest.
 pub async fn upsert_post(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    merge_handler(state, headers, body, true)
+}
+
+/// `PATCH /v1/model-capability-overrides` — same merge, 200 on update.
+pub async fn patch_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    merge_handler(state, headers, body, false)
+}
+
+fn merge_handler(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    created_status: bool,
+) -> Response {
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
-    let entry: CapabilityOverride = match serde_json::from_slice(&body) {
-        Ok(e) => e,
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
         Err(e) => {
             return crate::errors::ApiError::new(400, format!("invalid override: {e}")).into()
         }
     };
-    match state.capability_overrides.upsert(entry) {
-        Ok(saved) => {
+    match state.capability_overrides.merge_patch(&value) {
+        Ok((saved, created)) => {
             state.audit(
                 "capability_override.upsert",
                 format!("provider={} model={}", saved.provider, saved.model),
                 true,
             );
-            (StatusCode::CREATED, Json(json!({ "override": saved }))).into_response()
+            let status = if created && created_status {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (status, Json(json!({ "override": saved }))).into_response()
         }
         Err(message) => crate::errors::ApiError::new(400, message).into(),
     }
@@ -406,5 +543,56 @@ mod tests {
         .unwrap();
         assert!(store.upsert(bad).is_err());
         assert!(store.get("alpha", "x").is_none());
+    }
+    #[test]
+    fn partial_merge_keeps_absent_fields_and_null_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityOverrideStore::new(dir.path());
+        let (saved, created) = store
+            .merge_patch(&serde_json::json!({
+                "provider": "alpha", "model": "m",
+                "contextWindow": 1000, "supportsVision": true,
+                "output": ["text"], "supportsTools": false
+            }))
+            .unwrap();
+        assert!(created);
+        assert_eq!(saved.capabilities.context_window, Some(1000));
+        // Resilience-form shape: only the edited fields are sent. The
+        // stored vision/output/tools values must survive.
+        let (saved, created) = store
+            .merge_patch(&serde_json::json!({
+                "provider": "alpha", "model": "m", "maxOutputTokens": 42
+            }))
+            .unwrap();
+        assert!(!created);
+        assert_eq!(saved.capabilities.context_window, Some(1000));
+        assert_eq!(saved.capabilities.max_output_tokens, Some(42));
+        assert_eq!(saved.capabilities.supports_vision, Some(true));
+        assert_eq!(saved.capabilities.supports_tools, Some(false));
+        // Explicit null clears exactly that field.
+        let (saved, _) = store
+            .merge_patch(&serde_json::json!({
+                "provider": "alpha", "model": "m", "supportsVision": null,
+                "context_window": null
+            }))
+            .unwrap();
+        assert_eq!(saved.capabilities.supports_vision, None);
+        assert_eq!(saved.capabilities.context_window, None);
+        assert_eq!(saved.capabilities.max_output_tokens, Some(42));
+        // Clearing the last capability is refused and changes nothing.
+        assert!(store
+            .merge_patch(&serde_json::json!({
+                "provider": "alpha", "model": "m", "maxOutputTokens": null,
+                "output": null, "supportsTools": null
+            }))
+            .is_err());
+        let kept = store.get("alpha", "m").unwrap();
+        assert_eq!(kept.max_output_tokens, Some(42));
+        // Wrong-typed values are a 400-class error, not a silent keep.
+        assert!(store
+            .merge_patch(&serde_json::json!({
+                "provider": "alpha", "model": "m", "contextWindow": "big"
+            }))
+            .is_err());
     }
 }

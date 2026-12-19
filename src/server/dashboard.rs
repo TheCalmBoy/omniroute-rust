@@ -16,16 +16,73 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// aggregate board is invisible; the live history sample stays uncached.
 const DASHBOARD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn dashboard_cache_get(state: &AppState, key: &str) -> Option<serde_json::Value> {
+fn dashboard_cache_get(state: &AppState, key: &str) -> Option<bytes::Bytes> {
     let cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
     let (stored_at, body) = cache.get(key)?;
     (stored_at.elapsed() < DASHBOARD_CACHE_TTL).then(|| body.clone())
 }
 
-fn dashboard_cache_put(state: &AppState, key: String, body: &serde_json::Value) {
+fn dashboard_cache_put(state: &AppState, key: String, body: bytes::Bytes) {
     let mut cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|_, (stored_at, _)| stored_at.elapsed() < DASHBOARD_CACHE_TTL);
-    cache.insert(key, (std::time::Instant::now(), body.clone()));
+    cache.insert(key, (std::time::Instant::now(), body));
+}
+
+/// Single-flight locks for cached dashboard computes, one per surface.
+/// Without these, cache expiry under concurrent load stampeded: the
+/// perf gate (16 workers, 400k history rows) saw 16 simultaneous
+/// full-history analytics scans, ~800MB RSS and multi-second p95s
+/// everywhere as tokio workers saturated. One compute runs (on a
+/// blocking thread, so health/chat keep their workers), the rest
+/// wait asynchronously and then hit the fresh cache entry.
+static ANALYTICS_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static STATS_PROVIDERS_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static COMBO_HEALTH_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static PROVIDER_CATALOG_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CACHE_HEALTH_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn cached_dashboard_body(
+    state: Arc<AppState>,
+    key: String,
+    lock: &'static tokio::sync::Mutex<()>,
+    compute: impl FnOnce(&AppState) -> serde_json::Value + Send + 'static,
+) -> bytes::Bytes {
+    if let Some(body) = dashboard_cache_get(&state, &key) {
+        return body;
+    }
+    let _guard = lock.lock().await;
+    if let Some(body) = dashboard_cache_get(&state, &key) {
+        return body;
+    }
+    let st = state.clone();
+    // Serialise once, inside the blocking compute: cache hits then
+    // clone a refcounted Bytes instead of a JSON tree.
+    let computed = tokio::task::spawn_blocking(move || {
+        serde_json::to_vec(&compute(&st)).unwrap_or_else(|_| b"{}".to_vec())
+    })
+    .await;
+    match computed {
+        Ok(body) => {
+            let body = bytes::Bytes::from(body);
+            dashboard_cache_put(&state, key, body.clone());
+            body
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "dashboard compute panicked");
+            bytes::Bytes::from_static(br#"{"error":"dashboard compute failed"}"#)
+        }
+    }
+}
+
+/// JSON response from pre-serialised cached bytes.
+fn cached_json(body: bytes::Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 const INDEX_HTML: &str = include_str!("dashboard_assets/index.html");
@@ -73,6 +130,18 @@ const LANGUAGES_JSON: &str = include_str!("dashboard_assets/languages.json");
 /// Upstream provider catalog (id/name/alias/icon/color/category/auth flags),
 /// extracted from `src/shared/constants/providers/**` of the original.
 const PROVIDER_CATALOG: &str = include_str!("dashboard_assets/providers.json");
+
+/// Parsed provider catalog, once. Every catalog surface used to
+/// re-parse the embedded 255KB JSON into a Value tree per request;
+/// at 16 concurrent dashboard loads that alone was tens of MB of
+/// transient allocation. The catalog is embedded and immutable, so
+/// sharing the parse is exact.
+fn provider_catalog_value() -> &'static serde_json::Value {
+    static CATALOG: OnceLock<serde_json::Value> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(PROVIDER_CATALOG).unwrap_or_else(|_| serde_json::json!([]))
+    })
+}
 
 /// `GET /dashboard` (+ `/` redirect target).
 pub async fn index(headers: HeaderMap) -> impl IntoResponse {
@@ -450,9 +519,17 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
     let providers = state.providers_with_keys();
     let models: usize = providers.iter().map(|id| state.models_for_provider(id).len()).sum();
     let sample = state.request_log_snapshot(STATS_ROUTE_SAMPLE);
-    let ring_entries = state.request_log_len();
     let ring_capacity = state.request_log_capacity();
+    // True ring ends, not the capped latency sample's: when the ring
+    // outgrows STATS_ROUTE_SAMPLE the sample's oldest row is younger
+    // than the ring's, and reporting it as the ring oldest lies.
+    let (ring_entries, ring_oldest, ring_newest) = state.request_log_occupancy();
     let (audit_entries, audit_oldest, audit_newest) = state.audit_occupancy();
+    let writer = state.history_stats();
+    let labels = state.connection_labels();
+    let label = |id: &Option<String>| {
+        id.as_ref().map(|id| labels.get(id).cloned().unwrap_or_else(|| id.clone()))
+    };
     let tracked = state.circuits.snapshot();
     let cooling = state.circuits.cooldown_snapshot();
     let model_cooling = state.circuits.model_cooldown_snapshot();
@@ -475,8 +552,17 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
                 "entries": ring_entries,
                 "capacity": ring_capacity,
                 "occupancy_pct": occupancy_pct(ring_entries, ring_capacity),
-                "oldest_ts_ms": sample.last().map(|e| e.ts_ms),
-                "newest_ts_ms": sample.first().map(|e| e.ts_ms),
+                "oldest_ts_ms": ring_oldest,
+                "newest_ts_ms": ring_newest,
+            },
+            "history_writer": {
+                "backend": writer.backend,
+                "written": writer.written,
+                "dropped": writer.dropped,
+                "pruned": writer.pruned,
+                "retention_days": writer.retention_days,
+                "healthy": writer.backend != "disabled",
+                "degraded": writer.backend == "jsonl" || writer.dropped > 0,
             },
             "audit": {
                 "entries": audit_entries,
@@ -496,6 +582,7 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
                 "cooling": cooling.iter().map(|r| serde_json::json!({
                     "provider": r.provider,
                     "connection_id": r.connection_id,
+                    "account_label": label(&r.connection_id),
                     "cooldown_remaining_ms": r.cooldown_remaining_ms,
                     "breaker_remaining_ms": r.breaker_remaining_ms,
                     "backoff_level": r.backoff_level,
@@ -506,6 +593,7 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
                     "model": r.model,
                     "kind": r.kind,
                     "connection_id": r.connection_id,
+                    "account_label": label(&r.connection_id),
                     "cooldown_remaining_ms": r.cooldown_remaining_ms,
                 })).collect::<Vec<_>>(),
             },
@@ -544,9 +632,17 @@ pub async fn logs(
     let offset: usize = q.parse("offset").unwrap_or(0);
     let ring_entries = state.request_log_len();
     let ring_capacity = state.request_log_capacity();
-    let entries = state.request_log_snapshot(LOG_SCAN_MAX);
-    let scanned = entries.len();
-    let (page, total, facets) = logs_page(&entries, &q, offset, limit);
+    // SQL facet scan over a large imported history must not block a
+    // tokio worker (live tail polls this every 3s).
+    let fetch = offset.saturating_add(limit);
+    let merged = match tokio::task::spawn_blocking(move || merged_logs(&state, &q, fetch)).await {
+        Ok(merged) => merged,
+        Err(e) => {
+            return crate::errors::ApiError::new(500, format!("logs query failed: {e}")).into()
+        }
+    };
+    let total = merged.total;
+    let page: Vec<_> = merged.rows.into_iter().skip(offset).take(limit).collect();
     let returned = page.len();
     let has_more = offset.saturating_add(returned) < total;
     (
@@ -559,11 +655,15 @@ pub async fn logs(
             "limit": limit,
             "has_more": has_more,
             "next_offset": if has_more { Some(offset + returned) } else { None },
-            "facets": facets,
-            "scanned": scanned,
+            "facets": merged.facets,
+            "scanned": merged.scanned,
             "ring_entries": ring_entries,
             "ring_capacity": ring_capacity,
-            "scan_truncated": ring_entries > scanned,
+            "ring_matched": merged.ring_matched,
+            "durable_total": merged.durable_total,
+            "durable_available": merged.durable_available,
+            "source": if merged.durable_available { "ring+durable" } else { "ring" },
+            "scan_truncated": ring_entries > merged.scanned,
         })),
     )
         .into_response()
@@ -637,8 +737,18 @@ pub(crate) fn combo_hit(
 /// Does one ring row match every filter in the query? Shared by `/v1/logs`
 /// (pagination + facets) and the export, so both describe the same set.
 fn log_matches(e: &crate::state::RequestLogEntry, q: &Query) -> bool {
+    log_matches_excluding(e, q, None)
+}
+
+/// [`log_matches`] with one facet dimension's own predicates skipped —
+/// the exclude-own-dimension facet set for that dimension.
+fn log_matches_excluding(
+    e: &crate::state::RequestLogEntry,
+    q: &Query,
+    exclude: Option<&str>,
+) -> bool {
     let providers = q.list("provider");
-    if !providers.is_empty() && !e.provider.as_deref().is_some_and(|p| providers.contains(&p)) {
+    if exclude != Some("provider") && !providers.is_empty() && !e.provider.as_deref().is_some_and(|p| providers.contains(&p)) {
         return false;
     }
     // Filter by combo *server-side*. The combo-health page used to fetch the
@@ -647,11 +757,11 @@ fn log_matches(e: &crate::state::RequestLogEntry, q: &Query) -> bool {
     // traffic and the page claimed "no requests recorded yet" while its own
     // totals showed requests. Filtering here scans the full ring first.
     let combos = q.list("combo");
-    if !combos.is_empty() && !e.combo.as_deref().is_some_and(|c| combos.contains(&c)) {
+    if exclude != Some("combo") && !combos.is_empty() && !e.combo.as_deref().is_some_and(|c| combos.contains(&c)) {
         return false;
     }
     let endpoints = q.list("endpoint");
-    if !endpoints.is_empty() && !endpoints.contains(&e.endpoint.as_str()) {
+    if exclude != Some("endpoint") && !endpoints.is_empty() && !endpoints.contains(&e.endpoint.as_str()) {
         return false;
     }
     let accounts = q.list("account");
@@ -689,19 +799,21 @@ fn log_matches(e: &crate::state::RequestLogEntry, q: &Query) -> bool {
         }
     }
     let statuses: Vec<u16> = q.list_parse("status");
-    if !statuses.is_empty() && !statuses.contains(&e.status) {
+    if exclude != Some("status_class") && !statuses.is_empty() && !statuses.contains(&e.status) {
         return false;
     }
     let classes: Vec<u16> = q.list_parse("class"); // 2/4/5
-    if !classes.is_empty() && !classes.contains(&(e.status / 100)) {
+    if exclude != Some("status_class") && !classes.is_empty() && !classes.contains(&(e.status / 100)) {
         return false;
     }
-    if q.has("errors") && e.status < 400 {
+    if exclude != Some("status_class") && q.has("errors") && e.status < 400 {
         return false;
     }
-    if let Some(stream) = q.get("stream").map(|v| v == "true" || v == "1") {
-        if e.stream != stream {
-            return false;
+    if exclude != Some("stream") {
+        if let Some(stream) = q.get("stream").map(|v| v == "true" || v == "1") {
+            if e.stream != stream {
+                return false;
+            }
         }
     }
     if let Some(since) = q.parse::<u128>("since_ms") {
@@ -733,38 +845,49 @@ fn filter_logs(
     entries.iter().filter(|e| log_matches(e, q)).take(limit).cloned().collect()
 }
 
-/// One facet's value counts over the matched set, busiest first.
-fn facet_counts<'a>(values: impl Iterator<Item = &'a str>) -> serde_json::Value {
-    let mut counts: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
-    for v in values {
-        *counts.entry(v).or_default() += 1;
+/// One row's bucket label for a facet dimension. Absent dimensions
+/// get explicit buckets — `(unrouted)`, `(none)`, `(unknown)` — so
+/// counts sum to the set size instead of silently dropping rows.
+fn facet_dim_value(e: &crate::state::RequestLogEntry, dim: &str) -> String {
+    match dim {
+        "provider" => e
+            .provider
+            .clone()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "(unrouted)".into()),
+        "combo" => e
+            .combo
+            .clone()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "(none)".into()),
+        "endpoint" => {
+            if e.endpoint.is_empty() { "(unknown)".into() } else { e.endpoint.clone() }
+        }
+        "status_class" => format!("{}xx", e.status / 100),
+        _ => if e.stream { "true".into() } else { "false".into() },
     }
-    let distinct = counts.len();
-    let mut rows: Vec<(&str, u64)> = counts.into_iter().collect();
-    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    serde_json::json!({
-        "values": rows.into_iter().take(LOG_FACET_LIMIT)
-            .map(|(value, count)| serde_json::json!({ "value": value, "count": count }))
-            .collect::<Vec<_>>(),
-        "distinct": distinct,
-    })
 }
 
-/// Facet counts over the matched set (before pagination). Absent dimensions
-/// get explicit buckets — `(unrouted)`, `(none)`, `(unknown)` — so the
-/// counts sum to `total` instead of silently dropping rows.
-fn log_facets(matched: &[&crate::state::RequestLogEntry]) -> serde_json::Value {
-    // Status-class / stream labels are computed, so they need owned strings
-    // before the shared counter can borrow them.
-    let classes: Vec<String> = matched.iter().map(|e| format!("{}xx", e.status / 100)).collect();
-    let streams: Vec<&str> = matched.iter().map(|e| if e.stream { "true" } else { "false" }).collect();
-    serde_json::json!({
-        "provider": facet_counts(matched.iter().map(|e| e.provider.as_deref().unwrap_or("(unrouted)"))),
-        "combo": facet_counts(matched.iter().map(|e| e.combo.as_deref().unwrap_or("(none)"))),
-        "endpoint": facet_counts(matched.iter().map(|e| if e.endpoint.is_empty() { "(unknown)" } else { e.endpoint.as_str() })),
-        "status_class": facet_counts(classes.iter().map(String::as_str)),
-        "stream": facet_counts(streams.into_iter()),
-    })
+type FacetMaps = Vec<(&'static str, std::collections::HashMap<String, u64>)>;
+
+/// Exclude-own-dimension facet counts over ring rows: each dimension
+/// counts the rows matching every filter *except its own*, so
+/// selecting provider=alpha still shows beta's count under the
+/// remaining filters instead of collapsing the facet to alpha.
+fn facet_maps_excluding(
+    entries: &[crate::state::RequestLogEntry],
+    q: &Query,
+) -> FacetMaps {
+    crate::history::LOG_FACET_DIMS
+        .into_iter()
+        .map(|dim| {
+            let mut map = std::collections::HashMap::new();
+            for e in entries.iter().filter(|e| log_matches_excluding(e, q, Some(dim))) {
+                *map.entry(facet_dim_value(e, dim)).or_default() += 1;
+            }
+            (dim, map)
+        })
+        .collect()
 }
 
 /// Filter, count, facet and page the ring in one pass over the matched set:
@@ -779,9 +902,236 @@ fn logs_page(
     let matched: Vec<&crate::state::RequestLogEntry> =
         entries.iter().filter(|e| log_matches(e, q)).collect();
     let total = matched.len();
-    let facets = log_facets(&matched);
+    let facets = facet_json(facet_maps_excluding(entries, q));
     let page = matched.into_iter().skip(offset).take(limit).cloned().collect();
     (page, total, facets)
+}
+
+fn log_filter(q: &Query) -> crate::history::LogFilter {
+    let owned = |k: &str| q.list(k).into_iter().map(str::to_string).collect();
+    crate::history::LogFilter {
+        providers: owned("provider"),
+        combos: owned("combo"),
+        endpoints: owned("endpoint"),
+        accounts: owned("account"),
+        requesters: owned("requester"),
+        model: q.get("model").filter(|m| !m.is_empty()).map(str::to_lowercase),
+        q: q.get("q")
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| t.trim().to_lowercase()),
+        statuses: q.list_parse("status"),
+        classes: q.list_parse("class"),
+        errors_only: q.has("errors"),
+        stream: q.get("stream").map(|v| v == "true" || v == "1"),
+        since_ms: q.parse("since_ms"),
+        until_ms: q.parse("until_ms"),
+        min_latency_ms: q.parse("min_latency_ms"),
+    }
+}
+
+fn facet_json(maps: FacetMaps) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for (dim, map) in maps {
+        let distinct = map.values().filter(|c| **c > 0).count();
+        let mut rows: Vec<(String, u64)> =
+            map.into_iter().filter(|(_, c)| *c > 0).collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.insert(
+            dim.to_string(),
+            serde_json::json!({
+                "values": rows.into_iter().take(LOG_FACET_LIMIT)
+                    .map(|(value, count)| serde_json::json!({ "value": value, "count": count }))
+                    .collect::<Vec<_>>(),
+                "distinct": distinct,
+            }),
+        );
+    }
+    serde_json::Value::Object(out)
+}
+
+struct MergedLogs {
+    rows: Vec<crate::state::RequestLogEntry>,
+    total: usize,
+    facets: serde_json::Value,
+    scanned: usize,
+    ring_matched: usize,
+    durable_total: usize,
+    durable_available: bool,
+}
+
+/// Ring + durable history as one matched set, newest first, capped at
+/// `fetch` candidate rows. Totals/facets cover the whole matched set:
+/// ring counts in memory (bounded scan), durable counts in SQL — never a
+/// full-history load into the gateway.
+fn merged_logs(state: &AppState, q: &Query, fetch: usize) -> MergedLogs {
+    let ring = state.request_log_snapshot(LOG_SCAN_MAX);
+    let scanned = ring.len();
+    let ring_matched: Vec<crate::state::RequestLogEntry> =
+        ring.iter().filter(|e| log_matches(e, q)).cloned().collect();
+    let ring_count = ring_matched.len();
+    if q.get("source") == Some("ring") {
+        let facets = facet_json(facet_maps_excluding(&ring, q));
+        return MergedLogs {
+            rows: ring_matched.into_iter().take(fetch).collect(),
+            total: ring_count,
+            facets,
+            scanned,
+            ring_matched: ring_count,
+            durable_total: 0,
+            durable_available: false,
+        };
+    }
+    // Durable rows at/before the oldest ring row partition the set: newer
+    // durable rows are the ring's own flushed copies. Same-millisecond
+    // boundary twins are deduped by stable row id (serialised-shape
+    // multiset as the legacy fallback for id-less rows).
+    let cutoff = ring.last().map(|e| e.ts_ms);
+    let mut twins: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if let Some(cutoff) = cutoff {
+        for e in ring.iter().filter(|e| e.ts_ms == cutoff) {
+            if let Ok(key) = serde_json::to_string(e) {
+                *twins.entry(key).or_default() += 1;
+            }
+        }
+    }
+    let boundary = twins.values().sum::<usize>();
+    let Some(durable) =
+        state.history_logs_page(&log_filter(q), cutoff, fetch.saturating_add(boundary))
+    else {
+        let facets = facet_json(facet_maps_excluding(&ring, q));
+        return MergedLogs {
+            rows: ring_matched.into_iter().take(fetch).collect(),
+            total: ring_count,
+            facets,
+            scanned,
+            ring_matched: ring_count,
+            durable_total: 0,
+            durable_available: false,
+        };
+    };
+    // Identify matched boundary twins exactly with one indexed query on
+    // the boundary millisecond, so total/facets subtract precisely the
+    // rows the ring already counts — even when the page never reaches
+    // the boundary.
+    let mut dup_rows: Vec<crate::state::RequestLogEntry> = Vec::new();
+    if let Some(cutoff) = cutoff {
+        let mut boundary_filter = log_filter(q);
+        boundary_filter.since_ms = Some(boundary_filter.since_ms.map_or(cutoff, |s| s.max(cutoff)));
+        boundary_filter.until_ms = Some(boundary_filter.until_ms.map_or(cutoff, |u| u.min(cutoff)));
+        if let Some(boundary_rows) =
+            state.history_logs_rows(&boundary_filter, Some(cutoff), boundary)
+        {
+            for record in &boundary_rows {
+                let entry = record.to_entry();
+                let is_twin = serde_json::to_string(&entry)
+                    .ok()
+                    .and_then(|key| twins.get_mut(&key))
+                    .is_some_and(|count| {
+                        if *count > 0 {
+                            *count -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if is_twin {
+                    dup_rows.push(entry);
+                }
+            }
+        }
+    }
+    // Every boundary ring row that also exists durably, identified by
+    // stable id — including rows the full filter excludes, whose
+    // exclude-own-dimension facet would otherwise double-count them
+    // (ring copy + durable copy). Serialised twins join for id-less
+    // legacy rows.
+    let boundary_ring: Vec<crate::state::RequestLogEntry> = match cutoff {
+        Some(cutoff) => ring.iter().filter(|e| e.ts_ms == cutoff).cloned().collect(),
+        None => Vec::new(),
+    };
+    let boundary_ids: Vec<String> = boundary_ring
+        .iter()
+        .map(|e| e.id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let existing = state.existing_log_ids(&boundary_ids);
+    let mut dup_boundary: Vec<crate::state::RequestLogEntry> = boundary_ring
+        .into_iter()
+        .filter(|e| existing.contains(&e.id))
+        .collect();
+    for e in &dup_rows {
+        if e.id.is_empty() || !existing.contains(&e.id) {
+            dup_boundary.push(e.clone());
+        }
+    }
+    let dup_full: Vec<crate::state::RequestLogEntry> = dup_boundary
+        .iter()
+        .filter(|e| log_matches(e, q))
+        .cloned()
+        .collect();
+    let dup_total = dup_full.len();
+    let dup_ids: std::collections::HashSet<&str> =
+        dup_full.iter().map(|e| e.id.as_str()).filter(|id| !id.is_empty()).collect();
+    let mut dup_keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in &dup_full {
+        if let Ok(key) = serde_json::to_string(e) {
+            *dup_keys.entry(key).or_default() += 1;
+        }
+    }
+    let mut durable_rows: Vec<crate::state::RequestLogEntry> = Vec::new();
+    for record in &durable.rows {
+        let entry = record.to_entry();
+        let is_dup = cutoff.is_some_and(|c| entry.ts_ms == c)
+            && (dup_ids.contains(entry.id.as_str())
+                || serde_json::to_string(&entry)
+                .ok()
+                .and_then(|key| dup_keys.get_mut(&key))
+                .is_some_and(|count| {
+                    if *count > 0 {
+                        *count -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                }));
+        if !is_dup {
+            durable_rows.push(entry);
+        }
+    }
+    let durable_total = durable.total.saturating_sub(dup_total);
+    let mut maps: FacetMaps = durable
+        .facets
+        .into_iter()
+        .map(|(dim, values)| (dim, values.into_iter().collect()))
+        .collect();
+    let add_maps = |maps: &mut FacetMaps, other: FacetMaps, sign: i64| {
+        for (dim, values) in other {
+            if let Some((_, map)) = maps.iter_mut().find(|(d, _)| *d == dim) {
+                for (value, count) in values {
+                    let slot = map.entry(value).or_default();
+                    *slot = slot.saturating_add_signed(sign * count as i64);
+                }
+            }
+        }
+    };
+    // Durable facets are already exclude-own-dimension; add the ring's
+    // exclude-own counts and subtract the boundary twins each
+    // dimension's exclude set double-counts.
+    add_maps(&mut maps, facet_maps_excluding(&ring, q), 1);
+    add_maps(&mut maps, facet_maps_excluding(&dup_boundary, q), -1);
+    let mut rows = ring_matched;
+    rows.extend(durable_rows);
+    rows.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then_with(|| b.id.cmp(&a.id)));
+    rows.truncate(fetch);
+    MergedLogs {
+        rows,
+        total: ring_count + durable_total,
+        facets: facet_json(maps),
+        scanned,
+        ring_matched: ring_count,
+        durable_total,
+        durable_available: true,
+    }
 }
 
 /// `GET /v1/logs/export?format=csv|json[&provider=&model=&errors=]`
@@ -796,30 +1146,31 @@ pub async fn logs_export(
     }
     let q = Query::from_uri(&uri);
     let limit = q.parse("limit").unwrap_or(1000).min(10_000);
-    let mut source = state.request_log_snapshot(1000);
-    // Durable first when asked, and automatically when the ring is empty: after
-    // a restart the ring holds nothing, so the export came out as a header row
-    // even though durable history was full. `durable=1`/`source=durable`
-    // makes the choice explicit for a caller that wants disk regardless.
-    let wants_durable = q.has("durable") || q.get("source") == Some("durable") || source.is_empty();
-    if wants_durable {
-        // 30 days = the history retention window, so "export everything" means
-        // everything still on disk. A 1-day default silently produced an empty
-        // file on the first restart of a new UTC day.
-        let days: u64 = q.parse("days").unwrap_or(30).clamp(1, 365);
-        let mut durable: Vec<_> = state.recent_history(days).iter().map(|r| r.to_entry()).collect();
-        durable.reverse();
-        if !durable.is_empty() {
-            source = durable;
+    // Same merged ring+durable set as `/v1/logs` (SQL-filtered, capped at
+    // the export limit — no whole-history load). `days` from the UI maps
+    // to a since bound when the caller did not give one explicitly.
+    let mut q = q;
+    if q.get("since_ms").is_none() {
+        if let Some(days) = q.parse::<u64>("days") {
+            let since = crate::server::security::now_ms()
+                .saturating_sub(days.clamp(1, 365) as u128 * 86_400_000);
+            q.0.insert("since_ms".into(), since.to_string());
         }
     }
-    let rows = filter_logs(&source, &q, limit);
-    let format = q.get("format").unwrap_or("json");
+    let format = q.get("format").unwrap_or("json").to_string();
+    let rows = match tokio::task::spawn_blocking(move || merged_logs(&state, &q, limit).rows).await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            return crate::errors::ApiError::new(500, format!("logs export failed: {e}")).into()
+        }
+    };
     if format == "csv" {
-        let mut out = String::from("ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream\n");
+        let mut out = String::from("id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream\n");
         for r in &rows {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                csv_cell(&r.id),
                 r.ts_ms,
                 csv_cell(&r.model),
                 csv_cell(r.combo.as_deref().unwrap_or("")),
@@ -883,24 +1234,37 @@ pub async fn stats_providers(
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
     let cache_key = format!("stats-providers:{}", range.label);
-    if let Some(body) = dashboard_cache_get(&state, &cache_key) {
-        return (StatusCode::OK, axum::Json(body)).into_response();
-    }
-    let (entries, _, _) =
-        analytics_entries(&state, &range, crate::server::security::now_ms());
+    let body = cached_dashboard_body(
+        state,
+        cache_key,
+        &STATS_PROVIDERS_COMPUTE_LOCK,
+        move |st| stats_providers_body(st, &range),
+    )
+    .await;
+    cached_json(body)
+}
+
+fn stats_providers_body(state: &AppState, range: &AnalyticsRange) -> serde_json::Value {
     // provider -> (requests, errors, latency sum, prompt tokens, completion tokens)
     let mut agg: std::collections::BTreeMap<String, (u64, u64, u64, u64, i64)> = std::collections::BTreeMap::new();
-    for e in &entries {
-        let key = e.provider.clone().unwrap_or_else(|| "(unrouted)".into());
-        let a = agg.entry(key).or_insert((0, 0, 0, 0, 0));
-        a.0 += 1;
-        if e.status >= 400 {
-            a.1 += 1;
-        }
-        a.2 += e.latency_ms;
-        a.3 += e.prompt_tokens;
-        a.4 += e.completion_tokens as i64;
-    }
+    let (durable, ring_only) = analytics_fold(
+        state,
+        range,
+        crate::server::security::now_ms(),
+        &mut |e| {
+            let a = agg
+                .entry(e.provider.unwrap_or("(unrouted)").to_string())
+                .or_insert((0, 0, 0, 0, 0));
+            a.0 += 1;
+            if e.status >= 400 {
+                a.1 += 1;
+            }
+            a.2 += e.latency_ms;
+            a.3 += e.prompt_tokens;
+            a.4 += e.completion_tokens as i64;
+        },
+    );
+    let sampled = durable + ring_only;
     let live: HashMap<String, _> = state
         .provider_runtime_snapshot()
         .into_iter()
@@ -923,11 +1287,9 @@ pub async fn stats_providers(
             "format": rt.map(|p| p.format.clone()).unwrap_or_else(|| "unknown".into()),
         }));
     }
-    let body = serde_json::json!({
-        "providers": providers, "sampled": entries.len(), "range": range.label,
-    });
-    dashboard_cache_put(&state, cache_key, &body);
-    (StatusCode::OK, axum::Json(body)).into_response()
+    serde_json::json!({
+        "providers": providers, "sampled": sampled, "range": range.label,
+    })
 }
 
 /// `GET /v1/combo-health` — per-combo success/latency from the request log.
@@ -939,6 +1301,25 @@ pub async fn combo_health(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    // Home + combos pages poll this; resolving every combo per poll
+    // is the expensive part, and 5s of staleness on a health board
+    // is invisible (same TTL as the aggregate cache). Single-flight
+    // via cached_dashboard_body.
+    let body = cached_dashboard_body(
+        state.clone(),
+        format!(
+            "combo-health:{}:{}",
+            state.combos.generation(),
+            state.provider_connections.generation()
+        ),
+        &COMBO_HEALTH_COMPUTE_LOCK,
+        |st| combo_health_body(st),
+    )
+    .await;
+    cached_json(body)
+}
+
+fn combo_health_body(state: &AppState) -> serde_json::Value {
     // Two sources: static `[[combos]]` in the config and dashboard-managed
     // entries (`combos.json`). The managed store is where every dashboard
     // combo lives — reading only the config list made this endpoint answer
@@ -1160,16 +1541,66 @@ pub async fn combo_health(
             })
         })
         .collect();
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({ "combos": out, "sampled": entries.len() })),
-    )
-        .into_response()
+    serde_json::json!({ "combos": out, "sampled": entries.len() })
 }
 
 /// Filter + page the audit ring: `(page, total_matched)`. `action` accepts
 /// a comma list, `ok=true|false` splits successes from failures, and `q`
 /// substring-matches action and detail.
+fn audit_matches(
+    e: &crate::state::AuditEntry,
+    actions: &[&str],
+    ok: Option<bool>,
+    text: Option<&str>,
+) -> bool {
+    (actions.is_empty() || actions.contains(&e.action.as_str()))
+        && ok.is_none_or(|want| e.ok == want)
+        && text.is_none_or(|t| {
+            e.action.to_lowercase().contains(t) || e.detail.to_lowercase().contains(t)
+        })
+}
+
+/// Exclude-own-dimension audit facets over ring rows (SQL mode counts
+/// in the store): action counts ignore the action filter, ok counts
+/// ignore the ok filter, text applies to both.
+fn audit_facets_ring(
+    entries: &[crate::state::AuditEntry],
+    q: &Query,
+) -> crate::history::AuditFacets {
+    let actions = q.list("action");
+    let ok = q.get("ok").map(|v| v == "true" || v == "1");
+    let text = q.get("q").filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_lowercase());
+    let mut action: std::collections::HashMap<String, u64> = Default::default();
+    let mut ok_counts: std::collections::HashMap<String, u64> = Default::default();
+    for e in entries {
+        if audit_matches(e, &[], ok, text.as_deref()) {
+            *action.entry(e.action.clone()).or_default() += 1;
+        }
+        if audit_matches(e, &actions, None, text.as_deref()) {
+            *ok_counts.entry(e.ok.to_string()).or_default() += 1;
+        }
+    }
+    crate::history::AuditFacets {
+        action: action.into_iter().collect(),
+        ok: ok_counts.into_iter().collect(),
+    }
+}
+
+fn audit_facet_json(facets: crate::history::AuditFacets) -> serde_json::Value {
+    let dim = |values: Vec<(String, u64)>| {
+        let distinct = values.len();
+        let mut rows = values;
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        serde_json::json!({
+            "values": rows.into_iter().take(LOG_FACET_LIMIT)
+                .map(|(value, count)| serde_json::json!({ "value": value, "count": count }))
+                .collect::<Vec<_>>(),
+            "distinct": distinct,
+        })
+    };
+    serde_json::json!({ "action": dim(facets.action), "ok": dim(facets.ok) })
+}
+
 fn audit_page(
     entries: &[crate::state::AuditEntry],
     q: &Query,
@@ -1181,13 +1612,7 @@ fn audit_page(
     let text = q.get("q").filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_lowercase());
     let matched: Vec<&crate::state::AuditEntry> = entries
         .iter()
-        .filter(|e| actions.is_empty() || actions.contains(&e.action.as_str()))
-        .filter(|e| ok.is_none_or(|want| e.ok == want))
-        .filter(|e| {
-            text.as_ref().is_none_or(|t| {
-                e.action.to_lowercase().contains(t) || e.detail.to_lowercase().contains(t)
-            })
-        })
+        .filter(|e| audit_matches(e, &actions, ok, text.as_deref()))
         .collect();
     let total = matched.len();
     (matched.into_iter().skip(offset).take(limit).cloned().collect(), total)
@@ -1199,7 +1624,8 @@ fn audit_page(
 /// the whole retained audit table (`source: "sqlite"`), so matches older
 /// than the 500-entry ring are found; in JSONL fallback the whole ring is
 /// scanned before filtering (`source: "ring"`). `ring_entries`/
-/// `ring_capacity` name the in-memory window either way.
+/// `ring_capacity` name the in-memory window either way. `facets`
+/// counts action/ok exclude-own-dimension, like `/v1/logs`.
 pub async fn audit(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1215,18 +1641,24 @@ pub async fn audit(
     let ring_entries = state.audit_snapshot(crate::state::AUDIT_LOG_CAPACITY).len();
     let actions = q.list("action");
     let ok = q.get("ok").map(|v| v == "true" || v == "1");
-    let (page, total, source) = match state.audit_page(
+    let (page, total, source, facets) = match state.audit_page(
         &actions,
         ok,
         q.get("q"),
         offset,
         limit,
     ) {
-        Some((page, total)) => (page, total, "sqlite"),
+        Some((page, total)) => {
+            let facets = state
+                .audit_facets(&actions, ok, q.get("q"))
+                .unwrap_or_default();
+            (page, total, "sqlite", facets)
+        }
         None => {
             let entries = state.audit_snapshot(crate::state::AUDIT_LOG_CAPACITY);
             let (page, total) = audit_page(&entries, &q, offset, limit);
-            (page, total, "ring")
+            let facets = audit_facets_ring(&entries, &q);
+            (page, total, "ring", facets)
         }
     };
     let returned = page.len();
@@ -1241,10 +1673,68 @@ pub async fn audit(
             "limit": limit,
             "has_more": has_more,
             "next_offset": if has_more { Some(offset + returned) } else { None },
+            "facets": audit_facet_json(facets),
             "ring_entries": ring_entries,
             "ring_capacity": crate::state::AUDIT_LOG_CAPACITY,
             "source": source,
         })),
+    )
+        .into_response()
+}
+
+/// `GET /v1/audit/export?format=csv|json[&action=&ok=&q=]` — every
+/// audit row matching the filters, newest first. Unlike `/v1/audit`
+/// this is not page-capped: export means all of them (the retained
+/// table in SQLite mode, the whole ring otherwise), so a compliance
+/// pull never silently truncates at a page size.
+pub async fn audit_export(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+        return e.into();
+    }
+    let q = Query::from_uri(&uri);
+    let actions = q.list("action");
+    let ok = q.get("ok").map(|v| v == "true" || v == "1");
+    let rows = match state.audit_export(&actions, ok, q.get("q")) {
+        Some(rows) => rows,
+        None => {
+            let entries = state.audit_snapshot(crate::state::AUDIT_LOG_CAPACITY);
+            let (rows, _) = audit_page(&entries, &q, 0, usize::MAX);
+            rows
+        }
+    };
+    if q.get("format") == Some("csv") {
+        let mut out = String::from("ts_ms,action,detail,ok\n");
+        for r in &rows {
+            out.push_str(&format!(
+                "{},{},{},{}\n",
+                r.ts_ms,
+                csv_cell(&r.action),
+                csv_cell(&r.detail),
+                r.ok
+            ));
+        }
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"omniroute-audit.csv\"",
+                ),
+            ],
+            out,
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into()),
     )
         .into_response()
 }
@@ -1289,10 +1779,31 @@ pub async fn provider_catalog(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let catalog: serde_json::Value = serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    // 255KB body built by cloning every catalog entry and joining
+    // live connection state; providers/home poll it. Same 5s
+    // single-flight cache as the other dashboard aggregates --
+    // The cache key carries connection/prefix generations, so an
+    // edit is visible on the next fetch, not after the TTL; only
+    // live circuit state can lag up to the TTL.
+    let body = cached_dashboard_body(
+        state.clone(),
+        format!(
+            "provider-catalog:{}:{}",
+            state.provider_connections.generation(),
+            state.provider_prefixes.generation()
+        ),
+        &PROVIDER_CATALOG_COMPUTE_LOCK,
+        |st| provider_catalog_body(st),
+    )
+    .await;
+    cached_json(body)
+}
+
+fn provider_catalog_body(state: &AppState) -> serde_json::Value {
+    let catalog = provider_catalog_value();
     let connections = state.provider_connections.all_unmasked();
     let runtime = state.provider_runtime_snapshot();
-    let known_ids = crate::server::provider_prefixes::known_provider_ids(&state);
+    let known_ids = crate::server::provider_prefixes::known_provider_ids(state);
     let listed: Vec<serde_json::Value> = catalog
         .as_array()
         .map(|a| {
@@ -1351,7 +1862,7 @@ pub async fn provider_catalog(
                     }
                     v["capabilityTags"] = serde_json::json!(
                         crate::server::capability_tags::capability_tags(
-                            &state,
+                            state,
                             id,
                             Some(p),
                             &models,
@@ -1424,19 +1935,15 @@ pub async fn provider_catalog(
             })
         })
         .collect();
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "providers": listed, "total": listed.len(),
-            "compatibleNodes": compatible_nodes,
-            // Honest stubs: the Rust build tracks no expirations, no blocked
-            // no-auth list and no OpenRouter popularity feed.
-            "expirations": {"summary": {"expired": 0, "expiringSoon": 0}, "list": []},
-            "blockedProviders": [],
-            "openRouterStats": [],
-        })),
-    )
-        .into_response()
+    serde_json::json!({
+        "providers": listed, "total": listed.len(),
+        "compatibleNodes": compatible_nodes,
+        // Honest stubs: the Rust build tracks no expirations, no blocked
+        // no-auth list and no OpenRouter popularity feed.
+        "expirations": {"summary": {"expired": 0, "expiringSoon": 0}, "list": []},
+        "blockedProviders": [],
+        "openRouterStats": [],
+    })
 }
 
 /// Category lookup for the batch-test mode filter (built from the catalog).
@@ -1482,8 +1989,7 @@ pub async fn providers_test_batch(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    let catalog: serde_json::Value =
-        serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    let catalog = provider_catalog_value();
     let all = state.provider_connections.all_unmasked();
     // mode=selected reaches explicit ids (even disabled); every other mode
     // tests enabled connections only (original semantics).
@@ -1619,8 +2125,7 @@ pub async fn free_tiers(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let catalog: serde_json::Value =
-        serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    let catalog = provider_catalog_value();
     let connections = state.provider_connections.all_unmasked();
     let mut tiers = Vec::new();
     let mut by_category: std::collections::BTreeMap<String, usize> =
@@ -1817,6 +2322,7 @@ pub async fn provider_connections_import(
 /// retention window, not by the request ring. `24h` / `7d` / `30d` (a bare
 /// number means days, matching the Usage page's 1/7/all selector) are rolling
 /// windows ending now, not calendar days: `range=1` is the last 24 hours.
+#[derive(Clone)]
 struct AnalyticsRange {
     /// Normalised label echoed back (`all`, `24h`, `7d`, …).
     label: String,
@@ -1864,95 +2370,239 @@ fn parse_analytics_range(raw: Option<&str>) -> Result<AnalyticsRange, String> {
     })
 }
 
-/// Entries for an analytics window, oldest first: the durable SQLite history
-/// plus any ring entries not yet flushed to it.
+/// One analytics row, borrowed: durable history records and ring
+/// entries share this shape so aggregation folds over both without
+/// cloning either into a Vec.
+pub struct AnalyticsRow<'a> {
+    pub ts_ms: u128,
+    pub model: &'a str,
+    pub combo: Option<&'a str>,
+    pub combo_known: bool,
+    pub routed_model: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub account: Option<&'a str>,
+    pub requester: Option<&'a str>,
+    pub endpoint: &'a str,
+    pub reasoning_effort: Option<&'a str>,
+    pub client_ip: Option<&'a str>,
+    pub status: u16,
+    pub latency_ms: u64,
+    pub tokens_saved: i64,
+    pub compressed: bool,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub neurons: f64,
+    pub stream: bool,
+    pub selection_reason: Option<&'a str>,
+}
+
+impl<'a> From<&'a crate::history::HistoryRecord> for AnalyticsRow<'a> {
+    fn from(r: &'a crate::history::HistoryRecord) -> Self {
+        Self {
+            ts_ms: r.ts_ms,
+            model: &r.model,
+            combo: r.combo.as_deref(),
+            combo_known: r.combo_known,
+            routed_model: r.routed_model.as_deref(),
+            provider: r.provider.as_deref(),
+            account: r.account.as_deref(),
+            requester: r.requester.as_deref(),
+            endpoint: &r.endpoint,
+            reasoning_effort: r.reasoning_effort.as_deref(),
+            client_ip: r.client_ip.as_deref(),
+            status: r.status,
+            latency_ms: r.latency_ms,
+            tokens_saved: r.tokens_saved,
+            compressed: r.compressed,
+            prompt_tokens: r.prompt_tokens,
+            completion_tokens: r.completion_tokens,
+            cache_read_tokens: r.cache_read_tokens,
+            cache_write_tokens: r.cache_write_tokens,
+            reasoning_tokens: r.reasoning_tokens,
+            neurons: r.neurons,
+            stream: r.stream,
+            selection_reason: r.selection_reason.as_deref(),
+        }
+    }
+}
+
+impl<'a> From<&'a crate::state::RequestLogEntry> for AnalyticsRow<'a> {
+    fn from(e: &'a crate::state::RequestLogEntry) -> Self {
+        Self {
+            ts_ms: e.ts_ms,
+            model: &e.model,
+            combo: e.combo.as_deref(),
+            combo_known: e.combo_known,
+            routed_model: e.routed_model.as_deref(),
+            provider: e.provider.as_deref(),
+            account: e.account.as_deref(),
+            requester: e.requester.as_deref(),
+            endpoint: &e.endpoint,
+            reasoning_effort: e.reasoning_effort.as_deref(),
+            client_ip: e.client_ip.as_deref(),
+            status: e.status,
+            latency_ms: e.latency_ms,
+            tokens_saved: e.tokens_saved,
+            compressed: e.compressed,
+            prompt_tokens: e.prompt_tokens,
+            completion_tokens: e.completion_tokens,
+            cache_read_tokens: e.cache_read_tokens,
+            cache_write_tokens: e.cache_write_tokens,
+            reasoning_tokens: e.reasoning_tokens,
+            neurons: e.neurons,
+            stream: e.stream,
+            selection_reason: e.selection_reason.as_deref(),
+        }
+    }
+}
+
+impl AnalyticsRow<'_> {
+    fn to_entry(&self) -> crate::state::RequestLogEntry {
+        crate::state::RequestLogEntry {
+            id: String::new(),
+            ts_ms: self.ts_ms,
+            model: self.model.to_string(),
+            combo: self.combo.map(str::to_string),
+            combo_known: self.combo_known,
+            routed_model: self.routed_model.map(str::to_string),
+            provider: self.provider.map(str::to_string),
+            account: self.account.map(str::to_string),
+            requester: self.requester.map(str::to_string),
+            api_key_id: None,
+            endpoint: self.endpoint.to_string(),
+            reasoning_effort: self.reasoning_effort.map(str::to_string),
+            client_ip: self.client_ip.map(str::to_string),
+            status: self.status,
+            latency_ms: self.latency_ms,
+            tokens_saved: self.tokens_saved,
+            compressed: self.compressed,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            neurons: self.neurons,
+            stream: self.stream,
+            selection_reason: self.selection_reason.map(str::to_string),
+        }
+    }
+
+    fn twin_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.ts_ms.hash(&mut h);
+        self.model.hash(&mut h);
+        self.combo.hash(&mut h);
+        self.combo_known.hash(&mut h);
+        self.routed_model.hash(&mut h);
+        self.provider.hash(&mut h);
+        self.account.hash(&mut h);
+        self.requester.hash(&mut h);
+        self.endpoint.hash(&mut h);
+        self.reasoning_effort.hash(&mut h);
+        self.client_ip.hash(&mut h);
+        self.status.hash(&mut h);
+        self.latency_ms.hash(&mut h);
+        self.tokens_saved.hash(&mut h);
+        self.compressed.hash(&mut h);
+        self.prompt_tokens.hash(&mut h);
+        self.completion_tokens.hash(&mut h);
+        self.cache_read_tokens.hash(&mut h);
+        self.cache_write_tokens.hash(&mut h);
+        self.reasoning_tokens.hash(&mut h);
+        self.neurons.to_bits().hash(&mut h);
+        self.stream.hash(&mut h);
+        self.selection_reason.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// Fold over an analytics window, oldest first: the durable SQLite
+/// history plus any ring entries not yet flushed to it.
 ///
-/// Neither source alone is complete. The ring forgets past its capacity and
-/// on restart; the history writer flushes on a ~1s cadence, so the newest
-/// requests exist only in the ring. Merging naively would double-count
-/// everything present in both, so ring rows are matched against durable
-/// rows as a multiset on their full serialised shape (`api_key_id` is never
-/// serialised, and history round-trips every other field): a ring row that
-/// consumes a durable twin is already counted, a leftover is genuinely
-/// ring-only (unflushed, dropped line, or history disabled). Identical
-/// duplicate requests still count correctly because matching is by count,
-/// not by presence. `noLog` keys are in neither source, as before.
+/// Neither source alone is complete. The ring forgets past its
+/// capacity and on restart; the history writer flushes on a ~250ms
+/// cadence, so the newest requests exist only in the ring. Merging
+/// naively would double-count everything present in both, so ring
+/// rows are matched against durable rows as a multiset on their
+/// field hash (history round-trips every hashed field): a ring row
+/// that consumes a durable twin is already counted, a leftover is
+/// genuinely ring-only (unflushed, dropped line, or history
+/// disabled). Identical duplicate requests still count correctly
+/// because matching is by count, not by presence. `noLog` keys are
+/// in neither source, as before.
 ///
-/// Returns `(entries, durable_count, ring_only_count)`.
-fn analytics_entries(
+/// Streaming: durable rows fold one at a time straight from SQLite
+/// (twin hashes collected only for the tail overlapping the ring),
+/// then ring-only rows fold. Nothing materialises the window --
+/// the previous Vec-of-400k-entries version was ~600MB RSS and the
+/// perf gate's stampede trigger. Aggregation must therefore be
+/// order-independent across the durable/ring-only seam (sums,
+/// counts, min/max all are; first-seen labels resolve durable-first).
+///
+/// Returns `(durable_count, ring_only_count)`.
+fn analytics_fold(
     state: &AppState,
     range: &AnalyticsRange,
     now_ms: u128,
-) -> (Vec<crate::state::RequestLogEntry>, usize, usize) {
+    fold: &mut dyn FnMut(&AnalyticsRow),
+) -> (usize, usize) {
     let cutoff = range.window_ms.map(|w| now_ms.saturating_sub(w));
     let in_window = |ts_ms: u128| cutoff.is_none_or(|c| ts_ms >= c);
 
-    let mut entries: Vec<crate::state::RequestLogEntry> = state
-        .recent_history(range.read_days)
-        .iter()
-        .map(|r| r.to_entry())
-        .filter(|e| in_window(e.ts_ms))
-        .collect();
-    let durable_count = entries.len();
-
-    // Twin matching by field hash over just the durable tail that
-    // overlaps the ring window: serialising every durable entry
-    // (283k JSON strings on an imported install) was the analytics
-    // hot spot; hashing the tail allocates nothing.
-    fn twin_key(e: &crate::state::RequestLogEntry) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        e.ts_ms.hash(&mut h);
-        e.model.hash(&mut h);
-        e.combo.hash(&mut h);
-        e.combo_known.hash(&mut h);
-        e.routed_model.hash(&mut h);
-        e.provider.hash(&mut h);
-        e.account.hash(&mut h);
-        e.requester.hash(&mut h);
-        e.endpoint.hash(&mut h);
-        e.reasoning_effort.hash(&mut h);
-        e.client_ip.hash(&mut h);
-        e.status.hash(&mut h);
-        e.latency_ms.hash(&mut h);
-        e.tokens_saved.hash(&mut h);
-        e.compressed.hash(&mut h);
-        e.prompt_tokens.hash(&mut h);
-        e.completion_tokens.hash(&mut h);
-        e.cache_read_tokens.hash(&mut h);
-        e.cache_write_tokens.hash(&mut h);
-        e.reasoning_tokens.hash(&mut h);
-        e.neurons.to_bits().hash(&mut h);
-        e.stream.hash(&mut h);
-        e.selection_reason.hash(&mut h);
-        h.finish()
-    }
     let ring = state.request_log_snapshot(usize::MAX);
     let ring_oldest = ring.iter().map(|e| e.ts_ms).min();
     let mut durable_twins: HashMap<u64, usize> = HashMap::new();
-    if let Some(oldest) = ring_oldest {
-        for e in entries.iter().filter(|e| e.ts_ms >= oldest) {
-            *durable_twins.entry(twin_key(e)).or_insert(0) += 1;
+    let mut durable_count = 0usize;
+    state.for_each_recent_history(range.read_days, &mut |record| {
+        let row = AnalyticsRow::from(record);
+        if !in_window(row.ts_ms) {
+            return;
         }
-    }
+        durable_count += 1;
+        if ring_oldest.is_some_and(|oldest| row.ts_ms >= oldest) {
+            *durable_twins.entry(row.twin_key()).or_insert(0) += 1;
+        }
+        fold(&row);
+    });
+
     let mut ring_only = 0usize;
-    for e in ring {
+    for e in &ring {
         if !in_window(e.ts_ms) {
             continue;
         }
+        let row = AnalyticsRow::from(e);
         let twin = durable_twins
-            .get_mut(&twin_key(&e))
+            .get_mut(&row.twin_key())
             .filter(|count| **count > 0);
         match twin {
             Some(count) => *count -= 1,
             None => {
                 ring_only += 1;
-                entries.push(e);
+                fold(&row);
             }
         }
     }
+    (durable_count, ring_only)
+}
+
+/// Collecting wrapper over [`analytics_fold`], for tests. Production
+/// callers fold directly and never materialise the window.
+#[cfg(test)]
+fn analytics_entries(
+    state: &AppState,
+    range: &AnalyticsRange,
+    now_ms: u128,
+) -> (Vec<crate::state::RequestLogEntry>, usize, usize) {
+    let mut entries = Vec::new();
+    let (durable, ring_only) = analytics_fold(state, range, now_ms, &mut |row| {
+        entries.push(row.to_entry());
+    });
     entries.sort_by_key(|e| e.ts_ms);
-    (entries, durable_count, ring_only)
+    (entries, durable, ring_only)
 }
 
 /// `GET /v1/usage/analytics[?range=all|24h|7d|30d|…]` — the Usage page
@@ -1983,11 +2633,22 @@ pub async fn usage_analytics(
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
     let cache_key = format!("usage-analytics:{}", range.label);
-    if let Some(body) = dashboard_cache_get(&state, &cache_key) {
-        return (StatusCode::OK, axum::Json(body)).into_response();
-    }
     let now_ms = crate::server::security::now_ms();
-    let (entries, durable_count, ring_only_count) = analytics_entries(&state, &range, now_ms);
+    let body = cached_dashboard_body(
+        state,
+        cache_key,
+        &ANALYTICS_COMPUTE_LOCK,
+        move |st| usage_analytics_body(st, &range, now_ms),
+    )
+    .await;
+    cached_json(body)
+}
+
+fn usage_analytics_body(
+    state: &AppState,
+    range: &AnalyticsRange,
+    now_ms: u128,
+) -> serde_json::Value {
 
     let mut prompt: u64 = 0;
     let mut completion: u64 = 0;
@@ -2011,7 +2672,8 @@ pub async fn usage_analytics(
     let mut first_ts: Option<u128> = None;
     let mut last_ts: Option<u128> = None;
 
-    for e in &entries {
+    let (durable_count, ring_only_count) =
+        analytics_fold(state, range, now_ms, &mut |e| {
         prompt += e.prompt_tokens;
         completion += e.completion_tokens;
         let total = e.prompt_tokens + e.completion_tokens;
@@ -2032,11 +2694,11 @@ pub async fn usage_analytics(
         // fixed for those views.
         // Borrow keys; clone only on first sight of a model/provider. At
         // 283k entries the per-row clones dominated this loop.
-        let served: &str = e.routed_model.as_deref().unwrap_or(&e.model);
+        let served: &str = e.routed_model.unwrap_or(e.model);
         if !models.contains(served) {
             models.insert(served.to_string());
         }
-        let provider: &str = e.provider.as_deref().unwrap_or("(unrouted)");
+        let provider: &str = e.provider.unwrap_or("(unrouted)");
         if !providers.contains(provider) {
             providers.insert(provider.to_string());
         }
@@ -2077,9 +2739,9 @@ pub async fn usage_analytics(
         weekly_counts[wd] += 1;
         first_ts = Some(first_ts.map_or(e.ts_ms, |v| v.min(e.ts_ms)));
         last_ts = Some(last_ts.map_or(e.ts_ms, |v| v.max(e.ts_ms)));
-    }
+        });
 
-    let total_requests = entries.len() as u64;
+    let total_requests = (durable_count + ring_only_count) as u64;
     let total_tokens = prompt + completion;
     let summary = serde_json::json!({
         "totalRequests": total_requests,
@@ -2179,8 +2841,7 @@ pub async fn usage_analytics(
             "source": { "durable": durable_count, "ringOnly": ring_only_count, "retentionDays": state.history_stats().retention_days },
             "byApiKeyScope": "lifetime",
     });
-    dashboard_cache_put(&state, cache_key, &body);
-    (StatusCode::OK, axum::Json(body)).into_response()
+    body
 }
 
 fn day_key(ts_ms: u128) -> String {
@@ -2354,7 +3015,10 @@ pub async fn combos_upsert(
     // Echo the expanded step list: a step may name another combo or an
     // `auto/*` virtual combo, and the operator needs to see what that resolves
     // to right now (an empty list means every step was unknown or hidden).
-    let resolved: Vec<String> = crate::router::combo::resolve_candidates(&state, &saved.name)
+    let resolved: Vec<String> = {
+        let _preview = crate::router::combo::PreviewGuard::enter();
+        crate::router::combo::resolve_candidates(&state, &saved.name)
+    }
         .iter()
         .map(|candidate| format!("{}/{}", candidate.provider, candidate.model))
         .collect();
@@ -2540,8 +3204,40 @@ pub async fn provider_quotas(
             || (oauth && (connection.oauth.access_token.as_ref().is_some_and(|token| !token.is_empty())
                 || connection.oauth.refresh_token.as_ref().is_some_and(|token| !token.is_empty())))
             || state.registry.get(&connection.provider).is_some_and(|entry| entry.is_local);
-        let active = connection.enabled && has_credential && cooldown == 0;
         let ov = overrides.iter().find(|o| o.provider == p.id);
+        // Server availability verdict: the same gates admission applies
+        // (enabled, credential, circuit cooldown, quota tracker — whose
+        // rpm limiter carries the operator cutoff), so the page renders
+        // the server's answer instead of deriving colour client-side.
+        let (verdict, retry_after_ms) = if !connection.enabled {
+            ("disabled", 0)
+        } else if !has_credential {
+            ("no-credential", 0)
+        } else if cooldown > 0 {
+            ("cooldown", cooldown as u64)
+        } else {
+            match state.quota.check(
+                &connection.provider,
+                &connection.id,
+                crate::router::quota::now_ms(),
+            ) {
+                crate::router::quota::Verdict::Allowed => ("available", 0),
+                crate::router::quota::Verdict::Exhausted { retry_after_ms, limit } => {
+                    if limit == "rpm"
+                        && state.quota.provider_cutoff(&connection.provider).is_some()
+                    {
+                        ("quota-cutoff", retry_after_ms)
+                    } else {
+                        ("quota-exhausted", retry_after_ms)
+                    }
+                }
+                crate::router::quota::Verdict::Busy { retry_after_ms } => {
+                    ("busy", retry_after_ms)
+                }
+            }
+        };
+        let available = verdict == "available";
+        let active = available;
         let hits = state.rate.hit_count(&p.id);
         let severity = crate::server::combos_admin::QuotaStore::severity(
             hits as u64,
@@ -2562,6 +3258,9 @@ pub async fn provider_quotas(
             "format": p.format,
             "hasKey": has_credential,
             "active": active,
+            "available": available,
+            "verdict": verdict,
+            "retryAfterMs": retry_after_ms,
             "quotaAvailable": false,
             "usageScope": "provider",
             "quotaStatus": "Provider quota fetching is not implemented; counters below are local provider-wide request activity",
@@ -2589,6 +3288,9 @@ pub async fn provider_quotas(
                 "format": "configured",
                 "hasKey": true,
                 "active": false,
+                "available": false,
+                "verdict": "not-connected",
+                "retryAfterMs": 0,
                 "windowHits": 0,
                 "concurrent": 0,
                 "cooldownMs": 0,
@@ -2638,26 +3340,106 @@ pub async fn provider_quotas_upsert(
         .find(|x| x.provider == provider)
         .unwrap_or_default();
     o.provider = provider.clone();
-    if let Some(v) = body.get("cutoff") {
-        o.cutoff = v.as_f64();
+    // Absent = keep, explicit null = clear, value = replace — for every
+    // field the drawer sends (it sends null for emptied currency/note,
+    // which used to be silently ignored, so they could never clear).
+    // Wrong-typed values are a 400, not a silent keep.
+    fn patch_num(
+        body: &serde_json::Value,
+        name: &str,
+        slot: &mut Option<f64>,
+    ) -> Result<(), String> {
+        match body.get(name) {
+            None => Ok(()),
+            Some(v) if v.is_null() => {
+                *slot = None;
+                Ok(())
+            }
+            Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
+                Some(n) => {
+                    *slot = Some(n);
+                    Ok(())
+                }
+                None => Err(format!("{name} must be a number or null")),
+            },
+        }
     }
-    if let Some(v) = body.get("balance") {
-        o.balance = v.as_f64();
+    fn patch_text(
+        body: &serde_json::Value,
+        name: &str,
+        slot: &mut Option<String>,
+    ) -> Result<(), String> {
+        match body.get(name) {
+            None => Ok(()),
+            Some(v) if v.is_null() => {
+                *slot = None;
+                Ok(())
+            }
+            Some(v) => match v.as_str() {
+                Some(t) => {
+                    let t = t.trim();
+                    *slot = if t.is_empty() { None } else { Some(t.to_string()) };
+                    Ok(())
+                }
+                None => Err(format!("{name} must be a string or null")),
+            },
+        }
     }
-    if let Some(v) = body.get("currency").and_then(|v| v.as_str()) {
-        o.currency = Some(v.to_string());
+    fn patch_count(
+        body: &serde_json::Value,
+        name: &str,
+        slot: &mut Option<u64>,
+    ) -> Result<(), String> {
+        match body.get(name) {
+            None => Ok(()),
+            Some(v) if v.is_null() => {
+                *slot = None;
+                Ok(())
+            }
+            Some(v) => match v.as_u64() {
+                Some(n) => {
+                    *slot = Some(n);
+                    Ok(())
+                }
+                None => Err(format!("{name} must be a non-negative integer or null")),
+            },
+        }
     }
-    if let Some(v) = body.get("tier").and_then(|v| v.as_str()) {
-        o.tier = Some(v.to_string());
-    }
-    if let Some(v) = body.get("note").and_then(|v| v.as_str()) {
-        o.note = Some(v.to_string());
-    }
-    if let Some(v) = body.get("rpm").and_then(|v| v.as_u64()) {
-        o.rpm = Some(v);
-    }
-    if let Some(v) = body.get("concurrent").and_then(|v| v.as_u64()) {
-        o.concurrent = Some(v);
+    let patched = (|| -> Result<(), String> {
+        patch_num(&body, "cutoff", &mut o.cutoff)?;
+        if o.cutoff.is_some_and(|c| c < 0.0) {
+            return Err("cutoff must not be negative".to_string());
+        }
+        if o.cutoff == Some(0.0) {
+            o.cutoff = None; // 0 = no threshold, same as empty
+        }
+        patch_num(&body, "balance", &mut o.balance)?;
+        patch_text(&body, "currency", &mut o.currency)?;
+        patch_text(&body, "tier", &mut o.tier)?;
+        patch_text(&body, "note", &mut o.note)?;
+        // auth_kind is read and stored (the drawer has always sent it;
+        // it used to be dropped on the floor).
+        let mut auth_kind = o.auth_kind.clone();
+        patch_text(&body, "auth_kind", &mut auth_kind)?;
+        if body.get("authKind").is_some() {
+            patch_text(&body, "authKind", &mut auth_kind)?;
+        }
+        o.auth_kind = match auth_kind.as_deref() {
+            None => None,
+            Some("apikey") | Some("api_key") | Some("api-key") => Some("apikey".to_string()),
+            Some("oauth") => Some("oauth".to_string()),
+            Some(other) => {
+                return Err(format!(
+                    "auth_kind must be \"apikey\" or \"oauth\", got \"{other}\""
+                ))
+            }
+        };
+        patch_count(&body, "rpm", &mut o.rpm)?;
+        patch_count(&body, "concurrent", &mut o.concurrent)?;
+        Ok(())
+    })();
+    if let Err(message) = patched {
+        return crate::errors::ApiError::new(400, message).into();
     }
     let saved = match state.quota_overrides.try_upsert(o) {
         Ok(saved) => saved,
@@ -2666,6 +3448,8 @@ pub async fn provider_quotas_upsert(
             return crate::errors::ApiError::new(500, e).into();
         }
     };
+    // The cutoff gates admission from this moment, not next restart.
+    state.sync_quota_cutoffs();
     state.audit("quota.upsert", format!("provider={provider}"), true);
     (
         StatusCode::OK,
@@ -2690,7 +3474,10 @@ pub async fn combo_studio(
     let combos: Vec<serde_json::Value> = names
         .iter()
         .map(|name| {
-            let candidates = crate::router::combo::resolve_candidates(&state, name);
+            let candidates = {
+                let _preview = crate::router::combo::PreviewGuard::enter();
+                crate::router::combo::resolve_candidates(&state, name)
+            };
             let chain: Vec<serde_json::Value> = candidates
                 .iter()
                 .map(|c| {
@@ -2748,7 +3535,10 @@ pub async fn routing_trace(
     let live = state.provider_runtime_snapshot();
     let mut traces = Vec::new();
     for e in state.request_log_snapshot(limit) {
-        let candidates = crate::router::combo::resolve_candidates(&state, &e.model);
+        let candidates = {
+            let _preview = crate::router::combo::PreviewGuard::enter();
+            crate::router::combo::resolve_candidates(&state, &e.model)
+        };
         let chain: Vec<serde_json::Value> = candidates
             .iter()
             .take(6)
@@ -2916,30 +3706,48 @@ pub async fn history(
     // Same filters as /v1/logs, so a page can ask for one combo or one
     // provider instead of pulling the whole day and narrowing in the
     // browser. Predicates run in SQL; `total` is the pre-cap count.
-    let f_provider = params.get("provider").map(String::as_str).filter(|v| !v.is_empty());
-    let f_combo = params.get("combo").map(String::as_str).filter(|v| !v.is_empty());
+    let f_provider = params.get("provider").filter(|v| !v.is_empty()).cloned();
+    let f_combo = params.get("combo").filter(|v| !v.is_empty()).cloned();
     let f_model = params.get("model").map(|v| v.to_lowercase()).filter(|v| !v.is_empty());
     let f_errors = params.get("errors").map(|v| v == "true" || v == "1").unwrap_or(false);
-    let (entries, total) = state.history_query(
-        days,
-        f_provider,
-        f_combo,
-        f_model.as_deref(),
-        f_errors,
-        limit,
-    );
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "days": days,
-            "limit": limit,
-            "total": total,
-            "returned": entries.len(),
-            "writer": state.history_stats(),
-            "entries": entries,
-        })),
-    )
-        .into_response()
+    // SQL on a blocking thread: a 500-row page over 400k rows is
+    // milliseconds of sync work that must not occupy a tokio worker
+    // (home fires this beside chat dispatch).
+    let st = state.clone();
+    // Serialise the page directly in the blocking compute: routing
+    // 500 records through a serde_json::Value tree first doubled
+    // the allocation of the largest home response.
+    let body = tokio::task::spawn_blocking(move || {
+        let (entries, total) = st.history_query(
+            days,
+            f_provider.as_deref(),
+            f_combo.as_deref(),
+            f_model.as_deref(),
+            f_errors,
+            limit,
+        );
+        #[derive(serde::Serialize)]
+        struct HistoryPage<'a> {
+            days: u64,
+            limit: usize,
+            total: usize,
+            returned: usize,
+            writer: crate::history::HistoryStats,
+            entries: &'a [crate::history::HistoryRecord],
+        }
+        serde_json::to_vec(&HistoryPage {
+            days,
+            limit,
+            total,
+            returned: entries.len(),
+            writer: st.history_stats(),
+            entries: &entries,
+        })
+        .unwrap_or_else(|_| b"{}".to_vec())
+    })
+    .await
+    .unwrap_or_else(|_| b"{}".to_vec());
+    cached_json(bytes::Bytes::from(body))
 }
 
 pub async fn cache_health(
@@ -2953,38 +3761,47 @@ pub async fn cache_health(
     // Durable history, not the in-memory ring: the ring is empty after
     // a restart and never contains TS-imported rows, which made this
     // section read all zeros on a gateway with 283k imported requests.
-    let stats = state.compression_cache_stats();
-    let saved = stats.tokens_saved;
-    let prompt = stats.prompt_tokens.max(0) as u64;
-    let by_model: Vec<serde_json::Value> = stats
-        .by_model
-        .iter()
-        .map(|(model, requests, saved)| {
-            serde_json::json!({"model": model, "requests": requests, "tokensSaved": saved})
-        })
-        .collect();
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "semanticCache": {"enabled": false, "entries": 0, "hits": 0, "misses": 0,
-                              "reason": "semantic cache is not part of the Rust build"},
-            "promptCache": {"readTokens": stats.cache_read_tokens,
-                            "writeTokens": stats.cache_write_tokens,
-                            "readRequests": stats.cache_read_requests,
-                            "promptTokens": stats.prompt_tokens,
-                            "reuseRatioPct": if prompt > 0 { ((stats.cache_read_tokens.max(0) as f64 / prompt as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
-            "compression": {"requestsCompressed": stats.compressed_requests,
-                            "totalRequests": stats.total_requests,
-                            "tokensSaved": saved,
-                            "byModel": by_model},
-            "dedup": {"requestsCompressed": stats.compressed_requests,
-                      "tokensSaved": saved,
-                      "savedRatioPct": if prompt + saved.max(0) as u64 > 0 { ((saved.max(0) as f64 / (prompt + saved.max(0) as u64) as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
-            "sampled": stats.total_requests,
-            "source": "durable history (includes imported rows)",
-        })),
+    // Full-history aggregate, so it joins the single-flight dashboard
+    // cache: uncached, 16 concurrent home loads serialised 400k-row
+    // scans on the shared connection (perf gate: p50 over 1s, and
+    // every other surface queued behind it).
+    let body = cached_dashboard_body(
+        state,
+        "cache-health".to_string(),
+        &CACHE_HEALTH_COMPUTE_LOCK,
+        |state| {
+            let stats = state.compression_cache_stats();
+            let saved = stats.tokens_saved;
+            let prompt = stats.prompt_tokens.max(0) as u64;
+            let by_model: Vec<serde_json::Value> = stats
+                .by_model
+                .iter()
+                .map(|(model, requests, saved)| {
+                    serde_json::json!({"model": model, "requests": requests, "tokensSaved": saved})
+                })
+                .collect();
+            serde_json::json!({
+                "semanticCache": {"enabled": false, "entries": 0, "hits": 0, "misses": 0,
+                                  "reason": "semantic cache is not part of the Rust build"},
+                "promptCache": {"readTokens": stats.cache_read_tokens,
+                                "writeTokens": stats.cache_write_tokens,
+                                "readRequests": stats.cache_read_requests,
+                                "promptTokens": stats.prompt_tokens,
+                                "reuseRatioPct": if prompt > 0 { ((stats.cache_read_tokens.max(0) as f64 / prompt as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
+                "compression": {"requestsCompressed": stats.compressed_requests,
+                                "totalRequests": stats.total_requests,
+                                "tokensSaved": saved,
+                                "byModel": by_model},
+                "dedup": {"requestsCompressed": stats.compressed_requests,
+                          "tokensSaved": saved,
+                          "savedRatioPct": if prompt + saved.max(0) as u64 > 0 { ((saved.max(0) as f64 / (prompt + saved.max(0) as u64) as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
+                "sampled": stats.total_requests,
+                "source": "durable history (includes imported rows)",
+            })
+        },
     )
-        .into_response()
+    .await;
+    cached_json(body)
 }
 
 /// `GET /v1/endpoints` — the Endpoints page: active endpoints, local server
@@ -2998,8 +3815,7 @@ pub async fn endpoints_overview(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let catalog: serde_json::Value =
-        serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    let catalog = provider_catalog_value();
     let connected: Vec<String> = state
         .provider_runtime_snapshot()
         .into_iter()
@@ -3158,6 +3974,7 @@ mod observability_tests {
 
     fn row(ts: u128, provider: &str, status: u16, latency: u64) -> RequestLogEntry {
         RequestLogEntry {
+            id: String::new(),
             ts_ms: ts,
             model: format!("{provider}/m{ts}"),
             combo: if ts % 2 == 0 { Some("even".into()) } else { None },
@@ -3213,6 +4030,44 @@ mod observability_tests {
     }
 
     #[test]
+    fn log_facets_exclude_their_own_dimension() {
+        // alpha: 3 ok; beta: 2 ok + 1 error.
+        let rows = vec![
+            row(1, "alpha", 200, 10),
+            row(2, "alpha", 200, 10),
+            row(3, "alpha", 200, 10),
+            row(4, "beta", 200, 10),
+            row(5, "beta", 200, 10),
+            row(6, "beta", 500, 10),
+        ];
+        let (_, total, facets) =
+            logs_page(&rows, &query("/v1/logs?provider=alpha"), 0, 10);
+        assert_eq!(total, 3);
+        // Provider facet ignores the provider filter: beta still
+        // counted, so the UI can offer switching to it.
+        let providers = facets["provider"]["values"].as_array().unwrap();
+        assert_eq!(providers.len(), 2, "{providers:?}");
+        assert!(providers.iter().any(|v| v["value"] == "beta" && v["count"] == 3));
+        // Other dimensions respect the provider filter.
+        assert_eq!(
+            facets["status_class"]["values"],
+            serde_json::json!([{"value": "2xx", "count": 3}])
+        );
+        // And status_class excludes its own filter in return.
+        let (_, total, facets) =
+            logs_page(&rows, &query("/v1/logs?errors=1"), 0, 10);
+        assert_eq!(total, 1);
+        let classes = facets["status_class"]["values"].as_array().unwrap();
+        assert!(classes.iter().any(|v| v["value"] == "2xx" && v["count"] == 5), "{classes:?}");
+        assert!(classes.iter().any(|v| v["value"] == "5xx" && v["count"] == 1));
+        // Provider facet respects errors=1.
+        assert_eq!(
+            facets["provider"]["values"],
+            serde_json::json!([{"value": "beta", "count": 1}])
+        );
+    }
+
+    #[test]
     fn logs_query_searches_text_and_bounds_time_and_latency() {
         let rows = vec![row(100, "alpha", 200, 50), row(200, "beta", 429, 900), row(300, "alpha", 200, 5)];
         let (_, total, _) = logs_page(&rows, &query("/v1/logs?q=BETA"), 0, 10);
@@ -3227,6 +4082,83 @@ mod observability_tests {
         assert_eq!(total, 2);
         let (_, total, _) = logs_page(&rows, &query("/v1/logs?status=200,429"), 0, 10);
         assert_eq!(total, 3, "comma facet is OR within the facet");
+    }
+
+    #[test]
+    fn merged_logs_show_imported_history_with_empty_then_live_ring() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::server::security::now_ms();
+        // Imported usage (source_key set, retention-exempt) with no live
+        // traffic yet: the Pedro case — ring 0/500, Logs must not be empty.
+        let imported: Vec<_> = (0..3u128)
+            .map(|i| {
+                let mut record = crate::history::HistoryRecord::from_entry(
+                    &row(now - 10_000 + i * 1000, "alpha", 200, 10),
+                    i as u64,
+                    7,
+                );
+                record.source_key = Some(format!("ts-import:test-{i}"));
+                record
+            })
+            .collect();
+        crate::history::import_history_rows(dir.path(), &imported, false).unwrap();
+        let mut state =
+            crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state.history = crate::history::HistoryWriter::start(dir.path().to_path_buf(), 30);
+
+        let merged = super::merged_logs(&state, &query("/v1/logs"), 100);
+        assert_eq!(merged.total, 3, "imported rows visible with empty ring");
+        assert_eq!(merged.durable_total, 3);
+        assert_eq!(merged.rows.len(), 3);
+        assert_eq!(merged.rows[0].ts_ms, now - 8_000, "newest first");
+
+        // Live traffic flushes to history too: the boundary row exists in
+        // both sources and must count once; facets sum to the total.
+        state.log_request(row(now - 1_000, "beta", 500, 20));
+        state.log_request(row(now, "beta", 200, 20));
+        state.history.flush();
+        let merged = super::merged_logs(&state, &query("/v1/logs"), 100);
+        assert_eq!(merged.total, 5, "ring twins not double-counted");
+        assert_eq!(merged.ring_matched, 2);
+        assert_eq!(merged.durable_total, 3);
+        let providers = merged.facets["provider"]["values"].as_array().unwrap();
+        assert_eq!(
+            providers.iter().map(|v| v["count"].as_u64().unwrap()).sum::<u64>(),
+            5,
+            "facets cover ring + durable"
+        );
+        // Filters apply to the durable half in SQL.
+        let merged = super::merged_logs(&state, &query("/v1/logs?provider=alpha&errors=1"), 100);
+        assert_eq!(merged.total, 0);
+        let merged = super::merged_logs(&state, &query("/v1/logs?q=alpha"), 2);
+        assert_eq!(merged.total, 3);
+        assert_eq!(merged.rows.len(), 2, "fetch bound caps candidates");
+        // Stable row ids: present, unique, and the ring rows keep the
+        // id their durable twins carry (no double identity).
+        let merged = super::merged_logs(&state, &query("/v1/logs"), 100);
+        let mut ids: Vec<&str> = merged.rows.iter().map(|r| r.id.as_str()).collect();
+        assert!(ids.iter().all(|id| !id.is_empty()), "{ids:?}");
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), merged.rows.len(), "ids unique across ring+durable");
+        assert!(
+            merged.rows.iter().any(|r| r.id.starts_with("ts-import:")),
+            "imported rows keep their source-key id"
+        );
+        // Exclude-own-dimension across the merge: provider=alpha
+        // still counts beta (ring + boundary twin once, not twice).
+        let merged =
+            super::merged_logs(&state, &query("/v1/logs?provider=alpha"), 100);
+        assert_eq!(merged.total, 3);
+        let providers = merged.facets["provider"]["values"].as_array().unwrap();
+        let count = |name: &str| {
+            providers
+                .iter()
+                .find(|v| v["value"] == name)
+                .map(|v| v["count"].as_u64().unwrap())
+        };
+        assert_eq!(count("alpha"), Some(3));
+        assert_eq!(count("beta"), Some(2), "beta counted once per row: {providers:?}");
     }
 
     #[test]
@@ -3267,6 +4199,19 @@ mod observability_tests {
         assert_eq!((total, page[0].ts_ms), (1, 3));
         let (page, total) = audit_page(&rows, &query("/v1/audit"), 4, 10);
         assert_eq!((total, page.len()), (6, 2));
+        // Facets exclude their own dimension: filtering to one action
+        // still counts the other; ok facet respects the action filter.
+        let facets = super::audit_facets_ring(
+            &rows,
+            &query("/v1/audit?action=key.create"),
+        );
+        let mut action = facets.action.clone();
+        action.sort();
+        assert_eq!(
+            action,
+            vec![("combo.upsert".to_string(), 3), ("key.create".to_string(), 3)]
+        );
+        assert_eq!(facets.ok, vec![("true".to_string(), 3)]);
     }
 }
 
@@ -3276,6 +4221,7 @@ mod combo_log_filter_tests {
 
     fn row(id: usize, combo: Option<&str>) -> RequestLogEntry {
         RequestLogEntry {
+            id: String::new(),
             ts_ms: id as u128,
             model: combo.unwrap_or("m").to_string(),
             combo: combo.map(str::to_string),
@@ -3345,6 +4291,7 @@ mod combo_attribution_tests {
 
     fn entry(model: &str, combo: Option<&str>, combo_known: bool) -> RequestLogEntry {
         RequestLogEntry {
+            id: String::new(),
             ts_ms: 0,
             model: model.to_string(),
             combo: combo.map(str::to_string),
@@ -3528,6 +4475,7 @@ fn analytics_test_entry(
     completion: u64,
 ) -> crate::state::RequestLogEntry {
     crate::state::RequestLogEntry {
+        id: String::new(),
         ts_ms,
         model: routed.unwrap_or("combo-x").into(),
         combo: None,

@@ -233,6 +233,38 @@ impl Backup {
     pub fn is_redacted(&self) -> bool {
         self.mode == "redacted"
     }
+
+    /// This backup narrowed to the named documents, server-side: an
+    /// unselected document (secret-bearing or not) and an unselected
+    /// `history.db` snapshot are dropped before the response is built, so
+    /// they never ride along to be filtered out by the client. Selecting
+    /// `history.db` is the only way it survives the filter. Unknown or
+    /// empty selections are caller errors, matching [`export_filtered`].
+    pub fn filtered(&self, documents: &[String]) -> Result<Backup, String> {
+        if documents.is_empty() {
+            return Err("documents filter must name at least one document".to_string());
+        }
+        for name in documents {
+            if name != HISTORY_DB_DOCUMENT && !TRACKED.iter().any(|t| t.name == name) {
+                return Err(format!("unknown document \"{name}\" in documents filter"));
+            }
+        }
+        if self.is_redacted() && documents.iter().any(|name| name == HISTORY_DB_DOCUMENT) {
+            return Err(
+                "history.db cannot be included in a redacted export (history rows \
+                 carry requester names and client IPs); use a full export"
+                    .to_string(),
+            );
+        }
+        let mut narrowed = self.clone();
+        narrowed
+            .files
+            .retain(|file| documents.iter().any(|name| name == &file.name));
+        if !documents.iter().any(|name| name == HISTORY_DB_DOCUMENT) {
+            narrowed.history_db = None;
+        }
+        Ok(narrowed)
+    }
 }
 
 /// Read every tracked document from `data_dir` into a [`Backup`].
@@ -1854,6 +1886,37 @@ mod backup_tests {
             .unwrap_err()
             .contains("unknown document"));
         assert!(export_filtered(dir.path(), false, Some(&[])).is_err());
+    }
+
+    #[test]
+    fn filtered_backup_drops_unselected_secrets_and_history() {
+        let dir = data_dir_with(&[
+            ("settings.json", SETTINGS_JSON),
+            ("provider-connections.json", CONNECTIONS_JSON),
+        ]);
+        seed_history_db(dir.path());
+        let full = export(dir.path(), false).unwrap();
+        assert!(full.history_db.is_some());
+
+        // Only settings selected: the secret document and the history
+        // snapshot must not ride along.
+        let narrowed = full.filtered(&["settings.json".to_string()]).unwrap();
+        assert_eq!(narrowed.files.len(), 1);
+        assert!(narrowed.file("provider-connections.json").is_none());
+        assert!(narrowed.history_db.is_none());
+
+        // history.db survives only when explicitly selected.
+        let with_db = full
+            .filtered(&["settings.json".to_string(), HISTORY_DB_DOCUMENT.to_string()])
+            .unwrap();
+        assert!(with_db.history_db.is_some());
+
+        assert!(full.filtered(&[]).is_err());
+        assert!(full.filtered(&["mystery.json".to_string()]).is_err());
+        let redacted = export(dir.path(), true).unwrap();
+        assert!(redacted
+            .filtered(&[HISTORY_DB_DOCUMENT.to_string()])
+            .is_err());
     }
 
     #[test]
