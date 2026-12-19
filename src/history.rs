@@ -146,6 +146,13 @@ pub struct HistoryRecord {
     pub stream: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_reason: Option<String>,
+    /// Dedupe identity for rows imported from another gateway
+    /// (`ts-import:<sha256>`); `None` for native rows. Unique when set,
+    /// so re-importing the same backup inserts nothing twice, and
+    /// retention pruning exempts imported rows (explicitly restored
+    /// history must not vanish at the next boot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
 }
 
 impl HistoryRecord {
@@ -181,6 +188,7 @@ impl HistoryRecord {
             neurons: entry.neurons,
             stream: entry.stream,
             selection_reason: entry.selection_reason.clone(),
+            source_key: None,
         }
     }
 
@@ -677,6 +685,7 @@ const HISTORY_COLUMNS: &[(&str, &str)] = &[
     ("neurons", "REAL NOT NULL DEFAULT 0"),
     ("stream", "INTEGER NOT NULL DEFAULT 0"),
     ("selection_reason", "TEXT"),
+    ("source_key", "TEXT"),
 ];
 
 fn ensure_schema(conn: &Connection) -> DbResult<()> {
@@ -718,6 +727,8 @@ fn ensure_schema(conn: &Connection) -> DbResult<()> {
              ON history (provider, ts_ms);
          CREATE INDEX IF NOT EXISTS history_combo_ts
              ON history (combo, ts_ms);
+         CREATE UNIQUE INDEX IF NOT EXISTS history_source_key
+             ON history (source_key) WHERE source_key IS NOT NULL;
          CREATE INDEX IF NOT EXISTS audit_ts ON audit (ts_ms);
          CREATE INDEX IF NOT EXISTS audit_action_ts ON audit (action, ts_ms);",
     )?;
@@ -939,9 +950,9 @@ const INSERT_HISTORY: &str = "INSERT OR IGNORE INTO history (
     account, requester, endpoint, reasoning_effort, client_ip, status,
     latency_ms, tokens_saved, compressed, prompt_tokens, completion_tokens,
     cache_read_tokens, cache_write_tokens, reasoning_tokens, neurons,
-    stream, selection_reason
+    stream, selection_reason, source_key
 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,\
-?18,?19,?20,?21,?22,?23,?24,?25,?26)";
+?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)";
 
 /// Insert one history row; `true` when a row landed, `false` when the
 /// `(boot, seq)` unique index absorbed a duplicate.
@@ -975,6 +986,7 @@ fn insert_history(conn: &Connection, r: &HistoryRecord) -> rusqlite::Result<bool
             r.neurons,
             r.stream as i64,
             r.selection_reason,
+            r.source_key,
         ],
     )?;
     Ok(n > 0)
@@ -999,7 +1011,7 @@ const HISTORY_SELECT: &str = "SELECT v, seq, boot, ts_ms, model, combo, \
     reasoning_effort, client_ip, status, latency_ms, tokens_saved, \
     compressed, prompt_tokens, completion_tokens, cache_read_tokens, \
     cache_write_tokens, reasoning_tokens, neurons, stream, \
-    selection_reason FROM history";
+    selection_reason, source_key FROM history";
 
 fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<HistoryRecord> {
     let ts_ms = u128_of(row.get(3)?);
@@ -1031,6 +1043,7 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<HistoryRecord> {
         neurons: row.get(23)?,
         stream: row.get::<_, i64>(24)? != 0,
         selection_reason: row.get(25)?,
+        source_key: row.get(26)?,
     })
 }
 
@@ -1180,7 +1193,7 @@ fn query_audit_page(
 /// its fixed one. Returns total rows deleted.
 fn prune_db(conn: &Connection, retention_days: u64) -> rusqlite::Result<u64> {
     let history = conn.execute(
-        "DELETE FROM history WHERE ts_ms < ?1",
+        "DELETE FROM history WHERE ts_ms < ?1 AND source_key IS NULL",
         [window_cutoff_ms(retention_days)],
     )?;
     let audit = conn.execute(
@@ -1256,6 +1269,7 @@ fn run_sqlite_writer(
                         record.neurons,
                         record.stream as i64,
                         record.selection_reason,
+                        record.source_key,
                     ])? as u64;
                 }
             }
@@ -1330,6 +1344,110 @@ fn run_sqlite_writer(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Imported usage history (TypeScript gateway migration)
+// ---------------------------------------------------------------------------
+
+/// Existing history row count plus how many of `source_keys` are already
+/// present, for an import preview. Read-only: a dry run must not create
+/// or migrate `history.db`. A missing database/table/column reads as
+/// zero — the apply path creates what it needs.
+pub fn history_import_preview(
+    data_dir: &Path,
+    source_keys: &[String],
+) -> Result<(usize, usize), String> {
+    let path = data_dir.join(DB_FILE);
+    if !path.exists() {
+        return Ok((0, 0));
+    }
+    let conn = Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("history.db could not be opened: {e}"))?;
+    let has_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| format!("history.db could not be read: {e}"))?
+        .unwrap_or(false);
+    if !has_table {
+        return Ok((0, 0));
+    }
+    let existing: i64 = conn
+        .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+        .map_err(|e| format!("history.db could not be read: {e}"))?;
+    let has_source_key: bool = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(history)")
+            .map_err(|e| format!("history.db could not be read: {e}"))?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("history.db could not be read: {e}"))?;
+        let mut found = false;
+        for col in cols {
+            if col.map_err(|e| format!("history.db could not be read: {e}"))? == "source_key" {
+                found = true;
+            }
+        }
+        found
+    };
+    if !has_source_key || source_keys.is_empty() {
+        return Ok((existing.max(0) as usize, 0));
+    }
+    // Chunked IN lists keep parameter counts bounded on huge imports.
+    let mut duplicates = 0usize;
+    for chunk in source_keys.chunks(500) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT COUNT(*) FROM history WHERE source_key IN ({marks})");
+        let n: i64 = conn
+            .query_row(&sql, rusqlite::params_from_iter(chunk.iter()), |r| r.get(0))
+            .map_err(|e| format!("history.db could not be read: {e}"))?;
+        duplicates += n.max(0) as usize;
+    }
+    Ok((existing.max(0) as usize, duplicates))
+}
+
+/// Insert imported usage rows in one transaction. Merge keeps existing
+/// rows and dedupes on `source_key`; replace deletes existing history
+/// rows first (audit is untouched either way). Returns
+/// `(inserted, duplicates, deleted)`. Safe against the live writer:
+/// WAL + busy timeout arbitrate, same as audit inserts.
+pub fn import_history_rows(
+    data_dir: &Path,
+    records: &[HistoryRecord],
+    replace: bool,
+) -> Result<(usize, usize, usize), String> {
+    let path = data_dir.join(DB_FILE);
+    let conn = open_connection(&path)
+        .map_err(|e| format!("history.db could not be opened for import: {e}"))?;
+    ensure_schema(&conn).map_err(|e| format!("history.db schema failed: {e}"))?;
+    let _ = crate::set_file_mode_600(&path);
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("history import transaction failed: {e}"))?;
+    let deleted = if replace {
+        tx.execute("DELETE FROM history", [])
+            .map_err(|e| format!("history replace failed: {e}"))?
+    } else {
+        0
+    };
+    let mut inserted = 0usize;
+    for record in records {
+        if insert_history(&tx, record)
+            .map_err(|e| format!("history import insert failed: {e}"))?
+        {
+            inserted += 1;
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("history import commit failed: {e}"))?;
+    Ok((inserted, records.len() - inserted, deleted))
 }
 
 // ---------------------------------------------------------------------------

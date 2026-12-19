@@ -2746,6 +2746,7 @@ PAGES.storage = {
     const sqlCountLabels = [
       ['provider_connections', 'provider accounts'], ['provider_nodes', 'provider nodes'],
       ['combos', 'combos'], ['api_keys', 'API keys'], ['settings', 'settings'],
+      ['usage_history', 'usage rows'],
     ];
     const sqlUpdateButtons = () => {
       const hasFile = !!pendingSqliteFile;
