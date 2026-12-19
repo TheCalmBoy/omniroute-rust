@@ -931,7 +931,8 @@ fn u64_of(v: i64) -> u64 {
 }
 
 /// Open one connection with the spike's pragmas: WAL, synchronous=NORMAL,
-/// 4 MB page cache (RSS budget), busy timeout for the writer/reader pair.
+/// 1 MB page cache (RSS budget: writer + shared + up to four pooled
+/// readers each carry one), busy timeout for the writer/reader pair.
 fn open_connection(path: &Path) -> DbResult<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;

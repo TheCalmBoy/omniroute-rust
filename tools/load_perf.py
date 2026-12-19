@@ -198,13 +198,50 @@ def seed(data_dir, accounts, models_per, history_rows, mock_port):
         " prompt_tokens, completion_tokens, cache_read_tokens,"
         " cache_write_tokens, reasoning_tokens)"
         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    # Full production schema, not a subset: the gate measures
+    # warm steady state, and seeding without the newer indexes /
+    # log_facets made boot run one-time migrations (index builds
+    # + facet backfill over 400k rows) whose retained arena
+    # inflated warm RSS by ~60MB.
     db.executescript(
         """
         CREATE UNIQUE INDEX history_boot_seq ON history (boot, seq);
         CREATE INDEX history_ts ON history (ts_ms);
         CREATE INDEX history_provider_ts ON history (provider, ts_ms);
         CREATE INDEX history_combo_ts ON history (combo, ts_ms);
+        CREATE INDEX history_status_ts ON history (status, ts_ms);
+        CREATE INDEX history_endpoint_ts ON history (endpoint, ts_ms);
+        CREATE INDEX history_log_facets
+            ON history (provider, combo, endpoint, status, stream, ts_ms);
+        CREATE UNIQUE INDEX history_source_key
+            ON history (source_key) WHERE source_key IS NOT NULL;
         CREATE INDEX audit_ts ON audit (ts_ms);
+        CREATE INDEX audit_action_ts ON audit (action, ts_ms);
+        CREATE TABLE log_facets (
+            provider TEXT NOT NULL, combo TEXT NOT NULL,
+            endpoint TEXT NOT NULL, status INTEGER NOT NULL,
+            stream INTEGER NOT NULL, n INTEGER NOT NULL,
+            PRIMARY KEY (provider, combo, endpoint, status, stream));
+        INSERT INTO log_facets
+            SELECT coalesce(provider,''), coalesce(combo,''), endpoint,
+                   status, stream, COUNT(*)
+            FROM history GROUP BY 1,2,3,4,5;
+        CREATE TRIGGER history_log_facets_ins
+        AFTER INSERT ON history BEGIN
+            INSERT INTO log_facets VALUES (
+                coalesce(NEW.provider,''), coalesce(NEW.combo,''),
+                NEW.endpoint, NEW.status, NEW.stream, 1)
+            ON CONFLICT(provider, combo, endpoint, status, stream)
+            DO UPDATE SET n = n + 1;
+        END;
+        CREATE TRIGGER history_log_facets_del
+        AFTER DELETE ON history BEGIN
+            UPDATE log_facets SET n = n - 1
+            WHERE provider = coalesce(OLD.provider,'')
+              AND combo = coalesce(OLD.combo,'')
+              AND endpoint = OLD.endpoint AND status = OLD.status
+              AND stream = OLD.stream;
+        END;
         """
     )
     db.commit()
