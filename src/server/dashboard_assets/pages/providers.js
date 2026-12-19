@@ -103,6 +103,8 @@
 .pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-3);padding:var(--sp-3) var(--sp-4)}
 .pv2-acct{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:flex;flex-direction:column;gap:var(--sp-2);height:100%;background:var(--color-surface)} .pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end;flex-wrap:nowrap}
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
+.pv2-acct.off,.pv2-row.off{opacity:.55;filter:grayscale(.7)}
+.pv2-acct.off:hover,.pv2-acct.off:focus-within,.pv2-row.off:hover,.pv2-row.off:focus-within{opacity:.85;filter:grayscale(.3)}
 .pv2-acct-top{display:flex;gap:var(--sp-2);align-items:flex-start}
 .pv2-uq{display:grid;gap:var(--sp-3)} .pv2-uq table{width:100%;border-collapse:collapse;font-size:var(--fs-2)} .pv2-uq th,.pv2-uq td{padding:6px 8px;border-bottom:1px solid var(--table-cell-border);text-align:left;vertical-align:top} .pv2-uq td.num,.pv2-uq th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .pv2-uq .mono{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .pv2-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--table-cell-border)}
@@ -1299,7 +1301,7 @@
           say('Proxy set: ' + (px.name || px.id)); reload(); });
         const row = (c, i) => { const st = rowStatus(c, p);
           const models = cModels(c).length, synced = arr(c.syncedModels || c.synced_models).length;
-          return html`<div class=${'pv2-row' + (sel.has(c.id) ? ' sel' : '')} key=${c.id}>
+          return html`<div class=${'pv2-row' + (sel.has(c.id) ? ' sel' : '') + (c.enabled ? '' : ' off')} key=${c.id}>
             <input type="checkbox" checked=${sel.has(c.id)} aria-label=${'Select ' + (c.name || c.id)}
               onChange=${() => toggleSel(c.id)} />
             <div class="pv2-row-sub" aria-label="Priority">
@@ -1343,7 +1345,7 @@
           </div>`; };
         const acctCard = (c) => { const st = rowStatus(c, p);
           const models2 = cModels(c).length + arr(c.syncedModels || c.synced_models).length;
-          return html`<article class=${'pv2-acct' + (sel.has(c.id) ? ' sel' : '')} key=${c.id}>
+          return html`<article class=${'pv2-acct' + (sel.has(c.id) ? ' sel' : '') + (c.enabled ? '' : ' off')} key=${c.id}>
             <div class="pv2-acct-top">
               <input type="checkbox" checked=${sel.has(c.id)} aria-label=${'Select ' + (c.name || c.id)}
                 onChange=${() => toggleSel(c.id)} />

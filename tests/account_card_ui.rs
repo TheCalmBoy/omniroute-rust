@@ -48,3 +48,13 @@ fn full_api_keys_are_a_settings_toggle_and_copyable_on_cards() {
         "copy toast must not echo the key"
     );
 }
+
+const KEYS_JS: &str = include_str!("../src/server/dashboard_assets/pages/keys.js");
+
+#[test]
+fn disabled_keys_are_greyed_out() {
+    assert!(PROVIDERS_JS.contains(".pv2-acct.off,.pv2-row.off{opacity:.55;filter:grayscale(.7)}"));
+    assert_eq!(PROVIDERS_JS.matches("(c.enabled ? '' : ' off')").count(), 2);
+    assert!(KEYS_JS.contains(".keys-off { opacity: .55; filter: grayscale(.7); }"));
+    assert!(KEYS_JS.contains("k.enabled ? '' : 'keys-off'"));
+}
