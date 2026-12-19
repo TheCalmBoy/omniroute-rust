@@ -181,3 +181,30 @@ async fn sqlite_import_blocks_without_key_and_imports_with_it() {
     assert!(conns.contains("sk-http-imported-key"), "{conns}");
     assert!(!conns.contains("enc:v1:"));
 }
+
+#[tokio::test]
+async fn unified_restore_detects_sqlite_by_magic_and_cleans_temp() {
+    // Pedro's TS database is 1 GB: the cap must clear it, and restore must
+    // stream to disk rather than hold the body in RAM.
+    assert_eq!(omniroute_rust::server::sqlite_import::MAX_SQLITE_BYTES, 0); // unlimited
+    let gw = spawn().await;
+    let token = gw.login().await;
+    let res = reqwest::Client::new()
+        .post(format!("{}/v1/backup/restore?dry_run=1&mode=merge", gw.base))
+        .bearer_auth(&token)
+        .header("content-type", "application/octet-stream")
+        .body(fixture_db())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let report: Value = res.json().await.unwrap();
+    assert_eq!(report["format"], "sqlite");
+    assert_eq!(report["blocked"], true);
+    let leftovers: Vec<_> = std::fs::read_dir(gw.dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".restore-upload-"))
+        .collect();
+    assert!(leftovers.is_empty(), "temp upload not cleaned: {leftovers:?}");
+}
