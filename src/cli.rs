@@ -155,10 +155,47 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     let listener = listener.tap_io(|stream| {
         let _ = stream.set_nodelay(true);
     });
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("server run")?;
+    // SIGTERM/SIGINT: stop accepting, drain in-flight requests for up to
+    // the grace period, then force-close whatever is left (a long-lived
+    // SSE stream must not hang shutdown until the supervisor SIGKILLs us
+    // and the flush below never runs). A second signal forces immediate
+    // exit. Contract: catchup/TAURI-HEALTH-CONTRACT.md.
+    let grace = shutdown_grace();
+    let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
+    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
+    let (force_tx, force_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!(
+            "shutdown signal received; draining in-flight requests for up to {}s",
+            grace.as_secs()
+        );
+        let _ = graceful_tx.send(());
+        let _ = drain_tx.send(());
+        shutdown_signal().await;
+        tracing::warn!("second shutdown signal; forcing exit now");
+        let _ = force_tx.send(());
+        // Hold the senders so a dropped channel can never look like a signal.
+        std::future::pending::<()>().await;
+    });
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = graceful_rx.await;
+    });
+    let (outcome, result) = run_server_with_drain(server, drain_rx, force_rx, grace).await;
+    match outcome {
+        DrainOutcome::Clean => {
+            result.expect("clean outcome carries the server result").context("server run")?;
+        }
+        DrainOutcome::Forced => {
+            tracing::warn!(
+                "drain grace elapsed or forced; closing remaining connections and exiting"
+            );
+        }
+    }
     // Flush the last few seconds of budget accounting before leaving; the
     // background saver already wrote the rest.
     let _ = crate::opencode_free_budget::save_disk(&state.config.data_dir);
@@ -189,6 +226,65 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+/// How long SIGTERM drain may take before connections are force-closed.
+/// Default 10s; `OMNIROUTE_SHUTDOWN_GRACE_SECONDS` overrides (0–60).
+/// Supervisors (Tauri shell, systemd) must wait at least this long after
+/// SIGTERM before SIGKILL, or the final state flush is lost.
+pub fn shutdown_grace() -> Duration {
+    parse_shutdown_grace(std::env::var("OMNIROUTE_SHUTDOWN_GRACE_SECONDS").ok().as_deref())
+}
+
+fn parse_shutdown_grace(raw: Option<&str>) -> Duration {
+    const DEFAULT_SECS: u64 = 10;
+    let secs = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SECS)
+        .min(60);
+    Duration::from_secs(secs)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DrainOutcome {
+    /// Server finished on its own (all connections drained, or it errored).
+    Clean,
+    /// Grace elapsed / second signal: caller drops the server and exits.
+    Forced,
+}
+
+/// Run `server` (already wired with graceful shutdown) until it finishes,
+/// the drain grace elapses after `drain_started`, or `force` fires —
+/// whichever comes first. On `Forced` the server future is dropped;
+/// the caller flushes state and returns from `main`, which closes any
+/// connection tasks still running.
+async fn run_server_with_drain<S>(
+    server: S,
+    drain_started: tokio::sync::oneshot::Receiver<()>,
+    force: tokio::sync::oneshot::Receiver<()>,
+    grace: Duration,
+) -> (DrainOutcome, Option<<S as std::future::IntoFuture>::Output>)
+where
+    S: std::future::IntoFuture,
+{
+    let server = server.into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        out = &mut server => (DrainOutcome::Clean, Some(out)),
+        _ = async {
+            // A dropped sender is not a signal: wait forever instead.
+            if drain_started.await.is_ok() {
+                tokio::time::sleep(grace).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => (DrainOutcome::Forced, None),
+        _ = async {
+            if force.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        } => (DrainOutcome::Forced, None),
     }
 }
 
@@ -245,11 +341,18 @@ pub async fn stop() -> anyhow::Result<()> {
         if !out.success() {
             return Err(anyhow!("failed to signal process {pid}"));
         }
-        for _ in 0..50 {
-            if !pid_alive(pid) {
-                break;
-            }
+        // Wait out the gateway's full drain grace (plus flush time)
+        // before declaring it stopped; never claim success while the
+        // process is still alive.
+        let deadline = std::time::Instant::now() + shutdown_grace() + Duration::from_secs(5);
+        while pid_alive(pid) && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if pid_alive(pid) {
+            return Err(anyhow!(
+                "process {pid} still running after SIGTERM + {}s grace; not stopped",
+                shutdown_grace().as_secs()
+            ));
         }
     }
     #[cfg(windows)]
@@ -513,4 +616,129 @@ pub fn reset_password(password: Option<String>, password_stdin: bool) -> anyhow:
     println!("  record: {}", data_dir.join("dashboard-auth.json").display());
     println!("  restart the gateway for the new password to take effect if it is already running");
     Ok(())
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn shutdown_grace_parsing() {
+        assert_eq!(parse_shutdown_grace(None), Duration::from_secs(10));
+        assert_eq!(parse_shutdown_grace(Some("3")), Duration::from_secs(3));
+        assert_eq!(parse_shutdown_grace(Some(" 0 ")), Duration::from_secs(0));
+        assert_eq!(parse_shutdown_grace(Some("9999")), Duration::from_secs(60));
+        assert_eq!(parse_shutdown_grace(Some("soon")), Duration::from_secs(10));
+    }
+
+    /// Real axum server with /slow (300ms) and /hang (30s) handlers,
+    /// wired exactly like `serve`: graceful shutdown on one channel,
+    /// drain deadline + force via `run_server_with_drain`.
+    async fn spawn_drain_server(
+        grace: Duration,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<DrainOutcome>,
+    ) {
+        let app = axum::Router::new()
+            .route("/slow", axum::routing::get(|| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                "done"
+            }))
+            .route("/hang", axum::routing::get(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                "never"
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
+        let (force_tx, force_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = graceful_rx.await;
+        });
+        let task = tokio::spawn(async move {
+            let (outcome, _) = run_server_with_drain(server, drain_rx, force_rx, grace).await;
+            outcome
+        });
+        // One sender drives both graceful shutdown and the drain clock,
+        // mirroring the signal task in `serve`.
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if signal_rx.await.is_ok() {
+                let _ = graceful_tx.send(());
+                let _ = drain_tx.send(());
+            }
+            std::future::pending::<()>().await;
+        });
+        (addr, signal_tx, force_tx, task)
+    }
+
+    async fn raw_get(addr: std::net::SocketAddr, path: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(format!("GET {path} HTTP/1.0\r\nHost: {addr}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut buf = String::new();
+        let _ = stream.read_to_string(&mut buf).await;
+        buf
+    }
+
+    #[tokio::test]
+    async fn sigterm_drain_lets_inflight_request_finish() {
+        let (addr, signal, _force, server) =
+            spawn_drain_server(Duration::from_secs(5)).await;
+        let request = tokio::spawn(raw_get(addr, "/slow"));
+        tokio::time::sleep(Duration::from_millis(50)).await; // in-flight
+        let _ = signal.send(());
+        let response = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("in-flight request must not be cut by SIGTERM drain")
+            .unwrap();
+        assert!(response.contains("200"), "{response}");
+        assert!(response.contains("done"), "{response}");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server exits after drain")
+            .unwrap();
+        assert_eq!(outcome, DrainOutcome::Clean);
+    }
+
+    #[tokio::test]
+    async fn sigterm_drain_forces_exit_after_grace_despite_hanging_stream() {
+        let (addr, signal, _force, server) =
+            spawn_drain_server(Duration::from_millis(150)).await;
+        let _request = tokio::spawn(raw_get(addr, "/hang"));
+        tokio::time::sleep(Duration::from_millis(50)).await; // in-flight, hanging
+        let started = std::time::Instant::now();
+        let _ = signal.send(());
+        let outcome = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("drain must not hang on a long-lived stream")
+            .unwrap();
+        assert_eq!(outcome, DrainOutcome::Forced);
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn second_signal_forces_immediate_exit() {
+        let (addr, signal, force, server) =
+            spawn_drain_server(Duration::from_secs(60)).await;
+        let _request = tokio::spawn(raw_get(addr, "/hang"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = signal.send(());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = std::time::Instant::now();
+        let _ = force.send(());
+        let outcome = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("second signal must force exit")
+            .unwrap();
+        assert_eq!(outcome, DrainOutcome::Forced);
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
 }
