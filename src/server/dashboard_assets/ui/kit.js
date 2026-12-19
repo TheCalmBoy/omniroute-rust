@@ -446,16 +446,17 @@ export function useApi(path, deps = []) {
     // Shared GET cache with app.js api(): in-flight dedupe + 10s TTL.
     // reload() (nonce > 0) bypasses the read so Refresh really refreshes.
     const cache = (window.__apiCache = window.__apiCache || new Map());
-    const hit = nonce === 0 ? cache.get(path) : null;
-    const promise = hit && Date.now() - hit.at < 10000
+    const hit = cache.get(path);
+    const fresh = nonce === 0 && hit && Date.now() - hit.at < 10000;
+    const promise = fresh
       ? hit.promise
       : fetch(path, { headers }).then((r) => {
           if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
           return r.json();
         });
-    if (!hit || Date.now() - hit.at >= 10000) {
+    if (!fresh) {
       cache.set(path, { at: Date.now(), promise });
-      promise.catch(() => cache.delete(path));
+      promise.catch(() => { if (cache.get(path)?.promise === promise) cache.delete(path); });
     }
     promise
       .then((data) => { if (alive) setState({ data, error: null, loading: false }); })
