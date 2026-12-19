@@ -293,3 +293,163 @@ async fn connected_state_matches_connections_by_id_and_base_url_host() {
         .iter()
         .all(|p| p["connected"] == true && p["enabledConnections"].as_u64().unwrap() >= 1));
 }
+
+#[tokio::test]
+async fn catalog_browsing_chips_pagination_and_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = spawn(test_state(dir.path().to_path_buf())).await;
+    let client = reqwest::Client::new();
+
+    // Grid summaries: no model rosters, but tags/capabilities/quota and
+    // facet counts for chips are all present without any search term.
+    let (status, body) = get(
+        &client,
+        &format!("{gw}/v1/free-catalog?includeModels=false&limit=5&offset=0&sort=name"),
+        Some(MASTER),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let providers = body["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 5);
+    assert!(providers.iter().all(|p| p["models"].as_array().unwrap().is_empty()));
+    assert!(providers.iter().all(|p| p["activeModelCount"].as_u64().unwrap() >= 1));
+    assert!(providers.iter().all(|p| p["tags"].is_array()
+        && p["capabilities"].is_object()
+        && p["quota"].is_object()
+        && p["region"].is_null()));
+    let meta = &body["meta"];
+    assert!(meta["totalCount"].as_u64().unwrap() >= 90);
+    assert_eq!(meta["returnedCount"], 5);
+    assert_eq!(meta["limit"], 5);
+    assert_eq!(meta["offset"], 0);
+    assert_eq!(meta["hasMore"], true);
+    assert!(meta["facets"]["categories"]["permanent"].as_u64().unwrap() > 50);
+    assert!(meta["facets"]["tags"]["key-required"].as_u64().unwrap() > 0);
+    assert!(meta["facets"]["keyRequired"]["unknown"].as_u64().unwrap() > 0);
+    assert!(meta["facets"]["cardRequired"]["false"].as_u64().unwrap() > 0);
+    assert!(meta["facets"]["capabilities"]["vision"].as_u64().unwrap() > 0);
+
+    // Pages are disjoint and together cover the filtered total.
+    let (_, page2) = get(
+        &client,
+        &format!("{gw}/v1/free-catalog?includeModels=false&limit=5&offset=5&sort=name"),
+        Some(MASTER),
+    )
+    .await;
+    let ids1: Vec<&str> = providers.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    let ids2: Vec<&str> = page2["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert!(ids1.iter().all(|id| !ids2.contains(id)), "{ids1:?} vs {ids2:?}");
+
+    // Chip stacking: category OR, tag/capability AND, known values only.
+    let (status, body) = get(
+        &client,
+        &format!("{gw}/v1/free-catalog?category=trial,credits&includeModels=false"),
+        Some(MASTER),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body["providers"].as_array().unwrap().iter().all(|p| {
+        p["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "trial" || c == "credits")
+    }));
+    let (status, body) = get(
+        &client,
+        &format!("{gw}/v1/free-catalog?tag=permanent,vision&capability=vision&cardRequired=false&includeModels=false"),
+        Some(MASTER),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body["providers"].as_array().unwrap().iter().all(|p| {
+        p["capabilities"]["vision"] == true && p["cardRequired"] == false
+    }));
+
+    // Invalid chip/pagination values are 400s, not empty grids.
+    for bad in [
+        "limit=0",
+        "limit=501",
+        "offset=-1",
+        "sort=popular",
+        "capability=telepathy",
+        "keyRequired=maybe",
+        "cardRequired=maybe",
+        "tos=shrug",
+        "authType=smoke-signal",
+        "minContext=0",
+        "includeModels=perhaps",
+    ] {
+        let (status, _) = get(&client, &format!("{gw}/v1/free-catalog?{bad}"), Some(MASTER)).await;
+        assert_eq!(status, 400, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn catalog_detail_quota_card_and_base_url_are_honest_unknowns() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = spawn(test_state(dir.path().to_path_buf())).await;
+    let client = reqwest::Client::new();
+
+    // Agnes: retired in the TS source, description claims no card, no
+    // quota numbers anywhere, catalog base URL absent but the gateway
+    // registry knows the endpoint. Every unknown is null + reason.
+    let (status, body) = get(
+        &client,
+        &format!("{gw}/v1/free-catalog/providers/agnes"),
+        Some(MASTER),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let agnes = &body["provider"];
+    assert_eq!(agnes["status"], "discontinued");
+    assert_eq!(agnes["cardRequired"], false);
+    assert_eq!(agnes["keyRequired"], true);
+    assert!(agnes["baseUrl"].is_null());
+    assert_eq!(agnes["resolvedBaseUrlSource"], "registry");
+    assert!(agnes["resolvedBaseUrl"]
+        .as_str()
+        .unwrap()
+        .contains("agnes-ai.com"));
+    assert!(agnes["baseUrlUnknownReason"].is_null());
+    let quota = &agnes["quota"];
+    assert!(quota["tokensPerDay"].is_null());
+    assert!(quota["requestsPerDay"].is_null());
+    assert!(quota["requestsPerMinute"].is_null());
+    assert_eq!(quota["resetPeriods"].as_array().unwrap().len(), 0);
+    assert!(quota["unknownReason"].as_str().unwrap().contains("retired"));
+
+    // A provider neither source nor registry can place: resolved URL
+    // is null and the reason tells the operator what to do.
+    let (status, body) = get(
+        &client,
+        &format!("{gw}/v1/free-catalog/providers/100milionseek"),
+        Some(MASTER),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["provider"]["resolvedBaseUrlSource"], "catalog");
+    assert_eq!(body["provider"]["cardRequired"], false);
+
+    let (_, body) = get(
+        &client,
+        &format!("{gw}/v1/free-catalog?includeModels=false&limit=500"),
+        Some(MASTER),
+    )
+    .await;
+    let unplaced: Vec<&Value> = body["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["resolvedBaseUrl"].is_null())
+        .collect();
+    assert!(!unplaced.is_empty(), "some active providers have no verifiable base URL");
+    assert!(unplaced
+        .iter()
+        .all(|p| p["baseUrlUnknownReason"].as_str().is_some_and(|r| !r.is_empty())));
+}

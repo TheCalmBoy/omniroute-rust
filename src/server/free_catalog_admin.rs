@@ -3,8 +3,13 @@
 //! `docs/free-provider-catalog.md` for the full contract
 //! the dashboard catalog page builds against).
 //!
-//! * `GET /v1/free-catalog` — merged provider list, filterable by
-//!   `search`, `category`, `status`, `authType`, `source`, `connected`.
+//! * `GET /v1/free-catalog` — merged provider list, browsable by
+//!   filter chips (`category`, `tag`, `capability`, `tos`, `gate`,
+//!   `noGate`, `freeType`, `keyRequired`, `minContext`, `authType`,
+//!   `source`, `connected`, `status`), sortable (`sort`) and
+//!   paginated (`limit`/`offset`); `includeModels=false` returns
+//!   grid-card summaries without the model rosters. Chip counts ride
+//!   in `meta.facets`. Full contract: `docs/free-provider-catalog.md`.
 //! * `GET /v1/free-catalog/providers/{id}` — one provider, all models
 //!   (including discontinued, with `disabledBy` provenance).
 //! * `GET /v1/free-catalog/meta` — counts, sources/attribution, layer
@@ -26,8 +31,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::free_catalog::{
-    is_stale, merged_from_data_dir, query, today_iso, CatalogProvider, CatalogQuery,
-    MergedCatalog,
+    has_capability, is_stale, key_required, merged_from_data_dir, provider_capabilities,
+    provider_free_types, provider_quota, provider_tags, query, region_gated,
+    sort_providers, today_iso,
+    CatalogProvider, CatalogQuery, MergedCatalog,
 };
 use crate::state::AppState;
 
@@ -78,12 +85,15 @@ pub(crate) fn connection_state(
 
 /// Render one provider with the runtime annotations the dashboard needs.
 /// `include_discontinued_models` false trims retired models from list
-/// payloads; counts always describe the full entry.
+/// payloads; `include_models` false empties `models` for grid-card
+/// summaries (detail endpoint fetches the roster). Counts, tags and
+/// capability rollups always describe the full entry either way.
 pub(crate) fn render_provider(
     state: &AppState,
     provider: &CatalogProvider,
     connections: &[crate::server::providers_admin::ProviderConnection],
     include_discontinued_models: bool,
+    include_models: bool,
     today: &str,
 ) -> Value {
     let mut value = serde_json::to_value(provider).unwrap_or_else(|_| json!({}));
@@ -104,7 +114,47 @@ pub(crate) fn render_provider(
     obj.insert("connectionIds".into(), json!(ids));
     obj.insert("enabledConnections".into(), json!(enabled));
     obj.insert("totalConnections".into(), json!(total));
-    if !include_discontinued_models {
+    // Derived browsing fields (see free_catalog::provider_tags): only
+    // stated facts become tags; unknowns stay null / absent.
+    obj.insert("tags".into(), json!(provider_tags(provider)));
+    obj.insert("keyRequired".into(), json!(key_required(provider)));
+    obj.insert(
+        "capabilities".into(),
+        serde_json::to_value(provider_capabilities(provider)).unwrap_or_else(|_| json!({})),
+    );
+    obj.insert("freeTypes".into(), json!(provider_free_types(provider)));
+    obj.insert("region".into(), Value::Null);
+    obj.insert("regionGated".into(), json!(region_gated(provider)));
+    let quota = provider_quota(provider);
+    obj.insert("cardRequired".into(), json!(quota.card_required));
+    obj.insert(
+        "quota".into(),
+        serde_json::to_value(&quota).unwrap_or_else(|_| json!({})),
+    );
+    // Base URL resolution, never guessed: catalog value first, else
+    // the gateway registry's own endpoint for known providers (which
+    // may be a full chat-completions URL, not an API root — onboarding
+    // handles both; the dashboard must not append paths blindly).
+    // `baseUrl` itself stays the catalog value (null when uncatalogued).
+    let registry_base = state.registry.get(&provider.id).map(|e| e.base_url.clone());
+    let (resolved, resolved_source) = match (&provider.base_url, &registry_base) {
+        (Some(url), _) => (Some(url.clone()), Some("catalog")),
+        (None, Some(url)) => (Some(url.clone()), Some("registry")),
+        (None, None) => (None, None),
+    };
+    obj.insert("resolvedBaseUrl".into(), json!(resolved));
+    obj.insert("resolvedBaseUrlSource".into(), json!(resolved_source));
+    obj.insert(
+        "baseUrlUnknownReason".into(),
+        if resolved.is_none() {
+            json!("no base URL in the catalog sources and the provider is not in the gateway registry; the operator must supply one at onboarding")
+        } else {
+            Value::Null
+        },
+    );
+    if !include_models {
+        obj.insert("models".into(), json!([]));
+    } else if !include_discontinued_models {
         if let Some(models) = obj.get_mut("models").and_then(Value::as_array_mut) {
             models.retain(|m| m.get("status").and_then(Value::as_str) == Some("active"));
         }
@@ -112,7 +162,83 @@ pub(crate) fn render_provider(
     value
 }
 
-fn meta(merged: &MergedCatalog, returned: usize, sync_enabled: bool) -> Value {
+/// Chip counts for browsing without search: how many providers carry
+/// each category / tag / capability / gate / posture. Counted over
+/// the providers matching the request's `status` filter only (the
+/// unfiltered browse set), so counts stay stable while other chips
+/// narrow the list. Unknown facts count only in their explicit
+/// `unknown` buckets (`tos`, `keyRequired`), never as a positive tag.
+fn facets(merged: &MergedCatalog, status: &str) -> Value {
+    let mut categories: BTreeMap<String, usize> = BTreeMap::new();
+    let mut auth_types: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tos: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tags: BTreeMap<String, usize> = BTreeMap::new();
+    let mut capabilities: BTreeMap<String, usize> = BTreeMap::new();
+    let mut gates: BTreeMap<String, usize> = BTreeMap::new();
+    let mut free_types: BTreeMap<String, usize> = BTreeMap::new();
+    let mut key_req: BTreeMap<String, usize> = BTreeMap::new();
+    let mut card_req: BTreeMap<String, usize> = BTreeMap::new();
+    for p in merged
+        .providers
+        .iter()
+        .filter(|p| status == "all" || p.status == status)
+    {
+        for c in &p.categories {
+            *categories.entry(c.clone()).or_default() += 1;
+        }
+        *auth_types.entry(p.auth_type.clone()).or_default() += 1;
+        *tos.entry(p.tos.clone().unwrap_or_else(|| "unknown".to_string()))
+            .or_default() += 1;
+        for t in provider_tags(p) {
+            *tags.entry(t).or_default() += 1;
+        }
+        for capability in ["vision", "thinking", "tools", "image", "audio", "video", "embeddings"] {
+            if has_capability(p, capability) {
+                *capabilities.entry(capability.to_string()).or_default() += 1;
+            }
+        }
+        for g in &p.gates {
+            *gates.entry(g.clone()).or_default() += 1;
+        }
+        for t in provider_free_types(p) {
+            *free_types.entry(t).or_default() += 1;
+        }
+        let bucket = match key_required(p) {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        *key_req.entry(bucket.to_string()).or_default() += 1;
+        let bucket = match crate::free_catalog::card_required(p) {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        *card_req.entry(bucket.to_string()).or_default() += 1;
+    }
+    json!({
+        "categories": categories,
+        "authTypes": auth_types,
+        "tos": tos,
+        "tags": tags,
+        "capabilities": capabilities,
+        "gates": gates,
+        "freeTypes": free_types,
+        "keyRequired": key_req,
+        "cardRequired": card_req,
+    })
+}
+
+/// Pagination echo for list responses. `totalCount` is the filtered
+/// count before paging; `returnedCount` is this page. No `limit`
+/// means the whole filtered list (the pre-pagination behaviour).
+struct Page {
+    total: usize,
+    limit: Option<usize>,
+    offset: usize,
+}
+
+fn meta(merged: &MergedCatalog, returned: usize, page: &Page, facet_status: &str, sync_enabled: bool) -> Value {
     let mut by_category: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_status: BTreeMap<String, usize> = BTreeMap::new();
     let mut models_by_category: BTreeMap<String, usize> = BTreeMap::new();
@@ -144,6 +270,11 @@ fn meta(merged: &MergedCatalog, returned: usize, sync_enabled: bool) -> Value {
         "sources": merged.sources,
         "providerCount": merged.providers.len(),
         "returnedCount": returned,
+        "totalCount": page.total,
+        "limit": page.limit,
+        "offset": page.offset,
+        "hasMore": page.offset + returned < page.total,
+        "facets": facets(merged, facet_status),
         "providersByCategory": by_category,
         "providersByStatus": by_status,
         "modelsByCategory": models_by_category,
@@ -161,9 +292,30 @@ fn truthy(value: Option<&String>) -> bool {
     )
 }
 
+/// Comma-separated multi-value parameter, trimmed, empties dropped.
+fn csv(params: &BTreeMap<String, String>, name: &str) -> Vec<String> {
+    params
+        .get(name)
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn invalid(message: String) -> Response {
+    crate::errors::ApiError::new(400, message).into()
+}
+
 /// `GET /v1/free-catalog` — see module docs. Defaults: `status=active`,
-/// discontinued models trimmed. Invalid enum filters are a 400, not an
-/// empty list, so a dashboard typo cannot masquerade as "no providers".
+/// discontinued models trimmed, category-strength order, no pagination
+/// limit. Invalid enum/numeric filters are a 400, not an empty list,
+/// so a dashboard typo cannot masquerade as "no providers". Open
+/// vocabularies (`tag`, `gate`, `noGate`, `freeType`, `source`) are
+/// not validated: an unknown value simply matches nothing.
 pub async fn catalog_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -177,31 +329,121 @@ pub async fn catalog_list(
         .cloned()
         .unwrap_or_else(|| "active".to_string());
     if !["active", "discontinued", "all"].contains(&status.as_str()) {
-        return crate::errors::ApiError::new(
-            400,
-            format!("invalid status filter '{status}' (expected active|discontinued|all)"),
-        )
-        .into();
+        return invalid(format!(
+            "invalid status filter '{status}' (expected active|discontinued|all)"
+        ));
     }
-    if let Some(category) = params.get("category") {
+    let categories = csv(&params, "category");
+    for category in &categories {
         if !["permanent", "keyless", "trial", "credits", "unknown"].contains(&category.as_str()) {
-            return crate::errors::ApiError::new(
-                400,
-                format!(
-                    "invalid category filter '{category}' (expected permanent|keyless|trial|credits|unknown)"
-                ),
-            )
-            .into();
+            return invalid(format!(
+                "invalid category filter '{category}' (expected permanent|keyless|trial|credits|unknown, comma-separated for several)"
+            ));
         }
     }
+    let auth_types = csv(&params, "authType");
+    for auth_type in &auth_types {
+        if !["api-key", "oauth", "none", "cookie", "unknown"].contains(&auth_type.as_str()) {
+            return invalid(format!(
+                "invalid authType filter '{auth_type}' (expected api-key|oauth|none|cookie|unknown, comma-separated for several)"
+            ));
+        }
+    }
+    let tos = csv(&params, "tos");
+    for posture in &tos {
+        if !["ok", "caution", "avoid", "ambiguous", "unknown"].contains(&posture.as_str()) {
+            return invalid(format!(
+                "invalid tos filter '{posture}' (expected ok|caution|avoid|ambiguous|unknown, comma-separated for several)"
+            ));
+        }
+    }
+    let capabilities = csv(&params, "capability");
+    for capability in &capabilities {
+        if !["vision", "thinking", "tools", "text", "image", "audio", "video", "embeddings"]
+            .contains(&capability.as_str())
+        {
+            return invalid(format!(
+                "invalid capability filter '{capability}' (expected vision|thinking|tools|text|image|audio|video|embeddings, comma-separated for several)"
+            ));
+        }
+    }
+    for name in ["keyRequired", "cardRequired"] {
+        if let Some(value) = params.get(name) {
+            if !["true", "false", "unknown"].contains(&value.as_str()) {
+                return invalid(format!(
+                    "invalid {name} filter '{value}' (expected true|false|unknown)"
+                ));
+            }
+        }
+    }
+    let sort = params
+        .get("sort")
+        .cloned()
+        .unwrap_or_else(|| "category".to_string());
+    if !["category", "name", "models", "recent"].contains(&sort.as_str()) {
+        return invalid(format!(
+            "invalid sort '{sort}' (expected category|name|models|recent)"
+        ));
+    }
+    let limit = match params.get("limit") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(limit) if (1..=500).contains(&limit) => Some(limit),
+            _ => {
+                return invalid(format!(
+                    "invalid limit '{raw}' (expected an integer 1-500)"
+                ))
+            }
+        },
+        None => None,
+    };
+    let offset = match params.get("offset") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(offset) => offset,
+            Err(_) => {
+                return invalid(format!(
+                    "invalid offset '{raw}' (expected a non-negative integer)"
+                ))
+            }
+        },
+        None => 0,
+    };
+    let min_context = match params.get("minContext") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                return invalid(format!(
+                    "invalid minContext '{raw}' (expected a positive integer)"
+                ))
+            }
+        },
+        None => None,
+    };
+    let include_models = match params.get("includeModels").map(String::as_str) {
+        None | Some("1") | Some("true") | Some("yes") => true,
+        Some("0") | Some("false") | Some("no") => false,
+        Some(raw) => {
+            return invalid(format!(
+                "invalid includeModels '{raw}' (expected true|false)"
+            ))
+        }
+    };
 
     let merged = merged_from_data_dir(&state.config.data_dir);
     let q = CatalogQuery {
         search: params.get("search").cloned().filter(|s| !s.trim().is_empty()),
-        category: params.get("category").cloned(),
+        categories,
         status: Some(status.clone()),
-        auth_type: params.get("authType").cloned(),
+        auth_types,
         source: params.get("source").cloned(),
+        tags: csv(&params, "tag"),
+        capabilities,
+        tos,
+        gates: csv(&params, "gate"),
+        exclude_gates: csv(&params, "noGate"),
+        free_types: csv(&params, "freeType"),
+        key_required: params.get("keyRequired").cloned(),
+        card_required: params.get("cardRequired").cloned(),
+        min_context,
         include_discontinued_models: truthy(params.get("includeDiscontinuedModels")),
     };
     let include_discontinued = q.include_discontinued_models || status != "active";
@@ -209,18 +451,39 @@ pub async fn catalog_list(
     let today = today_iso();
     let want_connected = params.get("connected").map(|v| truthy(Some(v)));
 
-    let providers: Vec<Value> = query(&merged.providers, &q)
+    let mut filtered: Vec<&CatalogProvider> = query(&merged.providers, &q)
         .into_iter()
-        .map(|p| render_provider(&state, p, &connections, include_discontinued, &today))
-        .filter(|v| match want_connected {
-            Some(want) => v.get("connected").and_then(Value::as_bool) == Some(want),
+        .filter(|p| match want_connected {
+            Some(want) => (connection_state(p, &connections).1 > 0) == want,
             None => true,
         })
         .collect();
+    sort_providers(&mut filtered, &sort);
+    let total = filtered.len();
+    let providers: Vec<Value> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit.unwrap_or(usize::MAX))
+        .map(|p| {
+            render_provider(
+                &state,
+                p,
+                &connections,
+                include_discontinued,
+                include_models,
+                &today,
+            )
+        })
+        .collect();
     let returned = providers.len();
+    let page = Page {
+        total,
+        limit,
+        offset,
+    };
     Json(json!({
         "providers": providers,
-        "meta": meta(&merged, returned, crate::free_catalog_sync::load_state(&state.config.data_dir).enabled),
+        "meta": meta(&merged, returned, &page, &status, crate::free_catalog_sync::load_state(&state.config.data_dir).enabled),
     }))
     .into_response()
 }
@@ -245,9 +508,14 @@ pub async fn catalog_provider(
     };
     let connections = state.provider_connections.all_unmasked();
     let today = today_iso();
+    let page = Page {
+        total: 1,
+        limit: None,
+        offset: 0,
+    };
     Json(json!({
-        "provider": render_provider(&state, provider, &connections, true, &today),
-        "meta": meta(&merged, 1, crate::free_catalog_sync::load_state(&state.config.data_dir).enabled),
+        "provider": render_provider(&state, provider, &connections, true, true, &today),
+        "meta": meta(&merged, 1, &page, "active", crate::free_catalog_sync::load_state(&state.config.data_dir).enabled),
     }))
     .into_response()
 }
@@ -259,7 +527,12 @@ pub async fn catalog_meta(State(state): State<Arc<AppState>>, headers: HeaderMap
     }
     let merged = merged_from_data_dir(&state.config.data_dir);
     let total = merged.providers.len();
+    let page = Page {
+        total,
+        limit: None,
+        offset: 0,
+    };
     let mut body = Map::new();
-    body.insert("meta".into(), meta(&merged, total, crate::free_catalog_sync::load_state(&state.config.data_dir).enabled));
+    body.insert("meta".into(), meta(&merged, total, &page, "active", crate::free_catalog_sync::load_state(&state.config.data_dir).enabled));
     Json(Value::Object(body)).into_response()
 }

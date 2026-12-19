@@ -754,23 +754,391 @@ pub fn is_stale(last_seen: Option<&str>, today: &str) -> bool {
     }
 }
 
-/// List query for the read API. All filters combine (AND).
+
+/// Whether using this provider needs an API key, tri-state:
+/// `Some(true)` only when a source states `authType: "api-key"`,
+/// `Some(false)` only for `authType: "none"`, and `None` (unknown)
+/// for `oauth` / `cookie` / `unknown` — those need an account or are
+/// simply uncatalogued, and neither is honestly "key" or "no key".
+/// Note this is stricter than the `keyless` category: AI Horde badges
+/// keyless (anonymous shared pool) yet still takes an api-key, and a
+/// cookie provider can badge keyless while needing a logged-in session.
+pub fn key_required(provider: &CatalogProvider) -> Option<bool> {
+    match provider.auth_type.as_str() {
+        "api-key" => Some(true),
+        "none" => Some(false),
+        _ => None,
+    }
+}
+
+/// Provider-level capability rollup over *active* models, for grid
+/// cards and filter chips. Flags stay tri-state: `Some(true)` when any
+/// active model is known to support it, `Some(false)` only when every
+/// active model explicitly says no, otherwise `None` (unknown — the
+/// baseline knows vision for 33 of 459 active models and tools for
+/// none, so unknown is the common case and must not render as "no").
+/// `modalities` is the union over active models; empty means unknown,
+/// not text-only. `max_context` / `max_output` are the largest known
+/// values, `None` when no active model publishes one.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCapabilities {
+    pub tools: Option<bool>,
+    pub vision: Option<bool>,
+    pub thinking: Option<bool>,
+    pub modalities: Vec<String>,
+    pub max_context: Option<u64>,
+    pub max_output: Option<u64>,
+}
+
+fn tri_state_any<'a>(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let mut saw_any = false;
+    let mut saw_unknown = false;
+    for value in values {
+        saw_any = true;
+        match value {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => saw_unknown = true,
+        }
+    }
+    if saw_any && !saw_unknown {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+const MODALITY_ORDER: &[&str] = &["text", "image", "audio", "video", "embeddings"];
+
+pub fn provider_capabilities(provider: &CatalogProvider) -> ProviderCapabilities {
+    let active: Vec<&CatalogModel> = provider
+        .models
+        .iter()
+        .filter(|m| m.status == "active")
+        .collect();
+    let mut modalities: Vec<String> = Vec::new();
+    for model in &active {
+        for modality in &model.modalities {
+            if !modalities.contains(modality) {
+                modalities.push(modality.clone());
+            }
+        }
+    }
+    modalities.sort_by(|a, b| {
+        (rank(MODALITY_ORDER, a), a).cmp(&(rank(MODALITY_ORDER, b), b))
+    });
+    ProviderCapabilities {
+        tools: tri_state_any(active.iter().map(|m| m.tools)),
+        vision: tri_state_any(active.iter().map(|m| m.vision)),
+        thinking: tri_state_any(active.iter().map(|m| m.thinking)),
+        modalities,
+        max_context: active.iter().filter_map(|m| m.context).max(),
+        max_output: active.iter().filter_map(|m| m.max_output).max(),
+    }
+}
+
+/// Source-native free-offer kinds among active models (`recurring-daily`,
+/// `one-time-initial`, …), deduplicated, strongest-recurrence first.
+/// Empty when no active model states one.
+pub fn provider_free_types(provider: &CatalogProvider) -> Vec<String> {
+    const ORDER: &[&str] = &[
+        "keyless",
+        "permanent-free",
+        "recurring-uncapped",
+        "recurring-daily",
+        "recurring-monthly",
+        "recurring-credit",
+        "one-time-initial",
+        "zero-priced-unpublished-quota",
+    ];
+    let mut types: Vec<String> = Vec::new();
+    for model in provider.models.iter().filter(|m| m.status == "active") {
+        if let Some(free_type) = &model.free_type {
+            if !types.contains(free_type) {
+                types.push(free_type.clone());
+            }
+        }
+    }
+    types.sort_by(|a, b| (rank(ORDER, a), a).cmp(&(rank(ORDER, b), b)));
+    types
+}
+
+/// Whether a source states a region restriction (`region` /
+/// `regional-identity` signup gate on the provider or an active model).
+/// `Some(true)` is the only stated value: no source publishes *which*
+/// region, and the absence of a gate is not proof of worldwide access,
+/// so the unknown case is `None`, never `Some(false)`. The API also
+/// renders `region: null` for every provider until a source names one.
+pub fn region_gated(provider: &CatalogProvider) -> Option<bool> {
+    let gated = provider
+        .gates
+        .iter()
+        .chain(
+            provider
+                .models
+                .iter()
+                .filter(|m| m.status == "active")
+                .flat_map(|m| m.gates.iter()),
+        )
+        .any(|g| g == "region" || g == "regional-identity");
+    gated.then_some(true)
+}
+
+
+/// Whether signup needs a payment card, tri-state: `Some(true)` when a
+/// source states a `card` gate, `Some(false)` only when the curated
+/// description explicitly says no card is required, otherwise `None`.
+/// Absence of a card gate alone is never read as "no card" — most
+/// sources simply do not say. A stated gate wins over prose.
+pub fn card_required(provider: &CatalogProvider) -> Option<bool> {
+    if provider.gates.iter().any(|g| g == "card")
+        || provider
+            .models
+            .iter()
+            .filter(|m| m.status == "active")
+            .any(|m| m.gates.iter().any(|g| g == "card"))
+    {
+        return Some(true);
+    }
+    let description = provider.description.as_deref().unwrap_or_default().to_lowercase();
+    const NO_CARD_PHRASES: &[&str] = &[
+        "no credit card",
+        "no card required",
+        "without a card",
+        "no card,",
+        "no card.",
+        "no card ",
+    ];
+    if NO_CARD_PHRASES.iter().any(|phrase| description.contains(phrase)) {
+        return Some(false);
+    }
+    None
+}
+
+/// Provider-level structured quota for detail/grid display, rolled up
+/// from active models' `quotaHint`s. Each number is the largest
+/// *stated* single-model (or shared-pool) budget in that dimension —
+/// never a sum: models sharing a pool share its budget, and summing
+/// pool members double-counts. `None` means no source publishes that
+/// number (the common case: only 52 of 95 active baseline providers
+/// state any numeric quota, 10 state request limits), and
+/// `unknown_reason` says why in words Eli can render verbatim.
+/// `reset_periods` derives from stated `freeType`/budget dimensions
+/// (`daily` | `monthly` | `one-time`); empty means unpublished, not
+/// "never resets". Trial/credit numbers stay in `credit_tokens`,
+/// separate from recurring budgets.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderQuota {
+    pub tokens_per_minute: Option<u64>,
+    pub tokens_per_day: Option<u64>,
+    pub tokens_per_month: Option<u64>,
+    pub credit_tokens: Option<u64>,
+    pub neurons_per_day: Option<u64>,
+    pub requests_per_minute: Option<u64>,
+    pub requests_per_hour: Option<u64>,
+    pub requests_per_day: Option<u64>,
+    pub reset_periods: Vec<String>,
+    pub shared_pool: bool,
+    pub uncertain: bool,
+    pub card_required: Option<bool>,
+    pub unknown_reason: Option<String>,
+}
+
+pub fn provider_quota(provider: &CatalogProvider) -> ProviderQuota {
+    let active: Vec<&CatalogModel> = provider
+        .models
+        .iter()
+        .filter(|m| m.status == "active")
+        .collect();
+    let max_of = |pick: fn(&QuotaHint) -> Option<u64>| {
+        active.iter().filter_map(|m| pick(&m.quota_hint)).max()
+    };
+    let mut quota = ProviderQuota {
+        tokens_per_minute: max_of(|q| q.tpm),
+        tokens_per_day: max_of(|q| q.tpd),
+        tokens_per_month: max_of(|q| q.monthly_tokens),
+        credit_tokens: max_of(|q| q.credit_tokens),
+        neurons_per_day: max_of(|q| q.neurons_per_day),
+        requests_per_minute: max_of(|q| q.rpm),
+        requests_per_hour: max_of(|q| q.rph),
+        requests_per_day: max_of(|q| q.rpd),
+        reset_periods: Vec::new(),
+        shared_pool: active.iter().any(|m| m.quota_hint.shared_pool),
+        uncertain: active.iter().any(|m| m.quota_hint.uncertain),
+        card_required: card_required(provider),
+        unknown_reason: None,
+    };
+    let mut resets: Vec<&str> = Vec::new();
+    for model in &active {
+        let period = match model.free_type.as_deref() {
+            Some("recurring-daily") => Some("daily"),
+            Some("recurring-monthly") | Some("recurring-credit") => Some("monthly"),
+            Some("one-time-initial") => Some("one-time"),
+            _ => None,
+        };
+        if let Some(period) = period {
+            if !resets.contains(&period) {
+                resets.push(period);
+            }
+        }
+    }
+    if quota.tokens_per_day.is_some() || quota.requests_per_day.is_some() || quota.neurons_per_day.is_some() {
+        if !resets.contains(&"daily") {
+            resets.push("daily");
+        }
+    }
+    if quota.tokens_per_month.is_some() && !resets.contains(&"monthly") {
+        resets.push("monthly");
+    }
+    if quota.credit_tokens.is_some() && !resets.contains(&"one-time") && !resets.contains(&"monthly") {
+        resets.push("one-time");
+    }
+    const RESET_ORDER: &[&str] = &["daily", "monthly", "one-time"];
+    resets.sort_by_key(|r| rank(RESET_ORDER, r));
+    quota.reset_periods = resets.iter().map(|r| r.to_string()).collect();
+
+    let any_number = [
+        quota.tokens_per_minute,
+        quota.tokens_per_day,
+        quota.tokens_per_month,
+        quota.credit_tokens,
+        quota.neurons_per_day,
+        quota.requests_per_minute,
+        quota.requests_per_hour,
+        quota.requests_per_day,
+    ]
+    .iter()
+    .any(Option::is_some);
+    if !any_number {
+        quota.unknown_reason = Some(if provider.status == "discontinued" {
+            "free offer retired in the source catalog; no quota is published for it"
+                .to_string()
+        } else if active.is_empty() {
+            "no active catalogued models; quota unknown".to_string()
+        } else {
+            "no quota numbers published by the catalog sources; limits are learned from real 429s after onboarding"
+                .to_string()
+        });
+    } else if quota.uncertain {
+        quota.unknown_reason = Some(
+            "source quota figures conflict or are approximate; treat as a hint, not a promise"
+                .to_string(),
+        );
+    }
+    quota
+}
+
+/// Flat filter-chip tags derived only from stated catalog facts —
+/// unknown facts produce no tag, never a guessed one. Vocabulary:
+/// the provider `categories` verbatim (`permanent`, `keyless`,
+/// `trial`, `credits`, `unknown`), `key-required` / `no-key` (only
+/// when [`key_required`] is known), known-true capabilities
+/// (`vision`, `thinking`, `tools`), non-text modalities as
+/// `modality:image` etc., signup gates as `gate:<gate>`, and a stated
+/// ToS posture as `tos:<posture>` (`unknown` posture gets no tag).
+/// Runtime state (`connected`, `stale`) is deliberately not a tag;
+/// those stay separate annotation fields.
+pub fn provider_tags(provider: &CatalogProvider) -> Vec<String> {
+    let mut tags: Vec<String> = provider.categories.clone();
+    match key_required(provider) {
+        Some(true) => tags.push("key-required".to_string()),
+        Some(false) => tags.push("no-key".to_string()),
+        None => {}
+    }
+    match card_required(provider) {
+        Some(true) => tags.push("card-required".to_string()),
+        Some(false) => tags.push("no-card".to_string()),
+        None => {}
+    }
+    let capabilities = provider_capabilities(provider);
+    if capabilities.vision == Some(true) {
+        tags.push("vision".to_string());
+    }
+    if capabilities.thinking == Some(true) {
+        tags.push("thinking".to_string());
+    }
+    if capabilities.tools == Some(true) {
+        tags.push("tools".to_string());
+    }
+    for modality in &capabilities.modalities {
+        if modality != "text" {
+            tags.push(format!("modality:{modality}"));
+        }
+    }
+    let mut gates = provider.gates.clone();
+    gates.sort();
+    gates.dedup();
+    for gate in gates {
+        tags.push(format!("gate:{gate}"));
+    }
+    if let Some(tos) = provider.tos.as_deref() {
+        if tos != "unknown" {
+            tags.push(format!("tos:{tos}"));
+        }
+    }
+    tags
+}
+
+/// Does the provider *known*-support a capability filter value?
+/// `vision` / `thinking` / `tools` read the tri-state flags (unknown
+/// does not match); anything else is a modality name matched against
+/// the active-model union.
+pub fn has_capability(provider: &CatalogProvider, capability: &str) -> bool {
+    let capabilities = provider_capabilities(provider);
+    match capability {
+        "vision" => capabilities.vision == Some(true),
+        "thinking" => capabilities.thinking == Some(true),
+        "tools" => capabilities.tools == Some(true),
+        modality => capabilities.modalities.iter().any(|m| m == modality),
+    }
+}
+
+/// List query for the read API. Filters combine with AND across
+/// parameters; within a comma-separated parameter, categories /
+/// auth types / ToS postures / gates / free types are OR (pick any),
+/// while tags and capabilities are AND (chip stacking narrows).
+/// Capability, context and key filters only match *known* values:
+/// unknown never matches a positive filter.
 #[derive(Clone, Debug, Default)]
 pub struct CatalogQuery {
     /// Case-insensitive substring over provider id/name/description and
     /// model id/display name.
     pub search: Option<String>,
-    /// Provider must carry this category among its active models
-    /// (`permanent` | `keyless` | `trial` | `credits` | `unknown`).
-    pub category: Option<String>,
+    /// Provider must carry at least one of these categories among its
+    /// active models (`permanent` | `keyless` | `trial` | `credits` |
+    /// `unknown`).
+    pub categories: Vec<String>,
     /// `active` (default at the API layer) | `discontinued` | `all`.
     pub status: Option<String>,
-    pub auth_type: Option<String>,
+    pub auth_types: Vec<String>,
     /// Provider id or model source (`ts-omniroute` | `mnfst` | `manual` | …).
     pub source: Option<String>,
+    /// Every tag must be present in [`provider_tags`].
+    pub tags: Vec<String>,
+    /// Every capability must be known-supported (see [`has_capability`]).
+    pub capabilities: Vec<String>,
+    /// Provider ToS posture is one of these; `unknown` also matches a
+    /// missing posture.
+    pub tos: Vec<String>,
+    /// Provider carries at least one of these known signup gates.
+    pub gates: Vec<String>,
+    /// Provider carries none of these known signup gates. Absence of a
+    /// gate is not proof it does not apply — this only excludes
+    /// providers a source *states* are gated.
+    pub exclude_gates: Vec<String>,
+    /// At least one active model has one of these `freeType` values.
+    pub free_types: Vec<String>,
+    /// `"true"` | `"false"` | `"unknown"`, against [`key_required`].
+    pub key_required: Option<String>,
+    /// `"true"` | `"false"` | `"unknown"`, against [`card_required`].
+    pub card_required: Option<String>,
+    /// Largest known active-model context window is at least this.
+    pub min_context: Option<u64>,
     /// Keep discontinued models inside returned providers (default: only
     /// active models are listed; the single-provider endpoint always
-    /// returns everything).
+    /// returns everything). Applied at render time, not here.
     pub include_discontinued_models: bool,
 }
 
@@ -784,19 +1152,71 @@ pub fn query<'a>(providers: &'a [CatalogProvider], q: &CatalogQuery) -> Vec<&'a 
                     return false;
                 }
             }
-            if let Some(category) = &q.category {
-                if !p.categories.iter().any(|c| c == category) {
-                    return false;
-                }
+            if !q.categories.is_empty()
+                && !p.categories.iter().any(|c| q.categories.contains(c))
+            {
+                return false;
             }
-            if let Some(auth) = &q.auth_type {
-                if &p.auth_type != auth {
-                    return false;
-                }
+            if !q.auth_types.is_empty() && !q.auth_types.contains(&p.auth_type) {
+                return false;
             }
             if let Some(source) = &q.source {
                 if !p.sources.iter().any(|s| s == source) {
                     return false;
+                }
+            }
+            if !q.tags.is_empty() {
+                let tags = provider_tags(p);
+                if !q.tags.iter().all(|t| tags.contains(t)) {
+                    return false;
+                }
+            }
+            if !q.capabilities.iter().all(|c| has_capability(p, c)) {
+                return false;
+            }
+            if !q.tos.is_empty() {
+                let posture = p.tos.as_deref().unwrap_or("unknown");
+                if !q.tos.iter().any(|t| t == posture) {
+                    return false;
+                }
+            }
+            if !q.gates.is_empty() && !p.gates.iter().any(|g| q.gates.contains(g)) {
+                return false;
+            }
+            if p.gates.iter().any(|g| q.exclude_gates.contains(g)) {
+                return false;
+            }
+            if !q.free_types.is_empty()
+                && !provider_free_types(p)
+                    .iter()
+                    .any(|t| q.free_types.contains(t))
+            {
+                return false;
+            }
+            if let Some(want) = &q.key_required {
+                let actual = match key_required(p) {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "unknown",
+                };
+                if want != actual {
+                    return false;
+                }
+            }
+            if let Some(want) = &q.card_required {
+                let actual = match card_required(p) {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "unknown",
+                };
+                if want != actual {
+                    return false;
+                }
+            }
+            if let Some(min_context) = q.min_context {
+                match provider_capabilities(p).max_context {
+                    Some(context) if context >= min_context => {}
+                    _ => return false,
                 }
             }
             if let Some(needle) = &needle {
@@ -821,6 +1241,43 @@ pub fn query<'a>(providers: &'a [CatalogProvider], q: &CatalogQuery) -> Vec<&'a 
             true
         })
         .collect()
+}
+
+/// Sort a filtered provider list for browsing. `category` is the
+/// merged catalog's own order (active first, category strength, name)
+/// and leaves the list untouched; `name` is plain alphabetical;
+/// `models` puts the largest active rosters first; `recent` puts the
+/// freshest `lastSeen` data first (unknown dates last). Name breaks
+/// every tie so pagination is stable.
+pub fn sort_providers(providers: &mut [&CatalogProvider], sort: &str) {
+    match sort {
+        "name" => providers.sort_by(|a, b| {
+            (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id))
+        }),
+        "models" => providers.sort_by(|a, b| {
+            let active = |p: &CatalogProvider| {
+                p.models.iter().filter(|m| m.status == "active").count()
+            };
+            (std::cmp::Reverse(active(a)), a.name.to_lowercase(), &a.id).cmp(&(
+                std::cmp::Reverse(active(b)),
+                b.name.to_lowercase(),
+                &b.id,
+            ))
+        }),
+        "recent" => providers.sort_by(|a, b| {
+            (
+                std::cmp::Reverse(a.last_seen.as_deref().unwrap_or_default()),
+                a.name.to_lowercase(),
+                &a.id,
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.last_seen.as_deref().unwrap_or_default()),
+                    b.name.to_lowercase(),
+                    &b.id,
+                ))
+        }),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -981,7 +1438,7 @@ mod tests {
         let keyless = query(
             &merged.providers,
             &CatalogQuery {
-                category: Some("keyless".into()),
+                categories: vec!["keyless".into()],
                 status: Some("active".into()),
                 ..Default::default()
             },
@@ -1035,4 +1492,192 @@ mod tests {
         assert!(!merged.providers.is_empty(), "baseline still served");
         assert!(!merged.has_overlay && !merged.has_local);
     }
+    #[test]
+    fn derived_tags_capabilities_and_key_requirement_never_guess() {
+        let merged = merge(baseline(), None, None);
+        let find = |id: &str| merged.providers.iter().find(|p| p.id == id).unwrap();
+
+        // Keyless category is not the same fact as authType none.
+        let horde = find("aihorde");
+        assert!(horde.categories.iter().any(|c| c == "keyless"));
+        assert_eq!(key_required(horde), Some(true));
+        assert!(provider_tags(horde).contains(&"key-required".to_string()));
+        let llm7 = find("llm7");
+        assert_eq!(key_required(llm7), Some(false));
+        assert!(provider_tags(llm7).contains(&"no-key".to_string()));
+
+        // Unknown auth stays unknown: no key tag either way.
+        let unknown_auth = merged
+            .providers
+            .iter()
+            .find(|p| p.status == "active" && p.auth_type == "unknown")
+            .expect("baseline has active unknown-auth providers");
+        assert_eq!(key_required(unknown_auth), None);
+        let tags = provider_tags(unknown_auth);
+        assert!(!tags.contains(&"key-required".to_string()));
+        assert!(!tags.contains(&"no-key".to_string()));
+
+        // No source states a region, and tools are unknown everywhere:
+        // both must read as unknown, never as a fabricated value.
+        for p in &merged.providers {
+            assert_ne!(region_gated(p), Some(false), "{}", p.id);
+            assert_ne!(provider_capabilities(p).tools, Some(false), "{}", p.id);
+        }
+        assert!(
+            merged.providers.iter().any(|p| region_gated(p) == Some(true)),
+            "region gates exist in the baseline"
+        );
+        assert!(
+            merged
+                .providers
+                .iter()
+                .any(|p| provider_tags(p).contains(&"vision".to_string())),
+            "some provider is known to support vision"
+        );
+
+        // Capability rollup: true beats unknown, all-false is false,
+        // mixed false+unknown stays unknown.
+        let file = file(
+            r#"{"providers":[{"id":"acme","authType":"api-key","models":[
+                {"id":"m1","category":"permanent","status":"active","vision":false,"context":8000},
+                {"id":"m2","category":"trial","status":"active","vision":true,"context":128000,"modalities":["text","image"],"freeType":"one-time-initial"},
+                {"id":"m3","category":"permanent","status":"discontinued","thinking":true}]}]}"#,
+        );
+        let merged = merge(&file, None, None);
+        let acme = &merged.providers[0];
+        let caps = provider_capabilities(acme);
+        assert_eq!(caps.vision, Some(true));
+        assert_eq!(caps.thinking, None, "discontinued models do not count");
+        assert_eq!(caps.max_context, Some(128000));
+        assert_eq!(caps.modalities, vec!["text", "image"]);
+        assert_eq!(provider_free_types(acme), vec!["one-time-initial"]);
+        let tags = provider_tags(acme);
+        for want in ["permanent", "trial", "key-required", "vision", "modality:image"] {
+            assert!(tags.contains(&want.to_string()), "{want} in {tags:?}");
+        }
+    }
+
+    #[test]
+    fn provider_quota_is_structured_and_agnes_stays_honestly_ambiguous() {
+        let merged = merge(baseline(), None, None);
+        let find = |id: &str| merged.providers.iter().find(|p| p.id == id).unwrap();
+
+        // Agnes: description claims permanently free / no card, the TS
+        // source retired every model, mnfst does not carry it, and no
+        // quota number exists anywhere. The rollup must say exactly
+        // that instead of inventing tokens/requests/reset.
+        let agnes = find("agnes");
+        assert_eq!(agnes.status, "discontinued");
+        let quota = provider_quota(agnes);
+        assert_eq!(quota.card_required, Some(false), "description states no card");
+        assert_eq!(quota.tokens_per_day, None);
+        assert_eq!(quota.tokens_per_month, None);
+        assert_eq!(quota.requests_per_minute, None);
+        assert_eq!(quota.requests_per_day, None);
+        assert!(quota.reset_periods.is_empty());
+        assert!(
+            quota.unknown_reason.as_deref().unwrap().contains("retired"),
+            "{quota:?}"
+        );
+        assert!(agnes.base_url.is_none(), "catalog states no Agnes base URL");
+
+        // A stated card gate wins over no-card prose; silence is null.
+        let file = file(
+            r#"{"providers":[
+                {"id":"gated","description":"no credit card mentioned","gates":["card"],"models":[
+                    {"id":"m1","category":"permanent","status":"active","freeType":"recurring-daily",
+                     "quotaHint":{"rpd":50,"tpd":200000,"sharedPool":true}},
+                    {"id":"m2","category":"permanent","status":"active","freeType":"recurring-daily",
+                     "quotaHint":{"rpd":50,"tpd":200000,"sharedPool":true}}]},
+                {"id":"silent","models":[
+                    {"id":"s1","category":"permanent","status":"active"}]}]}"#,
+        );
+        let merged = merge(&file, None, None);
+        let gated = merged.providers.iter().find(|p| p.id == "gated").unwrap();
+        let quota = provider_quota(gated);
+        assert_eq!(quota.card_required, Some(true));
+        assert_eq!(quota.requests_per_day, Some(50), "shared pool is not summed");
+        assert_eq!(quota.tokens_per_day, Some(200000));
+        assert_eq!(quota.reset_periods, vec!["daily"]);
+        assert!(quota.shared_pool);
+        let silent = merged.providers.iter().find(|p| p.id == "silent").unwrap();
+        let quota = provider_quota(silent);
+        assert_eq!(quota.card_required, None);
+        assert!(quota.unknown_reason.is_some());
+    }
+
+    #[test]
+    fn query_chip_filters_stack_and_paginate_stably() {
+        let merged = merge(baseline(), None, None);
+        let active = CatalogQuery {
+            status: Some("active".into()),
+            ..Default::default()
+        };
+        let all = query(&merged.providers, &active);
+        assert!(all.len() >= 90);
+
+        // Categories OR within the parameter.
+        let either = query(
+            &merged.providers,
+            &CatalogQuery {
+                categories: vec!["trial".into(), "credits".into()],
+                ..active.clone()
+            },
+        );
+        assert!(!either.is_empty() && either.len() < all.len());
+        assert!(either.iter().all(|p| {
+            p.categories.iter().any(|c| c == "trial" || c == "credits")
+        }));
+
+        // Tags AND: permanent + vision narrows to known-vision only.
+        let stacked = query(
+            &merged.providers,
+            &CatalogQuery {
+                tags: vec!["permanent".into(), "vision".into()],
+                ..active.clone()
+            },
+        );
+        assert!(!stacked.is_empty());
+        assert!(stacked.iter().all(|p| {
+            provider_capabilities(p).vision == Some(true)
+                && p.categories.iter().any(|c| c == "permanent")
+        }));
+
+        // Unknown key requirement is its own bucket, not "no key".
+        let unknown_key = query(
+            &merged.providers,
+            &CatalogQuery {
+                key_required: Some("unknown".into()),
+                ..active.clone()
+            },
+        );
+        assert!(!unknown_key.is_empty());
+        assert!(unknown_key.iter().all(|p| key_required(p).is_none()));
+
+        // Excluding a known gate never claims the rest are ungated in
+        // reality — it only drops stated card gates.
+        let no_card = query(
+            &merged.providers,
+            &CatalogQuery {
+                exclude_gates: vec!["card".into()],
+                ..active.clone()
+            },
+        );
+        assert!(no_card.iter().all(|p| !p.gates.iter().any(|g| g == "card")));
+        assert!(no_card.len() < all.len(), "baseline states some card gates");
+
+        // Sort orders are total (name tiebreak), so pages cannot overlap.
+        let mut by_models = all.clone();
+        sort_providers(&mut by_models, "models");
+        let counts: Vec<usize> = by_models
+            .iter()
+            .map(|p| p.models.iter().filter(|m| m.status == "active").count())
+            .collect();
+        assert!(counts.windows(2).all(|w| w[0] >= w[1]));
+        let mut by_name = all.clone();
+        sort_providers(&mut by_name, "name");
+        let names: Vec<String> = by_name.iter().map(|p| p.name.to_lowercase()).collect();
+        assert!(names.windows(2).all(|w| w[0] <= w[1]));
+    }
+
 }
