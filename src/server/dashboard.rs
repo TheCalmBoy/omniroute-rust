@@ -996,10 +996,10 @@ fn merged_logs(state: &AppState, q: &Query, fetch: usize) -> MergedLogs {
         let mut boundary_filter = log_filter(q);
         boundary_filter.since_ms = Some(boundary_filter.since_ms.map_or(cutoff, |s| s.max(cutoff)));
         boundary_filter.until_ms = Some(boundary_filter.until_ms.map_or(cutoff, |u| u.min(cutoff)));
-        if let Some(boundary_page) =
-            state.history_logs_page(&boundary_filter, Some(cutoff), boundary)
+        if let Some(boundary_rows) =
+            state.history_logs_rows(&boundary_filter, Some(cutoff), boundary)
         {
-            for record in &boundary_page.rows {
+            for record in &boundary_rows {
                 let entry = record.to_entry();
                 let is_twin = serde_json::to_string(&entry)
                     .ok()

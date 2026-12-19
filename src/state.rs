@@ -1146,6 +1146,16 @@ impl AppState {
         self.history.logs_page(filter, until_inclusive_ms, fetch)
     }
 
+    /// Rows-only durable logs query for the boundary twin check.
+    pub fn history_logs_rows(
+        &self,
+        filter: &crate::history::LogFilter,
+        until_inclusive_ms: Option<u128>,
+        fetch: usize,
+    ) -> Option<Vec<crate::history::HistoryRecord>> {
+        self.history.logs_rows(filter, until_inclusive_ms, fetch)
+    }
+
     /// Filtered audit page from SQL when available; `None` means the
     /// caller pages the in-memory ring (JSONL fallback / tests).
     pub fn audit_page(

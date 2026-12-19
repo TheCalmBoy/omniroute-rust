@@ -312,6 +312,26 @@ pub struct LogFilter {
     pub min_latency_ms: Option<u64>,
 }
 
+impl LogFilter {
+    /// No user filter at all (the ring-partition bound is separate).
+    pub fn is_unfiltered(&self) -> bool {
+        self.providers.is_empty()
+            && self.combos.is_empty()
+            && self.endpoints.is_empty()
+            && self.accounts.is_empty()
+            && self.requesters.is_empty()
+            && self.model.is_none()
+            && self.q.is_none()
+            && self.statuses.is_empty()
+            && self.classes.is_empty()
+            && !self.errors_only
+            && self.stream.is_none()
+            && self.since_ms.is_none()
+            && self.until_ms.is_none()
+            && self.min_latency_ms.is_none()
+    }
+}
+
 /// One durable logs result: newest-first candidate rows (capped by the
 /// caller's fetch bound), the true matched total, and facet counts over
 /// the whole matched set as `(dimension, [(value, count)])`.
@@ -758,7 +778,16 @@ impl HistoryWriter {
         fetch: usize,
     ) -> Option<LogPage> {
         let store = self.store.as_ref()?;
-        let cache_key = format!("{filter:?}|{until_inclusive_ms:?}|{fetch}");
+        // Unfiltered: the bound moves with every ring append, so
+        // keying on it made the cache useless under traffic and
+        // every poll queued behind the singleflight scan. The
+        // durable half may lag the bound by the 5s TTL (the ring
+        // half stays live); filtered queries keep exact keys.
+        let cache_key = if filter.is_unfiltered() {
+            format!("unfiltered|{fetch}")
+        } else {
+            format!("{filter:?}|{until_inclusive_ms:?}|{fetch}")
+        };
         // Singleflight: hold the cache lock across the scan so a poll
         // storm queues behind one facet scan instead of launching 16
         // identical ones that starve every other endpoint. Callers run
@@ -788,6 +817,38 @@ impl HistoryWriter {
         }
         if let Some(page) = &result {
             *cache = Some((cache_key, std::time::Instant::now(), page.clone()));
+        }
+        result
+    }
+
+    /// Rows-only durable logs query (no total/facets): the boundary
+    /// twin check needs candidate rows at one millisecond, and
+    /// paying a grouped facet scan for it -- over the covering
+    /// index, filtering on its last column -- cost a full-history
+    /// scan per logs poll at Pedro scale.
+    pub fn logs_rows(
+        &self,
+        filter: &LogFilter,
+        until_inclusive_ms: Option<u128>,
+        fetch: usize,
+    ) -> Option<Vec<HistoryRecord>> {
+        let store = self.store.as_ref()?;
+        let conn = store
+            .readers
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .map(Ok)
+            .unwrap_or_else(|| open_connection(&store.path))
+            .map_err(|e| tracing::warn!(error = %e, "logs reader open failed"))
+            .ok()?;
+        let result = query_logs_rows(&conn, filter, until_inclusive_ms, fetch)
+            .map_err(|e| tracing::warn!(error = %e, "logs rows query failed"))
+            .ok();
+        if let Ok(mut pool) = store.readers.lock() {
+            if pool.len() < 4 {
+                pool.push(conn);
+            }
         }
         result
     }
@@ -1460,12 +1521,10 @@ fn query_filtered(
     Ok((rows.collect::<Result<_, _>>()?, total.max(0) as usize))
 }
 
-fn query_logs_page(
-    conn: &Connection,
+fn log_filter_clauses(
     f: &LogFilter,
     until_inclusive_ms: Option<u128>,
-    fetch: usize,
-) -> rusqlite::Result<LogPage> {
+) -> (Vec<String>, Vec<rusqlite::types::Value>, bool) {
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
     let mut bind = |params: &mut Vec<rusqlite::types::Value>,
@@ -1562,6 +1621,37 @@ fn query_logs_page(
     if let Some(min) = f.min_latency_ms {
         bind(&mut params, &mut clauses, "latency_ms >=", (min as i64).into());
     }
+    (clauses, params, unfiltered)
+}
+
+fn query_logs_rows(
+    conn: &Connection,
+    f: &LogFilter,
+    until_inclusive_ms: Option<u128>,
+    fetch: usize,
+) -> rusqlite::Result<Vec<HistoryRecord>> {
+    let (clauses, mut params, _) = log_filter_clauses(f, until_inclusive_ms);
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    params.push((fetch as i64).into());
+    let mut stmt = conn.prepare(&format!(
+        "{HISTORY_SELECT}{where_sql} ORDER BY ts_ms DESC, id DESC LIMIT ?{}",
+        params.len()
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), row_to_record)?;
+    rows.collect()
+}
+
+fn query_logs_page(
+    conn: &Connection,
+    f: &LogFilter,
+    until_inclusive_ms: Option<u128>,
+    fetch: usize,
+) -> rusqlite::Result<LogPage> {
+    let (clauses, mut params, unfiltered) = log_filter_clauses(f, until_inclusive_ms);
     let where_sql = if clauses.is_empty() {
         String::new()
     } else {
@@ -1594,8 +1684,12 @@ fn query_logs_page(
             ));
             if let Some(bound) = until_inclusive_ms {
                 scans.push((
+                    // INDEXED BY: without it the planner walks the
+                    // facet covering index over all history and
+                    // filters on its last column.
                     "SELECT provider, combo, endpoint, status, stream, COUNT(*) \
-                     FROM history WHERE ts_ms > ?1 GROUP BY 1,2,3,4,5"
+                     FROM history INDEXED BY history_ts \
+                     WHERE ts_ms > ?1 GROUP BY 1,2,3,4,5"
                         .to_string(),
                     vec![i64_of(bound).into()],
                     -1,
