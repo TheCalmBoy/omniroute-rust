@@ -15,19 +15,30 @@
 .pv2-leg b{color:var(--color-text-main);margin-right:5px} .pv2-leg.bad b{color:var(--ui-err)}
 .pv2-sec{margin-top:var(--sp-5)} .pv2-sechead{display:flex;align-items:baseline;gap:var(--sp-2);flex-wrap:wrap}
 .pv2-sechead h2{margin:0;font-size:var(--fs-5)}
-.pv2-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:var(--sp-3);margin-top:var(--sp-3)}
-.pv2-tile{text-align:left;background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-4);display:grid;gap:var(--sp-3);cursor:pointer;color:inherit;font:inherit;width:100%}
+.pv2-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-2);margin-top:var(--sp-3)}
+.pv2-tile{text-align:left;background:var(--color-surface);border:1px solid var(--color-border);border-left:3px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:8px;cursor:pointer;color:inherit;font:inherit;width:100%;align-content:start}
+.pv2-tile.is-err{border-left-color:var(--ui-err)} .pv2-tile.is-ok{border-left-color:var(--ui-ok,#3fb68b)} .pv2-tile.is-warn{border-left-color:var(--ui-warn,#d9a441)}
+.pv2-sub{font-size:var(--fs-2);color:var(--color-text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-health{display:flex;height:5px;border-radius:99px;overflow:hidden;background:var(--color-bg-alt);gap:1px}
+.pv2-health i{display:block;height:100%;min-width:2px} .pv2-health .ok{background:var(--ui-ok,#3fb68b)} .pv2-health .err{background:var(--ui-err)} .pv2-health .off{background:var(--color-border)}
+.pv2-facts{min-height:18px;display:flex;flex-wrap:wrap;gap:3px 10px;font-size:var(--fs-2);color:var(--color-text-muted);font-variant-numeric:tabular-nums}
+.pv2-facts b{color:var(--color-text-main);font-weight:650} .pv2-facts .bad{color:var(--ui-err)} .pv2-facts .warn{color:var(--ui-warn,#d9a441)}
+.pv2-models-preview{display:flex;flex-wrap:wrap;gap:4px}
+.pv2-mchip{font-family:ui-monospace,monospace;font-size:10.5px;border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:5px;padding:1px 6px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-qbar{display:grid;gap:3px;font-size:var(--fs-2);color:var(--color-text-muted);font-variant-numeric:tabular-nums}
+.pv2-qbar .track{height:5px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}
+.pv2-qbar .fill{height:100%;background:var(--color-primary)} .pv2-qbar .fill.warn{background:var(--ui-warn,#d9a441)} .pv2-qbar .fill.err{background:var(--ui-err)}
 .pv2-tile:hover{border-color:var(--color-primary)} .pv2-tile:focus-visible{outline:2px solid var(--color-primary);outline-offset:2px}
-.pv2-tile-top{display:flex;gap:var(--sp-2);align-items:flex-start}
+.pv2-tile-top{display:flex;gap:var(--sp-2);align-items:flex-start;min-width:0} .pv2-tile>*{min-width:0} .pv2-metrics>div{min-width:0} .pv2-metrics dt,.pv2-metrics dd{overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .pv2-foot{flex-wrap:wrap}
 .pv2-logo-text{font-size:11px;font-weight:700;letter-spacing:.02em}
 .pv2-logo{width:32px;height:32px;flex:0 0 auto;border-radius:var(--r-1);display:grid;place-items:center;background:var(--color-bg-alt);border:1px solid var(--color-border);color:var(--color-primary)}
 .pv2-tile h3{margin:0;font-size:var(--fs-4);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv2-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--sp-2)}
+.pv2-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--sp-2);background:var(--color-bg-alt);border:1px solid var(--table-cell-border);border-radius:var(--r-1);padding:7px 10px}
 .pv2-metrics dt{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--color-text-muted)}
 .pv2-metrics dd{margin:2px 0 0;font-weight:650}
 .pv2-chips{display:flex;flex-wrap:wrap;gap:4px}
 .pv2-err{color:var(--ui-err);font-size:var(--fs-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv2-add-tile{grid-template-rows:auto 1fr auto auto;align-content:start;min-height:168px;overflow:hidden}
+.pv2-add-tile{grid-template-rows:auto 1fr auto auto;align-content:start;min-height:132px;overflow:hidden}
 .pv2-add-desc{margin:0;font-size:var(--fs-2);line-height:1.45;color:var(--color-text-muted);overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:2.9em}
 .pv2-add-chips{min-height:22px;align-content:flex-start}
 .pv2-tagrow{display:flex;flex-wrap:wrap;gap:6px;margin-top:var(--sp-3)}
@@ -875,36 +886,90 @@
           const egress = g.conns.filter((c) => cProxy(c)).length;
           const lastErr = (g.conns.find((c) => c.last_error) || {}).last_error || '';
           const status = g.st.err ? g.st.err + (g.st.err === 1 ? ' error' : ' errors')
-            : g.st.ok ? g.conns.length + ' connected' : 'Disabled';
-          return html`<article class="pv2-tile" key=${g.id} tabindex="0" role="link"
-              aria-label=${(p.name || g.id) + ' — ' + status}
+            : g.st.ok ? g.st.ok + ' connected' : 'Disabled';
+          // Real routable models: union across accounts (manual + synced,
+          // hidden excluded), then catalogue, then /v1/models. The old
+          // card read catalogue models only, so imported providers with
+          // synced account models showed a blank dash.
+          const modelSet = new Set(); let hiddenN = 0;
+          g.conns.forEach((c) => { const hid = new Set(arr(c.hiddenModels || c.hidden_models));
+            hiddenN += hid.size;
+            cModels(c).concat(arr(c.syncedModels || c.synced_models))
+              .forEach((m) => { if (m && !hid.has(m)) modelSet.add(String(m)); }); });
+          if (!modelSet.size) arr(p.models).forEach((m) => modelSet.add(String(m)));
+          if (!modelSet.size) arr(data.models).forEach((m) => {
+            if (m && m.provider === g.id) modelSet.add(String(m.name || m.id)); });
+          const modelList = [...modelSet].sort();
+          const kinds = {}; g.conns.forEach((c) => { const k = rowStatus(c, p).k;
+            kinds[k] = (kinds[k] || 0) + 1; });
+          const proto = protocolOf(g.id);
+          const protoShort = proto.indexOf('catalogue does not report') >= 0 ? '' : proto;
+          const host = p.baseUrl ? String(p.baseUrl).replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+            : (g.conns.map(cBase).find(Boolean) || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+          const names = g.conns.map((c) => c.name || c.id).filter(Boolean);
+          const qPct = quota.cutoff > 0 && quota.windowHits != null
+            ? Math.min(100, Math.round(100 * num(quota.windowHits) / num(quota.cutoff))) : null;
+          // Tightest upstream account-quota window, when reported.
+          let tight = null;
+          g.conns.forEach((c) => { const a = data.acct[c.id];
+            arr(a && a.windows).forEach((w) => { if (w && w.remainingPercent != null
+              && (!tight || num(w.remainingPercent) < num(tight.remainingPercent))) tight = w; }); });
+          const tone = g.st.err ? 'err' : cd > 0 || quota.severity === 'warning' ? 'warn' : g.st.ok ? 'ok' : '';
+          return html`<article class=${'pv2-tile' + (tone ? ' is-' + tone : '')} key=${g.id} tabindex="0" role="link"
+              aria-label=${(p.name || g.id) + ' — ' + status + ', ' + g.conns.length + ' accounts, ' + modelList.length + ' models'}
               onClick=${(e) => { if (!e.target.closest('button')) openDetail(g.id); }}
               onKeyDown=${(e) => { if (e.target.closest('button, a')) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(g.id); } }}>
             <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIcon} p=${p} /></span>
               <div class="pv2-grow"><h3 title=${g.id}>${p.name || g.id}</h3>
-                <span class="ui-small ui-muted">${tagsOf(p).slice(0, 3).map((k) => KIND[k] || k).join(' · ') || 'Chat'}
-                ${p.baseUrl ? ' · ' + String(p.baseUrl).replace(/^https?:\/\//, '').replace(/\/.*$/, '') : ''}</span></div>
-              <${Badge} tone=${g.st.err ? 'err' : g.st.ok ? 'ok' : ''} dot>${status}<//></div>
+                <div class="pv2-sub" title=${[proto, host, g.id].filter(Boolean).join(' · ')}>
+                  <span class="ui-mono">${prefixOf(g.id)}/</span>${protoShort ? ' · ' + protoShort : ''}${host ? ' · ' + host : ''}</div></div>
+              <${Badge} tone=${tone} dot>${status}<//></div>
+            <div class="pv2-health" role="img"
+                aria-label=${g.st.ok + ' connected, ' + g.st.err + ' error, ' + g.st.off + ' disabled of ' + g.conns.length + ' accounts'}>
+              ${g.st.ok ? html`<i class="ok" style=${'flex:' + g.st.ok}></i>` : null}
+              ${g.st.err ? html`<i class="err" style=${'flex:' + g.st.err}></i>` : null}
+              ${g.st.off ? html`<i class="off" style=${'flex:' + g.st.off}></i>` : null}</div>
             <dl class="pv2-metrics">
-              <div><dt>Accounts</dt><dd>${g.conns.length}</dd></div>
-              <div><dt>Models</dt><dd>${arr(p.models).length || '—'}</dd></div>
-              <div><dt>Errors</dt><dd>${g.st.err}</dd></div>
+              <div><dt>Accounts</dt><dd>${g.st.ok}<span class="ui-muted">/${g.conns.length}</span></dd></div>
+              <div><dt>Models</dt><dd>${modelList.length || '—'}</dd></div>
+              <div><dt>Errors</dt><dd class=${g.st.err ? 'pv2-err' : ''}>${g.st.err}</dd></div>
               <div><dt>${cd > 0 ? 'Cooldown' : 'Last sync'}</dt>
-                <dd>${cd > 0 ? fmtDur(cd) : synced.length ? rel(Math.max(...synced)) : 'never'}</dd></div>
+                <dd title=${synced.length ? abs(Math.max(...synced)) : 'No account has synced models yet'}>
+                  ${cd > 0 ? fmtDur(cd) : synced.length ? rel(Math.max(...synced)) : 'never'}</dd></div>
             </dl>
-            <div class="pv2-chips">
-              ${quota.severity && html`<${Badge} tone=${quota.severity === 'critical' ? 'err' : quota.severity === 'warning' ? 'warn' : 'ok'}>
-                quota ${quota.severity}${quota.windowHits != null ? ' · ' + quota.windowHits + ' hits' : ''}<//>`}
-              ${p.inFlight ? html`<${Badge}>${p.inFlight} in flight<//>` : null}
-              ${egress ? html`<${Badge}>${egress} via proxy<//>` : null}
-              ${p.deprecated ? html`<${Badge} tone="warn">deprecated<//>` : null}
-              <${Badge}>${protocolOf(g.id)}<//>
-              ${tagsOf(p).slice(0, 4).map((k) => html`<${Badge} key=${k}>${KIND[k] || k}<//>`)}
+            <div class="pv2-facts">
+              ${kinds.auth ? html`<span class="bad"><b>${kinds.auth}</b> auth rejected</span>` : null}
+              ${kinds.credits ? html`<span class="bad"><b>${kinds.credits}</b> credits out</span>` : null}
+              ${kinds.nokey ? html`<span class="bad"><b>${kinds.nokey}</b> no key</span>` : null}
+              ${g.st.off ? html`<span><b>${g.st.off}</b> disabled</span>` : null}
+              ${p.inFlight ? html`<span><b>${p.inFlight}</b> in flight</span>` : null}
+              ${egress ? html`<span><b>${egress}</b> via proxy</span>` : null}
+              ${hiddenN ? html`<span><b>${hiddenN}</b> models hidden</span>` : null}
+              ${synced.length && synced.length < g.conns.length
+                ? html`<span><b>${synced.length}/${g.conns.length}</b> synced</span>` : null}
+              ${quota.balance != null ? html`<span>balance <b>${quota.balance}${quota.currency ? ' ' + quota.currency : ''}</b></span>` : null}
+              ${tight ? html`<span class=${num(tight.remainingPercent) <= 10 ? 'bad' : num(tight.remainingPercent) <= 30 ? 'warn' : ''}>
+                tightest quota <b>${Math.round(num(tight.remainingPercent))}% left</b>${tight.kind ? ' (' + tight.kind + ')' : ''}</span>` : null}
             </div>
+            ${qPct != null ? html`<div class="pv2-qbar">
+              <span>Local window <b>${quota.windowHits}</b>/${quota.cutoff} hits · ${qPct}%${quota.severity ? ' · ' + quota.severity : ''}</span>
+              <span class="track"><span class=${'fill' + (qPct >= 90 ? ' err' : qPct >= 70 ? ' warn' : '')}
+                style=${'display:block;width:' + qPct + '%'}></span></span></div>`
+              : quota.severity && quota.severity !== 'unknown' ? html`<div class="pv2-facts">
+                <span class=${quota.severity === 'critical' ? 'bad' : quota.severity === 'warning' ? 'warn' : ''}>
+                  quota <b>${quota.severity}</b>${quota.windowHits != null ? ' · ' + quota.windowHits + ' window hits' : ''}</span></div>` : null}
+            ${modelList.length ? html`<div class="pv2-models-preview">
+              ${modelList.slice(0, 3).map((m) => html`<span class="pv2-mchip" key=${m} title=${gatewayId(g.id, m)}>${m}</span>`)}
+              ${modelList.length > 3 ? html`<span class="pv2-mchip">+${modelList.length - 3} more</span>` : null}</div>` : null}
             ${lastErr && html`<div class="pv2-err" title=${lastErr}>${lastErr}</div>`}
-            <div class="pv2-foot"><span class="ui-small ui-muted">${p.freeTier ? 'free tier' : 'paid'}</span>
-              <${Button} variant="ghost" sm disabled=${busy === 'testall'}
-                onClick=${() => batchTest('provider', g.id)}>Test<//></div>
+            <div class="pv2-foot"><span class="ui-small ui-muted" title=${names.join(', ')}>
+                ${p.freeTier ? 'free tier' : 'paid'}${names.length ? ' · ' + names.slice(0, 2).join(', ')
+                  + (names.length > 2 ? ' +' + (names.length - 2) : '') : ''}</span>
+              <span style="display:flex;gap:4px;align-items:center">
+                ${tagsOf(p).slice(0, 3).map((k) => html`<${Badge} key=${k}>${KIND[k] || k}<//>`)}
+                ${p.deprecated ? html`<${Badge} tone="warn">deprecated<//>` : null}
+                <${Button} variant="ghost" sm disabled=${busy === 'testall'}
+                  onClick=${() => batchTest('provider', g.id)}>Test<//></span></div>
           </article>`; };
         const section = (title, count, blurb, tiles) => tiles.length ? html`
           <section class="pv2-sec"><div class="pv2-sechead"><h2>${title}</h2>
