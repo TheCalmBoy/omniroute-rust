@@ -582,6 +582,7 @@
         const [proxySel, setProxySel] = useState(null); // {list, value, note}
         const [upstream, setUpstream] = useState(null); const [uqBusy, setUqBusy] = useState(false);
         const [selMode, setSelMode] = useState(null); // {mode,effective,global}
+        const [freeCat, setFreeCat] = useState(undefined); // undefined=loading, null=not in free catalog
         const [reorderLimit, setReorderLimit] = useState(50);
         useEffect(() => { let alive = true;
           api('/v1/providers/' + encodeURIComponent(g.id) + '/selection')
@@ -594,6 +595,13 @@
               .catch(() => { if (alive) setSelMode({ mode:'', effective:'smart', global:'smart' }); }));
           api('/v1/quota/upstream').then((d) => { if (alive) setUpstream(d || {}); })
             .catch(() => { if (alive) setUpstream({}); });
+          // Structured free-tier quota (#159): the provider catalogue only
+          // carries a freeNote sentence, so the numbers/reset/card facts
+          // come from the free catalog. 404 = not a free-catalog provider;
+          // the card simply does not render, nothing is guessed.
+          api('/v1/free-catalog/providers/' + encodeURIComponent(g.id))
+            .then((d) => { if (alive) setFreeCat((d && d.provider) || null); })
+            .catch(() => { if (alive) setFreeCat(null); });
           return () => { alive = false; }; }, [g.id]);
         const uqReadings = arr(upstream && upstream.readings).filter((r) =>
           r.provider === g.id || g.conns.some((c) => c.id === r.connectionId));
@@ -812,6 +820,47 @@
               ${p.risk && html`<dt>Usage caveat</dt><dd>${p.risk}</dd>`}
               ${p.deprecated && html`<dt>Deprecated</dt><dd>Catalogue marks this provider deprecated.</dd>`}
             </dl><//>
+          ${freeCat && (() => { const q = freeCat.quota || {};
+            const fmtN = (n) => n == null ? null : Number(n).toLocaleString();
+            const rows = [
+              ['Tokens / minute', fmtN(q.tokensPerMinute)], ['Tokens / day', fmtN(q.tokensPerDay)],
+              ['Tokens / month', fmtN(q.tokensPerMonth)], ['Credit tokens', fmtN(q.creditTokens)],
+              ['Neurons / day', fmtN(q.neuronsPerDay)],
+              ['Requests / minute', fmtN(q.requestsPerMinute)], ['Requests / hour', fmtN(q.requestsPerHour)],
+              ['Requests / day', fmtN(q.requestsPerDay)],
+              ['Resets', arr(q.resetPeriods).length ? q.resetPeriods.join(' · ') : null],
+              ['Card required', q.cardRequired === true ? 'yes' : q.cardRequired === false ? 'no' : null],
+              ['Key required', freeCat.keyRequired === true ? 'yes' : freeCat.keyRequired === false ? 'no' : null],
+            ].filter(([, v]) => v != null);
+            const tri = (v) => v === true ? 'yes' : v === false ? 'no' : null;
+            const caps = freeCat.capabilities || {};
+            const capRows = [['Vision', tri(caps.vision)], ['Thinking', tri(caps.thinking)],
+              ['Tools', tri(caps.tools)],
+              ['Modalities', arr(caps.modalities).length ? caps.modalities.join(' · ') : null],
+              ['Max context', fmtN(caps.maxContext)], ['Max output', fmtN(caps.maxOutput)]]
+              .filter(([, v]) => v != null);
+            return html`<${Card} title="Free-tier quota">
+              <div class="pv2-stack">
+                <div class="pv2-chips">
+                  ${arr(freeCat.categories).map((c) => html`<${Badge} key=${c} tone="ok">${c}<//>`)}
+                  ${freeCat.status && freeCat.status !== 'active' && html`<${Badge} tone="warn">${freeCat.status}<//>`}
+                  ${q.sharedPool && html`<${Badge}>shared pool — models share one budget<//>`}
+                  ${q.uncertain && html`<${Badge} tone="warn">quota uncertain<//>`}
+                  ${arr(freeCat.tags).filter((t) => t.indexOf('tos:') !== 0 && !arr(freeCat.categories).includes(t)).slice(0, 8)
+                    .map((t) => html`<${Badge} key=${t}>${t}<//>`)}
+                </div>
+                ${freeCat.description && html`<p class="ui-small ui-muted" style="margin:0">${freeCat.description}</p>`}
+                ${rows.length ? html`<dl class="pv2-facts">${rows.map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>`
+                  : html`<p class="ui-small ui-muted" style="margin:0">No numeric quota is published for this provider${q.unknownReason ? ' — ' + q.unknownReason : ''}. “Free tier” here is the catalogue claim, not a measured allowance.</p>`}
+                ${capRows.length ? html`<dl class="pv2-facts">${capRows.map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>` : null}
+                <dl class="pv2-facts">
+                  <dt>Endpoint</dt><dd>${freeCat.resolvedBaseUrl
+                    ? html`<span class="ui-mono">${freeCat.resolvedBaseUrl}</span>
+                        <span class="ui-small ui-muted"> (${freeCat.resolvedBaseUrlSource || 'catalogue'})</span>`
+                    : html`<span class="ui-small ui-muted">Not catalogued${freeCat.baseUrlUnknownReason ? ' — ' + freeCat.baseUrlUnknownReason : ''}. Set a base URL override on the account if requests cannot resolve.</span>`}</dd>
+                </dl>
+                <span class="ui-small ui-muted">Largest stated single-model/shared-pool budget per dimension, never summed across models. Unknown stays unknown — an absent number is unpublished, not zero.</span>
+              </div><//>`; })()}
           <${Card} title="Routing">
             <div class="pv2-route-grid">
               <div class="pv2-route-card">
