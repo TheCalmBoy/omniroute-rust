@@ -753,14 +753,6 @@ fn validated_documents(
             backup.format_version
         ));
     }
-    if backup.is_redacted() && !allow_redacted {
-        return Err(
-            "this backup was exported with secrets redacted; restoring it would replace live \
-             credentials with masked placeholders. Pass allow_redacted=true only if you intend \
-             to type the real values back in afterwards."
-                .to_string(),
-        );
-    }
     if backup.mode != "redacted" && backup.mode != "full" {
         return Err(format!("unknown backup mode \"{}\"", backup.mode));
     }
@@ -789,6 +781,30 @@ fn validated_documents(
         validate_document(tracked.name, text)
             .map_err(|e| format!("refusing to restore {}: {e}", tracked.name))?;
         plan.push((tracked.name, text.to_string()));
+    }
+    // A redacted backup is refused only when the restore plan actually
+    // writes a secret-bearing document: those carry masked placeholders.
+    // A selective restore of non-secret documents (combos, quotas,
+    // aliases, …) from a redacted backup is verbatim and safe, so it
+    // must not demand the placeholder opt-in.
+    if backup.is_redacted() && !allow_redacted {
+        let secret_docs: Vec<&str> = plan
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| {
+                TRACKED
+                    .iter()
+                    .any(|t| t.name == *name && t.secret)
+            })
+            .collect();
+        if !secret_docs.is_empty() {
+            return Err(format!(
+                "this backup was exported with secrets redacted; restoring {} would replace live \
+                 credentials with masked placeholders. Pass allow_redacted=true only if you intend \
+                 to type the real values back in afterwards, or restore only the non-secret documents.",
+                secret_docs.join(", ")
+            ));
+        }
     }
     let history_db = validated_history_db(backup)?;
     Ok((plan, skipped_absent, history_db))

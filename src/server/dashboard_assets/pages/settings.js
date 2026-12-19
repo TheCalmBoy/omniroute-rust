@@ -74,10 +74,10 @@
       id: 'timeouts', title: 'Upstream timeouts', path: 'provider_defaults',
       blurb: 'Gateway-wide upstream budgets; a connection timeout override wins over the request budget.',
       fields: [
-        { key: 'request_timeout_ms', label: 'Request timeout', type: 'int', unit: 'ms', help: 'Total budget for one upstream request.' },
-        { key: 'connect_timeout_ms', label: 'Connect timeout', type: 'int', unit: 'ms', help: 'Time allowed to establish the connection.' },
-        { key: 'stream_idle_timeout_ms', label: 'Stream idle timeout', type: 'int', unit: 'ms', help: 'Give up when a stream produces nothing for this long.' },
-        { key: 'heartbeat_ms', label: 'Heartbeat', type: 'int', unit: 'ms', help: 'Keep-alive interval on idle streams.' },
+        { key: 'request_timeout_ms', label: 'Request timeout', type: 'int', unit: 'ms', min: 1000, max: 3600000, help: 'Total budget for one upstream request.' },
+        { key: 'connect_timeout_ms', label: 'Connect timeout', type: 'int', unit: 'ms', min: 1000, max: 600000, help: 'Time allowed to establish the connection.' },
+        { key: 'stream_idle_timeout_ms', label: 'Stream idle timeout', type: 'int', unit: 'ms', min: 1000, max: 3600000, help: 'Give up when a stream produces nothing for this long.' },
+        { key: 'heartbeat_ms', label: 'Heartbeat', type: 'int', unit: 'ms', min: 1000, max: 300000, help: 'Keep-alive interval on idle streams.' },
       ],
     },
     {
@@ -105,8 +105,8 @@
       id: 'logs', title: 'Log retention', path: 'log_retention',
       blurb: 'How much request history the dashboard keeps on disk.',
       fields: [
-        { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', help: 'Older entries are pruned. Default 30 days.' },
-        { key: 'max_entries', label: 'Maximum entries', type: 'int', unit: 'rows', help: 'Oldest entries are dropped past this count; also sizes the in-memory ring. Default 500.' },
+        { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', min: 1, max: 365, help: 'Older entries are pruned. Default 30 days.' },
+        { key: 'max_entries', label: 'Maximum entries', type: 'int', unit: 'rows', min: 100, max: 1000000, help: 'Oldest entries are dropped past this count; also sizes the in-memory ring. Default 500.' },
       ],
     },
     {
@@ -129,8 +129,8 @@
       blurb: 'Yours, not the gateway\'s: saved in this browser and applied immediately.',
       fields: [
         { key: 'theme', label: 'Theme', type: 'select', options: THEMES },
-        { key: 'locale', label: 'Locale', type: 'text', placeholder: 'en' },
-        { key: 'log_page_size', label: 'Log page size', type: 'int', unit: 'rows' },
+        { key: 'locale', label: 'Locale', type: 'select', options: ['en', 'zh-CN'], optionLabels: { en: 'English', 'zh-CN': '中文 (简体)' }, help: 'Only these message packs are served; the Appearance page has the same picker.' },
+        { key: 'log_page_size', label: 'Log page size', type: 'select', numeric: true, options: ['25', '50', '100', '200'], help: 'Rows per page on the log tables.' },
         { key: 'show_token_breakdown', label: 'Show token breakdown', type: 'bool', help: 'Per-request input/output/cached counts in the log tables.' },
         { key: 'default_combo', label: 'Default combo', type: 'text', nullable: true, placeholder: 'combo id', help: 'Combo that opens first when you visit the playground.' },
       ],
@@ -172,7 +172,7 @@
 
   function ctl(f, path, inert) {
     const v = at(state.draft, path);
-    const attrs = `data-path="${esc(path)}" data-type="${f.type}" aria-label="${esc(f.label)}"${inert ? ' disabled aria-disabled="true"' : ''}`;
+    const attrs = `data-path="${esc(path)}" data-type="${f.type}"${f.numeric ? ' data-numeric="1"' : ''} aria-label="${esc(f.label)}"${inert ? ' disabled aria-disabled="true"' : ''}`;
     if (f.type === 'bool') {
       return `<label class="ui-toggle st-toggle"><input type="checkbox" ${attrs} ${v ? 'checked' : ''}><span></span></label>`;
     }
@@ -330,6 +330,7 @@
   function readField(el) {
     const type = el.dataset.type;
     if (type === 'bool') return el.checked;
+    if (el.dataset.numeric) return Number(el.value);
     if (type === 'int' || type === 'float') {
       const raw = el.value.trim();
       if (raw === '') return null;
@@ -410,6 +411,12 @@
       try {
         const local = JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null');
         if (local && typeof local === 'object') {
+          // Only en/zh-CN packs are served; a stored code from the
+          // old catalogue snaps to its served equivalent instead of
+          // rendering as a removed legacy value.
+          if (local.locale && !['en', 'zh-CN'].includes(local.locale)) {
+            local.locale = /^zh/i.test(local.locale) ? 'zh-CN' : 'en';
+          }
           state.doc.ui = { ...(state.doc.ui || {}), ...local };
           state.draft.ui = { ...(state.draft.ui || {}), ...local };
         }
@@ -427,6 +434,25 @@
   async function save() {
     const d = diff();
     if (!d.count) return;
+    // A cleared numeric field is not a value: the gateway would
+    // keep the old one and still report success. Name the field
+    // and stop here instead. Thinking budget is the one numeric
+    // field where empty legitimately clears.
+    for (const sec of SECTIONS) {
+      for (const f of sec.fields) {
+        if (!(sec.path in d.patch) || !(f.key in d.patch[sec.path])) continue;
+        const v = d.patch[sec.path][f.key];
+        if ((f.type === 'int' || f.type === 'float') && v == null
+            && !(sec.path === 'runtime_limits' && f.key === 'thinking_budget')) {
+          toast(f.label + ' needs a number — clearing it does not reset it', false);
+          return;
+        }
+        if (typeof v === 'number' && ((f.min != null && v < f.min) || (f.max != null && v > f.max))) {
+          toast(f.label + ' must be between ' + f.min + ' and ' + f.max, false);
+          return;
+        }
+      }
+    }
     // Catch a scheme typo here instead of a round-trip: the gateway
     // accepts exactly these four proxy schemes (empty clears to none).
     if (d.patch.proxy_defaults && 'egress_proxy_url' in d.patch.proxy_defaults) {
@@ -1181,6 +1207,11 @@
       }
       async function saveRedaction() {
         if (!cfg || redactBusy || vaultBusy) return;
+        const ttl = Number(cfg.vault_ttl_hours);
+        if (!Number.isInteger(ttl) || ttl < 1 || ttl > 720) {
+          setRedactMsg({ ok: false, text: 'Vault entry lifetime must be between 1 and 720 hours.' });
+          return;
+        }
         if (unlockForSave && !vaultPassReady) {
           setVaultMsg({ ok: false, text: vaultCreating
             ? 'Set a vault password (at least 8 characters, typed twice the same) before saving.'
@@ -1387,8 +1418,8 @@
                   help="1 to 720 hours. After that a stored label can no longer be restored. Only used by the encrypted vault.">
                   <input class="ui-input" id="sys-redact-vault-ttl" type="number" min="1" max="720" step="1"
                     disabled=${!redactReady || redactBusy || !(vault.configured || vaultExists || (cfg && cfg.storage === 'encrypted'))}
-                    value=${(cfg && cfg.vault_ttl_hours) || 24}
-                    onInput=${(e) => setCfg({ vault_ttl_hours: Math.min(720, Math.max(1, Math.round(Number(e.currentTarget.value) || 24))) })} /><//>
+                    value=${cfg && cfg.vault_ttl_hours !== '' && cfg.vault_ttl_hours != null ? cfg.vault_ttl_hours : ''}
+                    onInput=${(e) => setCfg({ vault_ttl_hours: e.currentTarget.value === '' ? '' : Math.round(Number(e.currentTarget.value)) })} /><//>
                 <${SwitchField} id="sys-redact-tools" label="Restore secrets into tool calls"
                   help="On by default in vault mode with memory or encrypted storage, so an agent can set a secret locally. Turn it off if you do not want a model-chosen tool call to carry the real value — a poisoned reply could aim it at an attacker address through your own tools. Lossy and never-restore modes never restore anywhere."
                   checked=${!!(cfg && cfg.restore_tool_args)} disabled=${!redactReady || redactBusy}
@@ -1401,7 +1432,26 @@
                 ${Object.entries(cfg.overrides).map(([id, ov]) => html`
                   <div key=${id} style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                     <code>${(d.keys.find((k) => String(k.id) === id) || {}).name || id}</code>
-                    <span class="ui-small ui-muted">${ov && ov.enabled === false ? 'off' : ov && ov.enabled ? 'on' : 'inherit on/off'}${ov && ov.mode ? ' · ' + ov.mode : ''}</span>
+                    <select class="ui-select" aria-label=${'Masking for ' + id} disabled=${redactBusy}
+                      value=${ov && ov.enabled === false ? 'off' : ov && ov.enabled ? 'on' : 'inherit'}
+                      onChange=${(e) => { const v = e.currentTarget.value;
+                        setCfg({ overrides: { ...cfg.overrides, [id]: { ...(ov || {}),
+                          enabled: v === 'inherit' ? null : v === 'on' } } }); }}>
+                      <option value="inherit">Inherit on/off</option>
+                      <option value="on">Masking on</option>
+                      <option value="off">Masking off</option>
+                    </select>
+                    <select class="ui-select" aria-label=${'Mode for ' + id} disabled=${redactBusy}
+                      value=${(ov && ov.mode) || 'inherit'}
+                      onChange=${(e) => { const v = e.currentTarget.value;
+                        setCfg({ overrides: { ...cfg.overrides, [id]: { ...(ov || {}),
+                          mode: v === 'inherit' ? null : v } } }); }}>
+                      <option value="inherit">Inherit mode</option>
+                      <option value="off">Off — send the plain secret</option>
+                      <option value="vault">Label it, restore in my answer</option>
+                      <option value="placeholder">Label it, never restore</option>
+                      <option value="block">Block the request</option>
+                    </select>
                     <button type="button" class="ui-btn ghost" disabled=${redactBusy}
                       onClick=${() => { const o = { ...cfg.overrides }; delete o[id]; setCfg({ overrides: o }); }}>Remove</button>
                   </div>`)}

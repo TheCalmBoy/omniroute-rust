@@ -1706,8 +1706,8 @@ PAGES.compression = {
           '<span class="muted small">Example: polite padding and repeated phrases get dropped. It does not touch code or tool output. Most people can leave this off.</span>'],
         ['Tool output (RTK)', 'rtk', 'Cuts long tool results (command output, logs, file reads) down to a line limit.',
           `<div class="cp-field"><label for="cp-rtk-lines">Keep at most this many lines per tool result</label>
-             <input type="number" id="cp-rtk-lines" min="1" inputmode="numeric">
-             <span class="muted small">Long command output is cut to this many lines. Lower saves more but can hide the line you needed. Default: 120.</span></div>`],
+             <input type="number" id="cp-rtk-lines" min="10" max="5000" inputmode="numeric">
+             <span class="muted small">Long command output is cut to this many lines. Lower saves more but can hide the line you needed. Default: 120; range 10–5000.</span></div>`],
         ['Old history (LRC)', 'lrc', 'Shrinks older parts of the conversation. This is the main saver and what the presets use.',
           `<div class="cp-field"><label for="cp-lrc-profile">How hard LRC works</label>
              <select id="cp-lrc-profile" data-lrc="lrc_profile">${['conservative','balanced','aggressive','extreme'].map((x) => `<option value="${x}">${x}</option>`).join('')}</select>
@@ -2106,26 +2106,42 @@ PAGES.compression = {
       render();
     };
 
-    $('c-enabled').addEventListener('change', async () => {
+    // The enabled switch is part of the form, like every other
+    // control here: it applies on Save. Posting {enabled} alone the
+    // moment it flipped turned the OLD saved mode/pipeline back on
+    // while the form showed Off or an unsaved custom mix.
+    $('c-enabled').addEventListener('change', () => {
       const box = $('c-enabled');
-      try {
-        await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: box.checked }) });
-        if (c) { c.enabled = box.checked; summary(); }
-        notify(box.checked ? cw('enabled', 'enabled') : cw('disabled', 'disabled'));
-      } catch (e) {
-        box.checked = !box.checked;
-        notify(cw('saveFailed', 'save failed'), false);
-      }
+      $('c-msg').innerHTML = `<span class="muted small">${box.checked
+        ? 'Compression will turn on when you Save.'
+        : 'Compression will turn off when you Save.'}</span>`;
+      refreshPresetState();
     });
     $('c-save').addEventListener('click', async () => {
       if (!c) return;
       const modeRadio = null;
-      const num = (id) => { const el = $(id); if (!el) return undefined; const v = Number(el.value); return Number.isFinite(v) ? v : undefined; };
+      // Empty means "not set here", never 0: Number('') is 0, which
+      // silently saved min-length 0 / auto-trigger off when a field
+      // was cleared. Ranges match the gateway validation.
+      const num = (id) => { const el = $(id); if (!el || el.value.trim() === '') return undefined;
+        const v = Number(el.value); return Number.isFinite(v) ? Math.round(v) : undefined; };
+      const rangeError = (label, v, lo, hi) => v !== undefined && (v < lo || v > hi)
+        ? `${label} must be between ${lo} and ${hi}` : null;
+      const bad = rangeError('Auto-trigger tokens', num('cp-auto-tokens'), 0, 10000000)
+        || rangeError('Minimum message length', num('cp-minlen'), 0, 1000000)
+        || rangeError('RTK max lines', num('cp-rtk-lines'), 10, 5000);
+      if (bad) {
+        $('c-msg').innerHTML = `<span class="s-err">${esc(bad)}</span>`;
+        notify(bad, false);
+        return;
+      }
       const body = {
         enabled: $('c-enabled').checked,
         default_mode: activeMode || c.default_mode,
         lrc_profile: ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced',
-        auto_trigger_tokens: num('cp-auto-tokens'),
+        // Clearing auto-trigger means never (its documented 0);
+        // clearing min-length/RTK leaves the saved value alone.
+        auto_trigger_tokens: num('cp-auto-tokens') ?? 0,
         auto_trigger_mode: validAutoMode($('cp-auto-mode').value),
         caveman_intensity: validCaveman(),
         min_message_length: num('cp-minlen'),
@@ -2171,6 +2187,14 @@ PAGES.compression = {
         c.enabled = body.enabled;
         c.default_mode = body.default_mode;
         c.lrc_profile = body.lrc_profile;
+        // Advanced fields re-render from `c`; without this the form
+        // snapped back to the pre-save auto/min-length/preserve/RTK
+        // values even though the save persisted the new ones.
+        c.auto_trigger_tokens = body.auto_trigger_tokens;
+        c.auto_trigger_mode = body.auto_trigger_mode;
+        if (body.min_message_length !== undefined) c.min_message_length = body.min_message_length;
+        if (body.rtk_max_lines !== undefined) c.rtk_max_lines = body.rtk_max_lines;
+        c.preserve_system_prompt = body.preserve_system_prompt;
         // Reflect cleared/set LRC overrides locally, or a later profile
         // change would resurrect the pre-save override from stale `c`.
         Object.keys(body).filter((k) => k.startsWith('lrc_') && k !== 'lrc_profile')
@@ -2182,7 +2206,8 @@ PAGES.compression = {
         $('c-msg').innerHTML = `<span class="s-ok">${esc(cw('saved', 'saved'))}</span> <span class="muted small">${esc(cw('persistedTo', 'persisted to'))} <code>${esc((c.persisted_path || 'omniroute.toml'))}</code></span>`;
         if (prim) prim.announce(cw('saved', 'saved'));
       } catch (e) {
-        $('c-msg').innerHTML = `<span class="s-err">${esc(cw('saveFailed', 'save failed'))}</span>`;
+        const detail = String((e && e.message) || '').slice(0, 240);
+        $('c-msg').innerHTML = `<span class="s-err">${esc(cw('saveFailed', 'save failed'))}${detail ? ' — ' + esc(detail) : ''}</span>`;
         notify(cw('saveFailed', 'save failed'), false);
       }
     });
@@ -2229,20 +2254,25 @@ PAGES.storage = {
             <label class="st-export-doc"><input type="checkbox" data-export-doc="settings.json" data-secret="1" checked><span><b>Gateway settings</b><small>settings.json · contains secrets</small></span></label>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="secret-redaction.json" checked><span><b>Secret redaction</b><small>secret-redaction.json · config and counters only, no vault</small></span></label>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="custom-system-prompt.txt" checked><span><b>Custom system prompt</b><small>custom-system-prompt.txt · exactly as written</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="model-aliases.json" checked><span><b>Model aliases</b><small>model-aliases.json</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="model-capability-overrides.json" checked><span><b>Capability overrides</b><small>model-capability-overrides.json</small></span></label>
           </fieldset>
           <fieldset class="st-export-group"><legend>Routing &amp; quota</legend>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="combos.json" checked><span><b>Combos</b><small>combos.json</small></span></label>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="quotas.json" checked><span><b>Quota overrides</b><small>quotas.json</small></span></label>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="quota-limits.json" checked><span><b>Quota limits</b><small>quota-limits.json</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="free-catalog-local.json" checked><span><b>Free catalog local data</b><small>free-catalog-local.json</small></span></label>
           </fieldset>
           <fieldset class="st-export-group"><legend>Providers &amp; proxies</legend>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="provider-connections.json" data-secret="1" checked><span><b>Provider accounts</b><small>provider-connections.json · contains secrets</small></span></label>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="provider-connection-extras.json" data-secret="1" checked><span><b>Connection extras</b><small>provider-connection-extras.json · contains secrets</small></span></label>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="proxies.json" data-secret="1" checked><span><b>Proxies</b><small>proxies.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="provider-prefixes.json" checked><span><b>Provider prefixes</b><small>provider-prefixes.json</small></span></label>
           </fieldset>
           <fieldset class="st-export-group"><legend>Access</legend>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="api-keys.json" data-secret="1" checked><span><b>API keys</b><small>api-keys.json · contains secrets</small></span></label>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="dashboard-auth.json" data-secret="1" checked><span><b>Dashboard password</b><small>dashboard-auth.json · contains secrets</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="history.db" data-secret="1" checked><span><b>Usage &amp; audit history</b><small>history.db · contains requester names and client IPs</small></span></label>
           </fieldset>
         </div>
         <label class="st-check st-include-secrets" for="st2-include-secrets">
@@ -2312,7 +2342,7 @@ PAGES.storage = {
     <section class="ui-card st-card" aria-labelledby="st2-snapshots-h">
       <div class="ui-card-head"><h2 id="st2-snapshots-h">${esc(sw('snapshots', 'Saved snapshots'))}</h2></div>
       <div class="ui-card-body">
-        <p class="muted small st-note">${esc(sw('snapshotsNote', 'Snapshots are full backups kept on disk alongside the documents. They are the safe way to test a restore before touching live state.'))}</p>
+        <p class="muted small st-note">${esc(sw('snapshotsNote', 'Snapshots are full backups — secrets and history included — kept on this gateway alongside the documents, so restoring one can recover credentials. Treat a downloaded snapshot like a secrets file.'))}</p>
         <div id="st2-snap-list"></div>
         <p class="muted small st-note st-keep">${esc(sw('snapshotKeepNote', 'Older snapshots age out once the store is past its keep limit.'))}</p>
       </div>
@@ -2518,7 +2548,7 @@ PAGES.storage = {
                   return;
                 }
                 const dry = act === 'restore-dry';
-                const q = dry ? '?dry_run=1' : (allowRedacted ? '?allow_redacted=1' : '');
+                const q = dry ? '?dry_run=1&allow_redacted=1' : (allowRedacted ? '?allow_redacted=1' : '');
                 const r = await fetchChecked('/v1/backup/' + encodeURIComponent(id) + '/restore' + q, {
                   method: 'POST', headers: authHeader(),
                 });
@@ -2571,15 +2601,12 @@ PAGES.storage = {
       if (e.target.closest('[data-act="retry-status"]')) loadStatus();
     });
 
-    // Filtered export. The backend currently exports the whole document set
-    // (full, or masked when full is absent), so the dashboard keeps only the
-    // chosen documents before saving. Restore already accepts a backup with
-    // missing documents and leaves those documents untouched. When secrets
-    // are off, secret-bearing documents are excluded entirely rather than
-    // saved with masked placeholders; the masked endpoint is used only as a
-    // transport that never sends real secrets to the browser in that case.
-    // Future backend work: server-side `documents=` filtering so unselected
-    // secret documents are not transferred when selected secrets are exported.
+    // Filtered export, filtered on the gateway: `documents=` means an
+    // unselected secret-bearing document (or the history snapshot) is
+    // never transferred to the browser to be dropped here. When
+    // secrets are off, secret-bearing documents are excluded entirely
+    // rather than saved with masked placeholders, and the export runs
+    // redacted so no secret value reaches the browser at all.
     const exportDocs = [...document.querySelectorAll('[data-export-doc]')];
     const includeSecrets = $('st2-include-secrets');
     const exportButton = $('st2-dl-filtered');
@@ -2621,16 +2648,26 @@ PAGES.storage = {
         sw('download', 'Download')))) return;
       exportButton.disabled = true;
       try {
-        const url = secretDocs.length ? '/v1/backup/export?full=1' : '/v1/backup/export';
+        const wanted = new Set(effective.map((box) => box.dataset.exportDoc));
+        const url = '/v1/backup/export?documents='
+          + encodeURIComponent([...wanted].join(','))
+          + (secretDocs.length ? '&full=1' : '');
         const r = await fetchChecked(url, { headers: authHeader() });
         const backup = await r.json();
         if (!backup || !Array.isArray(backup.files)) throw new Error('Export returned an unexpected shape.');
-        const wanted = new Set(effective.map((box) => box.dataset.exportDoc));
-        backup.files = backup.files.filter((file) => wanted.has(file.name));
-        if (backup.files.length !== wanted.size) throw new Error('Export did not contain every selected document.');
-        backup.mode = 'full';
+        // Verify the gateway honoured the selection exactly: every
+        // wanted document present, nothing extra, history only when
+        // ticked. Mode stays as the gateway labelled it — a
+        // secrets-off export is redacted, not relabelled full.
+        const got = new Set(backup.files.map((file) => file.name));
+        if (backup.history_db) got.add('history.db');
+        const missing = [...wanted].filter((name) => !got.has(name)
+          && !(name === 'history.db' && !backup.history_db));
+        const extra = [...got].filter((name) => !wanted.has(name));
+        if (extra.length) throw new Error('Export contained unselected documents: ' + extra.join(', '));
+        if (missing.length) throw new Error('Export did not contain every selected document: ' + missing.join(', '));
         backup.filtered = true;
-        backup.included_documents = [...wanted];
+        backup.included_documents = [...wanted].filter((name) => got.has(name));
         backup.include_secrets = secretDocs.length > 0;
         const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
         const a = document.createElement('a');
@@ -2672,12 +2709,21 @@ PAGES.storage = {
       }
     };
 
+    // Secret-bearing documents: restoring one from a redacted backup
+    // writes masked placeholders, so apply needs the explicit opt-in
+    // only when one of these is ticked.
+    const SECRET_DOCS = ['settings.json', 'provider-connections.json',
+      'provider-connection-extras.json', 'api-keys.json',
+      'dashboard-auth.json', 'proxies.json'];
+    const selectedRestoreDocs = () => [...document.querySelectorAll('[data-restore-doc]:checked')]
+      .map((box) => box.dataset.restoreDoc);
     const showSummary = (name, text, value) => {
-      pending = { name, text, value };
+      pending = { name, text, value, mode: '' };
       $('st2-restart').hidden = true;
       $('st2-actions').hidden = false;
       try {
         const j = JSON.parse(text);
+        pending.mode = j.mode || '';
         const docs = arr(obj(j).documents).map(obj);
         const present = docs.filter((d) => d.present);
         const absent = docs.length - present.length;
@@ -2691,17 +2737,23 @@ PAGES.storage = {
         $('st2-summary').innerHTML = `
           <div><b>${esc(name)}</b> <span class="muted small">${esc(facts.join(' · '))}</span></div>
           <div class="small muted st-summary-mode">
-            ${esc(sw('importSummaryMode', 'mode'))}: <span class="ui-chip${j.mode === 'redacted' ? ' warn' : ''}">${esc(j.mode)}</span>${j.mode === 'redacted' ? ' — redacted, will be refused unless allowed' : ''}
+            ${esc(sw('importSummaryMode', 'mode'))}: <span class="ui-chip${j.mode === 'redacted' ? ' warn' : ''}">${esc(j.mode)}</span>${j.mode === 'redacted' ? ' — secret-bearing documents carry masked placeholders; untick them or allow redacted restores in Maintenance' : ''}
           </div>
-          <ul class="small st-doc-list">
-            ${docs.map((d) => `<li>${esc(d.name)} ${d.present ? esc(fmtBytes(d.bytes)) : '— absent'}</li>`).join('')}
-          </ul>`;
+          <fieldset class="st-export-group">
+            <legend>What to restore — untick a document to leave it untouched</legend>
+            ${docs.map((d) => d.present
+              ? `<label class="st-export-doc"><input type="checkbox" data-restore-doc="${esc(d.name)}" checked><span><b>${esc(d.name)}</b><small>${esc(fmtBytes(d.bytes))}${SECRET_DOCS.includes(d.name) ? ' · contains secrets' : ''}</small></span></label>`
+              : `<div class="small muted">${esc(d.name)} — absent in this backup</div>`).join('')}
+            ${j.history_db_bytes != null ? `<label class="st-export-doc"><input type="checkbox" data-restore-doc="history.db" checked><span><b>history.db</b><small>${esc(fmtBytes(j.history_db_bytes))} · usage &amp; audit history, replaces on restart</small></span></label>` : ''}
+          </fieldset>`;
       } catch {
         $('st2-summary').innerHTML = `<b>${esc(name)}</b>`;
       }
     };
 
+    let restoreGen = 0; // stale inspect responses must not overwrite a newer pick
     $('st2-file').addEventListener('change', async () => {
+      const gen = ++restoreGen;
       const f = $('st2-file').files[0];
       if (!f) return;
       // Format detection mirrors the gateway: SQLite magic shows the
@@ -2721,15 +2773,21 @@ PAGES.storage = {
         return;
       }
       const text = await f.text();
+      if (gen !== restoreGen) return;
       if ($('st2-result')) $('st2-result').innerHTML = '';
       $('st2-summary').innerHTML = loadingHTML(sw('inspecting', 'Inspecting backup file'));
       try {
-        const r = await fetchChecked('/v1/backup/inspect', {
+        // Inspect writes nothing, so a redacted backup inspects
+        // cleanly and the summary can warn per document; the apply
+        // itself stays gated by the Maintenance opt-in.
+        const r = await fetchChecked('/v1/backup/inspect?allow_redacted=1', {
           method: 'POST', headers: { ...authHeader(), 'content-type': 'application/json' }, body: text,
         });
         const j = await r.json();
+        if (gen !== restoreGen) return;
         showSummary(f.name, JSON.stringify(j), text);
       } catch (e) {
+        if (gen !== restoreGen) return;
         $('st2-summary').innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
         $('st2-actions').hidden = true;
       }
@@ -2737,9 +2795,18 @@ PAGES.storage = {
 
     const doRestore = async (dry, btn) => {
       if (!pending) return;
+      const docs = selectedRestoreDocs();
+      if (!docs.length) {
+        msg('err', 'Tick at least one document to restore.');
+        return;
+      }
       if (btn) btn.disabled = true;
       try {
-        const r = await fetchChecked('/v1/backup/restore?dry_run=' + (dry ? '1' : '0') + '&allow_redacted=' + (allowRedacted ? '1' : '0'), {
+        // Preview writes nothing, so it may preview a redacted
+        // selection; apply sends the operator's actual opt-in.
+        const r = await fetchChecked('/v1/backup/restore?dry_run=' + (dry ? '1' : '0')
+          + '&allow_redacted=' + (dry || allowRedacted ? '1' : '0')
+          + '&documents=' + encodeURIComponent(docs.join(',')), {
           method: 'POST', headers: { ...authHeader(), 'content-type': 'application/json' }, body: pending.value,
         });
         const j = await r.json().catch(() => ({}));
@@ -2763,10 +2830,17 @@ PAGES.storage = {
     $('st2-dry').addEventListener('click', (e) => doRestore(true, e.currentTarget));
     $('st2-apply').addEventListener('click', async (e) => {
       if (!pending) return;
-      const redacted = !allowRedacted && /redacted/i.test(pending.text || '');
-      const text = redacted
+      const docs = selectedRestoreDocs();
+      if (!docs.length) { msg('err', 'Tick at least one document to restore.'); return; }
+      const redactedSecrets = pending.mode === 'redacted'
+        && docs.some((name) => SECRET_DOCS.includes(name));
+      if (redactedSecrets && !allowRedacted) {
+        msg('err', sw('allowRedactedNeeded', 'tick "allow restoring redacted backups" in Maintenance to restore secret-bearing documents from a redacted backup — or untick them'));
+        return;
+      }
+      const text = redactedSecrets
         ? sw('confirmRedactedRestore', 'This backup is redacted. Restoring it will write placeholders over live credentials. Continue?')
-        : sw('confirmRestore', 'Restore this backup over the live documents? This rewrites current state.');
+        : `Restore ${docs.length} ticked document${docs.length === 1 ? '' : 's'} over the live documents? Unticked documents stay untouched.`;
       if (!(await confirmAction(sw('importConfirm', 'Restore now'), text, sw('importConfirm', 'Restore now')))) return;
       doRestore(false, e.currentTarget);
     });
@@ -2830,7 +2904,8 @@ PAGES.storage = {
         : blocked ? 'Ready to apply without undecryptable credentials.'
         : 'Preview looks good. Apply writes the ticked parts at once; a restart is needed after.';
     };
-    const sqlInvalidate = () => { sqlPreview = null; sqlUpdateButtons(); };
+    let sqlGen = 0; // in-flight previews for stale inputs are discarded
+    const sqlInvalidate = () => { sqlGen += 1; sqlPreview = null; sqlUpdateButtons(); };
     [sqlFile, sqlKey, sqlEnv].forEach((el) => el.addEventListener('change', sqlInvalidate));
     sqlKey.addEventListener('input', sqlInvalidate);
     document.querySelectorAll('input[name="st2-sqlite-mode"]').forEach((el) => el.addEventListener('change', sqlInvalidate));
@@ -2904,6 +2979,7 @@ PAGES.storage = {
           if (box.checked) sqlSelection.add(box.dataset.sqlCat);
           else sqlSelection.delete(box.dataset.sqlCat);
           // Apply must match a preview of exactly this selection.
+          sqlGen += 1;
           sqlPreview = null;
           sqlSelectionDirty = true;
           sqlUpdateButtons();
@@ -2921,6 +2997,9 @@ PAGES.storage = {
       }
       if (key) headers['x-omniroute-storage-key'] = key;
       const envFile = sqlEnv.files && sqlEnv.files[0];
+      if (envFile && envFile.size > 1024 * 1024) {
+        throw new Error('That env file is over 1 MB — pick the server.env/.env text file, not a database or archive.');
+      }
       if (envFile) {
         const bytes = new TextEncoder().encode(await envFile.text());
         let bin = '';
@@ -3000,13 +3079,18 @@ PAGES.storage = {
     };
 
     sqlPreviewBtn.addEventListener('click', async () => {
+      const gen = sqlGen;
       sqlPreviewBtn.disabled = true;
       sqlApplyBtn.disabled = true;
       sqlResult.innerHTML = loadingHTML('Reading database…');
       try {
         const j = await sqlSend(true);
+        // Inputs changed mid-preview: this result describes the old
+        // file/key/mode/selection and must not unlock Apply.
+        if (gen !== sqlGen) { sqlResult.innerHTML = ''; return; }
         if (j) { sqlPreview = j; sqlSelectionDirty = false; sqlRender(j, false); }
       } catch (e) {
+        if (gen !== sqlGen) return;
         sqlPreview = null;
         sqlResult.innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
       } finally { sqlUpdateButtons(); }
@@ -3077,14 +3161,16 @@ PAGES.storage = {
       }
     });
 
-    // Creating a snapshot was API-only, so the page could list and restore
-    // snapshots but never make one. Redacted by default, matching the export
-    // section: a redacted restore is refused unless the operator opts in.
+    // A snapshot is a recovery point kept on the gateway itself
+    // (0600, beside the documents it copies), so it is a full
+    // backup including history — a redacted snapshot could not
+    // restore credentials and its restore would write placeholders.
+    // Downloads are the redacted-by-default path, not snapshots.
     $('st2-snap-create').addEventListener('click', async () => {
       const btn = $('st2-snap-create');
       btn.disabled = true;
       try {
-        const snap = obj(await apiDetailed('/v1/backup', { method: 'PUT' }));
+        const snap = obj(await apiDetailed('/v1/backup?full=1', { method: 'PUT' }));
         const facts = [
           snap.mode || '',
           snap.documents != null ? `${snap.documents} ${cw('documents', 'documents')}` : '',

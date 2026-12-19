@@ -1371,6 +1371,52 @@ pub async fn compression_config_update(
             errors.push(format!("unknown lrc_filter: {m}"));
         }
     }
+    // Numeric ranges match the dashboard fields and the settings
+    // document validation. Out-of-range values used to be accepted
+    // (negative auto-trigger then poisoned every later settings
+    // PATCH via the mirrored document) or silently clamped (RTK
+    // lines), so the saved value was not the value the operator set.
+    if let Some(v) = b.auto_trigger_tokens {
+        if !(0..=10_000_000).contains(&v) {
+            errors.push("auto_trigger_tokens must be between 0 and 10000000".into());
+        }
+    }
+    if let Some(v) = b.min_message_length {
+        if v > 1_000_000 {
+            errors.push("min_message_length must be at most 1000000".into());
+        }
+    }
+    if let Some(v) = b.rtk_max_lines {
+        if !(10..=5_000).contains(&v) {
+            errors.push("rtk_max_lines must be between 10 and 5000".into());
+        }
+    }
+    if let Some(v) = b.lrc_dump_max_files {
+        if !(10..=100_000).contains(&v) {
+            errors.push("lrc_dump_max_files must be between 10 and 100000".into());
+        }
+    }
+    for (field, value, max) in [
+        ("lrc_args_min_tokens", b.lrc_args_min_tokens, 4_096i64),
+        ("lrc_text_min_tokens", b.lrc_text_min_tokens, 8_192i64),
+    ] {
+        if let Some(Some(v)) = value {
+            if !(0..=max).contains(&v) {
+                errors.push(format!("{field} must be between 0 and {max}"));
+            }
+        }
+    }
+    for (field, value, max) in [
+        ("lrc_recent_turns", b.lrc_recent_turns, 50usize),
+        ("lrc_head_lines", b.lrc_head_lines, 500usize),
+        ("lrc_tail_lines", b.lrc_tail_lines, 500usize),
+    ] {
+        if let Some(Some(v)) = value {
+            if v > max {
+                errors.push(format!("{field} must be between 0 and {max}"));
+            }
+        }
+    }
     if !errors.is_empty() {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -1427,7 +1473,7 @@ pub async fn compression_config_update(
             c.min_message_length = v;
         }
         if let Some(v) = b.rtk_max_lines {
-            c.rtk_max_lines = v.clamp(10, 5000);
+            c.rtk_max_lines = v;
         }
         if let Some(v) = b.lrc_profile {
             // An explicit profile change wins over a legacy default-mode
@@ -1492,7 +1538,7 @@ pub async fn compression_config_update(
             c.lrc_dump_dir = Some(state.config.data_dir.join("lrc-dumps"));
         }
         if let Some(v) = b.lrc_dump_max_files {
-            c.lrc_dump_max_files = v.clamp(10, 100_000);
+            c.lrc_dump_max_files = v;
         }
         applied = c.clone();
     } else {

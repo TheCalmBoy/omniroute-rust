@@ -787,6 +787,16 @@ pub async fn patch_settings(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    // An explicit null for a non-nullable field deserialises to
+    // "absent" and would silently keep the stored value while the
+    // save reports success (and marks the group live). Clearing a
+    // field in the dashboard must be a clear 400 naming the field,
+    // not a no-op. Only the genuinely optional fields may be null.
+    if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Err(e) = reject_null_patch_fields(&raw) {
+            return bad_request(e);
+        }
+    }
     let patch: SettingsPatch = match serde_json::from_slice(&bytes) {
         Ok(p) => p,
         Err(e) => return bad_request(format!("invalid JSON body: {e}")),
@@ -923,6 +933,35 @@ pub async fn replace_settings(
                 .into_response()
         }
     }
+}
+
+/// Reject explicit `null` values for patch fields that are not
+/// optional. Absent means "leave unchanged"; null on a typed field
+/// (a cleared numeric input in the dashboard) must not masquerade
+/// as a successful save of the old value.
+fn reject_null_patch_fields(raw: &serde_json::Value) -> Result<(), String> {
+    const NULLABLE: [&str; 3] = [
+        "proxy_defaults.egress_proxy_url",
+        "ui.default_combo",
+        "runtime_limits.thinking_budget",
+    ];
+    let Some(groups) = raw.as_object() else {
+        return Ok(());
+    };
+    for (group, fields) in groups {
+        let Some(fields) = fields.as_object() else {
+            continue;
+        };
+        for (field, value) in fields {
+            let path = format!("{group}.{field}");
+            if value.is_null() && !NULLABLE.contains(&path.as_str()) {
+                return Err(format!(
+                    "{path}: must not be null (omit the field to leave it unchanged)"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Merge `patch` into `settings`. Errors are caller errors (400): a masked
@@ -1225,6 +1264,26 @@ mod settings_patch_tests {
         for no in ["https://example.com", "http://localhost.evil.example",
                    "http://192.168.1.5:3000", "http://[::2]:5173"] {
             assert!(!is_local_dev_origin(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn explicit_null_for_typed_field_is_rejected_not_a_silent_noop() {
+        // Clearing a numeric input sends null; that must be a 400
+        // naming the field, not a successful save of the old value.
+        let err = reject_null_patch_fields(&serde_json::json!({
+            "provider_defaults": {"request_timeout_ms": null}
+        }))
+        .unwrap_err();
+        assert!(err.contains("provider_defaults.request_timeout_ms"), "{err}");
+        // Genuinely optional fields may still be cleared with null.
+        for ok in [
+            serde_json::json!({"proxy_defaults": {"egress_proxy_url": null}}),
+            serde_json::json!({"ui": {"default_combo": null}}),
+            serde_json::json!({"runtime_limits": {"thinking_budget": null}}),
+            serde_json::json!({"provider_defaults": {"request_timeout_ms": 5000}}),
+        ] {
+            assert!(reject_null_patch_fields(&ok).is_ok(), "{ok}");
         }
     }
 
