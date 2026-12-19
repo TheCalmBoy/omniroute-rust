@@ -986,7 +986,7 @@
     const sub = document.getElementById('pq-sub');
     if (sub) sub.textContent = subLine();
     const kpis = document.getElementById('pq-kpis');
-    if (kpis) kpis.innerHTML = state.loading || state.error ? '' : kpiHtml();
+    if (kpis && !state.loading) kpis.innerHTML = state.error && !state.accounts.length ? '' : kpiHtml();
     const det = document.getElementById('pq-detail');
     if (det) { det.innerHTML = detailHtml(); bind(det); }
     const tb = document.getElementById('pq-toolbar');
@@ -1302,7 +1302,7 @@
           <button class="ui-btn ghost" data-act="clear-filters">${icon('filter_alt_off')}Clear</button>
           <button class="ui-btn primary" data-act="clear">${icon('refresh')}Refresh</button>
         </div>
-        <div id="pq-kpis">${state.loading || state.error ? '' : kpiHtml()}</div>
+        <div id="pq-kpis">${state.loading && !state.accounts.length ? '' : kpiHtml()}</div>
         <div id="pq-detail">${detailHtml()}</div>`;
     },
     async after() {

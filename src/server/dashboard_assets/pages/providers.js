@@ -494,13 +494,32 @@
         say(v && v.ok ? 'ok · ' + (v.latency_ms || 0) + 'ms' + (v.model ? ' · ' + v.model : '')
           : ((v && v.detail) || 'Test failed'), !!(v && v.ok)); });
       const batchTest = (m, pid) => act('testall', async () => {
-        const payload = { mode:m || 'all' }; if (pid) payload.providerId = pid;
-        const d = await api('/v1/providers/test-batch', { method:'POST',
-          headers:{ 'content-type':'application/json' }, body: JSON.stringify(payload) });
-        const s = (d && d.summary) || {};
-        say(s.failed ? (s.passed || 0) + ' passed, ' + s.failed + ' failed of ' + (s.total || 0)
-          : 'All ' + (s.total || 0) + ' tests passed', !s.failed);
-        setDrawer({ kind:'test', results:arr(d && d.results), summary:s, mode:m || 'all' }); load(); });
+        const targets = data.conns.filter((c) => c.enabled && (!pid || c.provider === pid));
+        const results = targets.map((c) => ({ connectionId:c.id, connectionName:c.name || c.id,
+          provider:c.provider, pending:true }));
+        const summary = { total:targets.length, passed:0, failed:0, done:0 };
+        setDrawer({ kind:'test', results, summary, mode:m || 'all', running:true });
+        for (let i = 0; i < targets.length; i++) {
+          const c = targets[i];
+          results[i] = { ...results[i], pending:false, running:true };
+          setDrawer({ kind:'test', results:results.slice(), summary:{ ...summary }, mode:m || 'all', running:true });
+          try {
+            const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
+              { method:'POST', headers:{ 'content-type':'application/json' } });
+            results[i] = { connectionId:c.id, connectionName:c.name || c.id, provider:c.provider,
+              valid:!!(v && v.ok), latencyMs:(v && v.latency_ms) || 0,
+              error:(v && !v.ok && v.detail) || '' };
+          } catch (e) {
+            results[i] = { connectionId:c.id, connectionName:c.name || c.id, provider:c.provider,
+              valid:false, latencyMs:0, error:(e && e.message) || 'Test failed' };
+          }
+          summary.done++; if (results[i].valid) summary.passed++; else summary.failed++;
+          setDrawer({ kind:'test', results:results.slice(), summary:{ ...summary }, mode:m || 'all',
+            running:i + 1 < targets.length });
+        }
+        say(summary.failed ? summary.passed + ' passed, ' + summary.failed + ' failed of ' + summary.total
+          : 'All ' + summary.total + ' tests passed', !summary.failed);
+        load(); });
       // Detail is breadcrumb-only: hide the host Providers/Local tab bar
       // on the in-page transition too (deep links omit it in app.js).
       const hostTabs = (show) => { const b = document.getElementById('ht-bar-providers');
@@ -510,7 +529,7 @@
       const closeDetail = () => { setDetail(null); hostTabs(true);
         try { history.pushState(null, '', '/dashboard/providers'); } catch (e) {} };
       const nokey = data.conns.filter((c) => rowStatus(c, meta(c.provider)).k === 'nokey').length;
-      const sub = data.loading ? 'Loading connections…' : data.error ? 'Connections unavailable'
+      const sub = data.loading && !data.conns.length ? 'Loading connections…' : data.error ? 'Connections unavailable'
         : [groups.length + ' providers', data.conns.length + ' connections',
            data.modelCount ? data.modelCount + ' models routable' : '',
            nokey ? nokey + ' without a credential' : ''].filter(Boolean).join(' · ');
@@ -553,8 +572,8 @@
             <${Button} variant="primary" icon="add" title="Custom provider — catalog providers add directly from their card below"
               onClick=${() => setDrawer({ kind:'provider', source:'custom' })}>Add custom provider<//>
           <//>
-          ${data.loading ? html`<${Skeleton} rows=${4} label="Loading providers" />`
-            : data.error ? html`<${ErrorBox} message=${'Could not load providers — ' + data.error} onRetry=${load} />`
+          ${data.loading && !data.conns.length ? html`<${Skeleton} rows=${4} label="Loading providers" />`
+            : data.error && !data.conns.length ? html`<${ErrorBox} message=${'Could not load providers — ' + data.error} onRetry=${load} />`
             : html`<${List} gs=${vis} av=${avail} />`}
         </div>`}
         ${drawer && drawer.kind === 'provider' && html`<${ProviderDrawer} drawer=${drawer} />`}
@@ -565,14 +584,14 @@
         ${drawer && drawer.kind === 'test' && html`<${Drawer} open title="Test results"
           onClose=${() => setDrawer(null)}
           footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Close<//>`}>
-          <p class="ui-small ui-muted">${drawer.mode} · ${drawer.summary.total || 0} tested ·
+          <p class="ui-small ui-muted">${drawer.running ? 'Testing ' + ((drawer.summary.done || 0) + 1) + ' of ' + (drawer.summary.total || 0) + ' · ' : ''}${drawer.mode} · ${drawer.summary.done || 0}/${drawer.summary.total || 0} tested ·
             ${drawer.summary.passed || 0} passed${drawer.summary.failed ? ' · ' + drawer.summary.failed + ' failed' : ''}</p>
           ${drawer.results.length ? html`<div class="ui-table-wrap" tabindex="0" aria-label="Test results table">
             <table class="ui-tbl"><thead><tr><th>Connection</th><th>Provider</th><th>Verdict</th>
             <th class="num">Latency</th><th>Detail</th></tr></thead><tbody>
             ${drawer.results.map((r) => html`<tr key=${r.connectionId || r.connectionName}>
               <td>${r.connectionName || r.provider || '—'}</td><td class="ui-mono">${r.provider || ''}</td>
-              <td><${Badge} tone=${r.valid ? 'ok' : 'err'} dot>${r.valid ? 'ok' : 'failed'}<//></td>
+              <td><${Badge} tone=${r.running ? 'warn' : r.pending ? '' : r.valid ? 'ok' : 'err'} dot>${r.running ? 'testing…' : r.pending ? 'queued' : r.valid ? 'ok' : 'failed'}<//></td>
               <td class="num">${r.latencyMs ? r.latencyMs + 'ms' : '—'}</td>
               <td class="ui-small ui-muted">${String(r.error || (r.diagnosis && r.diagnosis.type) || '').slice(0, 90)}</td></tr>`)}
             </tbody></table></div>`

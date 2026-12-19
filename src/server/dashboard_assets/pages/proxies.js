@@ -399,7 +399,7 @@
   }
 
   function listHtml() {
-    if (state.loading) return skeleton();
+    if (state.loading && !state.proxies.length) return skeleton();
     if (state.error) return errorState();
     const head = loadErrorBanner() + upstreamCard();
     const rows = visibleProxies();
@@ -867,7 +867,7 @@
   }
 
   const acts = {
-    retry: () => { state.loading = true; paint(); refresh(); },
+    retry: () => { if (!state.proxies.length) { state.loading = true; paint(); } refresh(); },
     add: () => openProxyDrawer(null),
     batch: () => openBatchDrawer(),
     'test-all': () => testAll(),

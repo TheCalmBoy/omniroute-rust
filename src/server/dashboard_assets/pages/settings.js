@@ -551,7 +551,7 @@
       useEffect(() => { let alive = true;
         setSt((s) => ({ ...s, loading: true, error: null }));
         loader().then((data) => { if (alive) setSt({ loading: false, error: null, data }); })
-          .catch((e) => { if (alive) setSt({ loading: false, error: (e && e.message) || String(e), data: null }); });
+          .catch((e) => { if (alive) setSt((s) => ({ loading: false, error: (e && e.message) || String(e), data: s.data })); });
         return () => { alive = false; };
       }, [nonce]);
       return { ...st, reload: () => setNonce((n) => n + 1) };
@@ -1518,7 +1518,7 @@
       useEffect(() => { let alive = true;
         setSt((s) => ({ ...s, loading: true, error: null }));
         loader().then((data) => { if (alive) setSt({ loading: false, error: null, data }); })
-          .catch((e) => { if (alive) setSt({ loading: false, error: (e && e.message) || String(e), data: null }); });
+          .catch((e) => { if (alive) setSt((s) => ({ loading: false, error: (e && e.message) || String(e), data: s.data })); });
         return () => { alive = false; };
       }, [...(deps || []), nonce]);
       return { ...st, reload: () => setNonce((n) => n + 1) };
@@ -2026,7 +2026,7 @@
       useEffect(() => { let alive = true;
         setSt((s) => ({ ...s, loading: true, error: null }));
         loader().then((data) => { if (alive) setSt({ loading: false, error: null, data }); })
-          .catch((e) => { if (alive) setSt({ loading: false, error: (e && e.message) || String(e), data: null }); });
+          .catch((e) => { if (alive) setSt((s) => ({ loading: false, error: (e && e.message) || String(e), data: s.data })); });
         return () => { alive = false; };
       }, [...(deps || []), nonce]);
       return { ...st, reload: () => setNonce((n) => n + 1),

@@ -16,6 +16,7 @@
   letter-spacing: normal !important;
   text-transform: none !important;
   display: inline-block;
+  width: 1em; overflow: hidden; flex: none; vertical-align: middle;
   white-space: nowrap;
   word-wrap: normal;
   direction: ltr;
@@ -65,6 +66,7 @@
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
+html { scrollbar-gutter: stable; }
 body {
   margin: 0;
   background-color: var(--color-bg);

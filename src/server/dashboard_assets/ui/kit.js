@@ -129,7 +129,7 @@ export const Popover = ({ open, onClose, label, children }) => {
       document.removeEventListener('mousedown', onDoc);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, onClose]);
+  }, [open]);
   if (!open) return null;
   return html`<div ref=${ref} class="ui-popover" role="dialog" aria-label=${label || null}>${children}</div>`;
 };
@@ -307,8 +307,8 @@ export const DataTable = ({
   cols, rows, rowKey, render, empty, loading, error, onRetry,
   sort, onSort, caption, dense, wrapLabel,
 }) => {
-  if (loading) return html`<${Skeleton} rows=${4} />`;
-  if (error) return html`<${ErrorBox} message=${error} onRetry=${onRetry} />`;
+  if (loading && !(rows && rows.length)) return html`<${Skeleton} rows=${4} />`;
+  if (error && !(rows && rows.length)) return html`<${ErrorBox} message=${error} onRetry=${onRetry} />`;
   if (!rows || !rows.length) return empty || html`<${Empty} text="Nothing here yet." />`;
   const table = html`
     <table class=${cls('ui-tbl', dense && 'dense')}>
@@ -390,11 +390,12 @@ export const SwitchField = ({ id, label, help, checked, disabled, onChange }) =>
 
 export const Drawer = ({ open, title, onClose, children, footer }) => {
   const ref = useRef(null);
+  const closeRef = useRef(onClose); closeRef.current = onClose;
   useEffect(() => {
     if (!open) return;
     const prevFocus = document.activeElement;
     const onKey = (e) => {
-      if (e.key === 'Escape') { onClose(); return; }
+      if (e.key === 'Escape') { closeRef.current(); return; }
       if (e.key !== 'Tab' || !ref.current) return;
       const focusables = ref.current.querySelectorAll(
         'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
@@ -408,9 +409,9 @@ export const Drawer = ({ open, title, onClose, children, footer }) => {
     if (first) first.focus();
     return () => {
       document.removeEventListener('keydown', onKey);
-      if (prevFocus && prevFocus.focus) prevFocus.focus();
+      if (prevFocus && prevFocus.isConnected && prevFocus.focus) prevFocus.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
   if (!open) return null;
   return html`
     <div class="ui-scrim" onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
@@ -460,7 +461,7 @@ export function useApi(path, deps = []) {
     }
     promise
       .then((data) => { if (alive) setState({ data, error: null, loading: false }); })
-      .catch((e) => { if (alive) setState({ data: null, error: e.message || String(e), loading: false }); });
+      .catch((e) => { if (alive) setState((s) => ({ data: s.data, error: e.message || String(e), loading: false })); });
     return () => { alive = false; };
   }, [path, nonce, ...deps]);
   return { ...state, reload: () => setNonce((n) => n + 1) };
@@ -468,5 +469,5 @@ export function useApi(path, deps = []) {
 
 export function useApiOptional(path, deps = []) {
   const r = useApi(path, deps);
-  return { ...r, data: r.error ? null : r.data, error: null, failed: !!r.error };
+  return { ...r, error: null, failed: !!r.error };
 }
