@@ -1381,9 +1381,9 @@
                 ${vaultMsg ? html`<p class="ui-small" role=${vaultMsg.ok ? 'status' : 'alert'}
                   style=${vaultMsg.ok ? 'color:var(--ui-ok)' : 'color:var(--ui-err)'}>${vaultMsg.text}</p>` : null}
                 <${Field} id="sys-redact-label" label="What the provider sees"
-                  help="Masked keeps the start and end so you can tell which key it is; generic hides even that.">
+                  help="Masked keeps the start and end so you can tell which key it is, with no numbering unless two secrets look identical masked; generic hides even that and numbers by type.">
                   <select class="ui-select" id="sys-redact-label" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.label_style) || 'masked'} onChange=${(e) => setCfg({ label_style: e.currentTarget.value })}>
-                    <option value="masked">Masked — [SECRET:1:sk-ran…ence]</option>
+                    <option value="masked">Masked — [SECRET:sk-ran…ence]</option>
                     <option value="generic">Generic — [SECRET:unknown:1]</option>
                   </select><//>
               </div></section>
@@ -1438,9 +1438,11 @@
             </section>
                 <div class="sys-advanced-notes">
                 <p class="sys-note">Example: a key ending <code>…reference</code>
-                  becomes <code>[SECRET:1:sk-ran…ence]</code> in masked style, or
-                  <code>[SECRET:unknown:1]</code> in generic style.${cfg && cfg.storage === 'encrypted'
-                    ? html` Encrypted-vault labels carry a random tag instead of a number, like <code>[SECRET:9f3ac21b77e0:sk-ran…ence]</code>, so they stay unique across requests.` : null} Passwords are
+                  becomes <code>[SECRET:sk-ran…ence]</code> in masked style, or
+                  <code>[SECRET:unknown:1]</code> in generic style. A masked label
+                  only gains a suffix (<code>:2</code>) when another secret masks
+                  to the identical shape.${cfg && cfg.storage === 'encrypted'
+                    ? html` Encrypted-vault labels carry a random tag after the masked shape or type, like <code>[SECRET:sk-ran…ence:9f3ac21b77e0]</code>, so they stay unique across requests.` : null} Passwords are
                   always generic. The real value is restored only in your final
                   answer (vault mode), never in tool calls unless enabled above.</p>
                 <p class="sys-note">Unknown type? The label stays generic —
