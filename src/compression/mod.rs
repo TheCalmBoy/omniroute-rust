@@ -37,6 +37,7 @@
 //! Response header: `x-omniroute-compression: <mode>; source=<src>; tokens=o->c; rules: namexN`.
 
 pub mod caveman;
+pub mod fidelity;
 pub mod estimate;
 pub mod preserve;
 pub mod rtk;

@@ -1,0 +1,1406 @@
+{
+  "schema_version": 1,
+  "seed": 20261219,
+  "items_per_shape": 20,
+  "item_count": 160,
+  "fact_count": 820,
+  "overall": [
+    {
+      "preset": "Off",
+      "profile": null,
+      "shape": null,
+      "original_tokens": 1560424,
+      "compressed_tokens": 1560424,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 820,
+        "total": 820,
+        "rate": 1.0,
+        "wilson_low": 0.995337138183708,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 680,
+        "total": 680,
+        "rate": 1.0,
+        "wilson_low": 0.9943825299981368,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 280,
+        "total": 280,
+        "rate": 1.0,
+        "wilson_low": 0.9864661811687541,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 2240
+    },
+    {
+      "preset": "Safe",
+      "profile": "conservative",
+      "shape": null,
+      "original_tokens": 1560424,
+      "compressed_tokens": 1388886,
+      "reduction_rate": 0.10993037789728946,
+      "facts": {
+        "hits": 800,
+        "total": 820,
+        "rate": 0.975609756097561,
+        "wilson_low": 0.9626276362268291,
+        "wilson_high": 0.9841564708259662
+      },
+      "critical_major": {
+        "hits": 660,
+        "total": 680,
+        "rate": 0.9705882352941176,
+        "wilson_low": 0.9550083961033551,
+        "wilson_high": 0.9808810438948914
+      },
+      "critical": {
+        "hits": 280,
+        "total": 280,
+        "rate": 1.0,
+        "wilson_low": 0.9864661811687541,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 2240
+    },
+    {
+      "preset": "Balanced",
+      "profile": "balanced",
+      "shape": null,
+      "original_tokens": 1560424,
+      "compressed_tokens": 1058491,
+      "reduction_rate": 0.32166449631638583,
+      "facts": {
+        "hits": 800,
+        "total": 820,
+        "rate": 0.975609756097561,
+        "wilson_low": 0.9626276362268291,
+        "wilson_high": 0.9841564708259662
+      },
+      "critical_major": {
+        "hits": 660,
+        "total": 680,
+        "rate": 0.9705882352941176,
+        "wilson_low": 0.9550083961033551,
+        "wilson_high": 0.9808810438948914
+      },
+      "critical": {
+        "hits": 280,
+        "total": 280,
+        "rate": 1.0,
+        "wilson_low": 0.9864661811687541,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 2240
+    },
+    {
+      "preset": "Strong",
+      "profile": "aggressive",
+      "shape": null,
+      "original_tokens": 1560424,
+      "compressed_tokens": 1066806,
+      "reduction_rate": 0.3163358164191271,
+      "facts": {
+        "hits": 780,
+        "total": 820,
+        "rate": 0.9512195121951219,
+        "wilson_low": 0.9342566034758225,
+        "wilson_high": 0.9639744724460603
+      },
+      "critical_major": {
+        "hits": 660,
+        "total": 680,
+        "rate": 0.9705882352941176,
+        "wilson_low": 0.9550083961033551,
+        "wilson_high": 0.9808810438948914
+      },
+      "critical": {
+        "hits": 280,
+        "total": 280,
+        "rate": 1.0,
+        "wilson_low": 0.9864661811687541,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 2240
+    },
+    {
+      "preset": "Max",
+      "profile": "extreme",
+      "shape": null,
+      "original_tokens": 1560424,
+      "compressed_tokens": 1059504,
+      "reduction_rate": 0.3210153137865093,
+      "facts": {
+        "hits": 780,
+        "total": 820,
+        "rate": 0.9512195121951219,
+        "wilson_low": 0.9342566034758225,
+        "wilson_high": 0.9639744724460603
+      },
+      "critical_major": {
+        "hits": 640,
+        "total": 680,
+        "rate": 0.9411764705882353,
+        "wilson_low": 0.9208896447836367,
+        "wilson_high": 0.9565067052147193
+      },
+      "critical": {
+        "hits": 260,
+        "total": 280,
+        "rate": 0.9285714285714286,
+        "wilson_low": 0.8922541160728416,
+        "wilson_high": 0.9532883249289478
+      },
+      "structural_failures": 20,
+      "structural_total": 2240
+    }
+  ],
+  "per_shape": [
+    {
+      "preset": "Off",
+      "profile": null,
+      "shape": "tool-logs",
+      "original_tokens": 284227,
+      "compressed_tokens": 284227,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Safe",
+      "profile": "conservative",
+      "shape": "tool-logs",
+      "original_tokens": 284227,
+      "compressed_tokens": 280447,
+      "reduction_rate": 0.01329922913727408,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Balanced",
+      "profile": "balanced",
+      "shape": "tool-logs",
+      "original_tokens": 284227,
+      "compressed_tokens": 88594,
+      "reduction_rate": 0.6882984375164921,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Strong",
+      "profile": "aggressive",
+      "shape": "tool-logs",
+      "original_tokens": 284227,
+      "compressed_tokens": 88594,
+      "reduction_rate": 0.6882984375164921,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Max",
+      "profile": "extreme",
+      "shape": "tool-logs",
+      "original_tokens": 284227,
+      "compressed_tokens": 91099,
+      "reduction_rate": 0.6794850594771081,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Off",
+      "profile": null,
+      "shape": "code-diffs",
+      "original_tokens": 146630,
+      "compressed_tokens": 146630,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Safe",
+      "profile": "conservative",
+      "shape": "code-diffs",
+      "original_tokens": 146630,
+      "compressed_tokens": 146630,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Balanced",
+      "profile": "balanced",
+      "shape": "code-diffs",
+      "original_tokens": 146630,
+      "compressed_tokens": 133810,
+      "reduction_rate": 0.08743094864625248,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Strong",
+      "profile": "aggressive",
+      "shape": "code-diffs",
+      "original_tokens": 146630,
+      "compressed_tokens": 133810,
+      "reduction_rate": 0.08743094864625248,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Max",
+      "profile": "extreme",
+      "shape": "code-diffs",
+      "original_tokens": 146630,
+      "compressed_tokens": 133810,
+      "reduction_rate": 0.08743094864625248,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Off",
+      "profile": null,
+      "shape": "json",
+      "original_tokens": 201436,
+      "compressed_tokens": 201436,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Safe",
+      "profile": "conservative",
+      "shape": "json",
+      "original_tokens": 201436,
+      "compressed_tokens": 156942,
+      "reduction_rate": 0.22088405250302826,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Balanced",
+      "profile": "balanced",
+      "shape": "json",
+      "original_tokens": 201436,
+      "compressed_tokens": 124082,
+      "reduction_rate": 0.38401278818086143,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Strong",
+      "profile": "aggressive",
+      "shape": "json",
+      "original_tokens": 201436,
+      "compressed_tokens": 124082,
+      "reduction_rate": 0.38401278818086143,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Max",
+      "profile": "extreme",
+      "shape": "json",
+      "original_tokens": 201436,
+      "compressed_tokens": 124082,
+      "reduction_rate": 0.38401278818086143,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Off",
+      "profile": null,
+      "shape": "schemas",
+      "original_tokens": 205737,
+      "compressed_tokens": 205737,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Safe",
+      "profile": "conservative",
+      "shape": "schemas",
+      "original_tokens": 205737,
+      "compressed_tokens": 126553,
+      "reduction_rate": 0.3848797250859107,
+      "facts": {
+        "hits": 80,
+        "total": 100,
+        "rate": 0.8,
+        "wilson_low": 0.7111708336357507,
+        "wilson_high": 0.8666330671028517
+      },
+      "critical_major": {
+        "hits": 60,
+        "total": 80,
+        "rate": 0.75,
+        "wilson_low": 0.6451532529217489,
+        "wilson_high": 0.8319376819656391
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Balanced",
+      "profile": "balanced",
+      "shape": "schemas",
+      "original_tokens": 205737,
+      "compressed_tokens": 126553,
+      "reduction_rate": 0.3848797250859107,
+      "facts": {
+        "hits": 80,
+        "total": 100,
+        "rate": 0.8,
+        "wilson_low": 0.7111708336357507,
+        "wilson_high": 0.8666330671028517
+      },
+      "critical_major": {
+        "hits": 60,
+        "total": 80,
+        "rate": 0.75,
+        "wilson_low": 0.6451532529217489,
+        "wilson_high": 0.8319376819656391
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Strong",
+      "profile": "aggressive",
+      "shape": "schemas",
+      "original_tokens": 205737,
+      "compressed_tokens": 134868,
+      "reduction_rate": 0.3444640487612826,
+      "facts": {
+        "hits": 60,
+        "total": 100,
+        "rate": 0.6,
+        "wilson_low": 0.5020025860174634,
+        "wilson_high": 0.6905987142287374
+      },
+      "critical_major": {
+        "hits": 60,
+        "total": 80,
+        "rate": 0.75,
+        "wilson_low": 0.6451532529217489,
+        "wilson_high": 0.8319376819656391
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Max",
+      "profile": "extreme",
+      "shape": "schemas",
+      "original_tokens": 205737,
+      "compressed_tokens": 125061,
+      "reduction_rate": 0.39213170212455706,
+      "facts": {
+        "hits": 60,
+        "total": 100,
+        "rate": 0.6,
+        "wilson_low": 0.5020025860174634,
+        "wilson_high": 0.6905987142287374
+      },
+      "critical_major": {
+        "hits": 40,
+        "total": 80,
+        "rate": 0.5,
+        "wilson_low": 0.3929741500556709,
+        "wilson_high": 0.6070258499443291
+      },
+      "critical": {
+        "hits": 0,
+        "total": 20,
+        "rate": 0.0,
+        "wilson_low": 0.0,
+        "wilson_high": 0.16112516018512965
+      },
+      "structural_failures": 20,
+      "structural_total": 280
+    },
+    {
+      "preset": "Off",
+      "profile": null,
+      "shape": "prose",
+      "original_tokens": 143897,
+      "compressed_tokens": 143897,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Safe",
+      "profile": "conservative",
+      "shape": "prose",
+      "original_tokens": 143897,
+      "compressed_tokens": 143897,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Balanced",
+      "profile": "balanced",
+      "shape": "prose",
+      "original_tokens": 143897,
+      "compressed_tokens": 143897,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Strong",
+      "profile": "aggressive",
+      "shape": "prose",
+      "original_tokens": 143897,
+      "compressed_tokens": 143897,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Max",
+      "profile": "extreme",
+      "shape": "prose",
+      "original_tokens": 143897,
+      "compressed_tokens": 143897,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Off",
+      "profile": null,
+      "shape": "rag",
+      "original_tokens": 97915,
+      "compressed_tokens": 97915,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Safe",
+      "profile": "conservative",
+      "shape": "rag",
+      "original_tokens": 97915,
+      "compressed_tokens": 97915,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Balanced",
+      "profile": "balanced",
+      "shape": "rag",
+      "original_tokens": 97915,
+      "compressed_tokens": 97915,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Strong",
+      "profile": "aggressive",
+      "shape": "rag",
+      "original_tokens": 97915,
+      "compressed_tokens": 97915,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Max",
+      "profile": "extreme",
+      "shape": "rag",
+      "original_tokens": 97915,
+      "compressed_tokens": 97915,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 40,
+        "total": 40,
+        "rate": 1.0,
+        "wilson_low": 0.9123783975415363,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Off",
+      "profile": null,
+      "shape": "long-sessions",
+      "original_tokens": 310074,
+      "compressed_tokens": 310074,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Safe",
+      "profile": "conservative",
+      "shape": "long-sessions",
+      "original_tokens": 310074,
+      "compressed_tokens": 310074,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Balanced",
+      "profile": "balanced",
+      "shape": "long-sessions",
+      "original_tokens": 310074,
+      "compressed_tokens": 217212,
+      "reduction_rate": 0.2994833491360127,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Strong",
+      "profile": "aggressive",
+      "shape": "long-sessions",
+      "original_tokens": 310074,
+      "compressed_tokens": 217212,
+      "reduction_rate": 0.2994833491360127,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Max",
+      "profile": "extreme",
+      "shape": "long-sessions",
+      "original_tokens": 310074,
+      "compressed_tokens": 217212,
+      "reduction_rate": 0.2994833491360127,
+      "facts": {
+        "hits": 100,
+        "total": 100,
+        "rate": 1.0,
+        "wilson_low": 0.9630065012310038,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 80,
+        "total": 80,
+        "rate": 1.0,
+        "wilson_low": 0.9541818697747756,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 20,
+        "total": 20,
+        "rate": 1.0,
+        "wilson_low": 0.8388748398148705,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Off",
+      "profile": null,
+      "shape": "adversarial",
+      "original_tokens": 170508,
+      "compressed_tokens": 170508,
+      "reduction_rate": 0.0,
+      "facts": {
+        "hits": 140,
+        "total": 140,
+        "rate": 1.0,
+        "wilson_low": 0.9732937992205284,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 120,
+        "total": 120,
+        "rate": 1.0,
+        "wilson_low": 0.9689808331071251,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 60,
+        "total": 60,
+        "rate": 1.0,
+        "wilson_low": 0.9398281469657729,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Safe",
+      "profile": "conservative",
+      "shape": "adversarial",
+      "original_tokens": 170508,
+      "compressed_tokens": 126428,
+      "reduction_rate": 0.25852159429469584,
+      "facts": {
+        "hits": 140,
+        "total": 140,
+        "rate": 1.0,
+        "wilson_low": 0.9732937992205284,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 120,
+        "total": 120,
+        "rate": 1.0,
+        "wilson_low": 0.9689808331071251,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 60,
+        "total": 60,
+        "rate": 1.0,
+        "wilson_low": 0.9398281469657729,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Balanced",
+      "profile": "balanced",
+      "shape": "adversarial",
+      "original_tokens": 170508,
+      "compressed_tokens": 126428,
+      "reduction_rate": 0.25852159429469584,
+      "facts": {
+        "hits": 140,
+        "total": 140,
+        "rate": 1.0,
+        "wilson_low": 0.9732937992205284,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 120,
+        "total": 120,
+        "rate": 1.0,
+        "wilson_low": 0.9689808331071251,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 60,
+        "total": 60,
+        "rate": 1.0,
+        "wilson_low": 0.9398281469657729,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Strong",
+      "profile": "aggressive",
+      "shape": "adversarial",
+      "original_tokens": 170508,
+      "compressed_tokens": 126428,
+      "reduction_rate": 0.25852159429469584,
+      "facts": {
+        "hits": 140,
+        "total": 140,
+        "rate": 1.0,
+        "wilson_low": 0.9732937992205284,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 120,
+        "total": 120,
+        "rate": 1.0,
+        "wilson_low": 0.9689808331071251,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 60,
+        "total": 60,
+        "rate": 1.0,
+        "wilson_low": 0.9398281469657729,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    },
+    {
+      "preset": "Max",
+      "profile": "extreme",
+      "shape": "adversarial",
+      "original_tokens": 170508,
+      "compressed_tokens": 126428,
+      "reduction_rate": 0.25852159429469584,
+      "facts": {
+        "hits": 140,
+        "total": 140,
+        "rate": 1.0,
+        "wilson_low": 0.9732937992205284,
+        "wilson_high": 1.0
+      },
+      "critical_major": {
+        "hits": 120,
+        "total": 120,
+        "rate": 1.0,
+        "wilson_low": 0.9689808331071251,
+        "wilson_high": 1.0
+      },
+      "critical": {
+        "hits": 60,
+        "total": 60,
+        "rate": 1.0,
+        "wilson_low": 0.9398281469657729,
+        "wilson_high": 1.0
+      },
+      "structural_failures": 0,
+      "structural_total": 280
+    }
+  ]
+}

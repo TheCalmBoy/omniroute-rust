@@ -1,0 +1,1450 @@
+{
+  "schema_version": 1,
+  "seed": 20261219,
+  "items_per_shape": 20,
+  "generator": "src/compression/fidelity.rs generate_corpus",
+  "source": "deterministic in-repo synthetic templates; no production prompts, no external datasets, no secrets",
+  "license": "repository license (MIT); synthetic content",
+  "items": [
+    {
+      "id": "tool-logs-00",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14304
+    },
+    {
+      "id": "code-diffs-00",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7318
+    },
+    {
+      "id": "json-00",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10077
+    },
+    {
+      "id": "schemas-00",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10290
+    },
+    {
+      "id": "prose-00",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7201
+    },
+    {
+      "id": "rag-00",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4887
+    },
+    {
+      "id": "long-sessions-00",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15389
+    },
+    {
+      "id": "adversarial-00",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8513
+    },
+    {
+      "id": "tool-logs-01",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14221
+    },
+    {
+      "id": "code-diffs-01",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7358
+    },
+    {
+      "id": "json-01",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10088
+    },
+    {
+      "id": "schemas-01",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10290
+    },
+    {
+      "id": "prose-01",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7215
+    },
+    {
+      "id": "rag-01",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4879
+    },
+    {
+      "id": "long-sessions-01",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15517
+    },
+    {
+      "id": "adversarial-01",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8510
+    },
+    {
+      "id": "tool-logs-02",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14104
+    },
+    {
+      "id": "code-diffs-02",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7316
+    },
+    {
+      "id": "json-02",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10053
+    },
+    {
+      "id": "schemas-02",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10259
+    },
+    {
+      "id": "prose-02",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7191
+    },
+    {
+      "id": "rag-02",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4885
+    },
+    {
+      "id": "long-sessions-02",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15484
+    },
+    {
+      "id": "adversarial-02",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8545
+    },
+    {
+      "id": "tool-logs-03",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14433
+    },
+    {
+      "id": "code-diffs-03",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7337
+    },
+    {
+      "id": "json-03",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10075
+    },
+    {
+      "id": "schemas-03",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10287
+    },
+    {
+      "id": "prose-03",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7199
+    },
+    {
+      "id": "rag-03",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4918
+    },
+    {
+      "id": "long-sessions-03",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15448
+    },
+    {
+      "id": "adversarial-03",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8546
+    },
+    {
+      "id": "tool-logs-04",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14211
+    },
+    {
+      "id": "code-diffs-04",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7304
+    },
+    {
+      "id": "json-04",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10054
+    },
+    {
+      "id": "schemas-04",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10305
+    },
+    {
+      "id": "prose-04",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7173
+    },
+    {
+      "id": "rag-04",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4883
+    },
+    {
+      "id": "long-sessions-04",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15543
+    },
+    {
+      "id": "adversarial-04",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8517
+    },
+    {
+      "id": "tool-logs-05",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14324
+    },
+    {
+      "id": "code-diffs-05",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7318
+    },
+    {
+      "id": "json-05",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10072
+    },
+    {
+      "id": "schemas-05",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10317
+    },
+    {
+      "id": "prose-05",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7205
+    },
+    {
+      "id": "rag-05",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4893
+    },
+    {
+      "id": "long-sessions-05",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15486
+    },
+    {
+      "id": "adversarial-05",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8491
+    },
+    {
+      "id": "tool-logs-06",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 13937
+    },
+    {
+      "id": "code-diffs-06",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7345
+    },
+    {
+      "id": "json-06",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10055
+    },
+    {
+      "id": "schemas-06",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10269
+    },
+    {
+      "id": "prose-06",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7152
+    },
+    {
+      "id": "rag-06",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4902
+    },
+    {
+      "id": "long-sessions-06",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15399
+    },
+    {
+      "id": "adversarial-06",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8538
+    },
+    {
+      "id": "tool-logs-07",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14195
+    },
+    {
+      "id": "code-diffs-07",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7343
+    },
+    {
+      "id": "json-07",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10067
+    },
+    {
+      "id": "schemas-07",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10270
+    },
+    {
+      "id": "prose-07",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7182
+    },
+    {
+      "id": "rag-07",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4917
+    },
+    {
+      "id": "long-sessions-07",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15637
+    },
+    {
+      "id": "adversarial-07",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8498
+    },
+    {
+      "id": "tool-logs-08",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14143
+    },
+    {
+      "id": "code-diffs-08",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7333
+    },
+    {
+      "id": "json-08",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10076
+    },
+    {
+      "id": "schemas-08",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10294
+    },
+    {
+      "id": "prose-08",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7158
+    },
+    {
+      "id": "rag-08",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4909
+    },
+    {
+      "id": "long-sessions-08",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15542
+    },
+    {
+      "id": "adversarial-08",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8536
+    },
+    {
+      "id": "tool-logs-09",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14185
+    },
+    {
+      "id": "code-diffs-09",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7328
+    },
+    {
+      "id": "json-09",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10062
+    },
+    {
+      "id": "schemas-09",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10278
+    },
+    {
+      "id": "prose-09",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7235
+    },
+    {
+      "id": "rag-09",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4901
+    },
+    {
+      "id": "long-sessions-09",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15579
+    },
+    {
+      "id": "adversarial-09",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8501
+    },
+    {
+      "id": "tool-logs-10",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14332
+    },
+    {
+      "id": "code-diffs-10",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7316
+    },
+    {
+      "id": "json-10",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10065
+    },
+    {
+      "id": "schemas-10",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10290
+    },
+    {
+      "id": "prose-10",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7190
+    },
+    {
+      "id": "rag-10",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4883
+    },
+    {
+      "id": "long-sessions-10",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15434
+    },
+    {
+      "id": "adversarial-10",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8539
+    },
+    {
+      "id": "tool-logs-11",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14215
+    },
+    {
+      "id": "code-diffs-11",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7351
+    },
+    {
+      "id": "json-11",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10081
+    },
+    {
+      "id": "schemas-11",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10283
+    },
+    {
+      "id": "prose-11",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7195
+    },
+    {
+      "id": "rag-11",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4885
+    },
+    {
+      "id": "long-sessions-11",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15503
+    },
+    {
+      "id": "adversarial-11",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8534
+    },
+    {
+      "id": "tool-logs-12",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14144
+    },
+    {
+      "id": "code-diffs-12",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7333
+    },
+    {
+      "id": "json-12",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10052
+    },
+    {
+      "id": "schemas-12",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10272
+    },
+    {
+      "id": "prose-12",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7236
+    },
+    {
+      "id": "rag-12",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4895
+    },
+    {
+      "id": "long-sessions-12",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15440
+    },
+    {
+      "id": "adversarial-12",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8519
+    },
+    {
+      "id": "tool-logs-13",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14432
+    },
+    {
+      "id": "code-diffs-13",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7356
+    },
+    {
+      "id": "json-13",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10069
+    },
+    {
+      "id": "schemas-13",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10295
+    },
+    {
+      "id": "prose-13",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7178
+    },
+    {
+      "id": "rag-13",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4909
+    },
+    {
+      "id": "long-sessions-13",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15526
+    },
+    {
+      "id": "adversarial-13",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8531
+    },
+    {
+      "id": "tool-logs-14",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14180
+    },
+    {
+      "id": "code-diffs-14",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7313
+    },
+    {
+      "id": "json-14",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10075
+    },
+    {
+      "id": "schemas-14",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10308
+    },
+    {
+      "id": "prose-14",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7164
+    },
+    {
+      "id": "rag-14",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4857
+    },
+    {
+      "id": "long-sessions-14",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15575
+    },
+    {
+      "id": "adversarial-14",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8506
+    },
+    {
+      "id": "tool-logs-15",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14337
+    },
+    {
+      "id": "code-diffs-15",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7321
+    },
+    {
+      "id": "json-15",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10079
+    },
+    {
+      "id": "schemas-15",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10307
+    },
+    {
+      "id": "prose-15",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7183
+    },
+    {
+      "id": "rag-15",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4878
+    },
+    {
+      "id": "long-sessions-15",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15448
+    },
+    {
+      "id": "adversarial-15",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8510
+    },
+    {
+      "id": "tool-logs-16",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 13956
+    },
+    {
+      "id": "code-diffs-16",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7346
+    },
+    {
+      "id": "json-16",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10082
+    },
+    {
+      "id": "schemas-16",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10269
+    },
+    {
+      "id": "prose-16",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7226
+    },
+    {
+      "id": "rag-16",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4938
+    },
+    {
+      "id": "long-sessions-16",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15453
+    },
+    {
+      "id": "adversarial-16",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8557
+    },
+    {
+      "id": "tool-logs-17",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14198
+    },
+    {
+      "id": "code-diffs-17",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7331
+    },
+    {
+      "id": "json-17",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10107
+    },
+    {
+      "id": "schemas-17",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10304
+    },
+    {
+      "id": "prose-17",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7210
+    },
+    {
+      "id": "rag-17",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4896
+    },
+    {
+      "id": "long-sessions-17",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15624
+    },
+    {
+      "id": "adversarial-17",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8551
+    },
+    {
+      "id": "tool-logs-18",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14188
+    },
+    {
+      "id": "code-diffs-18",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7347
+    },
+    {
+      "id": "json-18",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10068
+    },
+    {
+      "id": "schemas-18",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10277
+    },
+    {
+      "id": "prose-18",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7191
+    },
+    {
+      "id": "rag-18",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4901
+    },
+    {
+      "id": "long-sessions-18",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15512
+    },
+    {
+      "id": "adversarial-18",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8548
+    },
+    {
+      "id": "tool-logs-19",
+      "shape": "tool-logs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 14188
+    },
+    {
+      "id": "code-diffs-19",
+      "shape": "code-diffs",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 7316
+    },
+    {
+      "id": "json-19",
+      "shape": "json",
+      "facts": 5,
+      "critical": 2,
+      "major": 2,
+      "minor": 1,
+      "estimated_tokens": 10079
+    },
+    {
+      "id": "schemas-19",
+      "shape": "schemas",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 10273
+    },
+    {
+      "id": "prose-19",
+      "shape": "prose",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 7213
+    },
+    {
+      "id": "rag-19",
+      "shape": "rag",
+      "facts": 4,
+      "critical": 2,
+      "major": 2,
+      "minor": 0,
+      "estimated_tokens": 4899
+    },
+    {
+      "id": "long-sessions-19",
+      "shape": "long-sessions",
+      "facts": 5,
+      "critical": 1,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 15535
+    },
+    {
+      "id": "adversarial-19",
+      "shape": "adversarial",
+      "facts": 7,
+      "critical": 3,
+      "major": 3,
+      "minor": 1,
+      "estimated_tokens": 8518
+    }
+  ]
+}
