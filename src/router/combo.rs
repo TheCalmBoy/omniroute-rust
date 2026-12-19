@@ -1297,6 +1297,14 @@ fn expand_groups(
 ) -> Vec<StepGroup> {
     let mut out: Vec<StepGroup> = Vec::new();
     let now = crate::router::schedule::now_unix();
+    // Index step metadata once: imported aggregator combos carry hundreds
+    // of steps, and a linear find per spec made expansion quadratic.
+    // First entry wins, matching the old linear scan.
+    let mut meta_by_target: std::collections::HashMap<&str, &ComboTarget> =
+        std::collections::HashMap::with_capacity(targets.len());
+    for target in targets {
+        meta_by_target.entry(target.target.as_str()).or_insert(target);
+    }
     for spec in specs {
         let (provider, model, weight) = parse_provider_spec(spec);
         let spec_name = spec
@@ -1310,7 +1318,7 @@ fn expand_groups(
         // Per-target metadata from the dashboard step (steps.ts@v3.8.55). A
         // non-zero `weight` on the step wins over the `=n` suffix in the spec,
         // because the dashboard writes both and the structured field is newer.
-        let meta = targets.iter().find(|t| t.target == spec_name);
+        let meta = meta_by_target.get(spec_name).copied();
         // Active hours drop the step entirely for this request
         // (`endpointCapabilities.ts@v3.8.55:164-168`).
         if let Some(schedule) = meta.and_then(|t| t.schedule.as_ref()) {

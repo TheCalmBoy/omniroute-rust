@@ -769,7 +769,7 @@
           if (seen.has(key)) return `Duplicate step “${t.target.trim()}” — same target, pinned account, quota flag and schedule as an earlier step. Pin a different account, or vary the schedule or quota flag, to split it.`;
           seen.add(key);
         }
-        if (st.targets.length > 64) return 'A combo accepts at most 64 steps.';
+        if (st.targets.length > 1024) return 'A combo accepts at most 1024 steps.';
         if ((st.description || '').length > 500) return 'Description is longer than 500 characters.';
         if (!(Number(st.maxRetries) >= 0 && Number(st.maxRetries) <= 5)) return 'Retries must be between 0 and 5.';
         if (!(Number(st.retryDelayMs) >= 0 && Number(st.retryDelayMs) <= 30000)) return 'Retry delay must be between 0 and 30000 ms.';
@@ -923,7 +923,7 @@
         const norm = items.map((it) => (typeof it === 'string' ? { id: it, weight: 0 } : it));
         const fresh = norm.filter((it) => it.id && !st.targets.some((t) => t.target === it.id));
         if (!fresh.length) { setErr('Nothing new to add — those targets are already steps.'); return 0; }
-        if (st.targets.length + fresh.length > 64) { setErr('A combo accepts at most 64 steps.'); return 0; }
+        if (st.targets.length + fresh.length > 1024) { setErr('A combo accepts at most 1024 steps.'); return 0; }
         setErr('');
         patch({ targets: [...st.targets, ...fresh.map((it) => ({ uid: ++editorSeq, target: it.id, weight: Number(it.weight) || 0, quota: false, hidden: false, label: '', enabled: true, schedule: null, connectionId: '', allowedConnectionIds: [] }))] });
         return fresh.length;
