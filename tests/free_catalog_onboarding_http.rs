@@ -453,3 +453,83 @@ async fn quota_write_failure_rolls_back_the_connection() {
     assert_eq!(status, 200);
     assert_eq!(body["provider"]["connected"], false);
 }
+
+#[tokio::test]
+async fn colliding_catalog_slug_falls_back_instead_of_400() {
+    let (upstream, _calls) = spawn_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    // `cf` is cloudflare-ai's catalogue alias: a free-catalog provider
+    // whose slug is `cf` cannot live under that id (it would never
+    // route), and onboarding must not dead-end in apply_connection's
+    // collision 400.
+    let doc = json!({
+        "schemaVersion": 1,
+        "providers": [{
+            "id": "cf",
+            "name": "Colliding Free",
+            "category": "permanent",
+            "categories": ["permanent"],
+            "baseUrl": upstream,
+            "authType": "api-key",
+            "status": "active",
+            "models": [
+                {"id": "ok-model", "category": "permanent", "status": "active"}
+            ]
+        }]
+    });
+    std::fs::write(
+        dir.path().join("free-catalog-local.json"),
+        serde_json::to_string_pretty(&doc).unwrap(),
+    )
+    .unwrap();
+    let state = test_state(dir.path().to_path_buf());
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    let body = json!({
+        "apiKey": PROVIDER_KEY, "allowInternal": true,
+        "probe": false, "discover": false
+    });
+
+    let (status, preview, _) = post(
+        &client,
+        &format!("{gw}/v1/free-catalog/providers/cf/onboarding/preview"),
+        Some(MASTER),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["connection"]["provider"], "cf-free", "{preview}");
+    assert!(
+        preview["warnings"].as_array().unwrap().iter().any(|w| {
+            w.as_str().unwrap_or_default().contains("collide")
+        }),
+        "fallback is named, not silent: {preview}"
+    );
+
+    let (status, added, _) = post(
+        &client,
+        &format!("{gw}/v1/free-catalog/providers/cf/onboarding/add"),
+        Some(MASTER),
+        body,
+    )
+    .await;
+    assert_eq!(status, 201, "{added}");
+    assert_eq!(added["connection"]["provider"], "cf-free");
+    let conns = state.provider_connections.all_unmasked();
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].provider, "cf-free");
+    assert_eq!(conns[0].custom_kind.as_deref(), Some("openai"));
+
+    // Detail lookup by the fallback slug (what the provider group
+    // shows) resolves back to the catalog entry via the base host,
+    // and by the legacy family spelling via the stripped slug.
+    for asked in ["cf-free", "openai-compatible-cf"] {
+        let (status, detail) = get(
+            &client,
+            &format!("{gw}/v1/free-catalog/providers/{asked}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{asked}: {detail}");
+        assert_eq!(detail["provider"]["id"], "cf", "{asked}");
+    }
+}

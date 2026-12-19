@@ -250,9 +250,23 @@ fn parse_request(body: &[u8]) -> Result<OnboardingRequest, String> {
 /// `openai-compatible-` family prefix. Unknown ids declare
 /// `custom_kind: openai` on the connection instead (legacy
 /// `openai-compatible-<id>` connections still match and route).
-fn connection_provider_id(state: &AppState, catalog_id: &str) -> String {
+///
+/// A slug that would shadow a catalogue provider/alias, a static
+/// alias, or a reserved router name can never route (those resolve
+/// first), and `apply_connection` rightly refuses it — but onboarding
+/// minting that slug itself must not dead-end in a 400 the operator
+/// cannot act on. Fall back to `<slug>-free`, then `<slug>-free-2`,
+/// ... until the id is usable; the same fallback covers a slug an
+/// unrelated existing provider already owns. Returns the id and
+/// whether a fallback suffix was needed.
+fn connection_provider_id(
+    state: &AppState,
+    catalog_id: &str,
+    connections: &[ProviderConnection],
+    matching_ids: &[String],
+) -> (String, bool) {
     if state.registry.contains(catalog_id) {
-        return catalog_id.to_string();
+        return (catalog_id.to_string(), false);
     }
     let slug: String = catalog_id
         .chars()
@@ -264,7 +278,35 @@ fn connection_provider_id(state: &AppState, catalog_id: &str) -> String {
             }
         })
         .collect();
-    slug.trim_matches('-').to_string()
+    let base = slug.trim_matches('-');
+    let base = if base.is_empty() { "provider" } else { base };
+    let usable = |candidate: &str| {
+        crate::server::provider_prefixes::validate_prefix_shape(candidate).is_ok()
+            && !crate::server::provider_prefixes::is_reserved(candidate)
+            && !crate::server::provider_prefixes::catalogue_collision(candidate)
+            && crate::registry::resolve_provider_alias(candidate).is_none()
+            && !state.registry.contains(candidate)
+            && !connections.iter().any(|c| {
+                c.provider == candidate && !matching_ids.contains(&c.id)
+            })
+    };
+    if usable(base) {
+        return (base.to_string(), false);
+    }
+    for n in 1.. {
+        let suffix = if n == 1 {
+            "-free".to_string()
+        } else {
+            format!("-free-{n}")
+        };
+        let keep = 64usize.saturating_sub(suffix.len());
+        let stem = base[..base.len().min(keep)].trim_end_matches('-');
+        let candidate = format!("{stem}{suffix}");
+        if usable(&candidate) {
+            return (candidate, true);
+        }
+    }
+    unreachable!("suffix space is unbounded")
 }
 
 /// Remove the operator's key (and anything that looks like a bearer token
@@ -878,7 +920,8 @@ async fn run(
     // Idempotency target: an explicit id, else the same key already stored
     // for this catalog provider (under any family name), else — for keyless
     // providers — the existing matching connection.
-    let mut connection_provider = connection_provider_id(&state, &provider.id);
+    let (mut connection_provider, slug_fell_back) =
+        connection_provider_id(&state, &provider.id, &connections, &matching_ids);
     let target: Option<ProviderConnection> = if let Some(id) = &req.connection_id {
         match connections.iter().find(|c| &c.id == id) {
             Some(conn) if matching_ids.contains(&conn.id) => Some(conn.clone()),
@@ -902,6 +945,12 @@ async fn run(
     };
     if let Some(conn) = &target {
         connection_provider = conn.provider.clone();
+    }
+    if slug_fell_back && target.is_none() {
+        warnings.push(format!(
+            "provider id '{}' would collide with a catalogue provider, alias or reserved name; the connection lives under '{}' instead",
+            provider.id, connection_provider
+        ));
     }
     let planned_id = target
         .as_ref()

@@ -488,6 +488,59 @@ pub async fn catalog_list(
     .into_response()
 }
 
+/// Resolve a detail lookup to a catalog entry. The dashboard asks by
+/// the provider-group id it is showing, which is not always the
+/// catalog id: a legacy `openai-compatible-<slug>` connection, a
+/// static alias (`claude` for `anthropic`), or a short custom slug
+/// minted for the same upstream (onboarding's collision fallback
+/// included). Exact id wins; then the legacy family prefix is
+/// stripped; then the alias table; finally a connection under this
+/// provider id whose base-URL host matches exactly one catalog
+/// entry. Ambiguous host matches resolve to nothing rather than
+/// guessing which provider's quota card to show.
+fn resolve_catalog_provider<'a>(
+    merged: &'a MergedCatalog,
+    connections: &[crate::server::providers_admin::ProviderConnection],
+    id: &str,
+) -> Option<&'a CatalogProvider> {
+    let by_id = |want: &str| merged.providers.iter().find(|p| p.id == want);
+    if let Some(provider) = by_id(id) {
+        return Some(provider);
+    }
+    let slug = crate::registry::short_provider_slug(id);
+    if slug != id {
+        if let Some(provider) = by_id(slug) {
+            return Some(provider);
+        }
+    }
+    if let Some(canonical) = crate::registry::resolve_provider_alias(id) {
+        if let Some(provider) = by_id(canonical) {
+            return Some(provider);
+        }
+    }
+    let hosts: Vec<String> = connections
+        .iter()
+        .filter(|c| c.provider == id)
+        .filter_map(|c| c.base_url.as_deref().and_then(host_of))
+        .collect();
+    if hosts.is_empty() {
+        return None;
+    }
+    let mut matched: Option<&CatalogProvider> = None;
+    for provider in &merged.providers {
+        let Some(host) = provider.base_url.as_deref().and_then(host_of) else {
+            continue;
+        };
+        if hosts.contains(&host) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(provider);
+        }
+    }
+    matched
+}
+
 /// `GET /v1/free-catalog/providers/{id}` — full entry, discontinued
 /// models included. Tombstoned providers are gone, hence 404.
 pub async fn catalog_provider(
@@ -499,14 +552,14 @@ pub async fn catalog_provider(
         return e.into();
     }
     let merged = merged_from_data_dir(&state.config.data_dir);
-    let Some(provider) = merged.providers.iter().find(|p| p.id == id) else {
+    let connections = state.provider_connections.all_unmasked();
+    let Some(provider) = resolve_catalog_provider(&merged, &connections, &id) else {
         return crate::errors::ApiError::new(
             404,
             format!("no free-catalog provider '{id}' (unknown id or tombstoned locally)"),
         )
         .into();
     };
-    let connections = state.provider_connections.all_unmasked();
     let today = today_iso();
     let page = Page {
         total: 1,
