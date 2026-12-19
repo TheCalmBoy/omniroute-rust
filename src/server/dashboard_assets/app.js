@@ -2216,8 +2216,8 @@ PAGES.storage = {
       <div class="ui-card-body">
         <div class="ui-field">
           <label for="st2-file">${esc(sw('backupFile', 'Backup file'))}</label>
-          <input type="file" id="st2-file" class="st-file" accept=".json,application/json" aria-describedby="st2-import-note">
-          <span class="ui-help" id="st2-import-note">${esc(sw('importNote', 'Pick a file to inspect it. Nothing is written until you confirm, and a redacted file is refused unless you allow it.'))}</span>
+          <input type="file" id="st2-file" class="st-file" accept=".json,.sqlite,.db,application/json,application/octet-stream" aria-describedby="st2-import-note">
+          <span class="ui-help" id="st2-import-note">${esc(sw('importNote', 'Pick a JSON backup or a TypeScript storage.sqlite — format is detected automatically. Nothing is written until you confirm.'))}</span>
         </div>
         <div id="st2-summary" class="small st-summary" aria-live="polite"></div>
         <div id="st2-actions" class="st-actions" hidden>
@@ -2225,21 +2225,9 @@ PAGES.storage = {
           <button type="button" class="ui-btn danger" id="st2-apply">${esc(sw('importConfirm', 'Restore now'))}</button>
           <button type="button" class="ui-btn ghost" id="st2-cancel">${esc(cw('cancel', 'Cancel'))}</button>
         </div>
-        <div id="st2-restart" class="ui-error st-restart" role="alert" hidden>${esc(sw('restartRequired', 'Restore applied. Restart the service for running connections to pick up the new configuration.'))}</div>
-      </div>
-    </section>
-
-
-    <section class="ui-card st-card" aria-labelledby="st2-sqlite-h">
-      <div class="ui-card-head"><h2 id="st2-sqlite-h">Import from TypeScript OmniRoute</h2></div>
-      <div class="ui-card-body">
-        <p class="muted small st-note">Bring provider accounts, combos, API keys and settings over from the TypeScript gateway's <code>storage.sqlite</code>. Preview first — nothing is written until you apply. Credentials import too: if they are encrypted, you will be asked for the key rather than having them silently skipped.</p>
-        <div class="ui-field">
-          <label for="st2-sqlite-file">storage.sqlite file</label>
-          <input type="file" id="st2-sqlite-file" class="st-file" accept=".sqlite,.db,application/octet-stream" aria-describedby="st2-sqlite-file-note">
-          <span class="ui-help" id="st2-sqlite-file-note">Usually <code>~/.omniroute/storage.sqlite</code> on the machine running the TypeScript gateway. The file is sent only to this gateway.</span>
-        </div>
-        <div class="st-sqlite-grid">
+        <div id="st2-sqlite-options" hidden>
+          <p class="muted small st-note">Detected a TypeScript OmniRoute database. Provider accounts, combos, API keys and settings import from it; credentials import too — if encrypted, add the key rather than having them silently skipped.</p>
+          <div class="st-sqlite-grid">
           <div class="ui-field">
             <label for="st2-sqlite-key">Storage encryption key <span class="muted">(if credentials are encrypted)</span></label>
             <input type="password" id="st2-sqlite-key" autocomplete="off" spellcheck="false" placeholder="STORAGE_ENCRYPTION_KEY value" aria-describedby="st2-sqlite-key-note">
@@ -2261,13 +2249,18 @@ PAGES.storage = {
           <input type="checkbox" id="st2-sqlite-without">
           <span><b>Import without credentials</b><small>Encrypted credentials that cannot be decrypted will be left behind. Accounts may arrive without usable keys and need keys re-entered.</small></span>
         </label>
+        <div id="st2-upload-progress" hidden><progress id="st2-upload-bar" max="100" value="0" style="width:100%"></progress><span class="muted small" id="st2-upload-label" role="status" aria-live="polite"></span></div>
         <div class="st-actions">
-          <button type="button" class="ui-btn ghost" id="st2-sqlite-preview" disabled>Preview import</button>
-          <button type="button" class="ui-btn danger" id="st2-sqlite-apply" disabled>Apply import</button>
-          <span class="muted small" id="st2-sqlite-hint" role="status" aria-live="polite">Pick a storage.sqlite file to preview.</span>
+          <button type="button" class="ui-btn ghost" id="st2-sqlite-preview" disabled>Preview</button>
+          <button type="button" class="ui-btn danger" id="st2-sqlite-apply" disabled>Restore now</button>
+          <span class="muted small" id="st2-sqlite-hint" role="status" aria-live="polite"></span>
         </div>
+      
+        </div>
+        <div id="st2-restart" class="ui-error st-restart" role="alert" hidden>${esc(sw('restartRequired', 'Restore applied. Restart the service for running connections to pick up the new configuration.'))}</div>
       </div>
     </section>
+
 
     <section class="ui-card st-card" aria-labelledby="st2-snapshots-h">
       <div class="ui-card-head"><h2 id="st2-snapshots-h">${esc(sw('snapshots', 'Saved snapshots'))}</h2></div>
@@ -2609,6 +2602,7 @@ PAGES.storage = {
 
     // ── import / restore ──
     let pending = null; // { name, text, value }
+    let pendingSqliteFile = null;
     const clearRestore = () => {
       pending = null;
       const s = $('st2-summary');
@@ -2617,6 +2611,9 @@ PAGES.storage = {
       if (s) s.innerHTML = '';
       if (a) a.hidden = true;
       if (f) f.value = '';
+      const so = $('st2-sqlite-options');
+      if (so) so.hidden = true;
+      pendingSqliteFile = null;
     };
 
     const showSummary = (name, text, value) => {
@@ -2651,6 +2648,19 @@ PAGES.storage = {
     $('st2-file').addEventListener('change', async () => {
       const f = $('st2-file').files[0];
       if (!f) return;
+      // Format detection mirrors the gateway: SQLite magic shows the
+      // database options in this same card; anything else is a JSON backup.
+      const head = new Uint8Array(await f.slice(0, 16).arrayBuffer());
+      const isSqlite = new TextDecoder().decode(head) === 'SQLite format 3\0';
+      $('st2-sqlite-options').hidden = !isSqlite;
+      if (isSqlite) {
+        clearRestore();
+        pendingSqliteFile = f;
+        $('st2-summary').innerHTML = `<b>${esc(f.name)}</b> <span class="muted small">${esc(fmtBytes(f.size))} · TypeScript database</span>`;
+        sqlInvalidate();
+        return;
+      }
+      pendingSqliteFile = null;
       const text = await f.text();
       clearRestore();
       if ($('st2-result')) $('st2-result').innerHTML = '';
@@ -2711,7 +2721,7 @@ PAGES.storage = {
     // Secrets live only in these inputs until apply, then are cleared;
     // nothing is written to localStorage. Preview is invalidated by any
     // input change so Apply always matches what was previewed.
-    const sqlFile = $('st2-sqlite-file');
+    const sqlFile = $('st2-file');
     const sqlKey = $('st2-sqlite-key');
     const sqlEnv = $('st2-sqlite-env');
     const sqlPreviewBtn = $('st2-sqlite-preview');
@@ -2727,13 +2737,13 @@ PAGES.storage = {
       ['combos', 'combos'], ['api_keys', 'API keys'], ['settings', 'settings'],
     ];
     const sqlUpdateButtons = () => {
-      const hasFile = !!(sqlFile.files && sqlFile.files[0]);
+      const hasFile = !!pendingSqliteFile;
       sqlPreviewBtn.disabled = !hasFile;
       const blocked = !!(sqlPreview && sqlPreview.blocked);
       sqlWithoutWrap.hidden = !blocked;
       if (!blocked) sqlWithout.checked = false;
       sqlApplyBtn.disabled = !(hasFile && sqlPreview && (!blocked || sqlWithout.checked));
-      sqlHint.textContent = !hasFile ? 'Pick a storage.sqlite file to preview.'
+      sqlHint.textContent = !hasFile ? 'Pick a backup file to preview.'
         : !sqlPreview ? 'Preview first — nothing is written by preview.'
         : blocked && !sqlWithout.checked ? 'Blocked: add the encryption key or server.env above, preview again — or explicitly import without credentials.'
         : blocked ? 'Ready to apply without undecryptable credentials.'
@@ -2779,8 +2789,8 @@ PAGES.storage = {
     };
 
     const sqlSend = async (dry) => {
-      const file = sqlFile.files && sqlFile.files[0];
-      if (!file) throw new Error('Pick a storage.sqlite file first.');
+      const file = pendingSqliteFile;
+      if (!file) throw new Error('Pick a backup file first.');
       const headers = { ...authHeader(), 'content-type': 'application/octet-stream' };
       if (sqlKey.value) headers['x-omniroute-storage-key'] = sqlKey.value;
       const envFile = sqlEnv.files && sqlEnv.files[0];
@@ -2792,15 +2802,40 @@ PAGES.storage = {
       }
       const q = `?dry_run=${dry ? '1' : '0'}&mode=${encodeURIComponent(sqlMode())}`
         + `&allow_without_credentials=${!dry && sqlWithout.checked ? '1' : '0'}`;
-      const r = await fetch('/v1/backup/import-sqlite' + q, {
-        method: 'POST', headers, body: await file.arrayBuffer(),
+      // XHR for upload progress; body: file streams from disk, while
+      // arrayBuffer() would load gigabytes into RAM and die as "Load failed".
+      const prog = $('st2-upload-progress'), bar = $('st2-upload-bar'), label = $('st2-upload-label');
+      const { status, j } = await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/v1/backup/restore' + q);
+        Object.entries(headers).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+        if (prog) { prog.hidden = false; bar.value = 0; label.textContent = 'Uploading 0%'; }
+        xhr.upload.onprogress = (ev) => {
+          if (!prog || !ev.lengthComputable) return;
+          const pct = Math.round((ev.loaded / ev.total) * 100);
+          bar.value = pct;
+          label.textContent = `Uploading ${pct}% · ${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)}`
+            + (pct >= 100 ? ' · reading database…' : '');
+        };
+        xhr.onload = () => {
+          if (prog) prog.hidden = true;
+          let parsed = null;
+          try { parsed = JSON.parse(xhr.responseText); } catch { /* handled below */ }
+          resolve({ status: xhr.status, j: parsed });
+        };
+        xhr.onerror = () => {
+          if (prog) prog.hidden = true;
+          reject(new Error(`Upload of ${file.name} (${fmtBytes(file.size)}) never reached the gateway. `
+            + 'Check the gateway is still running and on the same version, then preview again — nothing was written.'));
+        };
+        xhr.send(file);
       });
-      const j = await r.json().catch(() => null);
+      const r = { ok: status >= 200 && status < 300, status };
       if (!r.ok) {
         // Blocked apply returns the preview-shaped body; render it so the
         // key prompt shows instead of a bare error.
         if (j && (j.blocked || j.counts)) { sqlPreview = j; sqlRender(j, false); sqlUpdateButtons(); return null; }
-        if (r.status === 404) throw new Error('SQLite import is not available on this gateway yet — update the gateway, then try again.');
+        if (r.status === 404) throw new Error('Restore endpoint not found — update the gateway, then try again.');
         throw new Error(errorDetailFrom(j, r.status));
       }
       return j || {};
@@ -2808,7 +2843,7 @@ PAGES.storage = {
 
     sqlPreviewBtn.addEventListener('click', async () => {
       sqlPreviewBtn.disabled = true;
-      sqlResult.innerHTML = loadingHTML('Reading storage.sqlite…');
+      sqlResult.innerHTML = loadingHTML('Reading database…');
       try {
         const j = await sqlSend(true);
         if (j) { sqlPreview = j; sqlRender(j, false); }
@@ -2830,7 +2865,7 @@ PAGES.storage = {
         + (sqlPreview.blocked && sqlWithout.checked
           ? ' Encrypted credentials that cannot be decrypted will be left behind.' : '')
         + ' A restart is needed afterwards.';
-      if (!(await confirmAction('Apply import', text, 'Apply import'))) return;
+      if (!(await confirmAction('Restore now', text, 'Restore now'))) return;
       sqlApplyBtn.disabled = true;
       sqlPreviewBtn.disabled = true;
       try {
@@ -2843,7 +2878,9 @@ PAGES.storage = {
         sqlFile.value = '';
         sqlEnv.value = '';
         sqlPreview = null;
-        msg('ok', 'import applied — restart to pick it up');
+        pendingSqliteFile = null;
+        $('st2-sqlite-options').hidden = true;
+        msg('ok', 'restore applied — restart to pick it up');
         await loadSnapshots();
         await loadStatus();
       } catch (e) {

@@ -26,7 +26,7 @@
 //!
 //! The encryption key arrives per-request (header, or extracted from an
 //! uploaded `server.env`/`.env`) and is never logged or stored. The uploaded
-//! database is deserialised read-only in memory; no temp file touches disk.
+//! database streams to a temp file and is opened read-only; only the config tables are read, call logs never load.
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -42,10 +42,11 @@ use crate::server::providers_admin::{
 use crate::server::security::ApiKeyEntry;
 use crate::server::settings::Settings;
 
-/// Upload cap. A TS database carries call logs, so it is legitimately much
-/// larger than a JSON backup; 256 MiB still bounds memory (the bytes are
-/// held once, then copied once by SQLite's deserialize).
-pub const MAX_SQLITE_BYTES: usize = 256 * 1024 * 1024;
+/// No upload cap: TS backups legitimately reach gigabytes and the upload
+/// streams to a temp file, reading only config tables. Disk space is the
+/// only limit (checked before streaming when the size is known).
+/// 0 in reports means unlimited.
+pub const MAX_SQLITE_BYTES: usize = 0;
 
 /// Row cap per imported table. Connections/combos/keys are operator-scale;
 /// a table past this is not a config database we should try to map.
@@ -434,17 +435,6 @@ fn hex_decode(raw: &str) -> Option<Vec<u8>> {
 type Row = Map<String, Value>;
 
 fn open_database(bytes: &[u8]) -> Result<rusqlite::Connection, ImportError> {
-    if bytes.len() > MAX_SQLITE_BYTES {
-        return Err(ImportError {
-            status: 413,
-            message: format!(
-                "sqlite upload is {} bytes, over the {MAX_SQLITE_BYTES}-byte limit",
-                bytes.len()
-            ),
-            code: Some("too_large".to_string()),
-            report: None,
-        });
-    }
     if bytes.len() < 100 || &bytes[..16] != b"SQLite format 3\0" {
         return Err(ImportError::bad(
             "upload is not a SQLite database (expected the TypeScript gateway's storage.sqlite)",
@@ -464,6 +454,36 @@ fn open_database(bytes: &[u8]) -> Result<rusqlite::Connection, ImportError> {
     // we did not ask for. We only ever SELECT from named tables.
     let _ = conn.execute_batch("PRAGMA query_only = ON;");
     Ok(conn)
+}
+
+
+/// Open an uploaded database from its streamed temp file, read-only.
+/// Only the named config tables are ever SELECTed, so a multi-gigabyte
+/// call-log table costs disk, not memory or time.
+fn open_database_path(path: &Path) -> Result<(rusqlite::Connection, bool), ImportError> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| ImportError::bad(format!("could not stat sqlite upload: {e}")))?;
+    let _ = meta;
+    let mut header = [0u8; 100];
+    let read = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut header))
+        .map_err(|e| ImportError::bad(format!("could not read sqlite upload: {e}")))?;
+    if read < 100 || &header[..16] != b"SQLite format 3\0" {
+        return Err(ImportError::bad(
+            "upload is not a SQLite database (expected the TypeScript gateway's storage.sqlite)",
+        ));
+    }
+    let wal = header[18] == 2 || header[19] == 2;
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| ImportError::bad(format!("could not open sqlite upload: {e}")))?;
+    let _ = conn.execute_batch(
+        "PRAGMA query_only = ON; PRAGMA cache_size = -4096; PRAGMA mmap_size = 0;",
+    );
+    Ok((conn, wal))
 }
 
 fn table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
@@ -1572,12 +1592,38 @@ pub fn import_sqlite(
     dry_run: bool,
     allow_without_credentials: bool,
 ) -> Result<ImportReport, ImportError> {
+    let wal = bytes.get(18) == Some(&2) || bytes.get(19) == Some(&2);
     let conn = open_database(bytes)?;
-    let connections = table_rows(&conn, "provider_connections")?;
-    let nodes = table_rows(&conn, "provider_nodes")?;
-    let combos = table_rows(&conn, "combos")?;
-    let api_keys = table_rows(&conn, "api_keys")?;
-    let key_value = table_rows(&conn, "key_value")?;
+    import_from_conn(data_dir, &conn, wal, secrets, mode, dry_run, allow_without_credentials)
+}
+
+/// Path variant for streamed uploads: the file is never loaded into memory.
+pub fn import_sqlite_path(
+    data_dir: &Path,
+    path: &Path,
+    secrets: &[String],
+    mode: ImportMode,
+    dry_run: bool,
+    allow_without_credentials: bool,
+) -> Result<ImportReport, ImportError> {
+    let (conn, wal) = open_database_path(path)?;
+    import_from_conn(data_dir, &conn, wal, secrets, mode, dry_run, allow_without_credentials)
+}
+
+fn import_from_conn(
+    data_dir: &Path,
+    conn: &rusqlite::Connection,
+    wal: bool,
+    secrets: &[String],
+    mode: ImportMode,
+    dry_run: bool,
+    allow_without_credentials: bool,
+) -> Result<ImportReport, ImportError> {
+    let connections = table_rows(conn, "provider_connections")?;
+    let nodes = table_rows(conn, "provider_nodes")?;
+    let combos = table_rows(conn, "combos")?;
+    let api_keys = table_rows(conn, "api_keys")?;
+    let key_value = table_rows(conn, "key_value")?;
     if connections.is_none() && combos.is_none() && api_keys.is_none() && key_value.is_none() {
         return Err(ImportError::bad(
             "no OmniRoute tables found (provider_connections/combos/api_keys/key_value); \
@@ -1609,7 +1655,7 @@ pub fn import_sqlite(
     // Header bytes 18/19 = file format write/read version; 2 means WAL.
     // An uploaded main file without its -wal sidecar can be missing the
     // newest rows, which is worth saying out loud.
-    if bytes.get(18) == Some(&2) || bytes.get(19) == Some(&2) {
+    if wal {
         mapped.warnings.push(
             "database is in WAL mode: if the TypeScript gateway was running when this file \
              was copied, the newest rows may live in storage.sqlite-wal and not be in this upload"
