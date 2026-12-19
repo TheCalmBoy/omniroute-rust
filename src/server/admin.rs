@@ -2615,9 +2615,27 @@ pub async fn provider_connections_sync_models(
     // reload so persisting the catalog does not clobber the rotated tokens.
     conn = state.provider_connections.get(&id).unwrap_or(conn);
     conn.synced_models = models.clone();
-    conn.model_metadata = metadata;
+    conn.model_metadata = metadata.clone();
     conn.synced_at_ms = crate::server::security::now_ms();
-    if let Err(e) = state.provider_connections.upsert(conn) {
+    // Provider-level catalog: one sync (first key) serves every account of
+    // the provider; replicate so routing sees the same list on each.
+    let provider = conn.provider.clone();
+    let synced_at = conn.synced_at_ms;
+    let mut persist_err = state.provider_connections.upsert(conn).err();
+    if persist_err.is_none() {
+        for mut sibling in state.provider_connections.all_unmasked() {
+            if sibling.provider == provider && sibling.id != id {
+                sibling.synced_models = models.clone();
+                sibling.model_metadata = metadata.clone();
+                sibling.synced_at_ms = synced_at;
+                if let Err(e) = state.provider_connections.upsert(sibling) {
+                    persist_err = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(e) = persist_err {
         state.audit(
             "provider_connection.sync_models",
             format!("id={id} persist failed"),

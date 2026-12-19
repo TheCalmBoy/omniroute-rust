@@ -99,7 +99,7 @@
 .pv2-cap{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:6px;align-content:start}
 .pv2-cap h4{margin:0;font-size:var(--fs-3)} .pv2-cap .pv2-check{font-size:var(--fs-2)} .pv2-grow{flex:1;min-width:0}
 .pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-3);padding:var(--sp-3) var(--sp-4)}
-.pv2-acct{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);align-content:start;background:var(--color-surface)}
+.pv2-acct{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:flex;flex-direction:column;gap:var(--sp-2);height:100%;background:var(--color-surface)} .pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end;flex-wrap:nowrap}
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
 .pv2-acct-top{display:flex;gap:var(--sp-2);align-items:flex-start}
 .pv2-uq{display:grid;gap:var(--sp-3)} .pv2-uq table{width:100%;border-collapse:collapse;font-size:var(--fs-2)} .pv2-uq th,.pv2-uq td{padding:6px 8px;border-bottom:1px solid var(--table-cell-border);text-align:left;vertical-align:top} .pv2-uq td.num,.pv2-uq th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .pv2-uq .mono{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
@@ -176,6 +176,7 @@
     if (c.credits_exhausted) return { k:'credits', label:'Credits exhausted', tone:'err' };
     if (c.auth_rejected) return { k:'auth', label:'Auth rejected', tone:'err' };
     if (num(p && p.cooldownMs) > 0) return { k:'cooldown', label:'Cooldown ' + fmtDur(p.cooldownMs), tone:'warn' };
+    if (c.last_error && /\b429\b|rate.?limit/i.test(c.last_error)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
     if (c.last_error) return { k:'err', label:'Error', tone:'err' };
     if (!cKey(c) && !cBase(c) && secOf(p || {}) !== 'no-auth') return { k:'nokey', label:'No key', tone:'err' };
     return { k:'ok', label:'Connected', tone:'ok' };
@@ -1243,6 +1244,28 @@
               ? 'Pinned to ' + name + ', but this account also has its own Proxy URL, which wins — the pin applies only if that URL is removed'
               : 'This account leaves through ' + name + ' (pinned pool exit). It beats the provider assignment; only a Proxy URL typed on the account itself beats the pin'}>
             pinned exit: ${name}${px && px.kind ? ' · ' + px.kind : ''}${overridden ? ' (overridden)' : ''}<//>`; };
+        const firstConn = orderedConns.find((c) => c.enabled) || orderedConns[0];
+        const syncProvider = () => doAct('sync', async () => {
+          if (!firstConn) return;
+          const r = await api('/v1/provider-connections/' + encodeURIComponent(firstConn.id) + '/sync-models', { method:'POST' });
+          say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); reload(); });
+        const randomProxy = (c) => doAct('proxy' + c.id, async () => {
+          const pool = arr(proxySel && proxySel.list).filter((x) => x.enabled !== false);
+          if (!pool.length) { say('No enabled proxies in the pool', false); return; }
+          const px = pool[Math.floor(Math.random() * pool.length)];
+          if (px.kind === 'cf_relay') {
+            await api('/v1/proxies/account/' + encodeURIComponent(c.id), { method:'PUT',
+              headers:{ 'content-type':'application/json' }, body: JSON.stringify({ proxy_id: px.id }) });
+            if (cProxy(c)) await patchConn(c.id, { proxy_url:null });
+          } else {
+            await api('/v1/proxies/distribute', { method:'POST',
+              headers:{ 'content-type':'application/json' },
+              body: JSON.stringify({ connection_ids:[c.id], proxy_ids:[px.id] }) });
+            if (proxySel.pins && proxySel.pins[c.id])
+              await api('/v1/proxies/account/' + encodeURIComponent(c.id), { method:'PUT',
+                headers:{ 'content-type':'application/json' }, body: JSON.stringify({ proxy_id:null }) });
+          }
+          say('Proxy set: ' + (px.name || px.id)); reload(); });
         const row = (c, i) => { const st = rowStatus(c, p);
           const models = cModels(c).length, synced = arr(c.syncedModels || c.synced_models).length;
           return html`<div class=${'pv2-row' + (sel.has(c.id) ? ' sel' : '')} key=${c.id}>
@@ -1260,16 +1283,13 @@
                 <${Badge} tone=${st.tone} dot>${st.label}<//>
                 ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
                 ${quotaChip(c)}
-                ${cProxy(c) ? html`<${Badge} title="Sticky per-account egress">per-key proxy: ${cProxy(c)}<//>`
-                  : html`<${Badge}>per-key proxy: none<//>`}
+                ${cProxy(c) ? html`<${Badge} title="Proxy for this account">proxy: ${cProxy(c)}<//>`
+                  : html`<${Badge}>proxy: none<//>`}
                 ${pinBadge(c)}
-                <${Badge}>${models + synced} models<//>
-                <${Badge} tone=${cSynced(c) ? '' : 'warn'}>synced ${rel(cSynced(c))}<//>
                 ${c.last_error && html`<${Badge} tone="err">last error<//>`}
               </div>
               ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 140)}</div>`}
-              <div class="pv2-row-sub"><span>Health check: ${st.k === 'ok' ? 'passing' : st.label.toLowerCase()}</span>
-                ${cBase(c) && html`<span class="ui-mono">${cBase(c)}</span>`}</div>
+              ${cBase(c) && html`<div class="pv2-row-sub"><span class="ui-mono">${cBase(c)}</span></div>`}
             </div>
             <div class="pv2-acts">
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id}
@@ -1281,12 +1301,9 @@
                 onChange=${(e) => doAct('toggle', async () => {
                   await patchConn(c.id, { enabled: e.currentTarget.checked });
                   say(e.currentTarget.checked ? 'Account enabled' : 'Account disabled'); reload(); })} /></label>
-              <${IconButton} icon="sync" title="Sync models" onClick=${() => doAct('sync', async () => {
-                const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
-                say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); reload(); })} />
-              <${IconButton} icon="list" title="Models" onClick=${() => od({ kind:'models', conn:c })} />
+              ${firstConn && c.id === firstConn.id && html`<${IconButton} icon="sync" title="Sync models" onClick=${syncProvider} />`}
               <${IconButton} icon="edit" title="Edit connection" onClick=${() => od({ kind:'conn', conn:c })} />
-              <${IconButton} icon="lan" title="Egress proxy" onClick=${() => od({ kind:'conn', conn:c, focusProxy:true })} />
+              <${IconButton} icon="lan" title="Set random proxy from pool" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
               <${IconButton} icon="delete" title="Delete connection" onClick=${(e) => {
                 if (!window.uiArmConfirm(e.currentTarget)) return;
                 doAct('del', async () => { await api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' });
@@ -1309,26 +1326,20 @@
             </div>
             <div class="pv2-chips">${quotaChip(c)}
               <${Badge} title=${c.priority != null ? 'Priority #' + c.priority : 'List position (no priority set)'}>#${g.conns.indexOf(c) + 1}<//>
-              <${Badge} tone=${st.k === 'ok' ? 'ok' : st.tone}>health: ${st.k === 'ok' ? 'passing' : st.label.toLowerCase()}<//>
-              ${cProxy(c) ? html`<${Badge} title="Sticky per-account egress">per-key proxy: ${cProxy(c)}<//>` : html`<${Badge}>per-key proxy: none<//>`}
+              ${cProxy(c) ? html`<${Badge} title="Proxy for this account">proxy: ${cProxy(c)}<//>` : html`<${Badge}>proxy: none<//>`}
               ${pinBadge(c)}
-              <${Badge}>${models2} models<//>
-              <${Badge} tone=${cSynced(c) ? '' : 'warn'}>synced ${rel(cSynced(c))}<//>
               ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}</div>
             ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 120)}</div>`}
-            <div class="pv2-acts" style="justify-content:flex-start">
+            <div class="pv2-acts">
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, true)}>Test message<//>
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, false)}>Retest<//>
               <label class="pv2-check"><input type="checkbox" role="switch" checked=${!!c.enabled}
                 aria-label=${(c.enabled ? 'Disable ' : 'Enable ') + (c.name || c.id)}
                 onChange=${(e) => doAct('toggle', async () => {
                   await patchConn(c.id, { enabled: e.currentTarget.checked }); reload(); })} /></label>
-              <${IconButton} icon="sync" title="Sync models" onClick=${() => doAct('sync', async () => {
-                const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
-                say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); reload(); })} />
-              <${IconButton} icon="list" title="Models" onClick=${() => od({ kind:'models', conn:c })} />
+              ${firstConn && c.id === firstConn.id && html`<${IconButton} icon="sync" title="Sync models" onClick=${syncProvider} />`}
               <${IconButton} icon="edit" title="Edit connection" onClick=${() => od({ kind:'conn', conn:c })} />
-              <${IconButton} icon="lan" title="Egress proxy" onClick=${() => od({ kind:'conn', conn:c, focusProxy:true })} />
+              <${IconButton} icon="lan" title="Set random proxy from pool" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
               <${IconButton} icon="delete" title="Delete connection" onClick=${(e) => {
                 if (!window.uiArmConfirm(e.currentTarget)) return;
                 doAct('del', async () => { await api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' });
@@ -1552,9 +1563,7 @@
                   if (!v || !v.ok) throw new Error((v && v.detail) || 'failed'); }, 'Tested')}>Test selected<//>
                 <${Button} variant="ghost" sm onClick=${() => bulk('ben', (c) => patchConn(c.id, { enabled:true }), 'Enabled')}>Enable<//>
                 <${Button} variant="ghost" sm onClick=${() => bulk('bdis', (c) => patchConn(c.id, { enabled:false }), 'Disabled')}>Disable<//>
-                <${Button} variant="ghost" sm onClick=${() => bulk('bsync', async (c) => {
-                  const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
-                  if (!r || !r.ok) throw new Error((r && r.detail) || 'sync failed'); }, 'Synced')}>Sync models<//>
+                <${Button} variant="ghost" sm onClick=${syncProvider}>Sync models<//>
                 <${Button} variant="ghost" sm onClick=${(e) => {
                   if (!window.uiArmConfirm(e.currentTarget)) return;
                   bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete<//>
@@ -1614,10 +1623,7 @@
                         say('Models shown again'); reload(); }));
                     reload(); }); }}>Hide all<//>
               <${Button} variant="ghost" sm icon="sync" disabled=${!g.conns.length}
-              onClick=${() => doAct('syncall', async () => {
-                for (const c of g.conns)
-                  await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
-                say('Sync requested'); reload(); })}>Sync<//></span>`}>
+              onClick=${syncProvider}>Sync<//></span>`}>
             <div class="pv2-stack">
               <${Toolbar} label="Model filters" wrap>
                 <div class="pv2-search"><${Search} label="Filter models" placeholder="Filter models…"
@@ -1646,7 +1652,7 @@
                   ${num(r.meta.maxOutputTokens) ? html`<${Badge} title="Max output tokens">out ${fmtCtx2(num(r.meta.maxOutputTokens))}<//>` : null}
                   ${r.meta.supportsReasoning ? html`<${Badge}>thinking<//>` : null}
                 </div>
-                <div class="pv2-acts" style="justify-content:flex-start">
+                <div class="pv2-acts">
                   <${IconButton} icon="play_arrow" title="Test this model" onClick=${() => testModel(r.m)} />
                   <${IconButton} icon=${r.hidden ? 'visibility' : 'visibility_off'}
                     title=${r.hidden ? 'Show on all accounts' : 'Hide on all accounts'}
@@ -2266,7 +2272,7 @@
                   ${num(caps.maxOutputTokens) ? html`<${Badge} title="Max output tokens">out ${fmtCtx(num(caps.maxOutputTokens))}<//>` : null}
                   ${caps.supportsReasoning ? html`<${Badge} title=${'Thinking' + (arr(caps.reasoningEfforts).length ? ': ' + arr(caps.reasoningEfforts).join('/') : '')}>thinking${arr(caps.reasoningEfforts).length ? ' ' + arr(caps.reasoningEfforts).join('/') : ''}<//>` : null}
                 </div>
-                <div class="pv2-acts" style="justify-content:flex-start">
+                <div class="pv2-acts">
                   <${IconButton} icon="play_arrow" title="Test this model" onClick=${() => act('mtest', async () => {
                     const v = await testOne(x);
                     say(v && v.ok ? 'ok · ' + (v.latency_ms || 0) + 'ms' : ((v && v.detail) || 'Test failed'), !!(v && v.ok)); })} />
