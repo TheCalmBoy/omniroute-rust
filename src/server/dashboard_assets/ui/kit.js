@@ -141,8 +141,8 @@ export const Button = ({ variant, kind, sm, icon, onClick, children, disabled, t
     ${icon ? html`<${Icon} name=${icon} />` : null}${children}
   </button>`;
 
-export const IconButton = ({ icon, title, onClick, pressed }) => html`
-  <button type="button" class="ui-iconbtn" title=${title} aria-label=${title}
+export const IconButton = ({ icon, title, onClick, pressed, disabled }) => html`
+  <button type="button" class="ui-iconbtn" title=${title} aria-label=${title} disabled=${!!disabled}
     aria-pressed=${pressed == null ? null : String(pressed)} onClick=${onClick}>
     <${Icon} name=${icon} />
   </button>`;

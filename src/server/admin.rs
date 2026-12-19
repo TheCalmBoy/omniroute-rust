@@ -2542,22 +2542,35 @@ pub async fn provider_connections_sync_models(
             Ok(v) => v,
             Err(e) => return e.into(),
         };
-        let resp = match state
-            .upstream
-            .execute(&url, reqwest::Method::GET, hdrs, None, 30_000)
-            .await
+        // Same egress dispatch as chat/background sync: account proxy pin,
+        // provider assignment and the global chain must apply, or a
+        // provider only reachable through a proxy syncs nothing while
+        // chat through the same account works.
+        let resp = match crate::upstream::subscription::dispatch(
+            &state,
+            &conn.provider,
+            &conn.id,
+            conn.proxy_url.as_deref(),
+            &url,
+            reqwest::Method::GET,
+            hdrs,
+            None,
+            30_000,
+            "model sync network error",
+        )
+        .await
         {
             Ok(r) => r,
             Err(e) => {
                 state.audit(
                     "provider_connection.sync_models",
-                    format!("id={id} network: {e}"),
+                    format!("id={id} network"),
                     false,
                 );
                 return (
                     axum::http::StatusCode::BAD_GATEWAY,
                     axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
-                        "detail": format!("network error: {e}")})),
+                        "detail": e.message})),
                 )
                     .into_response();
             }
@@ -2609,6 +2622,21 @@ pub async fn provider_connections_sync_models(
     models.sort();
     models.dedup();
     models.truncate(500);
+    if models.is_empty() {
+        // An empty/unparseable listing must not become authoritative:
+        // persisting it would hide registry/manual models behind a
+        // "synced" timestamp and report success for zero models.
+        state.audit(
+            "provider_connection.sync_models",
+            format!("id={id} empty listing"),
+            false,
+        );
+        return axum::Json(serde_json::json!({
+            "ok": false, "provider": entry.id,
+            "detail": "upstream returned no models — check the base URL and API key, then sync again",
+        }))
+        .into_response();
+    }
     let latency = started.elapsed().as_millis() as u64;
     let metadata_count = metadata.len();
     // OAuth refresh may have rotated credentials while discovery was running;
