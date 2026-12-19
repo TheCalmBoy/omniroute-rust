@@ -108,3 +108,24 @@ providers, so provider-quotas/account-quotas/combos/models
 responses are smaller than Pedro's real ones (564B/13B/13B/32KB).
 The compute paths are exercised; payload-size realism for those
 four is a follow-up if they ever regress.
+
+4. **Rebase onto newer main exposed two more (PR #227).** Logs:
+   the `log_facets` fast path keyed on `clauses.is_empty()` after
+   the ring-partition bound was added, so any non-empty ring
+   forced a 400k-row GROUP BY per poll (p50 360ms, starving other
+   surfaces); the boundary twin check paid the same grouped scan,
+   and the singleflight cache key included the ever-moving bound
+   so polls never hit it. Fixed: unfiltered facets read
+   `log_facets` and subtract the indexed post-bound range,
+   boundary check is rows-only, unfiltered cache key drops the
+   bound (durable half may lag it by the 5s TTL, ring stays live).
+   Cache/health: full-history aggregate ran uncached on the
+   shared connection (p50 >1s at 16 workers); now single-flight
+   cached and read via a WAL reader. Seed now creates the full
+   production schema (boot migrations over 400k rows inflated
+   warm RSS ~60MB; the gate measures steady state) and connection
+   page caches are 1MB.
+
+Final on current main (CI run 50529560939): all p95 <=35ms,
+logs p95 8ms, cache/health 7ms, chat 10-12ms, RSS warm 75 /
+peak 143 / settled 124MB, test suite green, PR mergeable clean.
