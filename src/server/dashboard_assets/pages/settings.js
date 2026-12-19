@@ -1051,12 +1051,19 @@
         && typeof d.redaction.mode === 'string' && d.redaction.categories
         && typeof d.redaction.categories === 'object');
       const counters = obj(d.redaction && d.redaction.counters);
+      // Server-owned vault status (#146): never PUT back. The encrypted
+      // option is only selectable when a key is configured and unlocked.
+      const vault = obj(d.redaction && d.redaction.vault);
+      const vaultUsable = vault.configured === true && vault.locked !== true;
       // Draft edits locally; Save PUTs a partial document (backend merges,
       // counters stay server-owned). Until GET answers with the real
       // contract shape, controls stay disabled — no fake saves (#113).
       const cfg = draft || (redactReady ? {
         enabled: !!d.redaction.enabled, mode: d.redaction.mode || 'vault',
         storage: d.redaction.storage || 'ram', label_style: d.redaction.label_style || 'generic',
+        // PUT replaces the whole document, so always send the TTL back
+        // or the gateway resets it to the 24h default.
+        vault_ttl_hours: Number(d.redaction.vault_ttl_hours) || 24,
         categories: { provider_keys: true, generic: true, passwords: true, pii: false, ...obj(d.redaction.categories) },
         restore_tool_args: !!d.redaction.restore_tool_args,
         overrides: obj(d.redaction.overrides),
@@ -1162,12 +1169,33 @@
               </div></section>
               <section class="sys-redact-card"><h3>Storage & label</h3><div class="sys-form">
                 <${Field} id="sys-redact-storage" label="Where the real secret waits"
-                  help="Memory only: per-request vault, gone when the request ends, nothing to steal later. Lossy: never restorable. Encrypted vault is not offered yet — the gateway refuses it (422) until key management is decided.">
+                  help=${vaultUsable
+                    ? 'Memory only: gone when the request ends. Encrypted vault: stored on disk encrypted with your key, so labels can still be restored after a restart, until they expire. Lossy: never restorable.'
+                    : vault.configured
+                      ? 'The encrypted vault is locked (see below), so it cannot be chosen until the gateway is restarted with the right key. Memory only and lossy still work.'
+                      : 'Memory only: gone when the request ends. Lossy: never restorable. Encrypted vault needs a key set in the gateway environment first: OMNIROUTE_REDACTION_VAULT_PASSPHRASE or OMNIROUTE_REDACTION_VAULT_KEY, then restart the gateway. The key never goes in this dashboard.'}>
                   <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.storage) || 'ram'} onChange=${(e) => setCfg({ storage: e.currentTarget.value })}>
                     <option value="ram">Memory only — safest, lost on restart</option>
-                    <option value="encrypted" disabled>Encrypted vault — pending key-management decision (gateway refuses it today)</option>
+                    <option value="encrypted" disabled=${!vaultUsable && (!cfg || cfg.storage !== 'encrypted') || null}>${vaultUsable
+                      ? 'Encrypted vault — restorable after restart, until expiry'
+                      : vault.configured ? 'Encrypted vault — locked, see below'
+                      : 'Encrypted vault — needs a key in the gateway environment'}</option>
                     <option value="lossy">Lossy fingerprint — never restorable</option>
                   </select><//>
+                ${vault.configured ? html`<p class="sys-note" role=${vault.locked ? 'alert' : null}
+                  style=${vault.locked ? 'color:var(--ui-err)' : null}>${vault.locked
+                    ? 'Vault locked: ' + (vault.error || 'the key does not open the stored vault.')
+                      + ' Masking still works, but stored labels cannot be restored. Entry count unknown while locked.'
+                    : 'Vault unlocked (' + (vault.key_source === 'key' ? 'key' : 'passphrase')
+                      + '): ' + (vault.entries == null ? 'unknown' : vault.entries)
+                      + ' of ' + (vault.max_entries || 512) + ' entries stored, each expiring after '
+                      + (vault.ttl_hours || (cfg && cfg.vault_ttl_hours) || 24) + ' hours.'}</p>` : null}
+                <${Field} id="sys-redact-vault-ttl" label="Encrypted vault: keep entries for (hours)"
+                  help="1 to 720 hours. After that a stored label can no longer be restored. Only used by the encrypted vault.">
+                  <input class="ui-input" id="sys-redact-vault-ttl" type="number" min="1" max="720" step="1"
+                    disabled=${!redactReady || redactBusy || !vault.configured}
+                    value=${(cfg && cfg.vault_ttl_hours) || 24}
+                    onInput=${(e) => setCfg({ vault_ttl_hours: Math.min(720, Math.max(1, Math.round(Number(e.currentTarget.value) || 24))) })} /><//>
                 <${Field} id="sys-redact-label" label="What the provider sees"
                   help="Masked keeps the useful start and end (cfat…reference) so you and the model can tell which key it is; the middle never leaves. Generic hides even that.">
                   <select class="ui-select" id="sys-redact-label" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.label_style) || 'masked'} onChange=${(e) => setCfg({ label_style: e.currentTarget.value })}>
@@ -1176,7 +1204,8 @@
                   </select><//>
                 <p class="sys-note">Example: a key ending <code>…reference</code>
                   becomes <code>[SECRET:1:sk-ran…ence]</code> in masked style, or
-                  <code>[SECRET:unknown:1]</code> in generic style. Passwords are
+                  <code>[SECRET:unknown:1]</code> in generic style.${cfg && cfg.storage === 'encrypted'
+                    ? html` Encrypted-vault labels carry a random tag instead of a number, like <code>[SECRET:9f3ac21b77e0:sk-ran…ence]</code>, so they stay unique across requests.` : null} Passwords are
                   always generic. The real value is restored only in your final
                   answer (vault mode), never in tool calls unless enabled below.</p>
                 <${SwitchField} id="sys-redact-tools" label="Restore secrets into tool calls"
