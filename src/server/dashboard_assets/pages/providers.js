@@ -105,6 +105,13 @@
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
 .pv2-acct.off,.pv2-row.off{opacity:.55;filter:grayscale(.7)}
 .pv2-acct.off:hover,.pv2-acct.off:focus-within,.pv2-row.off:hover,.pv2-row.off:focus-within{opacity:.85;filter:grayscale(.3)}
+.pv2-keyquota{display:grid;gap:5px;border-top:1px solid var(--table-cell-border);padding-top:7px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
+.pv2-keyquota .qh{display:flex;justify-content:space-between;gap:8px;color:var(--color-text-muted)} .pv2-keyquota .qh b{color:var(--color-text-main);font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-keyquota .track{height:4px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}.pv2-keyquota .fill{height:100%;background:var(--ui-ok,#3fb68b);border-radius:99px}.pv2-keyquota .fill.warn{background:var(--ui-warn,#d9a441)}.pv2-keyquota .fill.err{background:var(--ui-err)}
+.pv2-totalquota{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);background:var(--color-surface)}
+.pv2-totalquota h3{margin:0;font-size:var(--fs-3)} .pv2-totalgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:var(--sp-2)}
+.pv2-totalitem{display:grid;gap:4px;border:1px solid var(--table-cell-border);border-radius:var(--r-1);padding:8px 10px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
+.pv2-totalitem .big{font-size:16px;font-weight:700}.pv2-totalitem .sub{color:var(--color-text-muted)}
 .pv2-acct-top{display:flex;gap:var(--sp-2);align-items:flex-start}
 .pv2-uq{display:grid;gap:var(--sp-3)} .pv2-uq table{width:100%;border-collapse:collapse;font-size:var(--fs-2)} .pv2-uq th,.pv2-uq td{padding:6px 8px;border-bottom:1px solid var(--table-cell-border);text-align:left;vertical-align:top} .pv2-uq td.num,.pv2-uq th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .pv2-uq .mono{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .pv2-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--table-cell-border)}
@@ -225,7 +232,7 @@
 
     function App() {
       const [data, setData] = useState({ loading:true, error:null, catalog:[], compat:[], conns:[], prefixes:{},
-        quotas:{}, acct:{}, live:new Map(), modelCount:0, models:[], stats:null });
+        quotas:{}, acct:{}, usage:{}, live:new Map(), modelCount:0, models:[], stats:null });
       const [q, setQ] = useState(''); const [mode, setMode] = useState('all');
       const [filt, setFilt] = useState({ cat:'', media:'', model:'', free:false });
       const [pop, setPop] = useState(false); const [detail, setDetail] = useState(null);
@@ -370,7 +377,8 @@
         Promise.all([
           api('/v1/provider-quotas').catch(() => ({ accounts:[] })),
           api('/v1/models').catch(() => ({ data:[] })),
-          api('/v1/account-quotas').catch(() => null) ]).then(([quota, models, acct]) => {
+          api('/v1/account-quotas').catch(() => null),
+          api('/v1/quota/usage').catch(() => null) ]).then(([quota, models, acct, usage]) => {
           const quotas = {}; arr(quota && quota.accounts).forEach((a) => { if (a && a.provider) quotas[a.provider] = a; });
           // /v1/account-quotas returns { groups: [{ probe, accounts: [row] }] }
           // where each row is one credential with accounts[{connectionId}],
@@ -379,7 +387,10 @@
           arr(acct && acct.groups).forEach((g) => arr(g && g.accounts).forEach((a) => {
             arr(a.accounts).forEach((x) => { if (x && x.connectionId) acctQ[x.connectionId] = a; });
           }));
-          setData((d) => ({ ...d, quotas, acct:acctQ,
+          const usageQ = {};
+          arr(usage && usage.accounts).forEach((a) => {
+            if (a && a.connection_id) usageQ[a.connection_id] = a; });
+          setData((d) => ({ ...d, quotas, acct:acctQ, usage:usageQ,
             modelCount: arr(models && models.data).length, models: arr(models && models.data) }));
         }).catch(() => {});
       }
@@ -1254,14 +1265,107 @@
             body: JSON.stringify({ provider:g.id, connection_ids:ids }) });
           say('Priority updated — #' + (j + 1) + ' ' + (c.name || c.id));
           reload(); });
-        const quotaChip = (c) => { const a = d.acct[c.id]; if (!a) return null;
-          const wins = arr(a.windows);
-          const worst = wins.slice().sort((x, y) => num(x.remainingPercent) - num(y.remainingPercent))[0];
-          if (!worst) return a.balance != null ? html`<${Badge}>${a.currency || 'USD'} ${a.balance}<//>` : null;
-          const left = Math.round(num(worst.remainingPercent));
-          return html`<${Badge} tone=${left <= 10 ? 'err' : left <= 30 ? 'warn' : 'ok'}
-            title=${wins.map((w) => w.kind + ' ' + Math.round(num(w.remainingPercent)) + '% left').join(' · ')}>
-            quota ${worst.kind} ${left}% left<//>`; };
+        const qFinite = (v) => { if (v == null || v === '' || typeof v === 'boolean') return null;
+          const n = Number(v); return Number.isFinite(n) ? n : null; };
+        const qNorm = (w, source) => { let limit = qFinite(w.limit);
+          if (limit != null && limit <= 0) limit = null;
+          const usedRaw = qFinite(w.used); const used = usedRaw == null ? null : Math.max(0, usedRaw);
+          let remaining = qFinite(w.remaining);
+          if (remaining == null && limit != null && used != null) remaining = Math.max(0, limit - used);
+          if (remaining != null) remaining = Math.max(0, remaining);
+          let pct = qFinite(w.remainingPercent);
+          if (pct == null && limit && remaining != null) pct = remaining / limit * 100;
+          if (pct != null) pct = Math.min(100, Math.max(0, pct));
+          return { name:w.name || '', kind:w.kind || 'window', unit:w.unit || '',
+            used, limit, remaining, pct, source,
+            resetsAtMs:qFinite(w.resetsAtMs || w.resetAtMs) }; };
+        // One window per kind/unit per key: upstream numeric beats local
+        // numeric beats percent-only, so the same quota is never shown
+        // (or summed) twice under two sources.
+        const quotaWindows = (c) => { const byKey = new Map();
+          const add = (raw, source) => { if (!raw || typeof raw !== 'object') return;
+            const w = qNorm(raw, source);
+            if (w.limit == null && w.pct == null) return;
+            const key = [w.name, w.kind, w.unit].join('\u0000');
+            const score = (w.limit != null ? 2 : 0) + (source === 'upstream' ? 1 : 0);
+            const old = byKey.get(key);
+            if (!old || score > old.score) byKey.set(key, { ...w, score }); };
+          arr(d.usage[c.id] && d.usage[c.id].windows).forEach((w) => add(w, 'local'));
+          arr(d.acct[c.id] && d.acct[c.id].windows).forEach((w) => add(w, 'upstream'));
+          const order = { 'per second':0, 'per minute':1, rolling:2, 'per hour':3,
+            daily:4, weekly:5, monthly:6 };
+          return [...byKey.values()].sort((a, b2) =>
+            ((order[a.kind] ?? 7) - (order[b2.kind] ?? 7))
+            || (a.pct ?? 101) - (b2.pct ?? 101)); };
+        const qLabel = (w) => [w.kind, w.name && w.name !== w.kind ? w.name : '',
+          w.unit].filter(Boolean).join(' · ');
+        const qValue = (w) => w.limit != null
+          ? fmtCompactN(w.remaining || 0) + ' / ' + fmtCompactN(w.limit)
+            + (w.unit ? ' ' + w.unit : '') + ' left'
+          : Math.round(w.pct) + '% left';
+        const qBar = (pct) => pct == null ? null : html`<span class="track" aria-hidden="true">
+          <span class=${'fill' + (pct <= 10 ? ' err' : pct <= 30 ? ' warn' : '')}
+            style=${'display:block;width:' + Math.max(0, Math.min(100, pct)) + '%'}></span></span>`;
+        const quotaSection = (c) => { const wins = quotaWindows(c);
+          const a = d.acct[c.id];
+          if (!wins.length && !(a && a.balance != null)) return null;
+          const shown = wins.slice(0, 3);
+          return html`<div class="pv2-keyquota" aria-label=${'Quota for ' + (c.name || c.id)}>
+            ${shown.map((w) => html`<div key=${qLabel(w)}>
+              <div class="qh"><b title=${qLabel(w) + ' · ' + w.source}>${qLabel(w)}</b>
+                <span>${qValue(w)}${w.pct != null && w.limit != null
+                  ? ' · ' + Math.round(w.pct) + '%' : ''}</span></div>
+              ${qBar(w.pct)}</div>`)}
+            ${a && a.balance != null && html`<div class="qh"><b>balance</b>
+              <span>${a.currency || 'USD'} ${a.balance}</span></div>`}
+            ${wins.length > shown.length && html`<span class="ui-muted"
+              title=${wins.slice(3).map((w) => qLabel(w) + ' ' + qValue(w)).join(' · ')}>
+              +${wins.length - shown.length} more window${wins.length - shown.length === 1 ? '' : 's'}</span>`}
+          </div>`; };
+        // Provider total: sum numeric windows across accounts, average
+        // percent-only ones. A credential registered twice is one quota,
+        // so upstream windows/balance count once per credential.
+        const providerQuota = () => { const totals = new Map(); const balances = new Map();
+          const seenCred = new Set(); let reporting = 0;
+          g.conns.forEach((c) => { const a = d.acct[c.id];
+            const cred = a && a.credential;
+            const dupCred = cred && seenCred.has(cred);
+            if (cred) seenCred.add(cred);
+            const wins = quotaWindows(c).filter((w) => !(dupCred && w.source === 'upstream'));
+            if (wins.length || (a && a.balance != null && !dupCred)) reporting++;
+            wins.forEach((w) => { const key = [w.name, w.kind, w.unit].join('\u0000');
+              if (!totals.has(key)) totals.set(key, { name:w.name, kind:w.kind, unit:w.unit,
+                used:0, limit:0, remaining:0, numeric:0, pcts:[], accounts:0, lowest:null });
+              const t = totals.get(key); t.accounts++;
+              if (w.pct != null) t.lowest = t.lowest == null ? w.pct : Math.min(t.lowest, w.pct);
+              if (w.limit != null) { t.numeric++; t.used += w.used || 0;
+                t.limit += w.limit; t.remaining += w.remaining || 0; }
+              else if (w.pct != null) t.pcts.push(w.pct); });
+            if (a && a.balance != null && !dupCred) {
+              const cur = a.currency || 'USD';
+              balances.set(cur, (balances.get(cur) || 0) + (Number(a.balance) || 0)); } });
+          return { totals:[...totals.values()], balances:[...balances.entries()], reporting }; };
+        const totalQuotaSection = () => { const { totals, balances, reporting } = providerQuota();
+          return html`<section class="pv2-totalquota" aria-label="Total quota">
+            <h3>Total quota${reporting ? html` <span class="ui-small ui-muted">· ${reporting} of ${g.conns.length} accounts reporting</span>` : null}</h3>
+            ${totals.length || balances.length ? html`<div class="pv2-totalgrid">
+              ${totals.map((t) => { const pct = t.numeric
+                  ? (t.limit ? t.remaining / t.limit * 100 : null)
+                  : (t.pcts.length ? t.pcts.reduce((x, y) => x + y, 0) / t.pcts.length : null);
+                return html`<div class="pv2-totalitem" key=${qLabel(t)}>
+                  <span class="sub">${qLabel(t)}</span>
+                  <span class="big">${t.numeric
+                    ? fmtCompactN(t.remaining) + ' / ' + fmtCompactN(t.limit)
+                      + (t.unit ? ' ' + t.unit : '') + ' left'
+                    : Math.round(pct) + '% left' + (t.pcts.length > 1 ? ' avg' : '')}</span>
+                  <span class="pv2-keyquota" style="border:0;padding:0">${qBar(pct)}</span>
+                  <span class="sub">${t.numeric ? fmtCompactN(t.used) + ' used · ' : 'percent-only · '}${t.accounts} account${t.accounts === 1 ? '' : 's'}${t.lowest != null && t.accounts > 1 ? ' · lowest ' + Math.round(t.lowest) + '%' : ''}${t.pcts.length && t.numeric ? ' · +' + t.pcts.length + ' percent-only' : ''}</span>
+                </div>`; })}
+              ${balances.map(([cur, amt]) => html`<div class="pv2-totalitem" key=${cur}>
+                <span class="sub">balance</span><span class="big">${cur} ${amt}</span>
+                <span class="sub">summed across accounts</span></div>`)}
+            </div>` : html`<span class="ui-small ui-muted">No quota reported for these accounts yet.</span>`}
+          </section>`; };
         // Account pin (#237): this one account is pinned to a pool exit by
         // id — the only way a relay exit can stick to an account, since a
         // relay has no proxy URL to type. Precedence: the account's own
@@ -1315,12 +1419,12 @@
               <div class="pv2-chips">
                 <${Badge} tone=${st.tone} dot>${st.label}<//>
                 ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
-                ${quotaChip(c)}
                 ${cProxy(c) ? html`<${Badge} title="Proxy for this account">proxy: ${cProxy(c)}<//>`
                   : html`<${Badge}>proxy: none<//>`}
                 ${pinBadge(c)}
                 ${c.last_error && html`<${Badge} tone="err">last error<//>`}
               </div>
+              ${quotaSection(c)}
               ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 140)}</div>`}
               ${cBase(c) && html`<div class="pv2-row-sub"><span class="ui-mono">${cBase(c)}</span></div>`}
             </div>
@@ -1357,11 +1461,12 @@
               </div>
               <${Badge} tone=${st.tone} dot>${st.label}<//>
             </div>
-            <div class="pv2-chips">${quotaChip(c)}
+            <div class="pv2-chips">
               <${Badge} title=${c.priority != null ? 'Priority #' + c.priority : 'List position (no priority set)'}>#${g.conns.indexOf(c) + 1}<//>
               ${cProxy(c) ? html`<${Badge} title="Proxy for this account">proxy: ${cProxy(c)}<//>` : html`<${Badge}>proxy: none<//>`}
               ${pinBadge(c)}
               ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}</div>
+            ${quotaSection(c)}
             ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 120)}</div>`}
             <div class="pv2-acts">
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, true)}>Test message<//>
@@ -1429,6 +1534,7 @@
               onClick=${() => bt('provider', g.id)}>Test all<//>
             <${Button} variant="primary" icon="add"
               onClick=${() => od({ kind:'conn', provider:g.id })}>Add account<//></div>
+          ${totalQuotaSection()}
           <${Card} title="Details" actions=${html`<${Button} variant="ghost" sm icon="edit"
               onClick=${() => od({ kind:'provider', provider:g.id, edit:true })}>Edit provider<//>`}>
             <dl class="pv2-facts">
