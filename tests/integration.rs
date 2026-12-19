@@ -2452,6 +2452,8 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         tuning: std::collections::HashMap::new(),
         combos,
         log_level: "info".into(),
+        admin_password: None,
+        history_retention_days: None,
     };
     cfg.credentials.insert(
         "openai-compatible-alpha".into(),
@@ -3032,8 +3034,6 @@ async fn restricted_key_combo_prefix_cannot_escalate_into_a_combo_grant() {
 async fn scoping_patch_is_atomic_and_cannot_escalate_the_role() {
     let (mock_base, _seen) = spawn_mock().await;
     let dir = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str()); }
-    unsafe { std::env::remove_var("OMNIROUTE_ADMIN_PASSWORD"); }
     let state = Arc::new(AppState::build(test_config_for(dir.path(), &mock_base)));
     let created = state.api_keys.create(
         "scoped",
@@ -3133,8 +3133,6 @@ async fn scoping_patch_is_atomic_and_cannot_escalate_the_role() {
 async fn expired_api_keys_are_refused_everywhere() {
     let (mock_base, _seen) = spawn_mock().await;
     let dir = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str()); }
-    unsafe { std::env::remove_var("OMNIROUTE_ADMIN_PASSWORD"); }
     let state = Arc::new(AppState::build(test_config_for(dir.path(), &mock_base)));
     let gw = spawn_gateway(state.clone()).await;
     let client = reqwest::Client::new();
@@ -3243,8 +3241,6 @@ async fn expired_api_keys_are_refused_everywhere() {
 async fn api_key_reveal_returns_the_full_secret_to_management_only() {
     let (mock_base, _seen) = spawn_mock().await;
     let dir = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str()); }
-    unsafe { std::env::remove_var("OMNIROUTE_ADMIN_PASSWORD"); }
     let state = Arc::new(AppState::build(test_config_for(dir.path(), &mock_base)));
     let target = state.api_keys.create(
         "target",
@@ -3305,8 +3301,6 @@ async fn api_key_reveal_returns_the_full_secret_to_management_only() {
 async fn model_catalog_choices_lists_the_whole_catalogue_for_the_editor() {
     let (mock_base, _seen) = spawn_mock().await;
     let dir = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str()); }
-    unsafe { std::env::remove_var("OMNIROUTE_ADMIN_PASSWORD"); }
     let mut cfg = test_config_for(dir.path(), &mock_base);
     // The picker must show more than the caller's own scope; that is only
     // observable with a second model in the catalogue. Declare one on the
@@ -4389,8 +4383,6 @@ async fn multimodal_image_input_via_chat() {
 async fn dashboard_auth_and_api_keys_and_providers() {
     let (mock_base, seen) = spawn_mock().await;
     let dir = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str()); }
-    unsafe { std::env::remove_var("OMNIROUTE_ADMIN_PASSWORD"); }
     let state = AppState::build(test_config_for(dir.path(), &mock_base));
     let gw = spawn_gateway(Arc::new(state)).await;
     let client = reqwest::Client::new();
@@ -5309,7 +5301,6 @@ async fn dashboard_auth_and_api_keys_and_providers() {
         .send().await.unwrap();
     assert_eq!(r.status(), 401);
 
-    unsafe { std::env::remove_var("OMNIROUTE_DATA_DIR"); }
 }
 
 /// The auto-sync loop must discover models for connections created without a

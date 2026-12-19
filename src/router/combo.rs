@@ -93,7 +93,7 @@ pub const STRATEGIES: [&str; 13] = [
 /// ordering does not see per-account reset times (see catchup/TS-PARITY.md).
 /// `context-optimized` is a real canonical strategy here (largest context
 /// window first), with the TS `context` spelling as its alias.
-pub const STRATEGY_ALIASES: [(&str, &str); 11] = [
+pub const STRATEGY_ALIASES: [(&str, &str); 13] = [
     ("failover", "priority"),
     ("roundrobin", "round-robin"),
     ("rr", "round-robin"),
@@ -105,6 +105,8 @@ pub const STRATEGY_ALIASES: [(&str, &str); 11] = [
     ("quota-weighted", "smart"),
     ("reset-aware", "smart"),
     ("reset-window", "smart"),
+    ("strict-random", "random"),
+    ("quota-share", "smart"),
 ];
 
 /// Built-in auto-router model ids exposed by the original dashboard/catalog.

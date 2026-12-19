@@ -345,14 +345,20 @@ fn require_operator(
 /// One state-replacing apply at a time across backup restore and sqlite
 /// import: two tabs (or an import racing a restore) must not interleave
 /// document writes. Previews/dry-runs are read-only and stay lock-free.
-static APPLY_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-struct ApplyGuard;
+///
+/// The gate lives on the `AppState`, not in a process-wide static: each
+/// gateway instance owns its data dir, so an apply on one instance must
+/// never answer another instance's restore with 409. (The static version
+/// did exactly that to parallel tests, each with its own gateway —
+/// the recurring one-green-one-red CI failure.)
+struct ApplyGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl ApplyGuard {
-    fn acquire() -> Result<Self, ApiError> {
+    fn acquire(
+        gate: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self, ApiError> {
         use std::sync::atomic::Ordering;
-        if APPLY_LOCK
+        if gate
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
@@ -361,13 +367,13 @@ impl ApplyGuard {
                 "another backup restore or sqlite import is already applying (in_progress)",
             ));
         }
-        Ok(Self)
+        Ok(Self(gate.clone()))
     }
 }
 
 impl Drop for ApplyGuard {
     fn drop(&mut self) {
-        APPLY_LOCK.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -711,7 +717,7 @@ pub async fn restore_upload(
     let guard = if dry_run {
         None
     } else {
-        match ApplyGuard::acquire() {
+        match ApplyGuard::acquire(&state.backup_apply) {
             Ok(g) => Some(g),
             Err(_) => {
                 return Ok(no_store(axum::response::IntoResponse::into_response((
@@ -785,7 +791,7 @@ pub async fn restore_saved(
             "history_db_pending_restart": backup.history_db.is_some(),
         })));
     }
-    let _guard = ApplyGuard::acquire()?;
+    let _guard = ApplyGuard::acquire(&state.backup_apply)?;
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
     .map_err(bad_request)?;
     Ok(Json(serde_json::json!({
@@ -886,4 +892,31 @@ fn _route_names_are_stable() {
         "/v1/backup/{id}",
         "/v1/backup/{id}/restore",
     ];
+}
+
+#[cfg(test)]
+mod apply_guard_tests {
+    use super::ApplyGuard;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    /// The gate is scoped to one gateway instance: holding it must not
+    /// block a different instance (the parallel-test 409 flake), while a
+    /// second apply on the same instance still conflicts, and dropping
+    /// the guard releases it.
+    #[test]
+    fn apply_gate_is_per_instance_not_process_wide() {
+        let a = Arc::new(AtomicBool::new(false));
+        let b = Arc::new(AtomicBool::new(false));
+        let guard_a = ApplyGuard::acquire(&a).expect("first apply on a");
+        let guard_b = ApplyGuard::acquire(&b).expect("sibling instance must not conflict");
+        assert_eq!(
+            ApplyGuard::acquire(&a).map(|_| ()).unwrap_err().status,
+            409,
+            "second apply on the same instance conflicts"
+        );
+        drop(guard_a);
+        let _again = ApplyGuard::acquire(&a).expect("released gate re-acquires");
+        drop(guard_b);
+    }
 }

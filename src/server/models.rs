@@ -34,6 +34,19 @@ fn combo_capabilities(state: &AppState, name: &str) -> Vec<crate::registry::Mode
         .collect()
 }
 
+/// Vision/pdf/context for one combo from a single candidate resolve.
+/// Callers used to resolve 4x per combo (vision, pdf, contextLength,
+/// contextWindow), and each `auto/*` resolve is a full catalog scan —
+/// 72 full scans per /v1/models at imported scale.
+pub fn combo_summary(state: &AppState, name: &str) -> (bool, bool, i64) {
+    let caps = combo_capabilities(state, name);
+    (
+        caps.iter().any(|c| c.supports_vision),
+        caps.iter().any(|c| c.supports_pdf),
+        caps.iter().map(|c| c.context_window).max().unwrap_or(262_144),
+    )
+}
+
 /// Advertise the largest context window available in a combo. Dispatch filters
 /// candidates against the actual request size before trying the chain.
 pub fn combo_context_length(state: &AppState, name: &str) -> i64 {
@@ -310,13 +323,20 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
         .chain(crate::router::combo::AUTO_COMBO_NAMES.iter().map(|s| s.to_string()))
     {
         if seen.insert(name.clone()) {
-            if visible_combo_candidates(&state, &name).is_empty() {
-                continue;
-            }
             if !combo_filter(&name) {
                 continue;
             }
-            let caps = combo_capabilities(&state, &name);
+            // Resolve once: candidates, capabilities and context all derive
+            // from this single scan (auto/* resolves scan the whole catalog).
+            let candidates = visible_combo_candidates(&state, &name);
+            if candidates.is_empty() {
+                continue;
+            }
+            let caps: Vec<crate::registry::ModelCapabilities> = candidates
+                .iter()
+                .map(|c| state.capabilities_for_model(&c.provider, &c.model))
+                .collect();
+            let context_length = caps.iter().map(|c| c.context_window).max().unwrap_or(262_144);
             let combo_vision = caps.iter().any(|c| c.supports_vision);
             let combo_pdf = caps.iter().any(|c| c.supports_pdf);
             let combo_reasoning = caps.iter().any(|c| c.supports_reasoning);
@@ -332,8 +352,8 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "id": name,
                 "name": name,
                 "provider": "combo",
-                "contextLength": combo_context_length(&state, &name),
-                "contextWindow": combo_context_length(&state, &name),
+                "contextLength": context_length,
+                "contextWindow": context_length,
                 "maxOutputTokens": max_tokens,
                 "maxTokens": max_tokens,
                 "supportsReasoning": combo_reasoning,

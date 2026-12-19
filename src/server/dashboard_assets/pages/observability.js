@@ -376,7 +376,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
    * via dynamic import — no new page file, so no dashboard.rs embed trap.
    * Table-first: full-width table, filters in a popover, detail in the kit
    * drawer, OK/ERR counters inline. Search/filters/facets/pagination are
-   * server-side over the request ring (#138): one page per fetch, facet
+   * server-side over the live ring merged with durable history.db
+   * (imported usage included): one page per fetch, facet
    * counts and totals over the whole matched set. Column sort is within
    * the loaded page only (the endpoint is newest-first, no sort param).
    * A gateway without the #138 fields degrades to a labelled sample page.
@@ -517,7 +518,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               offset: o.offset ?? page * LOG_PAGE, hasMore: !!o.has_more,
               nextOffset: o.next_offset ?? null, facets: o.facets,
               scanned: o.scanned, ringEntries: o.ring_entries,
-              ringCapacity: o.ring_capacity, scanTruncated: !!o.scan_truncated });
+              ringCapacity: o.ring_capacity, scanTruncated: !!o.scan_truncated,
+              durableTotal: o.durable_total ?? null, ringMatched: o.ring_matched ?? null });
           } else {
             /* Older gateway: no totals/facets — one labelled sample page,
                counts computed over just these rows. */
@@ -997,12 +999,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                 ? html`<div class="lg-state"><${Skeleton} rows=${8} label="Loading requests" /></div>`
                 : !shown.length && filtersActive
                   ? html`<div class="lg-state"><${Empty} icon="filter_alt_off"
-                      text="No request in the ring matches these filters."
+                      text="No request matches these filters."
                       action=${html`<${Button} variant="ghost" onClick=${clearAll}>
                         Clear filters</${Button}>`} /></div>`
                   : !shown.length
                     ? html`<div class="lg-state"><${Empty} icon="inbox"
-                        text="No traffic in the request ring yet — send a request through the gateway. Older requests live in durable history / export."
+                        text="No requests recorded yet — send a request through the gateway, or import usage history."
                         action=${html`<${Button} variant="ghost" icon="refresh"
                           onClick=${load}>Refresh</${Button}>`} /></div>`
                     : html`
@@ -1066,7 +1068,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             <div class="lg-foot">
               <span>${total ? fmtExact(paged.from) + '–' + fmtExact(paged.to) + ' of ' + fmtExact(total) + ' matching' : '0 matching'}</span>
               ${server
-                ? html`<span>· ring ${fmtExact(meta.ringEntries)}${meta.ringCapacity ? ' / ' + fmtExact(meta.ringCapacity) : ''} entries · scanned ${fmtExact(meta.scanned)}</span>
+                ? html`<span>· live ring ${fmtExact(meta.ringEntries)}${meta.ringCapacity ? ' / ' + fmtExact(meta.ringCapacity) : ''}${meta.durableTotal != null ? ' · durable history ' + fmtExact(meta.durableTotal) + ' matching' : ''}</span>
                     ${meta.scanTruncated
                       ? html`<span>· scan capped — totals cover the newest ${fmtExact(meta.scanned)} of ${fmtExact(meta.ringEntries)} ring entries</span>` : null}
                     <span>· filters and facets run on the gateway</span>`
@@ -1987,9 +1989,11 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     utilization: '/dashboard/analytics/utilization',
   };
 
+  let sectionGen = 0;
   async function loadSection(tab) {
     const host = document.getElementById('ua-section');
     if (!host) return;
+    const gen = ++sectionGen;
     const pages = UA_SECTION_PAGES[tab] || [];
     host.innerHTML = pages.map((id) =>
       `<section class="ua-section" aria-label="${esc((PAGES[id] || {}).title || id)}">${(PAGES[id] || { body: () => '' }).body()}</section>`
@@ -1997,10 +2001,15 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     for (const id of pages) {
       try { if (PAGES[id] && PAGES[id].after) await PAGES[id].after(); }
       catch (e) {
-        host.insertAdjacentHTML('beforeend',
-          `<div class="ui-error" role="alert">Could not load ${esc((PAGES[id] || {}).title || id)} — ${esc(e && e.message || 'request failed')}</div>`);
+        // Never dump e.message into the page: WebKit errors embed the
+        // failing source line. Detail goes to the console only.
+        console.error('analytics section failed:', id, e);
+        if (gen === sectionGen && host.isConnected) {
+          host.insertAdjacentHTML('beforeend',
+            `<div class="ui-error" role="alert">Could not load ${esc((PAGES[id] || {}).title || id)} — request failed. Reload to retry.</div>`);
+        }
       }
-      if (U.tab !== tab) return; // user switched away mid-load
+      if (gen !== sectionGen || U.tab !== tab) return; // user switched away mid-load
     }
   }
 

@@ -107,19 +107,41 @@ const subLabel = (k, fallback, keyOverride) =>
 // through here, so a restart no longer empties KPIs, combo detail or export.
 // An empty history is not proof of an idle gateway (the writer flushes on an
 // interval), so fall back to the ring rather than showing a blank page.
-async function readLogs({ limit = 200, days = 1, qs = '' } = {}) {
+async function readLogs({ limit = 200, days = 1, qs = '', cache } = {}) {
   const extra = qs ? '&' + qs : '';
+  const opts = cache === false ? { cache: false } : {};
   try {
-    const h = await api('/v1/history?limit=' + limit + '&days=' + days + extra);
+    const h = await api('/v1/history?limit=' + limit + '&days=' + days + extra, opts);
     const rows = arr(obj(h).entries);
     if (rows.length) return { logs: rows, source: 'durable', total: h.total ?? rows.length };
   } catch { /* fall through to the ring */ }
-  const r = await api('/v1/logs?limit=' + limit + extra);
+  const r = await api('/v1/logs?limit=' + limit + extra, opts);
   const rows = arr(obj(r).logs);
   return { logs: rows, source: 'ring', total: rows.length };
 }
 
+// Shared GET cache (also used by ui/kit.js useApi): in-flight dedupe plus
+// a short TTL, so home/quota/providers navigating between each other do
+// not refetch identical payloads. Any write clears it.
+window.__apiCache = window.__apiCache || new Map();
+const API_CACHE_TTL_MS = 10000;
+
 async function api(path, opts = {}) {
+  const isGet = !opts.method || opts.method === 'GET';
+  if (!isGet) window.__apiCache.clear();
+  if (isGet && opts.cache !== false) {
+    const hit = window.__apiCache.get(path);
+    if (hit && Date.now() - hit.at < API_CACHE_TTL_MS) return hit.promise;
+  }
+  const promise = apiUncached(path, opts);
+  if (isGet && opts.cache !== false) {
+    window.__apiCache.set(path, { at: Date.now(), promise });
+    promise.catch(() => window.__apiCache.delete(path));
+  }
+  return promise;
+}
+
+async function apiUncached(path, opts = {}) {
   const token = localStorage.getItem('omniroute_session');
   const headers = Object.assign({}, opts.headers || {});
   if (token) headers.authorization = 'Bearer ' + token;
@@ -471,6 +493,12 @@ function itemFromPath(pathname) {
 // route this fork's nav exposes for it, so alias rather than duplicate ~290 lines.
 const PAGES = {};
 let CURRENT_PAGE = 'home';
+// Boot renders exactly once. registerPage (module load), boot.js
+// re-dispatch, setLang and post-auth each used to call setPage, mounting
+// the landing page 3-4x and refetching every endpoint each time — home
+// alone fired ~48 API calls. Until BOOT_READY, setPage only records the
+// target; the boot sequence flips it and renders once.
+let BOOT_READY = false;
 // The specific sidebar entry the user landed on, when one is known. Needed
 // because several entries share one page (three '#logs' items); highlighting by
 // page id alone lights up all of them.
@@ -658,6 +686,7 @@ function setPage(id, { sync = true, itemId = null, push = false } = {}) {
     embeddedservices: ['providers', 'local', 'providers'] };
   if (MERGED[id]) { const [host, tab, item] = MERGED[id];
     window.__hostTab = { ...(window.__hostTab || {}), [host]: tab }; id = host; itemId = item; }
+  if (!BOOT_READY) { CURRENT_PAGE = id; if (itemId) CURRENT_ITEM = itemId; return; }
   wrapHostTabs(id);
   const p = PAGES[id];
   if (!p) return;
@@ -789,17 +818,17 @@ PAGES.home = {
   },
   after: async () => {
     const cw = (k, fb) => T('common.' + k) || fb;
-    const refresh = async () => {
+    const refresh = async (live = false) => {
       const [providers, logs] = await Promise.all([
-        api('/v1/providers').catch(() => null),
-        readLogs({ limit: 60 }).catch(() => null),
+        api('/v1/providers', live ? { cache: false } : {}).catch(() => null),
+        readLogs({ limit: 60, cache: live ? false : undefined }).catch(() => null),
       ]);
       if (CURRENT_PAGE !== 'home') return;
       drawHomeProviders(providers, cw);
       drawHomeLogs(logs, cw);
     };
     await refresh();
-    if (CURRENT_PAGE === 'home') HOME_TIMER = setInterval(refresh, 3000);
+    if (CURRENT_PAGE === 'home') HOME_TIMER = setInterval(() => refresh(true), 3000);
   },
 };
 
@@ -1359,7 +1388,7 @@ PAGES.limits = {
 // or section instead of every entry landing on an identical page top.
 // Per-engine switches were display-only in the legacy page (no handler, and
 // POST /v1/compression has no per-engine field), so they are disabled with
-// a note rather than pretending to persist — flagged for eris in the PR.
+// a note rather than pretending to persist.
 PAGES.compression = {
   title: 'Compression Settings',
   body: () => {
@@ -1372,17 +1401,11 @@ PAGES.compression = {
       <h2 style="margin:0">${esc(pw('contextSettings', 'Prompt compression'))}</h2>
       <span class="muted small" id="cp-summary" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small cp-intro">Shrink prompts before they reach the provider. <b>This affects all
-      traffic through the gateway</b> — every client, combo and provider — not one chat or one model.
-      Presets are broad strength levels, not use-case picks: each keeps the history engine (LRC), the
-      audited free win, and only turns it up or down. Numbers below are measured on a
-      <b>synthetic corpus, 57 exact-fact checks</b> (9 scenarios, ~108k estimated tokens) — not real
-      traffic, so treat small fidelity gaps as noise (100% vs 98.2% is one check) until the realistic
-      re-audit in <code>catchup/COMPRESSION-FIDELITY-AUDIT.md</code> lands. Stacking more engines was
-      measured worse fidelity-adjusted than LRC alone, so presets don't stack for diversity. The one
-      add-on below stacks tool-log trimming on top when your traffic is tool-heavy.</p>
+    <p class="muted small cp-intro">Make prompts smaller before they are sent, so they use fewer tokens.
+      Pick a preset below, then Save. <b>Balanced is the normal choice.</b> The switches under
+      Engine are the individual tools a preset uses — you only need them if you want a custom mix.</p>
     <div class="cp-toolbar" role="toolbar" aria-label="${esc(pw('contextSettings', 'Prompt compression'))}">
-      <label class="switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
+      <label class="ui-switch cp-switch"><input type="checkbox" id="c-enabled"> <span>${esc(cw('enabled', 'Compression enabled'))}</span></label>
       <span id="c-msg" class="small" role="status" aria-live="polite"></span>
       <button type="button" class="ui-btn primary" id="c-save">${esc(cw('save', 'Save'))}</button>
     </div>
@@ -1393,9 +1416,11 @@ PAGES.compression = {
       <p class="muted small cp-note"><b>Click a preset, then Save.</b>
         Cache warning: rewriting cached history can cost more than it saves.</p>
       <div class="cp-presets" id="c-presets" role="radiogroup" aria-label="Compression preset"></div>
-      <label class="switch cp-switch" style="margin-top:10px"><input type="checkbox" id="cp-addon-rtk">
-        <span>Add tool-log trimming (RTK, 11.4% smaller · 98.2% fidelity on tool output) as an extra
-        stage after the preset — keeps the preset's history win, only cuts long tool results.</span></label>
+      <label class="ui-switch cp-switch" style="margin-top:10px"><input type="checkbox" id="cp-addon-rtk">
+        <span><b>Also trim long tool output</b> <span class="tag" id="cp-addon-state">Off</span><br>
+        <span class="muted small">Tool results (command output, file reads, logs) can be huge. This cuts each one
+        down to a maximum number of lines, on top of the preset above. Turn it on if your chats use
+        lots of tools; leave it off for plain chat. You set the line limit under Engine → Tool output (RTK).</span></span></label>
       <div class="cp-custom-preset">
         <label for="cp-custom-name">Save current settings as a preset</label>
         <input type="text" id="cp-custom-name" maxlength="60" placeholder="My preset" autocomplete="off">
@@ -1407,7 +1432,7 @@ PAGES.compression = {
     </section>
     <section class="section-card cp-card" id="cp-engines-card" aria-labelledby="cp-engines-h">
       <h3 id="cp-engines-h">Engine</h3>
-      <p class="muted small cp-note">Toggle engines on to stack them; stages run in stage order. Settings drop down below each engine. One engine on = that preset engine; more than one = a stacked pipeline.</p>
+      <p class="muted small cp-note">These are the individual tools. A preset turns the right ones on for you. Changing them here makes a custom mix. When more than one is on, they run in the order shown.</p>
       <div id="c-engines"></div>
     </section>
     <section class="section-card cp-card" id="cp-preview-card" aria-labelledby="cp-preview-h">
@@ -1418,9 +1443,9 @@ PAGES.compression = {
       <div class="cp-field"><label for="cp-preview-engine">What to preview</label>
         <select id="cp-preview-engine">
           <option value="current" selected>Current stack — the preset/pipeline as set on this page</option>
-          <option value="lrc">History (LRC) alone — isolate one stage</option>
-          <option value="standard">Caveman alone — isolate one stage</option>
-          <option value="rtk">RTK alone — isolate one stage</option>
+          <option value="lrc">Old history (LRC) alone</option>
+          <option value="standard">Filler words (Caveman) alone</option>
+          <option value="rtk">Tool output (RTK) alone</option>
           <option value="off">Off — no compression (baseline)</option>
         </select>
         <span class="muted small" id="cp-preview-stack-note">Preview only — nothing is saved or sent. Current stack runs every stage you have on, in order, exactly as Save would persist it.</span></div>
@@ -1450,7 +1475,7 @@ PAGES.compression = {
         <div class="cp-field"><label for="cp-minlen">Leave messages shorter than (characters)</label>
           <input type="number" id="cp-minlen" min="0" inputmode="numeric">
           <span class="muted small">Shorter messages are left alone.</span></div>
-        <div class="cp-field"><label class="switch cp-switch"><input type="checkbox" id="cp-preserve"> <span>Never compress the system prompt</span></label>
+        <div class="cp-field"><label class="ui-switch cp-switch"><input type="checkbox" id="cp-preserve"> <span>Never compress the system prompt</span></label>
           <span class="muted small">Never compress system-role messages.</span></div>
       </div>
       <details style="margin-top:12px"><summary class="muted small">Gateway-only values (not editable here)</summary>
@@ -1465,7 +1490,7 @@ PAGES.compression = {
     const prim = window.uiPrimitives;
     const notify = (msg, ok = true) => { if (prim) prim.toast(msg, ok); else toast(msg, ok); };
     let c = null;
-    // Removed in the #51 deep audit: lite/aggressive/ultra engines and caveman
+    // Removed after audit: lite/aggressive/ultra engines and caveman
     // full/ultra. The backend maps legacy names (lite->rtk,
     // aggressive->lrc:aggressive, ultra->lrc:extreme, caveman->lite); the UI
     // only offers surviving engines and normalises old saved values the same way.
@@ -1484,21 +1509,21 @@ PAGES.compression = {
 
     // Named presets over existing backend fields (review §6). Applying one
     // fills the form; Save persists. Mode picker is the preset's mode.
-    // Measured single-mode presets (eris deep audit, catchup/COMPRESSION-REVIEW.md):
+    // Measured single-mode presets:
     // Synthetic 9-scenario corpus (~108k est. tokens, 57 exact-fact canaries), chars/4 estimator.
-    // Interim label on-card until catchup/COMPRESSION-FIDELITY-AUDIT.md re-audit lands.
+    // Interim label on-card until a larger realistic evaluation lands.
     const PRESETS = [
       ['off', 'Off', 'none', '0% smaller · 100% fidelity',
-        'Exact prompts, debugging', 'No savings', { enabled: false, autoTokens: 0, engines: [] }],
+        'Send prompts exactly as written', 'Uses the most tokens', { enabled: false, autoTokens: 0, engines: [] }],
       ['safe', 'Safe', 'low', 'History · 10.6% smaller · 98.2% fidelity',
-        'Gentlest history trim for all traffic', 'Modest savings', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
+        'Lightly shrinks old conversation history', 'Saves the least', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
       ['balanced', 'Balanced', 'low', 'History · 32.0% smaller · 98.2% fidelity · recommended',
-        'Best general savings/fidelity for all traffic — the default', 'Does nothing for plain prose history', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
+        'Shrinks old conversation history. Best mix of savings and safety — start here', 'Plain chat with no tool output shrinks less', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
       ['strong', 'Strong', 'low', 'History · 31.0% smaller · 100% fidelity',
-        'Stronger protection, not stronger squeezing: stricter gates skip risky chunks (code, exact numbers) instead of trimming them, so it shrinks slightly less than Balanced while losing no measured facts — pick it when exact details matter more than size',
-        'Shrinks a little less than Balanced, on purpose', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
+        'Like Balanced, but leaves risky parts (code, exact numbers) untouched instead of trimming them. Pick it when exact details matter more than size',
+        'Saves slightly less than Balanced', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
       ['max', 'Max', 'high', 'History · 37.7% smaller · 94.7% fidelity · lossy',
-        'Maximum measured reduction for all traffic', 'Destructive warning: lossy, can prune MCP tool namespaces so tools become uncallable — review outputs', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
+        'Shrinks history as much as possible', 'Can remove details the model needed, including tool definitions — check answers carefully', { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
     ];
     // Preset is chosen by clicking its card — no separate Default mode select. Held in closure state,
     // persisted as default_mode on Save.
@@ -1570,7 +1595,8 @@ PAGES.compression = {
       });
       if (best && best.d.length === 0) basePreset = best.p[1];
       const addonBox = $('cp-addon-rtk');
-      if (addonBox && engineSet) addonBox.checked = engineSet.has('rtk');
+      if (addonBox && engineSet) { addonBox.checked = engineSet.has('rtk');
+        const st = $('cp-addon-state'); if (st) st.textContent = addonBox.checked ? 'On' : 'Off'; }
       out.textContent = !best ? '' : best.d.length === 0
         ? `Current form matches the ${best.p[1]} preset.`
         : basePreset
@@ -1636,6 +1662,7 @@ PAGES.compression = {
       const addon = $('cp-addon-rtk');
       if (addon) {
         addon.checked = engineSet.has('rtk');
+        const st = $('cp-addon-state'); if (st) st.textContent = addon.checked ? 'On' : 'Off';
         if (!addon.dataset.wired) { addon.dataset.wired = '1';
           addon.addEventListener('change', () => {
             if (addon.checked) {
@@ -1675,13 +1702,13 @@ PAGES.compression = {
       }
       $('c-autobudget').innerHTML = `<b>Very large prompts</b>: ${Number(c.auto_trigger_tokens) > 0 ? `over ${esc(String(c.auto_trigger_tokens))} tokens switch to <code>${esc((Array.isArray(c.auto_trigger_pipeline) && c.auto_trigger_pipeline.length ? c.auto_trigger_pipeline.join(' + ') : c.auto_trigger_mode) || '—')}</code> (change under Advanced)` : 'no special handling (set under Advanced)'}`;
       const ENGINES = [
-        ['Caveman', 'standard', '1.3% smaller · 100% fidelity · lite intensity only',
-          '<span class="muted small">Light filler removal from prose. Stronger intensities were removed in the compression audit — they changed meaning too often.</span>'],
-        ['RTK', 'rtk', '11.4% smaller · 98.2% fidelity at 40 lines',
-          `<div class="cp-field"><label for="cp-rtk-lines">RTK max lines per tool result</label>
+        ['Filler words (Caveman)', 'standard', 'Removes filler words from normal text. Tiny saving (~1%), very safe.',
+          '<span class="muted small">Example: polite padding and repeated phrases get dropped. It does not touch code or tool output. Most people can leave this off.</span>'],
+        ['Tool output (RTK)', 'rtk', 'Cuts long tool results (command output, logs, file reads) down to a line limit.',
+          `<div class="cp-field"><label for="cp-rtk-lines">Keep at most this many lines per tool result</label>
              <input type="number" id="cp-rtk-lines" min="1" inputmode="numeric">
              <span class="muted small">Long command output is cut to this many lines. Lower saves more but can hide the line you needed. Default: 120.</span></div>`],
-        ['History (LRC)', 'lrc', '10.6–37.7% smaller · 94.7–100% fidelity depending on profile',
+        ['Old history (LRC)', 'lrc', 'Shrinks older parts of the conversation. This is the main saver and what the presets use.',
           `<div class="cp-field"><label for="cp-lrc-profile">How hard LRC works</label>
              <select id="cp-lrc-profile" data-lrc="lrc_profile">${['conservative','balanced','aggressive','extreme'].map((x) => `<option value="${x}">${x}</option>`).join('')}</select>
              <span class="muted small">Sets the starting point for every setting below. Balanced suits most people; extreme saves the most but removes the most detail.</span></div>
@@ -1723,7 +1750,7 @@ PAGES.compression = {
               ${expanded ? `<div class="cp-engine-config">${config}</div>` : ''}
             </div>
             <div class="engine-controls">
-              <label class="switch cp-switch"><input type="checkbox" data-engine="${esc(mode)}" ${on ? 'checked' : ''}
+              <label class="ui-switch cp-switch"><input type="checkbox" data-engine="${esc(mode)}" ${on ? 'checked' : ''}
                 aria-label="Toggle ${esc(label)} engine in this preset"> <span>${on ? 'On' : 'Off'}</span></label>
               ${on && pipelineOrder.length > 1 ? `<button type="button" class="cp-detail" data-move="${esc(mode)}:-1" ${stageIdx === 0 ? 'disabled' : ''}
                 aria-label="Move ${esc(label)} earlier in the pipeline">Earlier</button>
@@ -2551,7 +2578,7 @@ PAGES.storage = {
     // are off, secret-bearing documents are excluded entirely rather than
     // saved with masked placeholders; the masked endpoint is used only as a
     // transport that never sends real secrets to the browser in that case.
-    // Backend ask for eris: server-side `documents=` filtering so unselected
+    // Future backend work: server-side `documents=` filtering so unselected
     // secret documents are not transferred when selected secrets are exported.
     const exportDocs = [...document.querySelectorAll('[data-export-doc]')];
     const includeSecrets = $('st2-include-secrets');
@@ -2747,7 +2774,7 @@ PAGES.storage = {
 
 
     // ── TypeScript storage.sqlite import ──
-    // Contract (eris): POST /v1/backup/import-sqlite?dry_run&mode&
+    // Contract: POST /v1/backup/import-sqlite?dry_run&mode&
     // allow_without_credentials, raw sqlite bytes, key/env in headers.
     // Secrets live only in these inputs until apply, then are cleared;
     // nothing is written to localStorage. Preview is invalidated by any
@@ -2817,8 +2844,8 @@ PAGES.storage = {
         ${warnings.length ? `<ul class="small st-doc-list">${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
         ${skipped.length ? `<div class="small"><b>Skipped (${skippedTotal})</b>
           <ul class="small st-doc-list">${skipped.slice(0, 50).map((x) =>
-            `<li>${esc([x.kind, x.name].filter(Boolean).join(' · '))}${x.reason ? ' — ' + esc(x.reason) : ''}</li>`).join('')}</ul>
-          ${skippedTotal > 50 ? `<p class="muted small st-note">…and ${skippedTotal - 50} more skipped.</p>` : ''}</div>` : ''}`;
+            `<li>${esc([x.kind, x.name].filter(Boolean).join(' · '))}${Number(x.count) > 1 ? ` ×${esc(x.count)}` : ''}${x.reason ? ' — ' + esc(x.reason) : ''}</li>`).join('')}</ul>
+          ${skipped.length > 50 ? `<p class="muted small st-note">…and ${skipped.length - 50} more skipped groups.</p>` : ''}</div>` : ''}`;
     };
 
     const sqlSend = async (dry) => {
@@ -3224,31 +3251,40 @@ PAGES.compressionstats = {
     const aw = (k, fb) => T('analytics.' + k) || fb;
     return `
     <h2>${esc(T('sidebar.analyticsCompression') || aw('compressionAnalyticsTitle', 'Compression'))}</h2>
-    <p class="muted small">${esc(aw('compressionSubtitle', 'Tokens saved by the compression engines over the request ring'))}</p>
+    <p class="muted small">${esc(aw('compressionSubtitle', 'Tokens saved by compression over all retained request history, imported rows included'))}</p>
     <div class="cards" id="cs-cards"></div>
     <table><thead><tr><th>${esc(aw('compressionEngineCol', 'model'))}</th><th>${esc(aw('compressionAnalyticsTotalRequests', 'requests'))}</th><th>${esc(aw('compressionSaved', 'saved'))}</th></tr></thead><tbody id="cs-rows"></tbody></table>`;
   },
   after: async () => {
     const aw = (k, fb) => T('analytics.' + k) || fb;
-    const logs = (await readLogs({ limit: 500 })).logs;
-    const compressed = logs.filter((l) => l.compressed);
-    const saved = logs.reduce((a, l) => a + (l.tokens_saved || 0), 0);
-    const cfg = obj(await api('/v1/compression').catch(() => null));
-    $('cs-cards').innerHTML = [
-      [compressed.length, aw('compressionRequestsWith', 'requests with compression')],
-      [logs.length, aw('compressionSampled', 'requests sampled')],
+    const cards = $('cs-cards'); const rows = $('cs-rows');
+    if (!cards || !rows) return;
+    // Durable-history aggregate: the old readLogs sample covered only
+    // the last day / in-memory ring, so imported history read as zero.
+    const [health, cfg] = await Promise.all([
+      api('/v1/cache/health').catch(() => null),
+      api('/v1/compression').catch(() => null),
+    ]);
+    if (!cards.isConnected || !rows.isConnected) return; // tab switched mid-load
+    const comp = obj(obj(health).compression);
+    const n = (v) => (Number.isFinite(+v) ? +v : 0);
+    const compressed = n(comp.requestsCompressed);
+    const total = n(comp.totalRequests);
+    const saved = n(comp.tokensSaved);
+    cards.innerHTML = [
+      [compactNum(compressed), aw('compressionRequestsWith', 'requests with compression')],
+      [compactNum(total), aw('compressionSampled', 'requests in history')],
       [compactNum(saved), aw('compressionSaved', 'tokens saved')],
-      [compressed.length ? compactNum(Math.round(saved / compressed.length)) : '—', aw('compressionAvgSaved', 'avg saved / request')],
-      [logs.length ? Math.round((compressed.length / logs.length) * 100) + '%' : '—', aw('compressionShare', 'requests compressed')],
-      [cfg.default_mode || '—', aw('compressionCurrentEngine', 'current default engine')],
+      [compressed ? compactNum(Math.round(saved / compressed)) : '—', aw('compressionAvgSaved', 'avg saved / request')],
+      [total ? Math.round((compressed / total) * 100) + '%' : '—', aw('compressionShare', 'requests compressed')],
+      [obj(cfg).default_mode || '—', aw('compressionCurrentEngine', 'current default engine')],
     ].map(([n, l]) => `<div class="card"><div class="n">${esc(String(n))}</div><div class="l">${esc(l)}</div></div>`).join('');
-    const byModel = {};
-    compressed.forEach((l) => { const m = l.routed_model || l.model || '(unknown)';
-      byModel[m] = byModel[m] || { n: 0, saved: 0 }; byModel[m].n += 1; byModel[m].saved += l.tokens_saved || 0; });
-    $('cs-rows').innerHTML = compressed.length
-      ? Object.entries(byModel).sort((a, b) => b[1].saved - a[1].saved)
-          .map(([m, v]) => `<tr><td>${esc(m)}</td><td title="${v.n}">${compactNum(v.n)}</td><td title="${v.saved}">${compactNum(v.saved)}</td></tr>`).join('')
-      : `<tr><td colspan="3" class="muted small">${esc(aw('compressionNoCompressed', 'no compressed requests yet'))}</td></tr>`;
+    const byModel = arr(comp.byModel).map(obj);
+    rows.innerHTML = byModel.length
+      ? byModel.map((m) => `<tr><td>${esc(m.model)}</td><td title="${n(m.requests)}">${compactNum(m.requests)}</td><td title="${n(m.tokensSaved)}">${compactNum(m.tokensSaved)}</td></tr>`).join('')
+      : `<tr><td colspan="3" class="muted small">${esc(total
+          ? aw('compressionNoCompressed', 'no compressed requests in retained history')
+          : aw('compressionNoHistory', 'no request history yet — stats appear after traffic or a backup import'))}</td></tr>`;
   },
 };
 
@@ -3265,9 +3301,12 @@ PAGES.providerstats = {
     <p class="muted small" id="ps-note"></p>`;
   },
   after: async () => {
+    const rowsEl = $('ps-rows');
+    if (!rowsEl) return;
     const v = obj(await api('/v1/stats/providers').catch(() => null));
+    if (!rowsEl.isConnected) return; // tab switched mid-load; host was replaced
     const providers = arr(v.providers).map(obj);
-    $('ps-rows').innerHTML = providers.length
+    rowsEl.innerHTML = providers.length
       ? providers.map((p) => `<tr>
           <td>${esc(p.provider)}${p.has_key ? '' : ` <span class="badge">${esc(T('common.noKey', 'no key'))}</span>`}</td>
           <td class="muted small">${esc(p.format)}</td><td title="${p.requests}">${compactNum(p.requests)}</td>
@@ -3742,26 +3781,34 @@ PAGES.cachehealth = {
     const cw2 = (k, fb) => T('cache.' + k) || fb;
     return `
     <h2>${esc(T('sidebar.cache') || 'Cache health')}</h2>
-    <p class="muted small">${esc(cw2('description', 'Semantic cache and dedup/compression effectiveness'))}</p>
+    <p class="muted small">${esc(cw2('description', 'Provider prompt-cache reuse and compression savings over retained request history, imported rows included'))}</p>
     <div class="cards" id="ch2-cards"></div>
     <div id="ch2-note" class="na-note" style="margin-top:12px"></div>`;
   },
   after: async () => {
-    let v = await api('/v1/cache/health').catch(() => null);
-    if (!v) { $('ch2-cards').innerHTML = `<div class="na-note">${esc(T('common.unavailable') || 'unavailable')}</div>`; return; }
-    v = obj(v);
-    const hits = v.semanticCache?.hits ?? 0, misses = v.semanticCache?.misses ?? 0;
-    $('ch2-cards').innerHTML = [
-      [compactNum(hits), T('cache.cacheHits') || 'cache hits'],
-      [compactNum(misses), T('cache.misses') || 'cache misses'],
-      [(hits + misses) ? Math.round((hits / (hits + misses)) * 100) + '%' : '—', T('cache.hitRate') || 'hit rate'],
+    const cards = $('ch2-cards'); const note = $('ch2-note');
+    if (!cards || !note) return;
+    const v = obj(await api('/v1/cache/health').catch(() => null));
+    if (!cards.isConnected || !note.isConnected) return; // tab switched mid-load
+    if (!v.promptCache && !v.compression) {
+      cards.innerHTML = `<div class="na-note">${esc(T('common.unavailable') || 'unavailable')}</div>`;
+      return;
+    }
+    const pc = obj(v.promptCache);
+    const readReq = Number(pc.readRequests) || 0;
+    const total = Number(obj(v.compression).totalRequests) || 0;
+    cards.innerHTML = [
+      [compactNum(readReq), T('cache.cacheHits') || 'requests with cache reads'],
+      [compactNum(pc.readTokens), 'cache-read tokens'],
+      [pc.promptTokens ? (Number(pc.reuseRatioPct) || 0) + '%' : '—', T('cache.hitRate') || 'cache reuse of prompt tokens'],
+      [compactNum(pc.writeTokens), 'cache-write tokens'],
       [compactNum(v.dedup?.requestsCompressed ?? 0), T('cache.requestsCompressed') || 'requests compressed'],
-      [compactNum(v.dedup?.tokensSaved ?? 0), T('cache.tokensSaved') || 'tokens saved by dedup'],
-      [v.semanticCache?.enabled ? compactNum(v.semanticCache?.entries ?? 0) : 'off', T('cache.entries') || 'semantic cache entries'],
+      [compactNum(v.dedup?.tokensSaved ?? 0), T('cache.tokensSaved') || 'tokens saved by compression'],
+      ['off', T('cache.entries') || 'semantic cache entries'],
     ].map(([n, l]) => `<div class="card"><div class="n">${esc(String(n))}</div><div class="l">${esc(l)}</div></div>`).join('');
-    $('ch2-note').textContent = (v.semanticCache?.reason || '')
-      + (v.dedup ? ` · ${v.dedup.savedRatioPct ?? 0}% of sampled prompt tokens saved` : '')
-      + (v.sampled != null ? ` · ${compactNum(v.sampled)} requests sampled` : '');
+    note.textContent = total
+      ? `Semantic cache is not part of the Rust build — the numbers above are provider prompt-cache and compression totals over ${compactNum(total)} retained requests.`
+      : 'No request history yet — prompt-cache and compression stats appear after traffic or a backup import. Semantic cache is not part of the Rust build.';
   },
 };
 
@@ -3954,6 +4001,7 @@ async function bootAuth() {
       if (r.ok) {
         const v = await r.json();
         localStorage.setItem('omniroute_session', v.token);
+        if (window.__apiCache) window.__apiCache.clear();
         $('login-error').textContent = '';
         showLogin(false);
         // Land on the page the URL asked for, not always Home.
@@ -3966,6 +4014,7 @@ async function bootAuth() {
   $('logout').addEventListener('click', async () => {
     try { await fetch('/v1/auth/logout', { method: 'POST' }); } catch {}
     localStorage.removeItem('omniroute_session');
+    if (window.__apiCache) window.__apiCache.clear();
     showLogin(true);
   });
   $('sidebar-toggle').addEventListener('click', () => { $('sidebar').classList.toggle('hidden'); });
@@ -4004,9 +4053,11 @@ async function bootAuth() {
       $('nav-search').placeholder = T('common.search') || 'Search';
     } catch {}
     buildSidebar($('nav-search') ? $('nav-search').value : '');
-    setPage(CURRENT_PAGE || 'home');
+    if ($('login-screen').style.display === 'none') setPage(CURRENT_PAGE || 'home');
   };
-  const langs = await (await fetch('/dashboard/languages.json')).json();
+  let langs = [];
+  try { langs = await (await fetch('/dashboard/languages.json')).json(); }
+  catch { langs = Array.isArray(LANGSGLOBAL) ? LANGSGLOBAL : []; }
   const current_page = 'home';
 
   $('lang-selector').style.display = '';
@@ -4139,6 +4190,7 @@ async function bootAuth() {
   const authed = await bootAuth();
   pollHealth();
   setInterval(pollHealth, 5000);
+  BOOT_READY = true;
   if (authed) setPage(CURRENT_PAGE);
   // Back/forward re-resolves the page from the path. `/dashboard` itself is a
   // client route now, so refresh and deep links land exactly where intended.
@@ -4153,4 +4205,4 @@ async function bootAuth() {
   });
   try { const h = await api('/api/health'); $('sidebar-ver').textContent = 'v' + (h.version || '?'); } catch {}
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/dashboard/sw.js').catch(() => {});
-})();
+})().catch((e) => console.error('dashboard boot failed', e)).finally(() => { BOOT_READY = true; });

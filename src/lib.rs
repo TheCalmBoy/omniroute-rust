@@ -35,6 +35,7 @@ pub mod registry;
 pub mod router;
 pub mod search;
 pub mod server;
+pub mod service_control;
 pub mod sse;
 pub mod state;
 pub mod translate;

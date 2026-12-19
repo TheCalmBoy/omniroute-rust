@@ -1,7 +1,6 @@
-// pages/shell.js — Lane 5 · dashboard shell augmentation.
+// pages/shell.js — dashboard shell augmentation.
 //
-// app.js, index.html and ui/ui.css are owned by Lane 0 and must not be edited,
-// so this file does not redefine PAGES.*: it decorates the shell that app.js
+// This file does not redefine PAGES.*: it decorates the shell that app.js
 // already rendered and re-decorates it after every re-render.
 //
 // ── Re-render strategy (documented, single mechanism) ──────────────────────
@@ -35,7 +34,7 @@
 // esc()-escaped interpolation of NAV metadata (labels, icons, ids) that app.js
 // itself already renders into the same DOM — never remote/user input.
 //
-// Debug hooks (read-only, for the QA lane):
+// Debug hooks (read-only):
 //   window.__shellLane5 = { tokens, index(), decorate(), openPalette, closePalette }
 (function () {
   'use strict';
@@ -207,7 +206,27 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
 #quick-nav kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .04em; }
 #shell-density .material-symbols-outlined { font-size: 18px; }
 
-/* ── 10. narrow viewports: sidebar becomes a drawer app.js never had ─────── */
+/* ── 10. intermediate widths: topbar must shrink, not overflow ───────────── */
+/* Between the mobile breakpoint and ~1100px the full topbar (quick-nav label,
+   language selector, page subtitle) is wider than the space left beside the
+   sidebar; the page title was squeezed to 0px and the last buttons pushed
+   past the right edge. Drop the label first, then the selector/subtitle. */
+@media (max-width: 1100px) {
+  #topbar .page-head { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+  #topbar .page-head > div { min-width: 0; }
+  #topbar .page-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #topbar .quick-nav { flex: 0 0 auto; min-width: 0; width: auto; }
+  #topbar #quick-nav-label { display: none; }
+}
+@media (max-width: 900px) and (min-width: 761px) {
+  #lang-selector { display: none !important; }
+  #topbar .page-sub { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #sidebar, #sidebar-nav .shell-pin { transition: none !important; }
+}
+
+/* ── 11. narrow viewports: sidebar becomes a drawer ──────────────────────── */
 @media (min-width: 761px) {
   html[data-sb="hidden"] #sidebar { display: none; }
 }
@@ -216,10 +235,17 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     position: fixed; top: 0; left: 0; bottom: 0;
     width: min(86vw, 300px); height: 100vh; z-index: 70;
     transform: translateX(-103%);
-    transition: transform .18s ease;
+    /* visibility:hidden also removes the closed drawer from the Tab order;
+       transform alone left invisible focus stops in the off-canvas sidebar. */
+    visibility: hidden;
+    transition: transform .18s ease, visibility 0s linear .18s;
     box-shadow: none;
   }
-  html[data-sb="open"] #sidebar { transform: none; box-shadow: 16px 0 48px rgba(0, 0, 0, .5); }
+  html[data-sb="open"] #sidebar {
+    transform: none; visibility: visible;
+    transition: transform .18s ease;
+    box-shadow: 16px 0 48px rgba(0, 0, 0, .5);
+  }
   #main { width: 100%; }
   #topbar { padding: 8px 10px; gap: 4px; flex-wrap: nowrap; }
   #topbar .icon-btn { width: 28px; height: 28px; }
@@ -263,7 +289,11 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
   function togglePin(id) {
     const ids = pinnedIds();
     const at = ids.indexOf(id);
-    if (at >= 0) ids.splice(at, 1); else ids.push(id);
+    if (at >= 0) ids.splice(at, 1);
+    else if (ids.length >= 12) {
+      if (typeof toast === 'function') toast('Pinned list is full (12) — unpin an item first', false);
+      return;
+    } else ids.push(id);
     setPinned(ids);
     const nav = D.getElementById('sidebar-nav');
     if (nav) { renderPinned(nav); syncPinButtons(nav); }
@@ -350,8 +380,9 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     const ids = pinnedIds();
     nav.querySelectorAll('.shell-pin').forEach((btn) => {
       const on = ids.indexOf(btn.dataset.pinId) >= 0;
-      const a = btn.parentElement && btn.parentElement.querySelector('a[data-item-id]');
-      const name = a ? (a.querySelector('.txt > div') || {}).textContent || btn.dataset.pinId : btn.dataset.pinId;
+      const a = btn.parentElement && btn.parentElement.querySelector('a');
+      const nameEl = a && a.querySelector('.txt > div');
+      const name = (nameEl && nameEl.textContent.trim()) || btn.dataset.pinId;
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
       btn.setAttribute('aria-label', (on ? 'Unpin ' : 'Pin ') + name);
       btn.title = (on ? 'Unpin ' : 'Pin ') + name;
@@ -361,9 +392,17 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
 
   function renderPinned(nav) {
     const ids = pinnedIds();
-    const sig = ids.join('|');
     let block = nav.querySelector(':scope > .shell-pinned');
-    if (!ids.length) { if (block) block.remove(); return; }
+    // While the nav search is filtering, the pinned block would show only the
+    // pinned items that also match — under a head count of all pins. Hide it
+    // until the search clears so results are the only thing on screen.
+    const search = D.getElementById('nav-search');
+    if (!ids.length || (search && search.value.trim())) { if (block) block.remove(); return; }
+    // Only pins whose live row exists can render (a hidden-section preference
+    // can remove the row); the head count must match the rows shown.
+    const liveIds = ids.filter((id) => nav.querySelector(`a[data-item-id="${id}"]`));
+    if (!liveIds.length) { if (block) block.remove(); return; }
+    const sig = liveIds.join('|');
     if (block && block.dataset.sig === sig) return;
     if (block) block.remove();
 
@@ -371,11 +410,11 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     block.className = 'shell-pinned';
     block.dataset.sig = sig;
     block.innerHTML = '<div class="shell-pinned-head"><span class="material-symbols-outlined" aria-hidden="true">push_pin</span><span>Pinned</span>' +
-      `<span class="shell-count">${ids.length}</span></div>`;
+      `<span class="shell-count">${liveIds.length}</span></div>`;
 
-    for (const id of ids) {
+    for (const id of liveIds) {
       const live = nav.querySelector(`a[data-item-id="${id}"]`);
-      if (!live) continue; // route hidden by nav search / a hidden-section preference
+      if (!live) continue;
       const row = D.createElement('div');
       row.className = 'shell-row';
       const a = live.cloneNode(true);
@@ -771,7 +810,12 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     if (e.key === 'ArrowUp') { e.preventDefault(); setActive(palState.active - 1); return; }
     if (e.key === 'Home') { e.preventDefault(); setActive(0); return; }
     if (e.key === 'End') { e.preventDefault(); setActive(palState.rows.length - 1); return; }
-    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); activate(palState.active); return; }
+    if (e.key === 'Enter') {
+      // Let the close button's native activation run; intercepting Enter here
+      // navigated to the selected row instead of closing the palette.
+      if (e.target && e.target.closest && e.target.closest('.shell-pal-close')) return;
+      e.preventDefault(); e.stopPropagation(); activate(palState.active); return;
+    }
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePalette(); return; }
     if (e.key === 'Tab') {
       // two focusables inside the dialog: cycle between them, never escape.
@@ -870,6 +914,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     if (!dot) return;
     const state = dot.title || (dot.classList.contains('ok') ? 'healthy' : 'unreachable');
     dot.setAttribute('role', 'img');
+    if (dot.tabIndex < 0) dot.tabIndex = 0; // status text is otherwise mouse-title only
     const label = 'Service health: ' + state;
     if (dot.getAttribute('aria-label') !== label) dot.setAttribute('aria-label', label);
   }
@@ -880,15 +925,29 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     if (persist) LS.set(KEY.sidebar, state);
     const scrim = D.querySelector('.shell-scrim');
     if (scrim) scrim.hidden = state !== 'open';
+    const tgl = D.getElementById('sidebar-toggle');
+    if (tgl) {
+      const expanded = state === 'open' || state === 'shown';
+      tgl.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      tgl.setAttribute('aria-controls', 'sidebar');
+      tgl.title = expanded ? 'Hide sidebar' : 'Show sidebar';
+    }
+  }
+  // Closing the mobile drawer must not strand focus inside the now-hidden
+  // sidebar: send it to the toggle (Esc/scrim) or the page (after navigating).
+  function closeDrawer(focusTarget) {
+    if (root.dataset.sb !== 'open') return;
+    setSb('closed', false);
+    const el = focusTarget === 'page' ? D.getElementById('page') : D.getElementById('sidebar-toggle');
+    if (el) el.focus({ preventScroll: true });
   }
   function toggleSidebar() {
     if (mqMobile.matches) {
       const open = root.dataset.sb === 'open';
-      setSb(open ? 'closed' : 'open', false);
-      if (!open) {
-        const first = D.querySelector('#sidebar-nav a, #sidebar-nav .grp-toggle');
-        if (first) first.focus({ preventScroll: true });
-      }
+      if (open) { closeDrawer('toggle'); return; }
+      setSb('open', false);
+      const first = D.querySelector('#sidebar-nav a, #sidebar-nav .grp-toggle');
+      if (first) first.focus({ preventScroll: true });
     } else {
       setSb(root.dataset.sb === 'hidden' ? 'shown' : 'hidden', true);
     }
@@ -898,7 +957,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
       const scrim = D.createElement('div');
       scrim.className = 'shell-scrim';
       scrim.hidden = true;
-      scrim.addEventListener('click', () => setSb('closed', false));
+      scrim.addEventListener('click', () => closeDrawer('toggle'));
       D.body.appendChild(scrim);
     }
     const saved = LS.get(KEY.sidebar, 'shown');
@@ -922,13 +981,18 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
       }
       if (k === 'Escape') {
         if (pal && pal.classList.contains('open')) { e.preventDefault(); e.stopPropagation(); closePalette(); return; }
-        if (mqMobile.matches && root.dataset.sb === 'open') { e.stopPropagation(); setSb('closed', false); }
+        if (mqMobile.matches && root.dataset.sb === 'open') { e.stopPropagation(); closeDrawer('toggle'); }
       }
     }, true);
 
     D.addEventListener('click', (e) => {
       const t = e.target && e.target.closest ? e.target : null;
       if (!t) return;
+      // Navigating from the mobile drawer closes it; otherwise the new page
+      // renders behind the drawer and scrim.
+      if (mqMobile.matches && root.dataset.sb === 'open' && t.closest('#sidebar-nav a')) {
+        window.setTimeout(() => closeDrawer('page'), 0);
+      }
       if (t.closest('#sidebar-toggle')) {
         e.preventDefault();
         e.stopPropagation();

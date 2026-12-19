@@ -67,7 +67,10 @@
 //! (opt-in) email / Luhn-valid card numbers / SSNs. Unknown shapes are
 //! labelled `[SECRET:unknown:n]`; a nearby word in the user's own text may
 //! hint the label (`[SECRET:token-router:1]`) but the gateway never
-//! guesses a provider name. Honest limit: a bare high-entropy string with
+//! guesses a provider name. Masked style instead shows a partial shape
+//! (`[SECRET:sk-ran…ence]`) with no numbering unless two different secrets
+//! mask identically; encrypted-vault labels append a random tag so they
+//! stay unique across requests. Honest limit: a bare high-entropy string with
 //! no known prefix and no credential context is not detected.
 
 use crate::errors::ApiError;
@@ -1274,22 +1277,33 @@ impl Vault {
             }
             return label;
         }
-        // Numbering is per kind for generic labels; masked labels carry a
-        // global sequence so collisions stay distinct (`SECRET:n` ids).
+        // Generic labels need an identity segment (`kind:n`, or a random
+        // tag in encrypted mode). Masked labels are identified by the
+        // visible shape itself, so they carry no number unless that exact
+        // label is already taken — by a different secret that masks to the
+        // same shape, or by literal label-shaped text in the request.
+        // Encrypted masked labels keep a random tag after the shape:
+        // shapes alone would collide across requests and be guessable.
+        let masked = style == "masked" && kind != "password";
         let mut n = self.entries.len() + 1;
+        let mut masked_attempt = 1usize;
         let label = loop {
             let candidate = if self.random_labels {
                 let suffix: String = random_bytes::<6>()
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect();
-                if style == "masked" && kind != "password" {
-                    format!("[SECRET:{suffix}:{}]", masked_shape(secret))
+                if masked {
+                    format!("[SECRET:{}:{suffix}]", masked_shape(secret))
                 } else {
                     format!("[SECRET:{kind}:{suffix}]")
                 }
-            } else if style == "masked" && kind != "password" {
-                format!("[SECRET:{n}:{}]", masked_shape(secret))
+            } else if masked {
+                if masked_attempt == 1 {
+                    format!("[SECRET:{}]", masked_shape(secret))
+                } else {
+                    format!("[SECRET:{}:{masked_attempt}]", masked_shape(secret))
+                }
             } else {
                 format!("[SECRET:{kind}:{n}]")
             };
@@ -1299,6 +1313,7 @@ impl Vault {
                 break candidate;
             }
             n += 1;
+            masked_attempt += 1;
         };
         self.entries.push((label.clone(), secret.to_string()));
         if self.random_labels {
@@ -2131,11 +2146,71 @@ mod tests {
         });
         let vault = mask(&mut body, &c);
         let text = body["messages"][0]["content"].as_str().unwrap();
-        assert!(text.contains("cfat_"), "prefix visible: {text}");
-        assert!(text.contains('…'), "{text}");
+        assert!(
+            text.contains("[SECRET:cfat_abc…0123]"),
+            "masked shape is the whole label, no numbering: {text}"
+        );
+        assert!(!text.contains("[SECRET:1:"), "{text}");
         assert!(!text.contains("abcdefghijklmnopqrstuvwxyz"), "{text}");
         assert!(text.contains("[SECRET:password:"), "passwords generic: {text}");
         assert_eq!(vault.count(), 2);
+    }
+
+    #[test]
+    fn masked_labels_number_only_on_shape_collision() {
+        let mut c = cfg();
+        c.label_style = "masked".into();
+        // Two different secrets with the same visible head and tail mask
+        // to the same shape; only the second needs a disambiguator, and
+        // each label must still restore its own secret.
+        let first = "sk-proj-aaaaaaaaaaaaaaaaaaaaaaaa1234";
+        let second = "sk-proj-bbbbbbbbbbbbbbbbbbbbbbbb1234";
+        let mut body = json!({
+            "messages": [{ "role": "user", "content": format!("{first} and {second}") }]
+        });
+        let vault = mask(&mut body, &c);
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(text.contains("[SECRET:sk-pro…1234]"), "{text}");
+        assert!(text.contains("[SECRET:sk-pro…1234:2]"), "{text}");
+        assert_eq!(vault.count(), 2);
+        assert_eq!(
+            vault.restore_text("[SECRET:sk-pro…1234] / [SECRET:sk-pro…1234:2]"),
+            format!("{first} / {second}")
+        );
+
+        // Literal label-shaped text in the request also forces the
+        // suffix, so restore never rewrites the user's own text.
+        let mut body = json!({
+            "messages": [{ "role": "user", "content":
+                format!("literal [SECRET:sk-pro…1234] then {first}") }]
+        });
+        let vault = mask(&mut body, &c);
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(text.contains("then [SECRET:sk-pro…1234:2]"), "{text}");
+        let restored = vault.restore_text(text);
+        assert!(restored.contains("literal [SECRET:sk-pro…1234]"), "{restored}");
+        assert!(restored.contains(first), "{restored}");
+    }
+
+    #[test]
+    fn encrypted_masked_labels_put_random_tag_after_shape() {
+        let mut vault = Vault {
+            random_labels: true,
+            ..Default::default()
+        };
+        let taken = HashSet::new();
+        let label = vault.label_for(
+            "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789",
+            "openai",
+            "masked",
+            &taken,
+        );
+        let tag = label
+            .strip_prefix("[SECRET:sk-pro…6789:")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("masked shape first, tag after: {label}"));
+        assert_eq!(tag.len(), 12, "{label}");
+        assert!(tag.chars().all(|ch| ch.is_ascii_hexdigit()), "{label}");
     }
 
     #[test]

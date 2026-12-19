@@ -325,6 +325,13 @@ pub struct AppState {
     /// runtime-mutable compression settings (dashboard edits; boot source = toml/env)
     pub compression_config: std::sync::RwLock<crate::compression::CompressionConfig>,
     request_log: std::sync::Mutex<std::collections::VecDeque<RequestLogEntry>>,
+    /// Short-TTL cache for expensive dashboard aggregate responses
+    /// (usage analytics / provider stats over the full durable history).
+    /// Key -> (stored at, JSON body). Bodies are small; the entries they
+    /// summarize are not retained.
+    pub dashboard_cache: std::sync::Mutex<
+        std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>,
+    >,
     /// management-action audit ring (parity: audit-log page), cap 500
     audit_log: std::sync::Mutex<std::collections::VecDeque<AuditEntry>>,
     /// Cumulative `(combo, routed model)` counters, appended on every request
@@ -402,6 +409,14 @@ pub struct AppState {
     /// it (`live_groups`); a pristine or pre-migration document must not
     /// override boot config (env/toml) with built-in defaults.
     pub settings: std::sync::RwLock<crate::server::settings::Settings>,
+    /// Single-flight gate for state-replacing applies (backup restore /
+    /// sqlite import) on THIS gateway instance. It must not be a
+    /// process-wide static: parallel tests each run their own gateway
+    /// with its own data dir, and a global gate made one test's restore
+    /// answer a sibling's with 409 in_progress — the recurring
+    /// one-green-one-red CI failure. Two applies on the same instance
+    /// still conflict, which is the operator-facing contract.
+    pub backup_apply: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Upstream timeouts actually in force for a dispatch: the live
@@ -595,7 +610,7 @@ impl AppState {
         // explicitly enables dump via POST /v1/compression.
         let auth_store = crate::server::security::AuthStore::new(
             &config.data_dir,
-            std::env::var("OMNIROUTE_ADMIN_PASSWORD").ok(),
+            config.admin_password.clone(),
         );
         let api_key_store = crate::server::security::ApiKeyStore::new(&config.data_dir);
         let settings_doc = crate::server::settings_store::SettingsStore::new(&config.data_dir)
@@ -614,10 +629,8 @@ impl AppState {
         let history_retention_days = if settings_doc.group_live("log_retention") {
             u64::from(settings_doc.log_retention.max_age_days).max(1)
         } else {
-            std::env::var("OMNIROUTE_HISTORY_RETENTION_DAYS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|d| *d > 0)
+            config
+                .history_retention_days
                 .unwrap_or(crate::history::DEFAULT_RETENTION_DAYS)
         };
         let history = crate::history::HistoryWriter::start(
@@ -652,6 +665,7 @@ impl AppState {
             started_at: std::time::Instant::now(),
             compression_config: std::sync::RwLock::new(compression),
             request_log: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            dashboard_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             audit_log: std::sync::Mutex::new(audit_log),
             model_aggregates: std::sync::Mutex::new(model_aggregates),
             aggregates_file,
@@ -689,6 +703,7 @@ impl AppState {
             selection,
             selection_config: std::sync::RwLock::new(selection_config),
             settings: std::sync::RwLock::new(settings_doc),
+            backup_apply: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -805,6 +820,8 @@ impl AppState {
             tuning: std::collections::HashMap::new(),
             combos,
             log_level: "info".into(),
+            admin_password: None,
+            history_retention_days: None,
         };
         // Tests produce hundreds of synthetic requests; persisting them would
         // litter the temp dir and slow every suite. API parity is preserved by
@@ -1107,6 +1124,17 @@ impl AppState {
             .query(days, provider, combo, model_substr_lower, errors_only, limit)
     }
 
+    /// Durable half of `/v1/logs` from SQL; `None` when SQLite history is
+    /// not live (caller serves the ring alone).
+    pub fn history_logs_page(
+        &self,
+        filter: &crate::history::LogFilter,
+        until_inclusive_ms: Option<u128>,
+        fetch: usize,
+    ) -> Option<crate::history::LogPage> {
+        self.history.logs_page(filter, until_inclusive_ms, fetch)
+    }
+
     /// Filtered audit page from SQL when available; `None` means the
     /// caller pages the in-memory ring (JSONL fallback / tests).
     pub fn audit_page(
@@ -1118,6 +1146,12 @@ impl AppState {
         limit: usize,
     ) -> Option<(Vec<AuditEntry>, usize)> {
         self.history.audit_page(actions, ok, text, offset, limit)
+    }
+
+    /// Compression + prompt-cache totals over retained durable history
+    /// (includes TS-imported rows; the ring alone misses both).
+    pub fn compression_cache_stats(&self) -> crate::history::CompressionCacheStats {
+        self.history.compression_cache_stats()
     }
 
     /// Writer health: lines written, lines dropped, files pruned.
@@ -1240,17 +1274,23 @@ impl AppState {
     /// Live per-provider runtime view (registry × circuit state × key presence),
     /// shared by `/v1/providers` and `/v1/stats/providers`.
     pub fn provider_runtime_snapshot(&self) -> Vec<ProviderRuntime> {
+        // One circuit snapshot for the whole registry: snapshot() clones and
+        // sorts every circuit key, so calling it per provider made this
+        // quadratic in registry size (dashboard home/quota/providers all
+        // pay it on every load).
+        let circuits: std::collections::HashMap<String, (i64, i64)> = self
+            .circuits
+            .snapshot()
+            .into_iter()
+            .map(|(k, in_flight, cooldown)| (k, (in_flight, cooldown)))
+            .collect();
         self.registry
             .ids()
             .into_iter()
             .filter_map(|id| {
                 let entry = self.registry.get(&id)?;
                 let format = entry.format.as_str().to_string();
-                let s = self
-                    .circuits
-                    .snapshot()
-                    .into_iter()
-                    .find(|(k, _, _)| k == &id);
+                let s = circuits.get(&id).map(|(i, c)| (id.clone(), *i, *c));
                 Some(ProviderRuntime {
                     has_key: self.api_key_for(&id).is_some(),
                     format,
@@ -1786,7 +1826,7 @@ impl AppState {
         // speaks when the plan above resolved direct, and then it is a hard
         // pin: an unusable fallback fails closed, never dials direct.
         let resolved_plan = match resolved_plan {
-            Ok(plan) if plan.is_direct() && required_proxy_url.is_none() => {
+            Ok(plan) if plan.is_direct() && required_proxy_url.is_none() && self.proxies.proxies_enabled() => {
                 match self
                     .settings_group_live("proxy_defaults")
                     .then(|| self.settings().proxy_defaults.egress_proxy_url)

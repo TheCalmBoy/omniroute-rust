@@ -2057,9 +2057,10 @@ mod secret_file_permission_tests {
     fn credentials_are_written_without_world_read() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("omni-perm-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        // Unique per run: a pid-named shared dir lets a stale or
+        // concurrent run's files leak into this test.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
 
         let store = super::ProviderConnectionStore::new(&dir);
         store.upsert(super::ProviderConnection {
@@ -2098,7 +2099,6 @@ mod secret_file_permission_tests {
             "credentials file must not be group/world readable (mode {:o})",
             mode
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

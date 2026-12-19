@@ -12,6 +12,10 @@
 //!   and Quit never kills a gateway we did not spawn
 //! - spawn `omniroute serve --port <port> --no-open` otherwise
 //! - crash restart with backoff, max 5 restarts in 5 minutes, then stop
+//! - a clean exit 0 of the spawned gateway is an intentional stop
+//!   (dashboard Shutdown): latch stopped, no crash count, no respawn;
+//!   tray "Restart server" clears the latch and revives it. Dashboard
+//!   Restart re-execs in place (same PID), so the shell sees no exit.
 //! - close window hides to tray; Quit from tray really quits
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -39,6 +43,31 @@ const EXPECTED_VERSION: &str = env!("CARGO_PKG_VERSION");
 const STOP_GRACE: Duration = Duration::from_secs(12);
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(300);
+
+/// What the supervisor does when the spawned gateway exits.
+/// `crashes_in_window` counts this exit when it is a crash.
+#[derive(Debug, PartialEq)]
+enum ExitAction {
+    /// Exit 0: intentional stop, latch until tray Restart.
+    CleanStop,
+    RestartAfter(u64),
+    CrashCap,
+}
+
+fn exit_action(clean: bool, crashes_in_window: usize) -> ExitAction {
+    if clean {
+        return ExitAction::CleanStop;
+    }
+    if crashes_in_window > MAX_RESTARTS {
+        return ExitAction::CrashCap;
+    }
+    // Backoff: 1s, 2s, 5s, 15s, 15s.
+    ExitAction::RestartAfter([1, 2, 5, 15, 15][crashes_in_window.saturating_sub(1).min(4)])
+}
+
+fn should_spawn(has_child: bool, capped: bool, stopped_cleanly: bool) -> bool {
+    !has_child && !capped && !stopped_cleanly
+}
 
 fn port() -> u16 {
     for key in ["OMNIROUTE_PORT", "PORT"] {
@@ -148,6 +177,9 @@ struct Inner {
     instance_id: Option<String>,
     navigated: bool,
     restart_requested: bool,
+    /// Latched by a clean exit 0; cleared by tray Restart or by a
+    /// gateway answering on the port again.
+    stopped_cleanly: bool,
     restarts: Vec<Instant>,
     status: String,
 }
@@ -167,6 +199,7 @@ impl Supervisor {
                 instance_id: None,
                 navigated: false,
                 restart_requested: false,
+                stopped_cleanly: false,
                 restarts: Vec::new(),
                 status: "starting".into(),
             }),
@@ -186,6 +219,7 @@ impl Supervisor {
     fn request_restart(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.restart_requested = true;
+        inner.stopped_cleanly = false;
         inner.restarts.clear();
     }
 
@@ -246,6 +280,7 @@ impl Supervisor {
                 let mut inner = self.inner.lock().unwrap();
                 inner.child = Some(child);
                 inner.owned = true;
+                inner.stopped_cleanly = false;
                 inner.status = "starting".into();
                 true
             }
@@ -269,34 +304,50 @@ fn supervise(app: tauri::AppHandle, sup: Arc<Supervisor>, status_item: MenuItem<
             sup.stop_owned();
         }
 
-        // Reap an exited child.
-        let exited = {
+        // Reap an exited child. Exit 0 is an intentional stop
+        // (dashboard Shutdown drains then exits 0): latch stopped
+        // instead of counting a crash and respawning over the
+        // operator's Shutdown. Tray Restart clears the latch.
+        let exited_clean = {
             let mut inner = sup.inner.lock().unwrap();
             match inner.child.as_mut() {
-                Some(child) => matches!(child.try_wait(), Ok(Some(_))),
-                None => false,
+                Some(child) => match child.try_wait() {
+                    Ok(Some(status)) => Some(status.success()),
+                    _ => None,
+                },
+                None => None,
             }
         };
-        if exited {
-            let mut inner = sup.inner.lock().unwrap();
-            inner.child = None;
-            inner.owned = false;
-            inner.instance_id = None;
-            inner.navigated = false;
-            let now = Instant::now();
-            inner.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
-            inner.restarts.push(now);
-            let n = inner.restarts.len();
-            drop(inner);
-            if n > MAX_RESTARTS {
-                sup.set_status("gateway keeps crashing — stopped");
-                std::thread::sleep(Duration::from_secs(2));
-                continue;
+        if let Some(clean) = exited_clean {
+            let action = {
+                let mut inner = sup.inner.lock().unwrap();
+                inner.child = None;
+                inner.owned = false;
+                inner.instance_id = None;
+                inner.navigated = false;
+                if clean {
+                    inner.stopped_cleanly = true;
+                    inner.status = "stopped — Restart server to start".into();
+                    exit_action(true, 0)
+                } else {
+                    let now = Instant::now();
+                    inner.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+                    inner.restarts.push(now);
+                    exit_action(false, inner.restarts.len())
+                }
+            };
+            match action {
+                ExitAction::CleanStop => {}
+                ExitAction::CrashCap => {
+                    sup.set_status("gateway keeps crashing — stopped");
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                ExitAction::RestartAfter(backoff) => {
+                    sup.set_status("gateway crashed — restarting");
+                    std::thread::sleep(Duration::from_secs(backoff));
+                }
             }
-            sup.set_status("gateway crashed — restarting");
-            // Backoff: 1s, 2s, 5s, 15s, 15s.
-            let backoff = [1, 2, 5, 15, 15][(n - 1).min(4)];
-            std::thread::sleep(Duration::from_secs(backoff));
         }
 
         let has_child = sup.inner.lock().unwrap().child.is_some();
@@ -316,6 +367,9 @@ fn supervise(app: tauri::AppHandle, sup: Arc<Supervisor>, status_item: MenuItem<
         {
             let navigate = {
                 let mut inner = sup.inner.lock().unwrap();
+                // A gateway answering again (started externally)
+                // supersedes a latched clean stop.
+                inner.stopped_cleanly = false;
                 if !has_child {
                     inner.owned = false; // external / systemd gateway
                 }
@@ -358,14 +412,18 @@ fn supervise(app: tauri::AppHandle, sup: Arc<Supervisor>, status_item: MenuItem<
             }
         } else if !has_child {
             // Nothing healthy and nothing spawned: start our own, unless
-            // the restart cap says stop.
-            let capped = {
+            // the restart cap or a latched clean stop says stay down.
+            let spawn = {
                 let mut inner = sup.inner.lock().unwrap();
                 let now = Instant::now();
                 inner.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
-                inner.restarts.len() > MAX_RESTARTS
+                should_spawn(
+                    has_child,
+                    inner.restarts.len() > MAX_RESTARTS,
+                    inner.stopped_cleanly,
+                )
             };
-            if !capped && !sup.spawn_gateway() {
+            if spawn && !sup.spawn_gateway() {
                 std::thread::sleep(Duration::from_secs(5));
             }
         }
@@ -513,3 +571,29 @@ fn main() {
         });
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_exit_latches_regardless_of_crash_history() {
+        assert_eq!(exit_action(true, 0), ExitAction::CleanStop);
+        assert_eq!(exit_action(true, MAX_RESTARTS + 1), ExitAction::CleanStop);
+    }
+
+    #[test]
+    fn crash_exit_backs_off_then_caps() {
+        assert_eq!(exit_action(false, 1), ExitAction::RestartAfter(1));
+        assert_eq!(exit_action(false, 2), ExitAction::RestartAfter(2));
+        assert_eq!(exit_action(false, 5), ExitAction::RestartAfter(15));
+        assert_eq!(exit_action(false, MAX_RESTARTS + 1), ExitAction::CrashCap);
+    }
+
+    #[test]
+    fn latched_clean_stop_blocks_spawn_until_restart() {
+        assert!(should_spawn(false, false, false));
+        assert!(!should_spawn(false, false, true));
+        assert!(!should_spawn(true, false, false));
+        assert!(!should_spawn(false, true, false));
+    }
+}
