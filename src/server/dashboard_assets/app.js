@@ -119,7 +119,28 @@ async function readLogs({ limit = 200, days = 1, qs = '' } = {}) {
   return { logs: rows, source: 'ring', total: rows.length };
 }
 
+// Shared GET cache (also used by ui/kit.js useApi): in-flight dedupe plus
+// a short TTL, so home/quota/providers navigating between each other do
+// not refetch identical payloads. Any write clears it.
+window.__apiCache = window.__apiCache || new Map();
+const API_CACHE_TTL_MS = 10000;
+
 async function api(path, opts = {}) {
+  const isGet = !opts.method || opts.method === 'GET';
+  if (!isGet) window.__apiCache.clear();
+  if (isGet && opts.cache !== false) {
+    const hit = window.__apiCache.get(path);
+    if (hit && Date.now() - hit.at < API_CACHE_TTL_MS) return hit.promise;
+  }
+  const promise = apiUncached(path, opts);
+  if (isGet && opts.cache !== false) {
+    window.__apiCache.set(path, { at: Date.now(), promise });
+    promise.catch(() => window.__apiCache.delete(path));
+  }
+  return promise;
+}
+
+async function apiUncached(path, opts = {}) {
   const token = localStorage.getItem('omniroute_session');
   const headers = Object.assign({}, opts.headers || {});
   if (token) headers.authorization = 'Bearer ' + token;
@@ -471,6 +492,12 @@ function itemFromPath(pathname) {
 // route this fork's nav exposes for it, so alias rather than duplicate ~290 lines.
 const PAGES = {};
 let CURRENT_PAGE = 'home';
+// Boot renders exactly once. registerPage (module load), boot.js
+// re-dispatch, setLang and post-auth each used to call setPage, mounting
+// the landing page 3-4x and refetching every endpoint each time — home
+// alone fired ~48 API calls. Until BOOT_READY, setPage only records the
+// target; the boot sequence flips it and renders once.
+let BOOT_READY = false;
 // The specific sidebar entry the user landed on, when one is known. Needed
 // because several entries share one page (three '#logs' items); highlighting by
 // page id alone lights up all of them.
@@ -658,6 +685,7 @@ function setPage(id, { sync = true, itemId = null, push = false } = {}) {
     embeddedservices: ['providers', 'local', 'providers'] };
   if (MERGED[id]) { const [host, tab, item] = MERGED[id];
     window.__hostTab = { ...(window.__hostTab || {}), [host]: tab }; id = host; itemId = item; }
+  if (!BOOT_READY) { CURRENT_PAGE = id; if (itemId) CURRENT_ITEM = itemId; return; }
   wrapHostTabs(id);
   const p = PAGES[id];
   if (!p) return;
@@ -4139,6 +4167,7 @@ async function bootAuth() {
   const authed = await bootAuth();
   pollHealth();
   setInterval(pollHealth, 5000);
+  BOOT_READY = true;
   if (authed) setPage(CURRENT_PAGE);
   // Back/forward re-resolves the page from the path. `/dashboard` itself is a
   // client route now, so refresh and deep links land exactly where intended.

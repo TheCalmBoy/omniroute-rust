@@ -9,6 +9,25 @@ use axum::response::IntoResponse;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// TTL for cached dashboard aggregate responses. Home and Usage each fire
+/// both `/v1/usage/analytics` and `/v1/stats/providers`, and each of those
+/// scans the full durable history (283k rows on an imported install) — the
+/// pair alone made home take seconds. Five seconds of staleness on an
+/// aggregate board is invisible; the live history sample stays uncached.
+const DASHBOARD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn dashboard_cache_get(state: &AppState, key: &str) -> Option<serde_json::Value> {
+    let cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let (stored_at, body) = cache.get(key)?;
+    (stored_at.elapsed() < DASHBOARD_CACHE_TTL).then(|| body.clone())
+}
+
+fn dashboard_cache_put(state: &AppState, key: String, body: &serde_json::Value) {
+    let mut cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, (stored_at, _)| stored_at.elapsed() < DASHBOARD_CACHE_TTL);
+    cache.insert(key, (std::time::Instant::now(), body.clone()));
+}
+
 const INDEX_HTML: &str = include_str!("dashboard_assets/index.html");
 const APP_CSS: &str = include_str!("dashboard_assets/app.css");
 const APP_JS: &str = include_str!("dashboard_assets/app.js");
@@ -863,6 +882,10 @@ pub async fn stats_providers(
         Ok(range) => range,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
+    let cache_key = format!("stats-providers:{}", range.label);
+    if let Some(body) = dashboard_cache_get(&state, &cache_key) {
+        return (StatusCode::OK, axum::Json(body)).into_response();
+    }
     let (entries, _, _) =
         analytics_entries(&state, &range, crate::server::security::now_ms());
     // provider -> (requests, errors, latency sum, prompt tokens, completion tokens)
@@ -878,10 +901,14 @@ pub async fn stats_providers(
         a.3 += e.prompt_tokens;
         a.4 += e.completion_tokens as i64;
     }
-    let live = state.provider_runtime_snapshot();
+    let live: HashMap<String, _> = state
+        .provider_runtime_snapshot()
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
     let mut providers: Vec<serde_json::Value> = Vec::new();
     for (name, (requests, errors, lat_sum, tin, tout)) in agg {
-        let rt = live.iter().find(|p| p.id == name);
+        let rt = live.get(&name);
         providers.push(serde_json::json!({
             "provider": name,
             "requests": requests,
@@ -896,13 +923,11 @@ pub async fn stats_providers(
             "format": rt.map(|p| p.format.clone()).unwrap_or_else(|| "unknown".into()),
         }));
     }
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "providers": providers, "sampled": entries.len(), "range": range.label,
-        })),
-    )
-        .into_response()
+    let body = serde_json::json!({
+        "providers": providers, "sampled": entries.len(), "range": range.label,
+    });
+    dashboard_cache_put(&state, cache_key, &body);
+    (StatusCode::OK, axum::Json(body)).into_response()
 }
 
 /// `GET /v1/combo-health` — per-combo success/latency from the request log.
@@ -1870,14 +1895,22 @@ fn analytics_entries(
         .collect();
     let durable_count = entries.len();
 
+    // A ring row can only twin a durable row with the same timestamp, and
+    // the ring holds only recent requests — so serialize just the durable
+    // tail that overlaps the ring window. Serializing every durable entry
+    // (283k JSON strings on an imported install) was the analytics hot spot.
+    let ring = state.request_log_snapshot(usize::MAX);
+    let ring_oldest = ring.iter().map(|e| e.ts_ms).min();
     let mut durable_twins: HashMap<String, usize> = HashMap::new();
-    for e in &entries {
-        if let Ok(key) = serde_json::to_string(e) {
-            *durable_twins.entry(key).or_insert(0) += 1;
+    if let Some(oldest) = ring_oldest {
+        for e in entries.iter().filter(|e| e.ts_ms >= oldest) {
+            if let Ok(key) = serde_json::to_string(e) {
+                *durable_twins.entry(key).or_insert(0) += 1;
+            }
         }
     }
     let mut ring_only = 0usize;
-    for e in state.request_log_snapshot(usize::MAX) {
+    for e in ring {
         if !in_window(e.ts_ms) {
             continue;
         }
@@ -1924,6 +1957,10 @@ pub async fn usage_analytics(
         Ok(range) => range,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
+    let cache_key = format!("usage-analytics:{}", range.label);
+    if let Some(body) = dashboard_cache_get(&state, &cache_key) {
+        return (StatusCode::OK, axum::Json(body)).into_response();
+    }
     let now_ms = crate::server::security::now_ms();
     let (entries, durable_count, ring_only_count) = analytics_entries(&state, &range, now_ms);
 
@@ -1934,9 +1971,10 @@ pub async fn usage_analytics(
     let mut fallbacks: u64 = 0;
     let mut models: std::collections::BTreeSet<String> = Default::default();
     let mut providers: std::collections::BTreeSet<String> = Default::default();
-    // day -> (requests, prompt, completion, total)
-    let mut daily: std::collections::BTreeMap<String, (u64, u64, u64, u64)> = Default::default();
-    let mut activity: std::collections::BTreeMap<String, u64> = Default::default();
+    // epoch-day -> (requests, prompt, completion, total); formatted to a
+    // date string only for the (few) output buckets, not per entry.
+    let mut daily: std::collections::BTreeMap<i64, (u64, u64, u64, u64)> = Default::default();
+    let mut activity: std::collections::BTreeMap<i64, u64> = Default::default();
     // model -> (provider, requests, prompt, completion, total, last ts, latency sum)
     type ModelAgg = (String, u64, u64, u64, u64, u128, u64);
     let mut by_model: std::collections::BTreeMap<String, ModelAgg> = Default::default();
@@ -1967,23 +2005,30 @@ pub async fn usage_analytics(
         // combo name in `model`, so keying by `model` put all a combo's
         // traffic under one fake model — the same symptom the log/CSV split
         // fixed for those views.
-        let served = e
-            .routed_model
-            .clone()
-            .unwrap_or_else(|| e.model.clone());
-        models.insert(served.clone());
-        let provider = e.provider.clone().unwrap_or_else(|| "(unrouted)".into());
-        providers.insert(provider.clone());
-        let day = day_key(e.ts_ms);
-        let d = daily.entry(day.clone()).or_insert((0, 0, 0, 0));
+        // Borrow keys; clone only on first sight of a model/provider. At
+        // 283k entries the per-row clones dominated this loop.
+        let served: &str = e.routed_model.as_deref().unwrap_or(&e.model);
+        if !models.contains(served) {
+            models.insert(served.to_string());
+        }
+        let provider: &str = e.provider.as_deref().unwrap_or("(unrouted)");
+        if !providers.contains(provider) {
+            providers.insert(provider.to_string());
+        }
+        let day = (e.ts_ms / 86_400_000) as i64;
+        let d = daily.entry(day).or_insert((0, 0, 0, 0));
         d.0 += 1;
         d.1 += e.prompt_tokens;
         d.2 += e.completion_tokens;
         d.3 += total;
         *activity.entry(day).or_insert(0) += total;
-        let m = by_model
-            .entry(served)
-            .or_insert((provider.clone(), 0, 0, 0, 0, e.ts_ms, 0));
+        if !by_model.contains_key(served) {
+            by_model.insert(
+                served.to_string(),
+                (provider.to_string(), 0, 0, 0, 0, e.ts_ms, 0),
+            );
+        }
+        let m = by_model.get_mut(served).expect("just inserted");
         m.1 += 1;
         m.2 += e.prompt_tokens;
         m.3 += e.completion_tokens;
@@ -1992,7 +2037,10 @@ pub async fn usage_analytics(
         // True mean below: (avg + next) / 2 is an exponential decay that
         // weights the last request at 50%, not an average.
         m.6 += e.latency_ms;
-        let p = by_provider.entry(provider).or_insert((0, 0, 0, 0, 0, e.ts_ms));
+        if !by_provider.contains_key(provider) {
+            by_provider.insert(provider.to_string(), (0, 0, 0, 0, 0, e.ts_ms));
+        }
+        let p = by_provider.get_mut(provider).expect("just inserted");
         p.0 += 1;
         p.1 += e.prompt_tokens;
         p.2 += e.completion_tokens;
@@ -2026,12 +2074,16 @@ pub async fn usage_analytics(
 
     let daily_trend: Vec<serde_json::Value> = daily
         .iter()
-        .map(|(date, (req, pt, ct, tt))| {
+        .map(|(day, (req, pt, ct, tt))| {
             serde_json::json!({
-                "date": date, "requests": req, "promptTokens": pt,
+                "date": day_key((*day as u128) * 86_400_000), "requests": req, "promptTokens": pt,
                 "completionTokens": ct, "totalTokens": tt,
             })
         })
+        .collect();
+    let activity: std::collections::BTreeMap<String, u64> = activity
+        .into_iter()
+        .map(|(day, total)| (day_key((day as u128) * 86_400_000), total))
         .collect();
 
     let model_rows: Vec<serde_json::Value> = by_model
@@ -2082,9 +2134,7 @@ pub async fn usage_analytics(
         })
         .collect();
 
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
+    let body = serde_json::json!({
             "summary": summary,
             "dailyTrend": daily_trend,
             "activityMap": activity,
@@ -2103,9 +2153,9 @@ pub async fn usage_analytics(
             "windowEnd": iso_from_ms(now_ms),
             "source": { "durable": durable_count, "ringOnly": ring_only_count, "retentionDays": state.history_stats().retention_days },
             "byApiKeyScope": "lifetime",
-        })),
-    )
-        .into_response()
+    });
+    dashboard_cache_put(&state, cache_key, &body);
+    (StatusCode::OK, axum::Json(body)).into_response()
 }
 
 fn day_key(ts_ms: u128) -> String {

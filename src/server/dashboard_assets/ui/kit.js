@@ -443,11 +443,21 @@ export function useApi(path, deps = []) {
     setState((s) => ({ ...s, loading: true, error: null }));
     const token = localStorage.getItem('omniroute_session');
     const headers = token ? { authorization: 'Bearer ' + token } : {};
-    fetch(path, { headers })
-      .then((r) => {
-        if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-        return r.json();
-      })
+    // Shared GET cache with app.js api(): in-flight dedupe + 10s TTL.
+    // reload() (nonce > 0) bypasses the read so Refresh really refreshes.
+    const cache = (window.__apiCache = window.__apiCache || new Map());
+    const hit = nonce === 0 ? cache.get(path) : null;
+    const promise = hit && Date.now() - hit.at < 10000
+      ? hit.promise
+      : fetch(path, { headers }).then((r) => {
+          if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+          return r.json();
+        });
+    if (!hit || Date.now() - hit.at >= 10000) {
+      cache.set(path, { at: Date.now(), promise });
+      promise.catch(() => cache.delete(path));
+    }
+    promise
       .then((data) => { if (alive) setState({ data, error: null, loading: false }); })
       .catch((e) => { if (alive) setState({ data: null, error: e.message || String(e), loading: false }); });
     return () => { alive = false; };
