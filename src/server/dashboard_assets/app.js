@@ -123,7 +123,27 @@ async function api(path, opts = {}) {
   const token = localStorage.getItem('omniroute_session');
   const headers = Object.assign({}, opts.headers || {});
   if (token) headers.authorization = 'Bearer ' + token;
-  const r = await fetch(path, { ...opts, headers });
+  // A hung endpoint must surface as an error, not an eternal spinner:
+  // reads time out by default, writes only when the caller opts in
+  // (opts.timeoutMs, 0 disables). Caller signals still win.
+  const { timeoutMs, ...rest } = opts;
+  const limit = timeoutMs !== undefined ? timeoutMs
+    : (!rest.method || rest.method === 'GET') ? 20000 : 0;
+  let signal = rest.signal;
+  let timer = null;
+  if (limit > 0 && !signal && typeof AbortController !== 'undefined') {
+    const ctl = new AbortController();
+    signal = ctl.signal;
+    timer = setTimeout(() => ctl.abort(), limit);
+  }
+  const doFetch = async (p, o) => {
+    try { return await fetch(p, o); }
+    catch (e) {
+      if (e && e.name === 'AbortError') throw new Error(p + ': timed out after ' + Math.round(limit / 1000) + 's');
+      throw e;
+    } finally { if (timer) clearTimeout(timer); }
+  };
+  const r = await doFetch(path, { ...rest, headers, signal });
   if (r.status === 401) {
     const tok = localStorage.getItem('omniroute_session') || '';
     const me = await fetch('/v1/auth/me', tok ? { headers: { authorization: 'Bearer ' + tok } } : {}).then((x) => x.json());
@@ -131,7 +151,7 @@ async function api(path, opts = {}) {
       if (tok) localStorage.removeItem('omniroute_session');
       showLogin(true); throw new Error(path + ': 401');
     }
-    const retry = await fetch(path, { ...opts, headers });
+    const retry = await doFetch(path, { ...rest, headers, signal });
     if (!retry.ok) throw new Error(path + ': HTTP ' + retry.status);
     return retry.json();
   }

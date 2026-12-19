@@ -136,6 +136,11 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             .map(|entry| state.api_keys.admits_model(entry, c, true))
             .unwrap_or(true)
     };
+    // Prefix resolution depends only on the provider id; computing the
+    // known-id list per model made listing quadratic in imported models.
+    let known = crate::server::provider_prefixes::known_provider_ids(&state);
+    let prefix_cache: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
     // `admitted` lets a segment decide the verdict for a model id itself (the
     // free-lane segment needs the union of both provider spellings); the
     // default is the plain full-id check.
@@ -160,8 +165,11 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             let model_format = state.format_for_model(id, &m);
             let free_lane = crate::opencode_free::is_free_lane_provider(id)
                 && crate::opencode_free::decide(&m, id).allowed;
-            let known = crate::server::provider_prefixes::known_provider_ids(&state);
-            let prefix = state.provider_prefixes.prefix_for_known(id, &known);
+            let prefix = prefix_cache
+                .borrow_mut()
+                .entry(id.to_string())
+                .or_insert_with(|| state.provider_prefixes.prefix_for_known(id, &known))
+                .clone();
             let gateway_id = if m == prefix || m.starts_with(&format!("{prefix}/")) {
                 m.clone()
             } else {

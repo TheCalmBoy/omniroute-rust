@@ -317,30 +317,36 @@
       async function load() {
         setData((d) => ({ ...d, loading:true, error:null }));
         try {
-          const [cat, conn, quota, live, models, acct, prefixDoc] = await Promise.all([
+          // Core first: the list renders from catalog+connections alone.
+          // Quotas/models are enrichment — after a large import /v1/models
+          // is the slowest call on the page, and blocking first paint on it
+          // left the page on "Loading connections…" for minutes.
+          const [cat, conn, live, prefixDoc] = await Promise.all([
             api('/v1/provider-catalog'), api('/v1/provider-connections'),
-            api('/v1/provider-quotas').catch(() => ({ accounts:[] })),
             api('/v1/providers').catch(() => []),
-            api('/v1/models').catch(() => ({ data:[] })),
-            api('/v1/account-quotas').catch(() => null),
             api('/v1/provider-prefixes').catch(() => ({ prefixes:[] })) ]);
+          const prefixes = {};
+          arr(prefixDoc && prefixDoc.prefixes).forEach((r) => { if (r && r.provider) prefixes[r.provider] = r; });
+          setData((d) => ({ ...d, loading:false, error:null, catalog:arr(cat && cat.providers), prefixes,
+            compat:arr(cat && cat.compatibleNodes), stats:(cat && cat.stats) || null,
+            conns: Array.isArray(conn) ? conn : arr(conn && conn.connections),
+            live:new Map((Array.isArray(live) ? live : arr(live && live.providers)).map((p) => [p.id, p])) }));
+        } catch (e) { setData((d) => ({ ...d, loading:false, error:(e && e.message) || String(e) })); return; }
+        Promise.all([
+          api('/v1/provider-quotas').catch(() => ({ accounts:[] })),
+          api('/v1/models').catch(() => ({ data:[] })),
+          api('/v1/account-quotas').catch(() => null) ]).then(([quota, models, acct]) => {
           const quotas = {}; arr(quota && quota.accounts).forEach((a) => { if (a && a.provider) quotas[a.provider] = a; });
           // /v1/account-quotas returns { groups: [{ probe, accounts: [row] }] }
           // where each row is one credential with accounts[{connectionId}],
-          // windows[] and balance. Reading acct.accounts (never sent) left
-          // every quota chip permanently empty.
+          // windows[] and balance.
           const acctQ = {};
           arr(acct && acct.groups).forEach((g) => arr(g && g.accounts).forEach((a) => {
             arr(a.accounts).forEach((x) => { if (x && x.connectionId) acctQ[x.connectionId] = a; });
           }));
-          const prefixes = {};
-          arr(prefixDoc && prefixDoc.prefixes).forEach((r) => { if (r && r.provider) prefixes[r.provider] = r; });
-          setData({ loading:false, error:null, catalog:arr(cat && cat.providers), prefixes,
-            compat:arr(cat && cat.compatibleNodes), stats:(cat && cat.stats) || null,
-            conns: Array.isArray(conn) ? conn : arr(conn && conn.connections), quotas, acct:acctQ,
-            live:new Map((Array.isArray(live) ? live : arr(live && live.providers)).map((p) => [p.id, p])),
-            modelCount: arr(models && models.data).length, models: arr(models && models.data) });
-        } catch (e) { setData((d) => ({ ...d, loading:false, error:(e && e.message) || String(e) })); }
+          setData((d) => ({ ...d, quotas, acct:acctQ,
+            modelCount: arr(models && models.data).length, models: arr(models && models.data) }));
+        }).catch(() => {});
       }
       useEffect(() => { try {
           const u = new URL(location.href);

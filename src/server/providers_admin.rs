@@ -1130,6 +1130,14 @@ impl ProviderConnectionStore {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    /// Borrow the connections under the read lock. Per-model lookups
+    /// (capabilities, format, hidden) run once per listed model; cloning
+    /// every connection — synced model lists and metadata included — for
+    /// each one made /v1/models quadratic after a large import.
+    pub fn with_connections<R>(&self, f: impl FnOnce(&[ProviderConnection]) -> R) -> R {
+        f(&self.connections.read().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 /// Write a secret-bearing JSON file atomically with 0600.

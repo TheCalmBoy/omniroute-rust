@@ -831,7 +831,8 @@ impl AppState {
                 ids.push(id);
             }
         }
-        for c in self.provider_connections.all_unmasked() {
+        self.provider_connections.with_connections(|connections| {
+        for c in connections {
             if !c.enabled {
                 continue;
             }
@@ -840,9 +841,10 @@ impl AppState {
                 || c.base_url.as_ref().is_some_and(|b| crate::config::is_usable_base_url(b))
                 || self.registry.get(&c.provider).is_some_and(|e| e.is_local);
             if usable && self.registry.get(&c.provider).is_some() {
-                ids.push(c.provider);
+                ids.push(c.provider.clone());
             }
         }
+        });
         ids.sort();
         ids.dedup();
         ids
@@ -851,16 +853,27 @@ impl AppState {
     /// Effective model ids for one running provider, including static,
     /// configured and dashboard-synced models, minus connection-local hides.
     pub fn models_for_provider(&self, provider: &str) -> Vec<String> {
-        let connections: Vec<_> = self
-            .provider_connections
-            .all_unmasked()
-            .into_iter()
-            .filter(|c| c.enabled && c.provider == provider)
-            .collect();
+        // Borrow, don't clone every connection per provider: listing models
+        // for N providers after a large import cloned the whole store N times.
+        let (synced_authoritative, conn_models, hidden) =
+            self.provider_connections.with_connections(|connections| {
+                let mine: Vec<_> = connections
+                    .iter()
+                    .filter(|c| c.enabled && c.provider == provider)
+                    .collect();
+                let synced = mine.iter().any(|c| c.synced_at_ms > 0);
+                let mut conn_models = Vec::new();
+                let mut hidden = std::collections::HashSet::new();
+                for c in mine {
+                    conn_models.extend(c.model_list.iter().cloned());
+                    conn_models.extend(c.synced_models.iter().cloned());
+                    hidden.extend(c.hidden_models.iter().cloned());
+                }
+                (synced, conn_models, hidden)
+            });
         // After a successful upstream sync, the provider's returned list is
         // authoritative. Before that, static registry seeds remain useful for
         // configured first-party providers and hand-declared connections.
-        let synced_authoritative = connections.iter().any(|c| c.synced_at_ms > 0);
         let mut models = if synced_authoritative {
             Vec::new()
         } else {
@@ -880,12 +893,7 @@ impl AppState {
                 .map(|t| t.models.clone())
                 .unwrap_or_default(),
         );
-        let mut hidden = std::collections::HashSet::new();
-        for c in connections {
-            models.extend(c.model_list);
-            models.extend(c.synced_models);
-            hidden.extend(c.hidden_models);
-        }
+        models.extend(conn_models);
         // OpenCode Zen: the live directory is the only part of the roster that
         // changes without a redeploy, so the discovered free ids ride along
         // with the static seeds and any hand-declared models — but only when
@@ -913,13 +921,15 @@ impl AppState {
         model: &str,
     ) -> crate::registry::ModelCapabilities {
         let mut capabilities = crate::registry::capabilities(provider, model);
-        for connection in self.provider_connections.all_unmasked() {
-            if connection.enabled && connection.provider == provider {
-                if let Some(metadata) = connection.model_metadata.get(model) {
-                    capabilities.apply_metadata(metadata);
+        self.provider_connections.with_connections(|connections| {
+            for connection in connections {
+                if connection.enabled && connection.provider == provider {
+                    if let Some(metadata) = connection.model_metadata.get(model) {
+                        capabilities.apply_metadata(metadata);
+                    }
                 }
             }
-        }
+        });
         // Operator override wins over inference and discovery alike.
         if let Some(metadata) = self.capability_overrides.get(provider, model) {
             capabilities.apply_metadata(&metadata);
@@ -928,36 +938,37 @@ impl AppState {
     }
 
     pub fn format_for_model(&self, provider: &str, model: &str) -> crate::registry::Format {
-        let mut format = self.registry.format_for_model(provider, model);
-        for connection in self.provider_connections.all_unmasked() {
-            if !connection.enabled || connection.provider != provider {
-                continue;
-            }
-            if let Some(metadata) = connection.model_metadata.get(model) {
-                if let Some(candidate) = metadata
-                    .format
+        let base = self.registry.format_for_model(provider, model);
+        self.provider_connections.with_connections(|connections| {
+            let mut format = base;
+            for connection in connections {
+                if !connection.enabled || connection.provider != provider {
+                    continue;
+                }
+                if let Some(metadata) = connection.model_metadata.get(model) {
+                    if let Some(candidate) = metadata
+                        .format
+                        .as_deref()
+                        .and_then(crate::registry::Format::parse)
+                    {
+                        return candidate;
+                    }
+                }
+                if let Some(candidate) = connection
+                    .api_type
                     .as_deref()
                     .and_then(crate::registry::Format::parse)
                 {
-                    return candidate;
+                    format = candidate;
                 }
             }
-            if let Some(candidate) = connection
-                .api_type
-                .as_deref()
-                .and_then(crate::registry::Format::parse)
-            {
-                format = candidate;
-            }
-        }
-        format
+            format
+        })
     }
 
     pub fn model_is_hidden(&self, provider: &str, model: &str) -> bool {
-        self.provider_connections
-            .all_unmasked()
-            .into_iter()
-            .any(|connection| {
+        self.provider_connections.with_connections(|connections| {
+            connections.iter().any(|connection| {
                 connection.enabled
                     && connection.provider == provider
                     && connection
@@ -965,6 +976,7 @@ impl AppState {
                         .iter()
                         .any(|hidden| hidden == model)
             })
+        })
     }
 
     /// Append a request-log entry (ring capacity from log_retention).
