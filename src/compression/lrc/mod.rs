@@ -141,6 +141,14 @@ fn prune(dir: &std::path::Path, max_files: usize) {
     }
 }
 
+/// Smallest exact-duplicate tool result (chars) replaced by the
+/// `[identical to an earlier result …]` marker. The marker is ~82
+/// chars, so 200 still saves clearly; the old 400 gate let the common
+/// 200–400 char repeats (a grep result, a short test summary pasted
+/// or re-run across turns) through untouched, which made a preview
+/// full of repeated content honestly-but-uselessly report 0 saved.
+pub const DEDUPE_MIN_CHARS: usize = 200;
+
 /// Everything the pipeline needs. Built from `CompressionConfig` presets.
 #[derive(Debug, Clone)]
 pub struct LrcConfig {
@@ -599,7 +607,7 @@ pub fn apply(body: &Value, cfg: &LrcConfig) -> Option<Outcome> {
                     let id = arr[i].get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
                     let tool = call_map.get(id).cloned();
                     // S2: exact duplicate results within the request
-                    if cfg.dedupe_results && text.chars().count() > 400 {
+                    if cfg.dedupe_results && text.chars().count() > DEDUPE_MIN_CHARS {
                         let key = format!("{}:{}", tool.clone().unwrap_or_default(), short_hash(&text));
                         if let Some(_first) = seen_results.get(&key) {
                             let before = estimate_tokens_mixed(&text);
@@ -902,6 +910,40 @@ mod tests {
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
         assert!(names.contains(&"mcp__docs__search"), "forced tool pruned: {names:?}");
+    }
+
+    #[test]
+    fn duplicate_tool_results_dedupe_above_the_marker_gate() {
+        // Regression (Pedro's preview): repeated content whose tool
+        // results are 200–400 chars saved exactly 0 under balanced —
+        // under the old 400-char dedupe gate and under the filter's
+        // ~128-token minimum. Exact duplicates that size must dedupe;
+        // ones too small to beat the marker must stay verbatim.
+        let dup = format!("$ grep -rn max-width src/\n{}", "src/ui.css:92: max-width: 1120px;\n".repeat(8));
+        assert!(dup.chars().count() > DEDUPE_MIN_CHARS && dup.chars().count() < 400);
+        let small = "ok: 3 passed\n".repeat(8);
+        assert!(small.chars().count() < DEDUPE_MIN_CHARS);
+        let mut messages = vec![json!({"role":"user","content":"start"})];
+        for (id, content) in [("c1", &dup), ("c2", &dup), ("c3", &small), ("c4", &small)] {
+            messages.push(json!({"role":"assistant","content":"running",
+                "tool_calls":[{"id":id,"type":"function","function":{"name":"bash","arguments":"{}"}}]}));
+            messages.push(json!({"role":"tool","tool_call_id":id,"content":content}));
+        }
+        for _ in 0..4 {
+            messages.push(json!({"role":"assistant","content":"ok"}));
+            messages.push(json!({"role":"user","content":"go"}));
+        }
+        let body = json!({"model":"m","messages":messages});
+        let outcome = apply(&body, &cfg()).expect("applies");
+        let out = outcome.body["messages"].as_array().unwrap();
+        assert_eq!(out[2]["content"].as_str().unwrap(), dup, "first copy stays");
+        assert!(
+            out[4]["content"].as_str().unwrap().starts_with("[identical to an earlier result"),
+            "second copy deduped: {}",
+            out[4]["content"]
+        );
+        assert_eq!(out[8]["content"].as_str().unwrap(), small, "small duplicate stays verbatim");
+        assert!(outcome.stats.compressed_tokens < outcome.stats.original_tokens);
     }
 
     #[test]
