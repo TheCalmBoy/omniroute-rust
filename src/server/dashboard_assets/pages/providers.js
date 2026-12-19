@@ -584,7 +584,8 @@
           return html`<article class="pv2-tile pv2-cat-tile" key=${p.id} tabindex="0" role="button"
               aria-label=${(p.name || p.id) + ' — catalog details'}
               onClick=${(e) => { if (!e.target.closest('button, a')) catalogDetailClick(p); }}
-              onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') {
+              onKeyDown=${(e) => { if (e.target.closest('button, a')) return;
+                if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault(); catalogDetailClick(p); } }}>
             <div class="pv2-tile-top"><span class="pv2-logo">
                 <span class="pv2-logo-text" aria-hidden="true">${(p.name || p.id || '?').slice(0, 2)}</span></span>
@@ -878,7 +879,7 @@
           return html`<article class="pv2-tile" key=${g.id} tabindex="0" role="link"
               aria-label=${(p.name || g.id) + ' — ' + status}
               onClick=${(e) => { if (!e.target.closest('button')) openDetail(g.id); }}
-              onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(g.id); } }}>
+              onKeyDown=${(e) => { if (e.target.closest('button, a')) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(g.id); } }}>
             <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIcon} p=${p} /></span>
               <div class="pv2-grow"><h3 title=${g.id}>${p.name || g.id}</h3>
                 <span class="ui-small ui-muted">${tagsOf(p).slice(0, 3).map((k) => KIND[k] || k).join(' · ') || 'Chat'}
@@ -943,7 +944,7 @@
               return html`<article class="pv2-tile pv2-add-tile" key=${p.id} tabindex="0" role="button"
               aria-label=${(direct ? 'Add ' : 'Open ') + (p.name || p.id)}
               onClick=${open}
-              onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } }}>
+              onKeyDown=${(e) => { if (e.target.closest('button, a')) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } }}>
               <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIcon} p=${p} /></span>
                 <div class="pv2-grow"><h3 title=${p.id}>${p.name || p.id}</h3>
                 <span class="ui-small ui-muted">${tagsOf(p).slice(0, 3).map((k) => KIND[k] || k).join(' · ')}</span></div>
@@ -1813,7 +1814,9 @@
           if (isEdit) {
             const body = {};
             if (f.name.trim() && f.name.trim() !== c.name) body.name = f.name.trim();
-            if (f.base.trim() && f.base.trim() !== cBase(c)) body.baseUrl = f.base.trim();
+            // Empty clears the override: the backend normalises a blank
+            // baseUrl to none, so the account inherits the provider default.
+            if (f.base.trim() !== cBase(c)) body.baseUrl = f.base.trim();
             if (f.key.trim()) body.api_key = f.key.trim();
             if (f.apitype.trim() && f.apitype.trim() !== (c.apiType || c.api_type || '')) body.api_type = f.apitype.trim();
             if (models.join('\n') !== cModels(c).join('\n')) body.models = models;
@@ -2174,22 +2177,68 @@
           input: s.input.includes(m) ? s.input.filter((x) => x !== m) : [...s.input, m] }));
         const toggleOutput = (m) => setF((s) => ({ ...s, outputTouched: true,
           output: s.output.includes(m) ? s.output.filter((x) => x !== m) : [...s.output, m] }));
+        // The override POST replaces the whole stored row, so saving only
+        // the fields changed in this drawer would silently drop every
+        // override field set earlier. Read the stored row first and merge:
+        // unchanged stored fields ride along, a field cleared back to
+        // blank/inferred is removed from the row, and clearing the last
+        // field deletes the row instead of posting an empty override.
+        const [stored, setStored] = useState(undefined); // undefined=loading
+        const [storedErr, setStoredErr] = useState('');
+        useEffect(() => { let alive = true;
+          api('/v1/model-capability-overrides').then((d) => { if (!alive) return;
+            const rows = arr(d && d.overrides);
+            const exact = rows.find((r) => r.provider === dr.provider && r.model === dr.model);
+            const wild = rows.find((r) => (r.provider === '*' || !r.provider) && r.model === dr.model);
+            setStored({ exact: exact || null, base: exact || wild || null });
+          }).catch((e) => { if (alive) { setStored(null);
+            setStoredErr((e && e.message) || 'Could not read the stored override'); } });
+          return () => { alive = false; }; }, []);
+        const storedFields = (row) => { const out = {}; if (!row) return out;
+          const pick = (camel, snake) => row[camel] != null ? row[camel] : row[snake];
+          const map = [['contextWindow','context_window'], ['maxOutputTokens','max_output_tokens'],
+            ['input','input'], ['supportsVision','supports_vision'], ['supportsPdf','supports_pdf'],
+            ['supportsReasoning','supports_reasoning'], ['reasoningEfforts','reasoning_efforts'],
+            ['output','output'], ['supportsTools','supports_tools'],
+            ['supportsStructuredOutput','supports_structured_output'], ['format','format']];
+          map.forEach(([camel, snake]) => { const v = pick(camel, snake);
+            if (v != null) out[camel] = v; });
+          return out; };
         const save = async () => {
-          const body = { provider: dr.provider, model: dr.model };
-          if (f.contextWindow !== f0.contextWindow && f.contextWindow) body.contextWindow = num(f.contextWindow);
-          if (f.maxOutputTokens !== f0.maxOutputTokens && f.maxOutputTokens) body.maxOutputTokens = num(f.maxOutputTokens);
-          if (f.reasoning !== f0.reasoning && f.reasoning) body.supportsReasoning = f.reasoning === 'yes';
+          if (!stored) return;
+          const body = { provider: dr.provider, model: dr.model,
+            ...storedFields(stored.base) };
+          const setOrClear = (key, changed, value) => { if (!changed) return;
+            if (value == null || value === '' || (Array.isArray(value) && !value.length))
+              delete body[key]; else body[key] = value; };
+          setOrClear('contextWindow', String(f.contextWindow) !== String(f0.contextWindow),
+            f.contextWindow ? num(f.contextWindow) : null);
+          setOrClear('maxOutputTokens', String(f.maxOutputTokens) !== String(f0.maxOutputTokens),
+            f.maxOutputTokens ? num(f.maxOutputTokens) : null);
+          setOrClear('supportsReasoning', f.reasoning !== f0.reasoning,
+            f.reasoning ? f.reasoning === 'yes' : null);
           const efforts = f.efforts.split(',').map((s) => s.trim()).filter(Boolean);
-          if (f.efforts !== f0.efforts && efforts.length) body.reasoningEfforts = efforts;
+          setOrClear('reasoningEfforts', f.efforts !== f0.efforts, efforts);
           if (f.inputTouched) { body.input = f.input;
             body.supportsVision = f.input.includes('image');
             body.supportsPdf = f.input.includes('pdf'); }
-          if (f.outputTouched) body.output = f.output;
-          if (f.tools !== f0.tools && f.tools) body.supportsTools = f.tools === 'yes';
-          if (f.structured !== f0.structured && f.structured)
-            body.supportsStructuredOutput = f.structured === 'yes';
+          if (f.outputTouched) setOrClear('output', true, f.output);
+          setOrClear('supportsTools', f.tools !== f0.tools,
+            f.tools ? f.tools === 'yes' : null);
+          setOrClear('supportsStructuredOutput', f.structured !== f0.structured,
+            f.structured ? f.structured === 'yes' : null);
+          const fields = Object.keys(body).filter((k) => k !== 'provider' && k !== 'model');
           setBusy2(true);
           try {
+            if (!fields.length) {
+              if (stored.exact) {
+                await api('/v1/model-capability-overrides', { method:'DELETE',
+                  headers:{ 'content-type':'application/json' },
+                  body: JSON.stringify({ provider: dr.provider, model: dr.model }) });
+                say('Override removed — inferred details apply again');
+              } else say('Nothing to save — no manual detail is set');
+              setDrawer(null); load(); setBusy2(false); return;
+            }
             await api('/v1/model-capability-overrides', { method:'POST',
               headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
             say('Model details saved for ' + dr.model);
@@ -2228,14 +2277,21 @@
         return html`<${Drawer} open title=${'Edit details · ' + dr.model}
           onClose=${() => setDrawer(null)}
           footer=${html`<span class="pv2-bulk">
-            <${Button} variant="ghost" disabled=${busy2} onClick=${clear}>Remove override<//>
+            <${Button} variant="ghost" disabled=${busy2 || !stored || !stored.exact}
+              title=${stored && !stored.exact ? 'No stored override for this provider and model' : ''}
+              onClick=${clear}>Remove override<//>
             <${Button} variant="ghost" onClick=${() => setDrawer(null)}>Cancel<//>
-            <${Button} variant="primary" disabled=${busy2} onClick=${save}>Save details<//></span>`}>
+            <${Button} variant="primary" disabled=${busy2 || !stored} onClick=${save}>Save details<//></span>`}>
           <div class="pv2-stack">
             <p class="ui-small ui-muted" style="margin:0">Manual details for
               <span class="ui-mono"> ${dr.provider}/${dr.model}</span> override the catalogue
               and name-inferred tags everywhere. Blank fields stay inferred.
               Pick a kind to fill the matrix in one click, then tweak exceptions.</p>
+            ${stored === undefined && html`<p class="ui-small ui-muted" style="margin:0">
+              Reading the stored override…</p>`}
+            ${storedErr && html`<div class="ui-error" role="alert">Could not read the stored
+              override (${storedErr}) — saving is disabled so earlier manual details are
+              not wiped. Close and reopen to retry.</div>`}
             <div>
               <div class="ui-small" style="font-weight:650;margin-bottom:6px">Model kind</div>
               <div class="pv2-kindrow" role="group" aria-label="Model kind presets">
