@@ -136,7 +136,11 @@ pub(crate) fn render_provider(
     // may be a full chat-completions URL, not an API root — onboarding
     // handles both; the dashboard must not append paths blindly).
     // `baseUrl` itself stays the catalog value (null when uncatalogued).
-    let registry_base = state.registry.get(&provider.id).map(|e| e.base_url.clone());
+    let registry_base = state
+        .registry
+        .get(&provider.id)
+        .filter(|e| e.id == provider.id)
+        .map(|e| e.base_url.clone());
     let (resolved, resolved_source) = match (&provider.base_url, &registry_base) {
         (Some(url), _) => (Some(url.clone()), Some("catalog")),
         (None, Some(url)) => (Some(url.clone()), Some("registry")),
