@@ -260,7 +260,7 @@ export const BarChart = ({ bars = [], label, height = 96 }) => {
  * rows reaches the DOM, so a 500-row log sample or 320 accounts cost the
  * same as 50. Page resets when resetKey changes (search/filter/sort) and
  * clamps when rows shrink (live tail, deletions). Server-side pagination
- * is future backend work; this keeps the DOM bounded until then.
+ * is the backend ask; this keeps the DOM bounded until then.
  */
 export function usePaged(rows, size = 50, resetKey = '') {
   const [page, setPage] = useState(0);
@@ -443,21 +443,11 @@ export function useApi(path, deps = []) {
     setState((s) => ({ ...s, loading: true, error: null }));
     const token = localStorage.getItem('omniroute_session');
     const headers = token ? { authorization: 'Bearer ' + token } : {};
-    // Shared GET cache with app.js api(): in-flight dedupe + 10s TTL.
-    // reload() (nonce > 0) bypasses the read so Refresh really refreshes.
-    const cache = (window.__apiCache = window.__apiCache || new Map());
-    const hit = nonce === 0 ? cache.get(path) : null;
-    const promise = hit && Date.now() - hit.at < 10000
-      ? hit.promise
-      : fetch(path, { headers }).then((r) => {
-          if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-          return r.json();
-        });
-    if (!hit || Date.now() - hit.at >= 10000) {
-      cache.set(path, { at: Date.now(), promise });
-      promise.catch(() => cache.delete(path));
-    }
-    promise
+    fetch(path, { headers })
+      .then((r) => {
+        if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+        return r.json();
+      })
       .then((data) => { if (alive) setState({ data, error: null, loading: false }); })
       .catch((e) => { if (alive) setState({ data: null, error: e.message || String(e), loading: false }); });
     return () => { alive = false; };
