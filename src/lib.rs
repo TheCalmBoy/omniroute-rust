@@ -20,6 +20,7 @@ pub mod discovery;
 pub mod errors;
 pub mod format;
 pub mod free_catalog;
+pub mod free_catalog_discovery;
 pub mod free_catalog_sync;
 pub mod history;
 pub mod model;

@@ -49,15 +49,19 @@ Every provider/model carries:
 | cheaper-inference/OmniRoute `open-sse/config/freeModelCatalog.data.ts` | MIT | 735 model rows / 116 providers: freeType, pool keys, monthly/credit token budgets, tos, gates, evidence comments. Curated 2026-12-16. |
 | mnfst/awesome-free-llm-apis `data.json` + `sources.json` | CC0-1.0 | 19 permanent-free providers: signup/base URLs, context windows, modalities, rate-limit strings, per-fact evidence URLs. Data dated 2026-11-15. |
 | `tools/free-catalog/manual.json` | MIT (this repo) | Hand-curated entries neither seed carries: `100milionseek`, `tokenrouter`. |
+| cheaper-inference/OmniRoute `open-sse/config/providers/registry/<id>/index.ts` + `freeTierCatalog.ts` | MIT | Base-URL discovery: per-provider endpoint/executor/anonymous-key, and `FREE_TIER_TOS` avoid reasons. |
+| this repo's `src/registry.rs` | MIT (this repo) | Base-URL discovery, highest-trust source: the gateway's own endpoint per provider. |
+| models.dev `api.json` | MIT | Base-URL discovery, lowest-trust source: `provider.api`. |
 
 Generation-time merge rule: the TS baseline is newer than mnfst, so where
 both name the same provider+model, TS decides status/category/budget and
 mnfst only enriches (context, modalities, rate-limit string, URLs). An
 older source never resurrects a model a newer source retired (e.g. OVH
 anonymous models TS retired stay retired; mnfst-only OVH models are
-added). Refresh procedure: fetch the three inputs, run
-`tools/free-catalog/generate.py` (see its `--help`/header), commit the
-regenerated JSON. No runtime scraping, ever, in phase 1.
+added). Refresh procedure: fetch the inputs, run
+`tools/free-catalog/generate.py` (see its `--help`/header; `--probe`
+verifies filled endpoints unauthenticated), commit the regenerated
+JSON.
 
 Trial/credit providers are included and badged separately from permanent
 (operator decision). Signup credits are never counted in recurring
@@ -67,7 +71,9 @@ budget math.
 
 Sync is **opt-in** (operator decision), GET-only, and sends no prompts,
 credentials, config or telemetry — source IP only, the Radar privacy
-boundary. Phase 3 implements source 1; the rest remain candidates:
+boundary. The same opt-in preview also runs base-URL discovery (own
+registry, TS registry, mnfst, evidence mining, models.dev — see
+"Base-URL discovery" below). Catalog sources:
 
 1. mnfst `data.json` + `sources.json` (CC0, evidence-backed) — **live**.
 2. mvalentsev/awesome-free-ai-coding `registry.yaml` (MIT, ~160
@@ -117,9 +123,10 @@ with itself or the number is approximate (100milionseek's
 once-vs-daily 100M is the canonical case: badged `credits`, quota
 uncertain, `note` explains; its `x-quota-*` headers will settle it at
 probe time). `baseUrl: null` means "not catalogued", not "does not
-exist" — 74 of 95 active baseline providers have no catalogued base URL
-yet; onboarding resolves it from the operator, an existing connection, or
-the registry default, and refuses to guess beyond those (below).
+exist" — after base-URL discovery only `agy` (executor-only, no literal
+endpoint) has none; onboarding resolves the rest from the catalog, the
+operator, an existing connection, or the registry default, and refuses
+to guess beyond those (below).
 
 ## Read API
 
@@ -199,8 +206,9 @@ each a value→count map. Unknown facts count only in their explicit
 ### Provider object
 
 Catalog fields: `id`, `name`, `category`, `categories`, `signupUrl`,
-`websiteUrl`, `baseUrl`, `authType`, `description`, `tos`, `gates`,
-`poolKeys`, `evidenceUrls`, `source`, `sources`, `firstSeen`,
+`websiteUrl`, `baseUrl`, `baseUrlProvenance`, `anonymousApiKey`,
+`authType`, `description`, `tos`, `tosReason`, `tosEvidenceUrl`,
+`gates`, `poolKeys`, `evidenceUrls`, `source`, `sources`, `firstSeen`,
 `lastSeen`, `status`, `disabledBy`, `provenance`, `models[]`.
 
 Runtime annotations (computed per request, not stored): `connected`
@@ -222,9 +230,8 @@ unknown is `null`/absent, never guessed):
   as `tos:<posture>`. Runtime state is not a tag.
 - `keyRequired` — tri-state: `true` only for `authType: "api-key"`,
   `false` only for `"none"`, else `null` (oauth/cookie/unknown).
-  Stricter than the `keyless` category: AI Horde badges keyless yet
-  takes an api-key. Baseline: 62 true / 4 false / 29 unknown of 95
-  active (27 unknown-auth + 2 cookie providers).
+  Stricter than the `keyless` category. AI Horde badges keyless and
+  carries a documented `anonymousApiKey`, so it needs no operator key.
 - `cardRequired` — tri-state: `true` when a source states a `card`
   gate, `false` only when the curated description explicitly says no
   card is required, else `null`. Absence of a gate is not "no card".
@@ -244,9 +251,12 @@ unknown is `null`/absent, never guessed):
   not expect a backend summary.
 - `quota` — structured provider quota (next section).
 - `resolvedBaseUrl` / `resolvedBaseUrlSource` /
-  `baseUrlUnknownReason` — base-URL resolution (below). `baseUrl`
-  itself stays the catalog value, `null` when uncatalogued (74 of 95
-  active providers).
+  `baseUrlUnknownReason` / `requiresExecutor` — base-URL resolution
+  (below). `baseUrl` itself stays the catalog value; `null` only for
+  `agy`. `baseUrlProvenance` is `{source, confidence, verifiedAt,
+  kind, evidenceUrl, probe, alternates}` or `null`; `tosReason` /
+  `tosEvidenceUrl` explain an `avoid` posture (render
+  "ToS: avoid — <reason> (source)", never a bare tag).
 
 ### Structured quota and base URLs
 
@@ -263,21 +273,47 @@ resets". Only 52 of 95 active providers state any numeric quota and
 verbatim) is a first-class state. `uncertain: true` means sources
 conflict; the reason says so.
 
-Base URLs are filled only from verifiable sources, never guessed:
+### Base-URL discovery
+
+Base URLs are filled only from named sources, never guessed from a
+hostname pattern. Candidates in trust order: own registry
+(`src/registry.rs`) > TS OmniRoute provider registry > mnfst >
+catalog evidence mining (an `evidenceUrls` entry ending in `/models`
+implies its root) > models.dev. Only known chat suffixes
+(`/chat/completions`, `/messages`, `/responses`) are stripped to get
+the API root; nonstandard endpoints classify `kind: "executor"`,
+never a fake OpenAI root. Conflicts resolve by trust order and the
+losing candidate stays in `baseUrlProvenance.alternates`.
+Verification is one unauthenticated `GET {root}/models` (no key, no
+chat request; skipped for ToS-avoid/executor/non-public): probe
+outcome `verified-models` | `responds-200` | `auth-required` |
+`http-<code>` | `unreachable` | `skipped`, with `verifiedAt` (unix
+seconds). Confidence: `high` = ≥2 sources agree or probe
+verified/auth-required; `medium` = single registry source; `low` =
+single third-party listing. A failed probe lowers confidence; it
+never drops a sourced candidate. Baseline coverage: 122/123
+providers have an endpoint (115 api-root, 7 executor-kind with a URL,
+`agy` executor with none).
+
+Executor-only providers (`duckduckgo-web`, `muse-spark-web`, `t3-web`,
+`huggingchat`, `kiro`, `vertex`, `agy`) are web/CLI session
+integrations: `requiresExecutor: true`, and no base URL + key pair
+onboards them. A templated URL (Cloudflare `{account_id}`) is
+`kind: "executor"` but *not* executor-only — the operator completes
+it (`requiresBaseUrl`).
+
 `resolvedBaseUrl` is the catalog `baseUrl` when stated
 (`resolvedBaseUrlSource: "catalog"`), else the gateway registry's
 own endpoint for registry-known providers (`"registry"` — note this
 may be a full chat-completions URL, not an API root; do not append
 paths blindly, onboarding handles both), else `null` with
-`baseUrlUnknownReason` naming the operator action. There is no
-hostname guessing from website/signup URLs.
+`baseUrlUnknownReason` naming the operator action.
 
 Agnes AI is the canonical ambiguous detail: its description claims
 "permanently free, no credit card" (`cardRequired: false`), the TS
 source retired every model (`status: "discontinued"`, quota all
 `null`, `unknownReason` says retired), mnfst does not carry it, and
-the catalog states no base URL (`resolvedBaseUrl` comes from the
-registry). Checked 2026-12-19, Agnes's own pricing page lists only
+discovery filled its base URL with provenance. Checked 2026-12-19, Agnes's own pricing page lists only
 `agnes-3.0-flash` at a $0 trial price with no quota/reset/card
 terms, so the catalog deliberately does not resurrect it as
 permanent-free; render it retired/ambiguous, not as a free badge,
@@ -318,7 +354,8 @@ may contain further slashes).
 Management-gated like the read API. Both endpoints take the same JSON
 body; preview is the dry run, add performs the writes. The wizard flow:
 preview (optionally before a key exists, to render the plan) → collect
-key / base URL if `requiresApiKey` / `requiresBaseUrl` → preview again to
+key / base URL if `requiresApiKey` / `requiresBaseUrl` (or stop at the
+`requiresExecutor` state) → preview again to
 show probe verdicts → add, passing the preview's `connection.id` back as
 `connectionId` so a retry updates the same connection instead of
 duplicating it.
@@ -330,7 +367,7 @@ Request (all optional, camelCase; snake_case aliases accepted):
 
 | Field | Meaning |
 |---|---|
-| `apiKey` | Operator's provider key. Never logged, audited, or returned (only `connection.apiKeyMasked`). Required on add unless `authType: "none"` or an existing connection already holds one. |
+| `apiKey` | Operator's provider key. Never logged, audited, or returned (only `connection.apiKeyMasked`). Required on add unless `authType: "none"`, a documented `anonymousApiKey` exists (AI Horde — wired automatically, a real key still wins), or an existing connection already holds one. |
 | `baseUrl` | Operator-supplied API root. Wins over every other source. |
 | `name` | Connection display name (default: catalog name). |
 | `proxyUrl` | Per-account egress pin for this connection; discovery/probes honour it. |
@@ -353,9 +390,14 @@ registry default (only when `registryKnown`). `baseUrlSource` names the
 winner; a chosen host differing from the catalogued host adds a warning
 (the key goes to the chosen host). Preview with no resolvable base URL
 or no key returns 200 with `requiresBaseUrl` / `requiresApiKey` and no
-network traffic; add returns 422 naming the missing field. Discontinued
-providers and `oauth`/`cookie` auth are 422 (use the existing connection
-flow for those); unknown/tombstoned ids are 404.
+network traffic; add returns 422 naming the missing field.
+Executor-only providers return 200 with `requiresExecutor: true`
+(`requiresBaseUrl: false`) on preview and 422 on add — the honest
+state is "executor required", not "supply a base URL" — unless the
+operator supplies their own OpenAI-compatible `baseUrl` for them.
+Discontinued providers and non-executor `oauth`/`cookie` auth are 422
+(use the existing connection flow for those); unknown/tombstoned ids
+are 404.
 
 Discovery reports `extraModels` (discovered but not catalogued, sample
 of 20 + `extraModelCount`) — reported, never auto-added, because nothing
@@ -483,12 +525,22 @@ preview. `meta.syncEnabled` in the read API reflects this flag.
 
 409 while sync is off. Fetches mnfst (GET-only, 20s timeout, 4MB cap,
 no credentials/config/telemetry), converts it to a candidate overlay,
+runs base-URL discovery (TS registry + models.dev fetches and
+unauthenticated endpoint probes under the same opt-in; verdicts fold
+into the candidate overlay as partial provider entries, so endpoint
+fills/changes and `tosReason` appear in the diff as
+`baseUrl`/`baseUrlProvenance`/`tosReason` field changes; local
+tombstones and local base-URL overrides are left alone, an unchanged
+verdict carries its provenance forward so a daily re-probe does not
+churn the diff, and a vanished endpoint is a preview warning),
 diffs it against the currently merged catalog (local overrides
 honoured in both sides), stages it as the pending preview, and
 returns `{ok, applied: false, previewId, fetchedAt, generatedAt,
 sourceUrl, diff, warnings, sync}`. **Nothing is applied.** A failed
-or implausible fetch is a 502, records `lastError`, and leaves the
-last good overlay (and any pending preview) untouched — offline-safe.
+or implausible mnfst fetch is a 502, records `lastError`, and leaves
+the last good overlay (and any pending preview) untouched —
+offline-safe. Discovery source failures only warn and degrade to the
+remaining sources.
 
 Conversion rules (ported from `tools/free-catalog/generate.py`, whose
 id/keyless/gate tables and rate-limit parsing are the source of

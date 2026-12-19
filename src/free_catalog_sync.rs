@@ -35,6 +35,14 @@
 //!   `tools/free-catalog/generate.py`, whose id/keyless/gate tables and
 //!   rate-limit parsing this module ports. Trial/credit badging from a
 //!   newer-or-equal baseline entry therefore survives a sync.
+//! * **Base-URL discovery rides the same preview.** A real fetch also
+//!   runs `free_catalog_discovery` (own registry, TS registry, mnfst,
+//!   evidence mining, models.dev; unauthenticated probe) and folds the
+//!   verdicts into the candidate overlay, so endpoint fills/changes
+//!   appear in the diff as `baseUrl`/`baseUrlProvenance` changes and
+//!   only land on apply. Discovery failures warn and degrade to the
+//!   remaining sources; they never block the mnfst update. Local
+//!   base-URL overrides and tombstones are left alone.
 //! * **Removals retire with provenance, never vanish.** A model that
 //!   existed only via the previous overlay and is no longer listed is
 //!   kept in the new overlay as `discontinued` with `disabledBy`
@@ -49,9 +57,11 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use crate::free_catalog::{
-    baseline, iso_date_to_days, load_layer, merge, today_iso, CatalogFile, CatalogModel,
-    CatalogProvider, CatalogSource, DisabledBy, QuotaHint, LOCAL_FILE, OVERLAY_FILE,
+    baseline, iso_date_to_days, load_layer, merge, today_iso, BaseUrlProvenance, CatalogFile,
+    CatalogModel, CatalogProvider, CatalogSource, DisabledBy, QuotaHint, LOCAL_FILE,
+    OVERLAY_FILE,
 };
+use crate::free_catalog_discovery::{self, Discovery};
 
 /// Default sync source: mnfst `data.json` on GitHub raw (CC0-1.0).
 /// `OMNIROUTE_FREE_CATALOG_SYNC_URL` overrides it (self-hosted mirror);
@@ -226,7 +236,7 @@ fn slugify(name: &str) -> String {
     slug.trim_matches('-').to_string()
 }
 
-fn provider_id_for(name: &str) -> String {
+pub(crate) fn provider_id_for(name: &str) -> String {
     MNFST_IDS
         .iter()
         .find(|(display, _)| *display == name)
@@ -471,6 +481,8 @@ pub fn build_overlay(
             || is_newer(updated.as_deref(), base.and_then(|b| b.last_seen.as_deref()));
         let keyless = MNFST_KEYLESS.contains(&pid.as_str());
 
+        let mnfst_base_url = http_url(entry.get("baseUrl"))
+            .filter(|_| newer_than_baseline || base.is_none_or(|b| b.base_url.is_none()));
         let mut provider = CatalogProvider {
             id: pid.clone(),
             // Enrich-only entries leave name empty so the merge keeps
@@ -478,8 +490,21 @@ pub fn build_overlay(
             name: if newer_than_baseline { name.to_string() } else { String::new() },
             signup_url: http_url(entry.get("url"))
                 .filter(|_| newer_than_baseline || base.is_none_or(|b| b.signup_url.is_none())),
-            base_url: http_url(entry.get("baseUrl"))
-                .filter(|_| newer_than_baseline || base.is_none_or(|b| b.base_url.is_none())),
+            base_url: mnfst_base_url.clone(),
+            // Discovery (real fetch path) restates this with the
+            // trust-order winner; the fixture path still vouches
+            // honestly for the mnfst-stated URL.
+            base_url_provenance: mnfst_base_url.as_ref().map(|url| BaseUrlProvenance {
+                source: SOURCE_ID.to_string(),
+                confidence: "low".to_string(),
+                verified_at: None,
+                kind: free_catalog_discovery::normalise(url)
+                    .map(|(_, kind)| kind)
+                    .unwrap_or_else(|| "api-root".to_string()),
+                evidence_url: Some(SOURCE_URL.to_string()),
+                probe: None,
+                alternates: Vec::new(),
+            }),
             auth_type: if base.is_some() && !newer_than_baseline {
                 "unknown".to_string() // omit: merge keeps baseline auth
             } else if keyless {
@@ -683,7 +708,8 @@ fn field_changes(before: &Value, after: &Value, fields: &[&str]) -> Vec<Value> {
 }
 
 const PROVIDER_DIFF_FIELDS: &[&str] = &[
-    "name", "category", "categories", "signupUrl", "baseUrl", "authType", "status", "provenance",
+    "name", "category", "categories", "signupUrl", "baseUrl", "baseUrlProvenance",
+    "anonymousApiKey", "authType", "tos", "tosReason", "tosEvidenceUrl", "status", "provenance",
 ];
 const MODEL_DIFF_FIELDS: &[&str] = &[
     "displayName", "category", "freeType", "status", "context", "maxOutput", "modalities",
@@ -879,6 +905,168 @@ pub fn diff_catalog(
     })
 }
 
+
+/// Fold discovery verdicts (+ ToS-avoid reasons) into the candidate
+/// overlay. Entries are partial providers (endpoint fields only); the
+/// read-time merge layers them over baseline models. Rules:
+/// * local tombstones and local base-URL overrides are left alone
+///   (local always wins; nothing to preview for them);
+/// * a verdict identical to the currently effective endpoint carries
+///   the effective provenance forward verbatim, so a daily re-probe
+///   does not churn the diff with a fresh `verifiedAt` alone — a
+///   changed root/source/confidence/probe outcome does appear;
+/// * a provider no source vouches for anymore is reported as a
+///   warning (the overlay cannot unset a baseline URL, so the
+///   catalogued endpoint stays and the operator sees the drift).
+fn apply_discovery_to_overlay(
+    overlay: &mut CatalogFile,
+    baseline: &CatalogFile,
+    current_overlay: Option<&CatalogFile>,
+    local: Option<&CatalogFile>,
+    discoveries: &BTreeMap<String, Discovery>,
+    report_vanished: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let effective = merge(baseline, current_overlay, local);
+    let effective_by_id: BTreeMap<&str, &CatalogProvider> =
+        effective.providers.iter().map(|p| (p.id.as_str(), p)).collect();
+    let local_tombstones: BTreeSet<&str> =
+        local.map(|l| l.tombstones.iter().map(String::as_str).collect()).unwrap_or_default();
+    let local_base_urls: BTreeSet<&str> = local
+        .map(|l| {
+            l.providers
+                .iter()
+                .filter(|p| p.base_url.is_some())
+                .map(|p| p.id.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    fn overlay_entry<'a>(overlay: &'a mut CatalogFile, id: &str) -> &'a mut CatalogProvider {
+        if let Some(pos) = overlay.providers.iter().position(|p| p.id == id) {
+            return &mut overlay.providers[pos];
+        }
+        overlay.providers.push(CatalogProvider {
+            id: id.to_string(),
+            // Partial entry: "unknown" auth is the merge's omit marker.
+            auth_type: "unknown".to_string(),
+            status: "unknown".to_string(),
+            provenance: "synced".to_string(),
+            ..Default::default()
+        });
+        overlay.providers.last_mut().expect("just pushed")
+    }
+
+    for discovery in discoveries.values() {
+        let id = discovery.provider_id.as_str();
+        if local_tombstones.contains(id) || local_base_urls.contains(id) {
+            continue;
+        }
+        let current = effective_by_id.get(id).copied();
+        let unchanged = current.is_some_and(|c| {
+            c.base_url == discovery.base_url
+                && c.base_url_provenance.as_ref().is_some_and(|p| {
+                    p.source == discovery.provenance.source
+                        && p.confidence == discovery.provenance.confidence
+                        && p.kind == discovery.provenance.kind
+                        && p.probe.as_ref().map(|probe| &probe.outcome)
+                            == discovery
+                                .provenance
+                                .probe
+                                .as_ref()
+                                .map(|probe| &probe.outcome)
+                })
+        });
+        let entry = overlay_entry(overlay, id);
+        if discovery.base_url.is_some() {
+            entry.base_url = discovery.base_url.clone();
+        }
+        entry.base_url_provenance = Some(if unchanged {
+            current
+                .and_then(|c| c.base_url_provenance.clone())
+                .unwrap_or_else(|| discovery.provenance.clone())
+        } else {
+            discovery.provenance.clone()
+        });
+        if let Some(anonymous) = &discovery.anonymous_api_key {
+            entry.anonymous_api_key = Some(anonymous.clone());
+            // A documented anonymous credential means no operator key
+            // is required (AI Horde); correct a stale api-key auth.
+            entry.auth_type = "none".to_string();
+        }
+        for source in ["ts-registry", "models.dev"] {
+            if discovery.provenance.source == source
+                && !entry.sources.iter().any(|s| s == source)
+            {
+                entry.sources.push(source.to_string());
+            }
+        }
+    }
+
+    // ToS-avoid reasons ride the same preview: a bare "avoid" tag
+    // with no stated reason is a display bug, not a verdict.
+    for provider in &effective.providers {
+        if provider.tos.as_deref() != Some("avoid") || local_tombstones.contains(provider.id.as_str()) {
+            continue;
+        }
+        if let Some((reason, evidence)) = free_catalog_discovery::tos_avoid_reason(&provider.id) {
+            if provider.tos_reason.as_deref() != Some(reason) {
+                let entry = overlay_entry(overlay, &provider.id);
+                entry.tos_reason = Some(reason.to_string());
+                entry.tos_evidence_url = Some(evidence.to_string());
+            }
+        }
+    }
+
+    if report_vanished {
+        for provider in &effective.providers {
+            let vouched = provider
+                .base_url_provenance
+                .as_ref()
+                .is_some_and(|p| p.source != "manual");
+            if vouched
+                && provider.base_url.is_some()
+                && !discoveries.contains_key(&provider.id)
+                && !local_tombstones.contains(provider.id.as_str())
+            {
+                warnings.push(format!(
+                    "base-URL discovery no longer finds an endpoint for '{}'; the catalogued {} stays until a source vouches again",
+                    provider.id,
+                    provider.base_url.as_deref().unwrap_or_default()
+                ));
+            }
+        }
+    }
+
+    // Attribution for the discovery sources, beside mnfst.
+    for (id, name, url, license) in [
+        (
+            "ts-registry",
+            "OmniRoute (TypeScript) provider registry",
+            "https://github.com/cheaper-inference/OmniRoute/tree/main/open-sse/config/providers/registry",
+            "MIT",
+        ),
+        (
+            "models.dev",
+            "models.dev provider directory",
+            free_catalog_discovery::MODELS_DEV_URL,
+            "MIT",
+        ),
+    ] {
+        if !overlay.sources.iter().any(|s| s.id == id) {
+            overlay.sources.push(CatalogSource {
+                id: id.to_string(),
+                name: name.to_string(),
+                url: Some(url.to_string()),
+                license: Some(license.to_string()),
+                curated_at: None,
+                models: 0,
+            });
+        }
+    }
+    warnings
+}
+
 // ---------------------------------------------------------------------------
 // Fetch + preview/apply orchestration
 // ---------------------------------------------------------------------------
@@ -972,7 +1160,24 @@ async fn fetch_and_stage(data_dir: &Path, source_url: &str) -> Result<PendingPre
         },
         None => None,
     };
-    stage_preview(data_dir, source_url, &data, sources.as_ref(), warnings)
+    // Base-URL discovery rides this preview (same opt-in): verdicts
+    // fold into the candidate overlay and appear in the diff.
+    let current_overlay = load_layer(&data_dir.join(OVERLAY_FILE)).ok().flatten();
+    let local = load_layer(&data_dir.join(LOCAL_FILE)).ok().flatten();
+    let merged = merge(baseline(), current_overlay.as_ref(), local.as_ref());
+    let (discoveries, discovery_warnings) =
+        free_catalog_discovery::discover_all(&merged.providers, Some(&data), provider_id_for)
+            .await;
+    let report_vanished = discovery_warnings.is_empty();
+    warnings.extend(discovery_warnings);
+    stage_preview_with_discovery(
+        data_dir,
+        source_url,
+        &data,
+        sources.as_ref(),
+        warnings,
+        Some((&discoveries, report_vanished)),
+    )
 }
 
 /// Stage a preview from already-fetched documents (the fixture seam:
@@ -982,14 +1187,38 @@ pub fn stage_preview(
     source_url: &str,
     data: &Value,
     sources: Option<&Value>,
+    warnings: Vec<String>,
+) -> Result<PendingPreview, String> {
+    stage_preview_with_discovery(data_dir, source_url, data, sources, warnings, None)
+}
+
+/// [`stage_preview`] plus base-URL discovery verdicts folded into the
+/// candidate overlay before the diff is computed, so endpoint fills
+/// and changes preview exactly like model changes.
+pub fn stage_preview_with_discovery(
+    data_dir: &Path,
+    source_url: &str,
+    data: &Value,
+    sources: Option<&Value>,
     mut warnings: Vec<String>,
+    discoveries: Option<(&BTreeMap<String, Discovery>, bool)>,
 ) -> Result<PendingPreview, String> {
     let current_overlay = load_layer(&data_dir.join(OVERLAY_FILE)).ok().flatten();
     let local = load_layer(&data_dir.join(LOCAL_FILE)).ok().flatten();
     let fetched_at = today_iso();
-    let (overlay, build_warnings) =
+    let (mut overlay, build_warnings) =
         build_overlay(data, sources, baseline(), current_overlay.as_ref(), &fetched_at)?;
     warnings.extend(build_warnings);
+    if let Some((discoveries, report_vanished)) = discoveries {
+        warnings.extend(apply_discovery_to_overlay(
+            &mut overlay,
+            baseline(),
+            current_overlay.as_ref(),
+            local.as_ref(),
+            discoveries,
+            report_vanished,
+        ));
+    }
     let diff = diff_catalog(baseline(), current_overlay.as_ref(), &overlay, local.as_ref());
     Ok(PendingPreview {
         preview_id: preview_id(&overlay),
@@ -1302,6 +1531,92 @@ mod tests {
         ] {
             assert!(build_overlay(&bad, None, &baseline, None, "2026-12-20").is_err(), "{bad}");
         }
+    }
+
+
+    #[test]
+    fn discovery_folds_into_overlay_diff_and_tos_reasons() {
+        // Baseline: groq with an old root, duckduckgo-web avoid with
+        // no reason yet.
+        let mut baseline = small_baseline();
+        baseline.providers.push(
+            serde_json::from_value(json!({
+                "id": "duckduckgo-web", "name": "DuckDuckGo AI Chat",
+                "authType": "none", "tos": "avoid", "lastSeen": "2026-12-16",
+                "models": [{"id": "gpt-5.4-mini", "category": "keyless",
+                            "status": "active", "tos": "avoid"}]
+            }))
+            .unwrap(),
+        );
+        let (mut overlay, _) =
+            build_overlay(&mnfst_fixture(), None, &baseline, None, "2026-12-20").unwrap();
+        let provenance = |source: &str, kind: &str| BaseUrlProvenance {
+            source: source.to_string(),
+            confidence: "high".to_string(),
+            verified_at: Some(1_700_000_000),
+            kind: kind.to_string(),
+            evidence_url: None,
+            probe: None,
+            alternates: Vec::new(),
+        };
+        let discoveries: BTreeMap<String, Discovery> = [
+            (
+                "groq".to_string(),
+                Discovery {
+                    provider_id: "groq".to_string(),
+                    base_url: Some("https://api.groq.com/openai/v2".to_string()),
+                    provenance: provenance("ts-registry", "api-root"),
+                    anonymous_api_key: None,
+                },
+            ),
+            (
+                "duckduckgo-web".to_string(),
+                Discovery {
+                    provider_id: "duckduckgo-web".to_string(),
+                    base_url: Some("https://duck.ai/duckchat/v1/chat".to_string()),
+                    provenance: provenance("ts-registry", "executor"),
+                    anonymous_api_key: None,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let warnings =
+            apply_discovery_to_overlay(&mut overlay, &baseline, None, None, &discoveries, true);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let diff = diff_catalog(&baseline, None, &overlay, None);
+        let changed = diff["providersChanged"].as_array().unwrap();
+        let groq = changed.iter().find(|p| p["providerId"] == "groq").unwrap();
+        assert!(
+            groq["changes"].as_array().unwrap().iter().any(|c| {
+                c["field"] == "baseUrl" && c["to"] == "https://api.groq.com/openai/v2"
+            }),
+            "{groq}"
+        );
+        let ddg = changed
+            .iter()
+            .find(|p| p["providerId"] == "duckduckgo-web")
+            .unwrap();
+        let fields: Vec<&str> = ddg["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["field"].as_str().unwrap())
+            .collect();
+        assert!(fields.contains(&"baseUrl"), "{ddg}");
+        assert!(fields.contains(&"tosReason"), "{ddg}");
+        assert!(fields.contains(&"tosEvidenceUrl"), "{ddg}");
+
+        // Merged view carries the verdicts; local base-URL override
+        // would have blocked the fold-in entirely.
+        let merged = merge(&baseline, Some(&overlay), None);
+        let ddg = merged.providers.iter().find(|p| p.id == "duckduckgo-web").unwrap();
+        assert!(ddg.tos_reason.as_deref().unwrap().contains("Duck.ai"));
+        assert_eq!(
+            ddg.base_url_provenance.as_ref().map(|p| p.kind.as_str()),
+            Some("executor")
+        );
     }
 
     #[test]
