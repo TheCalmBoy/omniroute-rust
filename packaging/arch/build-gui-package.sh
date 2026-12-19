@@ -30,8 +30,8 @@ pkgfile="$(find "$gui_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -qui
 test -n "$pkgfile"
 namcap "$gui_dir/PKGBUILD" "$pkgfile"
 runuser -u builder -- bash -c 'cd "$1" && makepkg --printsrcinfo > .SRCINFO' _ "$gui_dir"
-# Install smoke test: --nodeps because omniroute-rust-bin is not in the
+# Install smoke test: -dd because omniroute-rust-bin is not in the
 # official repos; the release attaches both packages together.
-pacman -U --noconfirm --nodeps "$pkgfile"
+pacman -U --noconfirm -dd "$pkgfile"
 test -x /usr/bin/omniroute-gui
 test -f /usr/share/applications/omniroute-gui.desktop

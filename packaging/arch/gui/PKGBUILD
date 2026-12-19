@@ -10,7 +10,8 @@ pkgdesc='OmniRoute desktop shell (Tauri window, tray, gateway supervisor)'
 arch=('x86_64')
 url='https://github.com/TheCalmBoy/omniroute-rust'
 license=('MIT')
-depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'omniroute-rust-bin')
+depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'dbus' 'libsoup3'
+         'hicolor-icon-theme' 'omniroute-rust-bin')
 makedepends=('rust' 'cargo')
 options=('!lto')
 
