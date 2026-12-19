@@ -90,29 +90,39 @@ fn bad_request(message: String) -> Response {
 pub fn sample_to_messages(sample: &str) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
     let mut role = "user".to_string();
+    // `[assistant reasoning]` is a reasoning field, not assistant
+    // prose: LRC trims `reasoning_content`, so parsing it as plain
+    // content made reasoning trim un-previewable and the sample's
+    // reasoning sections untouchable under every profile.
+    let mut reasoning = false;
     let mut buf = String::new();
-    let flush = |messages: &mut Vec<Value>, role: &str, buf: &mut String| {
+    let flush = |messages: &mut Vec<Value>, role: &str, reasoning: bool, buf: &mut String| {
         let text = buf.trim().to_string();
         if !text.is_empty() {
-            messages.push(json!({"role": role, "content": text}));
+            if reasoning {
+                messages.push(json!({"role": "assistant", "content": "", "reasoning_content": text}));
+            } else {
+                messages.push(json!({"role": role, "content": text}));
+            }
         }
         buf.clear();
     };
     for line in sample.lines() {
         let marker = [
-            ("[system]", "system"),
-            ("[user]", "user"),
-            ("[assistant reasoning]", "assistant"),
-            ("[assistant]", "assistant"),
-            ("[tool result]", "tool"),
-            ("[tool]", "tool"),
+            ("[system]", "system", false),
+            ("[user]", "user", false),
+            ("[assistant reasoning]", "assistant", true),
+            ("[assistant]", "assistant", false),
+            ("[tool result]", "tool", false),
+            ("[tool]", "tool", false),
         ]
         .into_iter()
-        .find(|(prefix, _)| line.starts_with(prefix));
+        .find(|(prefix, _, _)| line.starts_with(prefix));
         match marker {
-            Some((prefix, next_role)) => {
-                flush(&mut messages, &role, &mut buf);
+            Some((prefix, next_role, next_reasoning)) => {
+                flush(&mut messages, &role, reasoning, &mut buf);
                 role = next_role.to_string();
+                reasoning = next_reasoning;
                 buf.push_str(line[prefix.len()..].trim_start());
                 buf.push('\n');
             }
@@ -122,7 +132,7 @@ pub fn sample_to_messages(sample: &str) -> Vec<Value> {
             }
         }
     }
-    flush(&mut messages, &role, &mut buf);
+    flush(&mut messages, &role, reasoning, &mut buf);
     if messages.is_empty() {
         messages.push(json!({"role": "user", "content": sample}));
     }
@@ -158,9 +168,21 @@ pub fn messages_to_sample(messages: &[Value]) -> String {
                 Some(other) => other.to_string(),
                 None => String::new(),
             };
-            // Tool calls retired by LRC live outside `content`; surface
-            // them so the preview shows what the model would still see.
-            let mut text = format!("[{label}] {content}");
+            // Reasoning lives outside `content` too; render it under
+            // its own marker so a trimmed/elided reasoning field is
+            // visible in the after pane, not silently missing.
+            let reasoning = m
+                .get("reasoning_content")
+                .or_else(|| m.get("reasoning"))
+                .and_then(|r| r.as_str())
+                .unwrap_or("");
+            let mut text = if !reasoning.is_empty() && content.trim().is_empty() {
+                format!("[assistant reasoning] {reasoning}")
+            } else if !reasoning.is_empty() {
+                format!("[assistant reasoning] {reasoning}\n\n[{label}] {content}")
+            } else {
+                format!("[{label}] {content}")
+            };
             if let Some(calls) = m.get("tool_calls").and_then(|c| c.as_array()) {
                 for call in calls {
                     if let Some(args) = call
@@ -376,6 +398,115 @@ fn preview_config(
     Ok(c)
 }
 
+/// Why an LRC stage saved 0 on this sample, in plain words with the
+/// actual gates and this sample's numbers. A bare "made no change"
+/// reads as "compression is broken" when the truth is usually that
+/// everything shrinkable sits under a threshold: the newest turns
+/// are verbatim, small tool results are left alone, and balanced
+/// never touches prose.
+fn lrc_no_change_warning(
+    messages: &[Value],
+    config: &crate::compression::CompressionConfig,
+    stage: &str,
+) -> String {
+    let profile = stage
+        .strip_prefix("lrc:")
+        .and_then(crate::compression::lrc::Profile::parse);
+    let cfg = config.lrc_config_with_profile(profile);
+    fn role<'a>(m: &'a Value) -> &'a str {
+        m.get("role").and_then(|r| r.as_str()).unwrap_or("")
+    }
+    let assistant_turns = messages.iter().filter(|m| role(m) == "assistant").count();
+    // Same verbatim window as the engine: from the N-th-last
+    // assistant message onwards nothing is touched.
+    let recent_start = if cfg.recent_turns == 0 {
+        0
+    } else {
+        let mut turns = 0usize;
+        let mut start = messages.len();
+        for (i, m) in messages.iter().enumerate().rev() {
+            if role(m) == "assistant" {
+                turns += 1;
+                if turns >= cfg.recent_turns {
+                    start = i;
+                    break;
+                }
+            }
+        }
+        start
+    };
+    let old = &messages[..recent_start];
+    let old_tool_texts: Vec<&str> = old
+        .iter()
+        .filter(|m| matches!(role(m), "tool" | "function"))
+        .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
+        .collect();
+    let largest_old_tool_tokens = old_tool_texts
+        .iter()
+        .map(|t| (t.chars().count() / 4) as i64)
+        .max()
+        .unwrap_or(0);
+    let mut seen = std::collections::HashSet::new();
+    let duplicate_old_results = old_tool_texts
+        .iter()
+        .filter(|t| !seen.insert(**t))
+        .count();
+    let old_reasoning = old
+        .iter()
+        .filter(|m| {
+            m.get("reasoning_content")
+                .or_else(|| m.get("reasoning"))
+                .and_then(|r| r.as_str())
+                .is_some_and(|r| !r.trim().is_empty())
+        })
+        .count();
+    let has_tool_calls = messages
+        .iter()
+        .any(|m| m.get("tool_calls").and_then(|c| c.as_array()).is_some_and(|c| !c.is_empty()));
+
+    let mut reasons: Vec<String> = Vec::new();
+    if assistant_turns <= cfg.recent_turns {
+        reasons.push(format!(
+            "the whole sample is inside the newest {} assistant turns, which are kept verbatim",
+            cfg.recent_turns
+        ));
+    } else {
+        if old_tool_texts.is_empty() {
+            reasons.push("there is no tool output older than the verbatim window".to_string());
+        } else if largest_old_tool_tokens < cfg.filter.min_block_tokens
+            && duplicate_old_results == 0
+        {
+            reasons.push(format!(
+                "old tool results are all under the ~{}-token filter minimum (largest ~{} tokens) with no exact duplicates over {} chars to dedupe",
+                cfg.filter.min_block_tokens,
+                largest_old_tool_tokens,
+                crate::compression::lrc::DEDUPE_MIN_CHARS
+            ));
+        }
+        if old_reasoning == 0 {
+            reasons.push("there is no old reasoning to trim".to_string());
+        }
+    }
+    if !cfg.dedupe_results {
+        reasons.push("duplicate-result removal is off in these settings".to_string());
+    }
+    if !cfg.trim_assistant_text {
+        reasons.push(format!(
+            "{} leaves assistant prose and user text verbatim",
+            stage
+        ));
+    }
+    if !has_tool_calls {
+        reasons.push(
+            "the sample has no tool definitions or tool-call arguments to shrink".to_string(),
+        );
+    }
+    format!(
+        "{stage} made no change on this sample: {}. Load the gateway sample or paste a longer conversation with older tool output to see it work.",
+        reasons.join("; ")
+    )
+}
+
 fn savings_percent(before: i64, after: i64) -> f64 {
     if before > 0 {
         ((before - after) as f64 / before as f64 * 10000.0).round() / 100.0
@@ -535,6 +666,8 @@ pub async fn compression_preview(
                     "rtk made no change on this sample — it only caps tool results over {} lines (rtk_max_lines)",
                     config.rtk_max_lines
                 )
+            } else if report.stage.starts_with("lrc") {
+                lrc_no_change_warning(&messages, &config, &report.stage)
             } else {
                 format!("{} made no change on this sample", report.stage)
             });
@@ -618,6 +751,65 @@ mod tests {
         assert_eq!(config.lrc_recent_turns, Some(9));
     }
     #[test]
+    fn reasoning_marker_parses_as_reasoning_field() {
+        // Regression: [assistant reasoning] used to become plain
+        // assistant content, which LRC reasoning trim never touches.
+        let sample = "[user] hi\n\n[assistant reasoning] thinking hard about it\n\n[assistant] done";
+        let messages = sample_to_messages(sample);
+        assert_eq!(messages[1]["reasoning_content"], "thinking hard about it");
+        assert_eq!(messages[1]["content"], "");
+        let rendered = messages_to_sample(&messages);
+        assert!(rendered.contains("[assistant reasoning] thinking hard about it"), "{rendered}");
+    }
+
+    #[test]
+    fn repeated_short_sample_saves_under_balanced() {
+        // Regression (Pedro's screenshot): the dashboard sample pasted
+        // repeatedly showed ~31,846 tokens and lrc:balanced saved 0 —
+        // tool results sat under the dedupe/filter gates and reasoning
+        // was plain content. Repeated content must now save.
+        let block = "[user] The dashboard feels slow, can you look into it please?\n\n\
+            [assistant reasoning] Probably a max-width container in the CSS. I should check the content cap, then how presets map to engines, then decide what to change before touching anything at all.\n\n\
+            [tool result] $ grep -rn max-width src/dashboard/ui.css\nsrc/dashboard/ui.css:67:  --ui-content-max: 1120px;\nsrc/dashboard/ui.css:92:  max-width: var(--ui-content-max);\n$ npm test\nPASS src/providers.test.js (14 tests)\nPASS src/compression.test.js (22 tests)\nTests: 36 passed, 36 total\n\n\
+            [assistant] Found it: every page is capped at 1120px.\n\n";
+        let sample = block.repeat(12);
+        let base = crate::compression::CompressionConfig::default();
+        let config = preview_config(
+            &base,
+            &json!({"enabled": true, "pipeline": ["lrc:balanced"]}),
+            true,
+        )
+        .unwrap();
+        let body = json!({"messages": sample_to_messages(&sample)});
+        let applied = crate::compression::apply(&body, &config, None);
+        assert_eq!(applied.pipeline.len(), 1);
+        assert!(
+            applied.pipeline[0].compressed_tokens < applied.pipeline[0].original_tokens,
+            "repeated sample must save under balanced: {:?}",
+            applied.pipeline[0]
+        );
+    }
+
+    #[test]
+    fn lrc_no_change_warning_names_the_gates() {
+        let base = crate::compression::CompressionConfig::default();
+        // Short sample: everything inside the verbatim window.
+        let short = sample_to_messages("[user] hi\n\n[assistant] hello\n\n[user] thanks");
+        let warning = lrc_no_change_warning(&short, &base, "lrc:balanced");
+        assert!(warning.contains("newest 3 assistant turns"), "{warning}");
+        assert!(warning.contains("leaves assistant prose"), "{warning}");
+        // Old but tiny tool output: filter minimum is the reason.
+        let mut sample = String::from("[user] go\n\n[assistant] running\n\n[tool result] ok: 3 passed\n");
+        for _ in 0..5 {
+            sample.push_str("\n\n[user] go\n\n[assistant] ok");
+        }
+        let messages = sample_to_messages(&sample);
+        let warning = lrc_no_change_warning(&messages, &base, "lrc:balanced");
+        assert!(warning.contains("filter minimum"), "{warning}");
+        assert!(warning.contains("gateway sample"), "{warning}");
+    }
+
+    #[test]
     fn fixture_sample_actually_triggers_rtk() {
         // Regression: the old dashboard sample's ~9-line tool result
         // was under RTK's 120-line cap, so preview showed 0%.
@@ -644,6 +836,20 @@ mod tests {
         assert!(
             applied.pipeline[0].compressed_tokens < applied.pipeline[0].original_tokens,
             "rtk stage must save tokens on the fixture: {:?}",
+            applied.pipeline[0]
+        );
+        // The fixture is now the dashboard's default sample, so the
+        // default profile alone must demonstrate savings too.
+        let config = preview_config(
+            &base,
+            &json!({"enabled": true, "pipeline": ["lrc:balanced"]}),
+            true,
+        )
+        .unwrap();
+        let applied = crate::compression::apply(&body, &config, None);
+        assert!(
+            applied.pipeline[0].compressed_tokens < applied.pipeline[0].original_tokens,
+            "lrc:balanced must save tokens on the fixture: {:?}",
             applied.pipeline[0]
         );
     }

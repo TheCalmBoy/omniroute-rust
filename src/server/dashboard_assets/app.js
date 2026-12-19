@@ -1782,10 +1782,17 @@ PAGES.compression = {
       const pv = $('cp-preview-text');
       if (pv && !pv.dataset.wired) {
         pv.dataset.wired = '1';
-        pv.value = SAMPLE;
+        // Default to the gateway sample: its long tool output and
+        // later turns actually trigger RTK/LRC, so the first preview
+        // demonstrates savings. The short built-in SAMPLE sits under
+        // every engine's threshold (recent-turns window, tool-output
+        // minimums) and previews an honest but useless 0 — it stays
+        // only as a fallback for older gateways that send no sample.
+        const defaultSample = (typeof c.preview_sample === 'string' && c.preview_sample) ? c.preview_sample : SAMPLE;
+        pv.value = defaultSample;
         const engSel = $('cp-preview-engine');
         if (engSel) engSel.value = 'current';
-        $('cp-preview-reset').addEventListener('click', () => { pv.value = SAMPLE; $('cp-preview-result').innerHTML = ''; $('cp-preview-out').textContent = ''; });
+        $('cp-preview-reset').addEventListener('click', () => { pv.value = defaultSample; $('cp-preview-result').innerHTML = ''; $('cp-preview-out').textContent = ''; });
         const ENGINE_LABEL = { current: 'Current stack', lrc: 'History (LRC) alone', standard: 'Caveman alone', rtk: 'RTK alone', off: 'Off (baseline)' };
         // The config the page would Save: pipeline stage specs when stages
         // are stacked, else the single default mode, auto-trigger included.
