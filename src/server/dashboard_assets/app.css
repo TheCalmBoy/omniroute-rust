@@ -111,8 +111,21 @@ a { color: var(--color-accent); text-decoration: none; }
   position: sticky;
   top: 0;
   height: 100vh;
+  /* Only the nav scrolls. The whole aside used to scroll, so the footer
+     (Restart / Stop / Settings gear) sat at the end of the scroll area
+     with the scrollbar over it — the gear was literally unclickable. */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+.sb-head, .sb-search, .sb-actions { flex: 0 0 auto; }
+#sidebar-nav {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  padding: 0 0 24px;
+  scrollbar-gutter: stable;
+  padding-bottom: 12px;
 }
 /* sidebar header — parity: Sidebar.tsx (size-8 gradient box + name + version) */
 .sb-head {
@@ -510,9 +523,10 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
 .grp-toggle .dotmark { width: 6px; height: 6px; border-radius: 50%; background: var(--color-primary); }
 .grp-items.collapsed { display: none; }
 /* ── sidebar footer service actions (sidebar.restart / sidebar.shutdown) ── */
-.sb-actions { display: flex; gap: 8px; padding: 12px; margin-top: 10px; border-top: 1px solid var(--color-border); }
+.sb-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px; border-top: 1px solid var(--color-border); background: var(--color-sidebar); }
 .sb-actions button {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1074,7 +1088,16 @@ html[data-theme="light"] .ch-page .s-err { color: var(--bad); }
 /* sidebar search icon never overlaps typed text; footer Settings recovery */
 .sb-search input { padding-left: 34px !important; box-sizing: border-box; }
 .sb-search::before { z-index: 1; line-height: 1; }
-.sb-actions a { display: inline-flex; align-items: center; gap: 6px; color: inherit; text-decoration: none; }
+/* Settings gets its own full-width footer row: squeezed beside Restart/Stop
+   it overflowed under the sidebar scrollbar and could not be clicked. */
+.sb-actions a {
+  flex: 1 1 100%;
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 7px 8px; min-width: 0;
+  border: 1px solid var(--color-border); border-radius: var(--radius-control);
+  color: var(--color-text-main); text-decoration: none; font-size: 11.5px;
+}
+.sb-actions a:hover { background: rgba(var(--accent-rgb), 0.12); color: var(--color-primary); }
 .search-wrap input { padding-left: 34px !important; box-sizing: border-box; }
 .ui-search .material-symbols-outlined { flex: 0 0 16px; }
 .ui-search input { min-width: 0; }
