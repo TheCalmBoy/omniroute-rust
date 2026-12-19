@@ -2578,7 +2578,10 @@ pub async fn combos_upsert(
     // Echo the expanded step list: a step may name another combo or an
     // `auto/*` virtual combo, and the operator needs to see what that resolves
     // to right now (an empty list means every step was unknown or hidden).
-    let resolved: Vec<String> = crate::router::combo::resolve_candidates(&state, &saved.name)
+    let resolved: Vec<String> = {
+        let _preview = crate::router::combo::PreviewGuard::enter();
+        crate::router::combo::resolve_candidates(&state, &saved.name)
+    }
         .iter()
         .map(|candidate| format!("{}/{}", candidate.provider, candidate.model))
         .collect();
@@ -3034,7 +3037,10 @@ pub async fn combo_studio(
     let combos: Vec<serde_json::Value> = names
         .iter()
         .map(|name| {
-            let candidates = crate::router::combo::resolve_candidates(&state, name);
+            let candidates = {
+                let _preview = crate::router::combo::PreviewGuard::enter();
+                crate::router::combo::resolve_candidates(&state, name)
+            };
             let chain: Vec<serde_json::Value> = candidates
                 .iter()
                 .map(|c| {
@@ -3092,7 +3098,10 @@ pub async fn routing_trace(
     let live = state.provider_runtime_snapshot();
     let mut traces = Vec::new();
     for e in state.request_log_snapshot(limit) {
-        let candidates = crate::router::combo::resolve_candidates(&state, &e.model);
+        let candidates = {
+            let _preview = crate::router::combo::PreviewGuard::enter();
+            crate::router::combo::resolve_candidates(&state, &e.model)
+        };
         let chain: Vec<serde_json::Value> = candidates
             .iter()
             .take(6)

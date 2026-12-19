@@ -16,7 +16,10 @@ pub fn context_length_for(provider: &str, model: &str) -> i64 {
 
 fn visible_combo_candidates(state: &AppState, name: &str) -> Vec<crate::router::combo::Candidate> {
     let connected = state.providers_with_keys();
-    crate::router::combo::resolve_candidates(state, name)
+    {
+        let _preview = crate::router::combo::PreviewGuard::enter();
+        crate::router::combo::resolve_candidates(state, name)
+    }
         .iter()
         .filter(|candidate| {
             connected.iter().any(|provider| provider == &candidate.provider)

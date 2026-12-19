@@ -1254,6 +1254,15 @@ pub fn apply_connection(
         )
         .map_err(|e| format!("connection '{}' has an invalid baseUrl: {e}", conn.id))?;
     }
+    // Per-account egress: validate on every write (create and PATCH share
+    // this path). A masked display value (`http://user:****@host`, the
+    // shape a GET returns) is refused fail-closed: storing it would
+    // silently replace the real exit with one that can never dial.
+    // Clearing (`proxy_url: null`) always passes, so an account already
+    // carrying a masked value can be repaired in the same PATCH.
+    conn.proxy_url =
+        crate::server::providers_admin::validate_proxy_url_of(conn.proxy_url.as_deref())
+            .map_err(|e| format!("connection '{}' has an invalid proxy_url: {e}", conn.id))?;
     // Search tag: normalize to the canonical kind id, reject unknown
     // tags at write time instead of silently never matching.
     if let Some(tag) = conn.search_provider.take() {
