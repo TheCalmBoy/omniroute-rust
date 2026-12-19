@@ -83,6 +83,27 @@
 .pv2-acct-top{display:flex;gap:var(--sp-2);align-items:flex-start}
 .pv2-uq{display:grid;gap:var(--sp-3)} .pv2-uq table{width:100%;border-collapse:collapse;font-size:var(--fs-2)} .pv2-uq th,.pv2-uq td{padding:6px 8px;border-bottom:1px solid var(--table-cell-border);text-align:left;vertical-align:top} .pv2-uq td.num,.pv2-uq th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .pv2-uq .mono{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .pv2-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--table-cell-border)}
+.pv2-desc{margin:0;font-size:var(--fs-2);line-height:1.45;color:var(--color-text-muted);display:-webkit-box;-webkit-line-clamp:3;line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;min-height:calc(1.45em * 3)}
+.pv2-desc-empty{font-style:italic}
+.pv2-tile .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-cat-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-3);margin-top:var(--sp-3)}
+.pv2-cat-tile{align-content:start}
+.pv2-quota{font-size:var(--fs-2);color:var(--color-text-main);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-quota span{color:var(--color-text-muted)}
+.pv2-chiprow{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:var(--sp-2)}
+.pv2-chiprow .pv2-chip-label{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--color-text-muted);font-weight:650;margin-right:2px}
+.pv2-fchip{border:1px solid var(--color-border);background:transparent;color:var(--color-text-muted);border-radius:999px;padding:4px 10px;font:inherit;font-size:var(--fs-2);font-weight:600;cursor:pointer;min-height:28px}
+.pv2-fchip:hover{color:var(--color-text-main);border-color:var(--color-primary)}
+.pv2-fchip[aria-pressed="true"]{color:var(--color-primary);border-color:var(--color-primary);background:var(--ci-color-accent-surface-subtle)}
+.pv2-fchip .n{opacity:.65;font-weight:500;margin-left:4px;font-variant-numeric:tabular-nums}
+.pv2-cat-tools{display:flex;flex-wrap:wrap;gap:var(--sp-2);align-items:center;margin-top:var(--sp-3)}
+.pv2-modal-scrim{position:fixed;inset:0;z-index:80;background:rgba(5,7,11,.62);display:flex;align-items:flex-start;justify-content:center;padding:6vh 16px 16px;overflow:auto}
+.pv2-modal{width:min(640px,100%);background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--r-3);box-shadow:0 24px 60px rgba(0,0,0,.5);padding:var(--sp-4);display:grid;gap:var(--sp-3)}
+.pv2-modal h2{margin:0;font-size:var(--fs-5)}
+.pv2-modal .pv2-desc{-webkit-line-clamp:unset;line-clamp:unset;min-height:0}
+.pv2-modal-models{max-height:220px;overflow:auto;display:grid;gap:4px;font-size:var(--fs-2)}
+.pv2-known summary{cursor:pointer;list-style:none}
+.pv2-known summary::-webkit-details-marker{display:none}
 @media(max-width:700px){.pv2-row{grid-template-columns:auto minmax(0,1fr)}.pv2-acts{grid-column:2;justify-content:flex-start}.pv2-metrics{grid-template-columns:repeat(2,1fr)}.pv2-xrow{grid-template-columns:1fr}}
 `;
   if (typeof window.uiStyle === 'function') { try { window.uiStyle('providers', CSS); } catch (e) {} }
@@ -175,6 +196,15 @@
       const [pop, setPop] = useState(false); const [detail, setDetail] = useState(null);
       const [drawer, setDrawer] = useState(null); const [busy, setBusy] = useState('');
       const [addShow, setAddShow] = useState(48); const [addTag, setAddTag] = useState('');
+      // Free-provider catalog (#159 backend): browsable with no search term,
+      // facet chips carry counts, grid pages with limit/offset. State lives
+      // in App (not a child component) so typing in the page search cannot
+      // remount the catalog and wipe its filters.
+      const [cat, setCat] = useState({ loading:true, error:null, providers:[], facets:null,
+        total:0, hasMore:false, offset:0, moreBusy:false });
+      const [catF, setCatF] = useState({ q:'', cats:[], caps:[], tags:[], key:'', card:'',
+        sort:'category', status:'active', hideConnected:false });
+      const [onboard, setOnboard] = useState(null);
       const idx = new Map(data.catalog.map((p) => [p.id, p]));
       const meta = (id) => idx.get(id) || data.compat.find((n) => n.id === id)
         || { id, name:id, icon:'dns', capabilityTags:[], models:[] };
@@ -219,6 +249,43 @@
       const ProvIcon = ({ p }) => (p.iconText || BAD_ICONS.has(p.icon))
         ? html`<span class="pv2-logo-text" aria-hidden="true">${p.iconText || (p.name || p.id || '?').slice(0, 2)}</span>`
         : html`<${Icon} name=${p.icon || 'dns'} />`;
+      // ── free-catalog display helpers (#159 structured fields) ──────────
+      // Unknown stays unknown: null quota/card/baseUrl render as an honest
+      // "not published", never as zero / no-card / a guessed URL.
+      const fmtCompactN = (v) => { const n = num(v);
+        if (n >= 1e9) return (n / 1e9).toFixed(n % 1e9 ? 1 : 0) + 'B';
+        if (n >= 1e6) return (n / 1e6).toFixed(n % 1e6 ? 1 : 0) + 'M';
+        if (n >= 1e3) return (n / 1e3).toFixed(n % 1e3 ? 1 : 0) + 'K';
+        return String(n); };
+      const quotaParts = (p) => { const q = (p && p.quota) || {}; const out = [];
+        if (q.tokensPerDay != null) out.push(fmtCompactN(q.tokensPerDay) + ' tokens/day');
+        if (q.tokensPerMonth != null) out.push(fmtCompactN(q.tokensPerMonth) + ' tokens/month');
+        if (q.tokensPerMinute != null) out.push(fmtCompactN(q.tokensPerMinute) + ' tokens/min');
+        if (q.requestsPerDay != null) out.push(fmtCompactN(q.requestsPerDay) + ' req/day');
+        if (q.requestsPerHour != null) out.push(fmtCompactN(q.requestsPerHour) + ' req/hour');
+        if (q.requestsPerMinute != null) out.push(fmtCompactN(q.requestsPerMinute) + ' req/min');
+        if (q.neuronsPerDay != null) out.push(fmtCompactN(q.neuronsPerDay) + ' neurons/day');
+        if (q.creditTokens != null) out.push(fmtCompactN(q.creditTokens) + ' credit tokens (one-time)');
+        return out; };
+      const quotaLine = (p) => { const parts = quotaParts(p);
+        if (parts.length) return parts.join(' · ') + (((p.quota || {}).sharedPool) ? ' · shared pool' : '')
+          + (((p.quota || {}).uncertain) ? ' · uncertain' : '');
+        return ((p && p.quota && p.quota.unknownReason) || 'Quota not published'); };
+      const resetLine = (p) => { const r = arr(p && p.quota && p.quota.resetPeriods);
+        return r.length ? 'Resets ' + r.join(' / ') : 'Reset period not published'; };
+      const cardLine = (p) => p && p.cardRequired === true ? 'Card required'
+        : p && p.cardRequired === false ? 'No card required' : 'Card requirement unknown';
+      const keyLine = (p) => p && p.keyRequired === true ? 'API key required'
+        : p && p.keyRequired === false ? 'No key needed' : 'Key requirement unknown';
+      const baseLine = (p) => (p && p.resolvedBaseUrl)
+        ? p.resolvedBaseUrl + (p.resolvedBaseUrlSource ? ' (' + p.resolvedBaseUrlSource + ')' : '')
+        : ((p && p.baseUrlUnknownReason) || 'Base URL not catalogued — asked for when adding');
+      const catTone = (c) => (c === 'permanent' || c === 'keyless') ? 'ok'
+        : (c === 'credits' || c === 'trial') ? 'warn' : '';
+      const catLabel = (c) => ({ permanent:'permanent free', keyless:'keyless', credits:'credits',
+        trial:'trial', unknown:'free terms unknown' }[c] || c || 'unknown');
+      const tagLabel = (t) => String(t).replace(/^gate:/, 'gate: ').replace(/^tos:/, 'ToS: ')
+        .replace(/^modality:/, '');
 
       async function load() {
         setData((d) => ({ ...d, loading:true, error:null }));
@@ -256,6 +323,67 @@
           if (window.__dashboardProviderDetail) setDetail(String(window.__dashboardProviderDetail));
           delete window.__dashboardProviderDetail;
         } catch (e) {} load(); }, []);
+      // Catalog browsing: no search term required — the first page loads on
+      // mount, chips/search/sort refetch from offset 0, Show more appends.
+      const catalogQuery = (f, offset) => { const qs = new URLSearchParams({
+          includeModels:'false', limit:'24', offset:String(offset), sort:f.sort, status:f.status });
+        if (f.q.trim()) qs.set('search', f.q.trim());
+        if (f.cats.length) qs.set('category', f.cats.join(','));
+        if (f.caps.length) qs.set('capability', f.caps.join(','));
+        if (f.tags.length) qs.set('tag', f.tags.join(','));
+        if (f.key) qs.set('keyRequired', f.key);
+        if (f.card) qs.set('cardRequired', f.card);
+        if (f.hideConnected) qs.set('connected', 'false');
+        return '/v1/free-catalog?' + qs.toString(); };
+      const loadCatalog = async (f, offset, append) => {
+        if (append) setCat((c) => ({ ...c, moreBusy:true }));
+        else setCat((c) => ({ ...c, loading:true, error:null }));
+        try {
+          const d = await api(catalogQuery(f, offset));
+          const meta2 = (d && d.meta) || {};
+          setCat((c) => ({ loading:false, error:null, moreBusy:false,
+            providers: append ? c.providers.concat(arr(d && d.providers)) : arr(d && d.providers),
+            facets: meta2.facets || c.facets, total: num(meta2.totalCount),
+            hasMore: !!meta2.hasMore, offset }));
+        } catch (e) {
+          setCat((c) => ({ ...c, loading:false, moreBusy:false,
+            error:(e && e.message) || String(e) })); } };
+      useEffect(() => { const t = setTimeout(() => loadCatalog(catF, 0, false), 200);
+        return () => clearTimeout(t); }, [JSON.stringify(catF)]);
+      const toggleIn = (list, v) => list.includes(v) ? list.filter((x) => x !== v) : list.concat(v);
+      // One-click onboarding, directly: a keyless provider with a known base
+      // URL adds in one click from the card, no dialog at all. Anything that
+      // needs a key or a base URL opens the focused onboarding dialog —
+      // never the generic provider drawer, and no prefix field upfront
+      // (the backend registry owns the default prefix).
+      const onboardAdd = async (p, body) => {
+        const r = await api('/v1/free-catalog/providers/' + encodeURIComponent(p.id)
+          + '/onboarding/add', { method:'POST',
+            headers:{ 'content-type':'application/json' }, body: JSON.stringify(body || {}) });
+        await load(); loadCatalog(catF, 0, false);
+        return r; };
+      const catalogAddClick = (p) => {
+        if (p.status === 'discontinued') return;
+        if (p.authType === 'oauth' || p.authType === 'cookie') { openDetail(p.id); return; }
+        if (p.keyRequired === false && p.resolvedBaseUrl) {
+          act('cat-add-' + p.id, async () => {
+            const r = await onboardAdd(p, {});
+            const counts = (r && r.probeBudget && r.probeBudget.counts) || {};
+            say((p.name || p.id) + ' added — ' + arr(r && r.connection && r.connection.models).length
+              + ' models' + (counts.verified ? ', ' + counts.verified + ' verified' : '')); });
+          return; }
+        setOnboard({ p, mode:'add', detail:null, detailLoading:false, key:'',
+          base:p.resolvedBaseUrl || '', probe:true, busy:false, error:'', result:null }); };
+      const catalogDetailClick = async (p) => {
+        setOnboard({ p, mode:'detail', detail:null, detailLoading:true, key:'',
+          base:p.resolvedBaseUrl || '', probe:true, busy:false, error:'', result:null });
+        try {
+          const d = await api('/v1/free-catalog/providers/' + encodeURIComponent(p.id));
+          setOnboard((o) => o && o.p.id === p.id
+            ? { ...o, detail:(d && d.provider) || null, detailLoading:false } : o);
+        } catch (e) {
+          setOnboard((o) => o && o.p.id === p.id
+            ? { ...o, detailLoading:false, error:(e && e.message) || String(e) } : o); } };
       const groups = (() => { const by = new Map();
         data.conns.forEach((c) => { if (!by.has(c.provider)) by.set(c.provider, []); by.get(c.provider).push(c); });
         const out = [];
@@ -361,7 +489,8 @@
                   <${Button} variant="ghost" sm onClick=${() => setPop(false)}>Done<//></div>
               </div>`}
             </span><${Spacer} />
-            <${Button} variant="primary" icon="add" onClick=${() => setDrawer({ kind:'provider' })}>Add provider<//>
+            <${Button} variant="primary" icon="add" title="Custom provider — catalog providers add directly from their card below"
+              onClick=${() => setDrawer({ kind:'provider', source:'custom' })}>Add custom provider<//>
           <//>
           ${data.loading ? html`<${Skeleton} rows=${4} label="Loading providers" />`
             : data.error ? html`<${ErrorBox} message=${'Could not load providers — ' + data.error} onRetry=${load} />`
@@ -388,13 +517,269 @@
             </tbody></table></div>`
           : html`<${Empty} icon="info" text="No active connection in this group." />`}
         <//>`}
+        ${onboard && OnboardModal()}
       </div>`;
 
+      function CatalogSection() {
+        const facets = cat.facets || {};
+        const fcount2 = catF.cats.length + catF.caps.length + catF.tags.length
+          + (catF.key ? 1 : 0) + (catF.card ? 1 : 0) + (catF.q.trim() ? 1 : 0)
+          + (catF.status !== 'active' ? 1 : 0) + (catF.hideConnected ? 1 : 0);
+        const chip = (label, count, pressed, onClick) => html`
+          <button type="button" class="pv2-fchip" aria-pressed=${pressed ? 'true' : 'false'}
+            onClick=${onClick}>${label}${count != null ? html`<span class="n">${count}</span>` : null}</button>`;
+        const groupFor = (p) => groups.find((g) => g.id === p.id
+          || g.id === 'openai-compatible-' + p.id
+          || g.conns.some((c) => arr(p.connectionIds).includes(c.id)));
+        const tagChips = Object.entries(facets.tags || {})
+          .filter(([t]) => !['permanent','keyless','credits','trial','unknown','key-required',
+            'no-key','card-required','no-card','vision','thinking','tools'].includes(t))
+          .sort((a, b) => b[1] - a[1]).slice(0, 14);
+        const card = (p) => {
+          const grp = p.connected ? groupFor(p) : null;
+          const caps = p.capabilities || {};
+          const tags = arr(p.tags).filter((t) => !arr(p.categories).includes(t)).slice(0, 4);
+          const desc = p.description || 'No description in the catalog yet.';
+          const adding = busy === 'cat-add-' + p.id;
+          return html`<article class="pv2-tile pv2-cat-tile" key=${p.id} tabindex="0" role="button"
+              aria-label=${(p.name || p.id) + ' — catalog details'}
+              onClick=${(e) => { if (!e.target.closest('button, a')) catalogDetailClick(p); }}
+              onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault(); catalogDetailClick(p); } }}>
+            <div class="pv2-tile-top"><span class="pv2-logo">
+                <span class="pv2-logo-text" aria-hidden="true">${(p.name || p.id || '?').slice(0, 2)}</span></span>
+              <div class="pv2-grow"><h3 title=${p.id}>${p.name || p.id}</h3>
+                <span class="ui-small ui-muted">${keyLine(p)} · ${cardLine(p).toLowerCase()}</span></div>
+              ${p.status === 'discontinued'
+                ? html`<${Badge} tone="err">retired<//>`
+                : html`<${Badge} tone=${catTone(p.category)}>${catLabel(p.category)}<//>`}
+            </div>
+            <p class=${'pv2-desc' + (p.description ? '' : ' pv2-desc-empty')} title=${desc}>${desc}</p>
+            <div class="pv2-quota" title=${quotaLine(p) + ' · ' + resetLine(p)}>
+              ${quotaParts(p).length ? quotaLine(p) : html`<span>${quotaLine(p)}</span>`}</div>
+            <div class="pv2-chips">
+              ${p.connected && html`<${Badge} tone="ok" dot>connected<//>`}
+              ${caps.maxContext ? html`<${Badge} title="Largest known context window">ctx ${fmtCompactN(caps.maxContext)}<//>` : null}
+              ${caps.vision === true && html`<${Badge}>vision<//>`}
+              ${caps.thinking === true && html`<${Badge}>thinking<//>`}
+              ${caps.tools === true && html`<${Badge}>tools<//>`}
+              ${tags.map((t) => html`<${Badge} key=${t} title=${t}>${tagLabel(t)}<//>`)}
+              ${p.stale && html`<${Badge} tone="warn">stale data<//>`}
+            </div>
+            <div class="pv2-foot">
+              <span class="ui-small ui-muted">${num(p.activeModelCount)} free models · ${resetLine(p).toLowerCase()}</span>
+              ${grp
+                ? html`<${Button} variant="ghost" sm onClick=${() => openDetail(grp.id)}>Open<//>`
+                : p.status === 'discontinued'
+                  ? html`<${Button} variant="ghost" sm disabled>Retired<//>`
+                  : html`<${Button} variant="primary" sm icon="add" disabled=${adding}
+                      onClick=${() => catalogAddClick(p)}>${adding ? 'Adding…' : 'Add'}<//>`}
+            </div>
+          </article>`; };
+        return html`<section class="pv2-sec" aria-label="Free provider catalog">
+          <div class="pv2-sechead"><h2>Free provider catalog</h2>
+            <span class="ui-muted">${cat.total} providers</span></div>
+          <p class="ui-small ui-muted">Browse the whole catalog — no search needed. Chips narrow it;
+            Add onboards directly (discovery, probe, quota defaults), no setup drawer.
+            One account per provider; don't abuse free tiers.</p>
+          <div class="pv2-cat-tools">
+            <div class="pv2-search"><${Search} label="Search the free catalog"
+              placeholder="Search catalog providers, models…" value=${catF.q}
+              onInput=${(v) => setCatF({ ...catF, q:v })} /></div>
+            <select class="ui-select" aria-label="Sort catalog" value=${catF.sort} style="width:auto"
+              onChange=${(e) => setCatF({ ...catF, sort:e.currentTarget.value })}>
+              <option value="category">Best free terms first</option>
+              <option value="name">Name</option>
+              <option value="models">Most free models</option>
+              <option value="recent">Recently seen</option>
+            </select>
+            ${chip('Hide connected', null, catF.hideConnected,
+              () => setCatF({ ...catF, hideConnected:!catF.hideConnected }))}
+            ${chip('Include retired', null, catF.status !== 'active',
+              () => setCatF({ ...catF, status: catF.status === 'active' ? 'all' : 'active' }))}
+            ${fcount2 > 0 && html`<${Button} variant="ghost" sm
+              onClick=${() => setCatF({ q:'', cats:[], caps:[], tags:[], key:'', card:'',
+                sort:'category', status:'active', hideConnected:false })}>
+              Clear filters (${fcount2})<//>`}
+          </div>
+          <div class="pv2-chiprow" role="group" aria-label="Filter by free terms">
+            <span class="pv2-chip-label">Terms</span>
+            ${['permanent','keyless','credits','trial','unknown'].map((c) =>
+              chip(catLabel(c), (facets.categories || {})[c], catF.cats.includes(c),
+                () => setCatF({ ...catF, cats:toggleIn(catF.cats, c) })))}
+          </div>
+          <div class="pv2-chiprow" role="group" aria-label="Filter by capability, key and card">
+            <span class="pv2-chip-label">Can do</span>
+            ${['vision','thinking','tools','image','audio','video','embeddings'].map((c) =>
+              chip(c, (facets.capabilities || {})[c], catF.caps.includes(c),
+                () => setCatF({ ...catF, caps:toggleIn(catF.caps, c) })))}
+            <span class="pv2-chip-label">Key</span>
+            ${[['false','no key'],['true','key required'],['unknown','key unknown']].map(([v, label]) =>
+              chip(label, (facets.keyRequired || {})[v], catF.key === v,
+                () => setCatF({ ...catF, key: catF.key === v ? '' : v })))}
+            <span class="pv2-chip-label">Card</span>
+            ${[['false','no card'],['true','card required'],['unknown','card unknown']].map(([v, label]) =>
+              chip(label, (facets.cardRequired || {})[v], catF.card === v,
+                () => setCatF({ ...catF, card: catF.card === v ? '' : v })))}
+          </div>
+          ${tagChips.length > 0 && html`<div class="pv2-chiprow" role="group" aria-label="Filter by tag">
+            <span class="pv2-chip-label">Tags</span>
+            ${tagChips.map(([t, n]) => chip(tagLabel(t), n, catF.tags.includes(t),
+              () => setCatF({ ...catF, tags:toggleIn(catF.tags, t) })))}
+          </div>`}
+          ${cat.loading && !cat.providers.length
+            ? html`<${Skeleton} rows=${4} label="Loading free catalog" />`
+            : cat.error && !cat.providers.length
+              ? html`<${ErrorBox} message=${'Could not load the free catalog — ' + cat.error}
+                  onRetry=${() => loadCatalog(catF, 0, false)} />`
+              : !cat.providers.length
+                ? html`<${Empty} icon="search_off" text="No catalog provider matches these chips."
+                    action=${html`<${Button} variant="ghost"
+                      onClick=${() => setCatF({ q:'', cats:[], caps:[], tags:[], key:'', card:'',
+                        sort:'category', status:'active', hideConnected:false })}>Clear filters<//>`} />`
+                : html`<div>
+                    <div class="pv2-cat-grid">${cat.providers.map(card)}</div>
+                    <div class="pv2-pager" style="border-top:0">
+                      <span class="ui-small ui-muted">Showing ${cat.providers.length} of ${cat.total}</span>
+                      ${cat.hasMore && html`<${Button} variant="ghost" sm disabled=${cat.moreBusy}
+                        onClick=${() => loadCatalog(catF, cat.offset + 24, true)}>
+                        ${cat.moreBusy ? 'Loading…' : 'Show more'}<//>`}
+                    </div>
+                  </div>`}
+        </section>`;
+      }
+
+      function OnboardModal() {
+        const o = onboard; const p = o.detail || o.p;
+        const close = () => setOnboard(null);
+        const setO = (patch) => setOnboard((x) => x ? { ...x, ...patch } : x);
+        const needsKey = p.authType !== 'none' && p.keyRequired !== false;
+        const needsBase = !p.resolvedBaseUrl;
+        const signup = typeof safeHttpUrl === 'function'
+          ? safeHttpUrl(p.signupUrl || p.websiteUrl) : null;
+        const submit = async () => {
+          if (needsKey && !o.key.trim()) { setO({ error:'Paste your API key first — or get one from the signup link.' }); return; }
+          if (needsBase && !o.base.trim()) { setO({ error:'This provider has no catalogued base URL — paste its API root.' }); return; }
+          setO({ busy:true, error:'' });
+          try {
+            const body = { probe:o.probe };
+            if (o.key.trim()) body.apiKey = o.key.trim();
+            if (o.base.trim() && o.base.trim() !== (p.resolvedBaseUrl || '')) body.baseUrl = o.base.trim();
+            else if (needsBase) body.baseUrl = o.base.trim();
+            const r = await onboardAdd(o.p, body);
+            setO({ busy:false, result:r, key:'' });
+            say((p.name || p.id) + ' added');
+          } catch (e) { setO({ busy:false, error:(e && e.message) || 'Onboarding failed' }); } };
+        const facts = html`<dl class="pv2-facts">
+          <dt>Free terms</dt><dd>${catLabel(p.category)}${arr(p.categories).length > 1
+            ? ' (also: ' + arr(p.categories).filter((c) => c !== p.category).map(catLabel).join(', ') + ')' : ''}</dd>
+          <dt>Quota</dt><dd>${quotaLine(p)}</dd>
+          <dt>Reset</dt><dd>${resetLine(p)}</dd>
+          <dt>Card</dt><dd>${cardLine(p)}</dd>
+          <dt>Key</dt><dd>${keyLine(p)}${p.authType ? ' (' + p.authType + ')' : ''}</dd>
+          <dt>Base URL</dt><dd class="ui-mono">${baseLine(p)}</dd>
+          <dt>Free models</dt><dd>${num(p.activeModelCount)} active${p.modelCount != null && num(p.modelCount) !== num(p.activeModelCount)
+            ? ' of ' + num(p.modelCount) + ' catalogued' : ''}</dd>
+          ${arr(p.tags).length > 0 && html`<dt>Tags</dt><dd>${arr(p.tags).map(tagLabel).join(' · ')}</dd>`}
+          ${signup && html`<dt>Signup</dt><dd><a href=${signup} target="_blank" rel="noreferrer">${signup}</a></dd>`}
+        </dl>`;
+        const models = arr(p.models).slice().sort((a, b) =>
+          (a.status === 'discontinued') - (b.status === 'discontinued')
+          || String(a.id).localeCompare(String(b.id)));
+        const result = o.result;
+        const counts = (result && result.probeBudget && result.probeBudget.counts) || {};
+        return html`<div class="pv2-modal-scrim"
+            onClick=${(e) => { if (e.target === e.currentTarget) close(); }}
+            onKeyDown=${(e) => { if (e.key === 'Escape') close(); }}>
+          <div class="pv2-modal" role="dialog" aria-modal="true"
+              aria-label=${(o.mode === 'add' ? 'Add ' : '') + (p.name || p.id)}>
+            <div class="pv2-tile-top">
+              <span class="pv2-logo"><span class="pv2-logo-text" aria-hidden="true">
+                ${(p.name || p.id || '?').slice(0, 2)}</span></span>
+              <div class="pv2-grow"><h2>${p.name || p.id}</h2>
+                <span class="ui-small ui-muted ui-mono">${p.id}</span></div>
+              ${p.status === 'discontinued'
+                ? html`<${Badge} tone="err">retired<//>`
+                : html`<${Badge} tone=${catTone(p.category)}>${catLabel(p.category)}<//>`}
+              <${IconButton} icon="close" title="Close" onClick=${close} />
+            </div>
+            ${p.description && html`<p class="pv2-desc">${p.description}</p>`}
+            ${o.detailLoading && html`<p class="ui-small ui-muted">Loading catalog detail…</p>`}
+            ${facts}
+            ${o.mode === 'detail' && models.length > 0 && html`<div>
+              <div class="ui-eyebrow">Catalog models (${models.length})</div>
+              <div class="pv2-modal-models">${models.slice(0, 60).map((m) => html`
+                <div key=${m.id}><span class="ui-mono">${m.id}</span>
+                  <span class="ui-muted"> · ${m.status === 'discontinued' ? 'retired' : catLabel(m.category)}
+                  ${m.context ? ' · ctx ' + fmtCompactN(m.context) : ''}
+                  ${m.vision === true ? ' · vision' : ''}${m.thinking === true ? ' · thinking' : ''}</span></div>`)}
+              </div>
+              ${models.length > 60 && html`<span class="ui-small ui-muted">
+                …and ${models.length - 60} more in the catalog.</span>`}
+            </div>`}
+            ${o.error && html`<div class="ui-error" role="alert">${o.error}</div>`}
+            ${result && html`<div class="pv2-verdict" role="status">
+              <b>Added — ${arr(result.connection && result.connection.models).length} models routable</b>
+              <span>${Object.entries(counts).map(([k, v]) => v + ' ' + k).join(' · ') || 'not probed'}
+                ${result.discovery && result.discovery.attempted
+                  ? ' · discovery ' + (result.discovery.ok ? 'ok (' + num(result.discovery.modelCount) + ' listed)' : 'failed, catalog list used') : ''}</span>
+              ${arr(result.warnings).map((w) => html`<span key=${w}>${w}</span>`)}
+              ${result.quota && arr(result.quota.unenforced).length > 0 && html`<span>
+                Reported, not enforced as a limit: ${arr(result.quota.unenforced).map((u) =>
+                  typeof u === 'string' ? u
+                    : fmtCompactN(u.amount) + ' ' + (u.kind || '') + (u.note ? ' — ' + u.note : '')).join('; ')}</span>`}
+            </div>`}
+            ${o.mode === 'add' && !result && html`<div class="pv2-stack">
+              ${needsKey && html`<${Field} id="pv2-ob-key" label="API key"
+                  help=${'Paste your ' + (p.name || p.id) + ' key. It is stored with the connection, never shown again in full, and used to discover and probe models before anything routes to them.'}>
+                  <input class="ui-input" id="pv2-ob-key" type="password" autocomplete="off"
+                    spellcheck="false" placeholder="sk-…" value=${o.key} autoFocus
+                    onInput=${(e) => setO({ key:e.currentTarget.value })} /><//>`}
+              ${needsBase
+                ? html`<${Field} id="pv2-ob-base" label="Base URL"
+                    help=${baseLine(p)}>
+                    <input class="ui-input" id="pv2-ob-base" spellcheck="false"
+                      placeholder="https://api.example.com/v1" value=${o.base}
+                      onInput=${(e) => setO({ base:e.currentTarget.value })} /><//>`
+                : html`<details class="pv2-adv"><summary>Base URL (catalogued)</summary>
+                    <div class="pv2-stack" style="margin-top:var(--sp-3)">
+                      <${Field} id="pv2-ob-base2" label="Base URL override"
+                        help=${'Catalogued as ' + baseLine(p) + '. Leave as-is unless your account uses another endpoint — your key goes to the host you set here.'}>
+                        <input class="ui-input" id="pv2-ob-base2" spellcheck="false" value=${o.base}
+                          onInput=${(e) => setO({ base:e.currentTarget.value })} /><//>
+                    </div></details>`}
+              <label class="pv2-check"><input type="checkbox" checked=${o.probe}
+                onChange=${(e) => setO({ probe:e.currentTarget.checked })} />
+                Probe models with a tiny request each (max 20) — proves the key works before routing</label>
+              <span class="ui-small ui-muted">One click adds the connection, applies catalog quota
+                defaults, and keeps only models that answer. The model prefix is the catalog
+                default; change it later in Edit provider if you ever need to.</span>
+            </div>`}
+            <div class="pv2-foot">
+              <${Button} variant="ghost" onClick=${close}>${result ? 'Done' : 'Cancel'}<//>
+              ${result
+                ? html`<${Button} variant="primary" onClick=${() => {
+                    const target = (result.connection && result.connection.provider) || p.id;
+                    close(); openDetail(target); }}>Open provider<//>`
+                : o.mode === 'detail'
+                  ? (p.connected
+                      ? html`<${Button} variant="primary" onClick=${() => {
+                          const grp = groups.find((g) => g.id === p.id
+                            || g.id === 'openai-compatible-' + p.id
+                            || g.conns.some((c) => arr(p.connectionIds).includes(c.id)));
+                          close(); openDetail(grp ? grp.id : p.id); }}>Open provider<//>`
+                      : p.status === 'discontinued'
+                        ? html`<${Button} variant="primary" disabled>Retired — cannot add<//>`
+                        : html`<${Button} variant="primary" icon="add"
+                            onClick=${() => { close(); catalogAddClick(p); }}>Add provider<//>`)
+                  : html`<${Button} variant="primary" icon="add" disabled=${o.busy} onClick=${submit}>
+                      ${o.busy ? 'Adding — discovering and probing…' : 'Add provider'}<//>`}
+            </div>
+          </div>
+        </div>`;
+      }
+
       function List({ gs, av }) {
-        if (!gs.length && !availAll.length)
-          return html`<${Empty} icon="dns"
-            text=${data.conns.length ? 'Nothing matches these filters.' : 'No provider is connected yet — add one to start routing.'}
-            action=${html`<${Button} variant="ghost" onClick=${clearF}>Clear filters<//>`} />`;
         const total = new Set([...gs.map((g) => g.id), ...av.map((p) => p.id), ...data.catalog.map((p) => p.id)]).size;
         const bad = data.conns.filter((c) => ['err','nokey','cooldown'].includes(rowStatus(c, meta(c.provider)).k)).length;
         const models = new Set(); gs.forEach((g) => arr(g.p.models).forEach((m) => models.add(g.id + '/' + m)));
@@ -454,9 +839,14 @@
             'Providers you reach with a key you paste in. Same request shape as OpenAI or Anthropic.', keyed.map(tile))}
           ${section('OAuth providers', oauth.length,
             'Providers that authorise through a browser sign-in instead of a key.', oauth.map(tile))}
-          ${av.length || availAll.length ? html`<section class="pv2-sec"><div class="pv2-sechead"><h2>Add a provider</h2>
+          ${!gs.length && html`<${Empty} icon="dns"
+            text=${data.conns.length ? 'No configured provider matches these filters — the catalog below is unaffected.'
+              : 'No provider is connected yet — add one from the catalog below to start routing.'}
+            action=${data.conns.length ? html`<${Button} variant="ghost" onClick=${clearF}>Clear filters<//>` : null} />`}
+          ${mode === 'all' && CatalogSection()}
+          ${av.length || availAll.length ? html`<section class="pv2-sec"><div class="pv2-sechead"><h2>Other known services</h2>
             <span class="ui-muted">${av.length} available${addTag ? ' with this tag' : ''}</span></div>
-            <p class="ui-small ui-muted">Not configured yet. Pick one and paste a key — no setup drawer, no prefix to choose first. OAuth, cookie and no-key providers open their own page instead.</p>
+            <p class="ui-small ui-muted">Paid and sign-in services outside the free catalog. Pick one and paste a key — no setup drawer, no prefix to choose first. OAuth, cookie and no-key providers open their own page instead.</p>
             <div class="pv2-tagrow" role="group" aria-label="Filter available providers by tag">
               ${[['','All'],['free','Free tier'],['nokey','No key needed'],['oauth','OAuth'],['cookie','Cookie'],['aggregator','Aggregator'],['search','Search'],['vision','Vision input'],['local','Local']]
                 .map(([id, label]) => { const n = id ? availAll.filter((p) => tagOf(p).includes(id)).length : availAll.length;
@@ -595,7 +985,8 @@
           // carries a freeNote sentence, so the numbers/reset/card facts
           // come from the free catalog. 404 = not a free-catalog provider;
           // the card simply does not render, nothing is guessed.
-          api('/v1/free-catalog/providers/' + encodeURIComponent(g.id))
+          api('/v1/free-catalog/providers/' + encodeURIComponent(
+              g.id.replace(/^openai-compatible-/, '').replace(/^anthropic-compatible-/, '')))
             .then((d) => { if (alive) setFreeCat((d && d.provider) || null); })
             .catch(() => { if (alive) setFreeCat(null); });
           return () => { alive = false; }; }, [g.id]);
@@ -1183,7 +1574,7 @@
           || (String(dr.provider).indexOf('anthropic-compatible-cc-') === 0 ? 'cc'
             : String(dr.provider).indexOf('anthropic-compatible') === 0 ? 'anthropic'
             : String(dr.provider).indexOf('openai-compatible') === 0 ? 'openai' : null)) : null;
-        const [source, setSource] = useState(editKind ? 'custom' : 'known');
+        const [source, setSource] = useState(editKind || dr.source === 'custom' ? 'custom' : 'known');
         const [provider, setProvider] = useState(dr.provider || (data.catalog[0] && data.catalog[0].id) || '');
         const [name, setName] = useState(editKind
           ? String(dr.provider).replace(/^anthropic-compatible-cc-|^anthropic-compatible-|^openai-compatible-/, '') : '');
