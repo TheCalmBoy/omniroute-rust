@@ -1989,9 +1989,11 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     utilization: '/dashboard/analytics/utilization',
   };
 
+  let sectionGen = 0;
   async function loadSection(tab) {
     const host = document.getElementById('ua-section');
     if (!host) return;
+    const gen = ++sectionGen;
     const pages = UA_SECTION_PAGES[tab] || [];
     host.innerHTML = pages.map((id) =>
       `<section class="ua-section" aria-label="${esc((PAGES[id] || {}).title || id)}">${(PAGES[id] || { body: () => '' }).body()}</section>`
@@ -1999,10 +2001,15 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     for (const id of pages) {
       try { if (PAGES[id] && PAGES[id].after) await PAGES[id].after(); }
       catch (e) {
-        host.insertAdjacentHTML('beforeend',
-          `<div class="ui-error" role="alert">Could not load ${esc((PAGES[id] || {}).title || id)} — ${esc(e && e.message || 'request failed')}</div>`);
+        // Never dump e.message into the page: WebKit errors embed the
+        // failing source line. Detail goes to the console only.
+        console.error('analytics section failed:', id, e);
+        if (gen === sectionGen && host.isConnected) {
+          host.insertAdjacentHTML('beforeend',
+            `<div class="ui-error" role="alert">Could not load ${esc((PAGES[id] || {}).title || id)} — request failed. Reload to retry.</div>`);
+        }
       }
-      if (U.tab !== tab) return; // user switched away mid-load
+      if (gen !== sectionGen || U.tab !== tab) return; // user switched away mid-load
     }
   }
 

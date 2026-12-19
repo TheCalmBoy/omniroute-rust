@@ -2395,12 +2395,8 @@ pub async fn combos_managed(
                 .strategy
                 .clone()
                 .unwrap_or_else(|| state.default_combo_strategy());
-            let supports_vision = crate::router::combo::resolve_candidates(&state, &c.name)
-                .iter()
-                .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_vision);
-            let supports_pdf = crate::router::combo::resolve_candidates(&state, &c.name)
-                .iter()
-                .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_pdf);
+            let (supports_vision, supports_pdf, context_length) =
+                crate::server::models::combo_summary(&state, &c.name);
             serde_json::json!({
                 "id": format!("config:{}", c.name),
                 "name": c.name,
@@ -2418,8 +2414,8 @@ pub async fn combos_managed(
                 "supportsVision": supports_vision,
                 "supportsPdf": supports_pdf,
                 "modalities": if supports_pdf { serde_json::json!(["text", "image", "pdf"]) } else if supports_vision { serde_json::json!(["text", "image"]) } else { serde_json::json!(["text"]) },
-                "contextLength": crate::server::models::combo_context_length(&state, &c.name),
-                "contextWindow": crate::server::models::combo_context_length(&state, &c.name),
+                "contextLength": context_length,
+                "contextWindow": context_length,
             })
         })
         .collect();
@@ -2428,12 +2424,8 @@ pub async fn combos_managed(
             .strategy
             .clone()
             .unwrap_or_else(|| state.default_combo_strategy());
-        let supports_vision = crate::router::combo::resolve_candidates(&state, &c.name)
-            .iter()
-            .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_vision);
-        let supports_pdf = crate::router::combo::resolve_candidates(&state, &c.name)
-            .iter()
-            .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_pdf);
+        let (supports_vision, supports_pdf, context_length) =
+            crate::server::models::combo_summary(&state, &c.name);
         out.push(serde_json::json!({
             "id": c.id, "name": c.name, "strategy": strategy,
             "providers": c.providers, "models": c.models, "enabled": c.enabled,
@@ -2448,8 +2440,8 @@ pub async fn combos_managed(
             "supportsVision": supports_vision,
             "supportsPdf": supports_pdf,
             "modalities": if supports_pdf { serde_json::json!(["text", "image", "pdf"]) } else if supports_vision { serde_json::json!(["text", "image"]) } else { serde_json::json!(["text"]) },
-            "contextLength": crate::server::models::combo_context_length(&state, &c.name),
-            "contextWindow": crate::server::models::combo_context_length(&state, &c.name),
+            "contextLength": context_length,
+            "contextWindow": context_length,
         }));
     }
     (
@@ -3111,19 +3103,38 @@ pub async fn cache_health(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let entries = state.request_log_snapshot(1000);
-    let compressed = entries.iter().filter(|e| e.compressed).count();
-    let saved: i64 = entries.iter().map(|e| e.tokens_saved).sum();
-    let prompt: u64 = entries.iter().map(|e| e.prompt_tokens).sum();
+    // Durable history, not the in-memory ring: the ring is empty after
+    // a restart and never contains TS-imported rows, which made this
+    // section read all zeros on a gateway with 283k imported requests.
+    let stats = state.compression_cache_stats();
+    let saved = stats.tokens_saved;
+    let prompt = stats.prompt_tokens.max(0) as u64;
+    let by_model: Vec<serde_json::Value> = stats
+        .by_model
+        .iter()
+        .map(|(model, requests, saved)| {
+            serde_json::json!({"model": model, "requests": requests, "tokensSaved": saved})
+        })
+        .collect();
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({
-            "semanticCache": {"enabled": false, "entries": 0, "hits": 0, "misses": entries.len(),
+            "semanticCache": {"enabled": false, "entries": 0, "hits": 0, "misses": 0,
                               "reason": "semantic cache is not part of the Rust build"},
-            "dedup": {"requestsCompressed": compressed,
+            "promptCache": {"readTokens": stats.cache_read_tokens,
+                            "writeTokens": stats.cache_write_tokens,
+                            "readRequests": stats.cache_read_requests,
+                            "promptTokens": stats.prompt_tokens,
+                            "reuseRatioPct": if prompt > 0 { ((stats.cache_read_tokens.max(0) as f64 / prompt as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
+            "compression": {"requestsCompressed": stats.compressed_requests,
+                            "totalRequests": stats.total_requests,
+                            "tokensSaved": saved,
+                            "byModel": by_model},
+            "dedup": {"requestsCompressed": stats.compressed_requests,
                       "tokensSaved": saved,
-                      "savedRatioPct": if prompt + saved as u64 > 0 { ((saved.max(0) as f64 / (prompt + saved.max(0) as u64) as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
-            "sampled": entries.len(),
+                      "savedRatioPct": if prompt + saved.max(0) as u64 > 0 { ((saved.max(0) as f64 / (prompt + saved.max(0) as u64) as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
+            "sampled": stats.total_requests,
+            "source": "durable history (includes imported rows)",
         })),
     )
         .into_response()

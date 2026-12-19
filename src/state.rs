@@ -1131,6 +1131,12 @@ impl AppState {
         self.history.audit_page(actions, ok, text, offset, limit)
     }
 
+    /// Compression + prompt-cache totals over retained durable history
+    /// (includes TS-imported rows; the ring alone misses both).
+    pub fn compression_cache_stats(&self) -> crate::history::CompressionCacheStats {
+        self.history.compression_cache_stats()
+    }
+
     /// Writer health: lines written, lines dropped, files pruned.
     pub fn history_stats(&self) -> crate::history::HistoryStats {
         self.history.stats()
