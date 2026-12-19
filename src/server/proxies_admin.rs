@@ -956,6 +956,7 @@ pub fn router() -> axum::Router<Arc<crate::server::AppState>> {
     use axum::routing::{get, patch, post};
     axum::Router::new()
         .route("/v1/proxies", get(proxies_list).post(proxies_create))
+        .route("/v1/proxies/distribute", post(proxies_distribute))
         .route("/v1/proxies/enabled", axum::routing::put(proxies_enabled_put))
         .route(
             "/v1/proxies/upstream",
@@ -1081,6 +1082,256 @@ pub async fn proxies_create(
             bad_request(error)
         }
     }
+}
+
+/// One planned distribute assignment: account + stored proxy + the real
+/// dial URL (server-side only; responses carry the masked form).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistributeAssignment {
+    pub connection_id: String,
+    pub provider: String,
+    pub proxy_id: String,
+    pub dial_url: String,
+}
+
+/// Plan a distribute: pair each connection with a proxy round-robin
+/// (`rotate`) or all with the first. Pure, so the pairing is testable
+/// without a store; the handler validates existence before calling it.
+pub fn plan_distribute(
+    connections: &[(String, String)],
+    proxies: &[(String, String)],
+    rotate: bool,
+) -> Vec<DistributeAssignment> {
+    if connections.is_empty() || proxies.is_empty() {
+        return Vec::new();
+    }
+    connections
+        .iter()
+        .enumerate()
+        .map(|(index, (connection_id, provider))| {
+            let (proxy_id, dial_url) = if rotate {
+                &proxies[index % proxies.len()]
+            } else {
+                &proxies[0]
+            };
+            DistributeAssignment {
+                connection_id: connection_id.clone(),
+                provider: provider.clone(),
+                proxy_id: proxy_id.clone(),
+                dial_url: dial_url.clone(),
+            }
+        })
+        .collect()
+}
+
+fn id_list(body: &serde_json::Value, keys: &[&str]) -> Result<Option<Vec<String>>, String> {
+    for key in keys {
+        match body.get(*key) {
+            None | Some(serde_json::Value::Null) => continue,
+            Some(serde_json::Value::Array(items)) => {
+                let mut ids = Vec::with_capacity(items.len());
+                for item in items {
+                    let id = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| format!("{key} must be an array of non-empty id strings"))?;
+                    if !ids.iter().any(|seen: &String| seen == id) {
+                        ids.push(id.to_string());
+                    }
+                }
+                return Ok(Some(ids));
+            }
+            Some(_) => return Err(format!("{key} must be an array of id strings")),
+        }
+    }
+    Ok(None)
+}
+
+/// `POST /v1/proxies/distribute` — assign stored proxies to accounts by id,
+/// server-side.
+///
+/// Body: `{connection_ids: [...], proxy_ids?: [...], rotate?: bool}` or
+/// `{provider: "...", ...}` to target every connection of one provider.
+/// Omitting `proxy_ids` uses the enabled tunnel pool (cf_relay entries are
+/// not per-account exits and are excluded). The real dial URL is resolved
+/// from the registry here and written to each account's `proxy_url`; it
+/// never crosses the wire in either direction — a client only ever holds
+/// the masked display form, and PATCHing that back would destroy the
+/// stored credentials. Validation is all-or-nothing: every connection and
+/// proxy must exist (and be enabled) before any account is written, and a
+/// persist failure rolls the already-written accounts back.
+pub async fn proxies_distribute(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let body: serde_json::Value = match crate::parse_json_object_body(&body) {
+        Ok(body) => body,
+        Err(error) => return bad_request(error),
+    };
+    let rotate = match body.get("rotate") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(value) => match value.as_bool() {
+            Some(rotate) => rotate,
+            None => return bad_request("rotate must be a boolean"),
+        },
+    };
+    // Resolve target connections: explicit ids, or every connection of a
+    // named provider. Both spellings together must agree on the set.
+    let all_connections = state.provider_connections.all_unmasked();
+    let connection_ids = match id_list(&body, &["connection_ids", "connectionIds"]) {
+        Ok(ids) => ids,
+        Err(error) => return bad_request(error),
+    };
+    let provider = body
+        .get("provider")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .map(str::to_string);
+    let mut connections: Vec<crate::server::providers_admin::ProviderConnection> = Vec::new();
+    if let Some(ids) = &connection_ids {
+        if ids.is_empty() {
+            return bad_request("connection_ids must name at least one connection");
+        }
+        for id in ids {
+            match all_connections.iter().find(|conn| &conn.id == id) {
+                Some(conn) => connections.push(conn.clone()),
+                None => return not_found(format!("connection '{id}' not found")),
+            }
+        }
+    }
+    if let Some(provider) = &provider {
+        let of_provider: Vec<_> = all_connections
+            .iter()
+            .filter(|conn| &conn.provider == provider)
+            .cloned()
+            .collect();
+        if of_provider.is_empty() {
+            return not_found(format!("no connections for provider '{provider}'"));
+        }
+        if connections.is_empty() {
+            connections = of_provider;
+        } else if connections.iter().any(|conn| &conn.provider != provider) {
+            return bad_request("connection_ids and provider name different connections; send one");
+        }
+    }
+    if connections.is_empty() {
+        return bad_request("connection_ids or provider is required");
+    }
+    // Resolve proxies by id, or the enabled tunnel pool when omitted.
+    let proxy_ids = match id_list(&body, &["proxy_ids", "proxyIds"]) {
+        Ok(ids) => ids,
+        Err(error) => return bad_request(error),
+    };
+    let mut proxies: Vec<(String, String)> = Vec::new();
+    match &proxy_ids {
+        Some(ids) => {
+            if ids.is_empty() {
+                return bad_request("proxy_ids must name at least one proxy");
+            }
+            for id in ids {
+                let Some(proxy) = state.proxies.get(id) else {
+                    return not_found(format!("proxy '{id}' not found"));
+                };
+                if !proxy.enabled {
+                    return bad_request(format!("proxy '{id}' is disabled"));
+                }
+                if !proxy.kind.is_tunnel() {
+                    return bad_request(format!(
+                        "proxy '{id}' is a cf_relay, not a per-account tunnel exit"
+                    ));
+                }
+                match proxy.dial_url() {
+                    Ok(url) => proxies.push((proxy.id.clone(), url)),
+                    Err(error) => return bad_request(format!("proxy '{id}': {error}")),
+                }
+            }
+        }
+        None => {
+            for proxy in state.proxies.all_unmasked() {
+                if proxy.enabled && proxy.kind.is_tunnel() {
+                    if let Ok(url) = proxy.dial_url() {
+                        proxies.push((proxy.id.clone(), url));
+                    }
+                }
+            }
+            if proxies.is_empty() {
+                return bad_request("proxy pool is empty: no enabled tunnel proxies stored");
+            }
+        }
+    }
+    let targets: Vec<(String, String)> = connections
+        .iter()
+        .map(|conn| (conn.id.clone(), conn.provider.clone()))
+        .collect();
+    let plan = plan_distribute(&targets, &proxies, rotate);
+    // Apply, rolling back on the first persist failure so a half-applied
+    // distribute never leaves some accounts on new exits and others not.
+    let previous: Vec<_> = connections.clone();
+    let mut applied: Vec<DistributeAssignment> = Vec::with_capacity(plan.len());
+    for assignment in &plan {
+        let mut conn = connections
+            .iter()
+            .find(|conn| conn.id == assignment.connection_id)
+            .expect("planned connection exists")
+            .clone();
+        conn.proxy_url = Some(assignment.dial_url.clone());
+        if let Err(error) = state.provider_connections.upsert(conn) {
+            for old in &previous {
+                if applied.iter().any(|done| done.connection_id == old.id) {
+                    let _ = state.provider_connections.upsert(old.clone());
+                }
+            }
+            state.audit(
+                "proxy.distribute",
+                format!("assigned={} persist failed, rolled back", applied.len()),
+                false,
+            );
+            return crate::errors::ApiError::new(
+                500,
+                format!("distribute persist failed and was rolled back: {error}"),
+            )
+            .into();
+        }
+        applied.push(assignment.clone());
+    }
+    let mut providers: Vec<String> = Vec::new();
+    for assignment in &applied {
+        if !providers.contains(&assignment.provider) {
+            providers.push(assignment.provider.clone());
+        }
+    }
+    for provider in &providers {
+        crate::server::admin::refresh_account_pool(&state, provider);
+    }
+    state.audit(
+        "proxy.distribute",
+        format!(
+            "assigned={} proxies={} rotate={rotate}",
+            applied.len(),
+            proxies.len()
+        ),
+        true,
+    );
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({
+            "assigned": applied.len(),
+            "rotate": rotate,
+            "assignments": applied.iter().map(|a| serde_json::json!({
+                "connection_id": a.connection_id,
+                "provider": a.provider,
+                "proxy_id": a.proxy_id,
+                "proxy_url": mask_proxy_url(&a.dial_url),
+            })).collect::<Vec<_>>(),
+        })),
+    )
+        .into_response()
 }
 
 /// `PATCH /v1/proxies/{id}` — partial update. An absent key is unchanged; an
@@ -1322,6 +1573,26 @@ pub async fn provider_proxy_put(
 #[cfg(test)]
 mod store_tests {
     use super::*;
+
+    #[test]
+    fn distribute_plans_round_robin_by_id() {
+        let conns: Vec<(String, String)> = (0..5)
+            .map(|i| (format!("conn-{i}"), "prov".to_string()))
+            .collect();
+        let proxies = vec![
+            ("proxy-a".to_string(), "http://user:pw-a@127.0.0.1:3128".to_string()),
+            ("proxy-b".to_string(), "socks5://user:pw-b@127.0.0.1:1080".to_string()),
+        ];
+        let plan = plan_distribute(&conns, &proxies, true);
+        let ids: Vec<&str> = plan.iter().map(|a| a.proxy_id.as_str()).collect();
+        assert_eq!(ids, ["proxy-a", "proxy-b", "proxy-a", "proxy-b", "proxy-a"]);
+        // The plan carries the real dial URL server-side, never a mask.
+        assert!(plan[0].dial_url.contains("pw-a"));
+        let shared = plan_distribute(&conns, &proxies, false);
+        assert!(shared.iter().all(|a| a.proxy_id == "proxy-a"));
+        assert!(plan_distribute(&conns, &[], true).is_empty());
+        assert!(plan_distribute(&[], &proxies, true).is_empty());
+    }
 
     #[test]
     fn debug_output_never_carries_secrets() {

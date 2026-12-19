@@ -1301,11 +1301,22 @@ fn expand_groups(
     let now = crate::router::schedule::now_unix();
     // Index step metadata once: imported aggregator combos carry hundreds
     // of steps, and a linear find per spec made expansion quadratic.
-    // First entry wins, matching the old linear scan.
-    let mut meta_by_target: std::collections::HashMap<&str, &ComboTarget> =
-        std::collections::HashMap::with_capacity(targets.len());
-    for target in targets {
-        meta_by_target.entry(target.target.as_str()).or_insert(target);
+    // Metadata is positional: the same target may appear as several steps
+    // with different pins/labels/weights/schedules, so each occurrence
+    // consumes the next matching step in declaration order instead of
+    // every duplicate inheriting the first step's metadata. Disabled
+    // steps never reach `specs` (member_specs filters them), so they are
+    // excluded here or a disabled duplicate would eat the enabled one's
+    // metadata.
+    let mut meta_by_target: std::collections::HashMap<
+        &str,
+        std::collections::VecDeque<&ComboTarget>,
+    > = std::collections::HashMap::with_capacity(targets.len());
+    for target in targets.iter().filter(|target| target.enabled) {
+        meta_by_target
+            .entry(target.target.as_str())
+            .or_default()
+            .push_back(target);
     }
     for spec in specs {
         let (provider, model, weight) = parse_provider_spec(spec);
@@ -1320,7 +1331,14 @@ fn expand_groups(
         // Per-target metadata from the dashboard step (steps.ts@v3.8.55). A
         // non-zero `weight` on the step wins over the `=n` suffix in the spec,
         // because the dashboard writes both and the structured field is newer.
-        let meta = meta_by_target.get(spec_name).copied();
+        let meta = meta_by_target
+            .get_mut(spec.as_str())
+            .and_then(|queue| queue.pop_front())
+            .or_else(|| {
+                meta_by_target
+                    .get_mut(spec_name)
+                    .and_then(|queue| queue.pop_front())
+            });
         // Active hours drop the step entirely for this request
         // (`endpointCapabilities.ts@v3.8.55:164-168`).
         if let Some(schedule) = meta.and_then(|t| t.schedule.as_ref()) {
@@ -2040,6 +2058,9 @@ pub fn resolve_unsaved_combo(state: &AppState, combo: &ManagedCombo) -> Vec<Cand
 /// Why one step of a combo would not serve right now (dry-run output).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComboSkipReason {
+    /// 1-based step position in the combo definition, so duplicate
+    /// targets stay distinguishable in dry-run output.
+    pub step: usize,
     pub target: String,
     pub reason: String,
 }
@@ -2073,6 +2094,43 @@ pub fn candidate_skip_reason(state: &AppState, candidate: &Candidate) -> Option<
             return Some(format!(
                 "none of the {} allowed connections exists and is enabled",
                 candidate.allowed_connection_ids.len()
+            ));
+        }
+    }
+    // Quota gate, judged exactly as dispatch judges it: the candidate is
+    // skipped when every account it may use (pin/subset honoured) is
+    // quota-exhausted or busy. An unmanaged provider checks its provider
+    // key, the same counter dispatch charges.
+    {
+        use crate::router::quota::Verdict;
+        let now = crate::router::quota::now_ms();
+        let eligible: Vec<String> = state
+            .provider_connections
+            .all_unmasked()
+            .into_iter()
+            .filter(|connection| {
+                connection.enabled
+                    && connection.provider == candidate.provider
+                    && candidate.account_allowed(&connection.id)
+            })
+            .map(|connection| connection.id)
+            .collect();
+        let keys: Vec<&str> = if eligible.is_empty() && !candidate.account_restricted() {
+            vec![candidate.provider.as_str()]
+        } else {
+            eligible.iter().map(String::as_str).collect()
+        };
+        if !keys.is_empty()
+            && keys.iter().all(|key| {
+                !matches!(
+                    state.quota.check(&candidate.provider, key, now),
+                    Verdict::Allowed
+                )
+            })
+        {
+            return Some(format!(
+                "quota exhausted for every eligible account of {}",
+                candidate.provider
             ));
         }
     }
@@ -2115,7 +2173,7 @@ pub fn combo_step_skip_reasons(
     } else {
         combo.targets.clone()
     };
-    for step in &steps {
+    for (step_index, step) in steps.iter().enumerate() {
         let spec = step.target.trim();
         if spec.is_empty() {
             continue;
@@ -2168,7 +2226,20 @@ pub fn combo_step_skip_reasons(
                 })
                 .collect();
             if is_leaf {
-                if let Some(candidate) = expanded.first() {
+                // Duplicate targets resolve to several candidates that
+                // differ only in step metadata; judge this step by the
+                // candidate carrying its own pin/subset/label, not the
+                // first duplicate in the chain.
+                let candidate = expanded
+                    .iter()
+                    .find(|c| {
+                        c.pinned_connection_id == step.connection_id
+                            && c.allowed_connection_ids == step.allowed_connection_ids
+                            && c.label == step.label
+                            && c.quota_only == step.fallback_only_on_quota_exhaustion
+                    })
+                    .or_else(|| expanded.first());
+                if let Some(candidate) = candidate {
                     if let Some(reason) = candidate_skip_reason(state, candidate) {
                         reasons.push(reason);
                     }
@@ -2183,6 +2254,7 @@ pub fn combo_step_skip_reasons(
         }
         if !reasons.is_empty() {
             out.push(ComboSkipReason {
+                step: step_index + 1,
                 target: spec.to_string(),
                 reason: reasons.join("; "),
             });
@@ -4146,6 +4218,50 @@ mod target_metadata_tests {
             .collect();
         assert_eq!(out.len(), 1, "only the open step may serve: {out:?}");
         assert_eq!(out[0].provider, "beta");
+    }
+
+    /// Duplicate targets keep their own positional metadata: the second
+    /// `alpha/m` step's pin/label/weight must not collapse onto the first.
+    /// A disabled duplicate in between must not consume metadata either.
+    #[test]
+    fn duplicate_steps_keep_positional_metadata() {
+        let state = AppState::for_tests(Vec::new(), None);
+        let specs = vec!["alpha/m".to_string(), "alpha/m".to_string()];
+        let targets = vec![
+            ComboTarget {
+                weight: 1.0,
+                label: Some("first".into()),
+                connection_id: Some("conn-1".into()),
+                ..target("alpha/m")
+            },
+            ComboTarget {
+                enabled: false,
+                label: Some("disabled".into()),
+                connection_id: Some("conn-disabled".into()),
+                ..target("alpha/m")
+            },
+            ComboTarget {
+                weight: 7.0,
+                label: Some("second".into()),
+                allowed_connection_ids: vec!["conn-2".into(), "conn-3".into()],
+                fallback_only_on_quota_exhaustion: true,
+                ..target("alpha/m")
+            },
+        ];
+        let mut chain = vec!["c".to_string()];
+        let out: Vec<Candidate> = expand_groups(&state, &specs, &targets, "m", 0, &mut chain, "c", None, None)
+            .into_iter()
+            .flat_map(|group| group.candidates)
+            .collect();
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].label.as_deref(), Some("first"));
+        assert_eq!(out[0].pinned_connection_id.as_deref(), Some("conn-1"));
+        assert_eq!(out[0].weight, 1.0);
+        assert_eq!(out[1].label.as_deref(), Some("second"));
+        assert!(out[1].pinned_connection_id.is_none());
+        assert_eq!(out[1].allowed_connection_ids, ["conn-2", "conn-3"]);
+        assert_eq!(out[1].weight, 7.0);
+        assert!(out[1].quota_only);
     }
 
     /// Without structured targets every existing combo keeps its spec-only shape.

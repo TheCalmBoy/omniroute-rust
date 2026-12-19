@@ -555,6 +555,9 @@ impl ManagedCombo {
 pub struct ComboStore {
     combos: RwLock<Vec<ManagedCombo>>,
     path: PathBuf,
+    /// Bumped on every mutation (in `persist`): dashboard caches
+    /// key on it so combo edits show immediately, not after TTL.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl ComboStore {
@@ -579,10 +582,20 @@ impl ComboStore {
                 }
             }
         }
-        Self { combos: RwLock::new(combos), path }
+        Self {
+            combos: RwLock::new(combos),
+            path,
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn persist(&self, list: &[ManagedCombo]) -> Result<(), String> {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Atomic replace (unique tmp + fsync + rename), never a truncating
         // `fs::write`: a crash mid-write used to leave combos.json torn,
         // and the loader's parse-or-default then silently dropped every
@@ -686,7 +699,8 @@ pub struct QuotaOverride {
     pub balance: Option<f64>,
     #[serde(default)]
     pub currency: Option<String>,
-    /// request/token ceiling used to derive the severity
+    /// Per-account requests-per-minute ceiling: derives severity AND
+    /// gates admission (folded into the quota tracker's rpm limiter)
     #[serde(default)]
     pub cutoff: Option<f64>,
     #[serde(default)]
@@ -726,6 +740,19 @@ impl QuotaStore {
 
     pub fn list(&self) -> Vec<QuotaOverride> {
         self.overrides.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Operator cutoffs as per-account rpm caps for the quota tracker:
+    /// provider -> cap. A stored cutoff is window hits per minute;
+    /// non-positive means no cutoff, fractional floors (min 1).
+    pub fn cutoffs(&self) -> std::collections::HashMap<String, u64> {
+        self.list()
+            .into_iter()
+            .filter_map(|o| {
+                let cap = o.cutoff.filter(|c| c.is_finite() && *c > 0.0)?;
+                Some((o.provider, (cap.floor() as u64).max(1)))
+            })
+            .collect()
     }
 
     pub fn try_upsert(&self, mut o: QuotaOverride) -> Result<QuotaOverride, String> {
