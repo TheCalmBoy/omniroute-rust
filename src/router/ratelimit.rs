@@ -20,10 +20,13 @@
 //!    lower attribution confidence. Contradictions (tier change, shared
 //!    org bucket) reset that one dimension — no elaborate decay, since
 //!    usage outside the gateway is out of scope by design.
-//! 3. **Pacing/selection.** When an interval is tight, dispatch is paced
-//!    at a conservative fraction of the proven lower bound; when it is
-//!    wide, cooldowns + least-loaded spreading carry the load and the
-//!    interval keeps learning. Estimates never raise a user limit.
+//! 3. **Pacing/selection (Pedro's per-window policy, 2026-12-19).**
+//!    Per-second/per-minute windows are NOT squeezed: when an interval
+//!    is tight, dispatch is paced smoothly at a conservative fraction
+//!    of the proven lower bound. Hourly/daily/weekly/monthly windows
+//!    ARE squeezed until the provider 429s — no pacing block, only
+//!    headroom scoring steers selection. Estimates never raise a
+//!    user limit.
 //! 4. **Adaptive cooldown fallback** when the provider says nothing:
 //!    escalating per key+model, decaying on success, half-open single
 //!    probe after expiry.
@@ -96,6 +99,11 @@ impl Dimension {
             Rpw | Tpw => 604_800_000,
             RpMonth | TpMonth => 30 * 86_400_000,
         }
+    }
+    /// Pedro's per-window margin policy: short windows (second/minute)
+    /// pace smoothly; hour-and-longer windows squeeze until 429.
+    pub fn paced(self) -> bool {
+        self.window_ms() <= 60_000
     }
     pub fn is_tokens(self) -> bool {
         use Dimension::*;
@@ -1158,12 +1166,22 @@ impl SmartRateLimiter {
             // duplicating them here would break operator reset. A learned
             // cap below the user limit still paces; estimates never raise
             // a user limit because the quota gate remains authoritative.
-            let pace_cap = interval
-                .filter(|i| i.tight() && i.samples >= 3)
-                .map(|i| (i.lower as f64 * 0.95).min(user.map(|u| u as f64).unwrap_or(f64::MAX)));
+            // Per-window policy: only second/minute windows pace.
+            // Hour-and-longer windows squeeze until the provider 429s.
+            let pace_cap = if dim.paced() {
+                interval
+                    .filter(|i| i.tight() && i.samples >= 3)
+                    .map(|i| {
+                        (i.lower as f64 * 0.95).min(user.map(|u| u as f64).unwrap_or(f64::MAX))
+                    })
+            } else {
+                None
+            };
             if let Some(cap) = pace_cap {
                 if projected as f64 > cap {
-                    let wait = (dim.window_ms() / 10).max(1_000);
+                    // Smooth spacing: one slot every window/cap, not a
+                    // coarse window/10 stall.
+                    let wait = ((dim.window_ms() as f64 / cap.max(1.0)).ceil() as u64).max(100);
                     block = Some(block.map_or(wait, |known: u64| known.max(wait)));
                 }
             }
@@ -1504,6 +1522,39 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn hourly_window_squeezes_instead_of_pacing() {
+        // Pedro's per-window policy: hour-and-longer windows are not
+        // paced — dispatch squeezes until the provider 429s. Minute
+        // windows still pace (see tight_interval_paces_below_lower_bound).
+        let limiter = SmartRateLimiter::default();
+        let now = 10_000_000;
+        for i in 0..60u64 {
+            limiter.record_success("p", "m", "a", 10, None, now + i * 61_000);
+        }
+        limiter.record_rate_limited(
+            "p", "m", "a", 10,
+            &signal(Some(Dimension::Rph)),
+            now + 59 * 61_000 + 1_000,
+        );
+        // 57 successes spread over the next hour (one per minute, so the
+        // minute window is never near its cap): 95% of the proven hourly
+        // 60 would pace under the old policy; now it must not block.
+        let later = now + 7_200_000;
+        for i in 0..57u64 {
+            limiter.record_success("p", "m", "a", 10, None, later + i * 61_000);
+        }
+        let interval = limiter.interval("p", "m", Dimension::Rph).unwrap();
+        assert!(interval.tight() && interval.samples >= 3, "{interval:?}");
+        assert_eq!(
+            limiter.pacing_block_ms("p", "m", "a", 10, |_| None, later + 57 * 61_000),
+            None,
+            "hourly window must squeeze, not pace"
+        );
+        assert!(Dimension::Rpm.paced() && Dimension::Tpm.paced());
+        assert!(!Dimension::Rph.paced() && !Dimension::Rpd.paced() && !Dimension::Rpw.paced());
     }
 
     #[test]
