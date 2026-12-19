@@ -555,6 +555,9 @@ impl ManagedCombo {
 pub struct ComboStore {
     combos: RwLock<Vec<ManagedCombo>>,
     path: PathBuf,
+    /// Bumped on every mutation (in `persist`): dashboard caches
+    /// key on it so combo edits show immediately, not after TTL.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl ComboStore {
@@ -579,10 +582,20 @@ impl ComboStore {
                 }
             }
         }
-        Self { combos: RwLock::new(combos), path }
+        Self {
+            combos: RwLock::new(combos),
+            path,
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn persist(&self, list: &[ManagedCombo]) -> Result<(), String> {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Atomic replace (unique tmp + fsync + rename), never a truncating
         // `fs::write`: a crash mid-write used to leave combos.json torn,
         // and the loader's parse-or-default then silently dropped every

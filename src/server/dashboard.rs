@@ -1023,8 +1023,12 @@ pub async fn combo_health(
     // is invisible (same TTL as the aggregate cache). Single-flight
     // via cached_dashboard_body.
     let body = cached_dashboard_body(
-        state,
-        "combo-health".to_string(),
+        state.clone(),
+        format!(
+            "combo-health:{}:{}",
+            state.combos.generation(),
+            state.provider_connections.generation()
+        ),
         &COMBO_HEALTH_COMPUTE_LOCK,
         |st| combo_health_body(st),
     )
@@ -1382,11 +1386,16 @@ pub async fn provider_catalog(
     // 255KB body built by cloning every catalog entry and joining
     // live connection state; providers/home poll it. Same 5s
     // single-flight cache as the other dashboard aggregates --
-    // connection counts can lag an edit by up to the TTL, which the
-    // next poll corrects.
+    // The cache key carries connection/prefix generations, so an
+    // edit is visible on the next fetch, not after the TTL; only
+    // live circuit state can lag up to the TTL.
     let body = cached_dashboard_body(
-        state,
-        "provider-catalog".to_string(),
+        state.clone(),
+        format!(
+            "provider-catalog:{}:{}",
+            state.provider_connections.generation(),
+            state.provider_prefixes.generation()
+        ),
         &PROVIDER_CATALOG_COMPUTE_LOCK,
         |st| provider_catalog_body(st),
     )
