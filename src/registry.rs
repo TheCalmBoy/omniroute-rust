@@ -959,14 +959,16 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         &["deepseek-chat", "deepseek-reasoner"],
     ));
 
-    // NB: OpenRouter only accepts its `auto` router or provider-prefixed slugs —
+    // NB: OpenRouter only accepts its routers or provider-prefixed slugs —
     // a bare id (e.g. gpt-4o-mini) is a 404, so the probe default must be one.
+    // `openrouter/free` first: the paid `auto` router answers 402 for the
+    // common free-only key, which reads as a broken connection in tests.
     let mut e = entry(
         "openrouter",
         Format::OpenAI,
         "https://openrouter.ai/api/v1",
         AuthHeader::Bearer,
-        &["auto"],
+        &["openrouter/free", "auto"],
     );
     e.extra_headers.push((
         "HTTP-Referer".into(),
@@ -3437,6 +3439,8 @@ mod tests {
         assert!(reg.is_passthrough_models("openrouter"));
         let entry = reg.get("openrouter").unwrap();
         assert!(entry.passthrough_models);
+        // Probe default is the free router: paid `auto` 402s free-only keys.
+        assert_eq!(entry.default_models.first().map(String::as_str), Some("openrouter/free"));
 
         reg.register_dynamic(
             "openai-compatible-deepinfra",

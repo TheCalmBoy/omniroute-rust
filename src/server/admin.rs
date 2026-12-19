@@ -1796,6 +1796,11 @@ fn probe_model(
     // The public Go directory is *not* an entitlement list (a subscription key
     // can use ids it does not publish), so it must not narrow this choice.
     if let Some(saved) = conn.model_list.first().cloned() {
+        // An imported OpenRouter list headed by the paid `auto` router
+        // probes as 402 on free-only keys; test the free router instead.
+        if entry.id == "openrouter" && saved == "auto" {
+            return "openrouter/free".to_string();
+        }
         return saved;
     }
     if let Some(default) = entry.default_models.first().cloned() {
@@ -2393,6 +2398,45 @@ fn sanitize_non_stream_probe_options(
     }
 }
 
+/// A manual test is a real upstream verdict for this account: success
+/// clears a standing auth/credits verdict, a 401/403/402 sets one, so
+/// the dashboard filters reflect the test the operator just ran. Every
+/// test surface (single, batch, test-all) records through here — batch
+/// results previously left health showing "passing" after failures.
+/// A 403 "denied by security policy" is an egress-IP/region block at the
+/// provider edge, not a key rejection, so it sets no auth verdict.
+pub(crate) fn record_probe_verdict(
+    state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
+    ok: bool,
+    detail: &str,
+    auth_type: crate::registry::AuthType,
+) {
+    let circuit_key = format!("{}#{}", conn.provider, conn.id);
+    if ok {
+        state.circuits.clear_account_verdict(&circuit_key);
+        return;
+    }
+    if detail.to_lowercase().contains("security policy") {
+        return;
+    }
+    if let Some(status) = detail
+        .strip_prefix("HTTP ")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|code| code.trim().parse::<u16>().ok())
+    {
+        let kind = crate::errors::FailureKind::from_status(status);
+        if matches!(
+            kind,
+            crate::errors::FailureKind::Auth | crate::errors::FailureKind::Payment
+        ) {
+            state
+                .circuits
+                .record_failure(&circuit_key, kind, false, auth_type);
+        }
+    }
+}
+
 pub async fn provider_connections_test(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2444,27 +2488,7 @@ pub async fn provider_connections_test(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| probe_model(&conn, &entry));
     let (ok, latency, detail) = probe_connection_with_model(&state, &conn, model_override).await;
-    // A manual test is a real upstream verdict for this account: success
-    // clears a standing auth/credits verdict, a 401/403/402 sets one, so
-    // the dashboard filters reflect the test the operator just ran.
-    let circuit_key = format!("{}#{}", conn.provider, conn.id);
-    if ok {
-        state.circuits.clear_account_verdict(&circuit_key);
-    } else if let Some(status) = detail
-        .strip_prefix("HTTP ")
-        .and_then(|rest| rest.split(':').next())
-        .and_then(|code| code.trim().parse::<u16>().ok())
-    {
-        let kind = crate::errors::FailureKind::from_status(status);
-        if matches!(
-            kind,
-            crate::errors::FailureKind::Auth | crate::errors::FailureKind::Payment
-        ) {
-            state
-                .circuits
-                .record_failure(&circuit_key, kind, false, entry.auth_type);
-        }
-    }
+    record_probe_verdict(&state, &conn, ok, &detail, entry.auth_type);
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
