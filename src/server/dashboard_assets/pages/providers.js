@@ -1148,6 +1148,7 @@
               const up = pool && pool.upstream;
               const upName = up && up.proxy ? (up.proxy.name || up.proxy.id) : null;
               setProxySel({ list: arr(pool && pool.proxies), value: (cur && cur.proxy_id) || '',
+                pins: (pool && pool.account_assignments) || {},
                 note: up && up.enabled
                   ? 'No provider proxy — requests inherit the global upstream chain' + (upName ? ' via ' + upName : '') + '.'
                   : 'No provider proxy — the global chain is off, so requests go direct.',
@@ -1198,6 +1199,21 @@
           return html`<${Badge} tone=${left <= 10 ? 'err' : left <= 30 ? 'warn' : 'ok'}
             title=${wins.map((w) => w.kind + ' ' + Math.round(num(w.remainingPercent)) + '% left').join(' · ')}>
             quota ${worst.kind} ${left}% left<//>`; };
+        // Account pin (#237): this one account is pinned to a pool exit by
+        // id — the only way a relay exit can stick to an account, since a
+        // relay has no proxy URL to type. Precedence: the account's own
+        // Proxy URL wins over the pin, the pin wins over the provider
+        // assignment, then the global chain.
+        const pinBadge = (c) => { const pid = proxySel && proxySel.pins && proxySel.pins[c.id];
+          if (!pid) return null;
+          const px = proxySel.list.find((x) => x.id === pid);
+          const name = px ? (px.name || px.id) : pid;
+          const overridden = !!cProxy(c);
+          return html`<${Badge} tone=${overridden ? 'warn' : ''}
+            title=${overridden
+              ? 'Pinned to ' + name + ', but this account also has its own Proxy URL, which wins — the pin applies only if that URL is removed'
+              : 'This account leaves through ' + name + ' (pinned pool exit). It beats the provider assignment; only a Proxy URL typed on the account itself beats the pin'}>
+            pinned exit: ${name}${px && px.kind ? ' · ' + px.kind : ''}${overridden ? ' (overridden)' : ''}<//>`; };
         const row = (c, i) => { const st = rowStatus(c, p);
           const models = cModels(c).length, synced = arr(c.syncedModels || c.synced_models).length;
           return html`<div class=${'pv2-row' + (sel.has(c.id) ? ' sel' : '')} key=${c.id}>
@@ -1217,6 +1233,7 @@
                 ${quotaChip(c)}
                 ${cProxy(c) ? html`<${Badge} title="Sticky per-account egress">per-key proxy: ${cProxy(c)}<//>`
                   : html`<${Badge}>per-key proxy: none<//>`}
+                ${pinBadge(c)}
                 <${Badge}>${models + synced} models<//>
                 <${Badge} tone=${cSynced(c) ? '' : 'warn'}>synced ${rel(cSynced(c))}<//>
                 ${c.last_error && html`<${Badge} tone="err">last error<//>`}
@@ -1265,6 +1282,7 @@
               <${Badge} title=${c.priority != null ? 'Priority #' + c.priority : 'List position (no priority set)'}>#${g.conns.indexOf(c) + 1}<//>
               <${Badge} tone=${st.k === 'ok' ? 'ok' : st.tone}>health: ${st.k === 'ok' ? 'passing' : st.label.toLowerCase()}<//>
               ${cProxy(c) ? html`<${Badge} title="Sticky per-account egress">per-key proxy: ${cProxy(c)}<//>` : html`<${Badge}>per-key proxy: none<//>`}
+              ${pinBadge(c)}
               <${Badge}>${models2} models<//>
               <${Badge} tone=${cSynced(c) ? '' : 'warn'}>synced ${rel(cSynced(c))}<//>
               ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}</div>
@@ -1872,6 +1890,17 @@
           models: c ? cModels(c).join(', ') : '', proxy:'', proxyClear:false });
         const set = (k, v) => setF((s) => ({ ...s, [k]:v }));
         const [tab, setTab] = useState('single');
+        // Account pin (#237): pool exit pinned to this one account by id.
+        // Saved immediately on change (like the provider egress select),
+        // not with the drawer's Save — it is a separate store.
+        const [pin, setPin] = useState(null); // {list, value} | null=loading
+        const [pinBusy, setPinBusy] = useState(false);
+        useEffect(() => { if (!isEdit) return; let alive = true;
+          api('/v1/proxies').then((pool) => { if (!alive) return;
+            setPin({ list: arr(pool && pool.proxies),
+              value: ((pool && pool.account_assignments) || {})[c.id] || '' }); })
+            .catch(() => { if (alive) setPin({ list: [], value: '', failed: true }); });
+          return () => { alive = false; }; }, []);
         useEffect(() => { if (dr.focusProxy) { const el = document.getElementById('pv2-proxy');
           if (el) { el.scrollIntoView({ block:'center' }); el.focus(); } } }, []);
         const save = () => act('save', async () => {
@@ -1981,6 +2010,30 @@
                   onInput=${(e) => set('proxy', e.currentTarget.value)} /><//>
               ${c && cProxy(c) && html`<label class="pv2-check"><input type="checkbox" checked=${f.proxyClear}
                 onChange=${(e) => set('proxyClear', e.currentTarget.checked)} />Remove the proxy from this account</label>`}
+              ${isEdit ? html`<${Field} id="pv2-pin" label="Pinned pool exit for this account"
+                help=${'Pin one exit from the proxy pool to this account alone — relay exits have no URL to type above, so this is how they stick to an account. '
+                  + 'Order of who wins: a Proxy URL typed above beats the pin; the pin beats the provider assignment; then the global chain. '
+                  + 'Saves immediately when changed, separately from Save changes.'
+                  + (cProxy(c) ? ' This account has its own Proxy URL right now, so a pin would sit overridden until that URL is removed.' : '')}>
+                <select class="ui-select" id="pv2-pin" disabled=${!pin || pinBusy}
+                  value=${pin ? pin.value : ''}
+                  onChange=${async (e) => { const v = e.currentTarget.value; setPinBusy(true);
+                    try { await api('/v1/proxies/account/' + encodeURIComponent(c.id),
+                        { method:'PUT', headers:{ 'content-type':'application/json' },
+                          body: JSON.stringify({ proxy_id: v || null }) });
+                      setPin((s) => ({ ...s, value: v }));
+                      say(v ? 'Account pinned to ' + (((pin.list.find((x) => x.id === v) || {}).name) || v)
+                        : 'Account pin cleared — provider assignment / chain applies again');
+                      load(); }
+                    catch (err) { say((err && err.message) || 'Pin change failed', false); }
+                    setPinBusy(false); }}>
+                  <option value="">${!pin ? 'Reading the pool…'
+                    : pin.failed ? 'Pool unavailable — cannot read the pin'
+                    : 'No pin — use the provider assignment / global chain'}</option>
+                  ${pin && pin.list.map((x) => html`<option value=${x.id} disabled=${x.enabled === false}>
+                    ${x.name || x.id} · ${x.kind}${x.enabled === false ? ' (disabled)' : ''}</option>`)}
+                </select><//>`
+              : html`<span class="ui-small ui-muted">A pool exit (including a relay) can be pinned to this account after it is saved — open Edit account → Egress.</span>`}
             </div></fieldset>
             ${isEdit && html`<details class="pv2-adv"><summary>Advanced — headers, timeout, probe</summary>
               <${Advanced} conn=${c} /></details>`}

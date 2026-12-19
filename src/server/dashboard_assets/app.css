@@ -939,6 +939,8 @@ html[data-theme="light"] .kpi.crit .kpi-value { color: var(--bad); }
 .st-sqlite-mode { display: grid; gap: 8px; }
 .st-sqlite-blocked { border: 1px solid currentColor; border-radius: var(--radius); padding: 12px; line-height: 1.5; }
 .st-sqlite-stats { margin: 0; }
+.st-sqlite-categories { grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
+.st-sqlite-categories legend, .st-sqlite-categories > p { grid-column: 1 / -1; }
 .st-page input[type="password"] { width: 100%; box-sizing: border-box; }
 
 /* --bad (#ef4444) on the dark card is ~4.4:1, under AA for button text. */
