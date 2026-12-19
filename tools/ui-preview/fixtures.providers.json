@@ -1321,6 +1321,10 @@
   "provider_assignments": {
    "openrouter": "px-1"
   },
+  "account_assignments": {
+   "conn-anthropic-main": "px-1",
+   "conn-anthropic-backup": "px-2"
+  },
   "upstream": {}
  },
  "/v1/providers/openrouter/proxy": {

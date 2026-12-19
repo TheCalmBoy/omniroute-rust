@@ -2273,7 +2273,7 @@ PAGES.storage = {
           <button type="button" class="ui-btn ghost" id="st2-cancel">${esc(cw('cancel', 'Cancel'))}</button>
         </div>
         <div id="st2-sqlite-options" hidden>
-          <p class="muted small st-note">Detected a TypeScript OmniRoute database. Provider accounts, combos, API keys and settings import from it; credentials import too — if encrypted, add the key rather than having them silently skipped.</p>
+          <p class="muted small st-note">Detected a TypeScript OmniRoute database. Provider accounts, combos, API keys, settings, model aliases, custom models, proxies (including relay account pins) and usage import from it — preview lets you untick any part. Credentials import too — if encrypted, add the key rather than having them silently skipped.</p>
           <div class="st-sqlite-grid">
           <div class="ui-field">
             <label for="st2-sqlite-key">Storage encryption key <span class="muted">(if credentials are encrypted)</span></label>
@@ -2794,36 +2794,80 @@ PAGES.storage = {
       ['provider_connections', 'provider accounts'], ['provider_nodes', 'provider nodes'],
       ['combos', 'combos'], ['api_keys', 'API keys'], ['settings', 'settings'],
       ['proxies', 'proxies'], ['proxy_assignments', 'proxy assignments'],
+      ['model_aliases', 'model aliases'], ['custom_models', 'custom models'],
       ['usage_history', 'usage rows'],
     ];
+    // Selective import (#237): preview lists every part the file carries;
+    // unticking one leaves it out entirely — it cannot block on encrypted
+    // credentials, delete anything in replace mode, or write. Selection is
+    // sent as ?categories= on preview and apply; null = everything.
+    const sqlCategoryMeta = {
+      accounts: ['Provider accounts', 'Accounts and their keys, including custom provider definitions'],
+      combos: ['Combos', 'Routing combos and their steps'],
+      api_keys: ['API keys', 'Keys callers use to reach this gateway'],
+      usage: ['Usage history', 'Past request rows for the usage and logs pages'],
+      proxies: ['Proxies & assignments', 'Pool exits plus provider/account assignments, including relay pins'],
+      settings: ['Settings', 'Gateway settings from the file'],
+      aliases: ['Model aliases', 'Short names that route to a real model'],
+      models: ['Custom models', 'Manual model lists, hidden flags and capability hints on accounts'],
+      compression: ['Compression', 'Compression on/off and default strength'],
+    };
+    let sqlSelection = null; // Set of category names, or null = all
+    let sqlSelectionDirty = false; // selection changed since last preview
     const sqlUpdateButtons = () => {
       const hasFile = !!pendingSqliteFile;
-      sqlPreviewBtn.disabled = !hasFile;
+      const noneSelected = !!(sqlSelection && sqlSelection.size === 0);
+      sqlPreviewBtn.disabled = !hasFile || noneSelected;
       const blocked = !!(sqlPreview && sqlPreview.blocked);
       sqlWithoutWrap.hidden = !blocked;
       if (!blocked) sqlWithout.checked = false;
-      sqlApplyBtn.disabled = !(hasFile && sqlPreview && (!blocked || sqlWithout.checked));
+      sqlApplyBtn.disabled = !(hasFile && sqlPreview && !noneSelected && (!blocked || sqlWithout.checked));
       sqlHint.textContent = !hasFile ? 'Pick a backup file to preview.'
+        : noneSelected ? 'Tick at least one part to import — with nothing ticked there is nothing to preview or apply.'
+        : sqlSelectionDirty ? 'Selection changed — preview again so Apply matches exactly what you ticked. Nothing is written by preview.'
         : !sqlPreview ? 'Preview first — nothing is written by preview.'
-        : blocked && !sqlWithout.checked ? 'Blocked: add the encryption key or server.env above, preview again — or explicitly import without credentials.'
+        : blocked && !sqlWithout.checked ? 'Blocked: add the encryption key or server.env above, preview again — or explicitly import without credentials. Unticking the part that holds the encrypted credentials also unblocks the rest.'
         : blocked ? 'Ready to apply without undecryptable credentials.'
-        : 'Preview looks good. Apply writes it all at once; a restart is needed after.';
+        : 'Preview looks good. Apply writes the ticked parts at once; a restart is needed after.';
     };
     const sqlInvalidate = () => { sqlPreview = null; sqlUpdateButtons(); };
     [sqlFile, sqlKey, sqlEnv].forEach((el) => el.addEventListener('change', sqlInvalidate));
     sqlKey.addEventListener('input', sqlInvalidate);
     document.querySelectorAll('input[name="st2-sqlite-mode"]').forEach((el) => el.addEventListener('change', sqlInvalidate));
     sqlWithout.addEventListener('change', sqlUpdateButtons);
+    sqlFile.addEventListener('change', () => { sqlSelection = null; sqlSelectionDirty = false; });
 
     const sqlRender = (j, applied) => {
       const o = obj(j);
       const counts = obj(o.counts);
       const imported = obj(o.imported);
       const cred = obj(o.credentials);
+      const categories = arr(o.categories).map(obj).filter((c) => c.name);
+      // With selective import the honest tile is what the ticked parts
+      // would write (imported), not everything found in the file (counts).
       const tiles = sqlCountLabels.map(([k, label]) => {
-        const n = applied && imported[k] != null ? imported[k] : counts[k];
+        const n = (applied || categories.length) && imported[k] != null ? imported[k] : counts[k];
         return n == null ? '' : `<div class="st-stat"><dt>${esc(label)}</dt><dd>${esc(n)}</dd></div>`;
       }).filter(Boolean).join('');
+      const catBoxes = categories.length && !applied ? `
+        <fieldset class="st-export-group st-sqlite-categories">
+          <legend>What to import — untick a part to leave it out entirely</legend>
+          <p class="muted small st-note">An unticked part is not written, cannot block the rest on encrypted credentials, and deletes nothing in replace mode. Changing ticks needs a fresh preview.</p>
+          ${categories.map((c) => {
+            const meta = sqlCategoryMeta[c.name] || [c.name, ''];
+            const n = Number(c.count) || 0;
+            const checked = sqlSelection ? sqlSelection.has(c.name) : c.selected !== false;
+            return `<label class="st-export-doc"><input type="checkbox" data-sql-cat="${esc(c.name)}"
+              ${checked ? 'checked' : ''} ${n === 0 ? 'disabled' : ''}>
+              <span><b>${esc(meta[0])}</b><small>${esc(n)} in file${meta[1] ? ' · ' + esc(meta[1]) : ''}${n === 0 ? ' · nothing to import' : ''}</small></span></label>`;
+          }).join('')}
+        </fieldset>` : '';
+      const factLine = (src, verb) => sqlCountLabels
+        .filter(([k]) => Number(obj(src)[k]) > 0)
+        .map(([k, label]) => `${obj(src)[k]} ${label}`).join(', ');
+      const deleteFacts = !applied && o.mode === 'replace' ? factLine(o.will_delete) : '';
+      const createdFacts = factLine(o.imported_created);
+      const updatedFacts = factLine(o.imported_updated);
       const credFacts = [
         ['encrypted_fields', 'encrypted'], ['decrypted_fields', 'decrypted with key'],
         ['plaintext_fields', 'already plaintext'], ['undecryptable_fields', 'cannot decrypt'],
@@ -2838,14 +2882,33 @@ PAGES.storage = {
           ${esc(o.block_reason || 'Add the STORAGE_ENCRYPTION_KEY value or pick the server.env/.env file above, then preview again.')}
           Nothing has been imported.</div>` : ''}
         <p class="small st-note">${applied ? 'Import applied.' : 'Preview only — nothing was written.'}
-          Mode: <b>${esc(o.mode || sqlMode())}</b>${o.restart_required ? ' · restart required after applying' : ''}</p>
+          Mode: <b>${esc(o.mode || sqlMode())}</b>${o.restart_required ? ' · restart required after applying' : ''}
+          ${categories.length ? ` · numbers below are the ticked parts only` : ''}</p>
+        ${catBoxes}
         ${tiles ? `<dl class="st-stats st-sqlite-stats">${tiles}</dl>` : ''}
+        ${(createdFacts || updatedFacts) ? `<p class="small st-note">${createdFacts ? `New here: ${esc(createdFacts)}. ` : ''}${updatedFacts ? `Already here, will update: ${esc(updatedFacts)}.` : ''}</p>` : ''}
+        ${deleteFacts ? `<p class="small st-note"><b>Replace will delete</b> what is here now and not in the ticked parts: ${esc(deleteFacts)}.</p>` : ''}
         ${credFacts ? `<p class="small st-note">Credential fields: ${esc(credFacts)}.</p>` : ''}
-        ${warnings.length ? `<ul class="small st-doc-list">${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
+        ${warnings.length ? `<div class="small"><b>Notes from the file (${warnings.length})</b>
+          <p class="muted small st-note">Grouped by the gateway: rebuildable caches, secrets that never import, and settings with no equivalent here are named, not silently dropped.</p>
+          <ul class="small st-doc-list">${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
         ${skipped.length ? `<div class="small"><b>Skipped (${skippedTotal})</b>
           <ul class="small st-doc-list">${skipped.slice(0, 50).map((x) =>
             `<li>${esc([x.kind, x.name].filter(Boolean).join(' · '))}${Number(x.count) > 1 ? ` ×${esc(x.count)}` : ''}${x.reason ? ' — ' + esc(x.reason) : ''}</li>`).join('')}</ul>
           ${skipped.length > 50 ? `<p class="muted small st-note">…and ${skipped.length - 50} more skipped groups.</p>` : ''}</div>` : ''}`;
+      sqlResult.querySelectorAll('input[data-sql-cat]').forEach((box) => {
+        box.addEventListener('change', () => {
+          if (!sqlSelection) {
+            sqlSelection = new Set(categories.filter((c) => c.selected !== false).map((c) => c.name));
+          }
+          if (box.checked) sqlSelection.add(box.dataset.sqlCat);
+          else sqlSelection.delete(box.dataset.sqlCat);
+          // Apply must match a preview of exactly this selection.
+          sqlPreview = null;
+          sqlSelectionDirty = true;
+          sqlUpdateButtons();
+        });
+      });
     };
 
     const sqlSend = async (dry) => {
@@ -2864,11 +2927,39 @@ PAGES.storage = {
         bytes.forEach((b) => { bin += String.fromCharCode(b); });
         headers['x-omniroute-storage-env'] = btoa(bin);
       }
+      if (sqlSelection && sqlSelection.size === 0) {
+        throw new Error('Tick at least one part to import first.');
+      }
       const q = `?dry_run=${dry ? '1' : '0'}&mode=${encodeURIComponent(sqlMode())}`
-        + `&allow_without_credentials=${!dry && sqlWithout.checked ? '1' : '0'}`;
+        + `&allow_without_credentials=${!dry && sqlWithout.checked ? '1' : '0'}`
+        + (sqlSelection ? `&categories=${encodeURIComponent([...sqlSelection].join(','))}` : '');
       // XHR for upload progress; body: file streams from disk, while
       // arrayBuffer() would load gigabytes into RAM and die as "Load failed".
       const prog = $('st2-upload-progress'), bar = $('st2-upload-bar'), label = $('st2-upload-label');
+      // Server-side progress (#237): once the upload lands, the gateway
+      // reads/maps/writes for a while on a big file. Poll its phase + row
+      // counts so the bar says what is actually happening instead of
+      // sitting at "Uploading 100%". Older gateways 404 here — ignore.
+      const phaseLabel = { reading: 'Reading database', mapping_usage: 'Mapping usage rows',
+        writing_config: 'Writing accounts & settings', writing_usage: 'Writing usage history',
+        done: 'Finishing' };
+      let uploaded = false;
+      const poll = setInterval(async () => {
+        if (!prog || prog.hidden) return;
+        try {
+          const r = await fetch('/v1/backup/import-progress', { headers: authHeader() });
+          if (!r.ok) return;
+          const p = obj(await r.json().catch(() => null));
+          if (!p.active && p.phase !== 'done') return;
+          if (!uploaded && p.phase === 'idle') return;
+          const done = Number(p.done) || 0, total = Number(p.total) || 0;
+          if (total > 0) bar.value = Math.min(100, Math.round((done / total) * 100));
+          else bar.removeAttribute('value');
+          label.textContent = `${phaseLabel[p.phase] || p.phase || 'Importing'}`
+            + (total > 0 ? ` · ${done.toLocaleString()} / ${total.toLocaleString()} rows` : '…')
+            + (p.dry_run ? ' · preview, nothing written yet' : '');
+        } catch { /* progress is best-effort; the request itself is truth */ }
+      }, 700);
       const { status, j } = await new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/v1/backup/restore' + q);
@@ -2877,17 +2968,20 @@ PAGES.storage = {
         xhr.upload.onprogress = (ev) => {
           if (!prog || !ev.lengthComputable) return;
           const pct = Math.round((ev.loaded / ev.total) * 100);
+          if (pct >= 100) uploaded = true;
           bar.value = pct;
           label.textContent = `Uploading ${pct}% · ${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)}`
             + (pct >= 100 ? ' · reading database…' : '');
         };
         xhr.onload = () => {
+          clearInterval(poll);
           if (prog) prog.hidden = true;
           let parsed = null;
           try { parsed = JSON.parse(xhr.responseText); } catch { /* handled below */ }
           resolve({ status: xhr.status, j: parsed });
         };
         xhr.onerror = () => {
+          clearInterval(poll);
           if (prog) prog.hidden = true;
           reject(new Error(`Upload of ${file.name} (${fmtBytes(file.size)}) never reached the gateway. `
             + 'Check the gateway is still running and on the same version, then preview again — nothing was written.'));
@@ -2911,7 +3005,7 @@ PAGES.storage = {
       sqlResult.innerHTML = loadingHTML('Reading database…');
       try {
         const j = await sqlSend(true);
-        if (j) { sqlPreview = j; sqlRender(j, false); }
+        if (j) { sqlPreview = j; sqlSelectionDirty = false; sqlRender(j, false); }
       } catch (e) {
         sqlPreview = null;
         sqlResult.innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
@@ -2920,13 +3014,19 @@ PAGES.storage = {
 
     sqlApplyBtn.addEventListener('click', async () => {
       if (!sqlPreview) return;
-      const counts = obj(sqlPreview.counts);
-      const summary = sqlCountLabels.filter(([k]) => counts[k] != null)
+      const counts = obj(sqlPreview.imported && arr(sqlPreview.categories).length
+        ? sqlPreview.imported : sqlPreview.counts);
+      const summary = sqlCountLabels.filter(([k]) => Number(counts[k]) > 0)
         .map(([k, label]) => `${counts[k]} ${label}`).join(', ');
       const mode = sqlMode();
+      const parts = sqlSelection
+        ? ' Only these ticked parts import: '
+          + [...sqlSelection].map((n) => (sqlCategoryMeta[n] || [n])[0]).join(', ') + '.'
+        : '';
       const text = (mode === 'replace'
-        ? `Replace current accounts, combos, API keys and settings with the imported ones (${summary})? Extras already here are removed.`
+        ? `Replace the ticked parts with the imported ones (${summary})? Extras already here in those parts are removed; unticked parts stay untouched.`
         : `Merge the imported data (${summary}) into what is already here? Existing extras stay.`)
+        + parts
         + (sqlPreview.blocked && sqlWithout.checked
           ? ' Encrypted credentials that cannot be decrypted will be left behind.' : '')
         + ' A restart is needed afterwards.';
@@ -2943,6 +3043,8 @@ PAGES.storage = {
         sqlFile.value = '';
         sqlEnv.value = '';
         sqlPreview = null;
+        sqlSelection = null;
+        sqlSelectionDirty = false;
         pendingSqliteFile = null;
         $('st2-sqlite-options').hidden = true;
         $('st2-summary').innerHTML = '';
