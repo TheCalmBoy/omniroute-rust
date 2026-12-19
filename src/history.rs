@@ -320,6 +320,11 @@ enum Msg {
 /// writer thread owns its own connection; WAL + busy_timeout arbitrate.
 struct Store {
     conn: Mutex<Connection>,
+    path: PathBuf,
+    /// Idle read connections for concurrent logs queries: WAL readers do
+    /// not block each other, but one Mutex connection serialised every
+    /// dashboard poll behind the slowest facet scan.
+    readers: Mutex<Vec<Connection>>,
 }
 
 /// Handle held by [`crate::state::AppState`]: a channel sender, counters,
@@ -610,10 +615,24 @@ impl HistoryWriter {
         fetch: usize,
     ) -> Option<LogPage> {
         let store = self.store.as_ref()?;
-        let conn = store.conn.lock().ok()?;
-        query_logs_page(&conn, filter, until_inclusive_ms, fetch)
-            .map_err(|e| tracing::warn!(error = %e, "logs page query failed"))
+        let conn = store
+            .readers
+            .lock()
             .ok()
+            .and_then(|mut pool| pool.pop())
+            .map(Ok)
+            .unwrap_or_else(|| open_connection(&store.path))
+            .map_err(|e| tracing::warn!(error = %e, "logs reader open failed"))
+            .ok()?;
+        let result = query_logs_page(&conn, filter, until_inclusive_ms, fetch)
+            .map_err(|e| tracing::warn!(error = %e, "logs page query failed"))
+            .ok();
+        if let Ok(mut pool) = store.readers.lock() {
+            if pool.len() < 4 {
+                pool.push(conn);
+            }
+        }
+        result
     }
 
     /// Drain the writer queue and commit what is pending (shutdown hook).
@@ -842,6 +861,8 @@ fn start_sqlite(
     }
     Ok(Arc::new(Store {
         conn: Mutex::new(conn),
+        path,
+        readers: Mutex::new(Vec::new()),
     }))
 }
 
@@ -1276,28 +1297,35 @@ fn query_logs_page(
         Default::default();
     let mut total: u64 = 0;
     {
+        // Raw columns in covering-index order: expressions here would
+        // force a temp B-tree over the whole history. Null/empty/class
+        // labelling happens in Rust over the bounded group rows.
         let mut stmt = conn.prepare(&format!(
-            "SELECT coalesce(provider,'(unrouted)'), coalesce(combo,'(none)'), \
-             CASE WHEN endpoint = '' THEN '(unknown)' ELSE endpoint END, \
-             CAST(status / 100 AS TEXT) || 'xx', \
-             CASE WHEN stream THEN 'true' ELSE 'false' END, COUNT(*) \
+            "SELECT provider, combo, endpoint, status, stream, COUNT(*) \
              FROM history{where_sql} GROUP BY 1,2,3,4,5"
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
                 row.get::<_, i64>(5)?,
             ))
         })?;
         for row in rows {
-            let (provider, combo, endpoint, class, stream, count) = row?;
+            let (provider, combo, endpoint, status, stream, count) = row?;
             let count = count.max(0) as u64;
             total += count;
-            for (map, value) in facet_maps.iter_mut().zip([provider, combo, endpoint, class, stream]) {
+            let values = [
+                provider.unwrap_or_else(|| "(unrouted)".into()),
+                combo.unwrap_or_else(|| "(none)".into()),
+                if endpoint.is_empty() { "(unknown)".into() } else { endpoint },
+                format!("{}xx", status / 100),
+                if stream != 0 { "true".into() } else { "false".into() },
+            ];
+            for (map, value) in facet_maps.iter_mut().zip(values) {
                 *map.entry(value).or_default() += count;
             }
         }
