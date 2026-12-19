@@ -2242,12 +2242,8 @@ pub async fn combos_managed(
                 .strategy
                 .clone()
                 .unwrap_or_else(|| state.default_combo_strategy());
-            let supports_vision = crate::router::combo::resolve_candidates(&state, &c.name)
-                .iter()
-                .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_vision);
-            let supports_pdf = crate::router::combo::resolve_candidates(&state, &c.name)
-                .iter()
-                .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_pdf);
+            let (supports_vision, supports_pdf, context_length) =
+                crate::server::models::combo_summary(&state, &c.name);
             serde_json::json!({
                 "id": format!("config:{}", c.name),
                 "name": c.name,
@@ -2265,8 +2261,8 @@ pub async fn combos_managed(
                 "supportsVision": supports_vision,
                 "supportsPdf": supports_pdf,
                 "modalities": if supports_pdf { serde_json::json!(["text", "image", "pdf"]) } else if supports_vision { serde_json::json!(["text", "image"]) } else { serde_json::json!(["text"]) },
-                "contextLength": crate::server::models::combo_context_length(&state, &c.name),
-                "contextWindow": crate::server::models::combo_context_length(&state, &c.name),
+                "contextLength": context_length,
+                "contextWindow": context_length,
             })
         })
         .collect();
@@ -2275,12 +2271,8 @@ pub async fn combos_managed(
             .strategy
             .clone()
             .unwrap_or_else(|| state.default_combo_strategy());
-        let supports_vision = crate::router::combo::resolve_candidates(&state, &c.name)
-            .iter()
-            .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_vision);
-        let supports_pdf = crate::router::combo::resolve_candidates(&state, &c.name)
-            .iter()
-            .any(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model).supports_pdf);
+        let (supports_vision, supports_pdf, context_length) =
+            crate::server::models::combo_summary(&state, &c.name);
         out.push(serde_json::json!({
             "id": c.id, "name": c.name, "strategy": strategy,
             "providers": c.providers, "models": c.models, "enabled": c.enabled,
@@ -2295,8 +2287,8 @@ pub async fn combos_managed(
             "supportsVision": supports_vision,
             "supportsPdf": supports_pdf,
             "modalities": if supports_pdf { serde_json::json!(["text", "image", "pdf"]) } else if supports_vision { serde_json::json!(["text", "image"]) } else { serde_json::json!(["text"]) },
-            "contextLength": crate::server::models::combo_context_length(&state, &c.name),
-            "contextWindow": crate::server::models::combo_context_length(&state, &c.name),
+            "contextLength": context_length,
+            "contextWindow": context_length,
         }));
     }
     (
