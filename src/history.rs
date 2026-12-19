@@ -358,7 +358,7 @@ pub struct HistoryWriter {
     seq: Arc<AtomicU64>,
     backend: Backend,
     store: Option<Arc<Store>>,
-    /// 2s logs-page cache: live-tail polls and concurrent dashboard
+    /// 5s singleflight logs-page cache: live-tail polls and concurrent dashboard
     /// loads repeat the same facet scan over up to 400k rows; the ring
     /// half stays live, durable history changes at writer-flush cadence.
     logs_cache: Arc<Mutex<Option<(String, std::time::Instant, LogPage)>>>,
@@ -641,11 +641,14 @@ impl HistoryWriter {
     ) -> Option<LogPage> {
         let store = self.store.as_ref()?;
         let cache_key = format!("{filter:?}|{until_inclusive_ms:?}|{fetch}");
-        if let Ok(cache) = self.logs_cache.lock() {
-            if let Some((key, at, page)) = cache.as_ref() {
-                if *key == cache_key && at.elapsed() < std::time::Duration::from_secs(2) {
-                    return Some(page.clone());
-                }
+        // Singleflight: hold the cache lock across the scan so a poll
+        // storm queues behind one facet scan instead of launching 16
+        // identical ones that starve every other endpoint. Callers run
+        // on spawn_blocking, so waiting here blocks no async worker.
+        let mut cache = self.logs_cache.lock().ok()?;
+        if let Some((key, at, page)) = cache.as_ref() {
+            if *key == cache_key && at.elapsed() < std::time::Duration::from_secs(5) {
+                return Some(page.clone());
             }
         }
         let conn = store
@@ -666,9 +669,7 @@ impl HistoryWriter {
             }
         }
         if let Some(page) = &result {
-            if let Ok(mut cache) = self.logs_cache.lock() {
-                *cache = Some((cache_key, std::time::Instant::now(), page.clone()));
-            }
+            *cache = Some((cache_key, std::time::Instant::now(), page.clone()));
         }
         result
     }
