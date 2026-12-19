@@ -2222,6 +2222,46 @@ PAGES.storage = {
       </div>
     </section>
 
+
+    <section class="ui-card st-card" aria-labelledby="st2-sqlite-h">
+      <div class="ui-card-head"><h2 id="st2-sqlite-h">Import from TypeScript OmniRoute</h2></div>
+      <div class="ui-card-body">
+        <p class="muted small st-note">Bring provider accounts, combos, API keys and settings over from the TypeScript gateway's <code>storage.sqlite</code>. Preview first — nothing is written until you apply. Credentials import too: if they are encrypted, you will be asked for the key rather than having them silently skipped.</p>
+        <div class="ui-field">
+          <label for="st2-sqlite-file">storage.sqlite file</label>
+          <input type="file" id="st2-sqlite-file" class="st-file" accept=".sqlite,.db,application/octet-stream" aria-describedby="st2-sqlite-file-note">
+          <span class="ui-help" id="st2-sqlite-file-note">Usually <code>~/.omniroute/storage.sqlite</code> on the machine running the TypeScript gateway. The file is sent only to this gateway.</span>
+        </div>
+        <div class="st-sqlite-grid">
+          <div class="ui-field">
+            <label for="st2-sqlite-key">Storage encryption key <span class="muted">(if credentials are encrypted)</span></label>
+            <input type="password" id="st2-sqlite-key" autocomplete="off" spellcheck="false" placeholder="STORAGE_ENCRYPTION_KEY value" aria-describedby="st2-sqlite-key-note">
+            <span class="ui-help" id="st2-sqlite-key-note">Sent in a header for this import only, never stored. Leave empty if preview says it is not needed.</span>
+          </div>
+          <div class="ui-field">
+            <label for="st2-sqlite-env">…or pick server.env / .env <span class="muted">(optional)</span></label>
+            <input type="file" id="st2-sqlite-env" class="st-file" accept=".env,text/plain" aria-describedby="st2-sqlite-env-note">
+            <span class="ui-help" id="st2-sqlite-env-note">The gateway reads <code>STORAGE_ENCRYPTION_KEY</code> out of it and does not store the file.</span>
+          </div>
+        </div>
+        <fieldset class="st-export-group st-sqlite-mode">
+          <legend>How to combine with what is already here</legend>
+          <label class="st-export-doc"><input type="radio" name="st2-sqlite-mode" value="merge" checked><span><b>Merge</b><small>Imported accounts, combos, keys and settings are added or updated by id/name. Anything already here that is not in the file stays.</small></span></label>
+          <label class="st-export-doc"><input type="radio" name="st2-sqlite-mode" value="replace"><span><b>Replace</b><small>The imported accounts, combos, API keys and settings replace the current ones. Extras already here are removed.</small></span></label>
+        </fieldset>
+        <div id="st2-sqlite-result" aria-live="polite"></div>
+        <label class="st-check st-include-secrets" id="st2-sqlite-without-wrap" for="st2-sqlite-without" hidden>
+          <input type="checkbox" id="st2-sqlite-without">
+          <span><b>Import without credentials</b><small>Encrypted credentials that cannot be decrypted will be left behind. Accounts may arrive without usable keys and need keys re-entered.</small></span>
+        </label>
+        <div class="st-actions">
+          <button type="button" class="ui-btn ghost" id="st2-sqlite-preview" disabled>Preview import</button>
+          <button type="button" class="ui-btn danger" id="st2-sqlite-apply" disabled>Apply import</button>
+          <span class="muted small" id="st2-sqlite-hint" role="status" aria-live="polite">Pick a storage.sqlite file to preview.</span>
+        </div>
+      </div>
+    </section>
+
     <section class="ui-card st-card" aria-labelledby="st2-snapshots-h">
       <div class="ui-card-head"><h2 id="st2-snapshots-h">${esc(sw('snapshots', 'Saved snapshots'))}</h2></div>
       <div class="ui-card-body">
@@ -2656,6 +2696,154 @@ PAGES.storage = {
       doRestore(false, e.currentTarget);
     });
     $('st2-cancel').addEventListener('click', clearRestore);
+
+
+    // ── TypeScript storage.sqlite import ──
+    // Contract (eris): POST /v1/backup/import-sqlite?dry_run&mode&
+    // allow_without_credentials, raw sqlite bytes, key/env in headers.
+    // Secrets live only in these inputs until apply, then are cleared;
+    // nothing is written to localStorage. Preview is invalidated by any
+    // input change so Apply always matches what was previewed.
+    const sqlFile = $('st2-sqlite-file');
+    const sqlKey = $('st2-sqlite-key');
+    const sqlEnv = $('st2-sqlite-env');
+    const sqlPreviewBtn = $('st2-sqlite-preview');
+    const sqlApplyBtn = $('st2-sqlite-apply');
+    const sqlHint = $('st2-sqlite-hint');
+    const sqlResult = $('st2-sqlite-result');
+    const sqlWithoutWrap = $('st2-sqlite-without-wrap');
+    const sqlWithout = $('st2-sqlite-without');
+    let sqlPreview = null; // last preview payload; null = Apply locked
+    const sqlMode = () => (document.querySelector('input[name="st2-sqlite-mode"]:checked') || {}).value || 'merge';
+    const sqlCountLabels = [
+      ['provider_connections', 'provider accounts'], ['provider_nodes', 'provider nodes'],
+      ['combos', 'combos'], ['api_keys', 'API keys'], ['settings', 'settings'],
+    ];
+    const sqlUpdateButtons = () => {
+      const hasFile = !!(sqlFile.files && sqlFile.files[0]);
+      sqlPreviewBtn.disabled = !hasFile;
+      const blocked = !!(sqlPreview && sqlPreview.blocked);
+      sqlWithoutWrap.hidden = !blocked;
+      if (!blocked) sqlWithout.checked = false;
+      sqlApplyBtn.disabled = !(hasFile && sqlPreview && (!blocked || sqlWithout.checked));
+      sqlHint.textContent = !hasFile ? 'Pick a storage.sqlite file to preview.'
+        : !sqlPreview ? 'Preview first — nothing is written by preview.'
+        : blocked && !sqlWithout.checked ? 'Blocked: add the encryption key or server.env above, preview again — or explicitly import without credentials.'
+        : blocked ? 'Ready to apply without undecryptable credentials.'
+        : 'Preview looks good. Apply writes it all at once; a restart is needed after.';
+    };
+    const sqlInvalidate = () => { sqlPreview = null; sqlUpdateButtons(); };
+    [sqlFile, sqlKey, sqlEnv].forEach((el) => el.addEventListener('change', sqlInvalidate));
+    sqlKey.addEventListener('input', sqlInvalidate);
+    document.querySelectorAll('input[name="st2-sqlite-mode"]').forEach((el) => el.addEventListener('change', sqlInvalidate));
+    sqlWithout.addEventListener('change', sqlUpdateButtons);
+
+    const sqlRender = (j, applied) => {
+      const o = obj(j);
+      const counts = obj(o.counts);
+      const imported = obj(o.imported);
+      const cred = obj(o.credentials);
+      const tiles = sqlCountLabels.map(([k, label]) => {
+        const n = applied && imported[k] != null ? imported[k] : counts[k];
+        return n == null ? '' : `<div class="st-stat"><dt>${esc(label)}</dt><dd>${esc(n)}</dd></div>`;
+      }).filter(Boolean).join('');
+      const credFacts = [
+        ['encrypted_fields', 'encrypted'], ['decrypted_fields', 'decrypted with key'],
+        ['plaintext_fields', 'already plaintext'], ['undecryptable_fields', 'cannot decrypt'],
+        ['legacy_fields', 'legacy format'],
+      ].filter(([k]) => Number(cred[k]) > 0)
+        .map(([k, label]) => `${cred[k]} ${label}`).join(' · ');
+      const skipped = arr(o.skipped).map(obj);
+      const skippedTotal = Number(o.skipped_total) || skipped.length;
+      const warnings = arr(o.warnings).map((w) => String(w)).filter(Boolean);
+      sqlResult.innerHTML = `
+        ${o.blocked ? `<div class="ui-error st-sqlite-blocked" role="alert"><b>Credentials are encrypted and cannot be read yet.</b>
+          ${esc(o.block_reason || 'Add the STORAGE_ENCRYPTION_KEY value or pick the server.env/.env file above, then preview again.')}
+          Nothing has been imported.</div>` : ''}
+        <p class="small st-note">${applied ? 'Import applied.' : 'Preview only — nothing was written.'}
+          Mode: <b>${esc(o.mode || sqlMode())}</b>${o.restart_required ? ' · restart required after applying' : ''}</p>
+        ${tiles ? `<dl class="st-stats st-sqlite-stats">${tiles}</dl>` : ''}
+        ${credFacts ? `<p class="small st-note">Credential fields: ${esc(credFacts)}.</p>` : ''}
+        ${warnings.length ? `<ul class="small st-doc-list">${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
+        ${skipped.length ? `<div class="small"><b>Skipped (${skippedTotal})</b>
+          <ul class="small st-doc-list">${skipped.slice(0, 50).map((x) =>
+            `<li>${esc([x.kind, x.name].filter(Boolean).join(' · '))}${x.reason ? ' — ' + esc(x.reason) : ''}</li>`).join('')}</ul>
+          ${skippedTotal > 50 ? `<p class="muted small st-note">…and ${skippedTotal - 50} more skipped.</p>` : ''}</div>` : ''}`;
+    };
+
+    const sqlSend = async (dry) => {
+      const file = sqlFile.files && sqlFile.files[0];
+      if (!file) throw new Error('Pick a storage.sqlite file first.');
+      const headers = { ...authHeader(), 'content-type': 'application/octet-stream' };
+      if (sqlKey.value) headers['x-omniroute-storage-key'] = sqlKey.value;
+      const envFile = sqlEnv.files && sqlEnv.files[0];
+      if (envFile) {
+        const bytes = new TextEncoder().encode(await envFile.text());
+        let bin = '';
+        bytes.forEach((b) => { bin += String.fromCharCode(b); });
+        headers['x-omniroute-storage-env'] = btoa(bin);
+      }
+      const q = `?dry_run=${dry ? '1' : '0'}&mode=${encodeURIComponent(sqlMode())}`
+        + `&allow_without_credentials=${!dry && sqlWithout.checked ? '1' : '0'}`;
+      const r = await fetch('/v1/backup/import-sqlite' + q, {
+        method: 'POST', headers, body: await file.arrayBuffer(),
+      });
+      const j = await r.json().catch(() => null);
+      if (!r.ok) {
+        // Blocked apply returns the preview-shaped body; render it so the
+        // key prompt shows instead of a bare error.
+        if (j && (j.blocked || j.counts)) { sqlPreview = j; sqlRender(j, false); sqlUpdateButtons(); return null; }
+        if (r.status === 404) throw new Error('SQLite import is not available on this gateway yet — update the gateway, then try again.');
+        throw new Error(errorDetailFrom(j, r.status));
+      }
+      return j || {};
+    };
+
+    sqlPreviewBtn.addEventListener('click', async () => {
+      sqlPreviewBtn.disabled = true;
+      sqlResult.innerHTML = loadingHTML('Reading storage.sqlite…');
+      try {
+        const j = await sqlSend(true);
+        if (j) { sqlPreview = j; sqlRender(j, false); }
+      } catch (e) {
+        sqlPreview = null;
+        sqlResult.innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
+      } finally { sqlUpdateButtons(); }
+    });
+
+    sqlApplyBtn.addEventListener('click', async () => {
+      if (!sqlPreview) return;
+      const counts = obj(sqlPreview.counts);
+      const summary = sqlCountLabels.filter(([k]) => counts[k] != null)
+        .map(([k, label]) => `${counts[k]} ${label}`).join(', ');
+      const mode = sqlMode();
+      const text = (mode === 'replace'
+        ? `Replace current accounts, combos, API keys and settings with the imported ones (${summary})? Extras already here are removed.`
+        : `Merge the imported data (${summary}) into what is already here? Existing extras stay.`)
+        + (sqlPreview.blocked && sqlWithout.checked
+          ? ' Encrypted credentials that cannot be decrypted will be left behind.' : '')
+        + ' A restart is needed afterwards.';
+      if (!(await confirmAction('Apply import', text, 'Apply import'))) return;
+      sqlApplyBtn.disabled = true;
+      sqlPreviewBtn.disabled = true;
+      try {
+        const j = await sqlSend(false);
+        if (!j) return; // blocked body already rendered
+        sqlRender(j, true);
+        if (obj(j).restart_required) $('st2-restart').hidden = false;
+        // Clear secrets and the picked files once applied.
+        sqlKey.value = '';
+        sqlFile.value = '';
+        sqlEnv.value = '';
+        sqlPreview = null;
+        msg('ok', 'import applied — restart to pick it up');
+        await loadSnapshots();
+        await loadStatus();
+      } catch (e) {
+        msg('err', String(e.message || e));
+      } finally { sqlUpdateButtons(); }
+    });
+    sqlUpdateButtons();
 
     // ── stop ──
     $('st2-quit').addEventListener('click', async (e) => {

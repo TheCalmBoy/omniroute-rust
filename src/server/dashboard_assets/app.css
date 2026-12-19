@@ -913,6 +913,12 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
 .st-include-secrets input { margin-top: 2px; }
 .st-msg { margin-top: 12px; min-height: 18px; }
 .st-confirm-text { margin: 0; line-height: 1.5; }
+.st-sqlite-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 12px; }
+.st-sqlite-mode { display: grid; gap: 8px; }
+.st-sqlite-blocked { border: 1px solid currentColor; border-radius: var(--radius); padding: 12px; line-height: 1.5; }
+.st-sqlite-stats { margin: 0; }
+.st-page input[type="password"] { width: 100%; box-sizing: border-box; }
+
 /* --bad (#ef4444) on the dark card is ~4.4:1, under AA for button text. */
 .st-page .ui-btn.danger, .st-page .ui-error { color: #f87171; }
 html[data-theme="light"] .st-page .ui-btn.danger, html[data-theme="light"] .st-page .ui-error { color: var(--bad); }
