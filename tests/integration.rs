@@ -2454,6 +2454,7 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         log_level: "info".into(),
         admin_password: None,
         history_retention_days: None,
+        cors_allowed_origins: Vec::new(),
     };
     cfg.credentials.insert(
         "openai-compatible-alpha".into(),

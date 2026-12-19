@@ -836,6 +836,7 @@ impl AppState {
             tuning: std::collections::HashMap::new(),
             combos,
             log_level: "info".into(),
+            cors_allowed_origins: Vec::new(),
             admin_password: None,
             history_retention_days: None,
         };
