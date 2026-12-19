@@ -174,6 +174,15 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
     let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
     let (force_tx, force_rx) = tokio::sync::oneshot::channel::<()>();
+    // Capture the binary path now: after a package upgrade replaces the
+    // running binary, /proc/self/exe reports "<path> (deleted)" and a
+    // late current_exe() can hand back that unusable string. The path
+    // itself then points at the upgraded binary, which is what restart
+    // should exec.
+    let exe_path = std::env::current_exe().ok().map(|p| {
+        let s = p.to_string_lossy();
+        PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s).to_owned())
+    });
     let requested_action = std::sync::Arc::new(std::sync::Mutex::new(
         None::<crate::service_control::ServiceAction>,
     ));
@@ -247,7 +256,7 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
         // upgraded on disk since boot is picked up. The pidfile stays —
         // the new image rewrites it with the same pid.
         tracing::info!("restarting gateway (re-exec)");
-        return restart_self();
+        return restart_self(exe_path);
     }
     let _ = std::fs::remove_file(pid_file());
     Ok(())
@@ -256,8 +265,10 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
 /// Replace this process image with a fresh copy of the gateway binary,
 /// preserving the original command line. Only returns on failure; the
 /// error makes `main` exit non-zero so a supervisor can still restart us.
-fn restart_self() -> anyhow::Result<()> {
-    let exe = std::env::current_exe().context("locating gateway binary for restart")?;
+fn restart_self(exe_path: Option<PathBuf>) -> anyhow::Result<()> {
+    let exe = exe_path
+        .or_else(|| std::env::current_exe().ok())
+        .context("locating gateway binary for restart")?;
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     #[cfg(unix)]
     {
