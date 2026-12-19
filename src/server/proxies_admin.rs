@@ -324,7 +324,7 @@ pub struct UpstreamChain {
 }
 
 /// The on-disk document.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoreFile {
     #[serde(default)]
     pub(crate) proxies: Vec<Proxy>,
@@ -333,6 +333,25 @@ pub(crate) struct StoreFile {
     pub(crate) provider_proxies: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) upstream: UpstreamChain,
+    /// Master proxy switch (TS `proxyEnabled`). Assignments stay stored
+    /// while off; egress resolution dials direct until re-enabled.
+    #[serde(default = "default_true")]
+    pub(crate) proxies_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for StoreFile {
+    fn default() -> Self {
+        Self {
+            proxies: Vec::new(),
+            provider_proxies: BTreeMap::new(),
+            upstream: UpstreamChain::default(),
+            proxies_enabled: true,
+        }
+    }
 }
 
 impl StoreFile {
@@ -639,6 +658,20 @@ impl ProxyStore {
         Ok((true, unassigned, chain_disabled))
     }
 
+    pub fn proxies_enabled(&self) -> bool {
+        self.snapshot().proxies_enabled
+    }
+
+    pub fn set_proxies_enabled(&self, enabled: bool) -> Result<bool, String> {
+        let _guard = self.lock_writes();
+        self.ensure_writable()?;
+        let mut file = self.snapshot();
+        file.proxies_enabled = enabled;
+        self.persist(&file)?;
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
+        Ok(enabled)
+    }
+
     pub fn provider_proxy(&self, provider: &str) -> Option<String> {
         self.snapshot().provider_proxies.get(provider).cloned()
     }
@@ -923,6 +956,7 @@ pub fn router() -> axum::Router<Arc<crate::server::AppState>> {
     use axum::routing::{get, patch, post};
     axum::Router::new()
         .route("/v1/proxies", get(proxies_list).post(proxies_create))
+        .route("/v1/proxies/enabled", axum::routing::put(proxies_enabled_put))
         .route(
             "/v1/proxies/upstream",
             get(upstream_get).put(upstream_put),
@@ -990,9 +1024,31 @@ pub async fn proxies_list(
             "load_error": store.load_error(),
             "provider_assignments": store.provider_assignments(),
             "upstream": upstream_json(store),
+            "proxies_enabled": store.proxies_enabled(),
         })),
     )
         .into_response()
+}
+
+pub async fn proxies_enabled_put(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let parsed: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad_request(format!("invalid JSON body: {e}")),
+    };
+    let Some(enabled) = parsed.get("enabled").and_then(|v| v.as_bool()) else {
+        return bad_request("enabled must be a boolean".to_string());
+    };
+    match state.proxies.set_proxies_enabled(enabled) {
+        Ok(enabled) => (axum::http::StatusCode::OK, Json(serde_json::json!({"proxies_enabled": enabled}))).into_response(),
+        Err(e) => bad_request(e),
+    }
 }
 
 /// `POST /v1/proxies` — create. The response is the masked view; the password

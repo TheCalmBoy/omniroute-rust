@@ -1786,7 +1786,7 @@ impl AppState {
         // speaks when the plan above resolved direct, and then it is a hard
         // pin: an unusable fallback fails closed, never dials direct.
         let resolved_plan = match resolved_plan {
-            Ok(plan) if plan.is_direct() && required_proxy_url.is_none() => {
+            Ok(plan) if plan.is_direct() && required_proxy_url.is_none() && self.proxies.proxies_enabled() => {
                 match self
                     .settings_group_live("proxy_defaults")
                     .then(|| self.settings().proxy_defaults.egress_proxy_url)

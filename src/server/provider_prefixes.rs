@@ -122,7 +122,8 @@ fn derived_default(provider: &str) -> String {
     crate::registry::short_provider_slug(provider).to_string()
 }
 
-/// A prefix is one model-string token: lowercase alphanumerics plus
+/// A prefix is one model-string token: alphanumerics (either case; TS
+/// prefixes like `DPSK` are uppercase) plus
 /// `.`/`_`/`-` inside, never a slash (that is the separator), never
 /// whitespace or circuit-store punctuation.
 pub fn validate_prefix_shape(prefix: &str) -> Result<(), String> {
@@ -134,17 +135,17 @@ pub fn validate_prefix_shape(prefix: &str) -> Result<(), String> {
     }
     let mut chars = prefix.chars();
     let first = chars.next().unwrap_or_default();
-    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+    if !first.is_ascii_alphabetic() && !first.is_ascii_digit() {
         return Err(format!(
-            "prefix '{prefix}' must start with a lowercase letter or digit"
+            "prefix '{prefix}' must start with a letter or digit"
         ));
     }
     if !prefix
         .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         return Err(format!(
-            "prefix '{prefix}' may only contain lowercase letters, digits, '.', '_' and '-'"
+            "prefix '{prefix}' may only contain letters, digits, '.', '_' and '-'"
         ));
     }
     if prefix.ends_with(['.', '_', '-']) {

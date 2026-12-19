@@ -134,6 +134,8 @@ pub struct Skipped {
     pub kind: String,
     pub name: String,
     pub reason: String,
+    /// Rows collapsed into this entry (same kind + reason).
+    pub count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -736,11 +738,21 @@ struct Mapped {
 impl Mapped {
     fn skip(&mut self, kind: &str, name: &str, reason: impl Into<String>) {
         self.skipped_total += 1;
+        let reason = reason.into();
+        if let Some(existing) = self
+            .skipped
+            .iter_mut()
+            .find(|entry| entry.kind == kind && entry.reason == reason)
+        {
+            existing.count += 1;
+            return;
+        }
         if self.skipped.len() < MAX_SKIPS_LISTED {
             self.skipped.push(Skipped {
                 kind: kind.to_string(),
                 name: name.to_string(),
-                reason: reason.into(),
+                reason,
+                count: 1,
             });
         }
     }
@@ -1100,7 +1112,8 @@ fn map_connections(
             if prefix.is_empty() || prefix == node.provider_id {
                 continue;
             }
-            if crate::server::provider_prefixes::validate_prefix_shape(prefix).is_ok()
+            let shape = crate::server::provider_prefixes::validate_prefix_shape(prefix);
+            if shape.is_ok()
                 && !crate::server::provider_prefixes::is_reserved(prefix)
                 && !mapped.prefixes.values().any(|p| p == prefix)
             {
@@ -1108,8 +1121,15 @@ fn map_connections(
                     .prefixes
                     .insert(node.provider_id.clone(), prefix.to_string());
             } else {
+                let why = if let Err(e) = shape {
+                    e
+                } else if crate::server::provider_prefixes::is_reserved(prefix) {
+                    "reserved prefix".to_string()
+                } else {
+                    "claimed by another imported provider".to_string()
+                };
                 mapped.warnings.push(format!(
-                    "provider {}: prefix \"{prefix}\" not imported (invalid, reserved, or claimed twice)",
+                    "provider {}: prefix \"{prefix}\" not imported ({why})",
                     node.provider_id
                 ));
             }
@@ -1235,8 +1255,10 @@ fn map_combos(rows: &[Row], remap: &HashMap<String, String>, mapped: &mut Mapped
             .unwrap_or("priority")
             .to_ascii_lowercase()
             .replace('_', "-");
-        let strategy = if crate::router::combo::is_known_strategy(&strategy_raw) {
-            strategy_raw
+        let strategy = if let Some(canonical) =
+            crate::router::combo::try_normalize_strategy(&strategy_raw)
+        {
+            canonical.to_string()
         } else {
             mapped.warnings.push(format!(
                 "combo {name}: unknown strategy \"{strategy_raw}\" imported as priority"
@@ -1602,16 +1624,11 @@ fn map_proxy_assignments(
     valid_connection_ids: &HashSet<String>,
     mapped: &mut Mapped,
 ) {
-    if !mapped.proxy_enabled_global {
-        for row in rows {
-            let scope = row_str(row, &["scope"]).unwrap_or("global");
-            mapped.skip(
-                "proxy_assignment",
-                scope,
-                "proxyEnabled is off in the TypeScript settings; assignment imported inert (proxy is in the pool, assign it manually to activate)",
-            );
-        }
-        return;
+    if !mapped.proxy_enabled_global && !rows.is_empty() {
+        mapped.warnings.push(
+            "proxyEnabled is off in the TypeScript settings: assignments imported as configured              but proxies stay off until enabled on the Proxies page"
+                .to_string(),
+        );
     }
     // Group by (scope, scope_id), pool order = position then row id.
     let mut ordered: Vec<&Row> = rows.iter().collect();
@@ -2010,6 +2027,51 @@ fn map_usage(
     Ok(())
 }
 
+/// Collapse warnings that differ only in quoted values / leading names
+/// into one line with a count, so 90 identical notes read once.
+fn group_warnings(warnings: &[String]) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+    for warning in warnings {
+        let mut key = String::new();
+        let mut quoted = false;
+        for ch in warning.chars() {
+            if ch == '"' {
+                quoted = !quoted;
+                if quoted {
+                    key.push_str("\"…\"");
+                }
+            } else if !quoted {
+                key.push(ch);
+            }
+        }
+        // Drop a leading "combo NAME:" / "provider NAME:" / "settings KEY:".
+        if let Some((head, rest)) = key.split_once(": ") {
+            if head.split_whitespace().count() == 2 {
+                key = format!("{}: {rest}", head.split_whitespace().next().unwrap_or(""));
+            }
+        }
+        match counts.get_mut(&key) {
+            Some((_, n)) => *n += 1,
+            None => {
+                order.push(key.clone());
+                counts.insert(key, (warning.clone(), 1));
+            }
+        }
+    }
+    order
+        .iter()
+        .map(|key| {
+            let (first, n) = &counts[key];
+            if *n > 1 {
+                format!("{first} (×{n})")
+            } else {
+                first.clone()
+            }
+        })
+        .collect()
+}
+
 fn map_settings(rows: &[Row], mapped: &mut Mapped) {
     let mut unknown: Vec<String> = Vec::new();
     let mut other_namespaces: HashMap<String, usize> = HashMap::new();
@@ -2056,7 +2118,8 @@ fn map_settings(rows: &[Row], mapped: &mut Mapped) {
             "compressionEnabled" | "requestTimeoutMs" | "connectTimeoutMs"
             | "streamIdleTimeoutMs" | "heartbeatMs" | "sseHeartbeatIntervalMs"
             | "stickySessionWindowSeconds" | "sessionAffinityTtlMs" | "logRetentionDays"
-            | "maxLogAgeDays" | "maxLogEntries" | "logPageSize" => {
+            | "maxLogAgeDays" | "maxLogEntries" | "logPageSize" | "ringBufferSize"
+            | "promptCacheEnabled" | "promptCacheStrategy" => {
                 mapped.settings_patch.push((key.to_string(), value));
                 mapped.imported.settings += 1;
             }
@@ -2208,6 +2271,45 @@ fn apply_settings_patch(settings: &mut Settings, patch: &[(String, Value)], warn
                 if let Some(days) = as_u64(value).filter(|d| (1..=365).contains(d)) {
                     settings.log_retention.max_age_days = days as u32;
                     settings.mark_group_live("log_retention");
+                }
+            }
+            "ringBufferSize" => {
+                if let Some(n) = as_u64(value).filter(|n| (100..=1_000_000).contains(n)) {
+                    settings.log_retention.max_entries = n as u32;
+                    settings.mark_group_live("log_retention");
+                }
+            }
+            "promptCacheEnabled" => {
+                if let Some(enabled) = as_bool(value) {
+                    settings.prompt_cache.cache_system_prompts = enabled;
+                    settings.prompt_cache.preserve_system_prompt = enabled;
+                    settings.mark_group_live("prompt_cache");
+                }
+            }
+            "promptCacheStrategy" => {
+                // TS strategies pick how aggressively cache breakpoints are
+                // placed; the fork's equivalent toggles are system-prompt
+                // pinning and tool-definition stability.
+                match value.as_str().map(|v| v.to_ascii_lowercase()).as_deref() {
+                    Some("off" | "none" | "disabled") => {
+                        settings.prompt_cache.cache_system_prompts = false;
+                        settings.prompt_cache.cache_tool_definitions = false;
+                        settings.mark_group_live("prompt_cache");
+                    }
+                    Some("system" | "system-only" | "conservative") => {
+                        settings.prompt_cache.cache_system_prompts = true;
+                        settings.prompt_cache.cache_tool_definitions = false;
+                        settings.mark_group_live("prompt_cache");
+                    }
+                    Some("aggressive" | "full" | "all") => {
+                        settings.prompt_cache.cache_system_prompts = true;
+                        settings.prompt_cache.cache_tool_definitions = true;
+                        settings.mark_group_live("prompt_cache");
+                    }
+                    Some(other) => warnings.push(format!(
+                        "settings {key}: unknown strategy \"{other}\" not imported"
+                    )),
+                    None => {}
                 }
             }
             "maxLogEntries" => {
@@ -2658,7 +2760,7 @@ fn import_from_conn(
         credentials,
         skipped: mapped.skipped.clone(),
         skipped_total: mapped.skipped_total,
-        warnings: mapped.warnings.clone(),
+        warnings: group_warnings(&mapped.warnings),
         blocked,
         block_reason: block_reason.clone(),
         block_code,
@@ -2805,6 +2907,7 @@ fn import_from_conn(
     // a same-exit record under a hand-made id updated in place instead of
     // duplicated (assignments then point at the surviving id).
     if proxy_rows.is_some()
+        || !mapped.proxy_enabled_global
         || !mapped.provider_proxies.is_empty()
         || matches!(mapped.global_egress, Some(GlobalEgress::Chain(_)))
     {
@@ -2843,9 +2946,10 @@ fn import_from_conn(
                 .provider_proxies
                 .insert(provider.clone(), resolve_id(proxy_id));
         }
+        store.proxies_enabled = mapped.proxy_enabled_global;
         if let Some(GlobalEgress::Chain(proxy_id)) = &mapped.global_egress {
             store.upstream = UpstreamChain {
-                enabled: true,
+                enabled: mapped.proxy_enabled_global,
                 proxy_id: Some(resolve_id(proxy_id)),
             };
         }
@@ -3609,5 +3713,114 @@ mod sqlite_import_tests {
             std::fs::read_to_string(dir.path().join("provider-connections.json")).unwrap(),
             "{not json"
         );
+    }
+    #[test]
+    fn skipped_groups_repeat_reasons_and_settings_map_equivalents() {
+        let mut mapped = Mapped {
+            connections: Vec::new(),
+            extras: HashMap::new(),
+            prefixes: BTreeMap::new(),
+            combos: Vec::new(),
+            api_keys: Vec::new(),
+            settings_patch: Vec::new(),
+            system_prompt: None,
+            proxies: Vec::new(),
+            provider_proxies: BTreeMap::new(),
+            global_egress: None,
+            account_proxies: Vec::new(),
+            proxy_enabled_global: true,
+            connection_proxy_disabled: HashSet::new(),
+            usage: Vec::new(),
+            usage_source: None,
+            counts: TableCounts::default(),
+            imported: TableCounts::default(),
+            skipped: Vec::new(),
+            skipped_total: 0,
+            warnings: Vec::new(),
+        };
+        for _ in 0..90 {
+            mapped.skip("proxy_assignment", "account", "proxyEnabled is off; inert");
+        }
+        assert_eq!(mapped.skipped.len(), 1);
+        assert_eq!(mapped.skipped[0].count, 90);
+        assert_eq!(mapped.skipped_total, 90);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE key_value (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+               PRIMARY KEY (namespace, key));
+             INSERT INTO key_value VALUES
+               ('settings','promptCacheEnabled','true'),
+               ('settings','promptCacheStrategy','\"aggressive\"'),
+               ('settings','ringBufferSize','2000'),
+               ('settings','semanticCacheEnabled','true');",
+        )
+        .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&path).unwrap();
+        let report = import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, false, false)
+            .unwrap();
+        assert_eq!(report.imported.settings, 3);
+        let settings_skip = report
+            .skipped
+            .iter()
+            .find(|entry| entry.kind == "settings")
+            .expect("semantic cache has no equivalent");
+        assert!(settings_skip.reason.contains("semanticCacheEnabled"));
+        assert!(!settings_skip.reason.contains("promptCache"));
+        assert!(!settings_skip.reason.contains("ringBufferSize"));
+        let settings: Settings = read_doc(dir.path(), "settings.json").unwrap().unwrap();
+        assert!(settings.prompt_cache.cache_system_prompts);
+        assert!(settings.prompt_cache.cache_tool_definitions);
+        assert_eq!(settings.log_retention.max_entries, 2000);
+    }
+    #[test]
+    fn proxy_assignments_preserved_while_proxy_enabled_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE provider_connections (id TEXT PRIMARY KEY, provider TEXT NOT NULL,
+               name TEXT, api_key TEXT, proxy_enabled INTEGER DEFAULT 1);
+             CREATE TABLE provider_nodes (id TEXT PRIMARY KEY, type TEXT, name TEXT,
+               prefix TEXT, api_type TEXT, base_url TEXT, chat_path TEXT);
+             CREATE TABLE combos (id TEXT PRIMARY KEY, name TEXT, data TEXT, is_active INTEGER);
+             CREATE TABLE key_value (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+               PRIMARY KEY (namespace, key));
+             CREATE TABLE proxy_registry (id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,
+               host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT, password TEXT,
+               status TEXT NOT NULL DEFAULT 'active');
+             CREATE TABLE proxy_assignments (id INTEGER PRIMARY KEY AUTOINCREMENT,
+               proxy_id TEXT NOT NULL, scope TEXT NOT NULL, scope_id TEXT,
+               position INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO provider_connections VALUES ('conn-1','anthropic','Claude','sk-plain',1);
+             INSERT INTO provider_nodes VALUES ('node-1','openai-compatible','DPSK','DPSK','chat','https://api.example/v1',NULL);
+             INSERT INTO combos VALUES ('c1','daily','{\"strategy\":\"strict-random\",\"models\":[\"anthropic/claude\"]}',1);
+             INSERT INTO combos VALUES ('c2','share','{\"strategy\":\"quota-share\",\"models\":[\"anthropic/claude\"]}',1);
+             INSERT INTO key_value VALUES ('settings','proxyEnabled','false');
+             INSERT INTO proxy_registry VALUES ('px-1','Main','http','proxy.example',8080,NULL,NULL,'active');
+             INSERT INTO proxy_assignments (proxy_id,scope,scope_id) VALUES
+               ('px-1','provider','anthropic'),('px-1','account','conn-1'),('px-1','global','__global__');",
+        )
+        .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&path).unwrap();
+        let report = import_sqlite(dir.path(), &bytes, &[], ImportMode::Replace, false, false)
+            .unwrap();
+        assert_eq!(report.imported.proxy_assignments, 3, "{:?}", report.skipped);
+        assert!(!report.skipped.iter().any(|e| e.kind == "proxy_assignment"));
+        assert!(report.warnings.iter().any(|w| w.contains("assignments imported as configured")));
+        assert!(!report.warnings.iter().any(|w| w.contains("unknown strategy")));
+        let store: serde_json::Value = read_doc(dir.path(), "proxies.json").unwrap().unwrap();
+        assert_eq!(store["proxies_enabled"], false);
+        assert_eq!(store["provider_proxies"]["anthropic"], "px-1");
+        let prefixes: BTreeMap<String, String> =
+            read_doc(dir.path(), "provider-prefixes.json").unwrap().unwrap();
+        assert!(prefixes.values().any(|v| v == "DPSK"), "{prefixes:?}");
+        let combos: Vec<ManagedCombo> = read_doc(dir.path(), "combos.json").unwrap().unwrap();
+        assert!(combos.iter().any(|c| c.strategy.as_deref() == Some("random")));
+        assert!(combos.iter().any(|c| c.strategy.as_deref() == Some("smart")));
     }
 }

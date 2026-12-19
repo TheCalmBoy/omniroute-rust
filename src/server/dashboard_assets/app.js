@@ -2817,8 +2817,8 @@ PAGES.storage = {
         ${warnings.length ? `<ul class="small st-doc-list">${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
         ${skipped.length ? `<div class="small"><b>Skipped (${skippedTotal})</b>
           <ul class="small st-doc-list">${skipped.slice(0, 50).map((x) =>
-            `<li>${esc([x.kind, x.name].filter(Boolean).join(' · '))}${x.reason ? ' — ' + esc(x.reason) : ''}</li>`).join('')}</ul>
-          ${skippedTotal > 50 ? `<p class="muted small st-note">…and ${skippedTotal - 50} more skipped.</p>` : ''}</div>` : ''}`;
+            `<li>${esc([x.kind, x.name].filter(Boolean).join(' · '))}${Number(x.count) > 1 ? ` ×${esc(x.count)}` : ''}${x.reason ? ' — ' + esc(x.reason) : ''}</li>`).join('')}</ul>
+          ${skipped.length > 50 ? `<p class="muted small st-note">…and ${skipped.length - 50} more skipped groups.</p>` : ''}</div>` : ''}`;
     };
 
     const sqlSend = async (dry) => {
