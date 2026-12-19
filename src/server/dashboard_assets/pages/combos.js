@@ -17,7 +17,7 @@
   // Redundant strategies (failover = priority alias; fill-first/auto =
   // declared order today) are not offered; existing combos using them get
   // a migration warning. New strategies are Rust-core work — flagged for
-  // eris, never faked as frontend-only names the backend ignores.
+  // the backend, never faked as frontend-only names the backend ignores.
   const STRATEGIES = [
     ['priority', 'Priority', 'Declared order: first reachable target serves, the rest are fallbacks. Best when you have a clear favourite.'],
     ['round-robin', 'Round robin', 'Rotates the head of the chain each request, spreading load evenly. Note: the cursor is shared across combos.'],
@@ -161,7 +161,7 @@
   // A step may name another combo (bare name or combo/<name>) or an auto/*
   // virtual combo. Backend expands it, but today only the outermost
   // strategy orders the flattened leaves — the nested strategy is ignored
-  // until eris lands hierarchical unit ordering (NESTED-COMBOS.md §5).
+  // until hierarchical unit ordering lands.
   // UI must say so honestly instead of implying inner routing applies.
   const nestedNameOf = (target) => {
     const t = String(target || '').trim();

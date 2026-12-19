@@ -5,7 +5,7 @@ Phase 2 (2026-12-18): one-click onboarding — preview/add with discovery,
 budget-capped probing, quota defaults and an optional combo (see
 "Onboarding API"). Phase 3 (2026-12-19): opt-in mnfst sync with diff
 preview before apply (see "Sync API"). This document is the contract
-the dashboard catalog page / onboarding wizard (Eli) builds against;
+the dashboard catalog page / onboarding wizard builds against;
 field names are camelCase and stable within `schemaVersion: 1`.
 
 Concept in one line: **a catalog is a phone book, not proof** — sources
@@ -48,7 +48,7 @@ Every provider/model carries:
 |---|---|---|
 | cheaper-inference/OmniRoute `open-sse/config/freeModelCatalog.data.ts` | MIT | 735 model rows / 116 providers: freeType, pool keys, monthly/credit token budgets, tos, gates, evidence comments. Curated 2026-12-16. |
 | mnfst/awesome-free-llm-apis `data.json` + `sources.json` | CC0-1.0 | 19 permanent-free providers: signup/base URLs, context windows, modalities, rate-limit strings, per-fact evidence URLs. Data dated 2026-11-15. |
-| `tools/free-catalog/manual.json` | MIT (this repo) | Hand-curated entries neither seed carries: `100milionseek`, `tokenrouter`. |
+| `tools/free-catalog/manual.json` | MIT (this repo) | Hand-curated entries neither seed carries. |
 | cheaper-inference/OmniRoute `open-sse/config/providers/registry/<id>/index.ts` + `freeTierCatalog.ts` | MIT | Base-URL discovery: per-provider endpoint/executor/anonymous-key, and `FREE_TIER_TOS` avoid reasons. |
 | this repo's `src/registry.rs` | MIT (this repo) | Base-URL discovery, highest-trust source: the gateway's own endpoint per provider. |
 | models.dev `api.json` | MIT | Base-URL discovery, lowest-trust source: `provider.api`. |
@@ -78,7 +78,7 @@ registry, TS registry, mnfst, evidence mining, models.dev — see
 1. mnfst `data.json` + `sources.json` (CC0, evidence-backed) — **live**.
 2. mvalentsev/awesome-free-ai-coding `registry.yaml` (MIT, ~160
    providers, probe-verified twice weekly; the only catalog that had a
-   verified TokenRouter entry, 100milionseek on its watchlist).
+   verified entries for niche providers).
 3. naipi11/Free-LLM-API-Navigation `data/providers.json` (MIT, ~136
    providers, updated daily).
 
@@ -92,7 +92,7 @@ onboarding starts from.
 - `category`: `permanent` (recurring free tier) | `keyless` (no key or
   account needed) | `credits` (one-time or recurring credit grant) |
   `trial` (time-boxed offer) | `unknown` (zero-priced models exist but
-  no quota/terms are published — badge honestly, e.g. TokenRouter).
+  no quota/terms are published — badge honestly).
   A discontinued model's category is `null`: it died with the offer.
 - Provider `category` is the strongest active category
   (keyless > permanent > credits > trial > unknown); `categories` lists
@@ -119,10 +119,9 @@ best-effort from mnfst rate-limit strings (`raw` keeps the original).
 budgets: **when `poolKey` is set, models in the same pool share that
 budget — do not sum across pool members.** `sharedPool: true` marks
 shared budgets generally. `uncertain: true` means the source disagrees
-with itself or the number is approximate (100milionseek's
-once-vs-daily 100M is the canonical case: badged `credits`, quota
-uncertain, `note` explains; its `x-quota-*` headers will settle it at
-probe time). `baseUrl: null` means "not catalogued", not "does not
+with itself or the number is approximate (for example a source
+that is unclear whether a credit grant is once-only or daily:
+badged `credits`, quota uncertain, `note` explains). `baseUrl: null` means "not catalogued", not "does not
 exist" — after base-URL discovery only `agy` (executor-only, no literal
 endpoint) has none; onboarding resolves the rest from the catalog, the
 operator, an existing connection, or the registry default, and refuses
@@ -217,7 +216,7 @@ Runtime annotations (computed per request, not stored): `connected`
 registry already knows this provider id), `stale`, `modelCount`,
 `activeModelCount`. A connection matches by provider id, by
 `openai-compatible-<id>`-style family name, or by base-URL host — so a
-hand-added compatible connection to 100milionseek shows as connected
+hand-added compatible connection to an unregistered provider shows as connected
 even though the registry does not know it.
 
 Derived browsing fields (computed from stated catalog facts only;
@@ -607,7 +606,7 @@ trial/credits stay visually separate from permanent in the diff view.
 ## Phasing
 
 1. **This phase**: baseline JSON + merge engine + read API. Dashboard
-   catalog page (Eli) consumes the contract above.
+   catalog page consumes the contract above.
 2. **Done**: one-click add (see "Onboarding API"). Unknown quota applies
    no invented limit; learned limits refine from real 429s. The combo
    offer is a family combo — `auto/best-free` is reserved and never

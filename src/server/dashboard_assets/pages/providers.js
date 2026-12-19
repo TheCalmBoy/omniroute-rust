@@ -211,7 +211,7 @@
         || { id, name:id, icon:'dns', capabilityTags:[], models:[] };
       // Actual wire protocol, never "catalogue provider": live /v1/providers
       // format first, then custom-endpoint prefix, then native-service ids.
-      // Catalogue rows carry no protocol field (flagged for eris), so an
+      // Catalogue rows carry no protocol field so an
       // unconfigured catalogue service honestly says not reported yet.
       const protocolOf = (id, conn) => {
         const live = data.live.get(id);
@@ -1285,7 +1285,7 @@
               <dt>Protocol</dt><dd>${protocolOf(g.id)}</dd>
               <dt>Capabilities</dt><dd>${tagsOf(p).map((k) => KIND[k] || k).join(' · ') || '—'}</dd>
               <dt>Base URL</dt><dd>${p.baseUrl ? html`<span class="ui-mono">${p.baseUrl}</span>`
-                : html`<span class="ui-small ui-muted">Not reported by the catalogue. If this provider has a built-in endpoint the gateway uses it; otherwise set a base URL override on the account. (Backend ask: provider-catalog should send the resolved endpoint, like free-catalog now does.)</span>`}</dd>
+                : html`<span class="ui-small ui-muted">Not reported by the catalogue. If this provider has a built-in endpoint the gateway uses it; otherwise set a base URL override on the account.</span>`}</dd>
               <dt>Models</dt><dd>${models.length}</dd>
               ${p.auth && html`<dt>Auth</dt><dd>${p.auth}</dd>`}
               ${website && html`<dt>Website</dt><dd><a href=${website} target="_blank" rel="noreferrer">${website}</a></dd>`}
@@ -1720,7 +1720,7 @@
             setDrawer(null); load(); return;
           }
           if (!slugify(name)) throw new Error('a custom provider name is required');
-          // Backend has no provider entity yet (flagged for eris): a disabled,
+          // Backend has no provider entity yet: a disabled,
           // keyless setup record holds the custom provider until accounts
           // with keys are added in its detail page.
           await api('/v1/provider-connections', { method:'POST',

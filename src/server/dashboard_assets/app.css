@@ -114,7 +114,7 @@ a { color: var(--color-accent); text-decoration: none; }
   height: 100dvh;
   /* Only the nav scrolls. When the whole sidebar scrolled, the footer
      (Restart / Shutdown) sat in the scroll area and the
-     scrollbar covered footer controls, making them unclickable (Pedro). */
+     scrollbar covered footer controls, making them unclickable. */
   display: flex;
   flex-direction: column;
   overflow: hidden;

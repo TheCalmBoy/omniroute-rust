@@ -9,7 +9,7 @@
 // Primitives live here, not in a new ui/primitives.js, because dashboard.rs
 // embeds an explicit asset list: a new file would 404 in the real binary
 // (the preview harness serves from disk and would mask it, the same trap as
-// pages/home.js). If eris adds ui/primitives.js to the embed list, this block
+// pages/home.js). If ui/primitives.js is added to the embed list, this block
 // can move there unchanged. Patterns follow the WAI-ARIA APG dialog pattern
 // and unify the drawer/modal shells combos.js, keys.js and providers.js each
 // hand-rolled: role=dialog, aria-modal, labelledby, focus moved in on open,
