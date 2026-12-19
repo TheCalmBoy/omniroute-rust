@@ -78,13 +78,32 @@ enum Command {
     },
 }
 
+// mimalloc option tuning, via the C API directly (the Rust
+// wrapper does not expose option setters). Indices are the
+// mi_option_e enum values, identical in mimalloc v2 and v3 for
+// these three. set_default respects an operator's MIMALLOC_*
+// environment override.
+extern "C" {
+    fn mi_option_set_default(option: i32, value: i64);
+}
+const MI_OPTION_ARENA_EAGER_COMMIT: i32 = 4;
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+const MI_OPTION_ARENA_PURGE_MULT: i32 = 24;
+
 fn main() {
-    // Return freed segments to the OS promptly instead of holding
-    // them in allocator arenas: idle RSS is a product budget
-    // (<=150MB), and dashboard bursts otherwise leave the gateway
-    // sitting at several hundred MB. Respect an operator override.
-    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
-        std::env::set_var("MIMALLOC_PURGE_DELAY", "0");
+    // Idle RSS is a product budget (<=150MB). mimalloc defaults
+    // optimise for throughput: arenas are eagerly committed on
+    // overcommit systems and freed memory lingers before purging,
+    // so a dashboard burst left the gateway sitting ~100MB over
+    // its warm footprint indefinitely (perf gate evidence).
+    // Commit on demand and purge immediately instead; the
+    // gateway is I/O-bound, so the extra page faults are noise.
+    // (Setting MIMALLOC_* env vars here would be too late: the
+    // allocator reads them on first allocation, before main.)
+    unsafe {
+        mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 0);
+        mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
     }
     // Cap runtime threads: the gateway is I/O-bound (async chat
     // dispatch) with a few blocking dashboard computes. Default
