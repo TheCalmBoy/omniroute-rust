@@ -47,7 +47,12 @@ function httpOk(url) {
   return new Promise((resolve) => {
     const req = http.get(url, (res) => {
       res.resume();
-      resolve(res.statusCode === 200);
+      // Identity, not just a 200: the TypeScript gateway answers
+      // /healthz too, and reusing it would show its providers as ours.
+      resolve(
+        res.statusCode === 200 &&
+          res.headers["x-omniroute-service"] === "omniroute-rust"
+      );
     });
     req.on("error", () => resolve(false));
     req.setTimeout(1500, () => {
@@ -77,9 +82,15 @@ async function startServer() {
     console.error("[Electron] omniroute binary not found — run `cargo build --release` first");
     return null;
   }
+  // Pin the data dir like the systemd unit: an inherited generic
+  // DATA_DIR (the TypeScript gateway's variable) must not redirect
+  // this gateway into the TS install. OMNIROUTE_DATA_DIR wins.
+  const dataDir =
+    process.env.OMNIROUTE_DATA_DIR ||
+    path.join(process.env.HOME || ROOT, ".omniroute-rust");
   server = spawn(binary, ["serve", "--port", String(PORT), "--no-open"], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(PORT) },
+    env: { ...process.env, PORT: String(PORT), OMNIROUTE_DATA_DIR: dataDir },
     stdio: "pipe",
   });
   server.stdout.on("data", (d) => process.stdout.write("[omniroute] " + d));

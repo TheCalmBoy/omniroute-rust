@@ -706,6 +706,25 @@ pub enum BatchVisibilityError {
     Persist(String),
 }
 
+/// The exact stray demo row removed by the cleanup migration in
+/// [`ProviderConnectionStore::new`]: provider `openai-compatible-ew`,
+/// name `EW`, base `https://api.fortytwo.network/v1`, and inert — no
+/// API key, no OAuth tokens, no manual/synced/hidden models. Anything
+/// configured beyond that fingerprint is a real account, not the stray.
+fn is_stray_demo_connection(c: &ProviderConnection) -> bool {
+    c.provider == "openai-compatible-ew"
+        && c.name == "EW"
+        && c.base_url.as_deref().map(str::trim)
+            == Some("https://api.fortytwo.network/v1")
+        && c.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
+        && c.oauth.access_token.is_none()
+        && c.oauth.refresh_token.is_none()
+        && c.oauth.id_token.is_none()
+        && c.model_list.is_empty()
+        && c.synced_models.is_empty()
+        && c.hidden_models.is_empty()
+}
+
 pub struct ProviderConnectionStore {
     connections: std::sync::RwLock<Vec<ProviderConnection>>,
     extras: std::sync::RwLock<std::collections::HashMap<String, ConnectionExtras>>,
@@ -754,10 +773,29 @@ impl ProviderConnectionStore {
 
     pub fn new(data_dir: &std::path::Path) -> Self {
         let path = data_dir.join("provider-connections.json");
-        let connections = std::fs::read_to_string(&path)
+        let mut connections = std::fs::read_to_string(&path)
             .ok()
             .and_then(|t| serde_json::from_str::<Vec<ProviderConnection>>(&t).ok())
             .unwrap_or_default();
+        // Cleanup migration: a stray inert "EW" demo row
+        // (openai-compatible-ew → api.fortytwo.network) turned up on a
+        // fresh install whose operator never added it. Nothing in this
+        // gateway seeds connections — a fresh data dir starts with
+        // zero — so the row arrived via a shared/imported data dir.
+        // Remove exactly that fingerprint, and only while it is inert
+        // (no key, no OAuth, no models): a configured EW account is
+        // operator data and is left alone.
+        let before = connections.len();
+        connections.retain(|c| !is_stray_demo_connection(c));
+        if connections.len() != before {
+            tracing::warn!(
+                removed = before - connections.len(),
+                "removed stray inert demo connection(s) from provider-connections.json"
+            );
+            if let Ok(payload) = serde_json::to_string_pretty(&connections) {
+                let _ = write_private_json(&path, &payload);
+            }
+        }
         let extras_path = data_dir.join("provider-connection-extras.json");
         let extras = std::fs::read_to_string(&extras_path)
             .ok()
@@ -2052,6 +2090,46 @@ mod connection_serialization_tests {
             created_at_ms: 0,
             requires_plain_string_content: false,
         }
+    }
+
+    #[test]
+    fn fresh_data_dir_starts_with_zero_connections() {
+        // Nothing seeds demo/default connections: a brand-new install
+        // has no provider accounts until the operator adds one.
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::ProviderConnectionStore::new(dir.path());
+        assert!(store.all_unmasked().is_empty());
+        assert!(!dir.path().join("provider-connections.json").exists());
+    }
+
+    #[test]
+    fn stray_inert_ew_demo_row_is_cleaned_up_but_configured_ew_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("provider-connections.json");
+        std::fs::write(
+            &path,
+            r#"[
+              {"id":"stray","provider":"openai-compatible-ew","name":"EW",
+               "base_url":"https://api.fortytwo.network/v1","enabled":true},
+              {"id":"real","provider":"openai-compatible-ew","name":"EW",
+               "base_url":"https://api.fortytwo.network/v1","enabled":true,
+               "api_key":"sk-real"},
+              {"id":"mine","provider":"openai-compatible-mine","name":"Mine",
+               "base_url":"https://api.fortytwo.network/v1","enabled":true}
+            ]"#,
+        )
+        .unwrap();
+        let store = super::ProviderConnectionStore::new(dir.path());
+        let ids: Vec<String> = store
+            .all_unmasked()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, ["real", "mine"]);
+        // The cleanup is persisted, not just in memory.
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("\"stray\""), "{on_disk}");
+        assert!(on_disk.contains("\"real\""), "{on_disk}");
     }
 
     /// A file written before the field existed must load with `None`, and the
