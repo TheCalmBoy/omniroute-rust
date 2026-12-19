@@ -1423,6 +1423,8 @@ const USAGE_COLUMNS: &[&str] = &[
     "error_code", "latency_ms", "duration", "duration_ms", "tokens_input",
     "tokens_in", "tokens_output", "tokens_out", "tokens_cache_read",
     "tokens_cache_creation", "tokens_reasoning", "tokens_compressed",
+    "tokens_saved", "compression_tokens_saved", "cached_tokens",
+    "cache_read_input_tokens", "cache_creation_input_tokens",
     "stream", "is_stream",
 ];
 
@@ -1941,11 +1943,11 @@ fn map_usage(
             .or_else(|| routed_model.clone())
             .unwrap_or_else(|| "unknown".to_string());
         let combo = row_str(&row, &["combo_name", "combo_id"]).map(str::to_string);
-        let tokens_saved = row_i64(&row, &["tokens_compressed"]).unwrap_or(0).max(0);
+        let tokens_saved = row_i64(&row, &["tokens_compressed", "tokens_saved", "compression_tokens_saved"]).unwrap_or(0).max(0);
         let prompt_tokens = usage_tokens(&row, &["tokens_input", "tokens_in"]);
         let completion_tokens = usage_tokens(&row, &["tokens_output", "tokens_out"]);
-        let cache_read_tokens = usage_tokens(&row, &["tokens_cache_read"]);
-        let cache_write_tokens = usage_tokens(&row, &["tokens_cache_creation"]);
+        let cache_read_tokens = usage_tokens(&row, &["tokens_cache_read", "cache_read_input_tokens", "cached_tokens"]);
+        let cache_write_tokens = usage_tokens(&row, &["tokens_cache_creation", "cache_creation_input_tokens"]);
         let reasoning_tokens = usage_tokens(&row, &["tokens_reasoning"]);
         let status = usage_status(&row);
         let latency_ms = usage_tokens(&row, &["latency_ms", "duration_ms", "duration"]);

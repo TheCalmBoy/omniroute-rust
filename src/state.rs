@@ -325,13 +325,6 @@ pub struct AppState {
     /// runtime-mutable compression settings (dashboard edits; boot source = toml/env)
     pub compression_config: std::sync::RwLock<crate::compression::CompressionConfig>,
     request_log: std::sync::Mutex<std::collections::VecDeque<RequestLogEntry>>,
-    /// Short-TTL cache for expensive dashboard aggregate responses
-    /// (usage analytics / provider stats over the full durable history).
-    /// Key -> (stored at, JSON body). Bodies are small; the entries they
-    /// summarize are not retained.
-    pub dashboard_cache: std::sync::Mutex<
-        std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>,
-    >,
     /// management-action audit ring (parity: audit-log page), cap 500
     audit_log: std::sync::Mutex<std::collections::VecDeque<AuditEntry>>,
     /// Cumulative `(combo, routed model)` counters, appended on every request
@@ -659,7 +652,6 @@ impl AppState {
             started_at: std::time::Instant::now(),
             compression_config: std::sync::RwLock::new(compression),
             request_log: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            dashboard_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             audit_log: std::sync::Mutex::new(audit_log),
             model_aggregates: std::sync::Mutex::new(model_aggregates),
             aggregates_file,
@@ -1128,6 +1120,12 @@ impl AppState {
         self.history.audit_page(actions, ok, text, offset, limit)
     }
 
+    /// Compression + prompt-cache totals over retained durable history
+    /// (includes TS-imported rows; the ring alone misses both).
+    pub fn compression_cache_stats(&self) -> crate::history::CompressionCacheStats {
+        self.history.compression_cache_stats()
+    }
+
     /// Writer health: lines written, lines dropped, files pruned.
     pub fn history_stats(&self) -> crate::history::HistoryStats {
         self.history.stats()
@@ -1248,23 +1246,17 @@ impl AppState {
     /// Live per-provider runtime view (registry × circuit state × key presence),
     /// shared by `/v1/providers` and `/v1/stats/providers`.
     pub fn provider_runtime_snapshot(&self) -> Vec<ProviderRuntime> {
-        // One circuit snapshot for the whole registry: snapshot() clones and
-        // sorts every circuit key, so calling it per provider made this
-        // quadratic in registry size (dashboard home/quota/providers all
-        // pay it on every load).
-        let circuits: std::collections::HashMap<String, (i64, i64)> = self
-            .circuits
-            .snapshot()
-            .into_iter()
-            .map(|(k, in_flight, cooldown)| (k, (in_flight, cooldown)))
-            .collect();
         self.registry
             .ids()
             .into_iter()
             .filter_map(|id| {
                 let entry = self.registry.get(&id)?;
                 let format = entry.format.as_str().to_string();
-                let s = circuits.get(&id).map(|(i, c)| (id.clone(), *i, *c));
+                let s = self
+                    .circuits
+                    .snapshot()
+                    .into_iter()
+                    .find(|(k, _, _)| k == &id);
                 Some(ProviderRuntime {
                     has_key: self.api_key_for(&id).is_some(),
                     format,
