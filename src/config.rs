@@ -668,6 +668,16 @@ pub struct Config {
     /// cap applies regardless.
     pub aa_auto_update: bool,
     pub log_level: String,
+    /// Bootstrap dashboard password (`OMNIROUTE_ADMIN_PASSWORD`, process
+    /// env only). Carried on the config so `AppState` never reads the
+    /// process environment itself: tests construct a `Config` directly
+    /// and get the deterministic CHANGEME bootstrap regardless of the
+    /// ambient environment or sibling tests mutating it.
+    pub admin_password: Option<String>,
+    /// Durable-history retention override
+    /// (`OMNIROUTE_HISTORY_RETENTION_DAYS`, process env only); `None`
+    /// keeps the settings document / built-in default precedence.
+    pub history_retention_days: Option<u64>,
 }
 
 /// True when `path` is (or looks like) the TypeScript OmniRoute data dir:
@@ -938,6 +948,8 @@ impl Default for Config {
             aa_api_key: None,
             aa_auto_update: true,
             log_level: "info".into(),
+            admin_password: None,
+            history_retention_days: None,
         }
     }
 }
@@ -960,11 +972,30 @@ impl std::fmt::Debug for Config {
 impl Config {
     /// Load full configuration. `port_override` comes from the CLI `--port`.
     pub fn load(port_override: Option<u16>) -> anyhow::Result<Self> {
-        let data_dir = resolve_data_dir();
+        Self::load_from(resolve_data_dir(), port_override)
+    }
+
+    /// Load configuration for an explicit data dir, layering the process
+    /// environment over that dir's `.env` files. Callers that already know
+    /// the data dir (tests above all) must use this instead of mutating
+    /// `OMNIROUTE_DATA_DIR`: the process environment is shared by every
+    /// parallel test in the binary, so one test's set/remove pair can
+    /// redirect a sibling's load into the wrong directory.
+    pub fn load_from(data_dir: PathBuf, port_override: Option<u16>) -> anyhow::Result<Self> {
+        Self::load_with_process_env(data_dir, port_override, &|k| std::env::var(k).ok())
+    }
+
+    /// [`Self::load_from`] with the process-environment reader injected,
+    /// so config tests can pin the ambient layer instead of removing
+    /// variables a sibling test may be relying on.
+    pub(crate) fn load_with_process_env(
+        data_dir: PathBuf,
+        port_override: Option<u16>,
+        process_env: &dyn Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
         let env = load_env_layers(&data_dir);
         let env_get = |k: &str| -> Option<String> {
-            std::env::var(k)
-                .ok()
+            process_env(k)
                 .filter(|v| !v.trim().is_empty())
                 .or_else(|| env.get(k).cloned().filter(|v| !v.trim().is_empty()))
         };
@@ -1191,6 +1222,13 @@ impl Config {
             aa_api_key,
             aa_auto_update,
             log_level,
+            // Process env only, matching the historical AppState read:
+            // a `.env` layer must not silently pin the dashboard password.
+            admin_password: process_env("OMNIROUTE_ADMIN_PASSWORD")
+                .filter(|v| !v.is_empty()),
+            history_retention_days: process_env("OMNIROUTE_HISTORY_RETENTION_DAYS")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|d| *d > 0),
         })
     }
 
@@ -1411,26 +1449,14 @@ mod tests {
             "OMNIROUTE_API_KEY=sk-master\nZAI_API_KEY=z-key\nPORT=21234\n",
         )
         .unwrap();
-        unsafe {
-            std::env::set_var("OMNIROUTE_DATA_DIR", dir.path());
-        }
-        unsafe {
-            std::env::remove_var("ZAI_API_KEY");
-        }
-        // Ambient OMNIROUTE_API_KEY would win over the .env file under test.
-        unsafe {
-            std::env::remove_var("OMNIROUTE_API_KEY");
-        }
-        unsafe {
-            std::env::remove_var("PORT");
-        }
-        let cfg = Config::load(None).unwrap();
+        // Pin the process-env layer to empty: ambient variables would
+        // win over the .env file under test, and removing them here
+        // would race every parallel sibling test.
+        let cfg = Config::load_with_process_env(dir.path().to_path_buf(), None, &|_| None)
+            .unwrap();
         assert_eq!(cfg.port, 21234);
         assert_eq!(cfg.api_key.as_deref(), Some("sk-master"));
         assert_eq!(cfg.api_key_for("zai").as_deref(), Some("z-key"));
-        unsafe {
-            std::env::remove_var("OMNIROUTE_DATA_DIR");
-        }
     }
 
     #[test]
@@ -1510,22 +1536,14 @@ mod tests {
         c.lrc_profile = "extreme".to_string();
         persist_compression_config(dir.path(), &c).unwrap();
 
-        unsafe {
-            std::env::set_var("OMNIROUTE_DATA_DIR", dir.path());
-        }
-        unsafe {
-            std::env::remove_var("OMNIROUTE_COMPRESSION");
-        }
-        let cfg = Config::load(None).unwrap();
+        let cfg = Config::load_with_process_env(dir.path().to_path_buf(), None, &|_| None)
+            .unwrap();
         assert!(cfg.compression.enabled);
         assert_eq!(
             cfg.compression.default_mode,
             crate::compression::CompressionMode::Lrc
         );
         assert_eq!(cfg.compression.lrc_profile, "extreme");
-        unsafe {
-            std::env::remove_var("OMNIROUTE_DATA_DIR");
-        }
     }
 
     #[test]

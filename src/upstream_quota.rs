@@ -1233,8 +1233,8 @@ mod tests {
     #[test]
     fn anchor_persists_and_reloads_same_day() {
         let now = crate::usage_probe::now_ms();
-        let dir = std::env::temp_dir().join(format!("uq-anchor-test-{now}"));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         init(&dir);
         let key = format!("persist-key-{now}");
         let cred = crate::usage_probe::credential_id(&key);
@@ -1251,7 +1251,6 @@ mod tests {
         assert_eq!(a.anchor_used, 2_000.0);
         assert_eq!(a.local_delta_neurons, 250.0);
         assert_eq!(a.estimated_remaining(), 7_750.0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
