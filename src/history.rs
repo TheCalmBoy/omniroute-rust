@@ -891,8 +891,48 @@ fn ensure_schema(conn: &Connection) -> DbResult<()> {
          CREATE UNIQUE INDEX IF NOT EXISTS history_source_key
              ON history (source_key) WHERE source_key IS NOT NULL;
          CREATE INDEX IF NOT EXISTS audit_ts ON audit (ts_ms);
-         CREATE INDEX IF NOT EXISTS audit_action_ts ON audit (action, ts_ms);",
+         CREATE INDEX IF NOT EXISTS audit_action_ts ON audit (action, ts_ms);
+         CREATE TABLE IF NOT EXISTS log_facets (
+             provider TEXT NOT NULL,
+             combo TEXT NOT NULL,
+             endpoint TEXT NOT NULL,
+             status INTEGER NOT NULL,
+             stream INTEGER NOT NULL,
+             n INTEGER NOT NULL,
+             PRIMARY KEY (provider, combo, endpoint, status, stream)
+         );
+         CREATE TRIGGER IF NOT EXISTS history_log_facets_ins
+         AFTER INSERT ON history BEGIN
+             INSERT INTO log_facets VALUES (
+                 coalesce(NEW.provider,''), coalesce(NEW.combo,''),
+                 NEW.endpoint, NEW.status, NEW.stream, 1)
+             ON CONFLICT(provider, combo, endpoint, status, stream)
+             DO UPDATE SET n = n + 1;
+         END;
+         CREATE TRIGGER IF NOT EXISTS history_log_facets_del
+         AFTER DELETE ON history BEGIN
+             UPDATE log_facets SET n = n - 1
+             WHERE provider = coalesce(OLD.provider,'')
+               AND combo = coalesce(OLD.combo,'')
+               AND endpoint = OLD.endpoint AND status = OLD.status
+               AND stream = OLD.stream;
+         END;",
     )?;
+    // One-time backfill for databases written before log_facets existed;
+    // triggers keep it exact from here (insert, import, prune, replace).
+    let facet_rows: i64 =
+        conn.query_row("SELECT COUNT(*) FROM log_facets WHERE n > 0", [], |r| r.get(0))?;
+    if facet_rows == 0 {
+        conn.execute(
+            "INSERT INTO log_facets \
+             SELECT coalesce(provider,''), coalesce(combo,''), endpoint, \
+                    status, stream, COUNT(*) FROM history \
+             GROUP BY 1,2,3,4,5 \
+             ON CONFLICT(provider, combo, endpoint, status, stream) \
+             DO UPDATE SET n = excluded.n",
+            [],
+        )?;
+    }
     let version: Option<String> = conn
         .query_row(
             "SELECT value FROM meta WHERE key = 'schema_version'",
@@ -1424,13 +1464,22 @@ fn query_logs_page(
         Default::default();
     let mut total: u64 = 0;
     {
-        // Raw columns in covering-index order: expressions here would
-        // force a temp B-tree over the whole history. Null/empty/class
-        // labelling happens in Rust over the bounded group rows.
-        let mut stmt = conn.prepare(&format!(
-            "SELECT provider, combo, endpoint, status, stream, COUNT(*) \
-             FROM history{where_sql} GROUP BY 1,2,3,4,5"
-        ))?;
+        // Unfiltered: trigger-maintained log_facets aggregate (hundreds
+        // of rows) instead of scanning 400k history rows per poll.
+        // Filtered: raw columns in covering-index order — expressions
+        // would force a temp B-tree over the whole history. Labelling
+        // happens in Rust over the bounded group rows either way.
+        let sql = if clauses.is_empty() {
+            "SELECT provider, combo, endpoint, status, stream, n \
+             FROM log_facets WHERE n > 0"
+                .to_string()
+        } else {
+            format!(
+                "SELECT provider, combo, endpoint, status, stream, COUNT(*) \
+                 FROM history{where_sql} GROUP BY 1,2,3,4,5"
+            )
+        };
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?,
@@ -1446,8 +1495,12 @@ fn query_logs_page(
             let count = count.max(0) as u64;
             total += count;
             let values = [
-                provider.unwrap_or_else(|| "(unrouted)".into()),
-                combo.unwrap_or_else(|| "(none)".into()),
+                provider
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| "(unrouted)".into()),
+                combo
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_else(|| "(none)".into()),
                 if endpoint.is_empty() { "(unknown)".into() } else { endpoint },
                 format!("{}xx", status / 100),
                 if stream != 0 { "true".into() } else { "false".into() },
