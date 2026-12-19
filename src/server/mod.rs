@@ -109,6 +109,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/v1/security/secret-redaction",
             get(secret_redaction::get_config).put(secret_redaction::put_config),
         )
+        .route(
+            "/v1/security/secret-redaction/vault/unlock",
+            post(secret_redaction::unlock_vault),
+        )
+        .route(
+            "/v1/security/secret-redaction/vault/lock",
+            post(secret_redaction::lock_vault),
+        )
         .route("/v1/api-keys", get(admin::api_keys_list))
         .route("/v1/api-keys", post(admin::api_keys_create))
         .route("/v1/api-keys/{id}", axum::routing::patch(admin::api_keys_update))
