@@ -524,6 +524,13 @@ impl EgressThrottles {
         Self { windows: HashMap::new(), limits: EgressThrottle { rpm, min_interval_ms } }
     }
 
+    pub fn set_limits(&mut self, rpm: u64, min_interval_ms: u64) {
+        self.limits = EgressThrottle {
+            rpm: rpm.min(u64::from(u32::MAX)) as u32,
+            min_interval_ms,
+        };
+    }
+
     fn bucket(&mut self, egress_key: &str, now_ms: u64) -> &mut EgressWindow {
         if !self.windows.contains_key(egress_key)
             && self.windows.len() >= MAX_THROTTLE_BUCKETS

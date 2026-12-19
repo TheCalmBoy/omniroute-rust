@@ -604,7 +604,7 @@ impl AppState {
         }
         let upstream = UpstreamClient::new(&config);
         let mut proxy_pool = ProxyPool::new(config.connect_timeout_ms, config.request_timeout_ms);
-        let egress_throttles = EgressThrottles::new(60, 350);
+        let mut egress_throttles = EgressThrottles::new(60, 350);
         let circuits = CircuitStore::with_limits(config.rate_concurrent_requests);
         let rate = RateLimiter::with_limits(config.rate_rpm, config.rate_min_interval_ms);
         let compression = config.compression.clone();
@@ -621,6 +621,12 @@ impl AppState {
         let api_key_store = crate::server::security::ApiKeyStore::new(&config.data_dir);
         let settings_doc = crate::server::settings_store::SettingsStore::new(&config.data_dir)
             .load();
+        if settings_doc.group_live("runtime_limits") {
+            let rl = &settings_doc.runtime_limits;
+            rate.set_limits(rl.rate_rpm, rl.rate_min_interval_ms);
+            circuits.set_concurrency_limit(rl.rate_concurrent_requests);
+            egress_throttles.set_limits(rl.rate_rpm, rl.rate_min_interval_ms);
+        }
         // Durable history. Disabled rather than fatal when the data dir is not
         // writable: a gateway must start even if history cannot be kept.
         // Retention precedence: live settings log_retention, then env,
@@ -1588,6 +1594,14 @@ impl AppState {
         if let Ok(mut pool) = self.proxy_pool.write() {
             pool.set_timeouts(timeouts.connect_ms, timeouts.request_ms);
         }
+        if settings.group_live("runtime_limits") {
+            let rl = &settings.runtime_limits;
+            self.rate.set_limits(rl.rate_rpm, rl.rate_min_interval_ms);
+            self.circuits.set_concurrency_limit(rl.rate_concurrent_requests);
+            if let Ok(mut throttles) = self.egress_throttles.write() {
+                throttles.set_limits(rl.rate_rpm, rl.rate_min_interval_ms);
+            }
+        }
         if settings.group_live("log_retention") {
             self.history
                 .set_retention_days(u64::from(settings.log_retention.max_age_days));
@@ -1650,6 +1664,25 @@ impl AppState {
             (self.settings().log_retention.max_entries as usize).clamp(100, 1_000_000)
         } else {
             500
+        }
+    }
+
+    /// Runtime limits in force: live settings group, else boot config.
+    pub fn effective_runtime_limits(&self) -> crate::server::settings::RuntimeLimits {
+        if self.settings_group_live("runtime_limits") {
+            return self.settings().runtime_limits;
+        }
+        let c = &self.config;
+        crate::server::settings::RuntimeLimits {
+            rate_rpm: c.rate_rpm,
+            rate_min_interval_ms: c.rate_min_interval_ms,
+            rate_concurrent_requests: c.rate_concurrent_requests,
+            rate_max_wait_ms: c.rate_max_wait_ms,
+            thinking_mode: c.thinking_mode.clone(),
+            thinking_budget: c.thinking_budget,
+            stream_readiness_timeout_ms: c.readiness_timeout_ms,
+            stream_readiness_max_timeout_ms: c.readiness_max_timeout_ms,
+            disconnect_grace_ms: c.disconnect_grace_ms,
         }
     }
 

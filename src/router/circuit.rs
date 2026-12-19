@@ -178,7 +178,7 @@ pub struct ModelCooldownRow {
 pub struct CircuitStore {
     map: DashMap<String, ConnHealth>,
     /// per-connection concurrency cap (DEFAULT_API_LIMITS.concurrentRequests)
-    concurrency_limit: i64,
+    concurrency_limit: std::sync::atomic::AtomicI64,
 }
 
 impl Default for CircuitStore {
@@ -189,12 +189,19 @@ impl Default for CircuitStore {
 
 impl CircuitStore {
     pub fn new() -> Self {
-        Self { map: DashMap::new(), concurrency_limit: crate::config::DEFAULT_RATE_CONCURRENCY }
+        Self { map: DashMap::new(), concurrency_limit: std::sync::atomic::AtomicI64::new(crate::config::DEFAULT_RATE_CONCURRENCY) }
     }
 
     /// Build with explicit limits (loaded from env/config).
     pub fn with_limits(concurrency_limit: i64) -> Self {
-        Self { map: DashMap::new(), concurrency_limit }
+        Self { map: DashMap::new(), concurrency_limit: std::sync::atomic::AtomicI64::new(concurrency_limit) }
+    }
+
+    pub fn set_concurrency_limit(&self, limit: i64) {
+        self.concurrency_limit.store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn concurrency_limit(&self) -> i64 {
+        self.concurrency_limit.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn entry(&self, key: &str) -> dashmap::mapref::one::RefMut<'_, String, ConnHealth> {
@@ -210,7 +217,7 @@ impl CircuitStore {
     pub fn is_saturated(&self, provider: &str) -> bool {
         self.map
             .get(provider)
-            .is_some_and(|h| h.in_flight >= self.concurrency_limit)
+            .is_some_and(|h| h.in_flight >= self.concurrency_limit())
     }
 
     pub fn is_available(&self, provider: &str) -> bool {
@@ -222,7 +229,7 @@ impl CircuitStore {
             if h.breaker_open_until.is_some_and(|u| now < u) {
                 return false;
             }
-            if h.in_flight >= self.concurrency_limit {
+            if h.in_flight >= self.concurrency_limit() {
                 return false;
             }
         }
