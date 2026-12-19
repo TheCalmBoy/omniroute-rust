@@ -697,7 +697,15 @@ impl HistoryWriter {
     /// in milliseconds); folded in memory over the legacy day files
     /// otherwise.
     pub fn compression_cache_stats(&self) -> CompressionCacheStats {
-        if let Some(store) = &self.store {
+        // Fresh WAL reader, not the shared connection: this is a
+        // full-history aggregate and must not serialise behind (or
+        // block) audit inserts and other reads on the shared mutex.
+        if let Some(conn) = self.read_conn() {
+            match query_compression_cache_stats(&conn) {
+                Ok(stats) => return stats,
+                Err(e) => tracing::warn!(error = %e, "compression/cache stats query failed"),
+            }
+        } else if let Some(store) = &self.store {
             if let Ok(conn) = store.conn.lock() {
                 match query_compression_cache_stats(&conn) {
                     Ok(stats) => return stats,
@@ -1540,6 +1548,14 @@ fn query_logs_page(
     if let Some(until) = f.until_ms {
         bind(&mut params, &mut clauses, "ts_ms <=", i64_of(until).into());
     }
+    // The ring-partition bound is not a user filter: remember
+    // whether the filter itself is empty before adding it, because
+    // the facet fast path below keys on that. (Keying on
+    // clauses.is_empty() after the bound made every poll with a
+    // non-empty ring fall back to grouping 400k rows -- the perf
+    // gate's chat tasks fill the ring, so logs p50 was 360ms and
+    // the scan starved every other surface.)
+    let unfiltered = clauses.is_empty();
     if let Some(bound) = until_inclusive_ms {
         bind(&mut params, &mut clauses, "ts_ms <=", i64_of(bound).into());
     }
@@ -1555,53 +1571,77 @@ fn query_logs_page(
     // One grouped scan yields the total and every facet dimension;
     // aggregating the (bounded) group rows in Rust beats five scans of a
     // 283k-row imported history on every dashboard poll.
-    let mut facet_maps: [std::collections::HashMap<String, u64>; 5] =
+    let mut facet_maps: [std::collections::HashMap<String, i64>; 5] =
         Default::default();
-    let mut total: u64 = 0;
+    let mut total: i64 = 0;
     {
         // Unfiltered: trigger-maintained log_facets aggregate (hundreds
         // of rows) instead of scanning 400k history rows per poll.
-        // Filtered: raw columns in covering-index order — expressions
-        // would force a temp B-tree over the whole history. Labelling
+        // The ring-partition bound is applied by subtracting the
+        // grouped rows after it -- those are the ring's own flushed
+        // copies, an indexed range of roughly ring size. Filtered:
+        // raw columns in covering-index order — expressions would
+        // force a temp B-tree over the whole history. Labelling
         // happens in Rust over the bounded group rows either way.
-        let sql = if clauses.is_empty() {
-            "SELECT provider, combo, endpoint, status, stream, n \
-             FROM log_facets WHERE n > 0"
-                .to_string()
+        let mut scans: Vec<(String, Vec<rusqlite::types::Value>, i64)> = Vec::new();
+        if unfiltered {
+            scans.push((
+                "SELECT provider, combo, endpoint, status, stream, n \
+                 FROM log_facets WHERE n > 0"
+                    .to_string(),
+                Vec::new(),
+                1,
+            ));
+            if let Some(bound) = until_inclusive_ms {
+                scans.push((
+                    "SELECT provider, combo, endpoint, status, stream, COUNT(*) \
+                     FROM history WHERE ts_ms > ?1 GROUP BY 1,2,3,4,5"
+                        .to_string(),
+                    vec![i64_of(bound).into()],
+                    -1,
+                ));
+            }
         } else {
-            format!(
-                "SELECT provider, combo, endpoint, status, stream, COUNT(*) \
-                 FROM history{where_sql} GROUP BY 1,2,3,4,5"
-            )
-        };
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })?;
-        for row in rows {
-            let (provider, combo, endpoint, status, stream, count) = row?;
-            let count = count.max(0) as u64;
-            total += count;
-            let values = [
-                provider
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or_else(|| "(unrouted)".into()),
-                combo
-                    .filter(|c| !c.is_empty())
-                    .unwrap_or_else(|| "(none)".into()),
-                if endpoint.is_empty() { "(unknown)".into() } else { endpoint },
-                format!("{}xx", status / 100),
-                if stream != 0 { "true".into() } else { "false".into() },
-            ];
-            for (map, value) in facet_maps.iter_mut().zip(values) {
-                *map.entry(value).or_default() += count;
+            scans.push((
+                format!(
+                    "SELECT provider, combo, endpoint, status, stream, COUNT(*) \
+                     FROM history{where_sql} GROUP BY 1,2,3,4,5"
+                ),
+                params.clone(),
+                1,
+            ));
+        }
+        for (sql, scan_params, sign) in scans {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(rusqlite::params_from_iter(scan_params.iter()), |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })?;
+            for row in rows {
+                let (provider, combo, endpoint, status, stream, count) = row?;
+                let count = sign * count.max(0);
+                total += count;
+                let values = [
+                    provider
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| "(unrouted)".into()),
+                    combo
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or_else(|| "(none)".into()),
+                    if endpoint.is_empty() { "(unknown)".into() } else { endpoint },
+                    format!("{}xx", status / 100),
+                    if stream != 0 { "true".into() } else { "false".into() },
+                ];
+                for (map, value) in facet_maps.iter_mut().zip(values) {
+                    *map.entry(value).or_default() += count;
+                }
             }
         }
     }
@@ -1609,7 +1649,15 @@ fn query_logs_page(
     let facets = dims
         .into_iter()
         .zip(facet_maps)
-        .map(|(dim, map)| (dim, map.into_iter().collect()))
+        .map(|(dim, map)| {
+            (
+                dim,
+                map.into_iter()
+                    .filter(|(_, c)| *c > 0)
+                    .map(|(v, c)| (v, c as u64))
+                    .collect(),
+            )
+        })
         .collect();
 
     params.push((fetch as i64).into());
@@ -1620,7 +1668,7 @@ fn query_logs_page(
     let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), row_to_record)?;
     Ok(LogPage {
         rows: rows.collect::<Result<_, _>>()?,
-        total: total as usize,
+        total: total.max(0) as usize,
         facets,
     })
 }

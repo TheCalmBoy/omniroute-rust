@@ -39,6 +39,7 @@ static ANALYTICS_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::cons
 static STATS_PROVIDERS_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static COMBO_HEALTH_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static PROVIDER_CATALOG_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CACHE_HEALTH_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn cached_dashboard_body(
     state: Arc<AppState>,
@@ -3459,38 +3460,47 @@ pub async fn cache_health(
     // Durable history, not the in-memory ring: the ring is empty after
     // a restart and never contains TS-imported rows, which made this
     // section read all zeros on a gateway with 283k imported requests.
-    let stats = state.compression_cache_stats();
-    let saved = stats.tokens_saved;
-    let prompt = stats.prompt_tokens.max(0) as u64;
-    let by_model: Vec<serde_json::Value> = stats
-        .by_model
-        .iter()
-        .map(|(model, requests, saved)| {
-            serde_json::json!({"model": model, "requests": requests, "tokensSaved": saved})
-        })
-        .collect();
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "semanticCache": {"enabled": false, "entries": 0, "hits": 0, "misses": 0,
-                              "reason": "semantic cache is not part of the Rust build"},
-            "promptCache": {"readTokens": stats.cache_read_tokens,
-                            "writeTokens": stats.cache_write_tokens,
-                            "readRequests": stats.cache_read_requests,
-                            "promptTokens": stats.prompt_tokens,
-                            "reuseRatioPct": if prompt > 0 { ((stats.cache_read_tokens.max(0) as f64 / prompt as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
-            "compression": {"requestsCompressed": stats.compressed_requests,
-                            "totalRequests": stats.total_requests,
-                            "tokensSaved": saved,
-                            "byModel": by_model},
-            "dedup": {"requestsCompressed": stats.compressed_requests,
-                      "tokensSaved": saved,
-                      "savedRatioPct": if prompt + saved.max(0) as u64 > 0 { ((saved.max(0) as f64 / (prompt + saved.max(0) as u64) as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
-            "sampled": stats.total_requests,
-            "source": "durable history (includes imported rows)",
-        })),
+    // Full-history aggregate, so it joins the single-flight dashboard
+    // cache: uncached, 16 concurrent home loads serialised 400k-row
+    // scans on the shared connection (perf gate: p50 over 1s, and
+    // every other surface queued behind it).
+    let body = cached_dashboard_body(
+        state,
+        "cache-health".to_string(),
+        &CACHE_HEALTH_COMPUTE_LOCK,
+        |state| {
+            let stats = state.compression_cache_stats();
+            let saved = stats.tokens_saved;
+            let prompt = stats.prompt_tokens.max(0) as u64;
+            let by_model: Vec<serde_json::Value> = stats
+                .by_model
+                .iter()
+                .map(|(model, requests, saved)| {
+                    serde_json::json!({"model": model, "requests": requests, "tokensSaved": saved})
+                })
+                .collect();
+            serde_json::json!({
+                "semanticCache": {"enabled": false, "entries": 0, "hits": 0, "misses": 0,
+                                  "reason": "semantic cache is not part of the Rust build"},
+                "promptCache": {"readTokens": stats.cache_read_tokens,
+                                "writeTokens": stats.cache_write_tokens,
+                                "readRequests": stats.cache_read_requests,
+                                "promptTokens": stats.prompt_tokens,
+                                "reuseRatioPct": if prompt > 0 { ((stats.cache_read_tokens.max(0) as f64 / prompt as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
+                "compression": {"requestsCompressed": stats.compressed_requests,
+                                "totalRequests": stats.total_requests,
+                                "tokensSaved": saved,
+                                "byModel": by_model},
+                "dedup": {"requestsCompressed": stats.compressed_requests,
+                          "tokensSaved": saved,
+                          "savedRatioPct": if prompt + saved.max(0) as u64 > 0 { ((saved.max(0) as f64 / (prompt + saved.max(0) as u64) as f64) * 10000.0).round() / 100.0 } else { 0.0 }},
+                "sampled": stats.total_requests,
+                "source": "durable history (includes imported rows)",
+            })
+        },
     )
-        .into_response()
+    .await;
+    cached_json(body)
 }
 
 /// `GET /v1/endpoints` — the Endpoints page: active endpoints, local server
