@@ -325,14 +325,14 @@ pub struct UpstreamChain {
 
 /// The on-disk document.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct StoreFile {
+pub(crate) struct StoreFile {
     #[serde(default)]
-    proxies: Vec<Proxy>,
+    pub(crate) proxies: Vec<Proxy>,
     /// provider id → proxy id, the provider-level tier.
     #[serde(default)]
-    provider_proxies: BTreeMap<String, String>,
+    pub(crate) provider_proxies: BTreeMap<String, String>,
     #[serde(default)]
-    upstream: UpstreamChain,
+    pub(crate) upstream: UpstreamChain,
 }
 
 impl StoreFile {

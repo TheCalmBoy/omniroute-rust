@@ -30,6 +30,16 @@
 //! plus the usage tables are read (selected columns only — call-log bodies
 //! never load). Usage rows land in `history.db`, deduped on a content
 //! hash, so re-importing the same backup inserts nothing twice.
+//!
+//! The proxy registry imports too: `proxy_registry` rows become the stored
+//! pool (`proxies.json`), with the password column decrypted like any other
+//! credential (relay tokens hide in the notes JSON as `relayAuthEnc`).
+//! `proxy_assignments` map by scope — provider → provider assignment,
+//! account → that connection's `proxy_url`, global → the settings
+//! `egress_proxy_url` fallback (a Cloudflare relay has no tunnel URL, so a
+//! global relay becomes the upstream chain instead). Combo scope, pool
+//! members past the first, and deno/vercel relays have no equivalent here
+//! and are skipped with a report entry, never silently dropped.
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -42,6 +52,7 @@ use crate::server::providers_admin::{
     validate_base_url, validate_proxy_url_of, ConnectionExtras, ConnectionHeader,
     ProviderConnection, SsrfPolicy,
 };
+use crate::server::proxies_admin::{Proxy, ProxyKind, StoreFile as ProxyStoreFile, UpstreamChain};
 use crate::server::security::ApiKeyEntry;
 use crate::server::settings::Settings;
 
@@ -95,6 +106,12 @@ pub struct TableCounts {
     /// Usage rows (`usage_history`, or `call_logs` when that is all the
     /// database carries) mapped into `history.db`.
     pub usage_history: usize,
+    /// Stored exits (`proxy_registry` → `proxies.json` pool).
+    pub proxies: usize,
+    /// Scope bindings (`proxy_assignments`). Existing/will-delete counts
+    /// cover the provider tier stored in `proxies.json`; the global and
+    /// account tiers live in settings/connection documents.
+    pub proxy_assignments: usize,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -681,6 +698,14 @@ struct NodeInfo {
     headers: Vec<ConnectionHeader>,
 }
 
+/// Where a TS global-scope assignment lands in this gateway.
+enum GlobalEgress {
+    /// Tunnel proxy: the settings fallback URL (credentials spliced in).
+    Url(String),
+    /// Cloudflare relay: no tunnel URL exists, so the upstream chain.
+    Chain(String),
+}
+
 struct Mapped {
     connections: Vec<ProviderConnection>,
     extras: HashMap<String, ConnectionExtras>,
@@ -689,6 +714,16 @@ struct Mapped {
     api_keys: Vec<ApiKeyEntry>,
     settings_patch: Vec<(String, Value)>,
     system_prompt: Option<String>,
+    proxies: Vec<Proxy>,
+    /// provider id → proxy id (provider-scope assignments).
+    provider_proxies: BTreeMap<String, String>,
+    global_egress: Option<GlobalEgress>,
+    /// (connection id, dial URL) from account-scope assignments.
+    account_proxies: Vec<(String, String)>,
+    /// TS `proxyEnabled` setting; false means assignments stay inert.
+    proxy_enabled_global: bool,
+    /// Connections whose TS `proxy_enabled` toggle is off.
+    connection_proxy_disabled: HashSet<String>,
     usage: Vec<crate::history::HistoryRecord>,
     usage_source: Option<&'static str>,
     counts: TableCounts,
@@ -896,9 +931,20 @@ fn map_connections(
                 )),
             }
         }
-        let proxy_raw = row_str(row, &["proxy_url", "proxyUrl"])
-            .map(str::to_string)
-            .or_else(|| psd_get(&["proxyUrl", "proxy_url"]));
+        // TS per-connection proxy toggle: off means direct egress for this
+        // connection, whatever proxy fields the row still carries.
+        let proxy_disabled =
+            row_bool(row, &["proxy_enabled", "proxyEnabled"]) == Some(false);
+        if proxy_disabled {
+            mapped.connection_proxy_disabled.insert(id.clone());
+        }
+        let proxy_raw = if proxy_disabled {
+            None
+        } else {
+            row_str(row, &["proxy_url", "proxyUrl"])
+                .map(str::to_string)
+                .or_else(|| psd_get(&["proxyUrl", "proxy_url"]))
+        };
         let proxy_url = match proxy_raw {
             Some(raw) => {
                 let resolved = decryptor.credential(Some(&raw));
@@ -1380,6 +1426,342 @@ const USAGE_COLUMNS: &[&str] = &[
     "stream", "is_stream",
 ];
 
+/// TS alive predicate (`proxies/guards.ts`): these statuses never resolve.
+fn proxy_status_alive(status: Option<&str>) -> bool {
+    !matches!(
+        status.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("inactive" | "error" | "disabled" | "dead" | "down")
+    )
+}
+
+/// Build the stored-pool URL from TS `type`/`host`/`port`. Host is normally
+/// bare; a full URL or a bracketless IPv6 literal is tolerated because
+/// hand-imported rows carry both.
+fn proxy_url_from_parts(kind: ProxyKind, host: &str, port: Option<i64>) -> Result<String, String> {
+    let host = host.trim().trim_end_matches('/');
+    if host.is_empty() {
+        return Err("proxy row has no host".to_string());
+    }
+    if host.contains("://") {
+        return Ok(host.to_string());
+    }
+    let bracketed = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match kind {
+        ProxyKind::CfRelay => Ok(match port {
+            Some(p) if p > 0 && p != 443 => format!("https://{bracketed}:{p}"),
+            _ => format!("https://{bracketed}"),
+        }),
+        ProxyKind::Http | ProxyKind::Socks5 => {
+            let scheme = if kind == ProxyKind::Http { "http" } else { "socks5h" };
+            match port {
+                Some(p) if (1..=65535).contains(&p) => Ok(format!("{scheme}://{bracketed}:{p}")),
+                _ => Err(format!("proxy port {:?} is not usable", port)),
+            }
+        }
+    }
+}
+
+/// Relay credential from the notes JSON (`relayAuthEnc` envelope, or legacy
+/// plaintext `relayAuth`). Notes themselves are never copied anywhere: for
+/// relay rows they are credential storage, not operator text we can keep.
+fn relay_token(decryptor: &mut Decryptor, notes: Option<&str>) -> Option<String> {
+    let parsed = parse_json_text(notes)?;
+    if let Some(plain) = json_str(&parsed, &["relayAuth"]) {
+        if !plain.starts_with(ENC_PREFIX) && !is_legacy_envelope(plain) {
+            return decryptor.credential(Some(plain));
+        }
+    }
+    let enc = json_str(&parsed, &["relayAuthEnc", "relayAuth"])?;
+    decryptor.credential(Some(enc))
+}
+
+/// Map `proxy_registry` rows into stored-pool records. Returns TS id →
+/// imported record (deduplicated: a second row for the same exit resolves
+/// to the first record, so assignments to either id land on one proxy).
+fn map_proxies(
+    decryptor: &mut Decryptor,
+    rows: &[Row],
+    mapped: &mut Mapped,
+) -> HashMap<String, Proxy> {
+    let mut by_ts_id: HashMap<String, Proxy> = HashMap::new();
+    let mut family_ignored = 0usize;
+    for row in rows {
+        let name = row_str(row, &["name"]).unwrap_or("(unnamed proxy)").to_string();
+        let Some(id) = row_str(row, &["id"]).map(str::to_string) else {
+            mapped.skip("proxy", &name, "proxy row has no id");
+            continue;
+        };
+        let type_raw = row_str(row, &["type", "kind"])
+            .unwrap_or("http")
+            .to_ascii_lowercase();
+        let (kind, scheme_override) = match type_raw.as_str() {
+            "http" => (ProxyKind::Http, None),
+            "https" => (ProxyKind::Http, Some("https")),
+            "socks5" | "socks5h" => (ProxyKind::Socks5, None),
+            "cloudflare" | "cf_relay" | "cfrelay" | "cf_worker" => (ProxyKind::CfRelay, None),
+            "deno" | "vercel" => {
+                mapped.skip(
+                    "proxy",
+                    &name,
+                    format!("{type_raw} relays are not supported by this gateway (only Cloudflare relays and http/socks5 tunnels)"),
+                );
+                continue;
+            }
+            other => {
+                mapped.skip("proxy", &name, format!("unknown proxy type \"{other}\""));
+                continue;
+            }
+        };
+        let host = row_str(row, &["host", "url", "address"]).unwrap_or("");
+        let mut url = match proxy_url_from_parts(kind, host, row_i64(row, &["port"])) {
+            Ok(url) => url,
+            Err(e) => {
+                mapped.skip("proxy", &name, e);
+                continue;
+            }
+        };
+        if let Some(scheme) = scheme_override {
+            if let Some(rest) = url.strip_prefix("http://") {
+                url = format!("{scheme}://{rest}");
+            }
+        }
+        // Username is stored plaintext in TS; only an envelope needs the
+        // decryptor (and its tally). Password is a secret column: envelope
+        // or plaintext, tallied and blocking exactly like provider keys.
+        let username = match row_str(row, &["username", "user"]) {
+            Some(raw) if raw.starts_with(ENC_PREFIX) || is_legacy_envelope(raw) => {
+                decryptor.credential(Some(raw))
+            }
+            other => other.map(str::to_string),
+        };
+        let (password, token) = if kind == ProxyKind::CfRelay {
+            (None, relay_token(decryptor, row_str(row, &["notes"])))
+        } else {
+            (decryptor.credential(row_str(row, &["password", "pass"])), None)
+        };
+        if kind == ProxyKind::CfRelay && token.is_none() {
+            mapped.warnings.push(format!(
+                "proxy \"{name}\": Cloudflare relay imported without a relay token; \
+                 re-deploy or re-enter it before relying on this exit"
+            ));
+        }
+        if row_str(row, &["family"]).is_some_and(|f| !f.eq_ignore_ascii_case("auto")) {
+            family_ignored += 1;
+        }
+        let mut proxy = Proxy {
+            id: id.clone(),
+            name: name.clone(),
+            kind,
+            url,
+            username: if kind == ProxyKind::CfRelay { None } else { username },
+            password,
+            relay_token: token,
+            enabled: proxy_status_alive(row_str(row, &["status"])),
+            last_ok_ms: None,
+            last_error: None,
+            latency_ms: None,
+        };
+        if let Err(e) = proxy.normalize() {
+            mapped.skip("proxy", &name, format!("not importable: {e}"));
+            continue;
+        }
+        // Same exit under a second registry id: one pool record, both ids
+        // resolve to it.
+        if let Some(existing) = mapped.proxies.iter().find(|p| {
+            p.kind == proxy.kind && p.url == proxy.url && p.username == proxy.username
+        }) {
+            by_ts_id.insert(id, existing.clone());
+            continue;
+        }
+        by_ts_id.insert(id, proxy.clone());
+        mapped.proxies.push(proxy);
+        mapped.imported.proxies += 1;
+    }
+    if family_ignored > 0 {
+        mapped.warnings.push(format!(
+            "{family_ignored} proxy row(s) carry an address-family policy (ipv4/ipv6) \
+             this gateway does not model; imported without it"
+        ));
+    }
+    by_ts_id
+}
+
+/// Map `proxy_assignments` by scope. A scope may hold a pool (position
+/// order); this gateway keeps one exit per scope, so the first alive
+/// member wins and the rest are reported, not dropped silently.
+#[allow(clippy::too_many_arguments)]
+fn map_proxy_assignments(
+    rows: &[Row],
+    imported: &HashMap<String, Proxy>,
+    existing_pool: &HashMap<String, Proxy>,
+    remap: &HashMap<String, String>,
+    valid_connection_ids: &HashSet<String>,
+    mapped: &mut Mapped,
+) {
+    if !mapped.proxy_enabled_global {
+        for row in rows {
+            let scope = row_str(row, &["scope"]).unwrap_or("global");
+            mapped.skip(
+                "proxy_assignment",
+                scope,
+                "proxyEnabled is off in the TypeScript settings; assignment imported inert (proxy is in the pool, assign it manually to activate)",
+            );
+        }
+        return;
+    }
+    // Group by (scope, scope_id), pool order = position then row id.
+    let mut ordered: Vec<&Row> = rows.iter().collect();
+    ordered.sort_by(|a, b| {
+        let pa = row_i64(a, &["position"]).unwrap_or(0);
+        let pb = row_i64(b, &["position"]).unwrap_or(0);
+        pa.cmp(&pb).then_with(|| {
+            row_i64(a, &["id"]).unwrap_or(0).cmp(&row_i64(b, &["id"]).unwrap_or(0))
+        })
+    });
+    let mut settled: HashSet<(String, String)> = HashSet::new();
+    for row in ordered {
+        let scope_raw = row_str(row, &["scope"]).unwrap_or("global").to_ascii_lowercase();
+        let scope = match scope_raw.as_str() {
+            "global" => "global",
+            "provider" => "provider",
+            "account" | "key" => "account",
+            "combo" => "combo",
+            other => {
+                mapped.skip(
+                    "proxy_assignment",
+                    other,
+                    "unknown assignment scope; not imported",
+                );
+                continue;
+            }
+        };
+        let scope_id = row_str(row, &["scope_id", "scopeId"])
+            .filter(|s| *s != "__global__")
+            .map(str::to_string);
+        let label = match &scope_id {
+            Some(id) => format!("{scope}:{id}"),
+            None => scope.to_string(),
+        };
+        if scope == "combo" {
+            mapped.skip(
+                "proxy_assignment",
+                &label,
+                "combo-scope proxy assignments have no equivalent in this gateway; assign the proxy to the provider instead",
+            );
+            continue;
+        }
+        if scope != "global" && scope_id.is_none() {
+            mapped.skip("proxy_assignment", &label, "assignment has no scope id");
+            continue;
+        }
+        let key = (scope.to_string(), scope_id.clone().unwrap_or_default());
+        if settled.contains(&key) {
+            mapped.skip(
+                "proxy_assignment",
+                &label,
+                "extra pool member for this scope; this gateway keeps one exit per scope (the proxy itself is in the pool)",
+            );
+            continue;
+        }
+        let Some(proxy_id) = row_str(row, &["proxy_id", "proxyId"]) else {
+            mapped.skip("proxy_assignment", &label, "assignment names no proxy");
+            continue;
+        };
+        let Some(proxy) = imported.get(proxy_id).or_else(|| existing_pool.get(proxy_id)) else {
+            mapped.skip(
+                "proxy_assignment",
+                &label,
+                "assigned proxy was not imported (see skipped proxies)",
+            );
+            continue;
+        };
+        if !proxy.enabled {
+            mapped.skip(
+                "proxy_assignment",
+                &label,
+                format!("assigned proxy \"{}\" is disabled/dead in the registry; assignment not activated", proxy.name),
+            );
+            continue;
+        }
+        let applied = match scope {
+            "provider" => {
+                let provider = remap
+                    .get(scope_id.as_deref().unwrap_or_default())
+                    .cloned()
+                    .unwrap_or_else(|| scope_id.clone().unwrap_or_default());
+                mapped.provider_proxies.insert(provider, proxy.id.clone());
+                true
+            }
+            "global" => {
+                if proxy.kind == ProxyKind::CfRelay {
+                    mapped.warnings.push(format!(
+                        "global proxy \"{}\" is a Cloudflare relay: imported as the upstream chain (Settings has no relay fallback URL)",
+                        proxy.name
+                    ));
+                    mapped.global_egress = Some(GlobalEgress::Chain(proxy.id.clone()));
+                } else {
+                    match proxy.dial_url().map(|u| u.trim_end_matches('/').to_string()) {
+                        Ok(url) => {
+                            mapped.warnings.push(format!(
+                                "global proxy \"{}\" imported as the default egress proxy (Settings → Routing defaults)",
+                                proxy.name
+                            ));
+                            mapped.global_egress = Some(GlobalEgress::Url(url));
+                        }
+                        Err(e) => mapped.skip("proxy_assignment", &label, e),
+                    }
+                }
+                mapped.global_egress.is_some()
+            }
+            _ => {
+                // account scope
+                let conn_id = scope_id.clone().unwrap_or_default();
+                if mapped.connection_proxy_disabled.contains(&conn_id) {
+                    mapped.skip(
+                        "proxy_assignment",
+                        &label,
+                        "connection has proxying disabled (proxy_enabled=0); assignment not activated",
+                    );
+                    false
+                } else if !valid_connection_ids.contains(&conn_id) {
+                    mapped.skip(
+                        "proxy_assignment",
+                        &label,
+                        "assigned connection is not in this import or gateway",
+                    );
+                    false
+                } else if proxy.kind == ProxyKind::CfRelay {
+                    mapped.skip(
+                        "proxy_assignment",
+                        &label,
+                        "a Cloudflare relay cannot pin a single connection here; assign it to the provider instead",
+                    );
+                    false
+                } else {
+                    match proxy.dial_url().map(|u| u.trim_end_matches('/').to_string()) {
+                        Ok(url) => {
+                            mapped.account_proxies.push((conn_id, url));
+                            true
+                        }
+                        Err(e) => {
+                            mapped.skip("proxy_assignment", &label, e);
+                            false
+                        }
+                    }
+                }
+            }
+        };
+        if applied {
+            settled.insert(key);
+            mapped.imported.proxy_assignments += 1;
+        }
+    }
+}
+
 fn usage_status(row: &Row) -> u16 {
     if let Some(n) = row_i64(row, &["status"]) {
         if (100..=599).contains(&n) {
@@ -1665,6 +2047,12 @@ fn map_settings(rows: &[Row], mapped: &mut Mapped) {
                     mapped.imported.settings += 1;
                 }
             }
+            // Global proxy on/off: not a settings-document field here, but
+            // it decides whether imported assignments activate at all.
+            "proxyEnabled" => {
+                mapped.proxy_enabled_global = value.as_bool().unwrap_or(true);
+                mapped.imported.settings += 1;
+            }
             "compressionEnabled" | "requestTimeoutMs" | "connectTimeoutMs"
             | "streamIdleTimeoutMs" | "heartbeatMs" | "sseHeartbeatIntervalMs"
             | "stickySessionWindowSeconds" | "sessionAffinityTtlMs" | "logRetentionDays"
@@ -1916,15 +2304,18 @@ fn import_from_conn(
     let combos = table_rows(conn, "combos")?;
     let api_keys = table_rows(conn, "api_keys")?;
     let key_value = table_rows(conn, "key_value")?;
+    let proxy_rows = table_rows(conn, "proxy_registry")?;
+    let assignment_rows = table_rows(conn, "proxy_assignments")?;
     if connections.is_none()
         && combos.is_none()
         && api_keys.is_none()
         && key_value.is_none()
+        && proxy_rows.is_none()
         && !table_exists(conn, "usage_history")
         && !table_exists(conn, "call_logs")
     {
         return Err(ImportError::bad(
-            "no OmniRoute tables found (provider_connections/combos/api_keys/key_value/usage_history); \
+            "no OmniRoute tables found (provider_connections/combos/api_keys/key_value/proxy_registry/usage_history); \
              is this the TypeScript gateway's storage.sqlite?",
         ));
     }
@@ -1938,6 +2329,12 @@ fn import_from_conn(
         api_keys: Vec::new(),
         settings_patch: Vec::new(),
         system_prompt: None,
+        proxies: Vec::new(),
+        provider_proxies: BTreeMap::new(),
+        global_egress: None,
+        account_proxies: Vec::new(),
+        proxy_enabled_global: true,
+        connection_proxy_disabled: HashSet::new(),
         usage: Vec::new(),
         usage_source: None,
         counts: TableCounts {
@@ -1947,6 +2344,8 @@ fn import_from_conn(
             api_keys: api_keys.as_ref().map_or(0, Vec::len),
             settings: 0,
             usage_history: 0,
+            proxies: proxy_rows.as_ref().map_or(0, Vec::len),
+            proxy_assignments: assignment_rows.as_ref().map_or(0, Vec::len),
         },
         imported: TableCounts::default(),
         skipped: Vec::new(),
@@ -1994,6 +2393,20 @@ fn import_from_conn(
     if let Some(rows) = &key_value {
         map_settings(rows, &mut mapped);
     }
+    // Proxies after settings: `proxyEnabled` decides assignment activation,
+    // and a global assignment overrides the legacy `egressProxyUrl` key.
+    decryptor.current_kind = "proxies";
+    let imported_proxies = match &proxy_rows {
+        Some(rows) => map_proxies(&mut decryptor, rows, &mut mapped),
+        None => HashMap::new(),
+    };
+    if !mapped.connection_proxy_disabled.is_empty() {
+        mapped.warnings.push(format!(
+            "{} connection(s) have proxying disabled in TypeScript (proxy_enabled=0); \
+             their proxy fields were not imported",
+            mapped.connection_proxy_disabled.len()
+        ));
+    }
     map_usage(conn, &node_map, &mut mapped)?;
 
     let credentials = decryptor.counts.clone();
@@ -2036,7 +2449,32 @@ fn import_from_conn(
         read_doc(data_dir, "combos.json")?.unwrap_or_default();
     let existing_keys: Vec<ApiKeyEntry> =
         read_doc(data_dir, "api-keys.json")?.unwrap_or_default();
-    let settings_doc_exists = data_dir.join("settings.json").exists();
+    let existing_proxy_store: ProxyStoreFile =
+        read_doc(data_dir, "proxies.json")?.unwrap_or_default();
+    let existing_settings: Option<Settings> = read_doc(data_dir, "settings.json")?;
+    let settings_doc_exists = existing_settings.is_some();
+    // Assignments resolve against imported proxies first, then the pool
+    // already here (an assignments-only database can still bind them).
+    if let Some(rows) = &assignment_rows {
+        let existing_pool: HashMap<String, Proxy> = existing_proxy_store
+            .proxies
+            .iter()
+            .map(|p| (p.id.clone(), p.clone()))
+            .collect();
+        let mut valid_connection_ids: HashSet<String> =
+            mapped.connections.iter().map(|c| c.id.clone()).collect();
+        if mode == ImportMode::Merge || connections.is_none() {
+            valid_connection_ids.extend(existing_connections.iter().map(|c| c.id.clone()));
+        }
+        map_proxy_assignments(
+            rows,
+            &imported_proxies,
+            &existing_pool,
+            &remap,
+            &valid_connection_ids,
+            &mut mapped,
+        );
+    }
     let usage_keys: Vec<String> = mapped
         .usage
         .iter()
@@ -2073,6 +2511,8 @@ fn import_from_conn(
         api_keys: existing_keys.len(),
         settings: usize::from(settings_doc_exists),
         usage_history: existing_usage,
+        proxies: existing_proxy_store.proxies.len(),
+        proxy_assignments: existing_proxy_store.provider_proxies.len(),
     };
     let (will_delete, imported_created, imported_updated) = match mode {
         ImportMode::Replace => (
@@ -2103,6 +2543,16 @@ fn import_from_conn(
                 } else {
                     0
                 },
+                proxies: if proxy_rows.is_some() {
+                    existing_counts.proxies
+                } else {
+                    0
+                },
+                proxy_assignments: if proxy_rows.is_some() {
+                    existing_counts.proxy_assignments
+                } else {
+                    0
+                },
             },
             mapped.imported.clone(),
             TableCounts::default(),
@@ -2123,6 +2573,44 @@ fn import_from_conn(
                 .iter()
                 .filter(|k| existing_keys.iter().any(|e| e.id == k.id || e.key == k.key))
                 .count();
+            // A proxy already here under the same id, or the same exit
+            // (kind+url+username) under a hand-made id, is an update —
+            // re-importing the same backup creates nothing twice.
+            let proxy_updated = mapped
+                .proxies
+                .iter()
+                .filter(|p| {
+                    existing_proxy_store.proxies.iter().any(|e| {
+                        e.id == p.id
+                            || (e.kind == p.kind && e.url == p.url && e.username == p.username)
+                    })
+                })
+                .count();
+            let assignment_updated = mapped
+                .provider_proxies
+                .keys()
+                .filter(|provider| existing_proxy_store.provider_proxies.contains_key(*provider))
+                .count()
+                + usize::from(
+                    matches!(mapped.global_egress, Some(GlobalEgress::Url(_)))
+                        && existing_settings
+                            .as_ref()
+                            .is_some_and(|s| s.proxy_defaults.egress_proxy_url.is_some()),
+                )
+                + usize::from(
+                    matches!(mapped.global_egress, Some(GlobalEgress::Chain(_)))
+                        && existing_proxy_store.upstream.proxy_id.is_some(),
+                )
+                + mapped
+                    .account_proxies
+                    .iter()
+                    .filter(|(conn_id, _)| {
+                        existing_connections
+                            .iter()
+                            .chain(mapped.connections.iter())
+                            .any(|c| &c.id == conn_id && c.proxy_url.is_some())
+                    })
+                    .count();
             let updated = TableCounts {
                 provider_connections: conn_updated,
                 provider_nodes: 0,
@@ -2134,6 +2622,8 @@ fn import_from_conn(
                     0
                 },
                 usage_history: usage_duplicates,
+                proxies: proxy_updated,
+                proxy_assignments: assignment_updated,
             };
             let created = TableCounts {
                 provider_connections: mapped.imported.provider_connections - conn_updated,
@@ -2142,6 +2632,8 @@ fn import_from_conn(
                 api_keys: mapped.imported.api_keys - key_updated,
                 settings: mapped.imported.settings - updated.settings,
                 usage_history: mapped.imported.usage_history - usage_duplicates,
+                proxies: mapped.imported.proxies - proxy_updated,
+                proxy_assignments: mapped.imported.proxy_assignments - assignment_updated,
             };
             (TableCounts::default(), created, updated)
         }
@@ -2202,12 +2694,14 @@ fn import_from_conn(
     // ── merge / replace against the current documents ────────────────────
     let mut files: Vec<BackupFile> = Vec::new();
 
-    if connections.is_some() {
-        let mut merged: Vec<ProviderConnection> = match mode {
-            ImportMode::Merge => {
-                read_doc(data_dir, "provider-connections.json")?.unwrap_or_default()
-            }
-            ImportMode::Replace => Vec::new(),
+    if connections.is_some() || !mapped.account_proxies.is_empty() {
+        // Replace only replaces kinds the database actually carries: an
+        // assignments-only import must not wipe the connection document.
+        let replace_connections = mode == ImportMode::Replace && connections.is_some();
+        let mut merged: Vec<ProviderConnection> = if replace_connections {
+            Vec::new()
+        } else {
+            read_doc(data_dir, "provider-connections.json")?.unwrap_or_default()
         };
         for connection in mapped.connections {
             if let Some(existing) = merged.iter_mut().find(|c| c.id == connection.id) {
@@ -2216,13 +2710,22 @@ fn import_from_conn(
                 merged.push(connection);
             }
         }
+        // Account-scope assignments pin the connection's own proxy_url;
+        // the registry assignment outranks a proxy_url on the TS row.
+        for (conn_id, url) in &mapped.account_proxies {
+            match merged.iter_mut().find(|c| &c.id == conn_id) {
+                Some(conn) => conn.proxy_url = Some(url.clone()),
+                None => report.warnings.push(format!(
+                    "account proxy assignment for connection {conn_id} could not be applied (connection missing)"
+                )),
+            }
+        }
         files.push(backup_file("provider-connections.json", to_json(&merged)?));
 
-        let mut extras: HashMap<String, ConnectionExtras> = match mode {
-            ImportMode::Merge => {
-                read_doc(data_dir, "provider-connection-extras.json")?.unwrap_or_default()
-            }
-            ImportMode::Replace => HashMap::new(),
+        let mut extras: HashMap<String, ConnectionExtras> = if replace_connections {
+            HashMap::new()
+        } else {
+            read_doc(data_dir, "provider-connection-extras.json")?.unwrap_or_default()
         };
         for (id, extra) in mapped.extras {
             extras.insert(id, extra);
@@ -2297,12 +2800,111 @@ fn import_from_conn(
         files.push(backup_file("api-keys.json", to_json(&merged)?));
     }
 
-    if !mapped.settings_patch.is_empty() {
+    // Proxy pool + provider assignments + chain. Replace resets the whole
+    // store when the registry table is present; merge upserts by id, with
+    // a same-exit record under a hand-made id updated in place instead of
+    // duplicated (assignments then point at the surviving id).
+    if proxy_rows.is_some()
+        || !mapped.provider_proxies.is_empty()
+        || matches!(mapped.global_egress, Some(GlobalEgress::Chain(_)))
+    {
+        let mut store: ProxyStoreFile = match mode {
+            ImportMode::Merge => existing_proxy_store.clone(),
+            ImportMode::Replace if proxy_rows.is_some() => ProxyStoreFile::default(),
+            ImportMode::Replace => existing_proxy_store.clone(),
+        };
+        let mut id_remap: HashMap<String, String> = HashMap::new();
+        for mut proxy in mapped.proxies {
+            if let Some(existing) = store.proxies.iter_mut().find(|e| {
+                e.id != proxy.id
+                    && e.kind == proxy.kind
+                    && e.url == proxy.url
+                    && e.username == proxy.username
+            }) {
+                id_remap.insert(proxy.id.clone(), existing.id.clone());
+                proxy.id = existing.id.clone();
+                // Keep probe history of the surviving record.
+                proxy.last_ok_ms = existing.last_ok_ms;
+                proxy.latency_ms = existing.latency_ms;
+                *existing = proxy;
+            } else if let Some(existing) = store.proxies.iter_mut().find(|e| e.id == proxy.id) {
+                proxy.last_ok_ms = existing.last_ok_ms;
+                proxy.latency_ms = existing.latency_ms;
+                *existing = proxy;
+            } else {
+                store.proxies.push(proxy);
+            }
+        }
+        let resolve_id = |id: &str| {
+            id_remap.get(id).cloned().unwrap_or_else(|| id.to_string())
+        };
+        for (provider, proxy_id) in &mapped.provider_proxies {
+            store
+                .provider_proxies
+                .insert(provider.clone(), resolve_id(proxy_id));
+        }
+        if let Some(GlobalEgress::Chain(proxy_id)) = &mapped.global_egress {
+            store.upstream = UpstreamChain {
+                enabled: true,
+                proxy_id: Some(resolve_id(proxy_id)),
+            };
+        }
+        // Assignments pointing at proxies the replace removed must not
+        // linger as fail-closed traps.
+        let live: HashSet<&str> = store.proxies.iter().map(|p| p.id.as_str()).collect();
+        store
+            .provider_proxies
+            .retain(|_, proxy_id| live.contains(proxy_id.as_str()));
+        if store
+            .upstream
+            .proxy_id
+            .as_deref()
+            .is_some_and(|id| !live.contains(id))
+        {
+            store.upstream = UpstreamChain::default();
+        }
+        files.push(backup_file("proxies.json", to_json(&store)?));
+    }
+
+    // Settings document: the key_value patch, plus the global proxy
+    // assignment landing on the egress fallback. Replace with a registry
+    // present but no global assignment clears a stale fallback, matching
+    // the pool reset above.
+    let egress_action = match &mapped.global_egress {
+        Some(GlobalEgress::Url(url)) => Some(Some(url.clone())),
+        _ if mode == ImportMode::Replace && proxy_rows.is_some() => Some(None),
+        _ => None,
+    };
+    if !mapped.settings_patch.is_empty() || egress_action.is_some() {
         let mut settings: Settings = match mode {
-            ImportMode::Merge => read_doc(data_dir, "settings.json")?.unwrap_or_default(),
-            ImportMode::Replace => Settings::default(),
+            ImportMode::Merge => existing_settings.clone().unwrap_or_default(),
+            ImportMode::Replace if !mapped.settings_patch.is_empty() => Settings::default(),
+            ImportMode::Replace => existing_settings.clone().unwrap_or_default(),
         };
         apply_settings_patch(&mut settings, &mapped.settings_patch, &mut report.warnings);
+        if let Some(action) = egress_action {
+            if action.is_some()
+                && mapped
+                    .settings_patch
+                    .iter()
+                    .any(|(key, _)| key == "egressProxyUrl")
+            {
+                report.warnings.push(
+                    "both a global proxy assignment and the legacy egressProxyUrl setting \
+                     were present; the assignment wins"
+                        .to_string(),
+                );
+            }
+            if action.is_none() && settings.proxy_defaults.egress_proxy_url.is_some() {
+                report.warnings.push(
+                    "replace import cleared the previous default egress proxy \
+                     (the database has no global proxy assignment)"
+                        .to_string(),
+                );
+            }
+            settings.proxy_defaults.egress_proxy_url = action;
+            settings.mark_group_live("proxy_defaults");
+        }
         settings.updated_at_ms = crate::server::security::now_ms();
         files.push(backup_file("settings.json", to_json(&settings)?));
     }
@@ -2799,6 +3401,193 @@ mod sqlite_import_tests {
         assert_eq!(model, "daily");
         assert_eq!(combo.as_deref(), Some("daily"));
         assert_eq!(saved, 40);
+    }
+
+    /// TS proxy registry + assignments, shaped like migrations 004/040/117.
+    fn proxy_fixture_db(global_relay: bool) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE provider_connections (id TEXT PRIMARY KEY, provider TEXT NOT NULL,
+               name TEXT, api_key TEXT, proxy_enabled INTEGER DEFAULT 1);
+             CREATE TABLE key_value (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+               PRIMARY KEY (namespace, key));
+             CREATE TABLE proxy_registry (id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,
+               host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT, password TEXT,
+               region TEXT, notes TEXT, status TEXT NOT NULL DEFAULT 'active',
+               source TEXT NOT NULL DEFAULT 'manual', family TEXT NOT NULL DEFAULT 'auto',
+               created_at TEXT, updated_at TEXT);
+             CREATE TABLE proxy_assignments (id INTEGER PRIMARY KEY AUTOINCREMENT,
+               proxy_id TEXT NOT NULL, scope TEXT NOT NULL, scope_id TEXT,
+               position INTEGER NOT NULL DEFAULT 0, created_at TEXT, updated_at TEXT);
+             INSERT INTO provider_connections VALUES ('conn-1','anthropic','Claude','sk-plain',1);
+             INSERT INTO key_value VALUES ('settings','proxyEnabled','true');",
+        )
+        .unwrap();
+        let relay_notes = json!({"relayAuthEnc": enc_v1(SECRET, "relay-token")}).to_string();
+        let rows: Vec<(&str, &str, &str, &str, i64, Option<&str>, Option<String>, Option<String>, &str)> = vec![
+            ("px-http", "Main HTTP", "http", "proxy.example", 8080, Some("alice"), Some(enc_v1(SECRET, "proxy-pass")), None, "active"),
+            ("px-socks", "Socks", "socks5", "192.0.2.10", 1080, Some("bob"), Some("socks-pass".into()), None, "active"),
+            ("px-relay", "CF relay", "cloudflare", "relay.example", 443, None, None, Some(relay_notes), "active"),
+            ("px-dead", "Dead", "http", "dead.example", 3128, None, None, None, "dead"),
+            ("px-deno", "Deno", "deno", "deno.example", 443, None, None, None, "active"),
+            ("px-global", "Global", "http", "global.example", 8888, Some("gina"), Some(enc_v1(SECRET, "global-pass")), None, "active"),
+        ];
+        for (id, name, kind, host, port, user, pass, notes, status) in rows {
+            conn.execute(
+                "INSERT INTO proxy_registry (id,name,type,host,port,username,password,notes,status)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                rusqlite::params![id, name, kind, host, port, user, pass, notes, status],
+            )
+            .unwrap();
+        }
+        let global_proxy = if global_relay { "px-relay" } else { "px-global" };
+        conn.execute_batch(&format!(
+            "INSERT INTO proxy_assignments (proxy_id,scope,scope_id,position) VALUES
+               ('px-http','provider','anthropic',0),
+               ('px-socks','provider','anthropic',1),
+               ('px-socks','account','conn-1',0),
+               ('{global_proxy}','global','__global__',0),
+               ('px-http','combo','daily',0),
+               ('px-dead','provider','openai',0);"
+        ))
+        .unwrap();
+        drop(conn);
+        std::fs::read(&path).unwrap()
+    }
+
+    #[test]
+    fn proxy_registry_and_assignments_import_decrypt_and_map_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = proxy_fixture_db(false);
+        let secrets = vec![SECRET.to_string()];
+        let preview =
+            import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, true, false).unwrap();
+        assert_eq!(preview.counts.proxies, 6);
+        assert_eq!(preview.counts.proxy_assignments, 6);
+        assert_eq!(preview.imported.proxies, 5); // deno relay skipped
+        assert_eq!(preview.imported.proxy_assignments, 3); // provider+account+global
+        assert_eq!(preview.imported_created.proxies, 5);
+        assert!(preview.skipped.iter().any(|s| s.kind == "proxy" && s.reason.contains("deno")));
+        assert!(preview.skipped.iter().any(|s| s.reason.contains("combo-scope")));
+        assert!(preview.skipped.iter().any(|s| s.reason.contains("extra pool member")));
+        assert!(preview.skipped.iter().any(|s| s.reason.contains("disabled/dead")));
+        assert_eq!(preview.credentials_by_kind["proxies"].decrypted_fields, 3);
+        assert!(!dir.path().join("proxies.json").exists());
+
+        let report =
+            import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, false, false).unwrap();
+        assert!(report.written.iter().any(|w| w == "proxies.json"));
+        let store: ProxyStoreFile = read_doc(dir.path(), "proxies.json").unwrap().unwrap();
+        assert_eq!(store.proxies.len(), 5);
+        let http = store.proxies.iter().find(|p| p.id == "px-http").unwrap();
+        assert_eq!(http.url, "http://proxy.example:8080");
+        assert_eq!(http.username.as_deref(), Some("alice"));
+        assert_eq!(http.password.as_deref(), Some("proxy-pass"));
+        let relay = store.proxies.iter().find(|p| p.id == "px-relay").unwrap();
+        assert_eq!(relay.kind, ProxyKind::CfRelay);
+        assert_eq!(relay.url, "https://relay.example");
+        assert_eq!(relay.relay_token.as_deref(), Some("relay-token"));
+        let dead = store.proxies.iter().find(|p| p.id == "px-dead").unwrap();
+        assert!(!dead.enabled);
+        assert_eq!(
+            store.provider_proxies.get("anthropic").map(String::as_str),
+            Some("px-http")
+        );
+        assert!(!store.upstream.enabled);
+        // Global tunnel assignment → settings egress fallback, credentials in.
+        let settings: Settings = read_doc(dir.path(), "settings.json").unwrap().unwrap();
+        assert_eq!(
+            settings.proxy_defaults.egress_proxy_url.as_deref(),
+            Some("http://gina:global-pass@global.example:8888")
+        );
+        // Account assignment → the connection's own proxy_url.
+        let conns: Vec<ProviderConnection> =
+            read_doc(dir.path(), "provider-connections.json").unwrap().unwrap();
+        assert_eq!(
+            conns[0].proxy_url.as_deref(),
+            Some("socks5h://bob:socks-pass@192.0.2.10:1080")
+        );
+
+        // Re-import merge is idempotent: updates, no duplicates.
+        let again =
+            import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, false, false).unwrap();
+        assert_eq!(again.imported_created.proxies, 0);
+        assert_eq!(again.imported_updated.proxies, 5);
+        let store: ProxyStoreFile = read_doc(dir.path(), "proxies.json").unwrap().unwrap();
+        assert_eq!(store.proxies.len(), 5);
+    }
+
+    #[test]
+    fn proxy_import_blocks_on_undecryptable_and_dedupes_manual_exit() {
+        let bytes = proxy_fixture_db(false);
+        let dir = tempfile::tempdir().unwrap();
+        let preview = import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, true, false).unwrap();
+        assert!(preview.blocked);
+        assert_eq!(preview.credentials_by_kind["proxies"].undecryptable_fields, 3);
+        let err = import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, false, false)
+            .unwrap_err();
+        assert_eq!(err.status, 409);
+        // Explicit without-credentials: pool lands, passwords absent.
+        import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, false, true).unwrap();
+        let store: ProxyStoreFile = read_doc(dir.path(), "proxies.json").unwrap().unwrap();
+        let http = store.proxies.iter().find(|p| p.id == "px-http").unwrap();
+        assert_eq!(http.password, None);
+
+        // A hand-added copy of the same exit is updated in place, and the
+        // provider assignment points at the surviving id.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("proxies.json"),
+            json!({"proxies": [{"id": "manual-1", "name": "Mine", "kind": "http",
+                    "url": "http://proxy.example:8080", "username": "alice", "enabled": true}],
+                   "provider_proxies": {}, "upstream": {"enabled": false}})
+            .to_string(),
+        )
+        .unwrap();
+        let secrets = vec![SECRET.to_string()];
+        let report =
+            import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, false, false).unwrap();
+        assert_eq!(report.imported_updated.proxies, 1);
+        let store: ProxyStoreFile = read_doc(dir.path(), "proxies.json").unwrap().unwrap();
+        assert_eq!(store.proxies.len(), 5);
+        assert!(store.proxies.iter().any(|p| p.id == "manual-1"));
+        assert!(!store.proxies.iter().any(|p| p.id == "px-http"));
+        assert_eq!(
+            store.provider_proxies.get("anthropic").map(String::as_str),
+            Some("manual-1")
+        );
+    }
+
+    #[test]
+    fn proxy_replace_resets_pool_and_global_relay_becomes_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("proxies.json"),
+            json!({"proxies": [{"id": "old-1", "name": "Old", "kind": "http",
+                    "url": "http://old.example:3128", "enabled": true}],
+                   "provider_proxies": {"openai": "old-1"},
+                   "upstream": {"enabled": true, "proxy_id": "old-1"}})
+            .to_string(),
+        )
+        .unwrap();
+        let bytes = proxy_fixture_db(true);
+        let secrets = vec![SECRET.to_string()];
+        let preview =
+            import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Replace, true, false).unwrap();
+        assert_eq!(preview.existing_counts.proxies, 1);
+        assert_eq!(preview.will_delete.proxies, 1);
+        assert_eq!(preview.will_delete.proxy_assignments, 1);
+        import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Replace, false, false).unwrap();
+        let store: ProxyStoreFile = read_doc(dir.path(), "proxies.json").unwrap().unwrap();
+        assert!(!store.proxies.iter().any(|p| p.id == "old-1"));
+        assert!(!store.provider_proxies.contains_key("openai"));
+        // Global Cloudflare relay → upstream chain, no egress URL.
+        assert!(store.upstream.enabled);
+        assert_eq!(store.upstream.proxy_id.as_deref(), Some("px-relay"));
+        let settings: Settings = read_doc(dir.path(), "settings.json").unwrap().unwrap();
+        assert_eq!(settings.proxy_defaults.egress_proxy_url, None);
     }
 
     #[test]
