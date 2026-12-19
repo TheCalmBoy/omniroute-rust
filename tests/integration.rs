@@ -314,6 +314,7 @@ fn mock_router(seen: Seen) -> Router {
         .route("/rate-limit/v1/chat/completions", post(rate_limit_400_chat))
         .route("/beta/v1/chat/completions", post(openai_chat))
         .route("/sync/v1/models", get(sync_models_list))
+        .route("/emptysync/v1/models", get(|| async { axum::Json(json!({"data": []})) }))
         .route("/bgsync/v1/models", get(bg_sync_models_list))
         .route("/authcheck/v1/chat/completions", post(authcheck_chat))
         .route("/beta/v1/models", post(openai_chat))
@@ -5217,6 +5218,32 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     assert!(v["syncedAtMs"].as_u64().unwrap() > 0);
     assert_eq!(v["capabilities"]["sync-model-a"]["contextWindow"], 128000);
     assert_eq!(v["capabilities"]["sync-model-a"]["input"], json!(["text", "image"]));
+    // An empty listing is a failed sync, never an authoritative roster:
+    // it must not stamp syncedAtMs or hide the registry seed models.
+    let r = client
+        .post(format!("{gw}/v1/provider-connections"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "id": "empty-sync-conn",
+            "provider": "openai-compatible-emptysync",
+            "name": "empty sync",
+            "api_key": "k",
+            "base_url": format!("{mock_base}/emptysync/v1"),
+            "enabled": true
+        }))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let v = client
+        .post(format!("{gw}/v1/provider-connections/empty-sync-conn/sync-models"))
+        .header("authorization", format!("Bearer {token}"))
+        .send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(v["ok"], false, "empty listing must not report success: {v}");
+    assert!(v["detail"].as_str().unwrap().contains("no models"));
+    let v = client
+        .get(format!("{gw}/v1/provider-connections/empty-sync-conn/models"))
+        .header("authorization", format!("Bearer {token}"))
+        .send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(v["syncedAtMs"].as_u64().unwrap_or(0), 0);
     // manually added models can be removed explicitly, including ids with slashes
     let r = client
         .post(format!("{gw}/v1/provider-connections"))

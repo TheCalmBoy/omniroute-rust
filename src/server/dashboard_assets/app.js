@@ -40,6 +40,10 @@ const errorDetailFrom = (j, status) => {
 // Like api(), but preserves the server's error detail. api() throws only
 // "path: HTTP n", which discards exactly the reason an operator needs.
 async function apiDetailed(path, opts = {}) {
+  // Same cache contract as api(): a write invalidates cached GETs, or the
+  // refresh after it repaints pre-write state (the proxies master switch
+  // appeared to snap back off because its PUT went through here).
+  if (opts.method && opts.method !== 'GET' && window.__apiCache) window.__apiCache.clear();
   const token = localStorage.getItem('omniroute_session');
   const headers = Object.assign({}, opts.headers || {});
   if (token && !headers.authorization) headers.authorization = 'Bearer ' + token;

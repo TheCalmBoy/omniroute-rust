@@ -704,12 +704,18 @@ pub async fn api_keys_revoke(
 // ── provider connections ────────────────────────────────────────────────
 
 fn conn_json(c: &ProviderConnection) -> Value {
+    conn_json_reveal(c, false)
+}
+
+fn conn_json_reveal(c: &ProviderConnection, reveal_key: bool) -> Value {
     json!({
         "id": c.id, "provider": c.provider, "name": c.name,
         "api_key": match c.api_key.as_ref() {
+            Some(k) if reveal_key => Value::String(k.clone()),
             Some(k) => Value::String(mask_key(k)),
             None => Value::Null,
         },
+        "apiKeyFull": reveal_key && c.api_key.as_ref().is_some_and(|k| !k.trim().is_empty()),
         "baseUrl": c.base_url, "apiType": c.api_type,
         "customKind": c.effective_custom_kind().map(|k| k.as_str()),
         // Optional custom chat path (`psd.chatPath` parity). Echoed as
@@ -789,7 +795,8 @@ fn last_errors_by_connection(
     out
 }
 
-/// `GET /v1/provider-connections` — list (api keys masked).
+/// `GET /v1/provider-connections` — list (api keys masked unless the
+/// operator enabled full-key display and this is an operator session).
 pub async fn provider_connections_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -804,6 +811,7 @@ pub async fn provider_connections_list(
     // request; 16 concurrent polls were a visible slice of peak
     // RSS. conn_json masks keys/proxy URLs and echoes OAuth status
     // only, so borrowing unmasked rows leaks nothing.
+    let reveal_key = crate::server::settings::show_full_api_keys(&state, &headers);
     let st = state.clone();
     let body = tokio::task::spawn_blocking(move || {
         let ring = st.request_log_snapshot(500);
@@ -820,7 +828,7 @@ pub async fn provider_connections_list(
                 if i > 0 {
                     out.push(b',');
                 }
-                let mut v = conn_json(c);
+                let mut v = conn_json_reveal(c, reveal_key);
                 if let Some((msg, at_ms)) = errors.get(&c.id) {
                     v["last_error"] = json!(msg);
                     v["last_error_at_ms"] = json!(at_ms);
@@ -850,7 +858,10 @@ pub async fn provider_connections_list(
     .unwrap_or_else(|_| b"{\"connections\":[]}".to_vec());
     (
         axum::http::StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
         body,
     )
         .into_response()
@@ -1796,6 +1807,11 @@ fn probe_model(
     // The public Go directory is *not* an entitlement list (a subscription key
     // can use ids it does not publish), so it must not narrow this choice.
     if let Some(saved) = conn.model_list.first().cloned() {
+        // An imported OpenRouter list headed by the paid `auto` router
+        // probes as 402 on free-only keys; test the free router instead.
+        if entry.id == "openrouter" && saved == "auto" {
+            return "openrouter/free".to_string();
+        }
         return saved;
     }
     if let Some(default) = entry.default_models.first().cloned() {
@@ -2393,6 +2409,45 @@ fn sanitize_non_stream_probe_options(
     }
 }
 
+/// A manual test is a real upstream verdict for this account: success
+/// clears a standing auth/credits verdict, a 401/403/402 sets one, so
+/// the dashboard filters reflect the test the operator just ran. Every
+/// test surface (single, batch, test-all) records through here — batch
+/// results previously left health showing "passing" after failures.
+/// A 403 "denied by security policy" is an egress-IP/region block at the
+/// provider edge, not a key rejection, so it sets no auth verdict.
+pub(crate) fn record_probe_verdict(
+    state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
+    ok: bool,
+    detail: &str,
+    auth_type: crate::registry::AuthType,
+) {
+    let circuit_key = format!("{}#{}", conn.provider, conn.id);
+    if ok {
+        state.circuits.clear_account_verdict(&circuit_key);
+        return;
+    }
+    if detail.to_lowercase().contains("security policy") {
+        return;
+    }
+    if let Some(status) = detail
+        .strip_prefix("HTTP ")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|code| code.trim().parse::<u16>().ok())
+    {
+        let kind = crate::errors::FailureKind::from_status(status);
+        if matches!(
+            kind,
+            crate::errors::FailureKind::Auth | crate::errors::FailureKind::Payment
+        ) {
+            state
+                .circuits
+                .record_failure(&circuit_key, kind, false, auth_type);
+        }
+    }
+}
+
 pub async fn provider_connections_test(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2444,27 +2499,7 @@ pub async fn provider_connections_test(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| probe_model(&conn, &entry));
     let (ok, latency, detail) = probe_connection_with_model(&state, &conn, model_override).await;
-    // A manual test is a real upstream verdict for this account: success
-    // clears a standing auth/credits verdict, a 401/403/402 sets one, so
-    // the dashboard filters reflect the test the operator just ran.
-    let circuit_key = format!("{}#{}", conn.provider, conn.id);
-    if ok {
-        state.circuits.clear_account_verdict(&circuit_key);
-    } else if let Some(status) = detail
-        .strip_prefix("HTTP ")
-        .and_then(|rest| rest.split(':').next())
-        .and_then(|code| code.trim().parse::<u16>().ok())
-    {
-        let kind = crate::errors::FailureKind::from_status(status);
-        if matches!(
-            kind,
-            crate::errors::FailureKind::Auth | crate::errors::FailureKind::Payment
-        ) {
-            state
-                .circuits
-                .record_failure(&circuit_key, kind, false, entry.auth_type);
-        }
-    }
+    record_probe_verdict(&state, &conn, ok, &detail, entry.auth_type);
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
@@ -2542,22 +2577,35 @@ pub async fn provider_connections_sync_models(
             Ok(v) => v,
             Err(e) => return e.into(),
         };
-        let resp = match state
-            .upstream
-            .execute(&url, reqwest::Method::GET, hdrs, None, 30_000)
-            .await
+        // Same egress dispatch as chat/background sync: account proxy pin,
+        // provider assignment and the global chain must apply, or a
+        // provider only reachable through a proxy syncs nothing while
+        // chat through the same account works.
+        let resp = match crate::upstream::subscription::dispatch(
+            &state,
+            &conn.provider,
+            &conn.id,
+            conn.proxy_url.as_deref(),
+            &url,
+            reqwest::Method::GET,
+            hdrs,
+            None,
+            30_000,
+            "model sync network error",
+        )
+        .await
         {
             Ok(r) => r,
             Err(e) => {
                 state.audit(
                     "provider_connection.sync_models",
-                    format!("id={id} network: {e}"),
+                    format!("id={id} network"),
                     false,
                 );
                 return (
                     axum::http::StatusCode::BAD_GATEWAY,
                     axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
-                        "detail": format!("network error: {e}")})),
+                        "detail": e.message})),
                 )
                     .into_response();
             }
@@ -2609,15 +2657,48 @@ pub async fn provider_connections_sync_models(
     models.sort();
     models.dedup();
     models.truncate(500);
+    if models.is_empty() {
+        // An empty/unparseable listing must not become authoritative:
+        // persisting it would hide registry/manual models behind a
+        // "synced" timestamp and report success for zero models.
+        state.audit(
+            "provider_connection.sync_models",
+            format!("id={id} empty listing"),
+            false,
+        );
+        return axum::Json(serde_json::json!({
+            "ok": false, "provider": entry.id,
+            "detail": "upstream returned no models — check the base URL and API key, then sync again",
+        }))
+        .into_response();
+    }
     let latency = started.elapsed().as_millis() as u64;
     let metadata_count = metadata.len();
     // OAuth refresh may have rotated credentials while discovery was running;
     // reload so persisting the catalog does not clobber the rotated tokens.
     conn = state.provider_connections.get(&id).unwrap_or(conn);
     conn.synced_models = models.clone();
-    conn.model_metadata = metadata;
+    conn.model_metadata = metadata.clone();
     conn.synced_at_ms = crate::server::security::now_ms();
-    if let Err(e) = state.provider_connections.upsert(conn) {
+    // Provider-level catalog: one sync (first key) serves every account of
+    // the provider; replicate so routing sees the same list on each.
+    let provider = conn.provider.clone();
+    let synced_at = conn.synced_at_ms;
+    let mut persist_err = state.provider_connections.upsert(conn).err();
+    if persist_err.is_none() {
+        for mut sibling in state.provider_connections.all_unmasked() {
+            if sibling.provider == provider && sibling.id != id {
+                sibling.synced_models = models.clone();
+                sibling.model_metadata = metadata.clone();
+                sibling.synced_at_ms = synced_at;
+                if let Err(e) = state.provider_connections.upsert(sibling) {
+                    persist_err = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(e) = persist_err {
         state.audit(
             "provider_connection.sync_models",
             format!("id={id} persist failed"),
@@ -3262,7 +3343,8 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         let entry = state.registry.get("openrouter").unwrap();
-        // registry default (openrouter's `auto`: bare ids are a 404 upstream)
+        // registry default (openrouter's free router: bare ids are a 404
+        // upstream and the paid `auto` router 402s free-only keys)
         let bare = ProviderConnection {
             custom_kind: None,
             oauth: Default::default(),
@@ -3287,7 +3369,11 @@ mod tests {
             created_at_ms: 0,
             requires_plain_string_content: false,
         };
-        assert_eq!(probe_model(&bare, &entry), "auto");
+        assert_eq!(probe_model(&bare, &entry), "openrouter/free");
+        // an imported list headed by the paid `auto` router also probes free
+        let mut imported = bare.clone();
+        imported.model_list = vec!["auto".into()];
+        assert_eq!(probe_model(&imported, &entry), "openrouter/free");
         // the connection's own list wins
         let mut custom = bare.clone();
         custom.model_list = vec!["openai/gpt-4o-mini".into()];

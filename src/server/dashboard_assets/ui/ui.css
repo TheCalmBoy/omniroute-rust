@@ -425,7 +425,7 @@
 }
 
 /* scrollable table region: focusable so keyboard users can scroll it */
-.ui-table-wrap {
+.ui-table-wrap { scrollbar-gutter: stable;
   overflow-x: auto;
   max-width: 100%;
   border: 1px solid var(--color-border);

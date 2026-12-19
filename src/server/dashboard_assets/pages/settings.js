@@ -125,6 +125,13 @@
       ],
     },
     {
+      id: 'account-keys', title: 'Account keys', path: 'security',
+      blurb: 'How provider API keys appear on account cards.',
+      fields: [
+        { key: 'show_full_api_keys', label: 'Show full API keys', type: 'bool', help: 'Shows the full, copyable key on each account card instead of the masked value. Only your logged-in dashboard session sees full keys; API keys still see masked values.' },
+      ],
+    },
+    {
       id: 'ui', title: 'Dashboard preferences', path: 'ui', local: true,
       blurb: 'Yours, not the gateway\'s: saved in this browser and applied immediately.',
       fields: [
@@ -202,6 +209,7 @@
     if (sec.id === 'routing') return g('default_strategy') + (g('sticky_session_window_seconds') ? ' · sticky ' + g('sticky_session_window_seconds') + 's' : ' · no sticky');
     if (sec.id === 'logs') return g('max_age_days') + ' days · ' + Number(g('max_entries') || 0).toLocaleString() + ' rows';
     if (sec.id === 'runtime') return g('rate_rpm') + '/min · ' + g('rate_concurrent_requests') + ' concurrent · thinking ' + g('thinking_mode');
+    if (sec.id === 'account-keys') return g('show_full_api_keys') ? 'full keys shown' : 'masked';
     if (sec.id === 'ui') return String(g('theme') || 'system');
     return '';
   }
@@ -551,7 +559,7 @@
       useEffect(() => { let alive = true;
         setSt((s) => ({ ...s, loading: true, error: null }));
         loader().then((data) => { if (alive) setSt({ loading: false, error: null, data }); })
-          .catch((e) => { if (alive) setSt({ loading: false, error: (e && e.message) || String(e), data: null }); });
+          .catch((e) => { if (alive) setSt((s) => ({ loading: false, error: (e && e.message) || String(e), data: s.data })); });
         return () => { alive = false; };
       }, [nonce]);
       return { ...st, reload: () => setNonce((n) => n + 1) };
@@ -1518,7 +1526,7 @@
       useEffect(() => { let alive = true;
         setSt((s) => ({ ...s, loading: true, error: null }));
         loader().then((data) => { if (alive) setSt({ loading: false, error: null, data }); })
-          .catch((e) => { if (alive) setSt({ loading: false, error: (e && e.message) || String(e), data: null }); });
+          .catch((e) => { if (alive) setSt((s) => ({ loading: false, error: (e && e.message) || String(e), data: s.data })); });
         return () => { alive = false; };
       }, [...(deps || []), nonce]);
       return { ...st, reload: () => setNonce((n) => n + 1) };
@@ -2026,7 +2034,7 @@
       useEffect(() => { let alive = true;
         setSt((s) => ({ ...s, loading: true, error: null }));
         loader().then((data) => { if (alive) setSt({ loading: false, error: null, data }); })
-          .catch((e) => { if (alive) setSt({ loading: false, error: (e && e.message) || String(e), data: null }); });
+          .catch((e) => { if (alive) setSt((s) => ({ loading: false, error: (e && e.message) || String(e), data: s.data })); });
         return () => { alive = false; };
       }, [...(deps || []), nonce]);
       return { ...st, reload: () => setNonce((n) => n + 1),

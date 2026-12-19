@@ -803,14 +803,16 @@ fn strip_imported_cors_origins(
 ) -> Result<String, String> {
     let mut doc: crate::server::settings::Settings = serde_json::from_str(imported)
         .map_err(|e| format!("invalid settings document: {e}"))?;
-    let local_origins = local
+    let local_security = local
         .and_then(|text| serde_json::from_str::<crate::server::settings::Settings>(text).ok())
-        .map(|doc| doc.security.cors_allowed_origins)
+        .map(|doc| doc.security)
         .unwrap_or_default();
-    if doc.security.cors_allowed_origins == local_origins {
+    if doc.security == local_security {
         return Ok(imported.to_string());
     }
-    doc.security.cors_allowed_origins = local_origins;
+    // Security settings are local policy, not portable state: an imported
+    // document must not widen CORS or turn on full API key display.
+    doc.security = local_security;
     serde_json::to_string_pretty(&doc)
         .map_err(|e| format!("could not re-serialise settings document: {e}"))
 }
@@ -1549,7 +1551,7 @@ mod backup_tests {
     #[test]
     fn restore_strips_the_imported_cors_allowlist() {
         let imported = r#"{
-            "security": {"cors_allowed_origins": ["https://evil.example"]},
+            "security": {"cors_allowed_origins": ["https://evil.example"], "show_full_api_keys": true},
             "updated_at_ms": 5
         }"#;
         let backup = Backup {
@@ -1571,6 +1573,7 @@ mod backup_tests {
             serde_json::from_str(&std::fs::read_to_string(target.path().join("settings.json")).unwrap())
                 .unwrap();
         assert!(doc.security.cors_allowed_origins.is_empty());
+        assert!(!doc.security.show_full_api_keys);
         // Existing local list: kept, not replaced by the imported one.
         let local = r#"{"security": {"cors_allowed_origins": ["https://mine.example"]}}"#;
         let target = data_dir_with(&[("settings.json", local)]);
