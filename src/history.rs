@@ -271,6 +271,23 @@ pub struct HistoryStats {
     pub backend: &'static str,
 }
 
+/// Compression + prompt-cache totals over all retained durable history
+/// (native rows and TS-imported rows alike). The dashboard's
+/// compression/cache section reads this instead of the in-memory ring,
+/// which is empty after a restart and never sees imported history.
+#[derive(Debug, Clone, Default)]
+pub struct CompressionCacheStats {
+    pub total_requests: u64,
+    pub compressed_requests: u64,
+    pub tokens_saved: i64,
+    pub prompt_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cache_read_requests: u64,
+    /// `(model, compressed requests, tokens saved)`, saved descending.
+    pub by_model: Vec<(String, u64, i64)>,
+}
+
 #[derive(Debug, Default)]
 struct Counters {
     written: AtomicU64,
@@ -562,6 +579,51 @@ impl HistoryWriter {
         let total = entries.len();
         entries.truncate(limit);
         (entries, total)
+    }
+
+    /// Compression + prompt-cache aggregates over all retained history.
+    /// SQL `SUM`/`GROUP BY` in SQLite mode (283k imported rows aggregate
+    /// in milliseconds); folded in memory over the legacy day files
+    /// otherwise.
+    pub fn compression_cache_stats(&self) -> CompressionCacheStats {
+        if let Some(store) = &self.store {
+            if let Ok(conn) = store.conn.lock() {
+                match query_compression_cache_stats(&conn) {
+                    Ok(stats) => return stats,
+                    Err(e) => tracing::warn!(error = %e, "compression/cache stats query failed"),
+                }
+            }
+        }
+        let mut stats = CompressionCacheStats::default();
+        let mut by_model: std::collections::HashMap<String, (u64, i64)> =
+            std::collections::HashMap::new();
+        for r in read_recent(&self.dir(), 36_500) {
+            stats.total_requests += 1;
+            stats.prompt_tokens += i64_of(r.prompt_tokens as u128);
+            stats.cache_read_tokens += i64_of(r.cache_read_tokens as u128);
+            stats.cache_write_tokens += i64_of(r.cache_write_tokens as u128);
+            if r.cache_read_tokens > 0 {
+                stats.cache_read_requests += 1;
+            }
+            if r.compressed || r.tokens_saved > 0 {
+                stats.compressed_requests += 1;
+                stats.tokens_saved += r.tokens_saved;
+                let model = r
+                    .routed_model
+                    .clone()
+                    .unwrap_or_else(|| r.model.clone());
+                let entry = by_model.entry(model).or_default();
+                entry.0 += 1;
+                entry.1 += r.tokens_saved;
+            }
+        }
+        stats.by_model = by_model
+            .into_iter()
+            .map(|(m, (n, saved))| (m, n, saved))
+            .collect();
+        stats.by_model.sort_by(|a, b| b.2.cmp(&a.2));
+        stats.by_model.truncate(50);
+        stats
     }
 
     /// Drain the writer queue and commit what is pending (shutdown hook).
@@ -1052,6 +1114,49 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<HistoryRecord> {
 fn window_cutoff_ms(days: u64) -> i64 {
     let today_days = (now_ms() / 86_400_000) as i64;
     (today_days - days.max(1) as i64 + 1) * 86_400_000
+}
+
+fn query_compression_cache_stats(
+    conn: &Connection,
+) -> rusqlite::Result<CompressionCacheStats> {
+    let mut stats = conn.query_row(
+        "SELECT COUNT(*), \
+                COALESCE(SUM(compressed != 0 OR tokens_saved > 0), 0), \
+                COALESCE(SUM(tokens_saved), 0), \
+                COALESCE(SUM(prompt_tokens), 0), \
+                COALESCE(SUM(cache_read_tokens), 0), \
+                COALESCE(SUM(cache_write_tokens), 0), \
+                COALESCE(SUM(cache_read_tokens > 0), 0) \
+         FROM history",
+        [],
+        |row| {
+            Ok(CompressionCacheStats {
+                total_requests: row.get::<_, i64>(0)?.max(0) as u64,
+                compressed_requests: row.get::<_, i64>(1)?.max(0) as u64,
+                tokens_saved: row.get(2)?,
+                prompt_tokens: row.get(3)?,
+                cache_read_tokens: row.get(4)?,
+                cache_write_tokens: row.get(5)?,
+                cache_read_requests: row.get::<_, i64>(6)?.max(0) as u64,
+                by_model: Vec::new(),
+            })
+        },
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(NULLIF(routed_model, ''), model) AS m, COUNT(*), \
+                COALESCE(SUM(tokens_saved), 0) \
+         FROM history WHERE compressed != 0 OR tokens_saved > 0 \
+         GROUP BY m ORDER BY 3 DESC LIMIT 50",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?.max(0) as u64,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    stats.by_model = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(stats)
 }
 
 fn query_recent(conn: &Connection, days: u64) -> rusqlite::Result<Vec<HistoryRecord>> {
@@ -2245,6 +2350,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_recent(dir.path(), 2).len(), 1);
+    }
+
+    #[test]
+    fn compression_cache_stats_cover_old_imported_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 3650);
+        // Old row, as a TS import lands it: outside any 1-day sample and
+        // absent from the in-memory ring after a restart.
+        let mut old = entry(now_ms() - 90 * 86_400_000, 200, 1000, 10);
+        old.cache_read_tokens = 800;
+        old.cache_write_tokens = 50;
+        w.record(&old);
+        let mut plain = entry(now_ms(), 200, 100, 10);
+        plain.compressed = false;
+        plain.tokens_saved = 0;
+        w.record(&plain);
+        w.flush();
+        let stats = w.compression_cache_stats();
+        assert_eq!(stats.total_requests, 2);
+        assert_eq!(stats.compressed_requests, 1);
+        assert_eq!(stats.tokens_saved, 5);
+        assert_eq!(stats.prompt_tokens, 1100);
+        assert_eq!(stats.cache_read_tokens, 800);
+        assert_eq!(stats.cache_write_tokens, 50);
+        assert_eq!(stats.cache_read_requests, 1);
+        assert_eq!(stats.by_model, vec![("prov/deep".to_string(), 1, 5)]);
     }
 
     #[test]
