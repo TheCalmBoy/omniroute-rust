@@ -1673,7 +1673,12 @@ pub fn refresh_account_pool(state: &Arc<AppState>, provider: &str) {
             connection_id: c.id,
             name: c.name,
             api_key: c.api_key,
-            base_url: c.base_url,
+            base_url: if crate::registry::is_cloudflare_ai(&c.provider) {
+                crate::registry::cloudflare_ai_base(c.base_url.as_deref(), c.account_id.as_deref())
+                    .or(c.base_url)
+            } else {
+                c.base_url
+            },
             api_type: c.api_type,
             force_responses_upstream: c.force_responses_upstream,
             chat_path: c.chat_path.clone(),
@@ -1852,10 +1857,15 @@ pub(crate) fn connection_probe_creds(
         .filter(|k| crate::config::is_usable_api_key(k));
     // Own base or provider config/registry default, never the overlay
     // base naming a sibling account.
-    let base = conn
+    let base = if crate::registry::is_cloudflare_ai(&conn.provider) {
+        crate::registry::cloudflare_ai_base(conn.base_url.as_deref(), conn.account_id.as_deref())
+    } else {
+        None
+    }
+    .or_else(|| conn
         .base_url
         .clone()
-        .filter(|b| !b.trim().is_empty())
+        .filter(|b| !b.trim().is_empty()))
         .or_else(|| {
             let compatible = state
                 .registry

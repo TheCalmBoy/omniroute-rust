@@ -1105,7 +1105,6 @@
 
 
       function UpstreamReading({ r }) {
-        const [plimit, setPlimit] = useState(25);
         const unit = r.unit || 'units';
         const alloc = num(r.allocationPerDay);
         // Anchor + local delta (#64): headline the estimated remaining,
@@ -1122,13 +1121,6 @@
           : alloc > 0 ? Math.max(0, Math.min(1, left / alloc)) : 0;
         const fmtN = (v) => v == null || !Number.isFinite(Number(v)) ? '—'
           : Number(v).toLocaleString('en-US', { maximumFractionDigits: 1 });
-        const shape = r.estRequestShape || {};
-        const prices = arr(r.modelPrices).slice().sort((a, b2) =>
-          (b2.estRequestsRemaining == null ? -1 : num(b2.estRequestsRemaining))
-          - (a.estRequestsRemaining == null ? -1 : num(a.estRequestsRemaining)));
-        const localByModel = {};
-        arr(r.perModelLocalDelta).forEach((u) => { localByModel[u.model] = num(u.neurons); });
-        const usage = arr(r.perModelUsage).slice().sort((a, b2) => num(b2.neurons) - num(a.neurons));
         return html`<div class="pv2-uq" key=${r.connectionId}>
           <div class="pv2-chips">
             <${Badge}>${r.connectionName || r.connectionId}<//>
@@ -1149,32 +1141,6 @@
             ${num(r.localUnpricedRequests) > 0 && html` ${fmtExact(num(r.localUnpricedRequests))} local request(s) could not be priced and are not counted — remaining may be lower.`}
             Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</span>
           ${r.note && html`<span class="ui-small ui-muted">${r.note}</span>`}
-          ${usage.length > 0 && html`<div><h3>Per-model usage today</h3>
-            <${TableWrap} label="Per-model upstream usage"><table>
-              <thead><tr><th scope="col">Model</th><th scope="col" class="num">Upstream ${unit}</th>
-                <th scope="col" class="num">Local since anchor</th></tr></thead>
-              <tbody>${usage.map((u) => html`<tr key=${u.model}><td class="mono">${u.model}</td>
-                <td class="num">${fmtN(u.neurons != null ? u.neurons : u.used)}</td>
-                <td class="num">${localByModel[u.model] != null ? fmtN(localByModel[u.model]) : '—'}</td></tr>`)}</tbody>
-            </table><//></div>`}
-          ${prices.length > 0 && html`<div><h3>Model pricing</h3>
-            <span class="ui-small ui-muted">Estimated requests remaining assumes a typical request of ${fmtExact(num(shape.inputTokens))} input + ${fmtExact(num(shape.outputTokens))} output tokens.
-              Models priced in non-token units show —, never 0.</span>
-            <${TableWrap} label="Upstream model pricing"><table>
-              <thead><tr><th scope="col">Model</th><th scope="col" class="num">${unit} / M in</th>
-                <th scope="col" class="num">${unit} / M cached in</th><th scope="col" class="num">${unit} / M out</th>
-                <th scope="col" class="num">Est. ${unit} / request</th><th scope="col" class="num">Est. requests left</th></tr></thead>
-              <tbody>${prices.slice(0, plimit).map((m) => html`<tr key=${m.model}>
-                <td class="mono">${m.model}</td>
-                <td class="num">${fmtN(m.neuronsPerMInputTokens)}</td>
-                <td class="num">${fmtN(m.neuronsPerMCachedInputTokens)}</td>
-                <td class="num">${fmtN(m.neuronsPerMOutputTokens)}</td>
-                <td class="num">${fmtN(m.estNeuronsPerRequest)}</td>
-                <td class="num">${m.estRequestsRemaining == null ? '—' : fmtExact(num(m.estRequestsRemaining))}</td></tr>`)}</tbody>
-            </table><//>
-            ${prices.length > plimit && html`<div><${Button} variant="ghost" sm
-              onClick=${() => setPlimit(plimit + 25)}>Show more pricing (${prices.length - plimit} left)<//></div>`}
-          </div>`}
         </div>`;
       }
 
