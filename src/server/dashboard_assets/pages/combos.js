@@ -503,8 +503,8 @@
   function renderCombosBody() {
     const host = $('cb-body');
     if (!host) return;
-    if (C.status === 'loading') { host.innerHTML = skeletonCards(6); return; }
-    if (C.status === 'error') {
+    if (C.status === 'loading' && !C.combos.length) { host.innerHTML = skeletonCards(6); return; }
+    if (C.status === 'error' && !C.combos.length) {
       host.innerHTML = `<div style="padding:var(--sp-4)">
         <div class="ui-error">Could not load combos — ${esc(C.error)}</div>
         <div style="margin-top:var(--sp-3)"><button type="button" class="ui-btn" id="cb-retry">${ICON('refresh')}Retry</button></div>
@@ -1486,14 +1486,14 @@
   function renderStudio() {
     const host = $('cs-cols');
     if (!host) return;
-    if (S.status === 'loading') {
+    if (S.status === 'loading' && !S.combos.length) {
       host.innerHTML = ['', '', ''].map(() => `<div class="cs-col">
         <div class="ui-skel" style="width:50%"></div>
         ${Array.from({ length: 4 }, () => '<div class="ui-skel" style="height:22px;width:100%"></div>').join('')}
       </div>`).join('');
       return;
     }
-    if (S.status === 'error') {
+    if (S.status === 'error' && !S.combos.length) {
       host.innerHTML = `<div class="cs-col" style="grid-column:1/-1">
         <div class="ui-error">Could not load the live cascade — ${esc(S.error)}</div>
         <div><button type="button" class="ui-btn" id="cs-retry">${ICON('refresh')}Retry</button></div>

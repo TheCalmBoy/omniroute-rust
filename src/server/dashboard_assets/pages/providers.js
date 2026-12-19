@@ -43,7 +43,7 @@
 .pv2-metrics>div{padding:0 10px;border-left:1px solid var(--table-cell-border)} .pv2-metrics>div:first-child{padding-left:0;border-left:0}
 .pv2-metrics dt{font-size:9.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--color-text-muted)}
 .pv2-metrics dd{margin:1px 0 0;font-size:16px;line-height:1.25;font-weight:700;font-variant-numeric:tabular-nums} .pv2-metrics dd.zero{color:var(--color-text-muted);font-weight:550}
-.pv2-chips{display:flex;flex-wrap:wrap;gap:4px}
+.pv2-chips{display:flex;flex-wrap:wrap;gap:4px;min-height:22px;align-content:flex-start}
 .pv2-err{color:var(--ui-err);font-size:var(--fs-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv2-add-tile{grid-template-rows:auto 1fr auto auto;align-content:start;min-height:132px;overflow:hidden}
 .pv2-add-desc{margin:0;font-size:var(--fs-2);line-height:1.45;color:var(--color-text-muted);overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:2.9em}
@@ -67,7 +67,7 @@
 .pv2-idchip:hover{color:var(--color-primary);border-color:var(--color-primary)}
 .pv2-row-sub{font-size:var(--fs-2);color:var(--color-text-muted);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .pv2-acts{display:flex;gap:2px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
-.pv2-bulk{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.pv2-bulk{display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-height:34px}
 .pv2-check{display:flex;align-items:center;gap:6px;font-size:var(--fs-3)}
 .pv2-adv{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);margin-top:var(--sp-3)}
 .pv2-adv summary{cursor:pointer;font-weight:650}

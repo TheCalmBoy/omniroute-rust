@@ -1212,8 +1212,7 @@ label.keys-opt {
     }
 
     function renderSeg() {
-      const present = BUCKETS.filter((b) => all.some((k) => bucketOf(k) === b));
-      if (filter !== 'all' && present.indexOf(filter) < 0) filter = 'all';
+      const present = BUCKETS;
       const items = [{ id: 'all', label: cw('all', 'All'), n: all.length }].concat(
         present.map((b) => ({ id: b, label: bucketLabel(b), n: all.filter((k) => bucketOf(k) === b).length })));
       filterEl.innerHTML = items.map((it) =>
