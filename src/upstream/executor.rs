@@ -1061,7 +1061,16 @@ pub fn build_upstream_request(
             ))
         }
     };
-    let base = base.trim_end_matches('/');
+    let cf_base;
+    let base = if crate::registry::is_cloudflare_ai(provider) {
+        match crate::registry::cloudflare_ai_base(Some(base), None) {
+            Some(b) => { cf_base = b; cf_base.as_str() }
+            None => return Err(ApiError::new(500, format!(
+                "provider '{provider}' needs an account id: set the connection account id or a base URL containing /accounts/<id>/"))),
+        }
+    } else {
+        base.trim_end_matches('/')
+    };
 
     // The caller resolved this attempt's credential: a managed account's
     // own key, the free lane's `public`/keyed choice, or — only when no

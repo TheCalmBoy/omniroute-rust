@@ -74,6 +74,28 @@ pub fn short_provider_slug(id: &str) -> &str {
         .unwrap_or(id)
 }
 
+/// Cloudflare Workers AI ids (catalogue, TS import, quota fetcher spellings).
+pub fn is_cloudflare_ai(provider: &str) -> bool {
+    matches!(provider, "cloudflare-ai" | "cloudflare" | "cloudflare-workers-ai" | "workers-ai" | "cf")
+}
+
+/// OpenAI-compatible Workers AI base for a connection. Imported bases come
+/// in three shapes: the TS registry root (`.../client/v4/accounts`), the
+/// native run root (`.../accounts/{id}/ai/run`), and the catalogue
+/// placeholder (`.../accounts/{account_id}/ai/run`). All normalize to
+/// `.../accounts/{id}/ai/v1` using the embedded id or `account_id`.
+/// `None` when no account id is known — caller reports that plainly
+/// instead of dialing a placeholder.
+pub fn cloudflare_ai_base(base: Option<&str>, account_id: Option<&str>) -> Option<String> {
+    let embedded = base.and_then(|b| {
+        let rest = b.split("/accounts/").nth(1)?;
+        let id = rest.split('/').next()?.trim();
+        (!id.is_empty() && !id.starts_with('{')).then(|| id.to_string())
+    });
+    let id = embedded.or_else(|| account_id.map(str::trim).filter(|a| !a.is_empty()).map(str::to_string))?;
+    Some(format!("https://api.cloudflare.com/client/v4/accounts/{id}/ai/v1"))
+}
+
 /// The full `apiType` matrix a compatible connection can speak, plus `None`
 /// meaning "nothing stored" (parity `getOpenAICompatibleType`, upstream
 /// `open-sse/services/provider.ts:52-82`).
@@ -2681,6 +2703,17 @@ fn build_static_registry() -> Vec<RegistryEntry> {
     // No static Authorization extra: the resolved key emits the single
     // Bearer header. A bare `Authorization: Bearer` extra duplicated it
     // with an empty token on every keyed request.
+    let mut e = entry(
+        "cloudflare-ai",
+        Format::OpenAI,
+        "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+        AuthHeader::Bearer,
+        &["@cf/meta/llama-3.1-8b-instruct-fp8-fast", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"],
+    );
+    e.aliases = vec!["cf".into(), "cloudflare".into(), "cloudflare-workers-ai".into(), "workers-ai".into()];
+    e.passthrough_models = true;
+    v.push(e);
+
     let e = entry(
         "ollama-cloud",
         Format::OpenAI,
@@ -2749,6 +2782,11 @@ pub fn provider_aliases() -> &'static HashMap<&'static str, &'static str> {
     m.insert("ollama", "ollama");
     m.insert("lmstudio", "lmstudio");
     m.insert("ollama-cloud", "ollama-cloud");
+    m.insert("cloudflare-ai", "cloudflare-ai");
+    m.insert("cf", "cloudflare-ai");
+    m.insert("cloudflare", "cloudflare-ai");
+    m.insert("cloudflare-workers-ai", "cloudflare-ai");
+    m.insert("workers-ai", "cloudflare-ai");
     // Bulk-extracted aliases (parity: per-entry `alias` in the original registry).
     m.insert("af", "api-airforce");
     m.insert("aiml", "aimlapi");
@@ -3034,10 +3072,10 @@ impl Registry {
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<RegistryEntry>> {
-        self.entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        entries
             .get(id)
+            .or_else(|| resolve_provider_alias(id).and_then(|canon| entries.get(canon)))
             .cloned()
     }
 
@@ -3623,5 +3661,28 @@ mod tests {
         );
         let a = reg.get("anthropic-compatible-proxy").unwrap();
         assert_eq!(a.compatible_api_type, StoredCompatApiType::None);
+    }
+    #[test]
+    fn cloudflare_ai_resolves_and_normalizes_bases() {
+        let reg = Registry::new(static_registry());
+        for id in ["cloudflare-ai", "cf", "cloudflare", "cloudflare-workers-ai", "workers-ai"] {
+            assert_eq!(reg.get(id).unwrap().id, "cloudflare-ai", "{id}");
+        }
+        let want = "https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1";
+        for base in [
+            "https://api.cloudflare.com/client/v4/accounts/abc123/ai/run",
+            "https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1",
+            "https://api.cloudflare.com/client/v4/accounts/abc123",
+        ] {
+            assert_eq!(cloudflare_ai_base(Some(base), None).as_deref(), Some(want), "{base}");
+        }
+        assert_eq!(
+            cloudflare_ai_base(Some("https://api.cloudflare.com/client/v4/accounts"), Some("abc123")).as_deref(),
+            Some(want)
+        );
+        assert_eq!(
+            cloudflare_ai_base(Some("https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run"), None),
+            None
+        );
     }
 }
