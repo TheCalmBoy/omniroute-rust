@@ -518,6 +518,12 @@
 .sys-checks{display:grid;gap:10px;font-size:var(--fs-3)}
 .sys-checks label{border:1px solid var(--color-border);border-radius:var(--r-1);padding:10px 12px;background:var(--color-bg-alt)}
 .sys-checks label{display:flex;gap:8px;align-items:flex-start;color:var(--color-text-muted)}
+.sys-advanced{margin-top:var(--sp-4);border:1px solid var(--color-border);border-radius:var(--r-2);background:var(--color-surface)}
+.sys-advanced>summary{cursor:pointer;padding:var(--sp-3) var(--sp-4);font-size:var(--fs-4);font-weight:650;list-style-position:outside}
+.sys-advanced-body{display:grid;gap:var(--sp-4);padding:0 var(--sp-4) var(--sp-4)}
+.sys-advanced-body .sys-form{max-width:460px}
+.sys-advanced-notes{display:grid;gap:var(--sp-3)}
+.sys-advanced-notes .sys-note{margin:0;line-height:1.55}
 @media(max-width:700px){.sys-facts{grid-template-columns:1fr auto}}
 `;
   if (typeof window.uiStyle === 'function') { try { window.uiStyle('system-pages', CSS); } catch (e) {} }
@@ -1288,31 +1294,24 @@
               ? 'Secrets are replaced with short labels before a request leaves this gateway. The real value is restored only in the final answer to you.'
               : 'Pending backend support — flagged for eris, so these controls stay disabled rather than pretend to save. Design: secrets are replaced with short labels before a request leaves this gateway; the real value is restored only in the final answer to you.'}</p>
             <div class="sys-redact">
-              <section class="sys-redact-card"><h3>Behaviour</h3><div class="sys-form">
+              <section class="sys-redact-card"><h3>Masking</h3><div class="sys-form">
                 <${SwitchField} id="sys-redact-on" label="Mask secrets in prompts"
-                  help="Off by default. Per-API-key overrides below can differ."
+                  help="Off by default."
                   checked=${!!(cfg && cfg.enabled)} disabled=${!redactReady || redactBusy}
                   onChange=${(v) => setCfg({ enabled: v })} />
-                <${Field} id="sys-redact-mode" label="When a secret is found"
-                  help="Off sends the plain secret. Otherwise replace it with a label and restore in your answer, replace permanently, or block the request.">
-                  <select class="ui-select" id="sys-redact-mode" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.mode) || 'vault'} onChange=${(e) => setCfg({ mode: e.currentTarget.value })}>
-                    <option value="off">Off — send the plain secret</option>
-                    <option value="vault">Label it, restore in my answer</option>
-                    <option value="placeholder">Label it, never restore</option>
-                    <option value="block">Block the request</option>
-                  </select><//>
+                <div class="sys-checks" aria-label="Secret types to mask">
+                ${[['provider_keys', 'Provider API keys (OpenAI, Anthropic, GitHub, AWS…)'],
+                   ['generic', 'Unknown keys and tokens — labelled generically, never guessed as a provider'],
+                   ['passwords', 'Passwords and connection strings'],
+                   ['pii', 'Personal data (email, card, phone…)']].map(([k, label]) => html`
+                  <label key=${k}><input type="checkbox" disabled=${!redactReady || redactBusy}
+                    checked=${!!(cfg && cfg.categories[k])}
+                    onChange=${(e) => setCfg({ categories: { ...cfg.categories, [k]: e.currentTarget.checked } })} />${label}</label>`)}
+                </div>
               </div></section>
               <section class="sys-redact-card"><h3>Storage & label</h3><div class="sys-form">
                 <${Field} id="sys-redact-storage" label="Where the real secret waits"
-                  help=${vaultUsable
-                    ? 'Memory only: gone when the request ends. Encrypted vault: stored on disk encrypted, so labels can still be restored after a restart, until they expire. Lossy: never restorable.'
-                    : vaultNeedsPass
-                      ? (vaultExists
-                        ? 'Memory only: gone when the request ends. Encrypted vault: stored on disk encrypted with its password, so labels can still be restored after a restart — you unlock it with the password below after each restart. Lossy: never restorable.'
-                        : 'Memory only: gone when the request ends. Encrypted vault: stored on disk encrypted with a password you set below, so labels can still be restored after a restart. Lossy: never restorable.')
-                      : vault.configured
-                        ? 'The encrypted vault is locked (see below), so it cannot be chosen until the gateway is restarted with the right key. Memory only and lossy still work.'
-                        : 'Memory only: gone when the request ends. Lossy: never restorable. Encrypted vault needs a key set in the gateway environment first: OMNIROUTE_REDACTION_VAULT_PASSPHRASE or OMNIROUTE_REDACTION_VAULT_KEY, then restart the gateway.'}>
+                  help="Memory only is safest. The encrypted vault can still restore labels after a restart; lossy never can.">
                   <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.storage) || 'ram'} onChange=${(e) => { setCfg({ storage: e.currentTarget.value }); setVaultPassLen(0); setVaultConfirmOk(false); setVaultConfirmLen(0); setVaultMsg(null); }}>
                     <option value="ram">Memory only — safest, lost on restart</option>
                     <option value="encrypted" disabled=${!vaultUsable && !vaultNeedsPass && (!cfg || cfg.storage !== 'encrypted') || null}>${vaultUsable
@@ -1370,54 +1369,40 @@
                 </div>` : null}
                 ${vaultMsg ? html`<p class="ui-small" role=${vaultMsg.ok ? 'status' : 'alert'}
                   style=${vaultMsg.ok ? 'color:var(--ui-ok)' : 'color:var(--ui-err)'}>${vaultMsg.text}</p>` : null}
+                <${Field} id="sys-redact-label" label="What the provider sees"
+                  help="Masked keeps the start and end so you can tell which key it is; generic hides even that.">
+                  <select class="ui-select" id="sys-redact-label" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.label_style) || 'masked'} onChange=${(e) => setCfg({ label_style: e.currentTarget.value })}>
+                    <option value="masked">Masked — [SECRET:1:sk-ran…ence]</option>
+                    <option value="generic">Generic — [SECRET:unknown:1]</option>
+                  </select><//>
+              </div></section>
+            </div>
+            <details class="sys-advanced">
+              <summary>Advanced</summary>
+              <div class="sys-advanced-body">
+                <div class="sys-form">
+                <${Field} id="sys-redact-mode" label="When a secret is found"
+                  help="Off sends the plain secret. Otherwise replace it with a label and restore in your answer, replace permanently, or block the request.">
+                  <select class="ui-select" id="sys-redact-mode" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.mode) || 'vault'} onChange=${(e) => setCfg({ mode: e.currentTarget.value })}>
+                    <option value="off">Off — send the plain secret</option>
+                    <option value="vault">Label it, restore in my answer</option>
+                    <option value="placeholder">Label it, never restore</option>
+                    <option value="block">Block the request</option>
+                  </select><//>
                 <${Field} id="sys-redact-vault-ttl" label="Encrypted vault: keep entries for (hours)"
                   help="1 to 720 hours. After that a stored label can no longer be restored. Only used by the encrypted vault.">
                   <input class="ui-input" id="sys-redact-vault-ttl" type="number" min="1" max="720" step="1"
                     disabled=${!redactReady || redactBusy || !(vault.configured || vaultExists || (cfg && cfg.storage === 'encrypted'))}
                     value=${(cfg && cfg.vault_ttl_hours) || 24}
                     onInput=${(e) => setCfg({ vault_ttl_hours: Math.min(720, Math.max(1, Math.round(Number(e.currentTarget.value) || 24))) })} /><//>
-                <${Field} id="sys-redact-label" label="What the provider sees"
-                  help="Masked keeps the useful start and end (cfat…reference) so you and the model can tell which key it is; the middle never leaves. Generic hides even that.">
-                  <select class="ui-select" id="sys-redact-label" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.label_style) || 'masked'} onChange=${(e) => setCfg({ label_style: e.currentTarget.value })}>
-                    <option value="masked">Masked — [SECRET:1:sk-ran…ence]</option>
-                    <option value="generic">Generic — [SECRET:unknown:1]</option>
-                  </select><//>
-                <p class="sys-note">Example: a key ending <code>…reference</code>
-                  becomes <code>[SECRET:1:sk-ran…ence]</code> in masked style, or
-                  <code>[SECRET:unknown:1]</code> in generic style.${cfg && cfg.storage === 'encrypted'
-                    ? html` Encrypted-vault labels carry a random tag instead of a number, like <code>[SECRET:9f3ac21b77e0:sk-ran…ence]</code>, so they stay unique across requests.` : null} Passwords are
-                  always generic. The real value is restored only in your final
-                  answer (vault mode), never in tool calls unless enabled below.</p>
                 <${SwitchField} id="sys-redact-tools" label="Restore secrets into tool calls"
                   help="Off by default and dangerous: a poisoned reply could send the real secret to an attacker address through your own tools."
                   checked=${!!(cfg && cfg.restore_tool_args)} disabled=${!redactReady || redactBusy}
                   onChange=${(v) => setCfg({ restore_tool_args: v })} />
-              </div></section>
-              <section class="sys-redact-card"><h3>Types & notes</h3><div class="sys-checks" aria-label="Secret types to mask">
-                ${[['provider_keys', 'Provider API keys (OpenAI, Anthropic, GitHub, AWS…)'],
-                   ['generic', 'Unknown keys and tokens — labelled generically, never guessed as a provider'],
-                   ['passwords', 'Passwords and connection strings'],
-                   ['pii', 'Personal data (email, card, phone…)']].map(([k, label]) => html`
-                  <label key=${k}><input type="checkbox" disabled=${!redactReady || redactBusy}
-                    checked=${!!(cfg && cfg.categories[k])}
-                    onChange=${(e) => setCfg({ categories: { ...cfg.categories, [k]: e.currentTarget.checked } })} />${label}</label>`)}
-                <p class="sys-note">Unknown type? The label stays generic —
-                  <code>[SECRET:unknown:1]</code> — with nearby words used only as a hint
-                  (for example “token router key” becomes <code>[SECRET:token-router:1]</code>),
-                  never a guessed provider name like openai.</p>
-                <p class="sys-note">A short note is added for the model only when a
-                  secret was actually found in that request. No secret, no note,
-                  no wasted tokens. Masking runs before compression and dispatch;
-                  error replies keep labels.</p>
-                ${Object.keys(counters).length ? html`<p class="sys-note">Masked so far:
-                  ${Object.entries(counters).map(([k, v]) => k + ' ' + v).join(' · ')}</p>` : null}
-                <p class="sys-note">Detection is risk reduction, not a guarantee:
-                  split, encoded or novel-format secrets can slip through.</p>
-              </div></section>
-            </div>
-            <section class="sys-redact-card" style="margin-top:var(--sp-4)"><h3>Per-API-key overrides</h3>
+                </div>
+                <section class="sys-redact-card"><h3>Per-API-key overrides</h3>
               <p class="sys-note">A key listed here uses its own on/off and mode instead
-                of the gateway-wide settings above. Keys not listed inherit.</p>
+                of the gateway-wide settings. Keys not listed inherit.</p>
               ${cfg && Object.keys(cfg.overrides).length ? html`<div class="sys-form">
                 ${Object.entries(cfg.overrides).map(([id, ov]) => html`
                   <div key=${id} style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -1440,6 +1425,28 @@
                   Add with current mode</button>
               </div>
             </section>
+                <div class="sys-advanced-notes">
+                <p class="sys-note">Example: a key ending <code>…reference</code>
+                  becomes <code>[SECRET:1:sk-ran…ence]</code> in masked style, or
+                  <code>[SECRET:unknown:1]</code> in generic style.${cfg && cfg.storage === 'encrypted'
+                    ? html` Encrypted-vault labels carry a random tag instead of a number, like <code>[SECRET:9f3ac21b77e0:sk-ran…ence]</code>, so they stay unique across requests.` : null} Passwords are
+                  always generic. The real value is restored only in your final
+                  answer (vault mode), never in tool calls unless enabled above.</p>
+                <p class="sys-note">Unknown type? The label stays generic —
+                  <code>[SECRET:unknown:1]</code> — with nearby words used only as a hint
+                  (for example “token router key” becomes <code>[SECRET:token-router:1]</code>),
+                  never a guessed provider name like openai.</p>
+                <p class="sys-note">A short note is added for the model only when a
+                  secret was actually found in that request. No secret, no note,
+                  no wasted tokens. Masking runs before compression and dispatch;
+                  error replies keep labels.</p>
+                ${Object.keys(counters).length ? html`<p class="sys-note">Masked so far:
+                  ${Object.entries(counters).map(([k, v]) => k + ' ' + v).join(' · ')}</p>` : null}
+                <p class="sys-note">Detection is risk reduction, not a guarantee:
+                  split, encoded or novel-format secrets can slip through.</p>
+                </div>
+              </div>
+            </details>
             <div style="display:flex;gap:8px;align-items:center;margin-top:var(--sp-4);flex-wrap:wrap">
               <button type="button" class="ui-btn primary" disabled=${!redactReady || redactBusy || !redactDirty}
                 onClick=${saveRedaction}>${redactBusy ? 'Saving…' : 'Save secret redaction'}</button>

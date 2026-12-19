@@ -1135,6 +1135,6 @@ html[data-theme="light"] .ch-page .s-err { color: var(--bad); }
 .ft-page .ui-search{min-width:min(220px,100%)}
 @media(max-width:560px){.ft-page .ui-card-head .ui-switch{margin-left:0}.ft-actions .ui-btn{flex:1 1 auto;justify-content:center}}
 .ft-page .ui-switch{gap:8px;white-space:normal}
-.ft-page .ui-switch input{width:34px;height:20px;flex:0 0 34px;padding:0;margin:0}
+.ft-page .ui-switch input{width:38px;height:22px;flex:0 0 38px;padding:0;margin:0}
 .ft-page .ui-card-head .ui-actions{margin-left:auto}
 .ft-page label.ui-switch>input#ft-enabled{width:38px;height:22px;flex:0 0 38px}
