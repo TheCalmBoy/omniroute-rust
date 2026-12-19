@@ -35,3 +35,4 @@ runuser -u builder -- bash -c 'cd "$1" && makepkg --printsrcinfo > .SRCINFO' _ "
 pacman -U --noconfirm -dd "$pkgfile"
 test -x /usr/bin/omniroute-gui
 test -f /usr/share/applications/omniroute-gui.desktop
+chmod -R a+rX "$gui_dir"
