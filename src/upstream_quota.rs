@@ -64,6 +64,18 @@ pub const PRICE_TTL_MS: u128 = 6 * 3_600_000;
 /// Assumed shape of one "typical request" for remaining-request estimates.
 pub const EST_INPUT_TOKENS: f64 = 1_000.0;
 pub const EST_OUTPUT_TOKENS: f64 = 500.0;
+/// Fraction of an account's cap held back from selection headroom.
+/// Pedro's per-window policy (2026-12-19): hourly/daily/weekly
+/// windows squeeze until the provider 429s — 0% margin here (this
+/// module's window is daily). Per-minute windows are NOT squeezed;
+/// they pace smoothly in `router::ratelimit` instead.
+pub const QUOTA_SAFETY_MARGIN_FRACTION: f64 = 0.0;
+
+/// Selection headroom after the safety margin: the raw remaining
+/// fraction minus the margin fraction of cap, floored at zero.
+pub fn margin_adjusted_headroom(remaining_fraction: f64) -> f64 {
+    (remaining_fraction - QUOTA_SAFETY_MARGIN_FRACTION).clamp(0.0, 1.0)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -422,8 +434,8 @@ pub fn build_reading(
         last_local_usage_at_ms: 0,
         estimated_used_today: used_today,
         estimated_remaining_today: remaining,
-        estimated_headroom: (remaining / CF_FREE_NEURONS_PER_DAY).clamp(0.0, 1.0),
-        headroom: (remaining / CF_FREE_NEURONS_PER_DAY).clamp(0.0, 1.0),
+        estimated_headroom: margin_adjusted_headroom(remaining / CF_FREE_NEURONS_PER_DAY),
+        headroom: margin_adjusted_headroom(remaining / CF_FREE_NEURONS_PER_DAY),
         resets_at_ms: next_utc_midnight_ms(now),
         fetched_at_ms: now,
         prices_fetched_at_ms,
@@ -580,7 +592,7 @@ fn apply_anchor(reading: &mut QuotaReading, anchor: &Anchor) {
     reading.estimated_used_today = anchor.estimated_used();
     reading.estimated_remaining_today = anchor.estimated_remaining();
     reading.estimated_headroom =
-        (reading.estimated_remaining_today / CF_FREE_NEURONS_PER_DAY).clamp(0.0, 1.0);
+        margin_adjusted_headroom(reading.estimated_remaining_today / CF_FREE_NEURONS_PER_DAY);
     reading.headroom = reading.estimated_headroom;
     let mut per: Vec<ModelUsage> = anchor
         .local_per_model
@@ -1185,6 +1197,14 @@ mod tests {
         assert!(r.estimated_fresh(now));
         let h = headroom_for_key(Some(&key), now).unwrap();
         assert!((h - 0.423942).abs() < 0.0001, "{h}");
+    }
+
+    #[test]
+    fn safety_margin_default_is_zero_squeeze() {
+        assert_eq!(QUOTA_SAFETY_MARGIN_FRACTION, 0.0);
+        assert_eq!(margin_adjusted_headroom(0.423942), 0.423942);
+        assert_eq!(margin_adjusted_headroom(0.0), 0.0);
+        assert_eq!(margin_adjusted_headroom(1.5), 1.0);
     }
 
     #[test]
