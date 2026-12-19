@@ -17,7 +17,6 @@
 
 use crate::errors::ApiError;
 use crate::server::backup::{self, Backup, RestoreReport, FORMAT_VERSION};
-use axum::body::Bytes;
 use axum::extract::{Path as AxPath, Query, State};
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -142,6 +141,11 @@ pub struct RestoreQuery {
     pub dry_run_raw: String,
     #[serde(default)]
     pub allow_redacted_raw: String,
+    /// Sqlite restore only: merge|replace (ignored for JSON backups).
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub allow_without_credentials: String,
 }
 
 impl RestoreQuery {
@@ -457,63 +461,283 @@ pub async fn export_current(
     download_response(&backup)
 }
 
-/// `POST /v1/backup/inspect?allow_redacted=1` — validate an upload and
-/// summarise it; writes nothing. Validation is the restore validation: a
-/// broken document, a future format version, or a redacted backup without
-/// `allow_redacted=1` fails here instead of at restore time.
+
+/// Streamed upload on disk. A TS database is legitimately gigabytes, so
+/// restore never holds the body in RAM: chunks land in a temp file under
+/// the data dir (same filesystem, 0600-ish via create_new), sniffed by
+/// magic, then dispatched. Deleted on drop, success or failure.
+struct UploadTemp {
+    path: PathBuf,
+    head: Vec<u8>,
+    bytes: u64,
+}
+impl Drop for UploadTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+impl UploadTemp {
+    fn is_sqlite(&self) -> bool {
+        self.head.len() >= 16 && &self.head[..16] == b"SQLite format 3\0"
+    }
+}
+
+fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df")
+        .args(["-Pk", &dir.to_string_lossy()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let avail_kb: u64 = text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()?;
+    Some(avail_kb * 1024)
+}
+
+async fn stream_upload(
+    data_dir: &Path,
+    headers: &HeaderMap,
+    body: axum::body::Body,
+) -> Result<UploadTemp, ApiError> {
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| internal(format_args!("create data dir: {e}")))?;
+    let path = data_dir.join(format!(
+        ".restore-upload-{}",
+        crate::server::security::random_id(12)
+    ));
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await
+        .map_err(|e| internal(format_args!("create upload temp file: {e}")))?;
+    let mut upload = UploadTemp { path, head: Vec::new(), bytes: 0 };
+    // No arbitrary cap (backups reach gigabytes); only refuse when the
+    // declared size plainly exceeds free disk, with headroom to spare.
+    if let Some(declared) = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if let Some(avail) = available_disk_bytes(data_dir) {
+            if declared > avail.saturating_sub(64 * 1024 * 1024) {
+                return Err(ApiError::new(
+                    507,
+                    format!(
+                        "not enough disk space: upload is {declared} bytes, {avail} available"
+                    ),
+                ));
+            }
+        }
+    }
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| {
+            ApiError::new(400, format!("upload interrupted after {} bytes: {e}", upload.bytes))
+        })?;
+        upload.bytes += chunk.len() as u64;
+        if upload.head.len() < 100 {
+            let take = (100 - upload.head.len()).min(chunk.len());
+            upload.head.extend_from_slice(&chunk[..take]);
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| internal(format_args!("write upload temp file (disk full?): {e}")))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| internal(format_args!("flush upload temp file: {e}")))?;
+    Ok(upload)
+}
+
+fn storage_secrets(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
+    let mut secrets: Vec<String> = Vec::new();
+    if let Some(key) = headers
+        .get("x-omniroute-storage-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        secrets.push(key.to_string());
+    }
+    if let Some(env_b64) = headers
+        .get("x-omniroute-storage-env")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        use base64::Engine;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(env_b64)
+            .map_err(|_| ApiError::new(400, "x-omniroute-storage-env is not valid base64"))?;
+        let text = String::from_utf8_lossy(&decoded);
+        for secret in crate::server::sqlite_import::secrets_from_env_text(&text) {
+            if !secrets.contains(&secret) {
+                secrets.push(secret);
+            }
+        }
+        if secrets.is_empty() {
+            return Err(ApiError::new(
+                400,
+                "no STORAGE_ENCRYPTION_KEY found in the uploaded env file",
+            ));
+        }
+    }
+    Ok(secrets)
+}
+
+async fn sqlite_restore(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    q: &RestoreQuery,
+    upload: UploadTemp,
+    dry_run: bool,
+) -> Result<Response, ApiError> {
+    let allow_without = bool_flag(&q.allow_without_credentials)?;
+    let mode = crate::server::sqlite_import::ImportMode::parse(&q.mode).map_err(bad_request)?;
+    let secrets = storage_secrets(headers)?;
+    let _guard = if dry_run {
+        None
+    } else {
+        match ApplyGuard::acquire() {
+            Ok(g) => Some(g),
+            Err(_) => {
+                return Ok(no_store(axum::response::IntoResponse::into_response((
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "another backup restore is already applying",
+                        "code": "in_progress",
+                    })),
+                ))))
+            }
+        }
+    };
+    let data_dir = state.config.data_dir.clone();
+    let path = upload.path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::server::sqlite_import::import_sqlite_path(
+            &data_dir, &path, &secrets, mode, dry_run, allow_without,
+        )
+    })
+    .await
+    .map_err(|e| internal(format_args!("sqlite restore task failed: {e}")))?;
+    drop(upload);
+    match result {
+        Ok(report) => {
+            let mut value = serde_json::to_value(&report)
+                .map_err(|e| internal(format_args!("serialize import report: {e}")))?;
+            value["format"] = serde_json::json!("sqlite");
+            Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
+        }
+        Err(err) => {
+            if let Some(report) = &err.report {
+                let mut value = serde_json::to_value(report).unwrap_or_default();
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("error".into(), serde_json::json!(err.message));
+                    object.insert("format".into(), serde_json::json!("sqlite"));
+                }
+                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::CONFLICT);
+                return Ok(no_store(axum::response::IntoResponse::into_response((status, Json(value)))));
+            }
+            let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST);
+            let mut value = serde_json::json!({ "error": err.message, "format": "sqlite" });
+            if let Some(code) = &err.code {
+                value["code"] = serde_json::json!(code);
+            }
+            if err.code.as_deref() == Some("too_large") {
+                value["max_upload_bytes"] =
+                    serde_json::json!(crate::server::sqlite_import::MAX_SQLITE_BYTES);
+            }
+            Ok(no_store(axum::response::IntoResponse::into_response((status, Json(value)))))
+        }
+    }
+}
+
+fn json_upload_bytes(upload: &UploadTemp) -> Result<Vec<u8>, ApiError> {
+    const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
+    if upload.bytes > MAX_JSON_BYTES {
+        return Err(ApiError::new(
+            413,
+            "file is neither a SQLite database nor a JSON backup under 64 MiB; \
+             check the file (a TypeScript storage.sqlite is detected automatically)",
+        ));
+    }
+    std::fs::read(&upload.path)
+        .map_err(|e| internal(format_args!("read upload temp file: {e}")))
+}
+
+/// `POST /v1/backup/inspect` — validate an upload and summarise it;
+/// writes nothing. Format is detected by magic: a SQLite database gets a
+/// dry-run import report, anything else is parsed as a JSON backup.
 pub async fn inspect(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(q): Query<RestoreQuery>,
-    body: Bytes,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    body: axum::body::Body,
+) -> Result<Response, ApiError> {
     require_operator(&state, &headers)?;
-    let parsed = backup::parse_upload(&body).map_err(bad_request)?;
+    let upload = stream_upload(&state.config.data_dir, &headers, body).await?;
+    if upload.is_sqlite() {
+        return sqlite_restore(&state, &headers, &q, upload, true).await;
+    }
+    let bytes = json_upload_bytes(&upload)?;
+    let parsed = backup::parse_upload(&bytes).map_err(bad_request)?;
     backup::validate_backup(&parsed, q.allow_redacted()?).map_err(bad_request)?;
-    let summary = parsed.summary();
-    let value = serde_json::to_value(&summary)
+    let mut value = serde_json::to_value(parsed.summary())
         .map_err(|e| internal(format_args!("serialize summary: {e}")))?;
-    Ok(Json(value))
+    value["format"] = serde_json::json!("json");
+    Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
 }
 
 fn report_json(r: &RestoreReport) -> serde_json::Value {
     serde_json::to_value(r).unwrap_or(serde_json::json!({}))
 }
 
-/// `POST /v1/backup/restore?allow_redacted=1&dry_run=1` — restore uploaded bytes.
+/// `POST /v1/backup/restore?dry_run=1` — restore an uploaded file.
+/// One endpoint, format detected by magic: JSON backup documents, or a
+/// TypeScript `storage.sqlite` (streamed to disk, config tables only,
+/// `mode=merge|replace`, credentials via storage-key headers).
 pub async fn restore_upload(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(q): Query<RestoreQuery>,
-    body: Bytes,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    body: axum::body::Body,
+) -> Result<Response, ApiError> {
     require_operator(&state, &headers)?;
-    let backup = backup::parse_upload(&body).map_err(bad_request)?;
     let dry_run = q.dry_run()?;
+    let upload = stream_upload(&state.config.data_dir, &headers, body).await?;
+    if upload.is_sqlite() {
+        return sqlite_restore(&state, &headers, &q, upload, dry_run).await;
+    }
+    let bytes = json_upload_bytes(&upload)?;
+    let backup = backup::parse_upload(&bytes).map_err(bad_request)?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
-        // Real validation, no writes: the same checks the restore itself
-        // runs (broken document, future version, redacted without the flag
-        // all fail), so a green preview means the restore would be accepted.
         let would_restore =
             backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
-        return Ok(Json(serde_json::json!({
-            "dry_run": true,
-            "would_restore": backup.mode,
-            "format_version": backup.format_version,
-            "created_at_ms": backup.created_at_ms,
-            "documents": would_restore.len(),
-            "would_write": would_restore,
-        })));
+        return Ok(no_store(axum::response::IntoResponse::into_response(Json(
+            serde_json::json!({
+                "format": "json",
+                "dry_run": true,
+                "would_restore": backup.mode,
+                "format_version": backup.format_version,
+                "created_at_ms": backup.created_at_ms,
+                "documents": would_restore.len(),
+                "would_write": would_restore,
+            }),
+        ))));
     }
     let _guard = ApplyGuard::acquire()?;
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
-    .map_err(bad_request)?;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "restart_required": true,
-        "report": report_json(&report),
-    })))
+        .map_err(bad_request)?;
+    Ok(no_store(axum::response::IntoResponse::into_response(Json(
+        serde_json::json!({
+            "format": "json",
+            "ok": true,
+            "restart_required": true,
+            "report": report_json(&report),
+        }),
+    ))))
 }
 
 /// `POST /v1/backup/{id}/restore` — restore a stored snapshot.
@@ -586,138 +810,15 @@ pub async fn delete_snapshot(
 }
 
 
-#[derive(Deserialize, Default)]
-pub struct SqliteImportQuery {
-    #[serde(default)]
-    pub dry_run: String,
-    #[serde(default)]
-    pub mode: String,
-    #[serde(default)]
-    pub allow_without_credentials: String,
-}
-
-/// `POST /v1/backup/import-sqlite?dry_run=1&mode=merge|replace` — import a
-/// TypeScript OmniRoute `storage.sqlite` (raw bytes body).
-///
-/// Credentials import by default: `enc:v1:` fields decrypt with the
-/// `X-Omniroute-Storage-Key` header (the `STORAGE_ENCRYPTION_KEY` value) or
-/// `X-Omniroute-Storage-Env` (base64 of `server.env`/`.env`, from which the
-/// key is extracted). The key is used in memory only — never logged, never
-/// stored. When credential fields cannot be decrypted the preview reports
-/// `blocked: true` and apply is a 409 unless the operator explicitly passes
-/// `allow_without_credentials=1`. Same operator-session gate as the rest of
-/// the backup surface; API keys are not accepted.
+/// Legacy alias for the unified restore endpoint; format detection makes
+/// the dedicated route unnecessary, but old clients keep working.
 pub async fn import_sqlite(
-    State(state): State<Arc<AppState>>,
+    state: State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(q): Query<SqliteImportQuery>,
-    body: Bytes,
+    q: Query<RestoreQuery>,
+    body: axum::body::Body,
 ) -> Result<Response, ApiError> {
-    require_operator(&state, &headers)?;
-    let dry_run = bool_flag(&q.dry_run)?;
-    let allow_without = bool_flag(&q.allow_without_credentials)?;
-    let mode = crate::server::sqlite_import::ImportMode::parse(&q.mode).map_err(bad_request)?;
-
-    let mut secrets: Vec<String> = Vec::new();
-    if let Some(key) = headers
-        .get("x-omniroute-storage-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        secrets.push(key.to_string());
-    }
-    if let Some(env_b64) = headers
-        .get("x-omniroute-storage-env")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        use base64::Engine;
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(env_b64)
-            .map_err(|_| ApiError::new(400, "x-omniroute-storage-env is not valid base64"))?;
-        let text = String::from_utf8_lossy(&decoded);
-        for secret in crate::server::sqlite_import::secrets_from_env_text(&text) {
-            if !secrets.contains(&secret) {
-                secrets.push(secret);
-            }
-        }
-        if secrets.is_empty() {
-            return Err(ApiError::new(
-                400,
-                "no STORAGE_ENCRYPTION_KEY found in the uploaded env file",
-            ));
-        }
-    }
-
-    let _guard = if dry_run {
-        None
-    } else {
-        match ApplyGuard::acquire() {
-            Ok(guard) => Some(guard),
-            Err(_) => {
-                return Ok(no_store(axum::response::IntoResponse::into_response((
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "error": "another backup restore or sqlite import is already applying",
-                        "code": "in_progress",
-                    })),
-                ))));
-            }
-        }
-    };
-    let data_dir = state.config.data_dir.clone();
-    // SQLite reads + scrypt are CPU/IO work; keep them off the async workers.
-    let result = tokio::task::spawn_blocking(move || {
-        crate::server::sqlite_import::import_sqlite(
-            &data_dir,
-            &body,
-            &secrets,
-            mode,
-            dry_run,
-            allow_without,
-        )
-    })
-    .await
-    .map_err(|e| internal(format_args!("sqlite import task failed: {e}")))?;
-
-    match result {
-        Ok(report) => {
-            let value = serde_json::to_value(&report)
-                .map_err(|e| internal(format_args!("serialize import report: {e}")))?;
-            Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
-        }
-        Err(err) => {
-            // Blocked apply: the report rides along so the UI can show the
-            // preview counts and prompt for the key / explicit override.
-            if let Some(report) = &err.report {
-                let mut value = serde_json::to_value(report).unwrap_or_default();
-                if let Some(object) = value.as_object_mut() {
-                    object.insert("error".into(), serde_json::json!(err.message));
-                }
-                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::CONFLICT);
-                return Ok(no_store(axum::response::IntoResponse::into_response((
-                    status,
-                    Json(value),
-                ))));
-            }
-            let status =
-                StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST);
-            let mut value = serde_json::json!({ "error": err.message });
-            if let Some(code) = &err.code {
-                value["code"] = serde_json::json!(code);
-            }
-            if err.code.as_deref() == Some("too_large") {
-                value["max_upload_bytes"] =
-                    serde_json::json!(crate::server::sqlite_import::MAX_SQLITE_BYTES);
-            }
-            Ok(no_store(axum::response::IntoResponse::into_response((
-                status,
-                Json(value),
-            ))))
-        }
-    }
+    restore_upload(state, headers, q, body).await
 }
 
 // ── wiring ────────────────────────────────────────────────────────────────
@@ -732,17 +833,17 @@ pub fn router() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/v1/backup", get(list).put(create))
         .route("/v1/backup/export", get(export_current))
-        .route("/v1/backup/inspect", post(inspect))
-        .route("/v1/backup/restore", post(restore_upload))
+        .route(
+            "/v1/backup/inspect",
+            post(inspect).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/v1/backup/restore",
+            post(restore_upload).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .route(
             "/v1/backup/import-sqlite",
-            post(import_sqlite)
-                // Headroom over the import cap so an oversize upload gets
-                // the handler's 413 JSON (code + max_upload_bytes) instead
-                // of the body-limit layer's bare rejection.
-                .layer(axum::extract::DefaultBodyLimit::max(
-                    crate::server::sqlite_import::MAX_SQLITE_BYTES + 16 * 1024 * 1024,
-                )),
+            post(import_sqlite).layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/v1/backup/{id}/restore", post(restore_saved))
         .route("/v1/backup/{id}", get(get_snapshot).delete(delete_snapshot))
