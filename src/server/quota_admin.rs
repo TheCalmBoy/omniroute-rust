@@ -273,9 +273,11 @@ fn usage_rows(
         };
         // Windows with real numbers for the quota page: one entry per
         // configured budget, deduped by construction (each limit once).
-        let limits_doc = tracker.limits();
-        let windows: Vec<Value> = match limits_doc.resolve(provider, connection_id) {
+        // Effective set includes the operator cutoff as the rpm cap,
+        // so a cutoff-only account still shows its minute window.
+        let windows: Vec<Value> = match tracker.effective_limit_set(provider, connection_id) {
             Some(set) => {
+                let set = &set;
                 let fields: [(&'static str, &str, &str, Option<u64>); 12] = [
                     ("rps", "per second", "requests", set.rps),
                     ("tps", "per second", set.unit.as_str(), set.tps),

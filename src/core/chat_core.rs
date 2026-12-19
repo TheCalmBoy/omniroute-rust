@@ -2835,11 +2835,10 @@ fn resolved_limit_set(
     provider: &str,
     account_key: &str,
 ) -> Option<crate::router::quota::LimitSet> {
-    state
-        .quota
-        .limits()
-        .resolve(provider, account_key)
-        .cloned()
+    // Effective set: the operator quota cutoff folds in as the rpm
+    // cap, so pacing/headroom see the same minute cap admission
+    // enforces (minute windows pace; hour+ squeeze — no extra margin).
+    state.quota.effective_limit_set(provider, account_key)
 }
 
 /// Record a 429 into the smart rate limiter (cooldown + interval bound).

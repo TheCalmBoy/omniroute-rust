@@ -430,15 +430,20 @@ pub struct EffectiveTimeouts {
 }
 
 /// Selection config with the proxy-defaults sticky window folded in:
-/// once `proxy_defaults` is live, `sticky_session_window_seconds` is
-/// how long a session stays pinned to its account — exactly the
-/// affinity-pin TTL, with 0 turning stickiness off. Before that group
-/// is live, the selection group's own TTL stands.
+/// once `proxy_defaults` is live and its sticky window is positive, that
+/// window is how long a session stays pinned to its account — exactly
+/// the affinity-pin TTL. A sticky window of 0 means "no Routing
+/// override" (the dashboard's own wording), so the selection group's
+/// affinity TTL stands: editing Routing (e.g. only the strategy) must
+/// not silently kill affinity pins. Disabling pinning is the selection
+/// group's `affinity_ttl_seconds = 0`.
 pub fn effective_selection_config(
     settings: &crate::server::settings::Settings,
 ) -> crate::router::selection::SelectionConfig {
     let mut config = settings.selection.clone();
-    if settings.group_live("proxy_defaults") {
+    if settings.group_live("proxy_defaults")
+        && settings.proxy_defaults.sticky_session_window_seconds > 0
+    {
         config.affinity_ttl_seconds = settings.proxy_defaults.sticky_session_window_seconds;
     }
     config
@@ -652,6 +657,11 @@ impl AppState {
             upstream.set_timeouts(d.connect_timeout_ms, d.request_timeout_ms);
             proxy_pool.set_timeouts(d.connect_timeout_ms, d.request_timeout_ms);
         }
+        let quota_overrides =
+            crate::server::combos_admin::QuotaStore::new(&data_dir_for_stores);
+        // Operator quota cutoffs are real per-account rpm caps in the
+        // tracker (see QuotaTracker::set_provider_cutoffs), from boot.
+        quota.set_provider_cutoffs(quota_overrides.cutoffs());
         let aggregates_file = data_dir_for_stores.join("model-aggregates.json");
         let model_aggregates = load_model_aggregates(&aggregates_file, &history);
         let audit_log = load_audit_log(&history);
@@ -681,9 +691,7 @@ impl AppState {
             provider_connections: connection_store,
             proxies: crate::server::proxies_admin::ProxyStore::new(&data_dir_for_stores),
             combos: crate::server::combos_admin::ComboStore::new(&data_dir_for_stores),
-            quota_overrides: crate::server::combos_admin::QuotaStore::new(
-                &data_dir_for_stores.clone(),
-            ),
+            quota_overrides,
             capability_overrides:
                 crate::server::capability_overrides::CapabilityOverrideStore::new(
                     &data_dir_for_stores,
@@ -1633,6 +1641,12 @@ impl AppState {
             .unwrap_or(false)
     }
 
+    /// Re-fold the operator quota cutoffs into the quota tracker after
+    /// an override edit, so the cutoff gates admission immediately.
+    pub fn sync_quota_cutoffs(&self) {
+        self.quota.set_provider_cutoffs(self.quota_overrides.cutoffs());
+    }
+
     /// Publish a just-saved settings document to every live consumer:
     /// selection, provider timeouts, compression defaults, prompt-cache
     /// preserve flag and log retention. Proxy defaults and the remaining
@@ -1662,25 +1676,32 @@ impl AppState {
             self.history
                 .set_retention_days(u64::from(settings.log_retention.max_age_days));
         }
-        if settings.group_live("compression_defaults") {
+        if settings.group_live("compression_defaults") || settings.group_live("prompt_cache") {
             // Compression defaults land in the live compression config and
             // persist to omniroute.toml, the same store POST /v1/compression
             // writes, so a restart keeps them without re-applying settings.
+            // `preserve_system_prompt` lives in the prompt_cache group but
+            // is consumed through the compression config, so editing that
+            // group alone must apply (and persist) it too — gating it on
+            // compression_defaults being live made a lone Prompt-cache
+            // edit a silent no-op.
             let applied = if let Ok(mut c) = self.compression_config.write() {
-                let d = &settings.compression_defaults;
-                c.enabled = d.enabled;
-                if let Some(mode) =
-                    crate::compression::CompressionMode::parse(&d.default_mode)
-                {
-                    c.default_mode = mode;
-                    if let Some(profile) =
-                        crate::compression::CompressionMode::legacy_profile(&d.default_mode)
+                if settings.group_live("compression_defaults") {
+                    let d = &settings.compression_defaults;
+                    c.enabled = d.enabled;
+                    if let Some(mode) =
+                        crate::compression::CompressionMode::parse(&d.default_mode)
                     {
-                        c.lrc_profile = profile.to_string();
+                        c.default_mode = mode;
+                        if let Some(profile) =
+                            crate::compression::CompressionMode::legacy_profile(&d.default_mode)
+                        {
+                            c.lrc_profile = profile.to_string();
+                        }
                     }
+                    c.auto_trigger_tokens = d.auto_trigger_tokens;
+                    c.min_message_length = d.min_message_length;
                 }
-                c.auto_trigger_tokens = d.auto_trigger_tokens;
-                c.min_message_length = d.min_message_length;
                 if settings.group_live("prompt_cache") {
                     c.preserve_system_prompt =
                         settings.prompt_cache.preserve_system_prompt;
@@ -3005,5 +3026,46 @@ mod tests {
         assert!(seeded.proxy_defaults.egress_proxy_url.is_none());
         assert!(!seeded.prompt_cache.cache_tool_definitions);
         assert!(seeded.live_groups.is_empty(), "seeding must not activate");
+    }
+
+    /// Editing Prompt cache alone (compression group never touched)
+    /// must apply preserve_system_prompt live.
+    #[test]
+    fn preserve_system_prompt_applies_when_prompt_cache_edited_alone() {
+        let (_dir, state) = two_accounts();
+        let before = state.compression_config.read().unwrap().preserve_system_prompt;
+        let mut doc = state.settings();
+        doc.mark_group_live("prompt_cache");
+        doc.prompt_cache.preserve_system_prompt = !before;
+        state.refresh_settings(&doc);
+        assert_eq!(
+            state.compression_config.read().unwrap().preserve_system_prompt,
+            !before
+        );
+    }
+
+    /// A Routing edit with sticky window 0 ("no override") must not
+    /// kill the selection group's affinity pin lifetime; a positive
+    /// sticky window still wins.
+    #[test]
+    fn affinity_pin_survives_routing_edit_with_zero_sticky() {
+        let (_dir, state) = two_accounts();
+        let mut doc = state.settings();
+        doc.selection.affinity_ttl_seconds = 1_800;
+        doc.mark_group_live("proxy_defaults");
+        doc.proxy_defaults.default_strategy = "round-robin".into();
+        doc.proxy_defaults.sticky_session_window_seconds = 0;
+        state.refresh_settings(&doc);
+        assert_eq!(
+            state.selection_config.read().unwrap().affinity_ttl_seconds,
+            1_800,
+            "sticky 0 leaves the affinity lifetime in charge"
+        );
+        doc.proxy_defaults.sticky_session_window_seconds = 900;
+        state.refresh_settings(&doc);
+        assert_eq!(
+            state.selection_config.read().unwrap().affinity_ttl_seconds,
+            900
+        );
     }
 }
