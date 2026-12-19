@@ -47,6 +47,15 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     // do not need subscription OAuth clients; enabled subscription accounts do.
     let clients = crate::oauth::OAuthClientConfig::from_env();
     let connections = crate::server::providers_admin::ProviderConnectionStore::new(&config.data_dir);
+    // Provenance, up front: which data dir this process owns and how
+    // many provider accounts it loaded from there. A fresh install
+    // logs zero — anything else came from that directory, not from a
+    // seed, the catalog, or the package.
+    tracing::info!(
+        data_dir = %config.data_dir.display(),
+        connections = connections.all_unmasked().len(),
+        "data dir resolved"
+    );
     for connection in connections.all_unmasked().into_iter().filter(|c| c.enabled) {
         clients.validate_connection(&connection)
             .map_err(|e| anyhow::anyhow!("{}", e.message))?;
@@ -514,6 +523,40 @@ pub async fn doctor() -> anyhow::Result<()> {
 
     let writable = std::fs::create_dir_all(&data_dir).is_ok();
     checks.push(("data dir".into(), writable, data_dir.display().to_string()));
+
+    // Sharing the TS gateway's data dir imports its providers and
+    // writes Rust state into its install; name it when it happens
+    // (only reachable via an explicit OMNIROUTE_DATA_DIR — a generic
+    // DATA_DIR pointing there is ignored at resolution).
+    let ts_shared = crate::config::is_ts_omniroute_data_dir(&data_dir);
+    checks.push((
+        "ts data dir sharing".into(),
+        !ts_shared,
+        if ts_shared {
+            "data dir is the TypeScript OmniRoute dir — providers will be shared; \
+             point OMNIROUTE_DATA_DIR at ~/.omniroute-rust"
+                .into()
+        } else {
+            "not shared with TypeScript OmniRoute".into()
+        },
+    ));
+
+    let connections =
+        crate::server::providers_admin::ProviderConnectionStore::new(&data_dir)
+            .all_unmasked();
+    checks.push((
+        "provider-connections.json".into(),
+        true,
+        format!(
+            "{} connections{}",
+            connections.len(),
+            if connections.is_empty() {
+                " (fresh install: none seeded)"
+            } else {
+                ""
+            }
+        ),
+    ));
 
     let creds = crate::config::load_credentials_file(&data_dir);
     checks.push((

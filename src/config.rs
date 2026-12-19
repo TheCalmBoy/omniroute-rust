@@ -670,18 +670,63 @@ pub struct Config {
     pub log_level: String,
 }
 
-/// Find the data dir: `$OMNIROUTE_DATA_DIR` → `$DATA_DIR` → `~/.omniroute-rust`.
+/// True when `path` is (or looks like) the TypeScript OmniRoute data dir:
+/// its default `~/.omniroute`, or any directory holding its
+/// `storage.sqlite`. The two gateways must never share a data dir — the TS
+/// build's `provider-credentials.json` has the same name and schema as
+/// ours, so sharing silently imports the other gateway's providers (the
+/// "mystery provider I never added" report) and writes Rust state into
+/// the TS install.
+pub fn is_ts_omniroute_data_dir(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == ".omniroute")
+        || path.join("storage.sqlite").exists()
+}
+
+fn resolve_data_dir_from(
+    explicit: Option<PathBuf>,
+    generic: Option<PathBuf>,
+    home: PathBuf,
+) -> PathBuf {
+    if let Some(d) = explicit.filter(|d| !d.as_os_str().is_empty()) {
+        return d;
+    }
+    // `DATA_DIR` is the TS gateway's variable, kept as a fallback for
+    // operators who set it for this gateway — but never when it points at
+    // the TS install itself. A desktop session or shell profile that
+    // exports it for TS must not redirect a fresh Rust install into the
+    // TS data dir; `OMNIROUTE_DATA_DIR` remains the explicit override
+    // and always wins, even pointed at a TS-shaped path.
+    if let Some(d) = generic.filter(|d| !d.as_os_str().is_empty()) {
+        if is_ts_omniroute_data_dir(&d) {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "warning: ignoring DATA_DIR={} — that is the TypeScript \
+                     OmniRoute data dir; using ~/.omniroute-rust instead. \
+                     Set OMNIROUTE_DATA_DIR to choose this gateway's data dir.",
+                    d.display()
+                );
+            });
+        } else {
+            return d;
+        }
+    }
+    home.join(".omniroute-rust")
+}
+
+/// Find the data dir: `$OMNIROUTE_DATA_DIR` → `$DATA_DIR` (unless it is
+/// the TS gateway's dir, see [`is_ts_omniroute_data_dir`]) →
+/// `~/.omniroute-rust`.
 pub fn resolve_data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("OMNIROUTE_DATA_DIR") {
-        return PathBuf::from(d);
-    }
-    if let Some(d) = std::env::var_os("DATA_DIR") {
-        return PathBuf::from(d);
-    }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join(".omniroute-rust")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    resolve_data_dir_from(
+        std::env::var_os("OMNIROUTE_DATA_DIR").map(PathBuf::from),
+        std::env::var_os("DATA_DIR").map(PathBuf::from),
+        home,
+    )
 }
 
 /// Persist compression settings into `<data_dir>/omniroute.toml` under the
@@ -1739,6 +1784,50 @@ mod tests {
         assert_eq!(env_num::<u64>(&get, "BAD"), None);
         assert_eq!(env_num::<u64>(&get, "EMPTY"), None);
         assert_eq!(env_num::<u64>(&get, "MISSING"), None);
+    }
+
+    #[test]
+    fn data_dir_never_defaults_into_the_ts_gateway_dir() {
+        let home = PathBuf::from("/home/op");
+        // Fresh install: no env at all lands in our own dir.
+        assert_eq!(
+            resolve_data_dir_from(None, None, home.clone()),
+            home.join(".omniroute-rust")
+        );
+        // A DATA_DIR exported for the TS gateway must not redirect us
+        // into its install (that imports its providers wholesale).
+        assert_eq!(
+            resolve_data_dir_from(None, Some(home.join(".omniroute")), home.clone()),
+            home.join(".omniroute-rust")
+        );
+        // Same for a custom TS dir, recognised by its sqlite store.
+        let ts = tempfile::tempdir().unwrap();
+        std::fs::write(ts.path().join("storage.sqlite"), b"x").unwrap();
+        assert_eq!(
+            resolve_data_dir_from(None, Some(ts.path().to_path_buf()), home.clone()),
+            home.join(".omniroute-rust")
+        );
+        // A generic DATA_DIR elsewhere is still honoured, and the
+        // explicit override always wins — even over a TS-shaped path,
+        // because naming it is an operator decision.
+        let custom = PathBuf::from("/srv/omniroute-data");
+        assert_eq!(
+            resolve_data_dir_from(None, Some(custom.clone()), home.clone()),
+            custom
+        );
+        assert_eq!(
+            resolve_data_dir_from(
+                Some(home.join(".omniroute")),
+                Some(custom),
+                home.clone()
+            ),
+            home.join(".omniroute")
+        );
+        // Empty values are unset, not the current directory.
+        assert_eq!(
+            resolve_data_dir_from(Some(PathBuf::new()), Some(PathBuf::new()), home.clone()),
+            home.join(".omniroute-rust")
+        );
     }
 
     #[test]

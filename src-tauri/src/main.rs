@@ -221,9 +221,23 @@ impl Supervisor {
 
     fn spawn_gateway(&self) -> bool {
         let bin = gateway_binary();
-        match Command::new(&bin)
-            .args(["serve", "--port", &self.port.to_string(), "--no-open"])
-            .env("PORT", self.port.to_string())
+        let mut cmd = Command::new(&bin);
+        cmd.args(["serve", "--port", &self.port.to_string(), "--no-open"])
+            .env("PORT", self.port.to_string());
+        // Pin the data dir like the systemd unit does. Inheriting the
+        // desktop session unchecked let a generic DATA_DIR exported for
+        // the TypeScript gateway redirect this gateway into the TS
+        // install, providers and all. An explicit OMNIROUTE_DATA_DIR
+        // is the operator's choice and is left alone.
+        if std::env::var_os("OMNIROUTE_DATA_DIR").is_none() {
+            if let Some(home) = std::env::var_os("HOME") {
+                cmd.env(
+                    "OMNIROUTE_DATA_DIR",
+                    PathBuf::from(home).join(".omniroute-rust"),
+                );
+            }
+        }
+        match cmd
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()
