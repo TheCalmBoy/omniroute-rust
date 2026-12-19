@@ -330,6 +330,7 @@
       </div>
       <div class="px-up-body">
         <div class="ui-small ui-muted">The gateway-wide fallback exit. Precedence: an account's own proxy, then the provider's assigned proxy, then this chain, then direct. Enabling it reroutes every request that has no more specific proxy.</div>
+        <div class="ui-small ui-muted">Separate from this chain, Settings → Routing defaults has a <b>default egress proxy</b> URL, used only when no account, provider or chain proxy applies. Importing a TypeScript backup fills this pool and the provider assignments; its global proxy lands on that setting (a Cloudflare relay lands on this chain instead).</div>
         <div class="ui-small px-up-current" role="status">${up.enabled
           ? (cur
             ? `Currently exiting via <b>${esc(cur.name || cur.id)}</b> · ${esc(KIND_LABEL[cur.kind] || cur.kind || '')} · <span class="ui-mono">${esc(cur.url || '—')}</span>`

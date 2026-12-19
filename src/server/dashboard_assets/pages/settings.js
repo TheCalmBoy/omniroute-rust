@@ -102,7 +102,7 @@
       fields: [
         { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'How a combo picks its next connection when the combo names no strategy.' },
         { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', min: 0, max: 86400, help: 'Reuse the same account for this long; overrides the affinity pin lifetime below. 0 leaves the affinity lifetime in charge — set that to 0 to disable pinning.' },
-        { key: 'egress_proxy_url', label: 'Default egress proxy', type: 'text', nullable: true, placeholder: 'http://host:port', help: 'Fallback proxy for providers with no assignment of their own.' },
+        { key: 'egress_proxy_url', label: 'Default egress proxy', type: 'text', nullable: true, placeholder: 'http://host:port or socks5h://host:1080', help: 'Fallback exit for traffic with no account or provider proxy of its own. http://, https://, socks5:// or socks5h://, optionally user:pass@host:port. Empty means no fallback (direct). A saved password is shown masked — leave the masked value untouched to keep it. Per-provider proxies and the global chain live on the Proxies page.' },
       ],
     },
     {
@@ -444,6 +444,17 @@
   async function save() {
     const d = diff();
     if (!d.count) return;
+    // Catch a scheme typo here instead of a round-trip: the gateway
+    // accepts exactly these four proxy schemes (empty clears to none).
+    if (d.patch.proxy_defaults && 'egress_proxy_url' in d.patch.proxy_defaults) {
+      const raw = d.patch.proxy_defaults.egress_proxy_url;
+      const egress = raw == null ? null : String(raw).trim();
+      if (egress && !/^(https?|socks5h?):\/\//.test(egress)) {
+        toast('Default egress proxy must start with http://, https://, socks5:// or socks5h:// — or be empty for none', false);
+        return;
+      }
+      d.patch.proxy_defaults.egress_proxy_url = egress || null;
+    }
     state.saving = true;
     repaintBar();
     try {
