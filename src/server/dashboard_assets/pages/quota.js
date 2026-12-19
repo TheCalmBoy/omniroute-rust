@@ -11,7 +11,7 @@
 //   GET  /v1/account-quotas               upstream per-credential windows (often percent-only)
 // All three merge into ONE section per provider: combined bars once per
 // name+kind+unit+source, then compact per-account rows. Nothing repeats.
-//   POST /v1/provider-quotas/{provider}   {cutoff?, balance?, currency?, tier?, auth_kind?, note?}
+//   POST /v1/provider-quotas/{provider}   {cutoff?, balance?, currency?, tier?, note?}
 //
 // One row is one connected provider (or one override whose provider has no live
 // registration). `windowHits` is the rate-window hit count; `cutoff` is the
@@ -107,6 +107,14 @@
 .pq-unknown-tile { border:1px solid var(--color-border); border-radius:8px; padding:9px 10px; display:grid; gap:5px; min-width:0; background:var(--color-surface); }
 .pq-unknown-tile.open { grid-column:1/-1; }
 .pq-unknown-tile .pq-acts { justify-content:flex-start; flex-wrap:wrap; }
+.pq-unknown-tile.critical { border-color:color-mix(in srgb,var(--ui-err) 55%,var(--color-border)); }
+.pq-unknown-tile.warning { border-color:color-mix(in srgb,var(--ui-warn) 50%,var(--color-border)); }
+.pq-tile, .pq-unknown-tile, .pq-acct-row, .pq-agg-card, .pq-pool { overflow-wrap:anywhere; }
+.pq-big { flex-wrap:wrap; }
+.pq-tile-head .pq-acts { flex-wrap:wrap; justify-content:flex-end; }
+.pq-table-wrap { overflow-x:auto; max-width:100%; }
+.pq-table-wrap .ui-tbl { min-width:560px; }
+.pq-pool-wins { grid-template-columns:repeat(auto-fill,minmax(min(150px,100%),220px)); }
 @media (max-width: 700px) {
   .pq-comb, .pq-win-line { grid-template-columns: 1fr; gap: 3px; }
   .pq-comb-nums, .pq-win-nums { text-align: left; }
@@ -140,10 +148,8 @@
     detail: null,
     detailError: null,
     detailBusy: '',
-    acctQ: '',
     acctSort: 'critical',
     density: 'comfortable',
-    acctShown: 25,
     listShown: 50,
     openGroups: {},
     groupShown: {},
@@ -158,7 +164,7 @@
   const SEVERITIES = [['', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['healthy', 'Healthy'], ['unknown', 'Unknown']];
   const TIERS = [['free', 'Free'], ['paid', 'Paid'], ['unknown', 'Unknown']]; // edit-form only
   const SEV_CLS = { critical: 'err', warning: 'warn', healthy: 'ok', unknown: '' };
-  const icon = (name) => `<span class="material-symbols-outlined">${name}</span>`;
+  const icon = (name) => `<span class="material-symbols-outlined" aria-hidden="true">${name}</span>`;
 
   function relTime(ms) {
     const n = Number(ms) || 0;
@@ -178,18 +184,30 @@
     return `<span class="ui-chip ${cls}"><span class="ui-dot ${cls}"></span>${esc(s || 'unknown')}</span>`;
   }
 
+  function quotaCounts() {
+    const counts = { total: 0, critical: 0, warning: 0, healthy: 0, unknown: 0, reporting: 0 };
+    for (const g of buildProvidersCached()) {
+      for (const r of g.rows) {
+        counts.total++;
+        counts[r.health] = (counts[r.health] || 0) + 1;
+        if (r.windows.length) counts.reporting++;
+      }
+    }
+    return counts;
+  }
+
   function kpiHtml() {
-    const t = state.totals || {};
-    const total = Number(t.total) || state.accounts.length;
-    const known = (Number(t.critical)||0)+(Number(t.warning)||0)+(Number(t.healthy)||0);
-    const unknown = t.unknown != null ? Number(t.unknown)||0 : Math.max(0, total-known);
+    // Same merged rows the tiles and severity filter use, so the counts
+    // cannot disagree with what is shown below. The provider-quotas summary
+    // only measures request hits against the cutoff, not quota left.
+    const t = quotaCounts();
     const cell = (label, val, cls, sub) => `<dl class="pq-kpi ${cls || ''}"><dt>${esc(label)}</dt><dd class="num">${Number(val) || 0}${sub ? `<small>${esc(sub)}</small>` : ''}</dd></dl>`;
     return `<div class="pq-kpis">
-      ${cell('Accounts', total, '', known + ' reporting quota · ' + unknown + ' unknown')}
-      ${cell('Critical', t.critical, 'critical', 'under 10% left somewhere')}
-      ${cell('Warning', t.warning, 'warning', 'under 25% left somewhere')}
-      ${cell('Healthy', t.healthy, 'healthy', 'quota reported, headroom ok')}
-      ${cell('Unknown', unknown, 'unknown', 'no quota window reported')}
+      ${cell('Accounts', t.total, '', t.reporting + ' with a quota window · ' + (t.total - t.reporting) + ' without')}
+      ${cell('Critical', t.critical, 'critical', 'under 10% left, or near the cutoff')}
+      ${cell('Warning', t.warning, 'warning', 'under 25% left, or near the cutoff')}
+      ${cell('Healthy', t.healthy, 'healthy', 'no window under 25% left')}
+      ${cell('Unknown', t.unknown, 'unknown', 'no quota window reported')}
     </div>`;
   }
 
@@ -210,7 +228,7 @@
     const filtered = state.accounts.length > 0;
     return `<div class="ui-card"><div class="ui-card-body">
       <div class="ui-empty">
-        <span class="material-symbols-outlined">${filtered ? 'filter_alt_off' : 'tune'}</span>
+        <span class="material-symbols-outlined" aria-hidden="true">${filtered ? 'filter_alt_off' : 'tune'}</span>
         <p>${filtered ? 'No account matches these filters.' : 'No connected providers yet — add a provider connection first.'}</p>
       </div>
       ${filtered ? '<div class="pq-empty-actions"><button class="ui-btn" data-act="clear-filters">Clear filters</button></div>' : ''}
@@ -220,8 +238,8 @@
   function subLine() {
     if (state.loading) return 'Reading quota state…';
     if (state.error) return 'Quota unavailable';
-    const t = state.totals || {};
-    const parts = [state.accounts.length + (state.accounts.length === 1 ? ' account' : ' accounts')];
+    const t = quotaCounts();
+    const parts = [t.total + (t.total === 1 ? ' account' : ' accounts')];
     if (t.critical) parts.push(t.critical + ' critical');
     if (t.warning) parts.push(t.warning + ' warning');
     return parts.join(' · ');
@@ -248,20 +266,20 @@
     const pools = state.pools;
     if (!pools) return '';
     const fmt = (n) => (Math.round((Number(n) || 0) * 100) / 100).toLocaleString('en-US');
-    const cards = pools.map((pool) => {
-      const members = Array.isArray(pool.members) ? pool.members : [];
+    const cards = pools.filter((pool) => pool && typeof pool === 'object').map((pool) => {
+      const members = (Array.isArray(pool.members) ? pool.members : []).filter((m) => m != null);
       const limits = pool.limits || {};
       const used = pool.used || {};
       const unit = pool.unit || limits.unit || 'tokens';
       const wins = POOL_WINDOWS.filter(([k, , lk]) => limits[lk || k] != null).map(([k, label, lk]) => {
         const lim = Number(limits[lk || k]) || 0;
         const u = Number(used[k]) || 0;
-        const pctLeft = lim ? Math.max(0, Math.round((1 - u / lim) * 100)) : null;
+        const pctLeft = lim > 0 ? Math.min(100, Math.max(0, Math.round((1 - u / lim) * 100))) : null;
         const winUnit = k.startsWith('t') ? unit : 'requests';
         const tone = pctLeft != null && pctLeft <= 10 ? 'critical' : pctLeft != null && pctLeft <= 25 ? 'warning' : '';
         return `<div class="pq-pool-win"><div class="ui-small ui-muted">${esc(label)}</div>
           <div class="pq-acct-left ${tone}">${pctLeft == null ? '—' : pctLeft + '%'}<small> left</small></div>
-          <span class="pq-bar ${tone}"><span style="width:${pctLeft == null ? 0 : pctLeft}%"></span></span>
+          <span class="pq-bar ${tone}" aria-hidden="true"><span style="width:${pctLeft == null ? 0 : pctLeft}%"></span></span>
           <div class="ui-small ui-muted num">${fmt(Math.max(0, lim - u))} / ${fmt(lim)} ${esc(winUnit)} left · ${fmt(u)} used</div></div>`;
       }).join('');
       return `<div class="pq-agg-card pq-pool">
@@ -277,35 +295,37 @@
           </span>
         </div>
         ${wins ? `<div class="pq-pool-wins">${wins}</div>` : '<div class="ui-muted ui-small">No budgets set — this pool does not limit anything yet.</div>'}
-        ${members.length ? `<div class="ui-muted ui-small">Members: ${members.slice(0, 12).map((m) => esc((m.provider ? m.provider + '/' : '') + (m.connection_id || m))).join(', ')}${members.length > 12 ? ' +' + (members.length - 12) + ' more' : ''}</div>` : ''}
+        ${members.length ? `<div class="ui-muted ui-small">Members: ${members.slice(0, 12).map((m) => esc(typeof m === 'object' ? ((m.provider ? m.provider + '/' : '') + (m.connection_id || '')) : m)).join(', ')}${members.length > 12 ? ' +' + (members.length - 12) + ' more' : ''}</div>` : ''}
       </div>`;
     }).join('');
-    return `<div class="ui-card"><div class="ui-card-head"><h2>Shared budget pools</h2>
-      <span class="ui-muted ui-small">connections sharing one budget — charged together with each account's own limits; the tightest headroom wins</span></div>
-      <div class="ui-card-body">
-      ${pools.length ? `<div class="pq-agg">${cards}</div>`
-        : '<div class="ui-muted">No pools yet. A pool caps a group of accounts together — e.g. all Cloudflare accounts sharing one Neurons budget.</div>'}
+    return `<div class="ui-card"><div class="ui-card-body">
+      <p class="ui-small" style="margin:0 0 10px">One budget that many accounts drain together.
+        Example: 3 accounts share 10,000 a day — their use adds up against that one 10,000, on top of
+        each account's own limits. If one account runs out on its own, only that account is skipped and
+        the others keep using the pool; the pool stops everyone only when the combined use hits the limit.</p>
+      ${cards ? `<div class="pq-agg">${cards}</div>`
+        : '<div class="ui-muted">No pools yet. Create one when several accounts share a single upstream budget.</div>'}
       <details style="margin-top:12px"><summary class="ui-small">Create a pool</summary>
         <div class="pq-acct-tools" style="margin-top:8px">
-          <label class="ui-small">Id <input class="ui-input" id="pq-pool-id" placeholder="cf-neurons" autocomplete="off"></label>
-          <label class="ui-small">Name <input class="ui-input" id="pq-pool-name" placeholder="Cloudflare Neurons" autocomplete="off"></label>
+          <label class="ui-small">Id <input class="ui-input" id="pq-pool-id" placeholder="shared-daily" autocomplete="off"></label>
+          <label class="ui-small">Name <input class="ui-input" id="pq-pool-name" placeholder="Shared daily budget" autocomplete="off"></label>
           <label class="ui-small">Unit <select class="ui-select" id="pq-pool-unit">
             <option value="tokens">tokens</option><option value="requests">requests</option>
             <option value="neurons">neurons</option><option value="usd">usd</option></select></label>
           <label class="ui-small">Units per 1k tokens <input class="ui-input" id="pq-pool-rate" type="number" min="0" step="any" placeholder="neurons/usd only"></label>
-          <label class="ui-small">Daily budget (t* unit) <input class="ui-input" id="pq-pool-tpd" type="number" min="0" placeholder="10000"></label>
+          <label class="ui-small">Daily budget (in the unit above) <input class="ui-input" id="pq-pool-tpd" type="number" min="0" placeholder="10000"></label>
           <label class="ui-small">Daily requests <input class="ui-input" id="pq-pool-rpd" type="number" min="0" placeholder="optional"></label>
           <label class="ui-small" style="flex:1 1 260px">Member connection ids (comma separated) <input class="ui-input" id="pq-pool-members" placeholder="conn-a1, conn-a2" autocomplete="off"></label>
           <button class="ui-btn primary" data-act="pool-create">Create pool</button>
         </div>
-        <div class="ui-muted ui-small">Members may name connections that do not exist yet. Neurons/usd pools need the conversion rate when a daily budget is set.</div>
+        <div class="ui-muted ui-small">Members may name connections that do not exist yet. For a unit that is not tokens or requests, set how many of that unit 1,000 tokens cost, so use can be converted.</div>
       </details>
       </div></div>`;
   }
 
   const fmtInt = (n) => (Number(n) || 0).toLocaleString('en-US');
   const fmtTok = (n) => {
-    const v = Number(n) || 0;
+    const v = Math.max(0, Number(n) || 0);
     if (v >= 1e6) return (v / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
     if (v >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
     return String(v);
@@ -330,12 +350,12 @@
         ${cell('Affinity hit rate', pct == null ? '—' : pct + '%')}
         ${cell('Pinned conversations', fmtInt(s.pins))}
         ${cell('Est. cache saved', fmtTok(s.estCacheSavedTokens) + ' tok')}
-        ${cell('Cold ingest', fmtTok(s.coldIngestTokens) + ' tok')}
+        ${cell('Tokens re-read cold', fmtTok(s.coldIngestTokens) + ' tok')}
       </div>
       <div class="ui-small ui-muted">Affinity hits ${fmtInt(s.affinityHits)} · group hits ${fmtInt(s.affinityGroupHits)} ·
         pins broken for headroom ${fmtInt(s.affinityBroken)} · new conversations ${fmtInt(s.newConversations)} ·
         spreads ${fmtInt(s.spreads)} · pin TTL ${fmtInt(s.affinityTtlSeconds)}s ·
-        break below ${Math.round((Number(s.breakHeadroomThreshold) || 0) * 100)}% headroom · hysteresis ${esc(s.hysteresis == null ? '—' : s.hysteresis)}
+        pin breaks below ${Math.round((Number(s.breakHeadroomThreshold) || 0) * 100)}% left · challenger margin ${esc(s.hysteresis == null || !Number.isFinite(Number(s.hysteresis)) ? '—' : s.hysteresis)}
         ${reasons.length ? ' · reasons: ' + reasons.map(([k, v]) => esc(k) + ' ' + fmtInt(v)).join(', ') : ''}</div>
       </div></div>`;
   }
@@ -347,8 +367,8 @@
   function learnedHtml() {
     const l = state.learned;
     if (!l) return '';
-    const models = Array.isArray(l.models) ? l.models : [];
-    const cooldowns = Array.isArray(l.cooldowns) ? l.cooldowns : [];
+    const models = (Array.isArray(l.models) ? l.models : []).filter((m) => m && typeof m === 'object');
+    const cooldowns = (Array.isArray(l.cooldowns) ? l.cooldowns : []).filter((c) => c && typeof c === 'object');
     if (!models.length && !cooldowns.length) {
       return `<div class="ui-card"><div class="ui-card-head"><h2>Learned rate limits</h2></div>
         <div class="ui-card-body ui-muted">Nothing learned yet — intervals appear after the gateway sees rate-limit (429) responses and narrows each provider+model limit from them.</div></div>`;
@@ -356,7 +376,7 @@
     const dimLabel = { rpm: 'req/min', rpd: 'req/day', tpm: 'tok/min', tpd: 'tok/day', rph: 'req/hour', tph: 'tok/hour' };
     const rows = [];
     for (const m of models) {
-      const dims = m.dimensions && typeof m.dimensions === 'object' ? Object.entries(m.dimensions) : [];
+      const dims = m.dimensions && typeof m.dimensions === 'object' ? Object.entries(m.dimensions).filter(([, iv]) => iv && typeof iv === 'object') : [];
       if (!dims.length) {
         rows.push(`<tr><td>${esc(m.provider)}</td><td class="mono">${esc(m.model)}</td>
           <td>—</td><td class="num">—</td><td class="num">—</td>
@@ -373,20 +393,22 @@
     }
     const shown = rows.slice(0, 50);
     return `<div class="ui-card"><div class="ui-card-head"><h2>Learned rate limits</h2>
-      <span class="ui-muted ui-small">estimated from 429s — the true limit sits inside each range; pacing uses these, your own limits always win</span></div>
+      <span class="ui-muted ui-small">estimated from rate-limit (429) replies — the true limit sits inside each range; routing slows down near these estimates, and limits you set always win</span></div>
       <div class="ui-card-body">
-      ${rows.length ? `<table class="ui-tbl"><thead><tr><th>Provider</th><th>Model</th><th>Limit</th>
+      ${rows.length ? `<div class="pq-table-wrap" tabindex="0" role="region" aria-label="Learned rate limits table"><table class="ui-tbl"><thead><tr><th>Provider</th><th>Model</th><th>Limit</th>
         <th class="num">Estimated range</th><th class="num">Confidence</th><th class="num">Evidence</th></tr></thead>
-        <tbody>${shown.join('')}</tbody></table>
+        <tbody>${shown.join('')}</tbody>
+        </table></div>
         ${rows.length > shown.length ? `<div class="ui-small ui-muted">Showing ${shown.length} of ${rows.length} learned intervals.</div>` : ''}` : ''}
       ${cooldowns.length ? `<h3>Cooling down now (${cooldowns.length})</h3>
-        <table class="ui-tbl"><thead><tr><th>Provider</th><th>Model</th><th>Account</th>
+        <div class="pq-table-wrap" tabindex="0" role="region" aria-label="Cooling down table"><table class="ui-tbl"><thead><tr><th>Provider</th><th>Model</th><th>Account</th>
         <th class="num">Remaining</th><th>Reason</th></tr></thead><tbody>
         ${cooldowns.slice(0, 50).map((c) => `<tr><td>${esc(c.provider)}</td><td class="mono">${esc(c.model)}</td>
           <td class="mono">${esc(c.account)}</td>
           <td class="num">${c.probeClaimed ? 'probing' : Math.ceil((Number(c.cooldownRemainingMs) || 0) / 1000) + 's'}</td>
           <td>${esc(c.reason || '—')}${Number(c.level) ? ' · level ' + fmtInt(c.level) : ''}</td></tr>`).join('')}
-        </tbody></table>` : ''}
+        </tbody></table></div>
+        ${cooldowns.length > 50 ? `<div class="ui-small ui-muted">Showing 50 of ${cooldowns.length} cooling-down accounts.</div>` : ''}` : ''}
       </div></div>`;
   }
 
@@ -406,17 +428,27 @@
   const toneOf = (pct) => pct != null && pct <= 10 ? 'critical'
     : pct != null && pct <= 25 ? 'warning' : '';
 
+  const finiteOrNull = (v) => {
+    if (v == null || v === '' || typeof v === 'boolean') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+
   function normWindow(w, source) {
-    const limit = w.limit == null ? null : Number(w.limit);
-    const used = w.used == null ? null : Number(w.used);
-    let remaining = w.remaining == null ? null : Number(w.remaining);
+    let limit = finiteOrNull(w.limit);
+    if (limit != null && limit <= 0) limit = null; // 0 is spelled "no limit"
+    const usedRaw = finiteOrNull(w.used);
+    const used = usedRaw == null ? null : Math.max(0, usedRaw);
+    let remaining = finiteOrNull(w.remaining);
     if (remaining == null && limit != null && used != null) {
       remaining = Math.max(0, limit - used);
     }
-    let pct = w.remainingPercent == null ? null : Number(w.remainingPercent);
+    if (remaining != null) remaining = Math.max(0, remaining);
+    let pct = finiteOrNull(w.remainingPercent);
     if (pct == null && limit && remaining != null) pct = remaining / limit * 100;
+    if (pct != null) pct = Math.min(100, Math.max(0, pct));
     return { name: w.name || '', kind: w.kind || 'window', unit: w.unit || '',
-      used, limit, remaining, pct, resetsAtMs: w.resetsAtMs || w.resetAtMs || null,
+      used, limit, remaining, pct, resetsAtMs: finiteOrNull(w.resetsAtMs || w.resetAtMs),
       status: w.status || '', source: w.source || source };
   }
 
@@ -428,14 +460,15 @@
 
   function addWindows(row, wins, source) {
     const keyOf = (w) => [w.source, w.name || '', w.kind, w.unit].join('\u0000');
-    for (const raw of wins || []) {
+    for (const raw of (Array.isArray(wins) ? wins : [])) {
+      if (!raw || typeof raw !== 'object') continue;
       const w = normWindow(raw, source);
       const key = keyOf(w);
       const at = row.windows.findIndex((x) => keyOf(x) === key);
       if (at < 0) { row.windows.push(w); continue; }
       const old = row.windows[at];
       if ((old.limit == null && w.limit != null)
-        || (w.pct != null && (old.pct == null || w.pct < old.pct))) row.windows[at] = w;
+        || (old.limit == null && w.pct != null && (old.pct == null || w.pct < old.pct))) row.windows[at] = w;
     }
     row.windows.sort((a, b) => (KIND_ORDER[a.kind] ?? 7) - (KIND_ORDER[b.kind] ?? 7)
       || (a.name || '').localeCompare(b.name || '')
@@ -488,7 +521,8 @@
       return row;
     };
 
-    for (const a of state.accounts) {
+    for (const a of (Array.isArray(state.accounts) ? state.accounts : [])) {
+      if (!a || typeof a !== 'object') continue;
       const provider = a.provider || 'unknown';
       const row = rowFor(provider, a.connectionId || a.connection_id, a.name || a.account);
       Object.assign(row, { severity: a.severity, concurrent: a.concurrent,
@@ -503,9 +537,10 @@
 
     const d = state.detail || {};
     const upstream = [];
-    ((d.accountQuotas && d.accountQuotas.groups) || []).forEach((g) =>
-      ((g && g.accounts) || []).forEach((a) => upstream.push(
-        Object.assign({}, a, { probe: g.probe, groupSource: g.source }))));
+    ((d.accountQuotas && Array.isArray(d.accountQuotas.groups)) ? d.accountQuotas.groups : [])
+      .forEach((g) => ((g && Array.isArray(g.accounts)) ? g.accounts : [])
+        .forEach((a) => { if (a && typeof a === 'object') upstream.push(
+          Object.assign({}, a, { probe: g.probe, groupSource: g.source })); }));
     const sub0 = (d.opencodeUsage && d.opencodeUsage.usage) || null;
     if (sub0) {
       const wins = ['rolling', 'weekly', 'monthly'].filter((k) => sub0[k]).map((k) => {
@@ -522,7 +557,8 @@
     }
     const free0 = d.opencodeFree || null;
     if (free0) {
-      ((free0.budget && free0.budget.credentials) || []).forEach((c) => {
+      ((free0.budget && Array.isArray(free0.budget.credentials)) ? free0.budget.credentials : []).forEach((c) => {
+        if (!c || typeof c !== 'object') return;
         const limit = Number(c.effectiveLimit != null ? c.effectiveLimit : c.limit) || 0;
         const used = Number(c.used) || 0;
         upstream.push({ accounts: [{ account: c.label || c.id || 'free lane' }],
@@ -534,9 +570,9 @@
             remainingPercent: limit ? Math.max(0, Math.round((1 - used / limit) * 100)) : null,
             resetsAtMs: c.resetsAtMs || c.resetAtMs }] });
       });
-      const roster0 = free0.roster || [];
+      const roster0 = (Array.isArray(free0.roster) ? free0.roster : []).filter((r) => r && typeof r === 'object');
       const denied0 = roster0.filter((r) => !r.allowed);
-      const exits0 = (free0.egress && free0.egress.exits) || [];
+      const exits0 = (free0.egress && Array.isArray(free0.egress.exits)) ? free0.egress.exits : [];
       if (roster0.length || exits0.length) {
         upstream.push({ accounts: [{ account: 'free-lane directory' }], providers: ['opencode'],
           source: roster0.filter((r) => r.allowed).length + ' models allowed · '
@@ -549,12 +585,14 @@
       }
     }
     for (const a of upstream) {
-      const provider = (a.providers || [])[0] || 'other';
-      const accts = a.accounts || [];
+      const providers = Array.isArray(a.providers) ? a.providers.filter(Boolean) : [];
+      const provider = providers[0] || 'other';
+      const accts = (Array.isArray(a.accounts) ? a.accounts : [])
+        .filter((x) => x && typeof x === 'object');
       let row = null;
       for (const x of accts) {
         if (!x.connectionId) continue;
-        const scopes = [x.provider, ...(a.providers || [])].filter(Boolean);
+        const scopes = [x.provider, ...providers].filter(Boolean);
         for (const scope of scopes) {
           row = byConn.get(scope + '\u0000' + String(x.connectionId)) || null;
           if (row) break;
@@ -563,7 +601,7 @@
       }
       if (!row) {
         const label = accts.map((x) => x.account).filter(Boolean).join(', ')
-          || (a.providers || []).join(', ') || 'account';
+          || providers.join(', ') || 'account';
         row = rowFor(provider, accts[0] && accts[0].connectionId,
           (accts[0] && accts[0].account) || label);
         if (!row.name || row.name === provider) row.name = label;
@@ -575,7 +613,7 @@
           row.aliases.push(x.account);
         }
       }
-      for (const p of (a.providers || []).slice(1)) {
+      for (const p of providers.slice(1)) {
         if (p !== row.provider && !row.otherProviders.includes(p)) row.otherProviders.push(p);
       }
       if (a.source && !row.sources.includes(a.source)) row.sources.push(a.source);
@@ -587,7 +625,8 @@
       addWindows(row, a.windows, windowSource(a));
     }
 
-    for (const a of ((d.usage && d.usage.accounts) || [])) {
+    for (const a of ((d.usage && Array.isArray(d.usage.accounts)) ? d.usage.accounts : [])) {
+      if (!a || typeof a !== 'object') continue;
       const row = rowFor(a.provider || 'unknown', a.connection_id, a.name);
       row.verdict = a.verdict;
       row.retryAfterMs = a.retry_after_ms;
@@ -650,6 +689,19 @@
     return list;
   }
 
+  // One build per data change: KPI counts, tiles and filters all read the
+  // same merged rows, and a search keystroke must not rebuild them.
+  let providersCache = null;
+  function buildProvidersCached() {
+    const key = [state.accounts, state.detail, state.acctSort];
+    if (providersCache && providersCache.key.every((v, i) => v === key[i])) {
+      return providersCache.list;
+    }
+    const list = buildProviders();
+    providersCache = { key, list };
+    return list;
+  }
+
   function windowNums(w) {
     const reset = resetText(w.resetsAtMs);
     const tail = (reset ? ' · ' + reset : '') + (w.status ? ' · ' + w.status : '');
@@ -694,7 +746,7 @@
         return `<div class="pq-comb">
           <div><b>${esc(c.kind)}</b>${c.name && c.name !== c.kind ? ' <span class="ui-muted">' + esc(c.name) + '</span>' : ''}${c.unit ? ' <span class="ui-muted">' + esc(c.unit) + '</span>' : ''}
             <span class="ui-muted ui-small">${esc(c.source)}</span></div>
-          <span class="pq-bar ${toneOf(c.lowest != null ? c.lowest : pct)}"><span style="width:${Math.max(0, Math.min(100, pct || 0))}%"></span></span>
+          <span class="pq-bar ${toneOf(c.lowest != null ? c.lowest : pct)}" aria-hidden="true"><span style="width:${Math.max(0, Math.min(100, pct || 0))}%"></span></span>
           <div class="pq-comb-nums">${esc(nums)}</div></div>`;
       }).join('')
       + (cap && g.combined.length > cap
@@ -733,7 +785,7 @@
     const wins = shownWins.map((w) => `<div class="pq-win-line">
         <div>${esc(w.kind)}${w.name && w.name !== w.kind ? ' <span class="ui-muted">' + esc(w.name) + '</span>' : ''}${w.unit ? ' <span class="ui-muted">' + esc(w.unit) + '</span>' : ''}
           <span class="ui-muted">${esc(w.source)}</span></div>
-        <span class="pq-bar ${toneOf(w.pct)}"><span style="width:${Math.max(0, Math.min(100, w.pct || 0))}%"></span></span>
+        <span class="pq-bar ${toneOf(w.pct)}" aria-hidden="true"><span style="width:${Math.max(0, Math.min(100, w.pct || 0))}%"></span></span>
         <div class="pq-win-nums">${esc(windowNums(w))}</div></div>`).join('');
     const winsToggle = tightest.length > 4
       ? `<div><button class="ui-btn ghost sm" data-act="acct-windows-toggle"
@@ -773,7 +825,7 @@
         ${shownRows.length > shownN ? `<div><button class="ui-btn ghost" data-act="group-more"
           data-group="${esc(g.provider)}">Show ${Math.min(50, shownRows.length - shownN)} more of ${shownRows.length} accounts</button></div>` : ''}` : '';
     if (!g.combined.length) {
-      return `<section class="pq-unknown-tile${open ? ' open' : ''}" aria-label="${esc(g.provider)} quota">
+      return `<section class="pq-unknown-tile ${esc(g.sev)}${open ? ' open' : ''}" aria-label="${esc(g.provider)} quota">
         <div class="pq-tile-head"><span class="pq-provider-mark" aria-hidden="true">${esc(g.provider.slice(0, 2))}</span>
           <span style="min-width:0"><span class="pq-name"><b>${esc(g.provider)}</b></span>
           <span class="ui-small ui-muted">${esc(meta)}</span></span></div>
@@ -814,8 +866,8 @@
       <div class="pq-section-head"><h2 id="pq-providers-title">Providers</h2>
         <span class="ui-muted">tightest window first · real used / left / total per window · accounts on expand</span>
         <span class="ui-spacer"></span>
-        <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh usage</button>
-        <button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh directory</button>
+        <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh subscription</button>
+        <button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh free-lane list</button>
       </div>
       ${state.detailError ? `<div class="ui-error" role="alert">${esc(state.detailError)}</div>` : ''}
       ${tools}
@@ -823,40 +875,41 @@
     </section>`;
 
     if (state.loading && !state.accounts.length && !state.detail) return shell(skeleton());
-    const groups = buildProviders();
+    const groups = buildProvidersCached();
     if (state.error && !groups.length) return shell(errorState());
     if (!groups.length) return shell(emptyState());
 
     const q = state.q.trim().toLowerCase();
-    const aq = state.acctQ.trim().toLowerCase();
     const matches = (g, r) => {
       if (state.severity && r.health !== state.severity) return false;
       const text = [g.provider, r.name, r.aliases.join(' '), r.format, r.authKind,
         r.note, r.sources.join(' '), r.verdict].filter(Boolean).join(' ').toLowerCase();
-      return (!q || text.indexOf(q) >= 0) && (!aq || text.indexOf(aq) >= 0);
+      return !q || text.indexOf(q) >= 0;
     };
     const visibleGroups = groups
       .map((g) => ({ g, rows: g.rows.filter((r) => matches(g, r)) }))
       .filter((x) => x.rows.length);
     if (!visibleGroups.length) {
       return shell(`<div class="ui-card"><div class="ui-card-body"><div class="ui-empty">
-        <span class="material-symbols-outlined">filter_alt_off</span>
+        <span class="material-symbols-outlined" aria-hidden="true">filter_alt_off</span>
         <p>No account matches these filters.</p></div>
         <div class="pq-empty-actions"><button class="ui-btn" data-act="clear-filters">Clear filters</button></div>
         </div></div>`);
     }
     const totalRows = groups.reduce((x, g) => x + g.rows.length, 0);
     const shownRows = visibleGroups.reduce((x, v) => x + v.rows.length, 0);
-    const known = visibleGroups.filter(({ g }) => g.combined.length);
-    const unknown = visibleGroups.filter(({ g }) => !g.combined.length);
+    const hasSignal = (g) => g.combined.length || g.counts.critical || g.counts.warning
+      || g.rows.some((r) => r.error);
+    const known = visibleGroups.filter(({ g }) => hasSignal(g));
+    const unknown = visibleGroups.filter(({ g }) => !hasSignal(g));
     const shownKnown = known.slice(0, state.listShown);
     const unknownAccts = unknown.reduce((x, v) => x + v.rows.length, 0);
-    const forceUnknown = state.severity === 'unknown' || !!(q || aq) || !known.length;
+    const forceUnknown = state.severity === 'unknown' || !!q || !known.length;
     const unknownOpen = state.unknownOpen || forceUnknown;
     const unknownHtml = unknown.length ? `<section class="pq-unknown" aria-label="Providers with no quota reported">
         <div class="pq-unknown-head"><b>No quota reported</b>
           <span class="ui-muted ui-small">${unknown.length} provider${unknown.length === 1 ? '' : 's'} · ${unknownAccts} account${unknownAccts === 1 ? '' : 's'} — upstream sends no quota window, so there is nothing honest to chart. Accounts and cutoffs still work.</span>
-          <button class="ui-btn ghost sm" data-act="unknown-toggle" aria-expanded="${unknownOpen}">${unknownOpen ? 'Collapse' : 'Show providers'}</button></div>
+          ${forceUnknown ? '' : `<button class="ui-btn ghost sm" data-act="unknown-toggle" aria-expanded="${unknownOpen}">${unknownOpen ? 'Collapse' : 'Show providers'}</button>`}</div>
         ${unknownOpen ? `<div class="pq-unknown-grid">${unknown.map(({ g, rows }) => providerHtml(g, rows)).join('')}</div>` : ''}
       </section>` : '';
     return shell(
@@ -875,7 +928,7 @@
       ${providersHtml()}
       ${pools ? `<section class="pq-section" aria-labelledby="pq-pools-title">
         <div class="pq-section-head"><h2 id="pq-pools-title">Shared pools</h2>
-          <span class="ui-muted">one budget drained by many accounts or models · tightest headroom wins</span>
+          <span class="ui-muted">one budget, many accounts</span>
           <span class="ui-chip pq-source">pools</span></div>${pools}</section>` : ''}
       <section class="pq-section" aria-labelledby="pq-routing-title">
         <div class="pq-section-head"><h2 id="pq-routing-title">How routing uses quota</h2>
@@ -885,24 +938,24 @@
   }
 
   async function loadDetail() {
-    try {
-      const [accountQuotas, usage, opencodeUsage, opencodeFree, selection, learned, pools] = await Promise.all([
-        api('/v1/account-quotas').catch(() => null),
-        api('/v1/quota/usage').catch(() => null),
-        api('/v1/opencode-usage').catch(() => null),
-        api('/v1/opencode-free').catch(() => null),
-        api('/v1/quota/selection').catch(() => null),
-        api('/v1/quota/learned').catch(() => null),
-        api('/v1/quota/pools').catch(() => null),
-      ]);
-      state.pools = pools && Array.isArray(pools.pools) ? pools.pools : null;
-      state.selection = selection;
-      state.learned = learned;
-      state.detail = { accountQuotas, usage, opencodeUsage, opencodeFree };
-      state.detailError = null;
-    } catch (e) {
-      state.detailError = (e && e.message) || 'Could not read account quotas';
-    }
+    const failed = [];
+    const grab = (label, path) => api(path).catch(() => { failed.push(label); return null; });
+    const [accountQuotas, usage, opencodeUsage, opencodeFree, selection, learned, pools] = await Promise.all([
+      grab('upstream account quotas', '/v1/account-quotas'),
+      grab('local usage windows', '/v1/quota/usage'),
+      grab('subscription usage', '/v1/opencode-usage'),
+      grab('free-lane state', '/v1/opencode-free'),
+      grab('account selection', '/v1/quota/selection'),
+      grab('learned rate limits', '/v1/quota/learned'),
+      grab('shared pools', '/v1/quota/pools'),
+    ]);
+    state.pools = pools && Array.isArray(pools.pools) ? pools.pools : null;
+    state.selection = selection && typeof selection === 'object' ? selection : null;
+    state.learned = learned && typeof learned === 'object' ? learned : null;
+    state.detail = { accountQuotas, usage, opencodeUsage, opencodeFree };
+    state.detailError = failed.length
+      ? 'Could not read ' + failed.join(', ') + ' — those parts are missing below, not empty.'
+      : null;
     paint();
   }
 
@@ -911,10 +964,10 @@
     try {
       if (kind === 'usage') {
         const r = await api('/v1/opencode-usage/refresh', { method: 'POST' });
-        say(r && r.ok === false ? (r.detail || 'Usage refresh failed') : 'Usage refreshed', !(r && r.ok === false));
+        say(r && r.ok === false ? (r.detail || 'Subscription refresh failed') : 'Subscription refreshed', !(r && r.ok === false));
       } else {
         const r = await api('/v1/opencode-free/refresh', { method: 'POST' });
-        say(r && r.ok === false ? (r.detail || 'Directory refresh failed') : 'Directory refreshed', !(r && r.ok === false));
+        say(r && r.ok === false ? (r.detail || 'Free-lane refresh failed') : 'Free-lane list refreshed', !(r && r.ok === false));
       }
     } catch (e) { say((e && e.message) || 'Refresh failed', false); }
     state.detailBusy = '';
@@ -946,7 +999,8 @@
   async function load() {
     try {
       const res = await api('/v1/provider-quotas');
-      state.accounts = (res && res.accounts) || [];
+      state.accounts = (res && Array.isArray(res.accounts))
+        ? res.accounts.filter((a) => a && typeof a === 'object') : [];
       state.totals = (res && (res.summary || res.totals)) || { total: state.accounts.length };
       state.error = null;
     } catch (e) {
@@ -982,7 +1036,7 @@
     scrim.id = 'pq-scrim';
     scrim.innerHTML = `<div class="ui-drawer" role="dialog" aria-modal="true" aria-label="${esc(opts.title)}">
       <div class="ui-drawer-head"><h2>${esc(opts.title)}</h2>
-        <button class="ui-iconbtn" data-act="close" title="Close" style="margin-left:auto">${icon('close')}</button>
+        <button class="ui-iconbtn" data-act="close" title="Close" aria-label="Close" style="margin-left:auto">${icon('close')}</button>
       </div>
       <div class="ui-drawer-body">${opts.body || ''}</div>
       ${opts.foot ? `<div class="ui-drawer-foot">${opts.foot}</div>` : ''}
@@ -995,7 +1049,17 @@
       const fn = drawerActs[el.dataset.act];
       if (fn) { e.preventDefault(); fn(el, scrim); }
     });
-    const first = scrim.querySelector('.ui-drawer-body input, .ui-drawer-body select');
+    scrim.addEventListener('keydown', (e) => {
+      if (e.key !== 'Tab') return;
+      const focusable = [...scrim.querySelectorAll('button, input, select, [tabindex]')]
+        .filter((el) => !el.disabled && el.offsetParent !== null);
+      if (!focusable.length) return;
+      const firstEl = focusable[0];
+      const lastEl = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === firstEl) { e.preventDefault(); lastEl.focus(); }
+      else if (!e.shiftKey && document.activeElement === lastEl) { e.preventDefault(); firstEl.focus(); }
+    });
+    const first = scrim.querySelector('.ui-drawer-body input:not([disabled]), .ui-drawer-body select:not([disabled])');
     if (first) setTimeout(() => { try { first.focus(); } catch (e) { /* noop */ } }, 30);
     return scrim;
   }
@@ -1003,23 +1067,20 @@
   function openQuotaDrawer(a) {
     const body = `
       <div class="ui-eyebrow">Identity</div>
-      <div class="ui-field"><label>Provider</label>
-        <input class="ui-input" value="${esc(a.provider)}" disabled></div>
+      <div class="ui-field"><label for="pq-d-provider">Provider</label>
+        <input class="ui-input" id="pq-d-provider" value="${esc(a.provider)}" disabled></div>
 
       <div class="ui-eyebrow">Classification</div>
       <div class="ui-field"><label for="pq-d-tier">Tier</label>
         <select class="ui-select" id="pq-d-tier">
           ${TIERS.map(([id, label]) => `<option value="${esc(id || 'unknown')}"${(a.tier || 'unknown') === (id || 'unknown') ? ' selected' : ''}>${esc(label)}</option>`).join('')}
         </select></div>
-      <div class="ui-field"><label for="pq-d-auth">Auth kind</label>
-        <select class="ui-select" id="pq-d-auth">
-          ${[['apikey', 'API key'], ['oauth', 'OAuth']].map(([id, label]) => `<option value="${id}"${(a.authKind || 'apikey') === id ? ' selected' : ''}>${label}</option>`).join('')}
-        </select></div>
+      <div class="ui-help">How accounts sign in comes from each connection, so it is not set here.</div>
 
       <div class="ui-eyebrow">Limits</div>
-      <div class="ui-field"><label for="pq-d-cutoff">Cutoff (window hits)</label>
+      <div class="ui-field"><label for="pq-d-cutoff">Cutoff (requests in the last minute, whole provider)</label>
         <input class="ui-input" id="pq-d-cutoff" type="number" min="0" step="1" value="${a.cutoff == null ? '' : Number(a.cutoff)}" placeholder="empty = no threshold">
-        <div class="ui-help">Severity turns warning, then critical, as window hits approach this number. Empty clears the override.</div></div>
+        <div class="ui-help">At 70% of this number the provider shows as warning, at 90% as critical. Leave empty for no cutoff.</div></div>
       <div class="ui-field"><label for="pq-d-balance">Balance</label>
         <input class="ui-input" id="pq-d-balance" type="number" step="0.01" value="${a.balance == null ? '' : Number(a.balance)}" placeholder="optional"></div>
       <div class="ui-field"><label for="pq-d-currency">Currency</label>
@@ -1044,15 +1105,23 @@
   async function saveQuota(el, root) {
     const provider = root.dataset.provider;
     if (!provider) return;
-    el.disabled = true;
     const numOrNull = (v) => (v.trim() === '' ? null : Number(v));
+    const cutoff = numOrNull(readVal(root, 'pq-d-cutoff'));
+    const balance = numOrNull(readVal(root, 'pq-d-balance'));
+    if ((cutoff != null && (!Number.isFinite(cutoff) || cutoff < 0))
+      || (balance != null && !Number.isFinite(balance))) {
+      say('Cutoff must be 0 or more and balance must be a number', false);
+      return;
+    }
+    el.disabled = true;
     const body = {
       tier: readVal(root, 'pq-d-tier') || 'unknown',
-      auth_kind: readVal(root, 'pq-d-auth') || 'apikey',
-      cutoff: numOrNull(readVal(root, 'pq-d-cutoff')),
-      balance: numOrNull(readVal(root, 'pq-d-balance')),
-      currency: readVal(root, 'pq-d-currency').trim() || null,
-      note: readVal(root, 'pq-d-note').trim() || null,
+      cutoff,
+      balance,
+      // Empty string, not null: the endpoint ignores null here, so null
+      // would silently keep the old currency/note instead of clearing it.
+      currency: readVal(root, 'pq-d-currency').trim(),
+      note: readVal(root, 'pq-d-note').trim(),
     };
     try {
       await api('/v1/provider-quotas/' + encodeURIComponent(provider), {
@@ -1079,7 +1148,6 @@
     clear: () => refresh(),
     'clear-filters': () => {
       state.q = '';
-      state.acctQ = '';
       state.severity = '';
             const q = document.getElementById('pq-q');
       if (q) q.value = '';
@@ -1087,7 +1155,7 @@
     },
     sev: (el) => { state.severity = el.dataset.sev || ''; paint(); },
     'refresh-usage': () => refreshDetail('usage'),
-    'acct-sort': (el) => { state.acctSort = el.dataset.sort || 'critical'; state.acctShown = 25; paint(); },
+    'acct-sort': (el) => { state.acctSort = el.dataset.sort || 'critical'; paint(); },
     density: (el) => { state.density = el.dataset.density || 'comfortable'; paint(); },
     'group-toggle': (el) => { const g = el.dataset.group;
       state.openGroups[g] = !(state.openGroups[g] !== undefined ? state.openGroups[g] : el.getAttribute('aria-expanded') === 'true');
@@ -1128,23 +1196,34 @@
       } catch (e) { say((e && e.message) || 'Delete failed', false); }
       await loadDetail();
     },
-    'pool-create': async () => {
-      const v = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+    'pool-create': async (el) => {
+      const v = (id) => { const el2 = document.getElementById(id); return el2 ? el2.value.trim() : ''; };
       const id = v('pq-pool-id');
       if (!id) { say('Pool id is required', false); return; }
+      const positive = (raw, label) => {
+        if (!raw) return null;
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n <= 0) { say(label + ' must be a number above 0', false); return undefined; }
+        return n;
+      };
+      const tpd = positive(v('pq-pool-tpd'), 'Daily budget');
+      const rpd = positive(v('pq-pool-rpd'), 'Daily requests');
+      const rate = positive(v('pq-pool-rate'), 'Units per 1k tokens');
+      if (tpd === undefined || rpd === undefined || rate === undefined) return;
       const limits = {};
-      if (v('pq-pool-tpd')) limits.tpd = Number(v('pq-pool-tpd'));
-      if (v('pq-pool-rpd')) limits.rpd = Number(v('pq-pool-rpd'));
+      if (tpd != null) limits.tpd = tpd;
+      if (rpd != null) limits.rpd = rpd;
       const body = { id, name: v('pq-pool-name') || id, enabled: true,
         unit: v('pq-pool-unit') || 'tokens', limits,
         members: v('pq-pool-members').split(',').map((x) => x.trim()).filter(Boolean)
           .map((connection_id) => ({ connection_id })) };
-      if (v('pq-pool-rate')) body.units_per_1k_tokens = Number(v('pq-pool-rate'));
+      if (rate != null) body.units_per_1k_tokens = rate;
+      el.disabled = true;
       try {
         await api('/v1/quota/pools', { method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify(body) });
         say('Pool ' + id + ' created');
-      } catch (e) { say((e && e.message) || 'Create failed', false); return; }
+      } catch (e) { el.disabled = false; say((e && e.message) || 'Create failed', false); return; }
       await loadDetail();
     },
     edit: (el) => {
@@ -1164,17 +1243,8 @@
       e.preventDefault();
       fn(el, e);
     });
-    root.addEventListener('toggle', (e) => {
-      const g = e.target.closest && e.target.closest('[data-group]');
-      if (g) state.openGroups[g.dataset.group] = g.open;
-    }, true);
     root.addEventListener('input', (e) => {
       if (e.target && e.target.id === 'pq-q') { state.q = e.target.value; state.listShown = 50; paint(); }
-      if (e.target && e.target.id === 'pq-acct-q') {
-        state.acctQ = e.target.value; state.acctShown = 25; paint();
-        const q = document.getElementById('pq-acct-q');
-        if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
-      }
     });
   }
 
@@ -1222,7 +1292,7 @@
         <div class="ui-small ui-muted" id="pq-sub" role="status">${esc(subLine())}</div>
         <div class="ui-card ui-toolbar" id="pq-toolbar">
           <label class="ui-search pq-search" for="pq-q">
-            <span class="material-symbols-outlined">search</span>
+            <span class="material-symbols-outlined" aria-hidden="true">search</span>
             <input id="pq-q" type="search" placeholder="Search provider, account or note" value="${esc(state.q)}" autocomplete="off" spellcheck="false">
           </label>
           <div class="ui-seg" role="group" aria-label="Severity">
