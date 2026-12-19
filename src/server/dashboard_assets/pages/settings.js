@@ -1067,7 +1067,12 @@
       const vault = obj(d.redaction && d.redaction.vault);
       const vaultUsable = vault.configured === true && vault.locked !== true;
       const vaultNeedsPass = vault.needs_passphrase === true && !vaultUsable;
-      const vaultExists = vault.vault_exists === true || vault.configured === true;
+      // Trust vault_exists when the backend sends it: configured is also
+      // true for (invalid) environment key material with no vault file,
+      // which is a creation, not an existing locked vault — the confirm
+      // field must still show. Older backends omit it; fall back then.
+      const vaultExists = typeof vault.vault_exists === 'boolean'
+        ? vault.vault_exists : vault.configured === true;
       const vaultCreating = vaultNeedsPass && !vaultExists;
       // Draft edits locally; Save PUTs a partial document (backend merges,
       // counters stay server-owned). Until GET answers with the real
@@ -1139,8 +1144,8 @@
         if (st === 409) return action === 'lock'
           ? 'This vault was unlocked from the gateway environment, so it can only be locked by restarting the gateway.'
           : 'The vault is already unlocked.';
-        if (st === 422) return 'This vault was created with a raw key from the gateway environment, so a password cannot open it. Restart with that key instead.';
-        if (st === 429) return 'Too many failed attempts — wait a bit, then try again.';
+        if (st === 422) return 'A password cannot open this vault — it was created with a raw key from the gateway environment, or its file is damaged. Restart with that key, or check the vault file.';
+        if (st === 429) return 'Too many failed attempts — wait a minute, then try again.';
         if (st === 400) return 'The gateway refused that password — it needs at least 8 characters.';
         return 'The gateway refused (HTTP ' + (st || '?') + '). Nothing was changed.';
       }
