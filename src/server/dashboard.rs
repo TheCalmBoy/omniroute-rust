@@ -38,6 +38,7 @@ fn dashboard_cache_put(state: &AppState, key: String, body: bytes::Bytes) {
 static ANALYTICS_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static STATS_PROVIDERS_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static COMBO_HEALTH_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static PROVIDER_CATALOG_COMPUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn cached_dashboard_body(
     state: Arc<AppState>,
@@ -1378,10 +1379,26 @@ pub async fn provider_catalog(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    // 255KB body built by cloning every catalog entry and joining
+    // live connection state; providers/home poll it. Same 5s
+    // single-flight cache as the other dashboard aggregates --
+    // connection counts can lag an edit by up to the TTL, which the
+    // next poll corrects.
+    let body = cached_dashboard_body(
+        state,
+        "provider-catalog".to_string(),
+        &PROVIDER_CATALOG_COMPUTE_LOCK,
+        |st| provider_catalog_body(st),
+    )
+    .await;
+    cached_json(body)
+}
+
+fn provider_catalog_body(state: &AppState) -> serde_json::Value {
     let catalog = provider_catalog_value();
     let connections = state.provider_connections.all_unmasked();
     let runtime = state.provider_runtime_snapshot();
-    let known_ids = crate::server::provider_prefixes::known_provider_ids(&state);
+    let known_ids = crate::server::provider_prefixes::known_provider_ids(state);
     let listed: Vec<serde_json::Value> = catalog
         .as_array()
         .map(|a| {
@@ -1440,7 +1457,7 @@ pub async fn provider_catalog(
                     }
                     v["capabilityTags"] = serde_json::json!(
                         crate::server::capability_tags::capability_tags(
-                            &state,
+                            state,
                             id,
                             Some(p),
                             &models,
@@ -1513,19 +1530,15 @@ pub async fn provider_catalog(
             })
         })
         .collect();
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "providers": listed, "total": listed.len(),
-            "compatibleNodes": compatible_nodes,
-            // Honest stubs: the Rust build tracks no expirations, no blocked
-            // no-auth list and no OpenRouter popularity feed.
-            "expirations": {"summary": {"expired": 0, "expiringSoon": 0}, "list": []},
-            "blockedProviders": [],
-            "openRouterStats": [],
-        })),
-    )
-        .into_response()
+    serde_json::json!({
+        "providers": listed, "total": listed.len(),
+        "compatibleNodes": compatible_nodes,
+        // Honest stubs: the Rust build tracks no expirations, no blocked
+        // no-auth list and no OpenRouter popularity feed.
+        "expirations": {"summary": {"expired": 0, "expiringSoon": 0}, "list": []},
+        "blockedProviders": [],
+        "openRouterStats": [],
+    })
 }
 
 /// Category lookup for the batch-test mode filter (built from the catalog).
@@ -3166,30 +3179,40 @@ pub async fn history(
     // milliseconds of sync work that must not occupy a tokio worker
     // (home fires this beside chat dispatch).
     let st = state.clone();
-    let (entries, total) = tokio::task::spawn_blocking(move || {
-        st.history_query(
+    // Serialise the page directly in the blocking compute: routing
+    // 500 records through a serde_json::Value tree first doubled
+    // the allocation of the largest home response.
+    let body = tokio::task::spawn_blocking(move || {
+        let (entries, total) = st.history_query(
             days,
             f_provider.as_deref(),
             f_combo.as_deref(),
             f_model.as_deref(),
             f_errors,
             limit,
-        )
+        );
+        #[derive(serde::Serialize)]
+        struct HistoryPage<'a> {
+            days: u64,
+            limit: usize,
+            total: usize,
+            returned: usize,
+            writer: crate::history::HistoryStats,
+            entries: &'a [crate::history::HistoryRecord],
+        }
+        serde_json::to_vec(&HistoryPage {
+            days,
+            limit,
+            total,
+            returned: entries.len(),
+            writer: st.history_stats(),
+            entries: &entries,
+        })
+        .unwrap_or_else(|_| b"{}".to_vec())
     })
     .await
-    .unwrap_or_default();
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "days": days,
-            "limit": limit,
-            "total": total,
-            "returned": entries.len(),
-            "writer": state.history_stats(),
-            "entries": entries,
-        })),
-    )
-        .into_response()
+    .unwrap_or_else(|_| b"{}".to_vec());
+    cached_json(bytes::Bytes::from(body))
 }
 
 pub async fn cache_health(
